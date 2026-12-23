@@ -37,7 +37,7 @@ xllm serve \
 ```
 
 Python 实现使用单卡 eager 模式和稠密注意力，每次请求生成一张图。
-暂不支持负向提示词、true CFG、Cache-DiT 和在线量化。
+暂不支持负向提示词、true CFG 和在线量化。
 
 ## 生成图片
 
@@ -151,3 +151,35 @@ response.raise_for_status()
 result = response.json()["output"]["results"][0]["image"]
 Path("controlled.png").write_bytes(base64.b64decode(result))
 ```
+
+## 使用 Cache-DiT 跳过部分去噪计算
+
+FLUX.1-dev、Fill 和 Canny 可在同一个请求内复用前面步骤的残差。
+即使种子相同，复用也可能改变图像。需要对照时，在同一请求的
+`parameters` 中设置 `"enable_cache_dit": false`，运行完整计算。
+
+在服务端安装 `cache-dit==1.5.1`，将上面的启动参数改为
+`--enable_cache_dit=true`，保持图模式和滚动加载关闭。服务会在启动时检查依赖。
+服务默认关闭缓存，此时请求不能自行开启。
+
+在请求的 `parameters` 中加入以下字段即可覆盖服务端配置。
+示例中每步都计算前 8 层，最多连续复用 2 步。
+
+```json
+{
+  "enable_cache_dit": true,
+  "cache_dit_params": {
+    "fn_compute_blocks": 8,
+    "bn_compute_blocks": 0,
+    "max_warmup_steps": 8,
+    "residual_diff_threshold": 0.12,
+    "max_continuous_cached_steps": 2
+  }
+}
+```
+
+未指定的字段沿用 `--cache_dit_config` 中的配置。不提供配置文件时，
+默认每步计算前 1 层和后 0 层，预热 4 步，残差阈值为 0.24，最多连续复用 3 步。
+前段层数至少为 1，前后两段之和不能超过双流层和单流层总数（FLUX.1-dev 为 19 + 38）。
+可选的 `static_step_mask` 每步对应一位，首位必须为 `1`。
+`1` 表示执行计算，`0` 表示复用残差。

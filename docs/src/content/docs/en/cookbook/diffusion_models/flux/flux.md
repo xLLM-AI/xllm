@@ -37,8 +37,8 @@ xllm serve \
 ```
 
 The Python pipeline runs one image per request in eager mode with dense
-attention. It does not support negative prompts, true CFG, Cache-DiT or
-online quantization.
+attention. It does not support negative prompts, true CFG or online
+quantization.
 
 ## Generate an image
 
@@ -165,3 +165,39 @@ response.raise_for_status()
 result = response.json()["output"]["results"][0]["image"]
 Path("controlled.png").write_bytes(base64.b64decode(result))
 ```
+
+## Skip denoising blocks with Cache-DiT
+
+FLUX.1-dev, Fill and Canny can reuse residuals from earlier steps of the same
+request. Reuse can change the image, even with the same seed. To compare
+against dense execution, send the same request with `"enable_cache_dit": false`.
+
+Install `cache-dit==1.5.1` in the server environment and set
+`--enable_cache_dit=true` in the launch command above. Keep graph execution
+and rolling load off. The service checks the dependency at startup. With
+the default `false`, the server rejects requests that try to enable the cache.
+
+To override the server settings, add these fields to the request's
+`parameters` object. This example computes the first eight blocks on every
+step and limits reuse to two consecutive steps.
+
+```json
+{
+  "enable_cache_dit": true,
+  "cache_dit_params": {
+    "fn_compute_blocks": 8,
+    "bn_compute_blocks": 0,
+    "max_warmup_steps": 8,
+    "residual_diff_threshold": 0.12,
+    "max_continuous_cached_steps": 2
+  }
+}
+```
+
+The request inherits omitted fields from `--cache_dit_config`. Without a
+configuration file, the defaults are 1 front block, 0 back blocks, 4 warmup
+steps, a residual threshold of 0.24 and up to 3 consecutive cached steps.
+The front count must be positive. Front and back counts together cannot
+exceed the number of joint and single-stream blocks (19 + 38 for FLUX.1-dev).
+An optional `static_step_mask` uses one bit per step, starting with `1`.
+A `1` computes the step and a `0` reuses the cached residual.

@@ -39,7 +39,7 @@ class DiTMaster : public Master {
   ~DiTMaster();
   void remove_cancelled_requests() { scheduler_->remove_cancelled_requests(); }
   const VideoRequestPolicy& video_request_policy() const {
-    return video_request_policy_.value();
+    return request_policy_.video_request_policy.value();
   }
 
   const ModelArgs* model_args() const override {
@@ -66,8 +66,7 @@ class DiTMaster : public Master {
   void schedule_requests(std::vector<DiTRequestParams> params,
                          std::optional<Call*> call,
                          BatchDiTOutputCallback callback);
-  std::optional<VideoRequestPolicy> video_request_policy_;
-  DiTRequestValidator request_validator_ = nullptr;
+  DiTRequestPolicy request_policy_;
   std::unique_ptr<DiTEngine> dit_engine_;
   // Scheduler must be destroyed before the engine it references.
   std::unique_ptr<DiTScheduler> scheduler_;

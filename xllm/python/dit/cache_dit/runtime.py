@@ -22,6 +22,28 @@ from torch import nn
 
 from scripts.logger import logger
 from xllm.python.dit.cache_dit.parallel import bind_parallel_similarity
+from xllm.python.platform import current_platform
+
+
+def load_cache_dit() -> ModuleType:
+    if importlib.util.find_spec("cache_dit") is None:
+        raise ImportError("Cache-DiT was enabled; install the optional dependency cache-dit==1.5.1")
+    library = _import_npu_cache_dit() if current_platform.is_npu() else importlib.import_module("cache_dit")
+    if library.__version__ != "1.5.1":
+        raise RuntimeError(f"Cache-DiT requires version 1.5.1, found {library.__version__}")
+    return library
+
+
+def _import_npu_cache_dit() -> ModuleType:
+    import torch_npu
+
+    # Cache-DiT probes MindIE-SD, whose MoE import enables internal layouts
+    # process-wide. Preserve the layout selected for the VAE convolutions.
+    enabled = torch_npu._C._npu_getOption("ALLOW_INTERNAL_FORMAT") == b"enable"
+    try:
+        return importlib.import_module("cache_dit")
+    finally:
+        torch.npu.config.allow_internal_format = enabled
 
 
 class CacheDiTRuntime:
@@ -54,13 +76,7 @@ class CacheDiTRuntime:
 
     def begin_request(self, stack: nn.Module, parameters: Mapping[str, Any], steps: int) -> None:
         if self._library is None:
-            if importlib.util.find_spec("cache_dit") is None:
-                raise ImportError("Cache-DiT was enabled; install the optional dependency cache-dit==1.5.1")
-            import cache_dit
-
-            if cache_dit.__version__ != "1.5.1":
-                raise RuntimeError(f"Cache-DiT requires version 1.5.1, found {cache_dit.__version__}")
-            self._library = cache_dit
+            self._library = load_cache_dit()
         library = self._library
         config = dict(parameters)
         if mask := config.pop("static_step_mask", ""):

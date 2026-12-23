@@ -38,11 +38,15 @@ struct VideoRequestPolicy {
 
 using DiTRequestValidator = const char* (*)(const DiTRequestParams&);
 
-struct DiTRequestPolicy {
+class DiTRequestPolicy final {
+ public:
   std::optional<int32_t> encoder_tp;
   DiTRequestValidator validator = nullptr;
   std::optional<int32_t> required_batch_size;
   std::optional<VideoRequestPolicy> video_request_policy;
+  int64_t image_cache_blocks = 0;
+
+  const char* validate(const DiTRequestParams& params) const;
 };
 
 DiTTensorSources prepare_encoder_input(DiTInputParams& inputs,
@@ -61,6 +65,7 @@ struct DiTModelPolicy {
   bool minimax_h3 = false;
   bool image_vae_options = false;
   bool wan_vae = false;
+  int64_t (*image_cache_blocks)(const Options&) = nullptr;
   DiTModelValidator validate = nullptr;
   DiTRequestValidator validate_request = nullptr;
 };

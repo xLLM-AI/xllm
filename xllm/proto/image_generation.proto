@@ -19,6 +19,7 @@ package xllm.proto;
 
 import "multimodal.proto";
 import "tensor.proto";
+import "cache_dit.proto";
 
 // Input parameters container
 message Input {
@@ -96,6 +97,9 @@ message Parameters {
 
   // Output type, either "base64" (default) or "binary".
   optional string output_type = 12;
+
+  optional bool enable_cache_dit = 13;
+  optional CacheDiTParams cache_dit_params = 14;
 }
 
 // Request structure for image generation tasks using FLUX models
