@@ -261,8 +261,9 @@ class FluxControlT2IPipeline(FluxT2IPipeline):
         generator: torch.Generator,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         generation = batch["generation_params"]
+        _, _, control_image, _ = batch["media_sources"][0]
         control = pipeline.prepare_image(
-            image=_image(batch["media_sources"][0][2]),
+            image=_image(control_image),
             width=generation["width"],
             height=generation["height"],
             batch_size=1,
