@@ -75,8 +75,9 @@ class ConcurrentBlockManagerImpl : public BlockManager {
   void cache_checkpoint(
       const Block& source,
       const std::shared_ptr<PrefixCacheProducer>& producer) override;
-  bool allocate_for_prefetch(Sequence* seq, size_t num_tokens) override;
-  void trim_prefetch_blocks(Sequence& seq, size_t max_hit_tokens) override;
+  std::vector<Block> allocate_prefetch_blocks(
+      size_t max_blocks,
+      const void* placement_hint = nullptr) override;
 
   size_t num_blocks_in_prefix_cache() const override;
   size_t evict_prefix_cache(size_t num_blocks) override;

@@ -17,8 +17,6 @@ limitations under the License.
 
 #include <utility>
 
-#include "core/framework/request/sequence.h"
-
 namespace xllm {
 
 ConcurrentBlockManagerImpl::ConcurrentBlockManagerImpl(
@@ -138,33 +136,15 @@ void ConcurrentBlockManagerImpl::cache_checkpoint(
   inner_->cache_checkpoint(source, producer);
 }
 
-bool ConcurrentBlockManagerImpl::allocate_for_prefetch(Sequence* seq,
-                                                       size_t num_tokens) {
+std::vector<Block> ConcurrentBlockManagerImpl::allocate_prefetch_blocks(
+    size_t max_blocks,
+    const void* placement_hint) {
   std::lock_guard<std::recursive_mutex> lock(mutex_);
-  const bool complete = inner_->allocate_for_prefetch(seq, num_tokens);
-  if (seq != nullptr) {
-    std::vector<Block>* blocks =
-        seq->host_kv_state().mutable_blocks(partition_id());
-    for (Block& block : *blocks) {
-      if (block.is_valid()) {
-        block.set_manager(this);
-      }
-    }
+  auto blocks = inner_->allocate_prefetch_blocks(max_blocks, placement_hint);
+  for (Block& block : blocks) {
+    block.set_manager(this);
   }
-  return complete;
-}
-
-void ConcurrentBlockManagerImpl::trim_prefetch_blocks(Sequence& seq,
-                                                      size_t max_hit_tokens) {
-  std::lock_guard<std::recursive_mutex> lock(mutex_);
-  inner_->trim_prefetch_blocks(seq, max_hit_tokens);
-  std::vector<Block>* blocks =
-      seq.host_kv_state().mutable_blocks(partition_id());
-  for (Block& block : *blocks) {
-    if (block.is_valid()) {
-      block.set_manager(this);
-    }
-  }
+  return blocks;
 }
 
 size_t ConcurrentBlockManagerImpl::evict_prefix_cache(size_t num_blocks) {

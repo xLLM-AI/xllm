@@ -19,8 +19,8 @@ limitations under the License.
 #include <algorithm>
 #include <iterator>
 
-#include "core/framework/request/sequence.h"
 #include "core/kv_cache/prefix/prefix_cache_factory.h"
+
 namespace xllm {
 
 BlockManagerImpl::BlockManagerImpl(const Options& options)
@@ -333,102 +333,6 @@ std::vector<Block> BlockManagerImpl::reserve_growth_blocks(
   }
   std::move(allocated.begin(), allocated.end(), std::back_inserter(blocks));
   return blocks;
-}
-
-bool BlockManagerImpl::allocate_for_prefetch(Sequence* seq, size_t num_tokens) {
-  if (seq == nullptr) {
-    return false;
-  }
-
-  KVCacheState& host_state = seq->host_kv_state();
-  const CachePartitionId& partition_id = this->partition_id();
-  const BlockType block_type = this->block_type();
-  host_state.bind_partition(
-      partition_id, legacy_cache_retention(block_type), block_type);
-  const uint32_t block_size = static_cast<uint32_t>(this->block_size());
-  const size_t target_blocks = num_tokens / block_size;
-  const size_t shared_blocks = host_state.shared_blocks_num(partition_id);
-  const size_t cached_blocks = host_state.num_cached_blocks(partition_id);
-  std::vector<Block> blocks = host_state.take_blocks(partition_id);
-  blocks.resize(target_blocks);
-
-  std::vector<size_t> missing;
-  missing.reserve(target_blocks);
-  for (size_t index = 0; index < target_blocks; ++index) {
-    if (!blocks[index].is_valid()) {
-      missing.emplace_back(index);
-    }
-  }
-
-  const Slice<XXH3Key> hashes =
-      seq->block_hashes(block_size, options_.num_lookahead_tokens());
-  CHECK_GE(hashes.size(), target_blocks);
-  const bool complete = allocate_missing_blocks(missing, hashes, blocks, seq);
-
-  if (!blocks.empty()) {
-    host_state.replace_composite_blocks(partition_id,
-                                        std::move(blocks),
-                                        std::min(shared_blocks, target_blocks),
-                                        std::min(cached_blocks, target_blocks));
-  }
-  return complete;
-}
-
-bool BlockManagerImpl::allocate_missing_blocks(
-    const std::vector<size_t>& missing,
-    const Slice<XXH3Key>& hashes,
-    std::vector<Block>& blocks,
-    const void* placement_hint) {
-  const size_t num_missing_blocks = missing.size();
-  const size_t allocatable = std::min(
-      num_missing_blocks, num_free_blocks() + num_blocks_in_prefix_cache());
-  std::vector<Block> allocated = allocate(allocatable, placement_hint);
-  if (allocated.empty() && allocatable > 0) {
-    allocated = allocate(std::min(num_missing_blocks, num_free_blocks()),
-                         placement_hint);
-  }
-  for (size_t index = 0; index < allocated.size(); ++index) {
-    const size_t block_index = missing[index];
-    allocated[index].set_hash_value(hashes[block_index].data);
-    blocks[block_index] = std::move(allocated[index]);
-  }
-  return allocated.size() == num_missing_blocks;
-}
-
-void BlockManagerImpl::trim_prefetch_blocks(Sequence& seq,
-                                            size_t max_hit_tokens) {
-  KVCacheState& host_state = seq.host_kv_state();
-  const CachePartitionId& partition_id = this->partition_id();
-  const BlockType block_type = this->block_type();
-  host_state.bind_partition(
-      partition_id, legacy_cache_retention(block_type), block_type);
-  const uint32_t block_size = static_cast<uint32_t>(this->block_size());
-  const size_t num_lookahead_tokens = options_.num_lookahead_tokens();
-  const size_t keep = std::min(max_hit_tokens / block_size,
-                               host_state.num_blocks(partition_id));
-  const size_t cached =
-      std::min(host_state.num_cached_blocks(partition_id), keep);
-  std::vector<Block> blocks = host_state.take_blocks(partition_id);
-  if (blocks.size() > keep) {
-    deallocate(Slice<Block>(blocks).slice(keep, blocks.size()));
-    blocks.resize(keep);
-  }
-
-  if (blocks.empty()) {
-    host_state.erase_blocks(partition_id);
-    return;
-  }
-
-  // Store prefetch owns newly materialized Host blocks until this point. Once
-  // the gate boundary is known, publish exactly the retained range and make
-  // both state cursors describe that published logical range.
-  cache(seq.hash_tokens(num_lookahead_tokens),
-        blocks,
-        cached,
-        seq.mm_data(),
-        seq.block_hashes(block_size, num_lookahead_tokens));
-  host_state.replace_composite_blocks(
-      partition_id, std::move(blocks), keep, keep);
 }
 
 }  // namespace xllm

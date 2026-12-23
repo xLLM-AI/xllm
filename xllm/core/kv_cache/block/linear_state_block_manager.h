@@ -24,8 +24,6 @@ limitations under the License.
 
 namespace xllm {
 
-class Sequence;
-
 // Live recurrent slots and cached checkpoints share the same physical pool.
 // The composite supplies checkpoint hashes and chooses when to publish them.
 class LinearStateBlockManager final : public BlockManagerImpl {
@@ -57,13 +55,6 @@ class LinearStateBlockManager final : public BlockManagerImpl {
       const Slice<XXH3Key>& block_hashes = {},
       const std::shared_ptr<PrefixCacheProducer>& producer = {}) override;
   using BlockManagerImpl::cache;
-};
-
-class HostLinearStateBlockManager final : public BlockManagerImpl {
- public:
-  explicit HostLinearStateBlockManager(BlockManager::Options options);
-
-  void trim_prefetch_blocks(Sequence& seq, size_t max_hit_tokens) override;
 };
 
 }  // namespace xllm

@@ -29,7 +29,6 @@ limitations under the License.
 #include "core/framework/request/sequence.h"
 #include "core/kv_cache/block/block_manager_impl.h"
 #include "core/kv_cache/block/concurrent_block_manager_impl.h"
-#include "core/kv_cache/block/linear_state_block_manager.h"
 #include "core/kv_cache/block/sliding_window_block_manager.h"
 #include "core/kv_cache/connector/prefill_restore_batch.h"
 #include "core/kv_cache/manager/kv_cache_manager_options.h"
@@ -174,9 +173,9 @@ HostKVConnector::HostKVConnector(
       std::unique_ptr<BlockManager> leaf;
       if (type == BlockType::SWA) {
         leaf = std::make_unique<SlidingWindowBlockManager>(host_options);
-      } else if (type == BlockType::LINEAR) {
-        leaf = std::make_unique<HostLinearStateBlockManager>(host_options);
       } else {
+        // Host recurrent pages use the resolved checkpoint stride and index,
+        // without the device leaf's live-slot allocation policy.
         leaf = std::make_unique<BlockManagerImpl>(host_options);
       }
       if (host_options.enable_disagg_pd() ||
