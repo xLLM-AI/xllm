@@ -25,7 +25,7 @@ limitations under the License. -->
 
 ## 新闻
 <!-- only keep the latest 3 news, others should be folded -->
-- 2026-12-23: 🎉  我们 day-0 支持了[GLM-5.4](https://modelscope.cn/models/ZhipuAI/GLM-5.4)模型的推理服务，部署请参考[部署文档](examples/run_glm_54.sh)。
+- 2026-12-23: 🎉 xLLM 首日支持 [GLM-5.4](https://modelscope.cn/models/ZhipuAI/GLM-5.4) 推理服务，详见[昇腾 A5 部署指南](https://docs.xllm-ai.com/zh/cookbook/autoregressive_models/glm/glm_5_4/)。
 - 2026-08-27: 🎉  我们 day-0 支持了[GLM-5.3-Flash](https://modelscope.cn/models/ZhipuAI/GLM-5.3-Flash)模型的推理服务，部署请参考[部署文档](https://github.com/xLLM-AI/xllm/blob/preview/glm-5.3-flash/testspace/run_glm_53_flash.sh)。
 - 2026-07-06: 🎉 xLLM 正式捐赠给开放原子开源基金会！
 
