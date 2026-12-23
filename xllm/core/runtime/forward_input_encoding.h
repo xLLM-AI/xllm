@@ -22,28 +22,16 @@ limitations under the License.
 #include "worker.pb.h"
 
 namespace xllm {
+class ForwardInput;
 
 // One immutable input per DP group and engine step. Encoding is lazy so a
 // successful SHM dispatch does not allocate or pack a BRPC payload. The input's
 // borrowed tensor storage must remain immutable until every RPC completes.
 class ForwardInputEncoding final {
  public:
-  template <typename Input>
-  bool encode(const Input& input,
+  bool encode(const ForwardInput& input,
               proto::PackedForwardInput* metadata,
-              butil::IOBuf& attachment) {
-    std::call_once(once_, [&] {
-      valid_ = input.to_packed_attachment(&metadata_, attachment_);
-    });
-    if (!valid_) {
-      return false;
-    }
-    *metadata = metadata_;
-    // IOBuf copies retain blocks, including the tensor owners, without copying
-    // payload bytes. Each RPC can release its attachment independently.
-    attachment.append(attachment_);
-    return true;
-  }
+              butil::IOBuf& attachment);
 
  private:
   std::once_flag once_;

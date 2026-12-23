@@ -114,15 +114,10 @@ TEST_F(DiTTransportTest, SharedEncoderRpcKeepsSharedMemoryForGeneration) {
   DiTWorkerTransport execution(control, options);
   ASSERT_NE(control.input_shared_memory(), nullptr);
   ASSERT_NE(control.output_shared_memory(), nullptr);
-  bool created = false;
   xllm::SharedMemoryTransport reader(control.input_shared_memory()->name(),
-                                     options.input_shm_size(),
-                                     created,
-                                     xllm::ForwardType::RAW_INPUT);
+                                     options.input_shm_size());
   xllm::SharedMemoryTransport writer(control.output_shared_memory()->name(),
-                                     options.output_shm_size(),
-                                     created,
-                                     xllm::ForwardType::RAW_OUTPUT);
+                                     options.output_shm_size());
 
   // Encoder requests target a subset of the ranks. They must leave the
   // broadcast buffer untouched and available to the next denoising request.
@@ -168,11 +163,8 @@ TEST_F(DiTTransportTest, GenerationReportsOnlyTheFailedTransport) {
   xllm::WorkerTransport driver(
       address_, /*rank=*/0, /*dp_local_tp_size=*/2, options);
   ASSERT_NE(driver.output_shared_memory(), nullptr);
-  bool created = false;
   xllm::SharedMemoryTransport writer(driver.output_shared_memory()->name(),
-                                     options.output_shm_size(),
-                                     created,
-                                     xllm::ForwardType::RAW_OUTPUT);
+                                     options.output_shm_size());
   xllm::runtime::Options rpc_options;
   rpc_options.enable_shm(false).master_node_addr(address_);
   xllm::WorkerTransport follower(

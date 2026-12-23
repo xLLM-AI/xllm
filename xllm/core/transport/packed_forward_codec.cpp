@@ -13,24 +13,21 @@ limitations under the License.
 
 #include "core/transport/packed_forward_codec.h"
 
+#include <absl/base/optimization.h>
 #include <butil/iobuf.h>
 #include <glog/logging.h>
 
-#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <limits>
 #include <mutex>
-#include <numeric>
 #include <optional>
 #include <shared_mutex>
-#include <stdexcept>
-#include <type_traits>
+#include <string_view>
+#include <variant>
 
 #include "core/framework/config/execution_config.h"
-#include "core/framework/config/model_config.h"
 #include "core/framework/model/seq_lens.h"
-#include "core/transport/packed_codec.h"
 #if defined(USE_MUSA)
 #include "layers/common/attention_metadata.h"
 #endif
@@ -49,75 +46,59 @@ limitations under the License.
 #include "platform/cuda/device_capture_lock.h"
 #endif
 #include "core/common/types.h"
-#include "core/util/net.h"
+#include "core/runtime/forward_input_encoding.h"
+#include "core/transport/packed_codec.h"
+#include "core/transport/token_output_validation.h"
 #include "core/util/tensor_helper.h"
 #include "util/utils.h"
 #include "worker.pb.h"
 
-#if defined(__GNUC__)
-static inline bool(likely)(bool x) { return __builtin_expect((x), true); }
-static inline bool(unlikely)(bool x) { return __builtin_expect((x), false); }
-#else
-static inline bool(likely)(bool x) { return x; }
-static inline bool(unlikely)(bool x) { return x; }
-#endif
-
 namespace xllm {
 
 namespace {
-
 using packed::get_aligned_tensor_arena_bytes;
-using packed::get_vector_tensor_size;
 using packed::kMinBorrowedTensorBytes;
 using packed::kPackedInputHeaderBytes;
-using packed::kTensorArenaAlignment;
 using packed::PackedInputDomain;
 using packed::RawInputLayoutHeader;
-using packed::RawInputSectionCursor;
-using packed::RawInputSerializeContext;
-using packed::valid_dense_output_tensor;
-using packed::write_data;
-using packed::write_string;
-using packed::write_tensor;
-using packed::write_vector_tensor;
 
-template <typename T>
-constexpr size_t type_size = sizeof(T);
+bool supports_packed_tensor_dtype(torch::ScalarType dtype) {
+  return torch::isIntegralType(dtype, /*includeBool=*/true) ||
+         torch::isFloatingType(dtype) || torch::isComplexType(dtype);
+}
 
 constexpr uint16_t kTokenInputSchemaVersion = 24;
 
-PackedInputDomain packed_input_domain(const ForwardInput& input) {
-  return input.uses_vlm_transport() ? PackedInputDomain::VLM
-                                    : PackedInputDomain::LLM;
+std::string_view read_shm_input_payload(const char* data, size_t capacity) {
+  constexpr size_t kPrefixSize = sizeof(uint64_t);
+  if (capacity < kPrefixSize) {
+    return {};
+  }
+  uint64_t payload_size;
+  std::memcpy(&payload_size, data, kPrefixSize);
+  if (payload_size > capacity - kPrefixSize) {
+    return {};
+  }
+  return {data + kPrefixSize, static_cast<size_t>(payload_size)};
 }
 
-bool read_token_input_layout(const char* payload,
-                             uint64_t payload_size,
-                             RawInputLayoutHeader& layout) {
-  return read_input_layout(payload, payload_size, layout) &&
+bool read_token_layout(const char* payload,
+                       uint64_t payload_size,
+                       RawInputLayoutHeader& layout) {
+  return packed::read_input_layout(payload, payload_size, layout) &&
          layout.schema_version == kTokenInputSchemaVersion &&
          (layout.domain == PackedInputDomain::LLM ||
           layout.domain == PackedInputDomain::VLM);
 }
 
-inline size_t get_string_size(const std::string& str) {
-  return type_size<uint64_t> + str.size();
-}
-
-void normalize_linear_state_ids(std::vector<int32_t>& linear_state_ids,
-                                int32_t num_sequences) {
-  if (num_sequences <= 0) {
-    linear_state_ids.clear();
-    return;
-  }
-  if (linear_state_ids.empty()) {
-    linear_state_ids.assign(num_sequences, -1);
-    return;
-  }
-  CHECK_EQ(linear_state_ids.size(), static_cast<size_t>(num_sequences))
-      << "linear_state_ids size (" << linear_state_ids.size()
-      << ") must match num_sequences (" << num_sequences << ")";
-}
+using packed::RawInputSectionCursor;
+using packed::RawInputSerializeContext;
+using packed::write_bytes;
+using packed::write_data;
+using packed::write_string;
+using packed::write_string_vector;
+using packed::write_tensor;
+using packed::write_vector_tensor;
 
 inline void write_string(char*& buffer, const std::string& str) {
   const uint64_t len = str.size();
@@ -129,25 +110,11 @@ inline void write_string(char*& buffer, const std::string& str) {
 }
 
 template <typename T>
-inline void write_vector(char*& buffer, const std::vector<T>& vec) {
-  const uint64_t size = vec.size();
-  write_data(buffer, size);
-  if (size > 0) {
-    const size_t bytes = size * type_size<T>;
-    std::memcpy(buffer, vec.data(), bytes);
-    buffer += bytes;
-  }
-}
-
-template <typename T>
 inline void write_vector(RawInputSectionCursor& cursor,
                          const std::vector<T>& vec) {
-  const uint64_t size = vec.size();
-  write_data(cursor, size);
-  if (size > 0) {
-    const uint64_t bytes = size * type_size<T>;
-    write_bytes(cursor, vec.data(), bytes);
-  }
+  static_assert(std::is_trivially_copyable_v<T>);
+  write_data(cursor, static_cast<uint64_t>(vec.size()));
+  write_bytes(cursor, vec.data(), vec.size() * sizeof(T));
 }
 
 void write_json_object_state_snapshots(
@@ -162,172 +129,54 @@ void write_json_object_state_snapshots(
 }
 
 template <typename T>
-void write_vector_to_tensor(char*& buffer, const std::vector<T>& vec) {
-  // write ndim
-  uint64_t ndim = 1;
-  write_data(buffer, ndim);
-  // write shape
-  write_data(buffer, vec.size());
-  // write dtype
-  const int8_t tensor_dtype = static_cast<int8_t>(get_scalar_type<T>());
-  write_data(buffer, tensor_dtype);
-  // write data_bytes
-  const uint64_t data_bytes = vec.size() * type_size<T>;
-  write_data(buffer, data_bytes);
-  // write vec data
-  if (data_bytes > 0) {
-    std::memcpy(buffer, vec.data(), data_bytes);
-    buffer += data_bytes;
-  }
-}
-
-template <typename T>
 void write_vector_to_tensor(RawInputSerializeContext& context,
                             const std::vector<T>& vec) {
-  uint64_t ndim = 1;
-  write_data(context.descriptor, ndim);
+  static_assert(std::is_trivially_copyable_v<T>);
+  write_data(context.descriptor, uint64_t{1});
   write_data(context.descriptor, vec.size());
 
   const int8_t tensor_dtype = static_cast<int8_t>(get_scalar_type<T>());
   write_data(context.descriptor, tensor_dtype);
 
-  const uint64_t data_bytes = vec.size() * type_size<T>;
+  const uint64_t data_bytes = vec.size() * sizeof(T);
   write_data(context.descriptor, data_bytes);
   write_bytes(context.tensor_arena, vec.data(), data_bytes);
-  const uint64_t aligned_bytes = get_aligned_tensor_arena_bytes(data_bytes);
-  write_padding(context.tensor_arena, aligned_bytes - data_bytes);
+  packed::write_padding(
+      context.tensor_arena,
+      get_aligned_tensor_arena_bytes(data_bytes) - data_bytes);
 }
 
-inline void write_instance_info(char*& buffer, const InstanceInfo& info) {
-  write_string(buffer, info.name);
-  write_string(buffer, info.rpc_address);
-  write_string(buffer, info.type);
-
-  write_vector(buffer, info.cluster_ids);
-
-  write_data(buffer, (uint64_t)info.addrs.size());
-  for (const auto& addr : info.addrs) {
-    write_string(buffer, addr);
-  }
-
-  write_data(buffer, info.dp_size);
-  write_data(buffer, info.kv_split_size);
-
-  const uint64_t prof_size = info.ttft_profiling_data.size();
-  write_data(buffer, prof_size);
-  if (prof_size > 0) {
-    std::memcpy(buffer,
-                info.ttft_profiling_data.data(),
-                prof_size * sizeof(std::pair<int32_t, int64_t>));
-    buffer += prof_size * sizeof(std::pair<int32_t, int64_t>);
-  }
-}
-
-inline void write_instance_info(RawInputSerializeContext& context,
-                                const InstanceInfo& info) {
-  write_string(context.descriptor, info.name);
-  write_string(context.descriptor, info.rpc_address);
-  write_string(context.descriptor, info.type);
-
-  write_vector(context.descriptor, info.cluster_ids);
-
-  write_data(context.descriptor, static_cast<uint64_t>(info.addrs.size()));
-  for (const auto& addr : info.addrs) {
-    write_string(context.descriptor, addr);
-  }
-
-  write_data(context.descriptor, info.dp_size);
-  write_data(context.descriptor, info.kv_split_size);
-
-  const uint64_t prof_size = info.ttft_profiling_data.size();
-  write_data(context.descriptor, prof_size);
-  if (prof_size > 0) {
-    write_bytes(context.descriptor,
-                info.ttft_profiling_data.data(),
-                prof_size * sizeof(std::pair<int32_t, int64_t>));
-  }
-}
-
-inline void write_virtual_kv_cache_layer_global_offsets(
-    char*& buffer,
-    const std::vector<VirtualKVCacheLayerGlobalOffsets>& offsets) {
-  write_data(buffer, (uint64_t)offsets.size());
-  for (const auto& layer : offsets) {
-    write_vector(buffer, layer.k_offsets);
-    write_vector(buffer, layer.v_offsets);
-    write_vector(buffer, layer.index_offsets);
-  }
-}
-
-inline void write_kv_transfer_mappings(
-    char*& buffer,
-    const std::vector<KVTransferMapping>& mappings) {
-  write_data(buffer, static_cast<uint64_t>(mappings.size()));
-  for (const KVTransferMapping& mapping : mappings) {
-    write_data(buffer, mapping.group_id);
-    write_vector(buffer, mapping.local_ids);
-    write_vector(buffer, mapping.remote_ids);
-  }
-}
-
-inline void write_kv_transfer_mappings(
-    RawInputSerializeContext& context,
-    const std::vector<KVTransferMapping>& mappings) {
-  write_data(context.descriptor, static_cast<uint64_t>(mappings.size()));
-  for (const KVTransferMapping& mapping : mappings) {
-    write_data(context.descriptor, mapping.group_id);
-    write_vector(context.descriptor, mapping.local_ids);
-    write_vector(context.descriptor, mapping.remote_ids);
-  }
-}
-
-inline void write_virtual_kv_cache_layer_global_offsets(
-    RawInputSerializeContext& context,
-    const std::vector<VirtualKVCacheLayerGlobalOffsets>& offsets) {
-  write_data(context.descriptor, static_cast<uint64_t>(offsets.size()));
-  for (const auto& layer : offsets) {
-    write_vector(context.descriptor, layer.k_offsets);
-    write_vector(context.descriptor, layer.v_offsets);
-    write_vector(context.descriptor, layer.index_offsets);
-  }
-}
-
-inline void write_transfer_kv_info(char*& buffer, const TransferKVInfo& info) {
-  write_string(buffer, info.request_id);
-  write_data(buffer, info.rank_local_mapping);
-  write_data(buffer, info.dp_rank);
-  write_instance_info(buffer, info.remote_instance_info);
-  write_virtual_kv_cache_layer_global_offsets(
-      buffer, info.dst_virtual_kv_cache_layer_global_offsets);
-  write_kv_transfer_mappings(buffer, info.mappings);
-}
-
-inline void write_transfer_kv_info(RawInputSerializeContext& context,
+inline void write_transfer_kv_info(RawInputSectionCursor& cursor,
                                    const TransferKVInfo& info) {
-  write_string(context.descriptor, info.request_id);
-  write_data(context.descriptor, info.rank_local_mapping);
-  write_data(context.descriptor, info.dp_rank);
-  write_instance_info(context, info.remote_instance_info);
-  write_virtual_kv_cache_layer_global_offsets(
-      context, info.dst_virtual_kv_cache_layer_global_offsets);
-  write_kv_transfer_mappings(context, info.mappings);
-}
-
-inline void write_eplb_info(char*& buffer, const EplbInfo& info) {
-  write_data(buffer, info.prepare_layer_id);
-  write_data(buffer, info.prepare_token);
-  write_vector(buffer, info.expert_ids);
-  write_data(buffer, info.update_layer_id);
-  write_data(buffer, info.activation_token);
-}
-
-inline void write_eplb_info(RawInputSerializeContext& context,
-                            const EplbInfo& info) {
-  write_data(context.descriptor, info.prepare_layer_id);
-  write_data(context.descriptor, info.prepare_token);
-  write_vector(context.descriptor, info.expert_ids);
-  write_data(context.descriptor, info.update_layer_id);
-  write_data(context.descriptor, info.activation_token);
+  write_string(cursor, info.request_id);
+  write_data(cursor, info.rank_local_mapping);
+  write_data(cursor, info.dp_rank);
+  const auto& remote = info.remote_instance_info;
+  write_string(cursor, remote.name);
+  write_string(cursor, remote.rpc_address);
+  write_string(cursor, remote.type);
+  write_vector(cursor, remote.cluster_ids);
+  write_string_vector(cursor, remote.addrs);
+  write_data(cursor, remote.dp_size);
+  write_data(cursor, remote.kv_split_size);
+  write_data(cursor, static_cast<uint64_t>(remote.ttft_profiling_data.size()));
+  for (const auto& [stage, timestamp] : remote.ttft_profiling_data) {
+    write_data(cursor, stage);
+    write_data(cursor, timestamp);
+  }
+  const auto& offsets = info.dst_virtual_kv_cache_layer_global_offsets;
+  write_data(cursor, static_cast<uint64_t>(offsets.size()));
+  for (const auto& layer : offsets) {
+    write_vector(cursor, layer.k_offsets);
+    write_vector(cursor, layer.v_offsets);
+    write_vector(cursor, layer.index_offsets);
+  }
+  write_data(cursor, static_cast<uint64_t>(info.mappings.size()));
+  for (const auto& mapping : info.mappings) {
+    write_data(cursor, mapping.group_id);
+    write_vector(cursor, mapping.local_ids);
+    write_vector(cursor, mapping.remote_ids);
+  }
 }
 
 inline void write_vector_tensor(RawInputSerializeContext& context,
@@ -339,135 +188,17 @@ inline void write_vector_tensor(RawInputSerializeContext& context,
   }
 }
 
-inline void write_mm_dict(char*& buffer, const MMDict& mm_dict) {
-  // size
-  size_t size = mm_dict.size();
-  write_data(buffer, (size_t)size);
-  // tensor num
-  int32_t tensor_num = 1;
-  for (auto& [mm_key, mm_value] : mm_dict) {
-    write_string(buffer, mm_key);
-    if (std::holds_alternative<torch::Tensor>(mm_value)) {
-      tensor_num = 1;
-      write_data(buffer, tensor_num);
-      auto& tensor = std::get<torch::Tensor>(mm_value);
-      write_tensor(buffer, tensor);
-    } else if (std::holds_alternative<std::vector<torch::Tensor>>(mm_value)) {
-      auto& tensor_vec = std::get<std::vector<torch::Tensor>>(mm_value);
-      tensor_num = tensor_vec.size();
-      write_data(buffer, tensor_num);
-      for (const auto& tensor : tensor_vec) {
-        write_tensor(buffer, tensor);
-      }
-    }
-  }
-}
-
 inline void write_mm_dict(RawInputSerializeContext& context,
                           const MMDict& mm_dict) {
-  size_t size = mm_dict.size();
-  write_data(context.descriptor, size);
-  int32_t tensor_num = 1;
-  for (auto& [mm_key, mm_value] : mm_dict) {
-    write_string(context.descriptor, mm_key);
-    if (std::holds_alternative<torch::Tensor>(mm_value)) {
-      tensor_num = 1;
-      write_data(context.descriptor, tensor_num);
-      write_tensor(context, std::get<torch::Tensor>(mm_value));
-    } else if (std::holds_alternative<std::vector<torch::Tensor>>(mm_value)) {
-      auto& tensor_vec = std::get<std::vector<torch::Tensor>>(mm_value);
-      tensor_num = tensor_vec.size();
-      write_data(context.descriptor, tensor_num);
-      for (const auto& tensor : tensor_vec) {
-        write_tensor(context, tensor);
-      }
+  write_data(context.descriptor, mm_dict.size());
+  for (const auto& [key, value] : mm_dict) {
+    write_string(context.descriptor, key);
+    if (const auto* tensor = std::get_if<torch::Tensor>(&value)) {
+      write_data(context.descriptor, int32_t{1});
+      write_tensor(context, *tensor);
+    } else {
+      write_vector_tensor(context, std::get<std::vector<torch::Tensor>>(value));
     }
-  }
-}
-
-inline void write_mm_item(char*& buffer, const MMDataItem& item) {
-  write_data(buffer, item.type());
-  write_mm_dict(buffer, item.data());
-
-  const auto& state = item.state();
-  write_data(buffer, state.seq_index());
-  // write token_pos
-  write_data(buffer, state.token_pos().offset);
-  write_data(buffer, state.token_pos().length);
-  write_data(buffer, state.mm_token_num());
-
-  // write mm_token_mask
-  write_tensor(buffer, state.mm_token_mask());
-
-  // write schedule_data
-  memcpy(buffer, state.schedule_data().key.data, XXH3_128BITS_HASH_VALUE_LEN);
-  buffer += XXH3_128BITS_HASH_VALUE_LEN;
-  write_data(buffer, state.schedule_data().start_pos);
-  write_data(buffer, state.schedule_data().end_pos);
-}
-
-inline void write_mm_item(RawInputSerializeContext& context,
-                          const MMDataItem& item) {
-  write_data(context.descriptor, item.type());
-  write_mm_dict(context, item.data());
-
-  const auto& state = item.state();
-  write_data(context.descriptor, state.seq_index());
-  write_data(context.descriptor, state.token_pos().offset);
-  write_data(context.descriptor, state.token_pos().length);
-  write_data(context.descriptor, state.mm_token_num());
-  write_tensor(context, state.mm_token_mask());
-  write_bytes(context.descriptor,
-              state.schedule_data().key.data,
-              XXH3_128BITS_HASH_VALUE_LEN);
-  write_data(context.descriptor, state.schedule_data().start_pos);
-  write_data(context.descriptor, state.schedule_data().end_pos);
-}
-
-inline void write_mm_data_items(char*& buffer, const MMData& mm_data) {
-  const auto& mm_items = mm_data.items<MMItemVec>();
-  write_data(buffer, mm_data.type());
-  write_data(buffer, mm_items.size());
-  for (const auto& mm_item : mm_items) {
-    write_mm_item(buffer, mm_item);
-  }
-}
-
-inline void write_mm_data_items(RawInputSerializeContext& context,
-                                const MMData& mm_data) {
-  const auto& mm_items = mm_data.items<MMItemVec>();
-  write_data(context.descriptor, mm_data.type());
-  write_data(context.descriptor, mm_items.size());
-  for (const auto& mm_item : mm_items) {
-    write_mm_item(context, mm_item);
-  }
-}
-
-inline void write_mm_data_dict(char*& buffer, const MMData& mm_data) {
-  const auto& mm_dict = mm_data.items<MMDict>();
-  write_data(buffer, mm_data.type());
-  write_mm_dict(buffer, mm_dict);
-}
-
-inline void write_mm_data_dict(RawInputSerializeContext& context,
-                               const MMData& mm_data) {
-  write_data(context.descriptor, mm_data.type());
-  write_mm_dict(context, mm_data.items<MMDict>());
-}
-
-inline void write_mm_batch_data(char*& buffer, const MMBatchData& mm_data) {
-  const auto& vec = mm_data.mm_data_vec();
-  write_data(buffer, vec.size());
-
-  uint8_t is_mm_item =
-      vec.size() ? static_cast<uint8_t>(vec[0].hold<MMItemVec>()) : 1;
-  write_data(buffer, is_mm_item);
-  std::function<void(char*&, const MMData&)> write_mm_data =
-      is_mm_item
-          ? static_cast<void (*)(char*&, const MMData&)>(&write_mm_data_items)
-          : static_cast<void (*)(char*&, const MMData&)>(&write_mm_data_dict);
-  for (const auto& mm_data : vec) {
-    write_mm_data(buffer, mm_data);
   }
 }
 
@@ -475,24 +206,32 @@ inline void write_mm_batch_data(RawInputSerializeContext& context,
                                 const MMBatchData& mm_data) {
   const auto& vec = mm_data.mm_data_vec();
   write_data(context.descriptor, vec.size());
-
-  uint8_t is_mm_item =
-      vec.empty() ? 1 : static_cast<uint8_t>(vec[0].hold<MMItemVec>());
+  const uint8_t is_mm_item = vec.empty() || vec.front().hold<MMItemVec>();
   write_data(context.descriptor, is_mm_item);
-  std::function<void(RawInputSerializeContext&, const MMData&)> write_mm_data =
-      is_mm_item
-          ? static_cast<void (*)(RawInputSerializeContext&, const MMData&)>(
-                &write_mm_data_items)
-          : static_cast<void (*)(RawInputSerializeContext&, const MMData&)>(
-                &write_mm_data_dict);
-  for (const auto& current_mm_data : vec) {
-    write_mm_data(context, current_mm_data);
-  }
-}
+  for (const auto& data : vec) {
+    write_data(context.descriptor, data.type());
+    if (!is_mm_item) {
+      write_mm_dict(context, data.items<MMDict>());
+      continue;
+    }
+    const auto& items = data.items<MMItemVec>();
+    write_data(context.descriptor, items.size());
+    for (const auto& item : items) {
+      write_data(context.descriptor, item.type());
+      write_mm_dict(context, item.data());
 
-inline void safe_advance_buffer(const char*& buffer, size_t offset) {
-  if (buffer != nullptr) {
-    buffer += offset;
+      const auto& state = item.state();
+      write_data(context.descriptor, state.seq_index());
+      write_data(context.descriptor, state.token_pos().offset);
+      write_data(context.descriptor, state.token_pos().length);
+      write_data(context.descriptor, state.mm_token_num());
+      write_tensor(context, state.mm_token_mask());
+      write_bytes(context.descriptor,
+                  state.schedule_data().key.data,
+                  XXH3_128BITS_HASH_VALUE_LEN);
+      write_data(context.descriptor, state.schedule_data().start_pos);
+      write_data(context.descriptor, state.schedule_data().end_pos);
+    }
   }
 }
 
@@ -504,6 +243,7 @@ struct TensorMeta final {
 
 struct DeviceBufferSession final {
   torch::Tensor owner_buffer;
+  Stream* stream_ = nullptr;
   const char* device_cursor = nullptr;
 #if defined(USE_NPU)
   std::optional<std::unique_lock<std::mutex>> capture_lock_guard;
@@ -518,62 +258,17 @@ struct ReadContext final {
   DeviceBufferSession* device_session = nullptr;
 };
 
-inline bool has_device_buffer(const ReadContext& context) {
-  return context.device_session != nullptr &&
-         context.device_session->device_cursor != nullptr;
-}
-
 inline void advance_tensor_cursors(ReadContext& context, size_t offset) {
   context.tensor_cursor += offset;
-  if (has_device_buffer(context)) {
+  if (context.device_session) {
     context.device_session->device_cursor += offset;
   }
 }
 
 template <typename T>
-inline void read_data(const char*& buffer, T& data) {
-  std::memcpy(&data, buffer, sizeof(data));
-  buffer += type_size<T>;
-}
-
-template <typename T>
 inline void read_data(ReadContext& context, T& data) {
   std::memcpy(&data, context.descriptor_cursor, sizeof(data));
-  context.descriptor_cursor += type_size<T>;
-}
-
-template <typename T>
-inline void read_data(const char*& buffer,
-                      T& data,
-                      const char*& device_buffer) {
-  std::memcpy(&data, buffer, sizeof(data));
-  buffer += type_size<T>;
-  safe_advance_buffer(device_buffer, type_size<T>);
-}
-
-inline void read_string(const char*& buffer, std::string& str) {
-  uint64_t len;
-  read_data(buffer, len);
-  if (len > 0) {
-    str.assign(buffer, len);
-    buffer += len;
-  } else {
-    str.clear();
-  }
-}
-
-inline void read_string(const char*& buffer,
-                        std::string& str,
-                        const char*& device_buffer) {
-  uint64_t len;
-  read_data(buffer, len, device_buffer);
-  if (len > 0) {
-    str.assign(buffer, len);
-    buffer += len;
-    safe_advance_buffer(device_buffer, len);
-  } else {
-    str.clear();
-  }
+  context.descriptor_cursor += sizeof(T);
 }
 
 inline void read_string(ReadContext& context, std::string& str) {
@@ -587,24 +282,15 @@ inline void read_string(ReadContext& context, std::string& str) {
   }
 }
 
-inline void read_string_vector(const char*& buffer,
-                               std::vector<std::string>& vec) {
+template <typename T>
+inline void read_vector(ReadContext& context, std::vector<T>& vec) {
   uint64_t size;
-  read_data(buffer, size);
+  read_data(context, size);
   vec.resize(size);
-  for (uint64_t i = 0; i < size; ++i) {
-    read_string(buffer, vec[i]);
-  }
-}
-
-inline void read_string_vector(const char*& buffer,
-                               std::vector<std::string>& vec,
-                               const char*& device_buffer) {
-  uint64_t size;
-  read_data(buffer, size, device_buffer);
-  vec.resize(size);
-  for (uint64_t i = 0; i < size; ++i) {
-    read_string(buffer, vec[i], device_buffer);
+  if (size > 0) {
+    const size_t bytes = size * sizeof(T);
+    std::memcpy(vec.data(), context.descriptor_cursor, bytes);
+    context.descriptor_cursor += bytes;
   }
 }
 
@@ -618,50 +304,11 @@ inline void read_string_vector(ReadContext& context,
   }
 }
 
-inline void read_tensor(const char*& buffer, torch::Tensor& tensor) {
-  // read ndim
-  uint64_t ndim;
-  read_data(buffer, ndim);
-  if (ndim == 0) {
-    return;
-  }
-  // read shape
-  std::vector<int64_t> shape(ndim);
-  for (size_t i = 0; i < ndim; ++i) {
-    int64_t dim_size;
-    read_data(buffer, dim_size);
-    shape[i] = static_cast<int64_t>(dim_size);
-  }
-  // read dtype
-  int8_t tensor_dtype;
-  read_data(buffer, tensor_dtype);
-  auto dtype = static_cast<torch::ScalarType>(tensor_dtype);
-  // read data_bytes
-  uint64_t data_bytes;
-  read_data(buffer, data_bytes);
-
-  tensor = torch::from_blob(const_cast<void*>(static_cast<const void*>(buffer)),
-                            shape,
-                            torch::TensorOptions()
-                                .dtype(dtype)
-                                .device(torch::kCPU)
-                                .pinned_memory(true));
-  buffer += data_bytes;
-}
-
 inline TensorMeta read_tensor_meta(ReadContext& context) {
   TensorMeta meta;
-  uint64_t ndim;
-  read_data(context, ndim);
-  if (ndim == 0) {
+  read_vector(context, meta.shape);
+  if (meta.shape.empty()) {
     return meta;
-  }
-
-  meta.shape.resize(ndim);
-  for (size_t i = 0; i < ndim; ++i) {
-    int64_t dim_size;
-    read_data(context, dim_size);
-    meta.shape[i] = static_cast<int64_t>(dim_size);
   }
 
   int8_t tensor_dtype;
@@ -673,22 +320,18 @@ inline TensorMeta read_tensor_meta(ReadContext& context) {
 
 inline torch::Tensor materialize_tensor_from_current_cursor(
     const TensorMeta& meta,
-    DeviceBufferSession& session,
-    Stream* stream) {
+    const DeviceBufferSession& session) {
   if (meta.data_bytes == 0) {
-    torch::Device device = session.owner_buffer.defined()
-                               ? session.owner_buffer.device()
-                               : torch::Device(torch::kCPU);
-    return torch::empty(
-        meta.shape, torch::TensorOptions().dtype(meta.dtype).device(device));
+    return torch::empty(meta.shape,
+                        session.owner_buffer.options().dtype(meta.dtype));
   }
   const char* device_buffer = session.device_cursor;
 #if defined(USE_NPU)
   return get_tensor_from_blob(meta.shape, meta.dtype, device_buffer);
 #elif defined(USE_CUDA) || defined(USE_MUSA)
-  if (session.owner_buffer.defined() &&
-      reinterpret_cast<std::uintptr_t>(device_buffer) % kTensorArenaAlignment ==
-          0) {
+  if (reinterpret_cast<std::uintptr_t>(device_buffer) %
+          packed::kTensorArenaAlignment ==
+      0) {
     return get_tensor_from_blob(
         meta.shape, meta.dtype, device_buffer, session.owner_buffer);
   }
@@ -703,12 +346,12 @@ inline torch::Tensor materialize_tensor_from_current_cursor(
   auto tensor = torch::empty(meta.shape, options);
 #if defined(USE_MUSA)
   musaError_t err;
-  if (stream != nullptr) {
+  if (session.stream_) {
     err = musaMemcpyAsync(tensor.data_ptr(),
                           device_buffer,
                           meta.data_bytes,
                           musaMemcpyDeviceToDevice,
-                          stream->get_stream()->stream());
+                          session.stream_->get_stream()->stream());
   } else {
     err = musaMemcpy(tensor.data_ptr(),
                      device_buffer,
@@ -719,12 +362,12 @@ inline torch::Tensor materialize_tensor_from_current_cursor(
       << "MUSA device buffer copy failed: " << musaGetErrorString(err);
 #else
   cudaError_t err;
-  if (stream != nullptr) {
+  if (session.stream_) {
     err = cudaMemcpyAsync(tensor.data_ptr(),
                           device_buffer,
                           meta.data_bytes,
                           cudaMemcpyDeviceToDevice,
-                          stream->get_stream()->stream());
+                          session.stream_->get_stream()->stream());
   } else {
     err = cudaMemcpy(tensor.data_ptr(),
                      device_buffer,
@@ -736,36 +379,36 @@ inline torch::Tensor materialize_tensor_from_current_cursor(
 #endif
   return tensor;
 #elif defined(USE_MLU)
-  if (session.owner_buffer.defined()) {
-    return get_tensor_from_blob(
-        meta.shape, meta.dtype, device_buffer, session.owner_buffer);
-  }
-  return get_tensor_from_blob(meta.shape, meta.dtype, device_buffer);
+  return get_tensor_from_blob(
+      meta.shape, meta.dtype, device_buffer, session.owner_buffer);
 #else
   LOG(FATAL) << "Unsupported device buffer backend";
 #endif
 }
 
+inline torch::Tensor host_tensor_view(const ReadContext& context,
+                                      const TensorMeta& meta) {
+  return torch::from_blob(const_cast<char*>(context.tensor_cursor),
+                          meta.shape,
+                          torch::TensorOptions()
+                              .dtype(meta.dtype)
+                              .device(/*device=*/torch::kCPU)
+                              .pinned_memory(/*pinned_memory=*/true));
+}
+
 inline void read_tensor(ReadContext& context,
                         torch::Tensor& tensor,
-                        Stream* stream = nullptr,
                         bool force_host_materialize = false) {
   const TensorMeta meta = read_tensor_meta(context);
   if (meta.shape.empty()) {
     return;
   }
 
-  if (!force_host_materialize && has_device_buffer(context)) {
-    tensor = materialize_tensor_from_current_cursor(
-        meta, *context.device_session, stream);
+  if (!force_host_materialize && context.device_session) {
+    tensor =
+        materialize_tensor_from_current_cursor(meta, *context.device_session);
   } else {
-    tensor = torch::from_blob(
-        const_cast<void*>(static_cast<const void*>(context.tensor_cursor)),
-        meta.shape,
-        torch::TensorOptions()
-            .dtype(meta.dtype)
-            .device(torch::kCPU)
-            .pinned_memory(true));
+    tensor = host_tensor_view(context, meta);
   }
   advance_tensor_cursors(context,
                          get_aligned_tensor_arena_bytes(meta.data_bytes));
@@ -773,108 +416,21 @@ inline void read_tensor(ReadContext& context,
 
 inline void read_tensor_and_host(ReadContext& context,
                                  torch::Tensor& tensor,
-                                 torch::Tensor& host_tensor,
-                                 Stream* stream = nullptr) {
+                                 torch::Tensor& host_tensor) {
   const TensorMeta meta = read_tensor_meta(context);
   if (meta.shape.empty()) {
     return;
   }
 
-  host_tensor = torch::from_blob(
-      const_cast<void*>(static_cast<const void*>(context.tensor_cursor)),
-      meta.shape,
-      torch::TensorOptions()
-          .dtype(meta.dtype)
-          .device(torch::kCPU)
-          .pinned_memory(true));
-  if (has_device_buffer(context)) {
-    tensor = materialize_tensor_from_current_cursor(
-        meta, *context.device_session, stream);
+  host_tensor = host_tensor_view(context, meta);
+  if (context.device_session) {
+    tensor =
+        materialize_tensor_from_current_cursor(meta, *context.device_session);
   } else {
     tensor = host_tensor;
   }
   advance_tensor_cursors(context,
                          get_aligned_tensor_arena_bytes(meta.data_bytes));
-}
-
-inline void read_tensor(const char*& buffer,
-                        torch::Tensor& tensor,
-                        const char*& device_buffer,
-                        Stream* stream = nullptr) {
-  TensorMeta meta;
-  uint64_t ndim;
-  read_data(buffer, ndim, device_buffer);
-  if (ndim == 0) {
-    return;
-  }
-
-  meta.shape.resize(ndim);
-  for (size_t i = 0; i < ndim; ++i) {
-    int64_t dim_size;
-    read_data(buffer, dim_size, device_buffer);
-    meta.shape[i] = static_cast<int64_t>(dim_size);
-  }
-
-  int8_t tensor_dtype;
-  read_data(buffer, tensor_dtype, device_buffer);
-  meta.dtype = static_cast<torch::ScalarType>(tensor_dtype);
-  read_data(buffer, meta.data_bytes, device_buffer);
-
-  if (device_buffer != nullptr) {
-    DeviceBufferSession device_session;
-    device_session.device_cursor = device_buffer;
-    tensor =
-        materialize_tensor_from_current_cursor(meta, device_session, stream);
-    safe_advance_buffer(device_buffer, meta.data_bytes);
-  } else {
-    tensor =
-        torch::from_blob(const_cast<void*>(static_cast<const void*>(buffer)),
-                         meta.shape,
-                         torch::TensorOptions()
-                             .dtype(meta.dtype)
-                             .device(torch::kCPU)
-                             .pinned_memory(true));
-  }
-  buffer += meta.data_bytes;
-}
-
-template <typename T>
-inline void read_vector(const char*& buffer, std::vector<T>& vec) {
-  uint64_t size;
-  read_data(buffer, size);
-  vec.resize(size);
-  if (size > 0) {
-    const size_t bytes = size * type_size<T>;
-    std::memcpy(vec.data(), buffer, bytes);
-    buffer += bytes;
-  }
-}
-
-template <typename T>
-inline void read_vector(const char*& buffer,
-                        std::vector<T>& vec,
-                        const char*& device_buffer) {
-  uint64_t size;
-  read_data(buffer, size, device_buffer);
-  vec.resize(size);
-  if (size > 0) {
-    const size_t bytes = size * type_size<T>;
-    std::memcpy(vec.data(), buffer, bytes);
-    buffer += bytes;
-    safe_advance_buffer(device_buffer, bytes);
-  }
-}
-
-template <typename T>
-inline void read_vector(ReadContext& context, std::vector<T>& vec) {
-  uint64_t size;
-  read_data(context, size);
-  vec.resize(size);
-  if (size > 0) {
-    const size_t bytes = size * type_size<T>;
-    std::memcpy(vec.data(), context.descriptor_cursor, bytes);
-    context.descriptor_cursor += bytes;
-  }
 }
 
 void read_json_object_state_snapshots(
@@ -891,397 +447,168 @@ void read_json_object_state_snapshots(
 }
 
 template <typename T>
-inline void read_tensor_and_vector(ReadContext& context,
+inline bool read_tensor_and_vector(ReadContext& context,
                                    torch::Tensor& tensor,
-                                   std::vector<T>& vec,
-                                   Stream* stream = nullptr) {
+                                   std::vector<T>& vec) {
   const TensorMeta meta = read_tensor_meta(context);
   if (meta.shape.empty()) {
-    return;
+    tensor = torch::Tensor();
+    vec.clear();
+    return true;
   }
 
+  if (meta.shape.size() != 1 || meta.dtype != torch::kInt32 ||
+      meta.shape[0] < 0 || meta.data_bytes % sizeof(T) != 0 ||
+      meta.data_bytes / sizeof(T) != static_cast<uint64_t>(meta.shape[0])) {
+    return false;
+  }
   vec.resize(meta.shape[0]);
-  if (has_device_buffer(context)) {
-    tensor = materialize_tensor_from_current_cursor(
-        meta, *context.device_session, stream);
+  if (context.device_session) {
+    tensor =
+        materialize_tensor_from_current_cursor(meta, *context.device_session);
   } else {
-    tensor = torch::from_blob(
-        const_cast<void*>(static_cast<const void*>(context.tensor_cursor)),
-        meta.shape,
-        torch::TensorOptions()
-            .dtype(meta.dtype)
-            .device(torch::kCPU)
-            .pinned_memory(true));
+    tensor = host_tensor_view(context, meta);
   }
   if (meta.data_bytes > 0) {
     std::memcpy(vec.data(), context.tensor_cursor, meta.data_bytes);
   }
   advance_tensor_cursors(context,
                          get_aligned_tensor_arena_bytes(meta.data_bytes));
-}
-
-inline void read_instance_info(const char*& buffer, InstanceInfo& info) {
-  read_string(buffer, info.name);
-  read_string(buffer, info.rpc_address);
-  read_string(buffer, info.type);
-
-  read_vector(buffer, info.cluster_ids);
-
-  uint64_t addr_count;
-  read_data(buffer, addr_count);
-  info.addrs.resize(addr_count);
-  for (auto& addr : info.addrs) {
-    read_string(buffer, addr);
-  }
-
-  read_data(buffer, info.dp_size);
-  read_data(buffer, info.kv_split_size);
-
-  uint64_t prof_size;
-  read_data(buffer, prof_size);
-  info.ttft_profiling_data.resize(prof_size);
-  if (prof_size > 0) {
-    std::memcpy(info.ttft_profiling_data.data(),
-                buffer,
-                prof_size * sizeof(std::pair<int32_t, int64_t>));
-    buffer += prof_size * sizeof(std::pair<int32_t, int64_t>);
-  }
-}
-
-inline void read_instance_info(ReadContext& context, InstanceInfo& info) {
-  read_string(context, info.name);
-  read_string(context, info.rpc_address);
-  read_string(context, info.type);
-
-  read_vector(context, info.cluster_ids);
-
-  uint64_t addr_count;
-  read_data(context, addr_count);
-  info.addrs.resize(addr_count);
-  for (auto& addr : info.addrs) {
-    read_string(context, addr);
-  }
-
-  read_data(context, info.dp_size);
-  read_data(context, info.kv_split_size);
-
-  uint64_t prof_size;
-  read_data(context, prof_size);
-  info.ttft_profiling_data.resize(prof_size);
-  if (prof_size > 0) {
-    const size_t bytes = prof_size * sizeof(std::pair<int32_t, int64_t>);
-    std::memcpy(
-        info.ttft_profiling_data.data(), context.descriptor_cursor, bytes);
-    context.descriptor_cursor += bytes;
-  }
-}
-
-inline void read_virtual_kv_cache_layer_global_offsets(
-    const char*& buffer,
-    std::vector<VirtualKVCacheLayerGlobalOffsets>& offsets) {
-  uint64_t num_layers;
-  read_data(buffer, num_layers);
-  offsets.resize(num_layers);
-  for (auto& layer : offsets) {
-    read_vector(buffer, layer.k_offsets);
-    read_vector(buffer, layer.v_offsets);
-    read_vector(buffer, layer.index_offsets);
-  }
-}
-
-inline void read_kv_transfer_mappings(
-    const char*& buffer,
-    std::vector<KVTransferMapping>& mappings) {
-  uint64_t mapping_count;
-  read_data(buffer, mapping_count);
-  mappings.resize(mapping_count);
-  for (KVTransferMapping& mapping : mappings) {
-    read_data(buffer, mapping.group_id);
-    read_vector(buffer, mapping.local_ids);
-    read_vector(buffer, mapping.remote_ids);
-  }
-}
-
-inline void read_kv_transfer_mappings(
-    ReadContext& context,
-    std::vector<KVTransferMapping>& mappings) {
-  uint64_t mapping_count;
-  read_data(context, mapping_count);
-  mappings.resize(mapping_count);
-  for (KVTransferMapping& mapping : mappings) {
-    read_data(context, mapping.group_id);
-    read_vector(context, mapping.local_ids);
-    read_vector(context, mapping.remote_ids);
-  }
-}
-
-inline void read_virtual_kv_cache_layer_global_offsets(
-    ReadContext& context,
-    std::vector<VirtualKVCacheLayerGlobalOffsets>& offsets) {
-  uint64_t num_layers;
-  read_data(context, num_layers);
-  offsets.resize(num_layers);
-  for (auto& layer : offsets) {
-    read_vector(context, layer.k_offsets);
-    read_vector(context, layer.v_offsets);
-    read_vector(context, layer.index_offsets);
-  }
-}
-
-inline void read_transfer_kv_info(const char*& buffer, TransferKVInfo& info) {
-  read_string(buffer, info.request_id);
-  read_data(buffer, info.rank_local_mapping);
-  read_data(buffer, info.dp_rank);
-  read_instance_info(buffer, info.remote_instance_info);
-  read_virtual_kv_cache_layer_global_offsets(
-      buffer, info.dst_virtual_kv_cache_layer_global_offsets);
-  read_kv_transfer_mappings(buffer, info.mappings);
+  return true;
 }
 
 inline void read_transfer_kv_info(ReadContext& context, TransferKVInfo& info) {
   read_string(context, info.request_id);
   read_data(context, info.rank_local_mapping);
   read_data(context, info.dp_rank);
-  read_instance_info(context, info.remote_instance_info);
-  read_virtual_kv_cache_layer_global_offsets(
-      context, info.dst_virtual_kv_cache_layer_global_offsets);
-  read_kv_transfer_mappings(context, info.mappings);
-}
-
-inline void read_eplb_info(const char*& buffer, EplbInfo& info) {
-  read_data(buffer, info.prepare_layer_id);
-  read_data(buffer, info.prepare_token);
-  read_vector(buffer, info.expert_ids);
-  read_data(buffer, info.update_layer_id);
-  read_data(buffer, info.activation_token);
-}
-
-inline void read_eplb_info(ReadContext& context, EplbInfo& info) {
-  read_data(context, info.prepare_layer_id);
-  read_data(context, info.prepare_token);
-  read_vector(context, info.expert_ids);
-  read_data(context, info.update_layer_id);
-  read_data(context, info.activation_token);
+  auto& remote = info.remote_instance_info;
+  read_string(context, remote.name);
+  read_string(context, remote.rpc_address);
+  read_string(context, remote.type);
+  read_vector(context, remote.cluster_ids);
+  read_string_vector(context, remote.addrs);
+  read_data(context, remote.dp_size);
+  read_data(context, remote.kv_split_size);
+  uint64_t profile_count;
+  read_data(context, profile_count);
+  remote.ttft_profiling_data.resize(profile_count);
+  for (auto& [stage, timestamp] : remote.ttft_profiling_data) {
+    read_data(context, stage);
+    read_data(context, timestamp);
+  }
+  auto& offsets = info.dst_virtual_kv_cache_layer_global_offsets;
+  uint64_t count;
+  read_data(context, count);
+  offsets.resize(count);
+  for (auto& layer : offsets) {
+    read_vector(context, layer.k_offsets);
+    read_vector(context, layer.v_offsets);
+    read_vector(context, layer.index_offsets);
+  }
+  read_data(context, count);
+  info.mappings.resize(count);
+  for (auto& mapping : info.mappings) {
+    read_data(context, mapping.group_id);
+    read_vector(context, mapping.local_ids);
+    read_vector(context, mapping.remote_ids);
+  }
 }
 
 inline void read_vector_tensor(ReadContext& context,
-                               std::vector<torch::Tensor>& tensor_vec,
-                               Stream* stream = nullptr,
-                               bool force_host_materialize = false) {
-  int32_t tensor_num;
-  read_data(context, tensor_num);
-  tensor_vec.resize(tensor_num);
-  for (size_t i = 0; i < tensor_num; ++i) {
-    read_tensor(context, tensor_vec[i], stream, force_host_materialize);
+                               std::vector<torch::Tensor>& tensors) {
+  int32_t count;
+  read_data(context, count);
+  tensors.resize(count);
+  for (auto& tensor : tensors) {
+    read_tensor(context, tensor);
   }
 }
 
-inline void read_mm_dict(const char*& buffer,
-                         MMDict& mm_dict,
-                         const char*& device_buffer) {
-  size_t size;
-  read_data(buffer, size, device_buffer);
-  int32_t tensor_num;
-  while (size--) {
-    std::string mm_key;
-    read_string(buffer, mm_key, device_buffer);
-    read_data(buffer, tensor_num, device_buffer);
-    if (tensor_num == 1) {
-      torch::Tensor tensor;
-      read_tensor(buffer, tensor, device_buffer);
-      mm_dict[mm_key] = tensor;
-    } else {
-      std::vector<torch::Tensor> tensor_vec(tensor_num);
-      for (size_t i = 0; i < tensor_num; ++i) {
-        read_tensor(buffer, tensor_vec[i], device_buffer);
-      }
-      mm_dict[mm_key] = tensor_vec;
-    }
-  }
-}
-
-inline void read_mm_dict(ReadContext& context, MMDict& mm_dict) {
+inline MMDict read_mm_dict(ReadContext& context) {
   size_t size;
   read_data(context, size);
-  int32_t tensor_num;
-  while (size--) {
-    std::string mm_key;
-    read_string(context, mm_key);
-    read_data(context, tensor_num);
-    if (tensor_num == 1) {
+  MMDict dict;
+  for (size_t i = 0; i < size; ++i) {
+    std::string key;
+    read_string(context, key);
+    int32_t count;
+    read_data(context, count);
+    if (count == 1) {
       torch::Tensor tensor;
       read_tensor(context, tensor);
-      mm_dict[mm_key] = tensor;
+      dict.insert_or_assign(std::move(key), std::move(tensor));
     } else {
-      std::vector<torch::Tensor> tensor_vec(tensor_num);
-      for (int32_t i = 0; i < tensor_num; ++i) {
-        read_tensor(context, tensor_vec[i]);
+      std::vector<torch::Tensor> tensors(count);
+      for (auto& tensor : tensors) {
+        read_tensor(context, tensor);
       }
-      mm_dict[mm_key] = tensor_vec;
+      dict.insert_or_assign(std::move(key), std::move(tensors));
     }
   }
-}
-
-inline void read_mm_item(const char*& buffer,
-                         MMDataItem& item,
-                         const char*& device_buffer) {
-  uint32_t type;
-  read_data(buffer, type, device_buffer);
-  MMDict dict;
-  read_mm_dict(buffer, dict, device_buffer);
-  auto mm_type_value = static_cast<MMType::Value>(type);
-  item = std::move(MMDataItem(mm_type_value, dict));
-  auto& state = item.mutable_state();
-  read_data(buffer, state.mutable_seq_index(), device_buffer);
-
-  // read token_pos
-  read_data(buffer, state.mutable_token_pos().offset, device_buffer);
-  read_data(buffer, state.mutable_token_pos().length, device_buffer);
-  read_data(buffer, state.mutable_mm_token_num(), device_buffer);
-
-  // read mm_token_mask
-  read_tensor(buffer, state.mutable_mm_token_mask(), device_buffer);
-
-  // read schedule_data
-  std::memcpy(state.mutable_schedule_data().key.data,
-              buffer,
-              XXH3_128BITS_HASH_VALUE_LEN);
-  buffer += XXH3_128BITS_HASH_VALUE_LEN;
-  safe_advance_buffer(device_buffer, XXH3_128BITS_HASH_VALUE_LEN);
-  read_data(buffer, state.mutable_schedule_data().start_pos, device_buffer);
-  read_data(buffer, state.mutable_schedule_data().end_pos, device_buffer);
-}
-
-inline void read_mm_item(ReadContext& context, MMDataItem& item) {
-  uint32_t type;
-  read_data(context, type);
-  MMDict dict;
-  read_mm_dict(context, dict);
-  auto mm_type_value = static_cast<MMType::Value>(type);
-  item = std::move(MMDataItem(mm_type_value, dict));
-  auto& state = item.mutable_state();
-  read_data(context, state.mutable_seq_index());
-
-  read_data(context, state.mutable_token_pos().offset);
-  read_data(context, state.mutable_token_pos().length);
-  read_data(context, state.mutable_mm_token_num());
-
-  read_tensor(context, state.mutable_mm_token_mask());
-
-  std::memcpy(state.mutable_schedule_data().key.data,
-              context.descriptor_cursor,
-              XXH3_128BITS_HASH_VALUE_LEN);
-  context.descriptor_cursor += XXH3_128BITS_HASH_VALUE_LEN;
-  read_data(context, state.mutable_schedule_data().start_pos);
-  read_data(context, state.mutable_schedule_data().end_pos);
-}
-
-inline void read_mm_data_dict(const char*& buffer,
-                              MMData& mm_data,
-                              const char*& device_buffer) {
-  uint32_t mm_type;
-  read_data(buffer, mm_type, device_buffer);
-  MMDict mm_dict;
-  read_mm_dict(buffer, mm_dict, device_buffer);
-  MMType ty{static_cast<MMType::Value>(mm_type)};
-  mm_data = MMData(ty, mm_dict);
-}
-
-inline void read_mm_data_dict(ReadContext& context, MMData& mm_data) {
-  uint32_t mm_type;
-  read_data(context, mm_type);
-  MMDict mm_dict;
-  read_mm_dict(context, mm_dict);
-  MMType ty{static_cast<MMType::Value>(mm_type)};
-  mm_data = MMData(ty, mm_dict);
-}
-
-inline void read_mm_data_items(const char*& buffer,
-                               MMData& mm_data,
-                               const char*& device_buffer) {
-  uint32_t mm_type;
-  read_data(buffer, mm_type, device_buffer);
-  size_t mm_items_num;
-  read_data(buffer, mm_items_num, device_buffer);
-  MMItemVec mm_items;
-  mm_items.reserve(mm_items_num);
-  for (size_t idx = 0; idx < mm_items_num; ++idx) {
-    mm_items.emplace_back(MMType::NONE);
-    read_mm_item(buffer, mm_items.back(), device_buffer);
-  }
-  MMType ty{static_cast<MMType::Value>(mm_type)};
-  mm_data = MMData(ty, std::move(mm_items));
-}
-
-inline void read_mm_data_items(ReadContext& context, MMData& mm_data) {
-  uint32_t mm_type;
-  read_data(context, mm_type);
-  size_t mm_items_num;
-  read_data(context, mm_items_num);
-  MMItemVec mm_items;
-  mm_items.reserve(mm_items_num);
-  for (size_t idx = 0; idx < mm_items_num; ++idx) {
-    mm_items.emplace_back(MMType::NONE);
-    read_mm_item(context, mm_items.back());
-  }
-  MMType ty{static_cast<MMType::Value>(mm_type)};
-  mm_data = MMData(ty, std::move(mm_items));
-}
-
-inline void read_mm_batch_data(const char*& buffer,
-                               MMBatchData& batch_mm_data,
-                               const char*& device_buffer) {
-  using ReadMmDataFn = void (*)(const char*&, MMData&, const char*&);
-
-  std::vector<MMData> vec;
-
-  size_t mm_data_num;
-  read_data(buffer, mm_data_num, device_buffer);
-  uint8_t is_mm_item;
-  read_data(buffer, is_mm_item, device_buffer);
-  vec.reserve(mm_data_num);
-  ReadMmDataFn read_mm_data =
-      is_mm_item ? static_cast<ReadMmDataFn>(&read_mm_data_items)
-                 : static_cast<ReadMmDataFn>(&read_mm_data_dict);
-  for (size_t i = 0; i < mm_data_num; ++i) {
-    vec.emplace_back();
-    read_mm_data(buffer, vec.back(), device_buffer);
-  }
-
-  batch_mm_data.batch(std::move(vec));
+  return dict;
 }
 
 inline void read_mm_batch_data(ReadContext& context,
                                MMBatchData& batch_mm_data) {
-  using ReadMmDataFn = void (*)(ReadContext&, MMData&);
-
-  std::vector<MMData> vec;
-
-  size_t mm_data_num;
-  read_data(context, mm_data_num);
+  size_t count;
+  read_data(context, count);
   uint8_t is_mm_item;
   read_data(context, is_mm_item);
-  vec.reserve(mm_data_num);
-  ReadMmDataFn read_mm_data =
-      is_mm_item ? static_cast<ReadMmDataFn>(&read_mm_data_items)
-                 : static_cast<ReadMmDataFn>(&read_mm_data_dict);
-  for (size_t i = 0; i < mm_data_num; ++i) {
-    vec.emplace_back();
-    read_mm_data(context, vec.back());
-  }
+  std::vector<MMData> vec;
+  vec.reserve(count);
+  for (size_t i = 0; i < count; ++i) {
+    uint32_t type;
+    read_data(context, type);
+    if (!is_mm_item) {
+      vec.emplace_back(type, read_mm_dict(context));
+      continue;
+    }
+    size_t num_items;
+    read_data(context, num_items);
+    MMItemVec items;
+    items.reserve(num_items);
+    for (size_t j = 0; j < num_items; ++j) {
+      uint32_t item_type;
+      read_data(context, item_type);
+      auto& item = items.emplace_back(static_cast<MMType::Value>(item_type),
+                                      read_mm_dict(context));
+      auto& state = item.mutable_state();
+      read_data(context, state.mutable_seq_index());
 
+      read_data(context, state.mutable_token_pos().offset);
+      read_data(context, state.mutable_token_pos().length);
+      read_data(context, state.mutable_mm_token_num());
+
+      read_tensor(context, state.mutable_mm_token_mask());
+
+      std::memcpy(state.mutable_schedule_data().key.data,
+                  context.descriptor_cursor,
+                  XXH3_128BITS_HASH_VALUE_LEN);
+      context.descriptor_cursor += XXH3_128BITS_HASH_VALUE_LEN;
+      read_data(context, state.mutable_schedule_data().start_pos);
+      read_data(context, state.mutable_schedule_data().end_pos);
+    }
+    vec.emplace_back(type, std::move(items));
+  }
   batch_mm_data.batch(std::move(vec));
+}
+
+torch::Tensor allocate_host_buffer(int64_t bytes, bool pinned) {
+  return torch::empty({bytes},
+                      torch::TensorOptions()
+                          .dtype(/*dtype=*/torch::kUInt8)
+                          .device(/*device=*/torch::kCPU)
+                          .pinned_memory(pinned));
 }
 
 const char* prepare_device_buffer_session(DeviceBufferSession& session,
                                           ForwardRuntimeState& runtime,
                                           const torch::Device& device,
                                           const char* payload_base,
-                                          const RawInputLayoutHeader& layout,
-                                          Stream* stream) {
+                                          const RawInputLayoutHeader& layout) {
 #if defined(USE_NPU) || defined(USE_CUDA) || defined(USE_MUSA) || \
     defined(USE_MLU)
-  const uint64_t payload_size = get_input_layout_size(layout);
+  const uint64_t payload_size = packed::get_input_layout_size(layout);
   auto& host_input_buffer = runtime.input_host_buffer;
   const bool reuse_pinned_owner =
       host_input_buffer.defined() && host_input_buffer.device().is_cpu() &&
@@ -1293,19 +620,14 @@ const char* prepare_device_buffer_session(DeviceBufferSession& session,
   if (!reuse_pinned_owner) {
     // Raw SHM and unpinned storage still need an owned pinned staging copy.
     // Keep the previous owner alive until the payload copy finishes.
-    torch::Tensor staging_buffer =
-        torch::empty({static_cast<int64_t>(payload_size)},
-                     torch::TensorOptions()
-                         .dtype(torch::kUInt8)
-                         .device(torch::kCPU)
-                         .pinned_memory(/*pinned_memory=*/true));
+    auto staging_buffer = allocate_host_buffer(payload_size, /*pinned=*/true);
     std::memcpy(staging_buffer.data_ptr(), payload_base, payload_size);
     host_input_buffer = std::move(staging_buffer);
   }
   auto device_options =
       torch::TensorOptions().dtype(torch::kUInt8).device(device);
 
-  if (stream != nullptr) {
+  if (auto* stream = session.stream_) {
 #if defined(USE_NPU)
     auto& capture_lock =
         ::xllm::npu::DeviceCaptureLock::get_instance().get_lock(device.index());
@@ -1338,34 +660,31 @@ const char* prepare_device_buffer_session(DeviceBufferSession& session,
   (void)runtime;
   (void)device;
   (void)layout;
-  (void)stream;
   return payload_base;
 #endif
 }
 
-inline void deserialize_forward_input_payload(
+inline bool deserialize_forward_input_payload(
     const char* payload_base,
     const RawInputLayoutHeader& layout,
     ForwardInput& forward_input,
     const torch::Device& device,
-    Stream* stream,
-    bool materialize_device_buffer) {
-  DeviceBufferSession device_session;
+    DeviceBufferSession* device_session) {
   auto& runtime = forward_input.runtime;
   const char* host_payload =
-      materialize_device_buffer
+      device_session
           ? prepare_device_buffer_session(
-                device_session, runtime, device, payload_base, layout, stream)
+                *device_session, runtime, device, payload_base, layout)
           : payload_base;
   const char* descriptor_base = host_payload + kPackedInputHeaderBytes;
   const char* tensor_arena_read_base =
       host_payload + layout.tensor_arena_offset;
-  ReadContext context{descriptor_base, tensor_arena_read_base, &device_session};
+  ReadContext context{descriptor_base, tensor_arena_read_base, device_session};
 
   read_tensor_and_host(
-      context, forward_input.token_ids, forward_input.token_ids_host, stream);
+      context, forward_input.token_ids, forward_input.token_ids_host);
   read_tensor_and_host(
-      context, forward_input.positions, forward_input.positions_host, stream);
+      context, forward_input.positions, forward_input.positions_host);
 
   // Presence identifies VLM even when this decode step has no visual payload.
   auto& input_params = forward_input.input_params;
@@ -1400,34 +719,35 @@ inline void deserialize_forward_input_payload(
   read_vector(context, swa_replay.encoder_ends);
   read_vector(context, swa_replay.engram_history);
   read_vector(context, swa_replay.decoder_starts);
-  read_tensor_and_vector(context,
-                         input_params.attention.device.q_cu_seq_lens,
-                         input_params.attention.host.q_cu_seq_lens,
-                         stream);
-  CHECK(input_params.attention.device.q_cu_seq_lens.defined());
-  CHECK_EQ(input_params.attention.host.q_cu_seq_lens.at(/*pos=*/0), 0);
+  if (!read_tensor_and_vector(context,
+                              input_params.attention.device.q_cu_seq_lens,
+                              input_params.attention.host.q_cu_seq_lens)) {
+    return false;
+  }
+  if (input_params.attention.host.q_cu_seq_lens.empty() ||
+      input_params.attention.host.q_cu_seq_lens.front() != 0) {
+    return false;
+  }
   input_params.meta.q_max_seq_len =
       util::max_query_len(input_params.attention.host.q_cu_seq_lens);
-  read_tensor_and_vector(context,
-                         input_params.attention.device.kv_seq_lens,
-                         input_params.attention.host.kv_seq_lens,
-                         stream);
+  if (!read_tensor_and_vector(context,
+                              input_params.attention.device.kv_seq_lens,
+                              input_params.attention.host.kv_seq_lens)) {
+    return false;
+  }
 #if defined(USE_MUSA)
   torch::Tensor paged_kv_indptr_host;
   torch::Tensor paged_kv_indices_host;
   torch::Tensor paged_kv_last_page_len_host;
   read_tensor_and_host(context,
                        input_params.attention.device.paged_kv_indptr,
-                       paged_kv_indptr_host,
-                       stream);
+                       paged_kv_indptr_host);
   read_tensor_and_host(context,
                        input_params.attention.device.paged_kv_indices,
-                       paged_kv_indices_host,
-                       stream);
+                       paged_kv_indices_host);
   read_tensor_and_host(context,
                        input_params.attention.device.paged_kv_last_page_len,
-                       paged_kv_last_page_len_host,
-                       stream);
+                       paged_kv_last_page_len_host);
   auto attn_metadata = std::make_shared<layer::AttentionMetadata>();
   attn_metadata->fa3_metadata.paged_kv_indptr_host = paged_kv_indptr_host;
   attn_metadata->fa3_metadata.paged_kv_indices_host = paged_kv_indices_host;
@@ -1435,12 +755,11 @@ inline void deserialize_forward_input_payload(
       paged_kv_last_page_len_host;
   input_params.attn_metadata = std::move(attn_metadata);
 #else
-  read_tensor(context, input_params.attention.device.paged_kv_indptr, stream);
-  read_tensor(context, input_params.attention.device.paged_kv_indices, stream);
-  read_tensor(
-      context, input_params.attention.device.paged_kv_last_page_len, stream);
+  read_tensor(context, input_params.attention.device.paged_kv_indptr);
+  read_tensor(context, input_params.attention.device.paged_kv_indices);
+  read_tensor(context, input_params.attention.device.paged_kv_last_page_len);
 #endif
-  read_tensor(context, input_params.embedding.input_embedding, stream);
+  read_tensor(context, input_params.embedding.input_embedding);
   read_vector(context, input_params.parallel.dp_global_token_nums);
   read_vector(context, input_params.parallel.dp_global_sequence_nums);
   read_vector(context, input_params.parallel.raw_dp_global_token_nums);
@@ -1448,14 +767,20 @@ inline void deserialize_forward_input_payload(
   read_vector(context, input_params.parallel.dp_global_kv_max_seq_lens);
   read_vector(context, input_params.parallel.dp_is_decode);
   read_vector(context, input_params.embedding.embedding_ids);
-  read_vector(context, input_params.embedding.linear_state_ids);
+  auto& linear_state_ids = input_params.embedding.linear_state_ids;
+  const int32_t num_sequences = input_params.meta.num_sequences;
+  read_vector(context, linear_state_ids);
+  if (num_sequences <= 0) {
+    linear_state_ids.clear();
+  } else if (linear_state_ids.empty()) {
+    linear_state_ids.assign(num_sequences, /*value=*/-1);
+  } else {
+    CHECK_EQ(linear_state_ids.size(), static_cast<size_t>(num_sequences));
+  }
   read_vector(context, input_params.embedding.linear_state_read_ids);
-  normalize_linear_state_ids(input_params.embedding.linear_state_ids,
-                             input_params.meta.num_sequences);
-  if (materialize_device_buffer &&
-      !input_params.embedding.linear_state_ids.empty()) {
+  if (device_session && !linear_state_ids.empty()) {
     input_params.embedding.linear_state_indices =
-        async_h2d_tensor(input_params.embedding.linear_state_ids, device);
+        async_h2d_tensor(linear_state_ids, device);
     if (!input_params.embedding.linear_state_read_ids.empty()) {
       input_params.embedding.linear_state_read_indices = async_h2d_tensor(
           input_params.embedding.linear_state_read_ids, device);
@@ -1467,44 +792,45 @@ inline void deserialize_forward_input_payload(
   read_vector(context, input_params.embedding.full_block_lease_epochs);
   read_vector(context, input_params.embedding.extra_token_ids);
   read_vector(context, input_params.embedding.mtp_bootstrap_row_idxes);
-  read_tensor(context, input_params.embedding.mtp_bootstrap_embeddings, stream);
+  read_tensor(context, input_params.embedding.mtp_bootstrap_embeddings);
   if (input_params.multimodal.has_value()) {
     read_mm_batch_data(context, input_params.multimodal->mm_data);
-    read_vector_tensor(context, input_params.multimodal->deep_stacks, stream);
+    read_vector_tensor(context, input_params.multimodal->deep_stacks);
   }
-  read_tensor_and_vector(context,
-                         input_params.attention.device.kv_cache_tokens_nums,
-                         input_params.attention.host.kv_cache_tokens_nums,
-                         stream);
+  if (!read_tensor_and_vector(
+          context,
+          input_params.attention.device.kv_cache_tokens_nums,
+          input_params.attention.host.kv_cache_tokens_nums)) {
+    return false;
+  }
 
-  // sampling_params
   uint64_t logits_indices_size;
   read_data(context, logits_indices_size);
   if (logits_indices_size > 0) {
     auto& sampling_params = forward_input.sampling_params;
-    read_tensor(context, sampling_params.logits_indices(), stream);
-    read_tensor(context, sampling_params.filter_bitmask(), stream);
-    read_tensor(context, sampling_params.frequency_penalties(), stream);
-    read_tensor(context, sampling_params.presence_penalties(), stream);
-    read_tensor(context, sampling_params.repetition_penalties(), stream);
-    read_tensor(context, sampling_params.temperatures(), stream);
-    read_tensor(context, sampling_params.top_p(), stream);
-    read_tensor(context, sampling_params.min_p(), stream);
-    read_tensor(context, sampling_params.logits_bias(), stream);
-    read_tensor(context, sampling_params.min_token_positions(), stream);
-    read_tensor(context, sampling_params.min_tokens_remaining(), stream);
-    read_tensor(context, sampling_params.min_token_ids(), stream);
-    read_tensor(context, sampling_params.seeds(), stream);
-    read_tensor(context, sampling_params.seed_offsets(), stream);
-    read_tensor(context, sampling_params.bad_words(), stream);
-    read_tensor(context, sampling_params.bad_word_suffix(), stream);
-    read_tensor(context, sampling_params.prefix_tokens(), stream);
+    read_tensor(context, sampling_params.logits_indices());
+    read_tensor(context, sampling_params.filter_bitmask());
+    read_tensor(context, sampling_params.frequency_penalties());
+    read_tensor(context, sampling_params.presence_penalties());
+    read_tensor(context, sampling_params.repetition_penalties());
+    read_tensor(context, sampling_params.temperatures());
+    read_tensor(context, sampling_params.top_p());
+    read_tensor(context, sampling_params.min_p());
+    read_tensor(context, sampling_params.logits_bias());
+    read_tensor(context, sampling_params.min_token_positions());
+    read_tensor(context, sampling_params.min_tokens_remaining());
+    read_tensor(context, sampling_params.min_token_ids());
+    read_tensor(context, sampling_params.seeds());
+    read_tensor(context, sampling_params.seed_offsets());
+    read_tensor(context, sampling_params.bad_words());
+    read_tensor(context, sampling_params.bad_word_suffix());
+    read_tensor(context, sampling_params.prefix_tokens());
 
-    read_tensor(context, sampling_params.top_k(), stream);
-    read_tensor(context, sampling_params.unique_token_ids(), stream);
-    read_tensor(context, sampling_params.unique_token_counts(), stream);
-    read_tensor(context, sampling_params.unique_token_ids_lens(), stream);
-    read_tensor(context, sampling_params.do_sample(), stream);
+    read_tensor(context, sampling_params.top_k());
+    read_tensor(context, sampling_params.unique_token_ids());
+    read_tensor(context, sampling_params.unique_token_counts());
+    read_tensor(context, sampling_params.unique_token_ids_lens());
+    read_tensor(context, sampling_params.do_sample());
     read_data(context, sampling_params.sampling_mode());
     read_data(context, sampling_params.logprobs());
     read_data(context, sampling_params.is_embeddings());
@@ -1517,53 +843,52 @@ inline void deserialize_forward_input_payload(
   read_json_object_state_snapshots(context,
                                    forward_input.json_object_state_snapshots);
 
-  // Keep transfer/eplb host-materialized, but continue advancing the
-  // device cursor when a contiguous device buffer is active.
   uint64_t transfer_count;
   read_data(context, transfer_count);
   forward_input.transfer_kv_infos.resize(transfer_count);
   for (auto& transfer : forward_input.transfer_kv_infos) {
     read_transfer_kv_info(context, transfer);
   }
-  read_eplb_info(context, forward_input.input_params.expert.eplb_info);
+  auto& eplb = input_params.expert.eplb_info;
+  read_data(context, eplb.prepare_layer_id);
+  read_data(context, eplb.prepare_token);
+  read_vector(context, eplb.expert_ids);
+  read_data(context, eplb.update_layer_id);
+  read_data(context, eplb.activation_token);
   read_tensor(context,
-              forward_input.input_params.expert.eplb_decode_token_mask,
-              stream);
+              forward_input.input_params.expert.eplb_decode_token_mask);
 
-  read_tensor_and_vector(context,
-                         input_params.attention.device.new_cache_slots,
-                         input_params.attention.host.new_cache_slots,
-                         stream);
+  if (!read_tensor_and_vector(context,
+                              input_params.attention.device.new_cache_slots,
+                              input_params.attention.host.new_cache_slots)) {
+    return false;
+  }
   read_tensor_and_host(context,
                        input_params.attention.device.block_tables,
-                       input_params.attention.host.block_tables,
-                       stream);
+                       input_params.attention.host.block_tables);
   read_tensor_and_host(context,
                        input_params.attention.device.shared_full_block_table,
-                       input_params.attention.host.shared_full_block_table,
-                       stream);
+                       input_params.attention.host.shared_full_block_table);
   read_tensor_and_host(context,
                        input_params.attention.device.shared_full_slot_mapping,
-                       input_params.attention.host.shared_full_slot_mapping,
-                       stream);
+                       input_params.attention.host.shared_full_slot_mapping);
   read_data(context, input_params.attention.host.shared_full_read_padding_page);
   int32_t manager_num = 0;
   read_data(context, manager_num);
   CHECK_GE(manager_num, 0) << "multi_block_tables manager num is invalid.";
   input_params.multi_block_tables.clear();
   input_params.multi_block_tables.reserve(static_cast<size_t>(manager_num));
+  const bool pin_table = device.is_privateuseone() &&
+                         input_params.meta.is_prefilling_.has_value() &&
+                         input_params.meta.num_sequences > 0;
   for (int32_t i = 0; i < manager_num; ++i) {
     torch::Tensor manager_table;
     read_tensor(context,
                 manager_table,
-                /*stream=*/nullptr,
                 /*force_host_materialize=*/true);
     // Keep the table independent of the shared buffer across overlapping steps.
     // Graph replay uploads request tables directly. A pageable clone makes
     // even a non-blocking H2D copy wait for the preceding draft graph on NPU.
-    const bool pin_table = device.is_privateuseone() &&
-                           input_params.meta.is_prefilling_.has_value() &&
-                           input_params.meta.num_sequences > 0;
     auto& table =
         input_params.multi_block_tables.emplace_back(torch::empty_like(
             manager_table, manager_table.options().pinned_memory(pin_table)));
@@ -1575,79 +900,8 @@ inline void deserialize_forward_input_payload(
            tensor_arena_read_base + layout.tensor_arena_bytes)
       << "forward input tensor arena was not consumed exactly";
 
-  const bool device_tensors_ready = has_device_buffer(context);
-  if (device_tensors_ready && stream != nullptr) {
-    CHECK_EQ(stream->synchronize(), 0)
-        << "failed to synchronize the packed input device copy";
-  }
   runtime.input_host_buffer_has_layout = true;
-  runtime.device_tensors_ready = device_tensors_ready;
-}
-
-bool packed_proto_to_forward_input_impl(
-    const proto::PackedForwardInput& packed_forward_input,
-    ForwardInput& forward_input,
-    const butil::IOBuf* attachment = nullptr) {
-  const std::string& payload = packed_forward_input.payload();
-  if (attachment != nullptr && !payload.empty()) {
-    return false;
-  }
-  // Validate the fixed header before allocating the final host owner.
-  char header[kPackedInputHeaderBytes];
-  const size_t payload_size =
-      attachment != nullptr ? attachment->size() : payload.size();
-  const char* header_data = payload.data();
-  if (attachment != nullptr) {
-    if (payload_size < sizeof(header) ||
-        attachment->copy_to(header, sizeof(header)) != sizeof(header)) {
-      return false;
-    }
-    header_data = header;
-  }
-  RawInputLayoutHeader layout;
-  if (!read_token_input_layout(header_data, payload_size, layout)) {
-    return false;
-  }
-  if (packed_forward_input.has_sample_count() &&
-      (packed_forward_input.sample_count() < 0 ||
-       static_cast<uint64_t>(packed_forward_input.sample_count()) >
-           layout.tensor_arena_bytes / sizeof(int32_t))) {
-    return false;
-  }
-
-  if (layout.domain == PackedInputDomain::VLM) {
-    forward_input.input_params.multimodal.emplace();
-  } else {
-    forward_input.input_params.multimodal.reset();
-  }
-  bool use_pinned_memory = false;
-#if defined(USE_NPU) || defined(USE_CUDA) || defined(USE_MUSA) || \
-    defined(USE_MLU)
-  use_pinned_memory =
-      ExecutionConfig::get_instance().use_contiguous_input_buffer();
-#endif
-  forward_input.runtime.input_host_buffer =
-      torch::empty({static_cast<int64_t>(payload_size)},
-                   torch::TensorOptions()
-                       .dtype(torch::kUInt8)
-                       .device(torch::kCPU)
-                       // Contiguous device preparation reuses an owned pinned
-                       // payload; ordinary host decoding stays pageable.
-                       .pinned_memory(use_pinned_memory));
-  void* destination = forward_input.runtime.input_host_buffer.data_ptr();
-  if (attachment != nullptr) {
-    if (attachment->copy_to(destination, payload_size) != payload_size) {
-      return false;
-    }
-  } else {
-    std::memcpy(destination, payload.data(), payload_size);
-  }
-  forward_input.runtime.input_host_buffer_has_layout = true;
-  forward_input.runtime.device_tensors_ready = false;
-  forward_input.input_host_sample_count =
-      packed_forward_input.has_sample_count()
-          ? packed_forward_input.sample_count()
-          : kUnknownPackedSampleCount;
+  runtime.device_tensors_ready = device_session != nullptr;
   return true;
 }
 
@@ -1696,6 +950,21 @@ const torch::Tensor& choose_paged_kv_host_or_device_tensor(
   return host_tensor;
 }
 #endif
+
+bool valid_vector_fields(const ForwardInput& input) {
+  const auto& attention = input.input_params.attention;
+  const auto valid = [](const auto& host, const torch::Tensor& device) {
+    return !host.empty() || !device.defined() ||
+           (device.dim() == 1 && device.scalar_type() == torch::kInt32);
+  };
+  return !attention.host.q_cu_seq_lens.empty() &&
+         attention.host.q_cu_seq_lens.front() == 0 &&
+         valid(attention.host.kv_seq_lens, attention.device.kv_seq_lens) &&
+         valid(attention.host.kv_cache_tokens_nums,
+               attention.device.kv_cache_tokens_nums) &&
+         valid(attention.host.new_cache_slots,
+               attention.device.new_cache_slots);
+}
 
 void write_host_vector_or_tensor(RawInputSerializeContext& context,
                                  const std::vector<int32_t>& host_values,
@@ -1849,9 +1118,14 @@ inline void serialize_forward_input_sections(
   write_data(context.descriptor,
              static_cast<uint64_t>(input.transfer_kv_infos.size()));
   for (const auto& transfer : input.transfer_kv_infos) {
-    write_transfer_kv_info(context, transfer);
+    write_transfer_kv_info(context.descriptor, transfer);
   }
-  write_eplb_info(context, input_params.expert.eplb_info);
+  const auto& eplb = input_params.expert.eplb_info;
+  write_data(context.descriptor, eplb.prepare_layer_id);
+  write_data(context.descriptor, eplb.prepare_token);
+  write_vector(context.descriptor, eplb.expert_ids);
+  write_data(context.descriptor, eplb.update_layer_id);
+  write_data(context.descriptor, eplb.activation_token);
   write_tensor(context, input_params.expert.eplb_decode_token_mask);
 
   write_host_vector_or_tensor(context,
@@ -1878,38 +1152,62 @@ inline void serialize_forward_input_sections(
   }
 }
 
-inline RawInputLayoutHeader calculate_forward_input_layout(
-    const ForwardInput& input) {
+RawInputLayoutHeader calculate_forward_input_layout(const ForwardInput& input) {
   RawInputSerializeContext context;
   serialize_forward_input_sections(input, context);
-  return make_input_layout(
-      context, packed_input_domain(input), kTokenInputSchemaVersion);
+  const auto domain = input.uses_vlm_transport() ? PackedInputDomain::VLM
+                                                 : PackedInputDomain::LLM;
+  return {context.descriptor.size,
+          get_aligned_tensor_arena_bytes(kPackedInputHeaderBytes +
+                                         context.descriptor.size),
+          context.tensor_arena.size,
+          domain,
+          kTokenInputSchemaVersion};
 }
 
-inline void serialize_forward_input(const ForwardInput& input,
-                                    const RawInputLayoutHeader& layout,
-                                    char*& buffer) {
-  char* payload_base = buffer;
-  write_input_layout(buffer, layout);
-
+bool serialize_forward_input(const ForwardInput& input,
+                             const RawInputLayoutHeader& layout,
+                             char* buffer,
+                             butil::IOBuf* tensor_attachment = nullptr) {
+  char* descriptor = buffer;
+  write_input_layout(descriptor, layout);
   RawInputSerializeContext context{
-      {buffer, 0}, {payload_base + layout.tensor_arena_offset, 0}};
+      {descriptor, 0},
+      {tensor_attachment ? nullptr : buffer + layout.tensor_arena_offset,
+       0,
+       tensor_attachment}};
   serialize_forward_input_sections(input, context);
-
-  CHECK_EQ(context.descriptor.size, layout.descriptor_bytes)
-      << "forward input descriptor size mismatch";
-  CHECK_EQ(context.tensor_arena.size, layout.tensor_arena_bytes)
-      << "forward input tensor arena size mismatch";
-  buffer = payload_base + get_input_layout_size(layout);
+  CHECK_EQ(context.descriptor.size, layout.descriptor_bytes);
+  CHECK_EQ(context.tensor_arena.size, layout.tensor_arena_bytes);
+  const auto padding = layout.tensor_arena_offset - kPackedInputHeaderBytes -
+                       layout.descriptor_bytes;
+  std::memset(descriptor + layout.descriptor_bytes, 0, padding);
+  return context.tensor_arena.write_ok;
 }
 
-bool valid_host_output_tensor(const torch::Tensor& tensor,
-                              torch::ScalarType dtype) {
-  return !tensor.defined() ||
-         (tensor.device().is_cpu() && tensor.is_contiguous() &&
-          tensor.scalar_type() == dtype);
+bool measure_output_tensors(const std::vector<torch::Tensor>& tensors,
+                            uint64_t& payload_bytes) {
+  if (tensors.size() > std::numeric_limits<int32_t>::max()) {
+    return false;
+  }
+  for (const auto& tensor : tensors) {
+    if (!tensor.defined() || !tensor.device().is_cpu() ||
+        !tensor.is_contiguous() || tensor.dim() == 0 || tensor.dim() > 64 ||
+        !supports_packed_tensor_dtype(tensor.scalar_type())) {
+      return false;
+    }
+    payload_bytes += 2 * sizeof(uint64_t) + tensor.dim() * sizeof(int64_t) +
+                     sizeof(int8_t) + tensor.nbytes();
+  }
+  return true;
 }
 
+constexpr uint64_t kMinimumRowBytes =
+    2 * sizeof(uint64_t) + sizeof(int32_t) + 3 * sizeof(int64_t);
+
+// Bounds and ownership are transport concerns shared by the independent output
+// readers. Tensor payloads must outlive reuse or destruction of the SHM
+// segment.
 bool read_raw_token(packed::Reader& reader, RawToken& token) {
   bool has_logprob = false;
   if (!reader.read(token.id) || !reader.read(has_logprob)) {
@@ -1992,33 +1290,32 @@ bool unpack_from_input_host_buffer(const ForwardInput& input,
                                    ForwardInput& output,
                                    const torch::Device& device,
                                    torch::ScalarType dtype) {
-  if (!input.runtime.input_host_buffer.defined() ||
-      !input.runtime.input_host_buffer.device().is_cpu() ||
-      input.runtime.input_host_buffer.numel() == 0) {
+  const auto& host_buffer = input.runtime.input_host_buffer;
+  if (!host_buffer.defined() || !host_buffer.device().is_cpu()) {
     return false;
   }
-
-  const auto& host_buffer = input.runtime.input_host_buffer;
   RawInputLayoutHeader layout;
-  if (!read_token_input_layout(static_cast<const char*>(host_buffer.data_ptr()),
-                               host_buffer.numel(),
-                               layout)) {
+  if (!read_token_layout(static_cast<const char*>(host_buffer.data_ptr()),
+                         host_buffer.numel(),
+                         layout)) {
     return false;
   }
   const bool materialize_device_buffer =
-      supports_contiguous_input_buffer(device.type()) &&
-      ExecutionConfig::get_instance().use_contiguous_input_buffer();
+      detail::use_contiguous_input_buffer(device);
   output = input.clone();
-  deserialize_forward_input_payload(
-      static_cast<const char*>(output.runtime.input_host_buffer.data_ptr()),
-      layout,
-      output,
-      device,
-      /*stream=*/nullptr,
-      materialize_device_buffer);
-  CHECK(input.input_host_sample_count == kUnknownPackedSampleCount ||
-        input.input_host_sample_count == output.input_host_sample_count)
-      << "Packed sample count does not match the sampling sequence count";
+  DeviceBufferSession session;
+  if (!deserialize_forward_input_payload(
+          static_cast<const char*>(output.runtime.input_host_buffer.data_ptr()),
+          layout,
+          output,
+          device,
+          materialize_device_buffer ? &session : nullptr)) {
+    return false;
+  }
+  if (input.input_host_sample_count != kUnknownPackedSampleCount &&
+      input.input_host_sample_count != output.input_host_sample_count) {
+    return false;
+  }
   auto normalize_float_param = [&](torch::Tensor& tensor) {
     if (tensor.defined() && tensor.scalar_type() != dtype) {
       tensor = tensor.to(torch::TensorOptions().device(device).dtype(dtype));
@@ -2033,7 +1330,7 @@ bool unpack_from_input_host_buffer(const ForwardInput& input,
     normalize_float_param(output.sampling_params.min_p());
 
     output.positions = detail::normalize_positions_for_device(output.positions);
-    return output.runtime.device_tensors_ready;
+    return true;
   }
 
   // For devices without contiguous-input-buffer support, unpack to CPU tensors
@@ -2044,265 +1341,202 @@ bool unpack_from_input_host_buffer(const ForwardInput& input,
 
 }  // namespace detail
 
-namespace {
+bool ForwardInputEncoding::encode(const ForwardInput& input,
+                                  proto::PackedForwardInput* metadata,
+                                  butil::IOBuf& attachment) {
+  std::call_once(
+      once_, [&] { valid_ = input.to_packed_proto(&metadata_, &attachment_); });
+  if (!valid_) {
+    return false;
+  }
+  *metadata = metadata_;
+  attachment.append(attachment_);
+  return true;
+}
 
-bool token_input_to_packed_proto(
-    const ForwardInput& input,
+bool ForwardInput::to_packed_proto(
     proto::PackedForwardInput* packed_forward_input,
-    butil::IOBuf* attachment = nullptr) {
-  CHECK(packed_forward_input != nullptr);
+    butil::IOBuf* attachment) const {
+  if (attachment != nullptr && !attachment->empty()) {
+    return false;
+  }
 
-  const auto& sampling = input.sampling_params;
-  // The packed layout stores the per-sequence fields as flat vectors;
-  // anything else (e.g. a reshaped [1, N] view) would serialize with a
-  // mismatched shape and corrupt the unpack-side sample count.
-  if ((sampling.logits_indices().defined() &&
-       sampling.logits_indices().dim() != 1) ||
-      (sampling.do_sample().defined() && sampling.do_sample().dim() != 1)) {
+  if ((sampling_params.logits_indices().defined() &&
+       sampling_params.logits_indices().dim() != 1) ||
+      (sampling_params.do_sample().defined() &&
+       sampling_params.do_sample().dim() != 1)) {
     LOG(ERROR) << "Packed sampling fields must be 1-D vectors";
     return false;
   }
-  const int64_t num_seqs = sampling.num_sample_seqs();
+  const int64_t num_seqs = sampling_params.num_sample_seqs();
   if (num_seqs > std::numeric_limits<int32_t>::max()) {
     LOG(ERROR) << "Packed sample count exceeds int32 bounds";
     return false;
   }
-  const int32_t sample_count = static_cast<int32_t>(num_seqs);
-  const RawInputLayoutHeader layout = calculate_forward_input_layout(input);
-  const uint64_t payload_size = get_input_layout_size(layout);
-  if (attachment != nullptr) {
+  if (!valid_vector_fields(*this)) {
+    return false;
+  }
+  const auto layout = calculate_forward_input_layout(*this);
+  if (!attachment) {
+    auto& payload = *packed_forward_input->mutable_payload();
+    payload.resize(packed::get_input_layout_size(layout));
+    serialize_forward_input(*this, layout, payload.data());
+  } else {
     // IOBuf external blocks use a uint32 capacity with reserved overhead.
-    if (!attachment->empty() || payload_size > 0xFFFFFFFFULL - 100) {
+    if (packed::get_input_layout_size(layout) > 0xFFFFFFFFULL - 100) {
       return false;
     }
-    if (payload_size < kMinBorrowedTensorBytes) {
-      auto payload =
-          std::make_unique<char[]>(static_cast<size_t>(payload_size));
-      char* cursor = payload.get();
-      serialize_forward_input(input, layout, cursor);
-      CHECK_EQ(cursor, payload.get() + payload_size);
-      if (attachment->append_user_data(
-              payload.get(), payload_size, [](void* data) {
-                delete[] static_cast<char*>(data);
-              }) != 0) {
-        return false;
-      }
-      payload.release();
-    } else {
-      // Only metadata is contiguous on the sender. Tensor bytes keep their
-      // existing storage until the final IOBuf reference is released.
-      auto descriptor = std::make_unique<char[]>(
-          static_cast<size_t>(layout.tensor_arena_offset));
-      char* cursor = descriptor.get();
-      write_input_layout(cursor, layout);
-      butil::IOBuf encoded;
-      if (encoded.append_user_data(
-              descriptor.get(), layout.tensor_arena_offset, [](void* data) {
-                delete[] static_cast<char*>(data);
-              }) != 0) {
-        return false;
-      }
-      descriptor.release();
-      RawInputSerializeContext context{{cursor, 0}, {nullptr, 0, &encoded}};
-      serialize_forward_input_sections(input, context);
-      CHECK_EQ(context.descriptor.size, layout.descriptor_bytes);
-      CHECK_EQ(context.tensor_arena.size, layout.tensor_arena_bytes);
-      if (!context.tensor_arena.write_ok) {
-        return false;
-      }
-      attachment->swap(encoded);
+    const bool borrow_tensors =
+        packed::get_input_layout_size(layout) >= kMinBorrowedTensorBytes;
+    const size_t block_size = borrow_tensors
+                                  ? layout.tensor_arena_offset
+                                  : packed::get_input_layout_size(layout);
+    auto block = std::make_unique<char[]>(block_size);
+    char* cursor = block.get();
+    butil::IOBuf encoded;
+    if (encoded.append_user_data(cursor, block_size, [](void* data) {
+          delete[] static_cast<char*>(data);
+        }) != 0) {
+      return false;
     }
+    block.release();
+    if (!serialize_forward_input(
+            *this, layout, cursor, borrow_tensors ? &encoded : nullptr)) {
+      return false;
+    }
+    attachment->swap(encoded);
     packed_forward_input->clear_payload();
-  } else {
-    std::string payload(static_cast<size_t>(payload_size), '\0');
-    char* cursor = payload.data();
-    serialize_forward_input(input, layout, cursor);
-    CHECK_EQ(cursor, payload.data() + payload.size());
-    packed_forward_input->mutable_payload()->swap(payload);
   }
-  packed_forward_input->set_sample_count(sample_count);
+  packed_forward_input->set_sample_count(static_cast<int32_t>(num_seqs));
   return true;
-}
-
-template <typename TokenIdAt>
-int64_t num_accepted_tokens(const TokenIdAt& token_id_at,
-                            int64_t row_index,
-                            int64_t token_columns,
-                            bool speculative) {
-  int64_t count = 0;
-  for (; count < token_columns; ++count) {
-    if (speculative && token_id_at(row_index * token_columns + count) < 0) {
-      break;
-    }
-  }
-  return count;
-}
-
-}  // namespace
-
-bool ForwardInput::to_packed_proto(
-    proto::PackedForwardInput* packed_forward_input) const {
-  return token_input_to_packed_proto(*this, packed_forward_input);
 }
 
 bool ForwardInput::from_packed_proto(
-    const proto::PackedForwardInput& packed_forward_input) {
-  return packed_proto_to_forward_input_impl(packed_forward_input, *this);
-}
+    const proto::PackedForwardInput& packed_forward_input,
+    const butil::IOBuf* attachment,
+    std::optional<bool> expected_vlm) {
+  const std::string& payload = packed_forward_input.payload();
+  if ((attachment && !payload.empty()) ||
+      packed_forward_input.sample_count() < 0) {
+    return false;
+  }
+  char header[kPackedInputHeaderBytes];
+  const size_t payload_size =
+      attachment != nullptr ? attachment->size() : payload.size();
+  const char* header_data = payload.data();
+  if (attachment != nullptr) {
+    if (attachment->copy_to(header, sizeof(header)) != sizeof(header)) {
+      return false;
+    }
+    header_data = header;
+  }
+  RawInputLayoutHeader layout;
+  if (!read_token_layout(header_data, payload_size, layout)) {
+    return false;
+  }
+  const bool is_vlm = layout.domain == PackedInputDomain::VLM;
+  if ((expected_vlm && *expected_vlm != is_vlm) ||
+      static_cast<uint64_t>(packed_forward_input.sample_count()) >
+          layout.tensor_arena_bytes / sizeof(int32_t)) {
+    return false;
+  }
 
-bool ForwardInput::to_packed_attachment(proto::PackedForwardInput* metadata,
-                                        butil::IOBuf& attachment) const {
-  return token_input_to_packed_proto(*this, metadata, &attachment);
-}
-
-bool ForwardInput::from_packed_attachment(
-    const proto::PackedForwardInput& metadata,
-    const butil::IOBuf& attachment) {
-  return packed_proto_to_forward_input_impl(metadata, *this, &attachment);
+  bool use_pinned_memory = false;
+#if defined(USE_NPU) || defined(USE_CUDA) || defined(USE_MUSA) || \
+    defined(USE_MLU)
+  use_pinned_memory =
+      ExecutionConfig::get_instance().use_contiguous_input_buffer();
+#endif
+  auto host_buffer = allocate_host_buffer(payload_size, use_pinned_memory);
+  void* destination = host_buffer.data_ptr();
+  if (attachment != nullptr) {
+    if (attachment->copy_to(destination, payload_size) != payload_size) {
+      return false;
+    }
+  } else {
+    std::memcpy(destination, payload.data(), payload_size);
+  }
+  if (is_vlm) {
+    input_params.multimodal.emplace();
+  } else {
+    input_params.multimodal.reset();
+  }
+  runtime.input_host_buffer = std::move(host_buffer);
+  runtime.input_host_buffer_has_layout = true;
+  runtime.device_tensors_ready = false;
+  input_host_sample_count = packed_forward_input.has_sample_count()
+                                ? packed_forward_input.sample_count()
+                                : kUnknownPackedSampleCount;
+  return true;
 }
 
 bool PackedForwardCodec::can_write_input(const ForwardInput& input,
-                                         size_t segment_size) {
-  return input_layout_fits(calculate_forward_input_layout(input), segment_size);
-}
-
-bool PackedForwardCodec::write_token_input(const ForwardInput& input) {
-  const RawInputLayoutHeader layout = calculate_forward_input_layout(input);
-  const uint64_t payload_size = get_input_layout_size(layout);
-  const uint64_t total_size = type_size<uint64_t> + payload_size;
-  if (unlikely(!input_layout_fits(layout, static_cast<size_t>(size())))) {
-    LOG(ERROR) << "forward input size overflow, total_size: " << total_size
-               << ", shm size: " << size();
-    return false;
-  }
-
-  char* data_ptr = static_cast<char*>(base_address());
-  write_data(data_ptr, payload_size);
-  serialize_forward_input(input, layout, data_ptr);
-
-  const uint64_t real_size =
-      static_cast<uint64_t>(data_ptr - static_cast<char*>(base_address()));
-  CHECK_EQ(total_size, real_size) << "total_size != real_size.";
-  return true;
-}
-
-bool PackedForwardCodec::read_token_input(
-    ForwardInput& input,
-    const torch::Device& device,
-    InputDeviceMaterializationPolicy policy) {
-  constexpr int64_t kPrefixSize = sizeof(uint64_t);
-  if (size() < kPrefixSize) {
-    return false;
-  }
-  const char* data_ptr = static_cast<char*>(base_address());
-  uint64_t total_size;
-  read_data(data_ptr, total_size);
-  if (total_size > static_cast<uint64_t>(size() - kPrefixSize)) {
-    return false;
-  }
-  RawInputLayoutHeader layout;
-  if (!read_token_input_layout(data_ptr, total_size, layout)) {
-    return false;
-  }
-  const bool materialize_device_buffer =
-      policy == InputDeviceMaterializationPolicy::MATERIALIZE_ON_READ &&
-      detail::supports_contiguous_input_buffer(device.type()) &&
-      ExecutionConfig::get_instance().use_contiguous_input_buffer();
-  if (!materialize_device_buffer) {
-    // Without a device-buffer session, tensor views need owned host storage
-    // to outlive SHM reuse and unmapping.
-    input.runtime.input_host_buffer =
-        torch::empty({static_cast<int64_t>(total_size)},
-                     torch::TensorOptions()
-                         .dtype(torch::kUInt8)
-                         .device(torch::kCPU)
-                         .pinned_memory(/*pinned_memory=*/!device.is_cpu()));
-    std::memcpy(
-        input.runtime.input_host_buffer.data_ptr(), data_ptr, total_size);
-    data_ptr =
-        static_cast<const char*>(input.runtime.input_host_buffer.data_ptr());
-  }
-  deserialize_forward_input_payload(
-      data_ptr, layout, input, device, stream_, materialize_device_buffer);
-
-  return true;
+                                         size_t capacity) {
+  return valid_vector_fields(input) &&
+         input_layout_fits(calculate_forward_input_layout(input), capacity);
 }
 
 bool PackedForwardCodec::input_write(const ForwardInput& input) {
-  return write_token_input(input);
+  if (!valid_vector_fields(input)) {
+    return false;
+  }
+  const auto layout = calculate_forward_input_layout(input);
+  if (ABSL_PREDICT_FALSE(!input_layout_fits(layout, capacity_))) {
+    LOG(ERROR) << "Forward input exceeds shared memory capacity " << capacity_;
+    return false;
+  }
+  char* data = data_;
+  write_data(data, packed::get_input_layout_size(layout));
+  serialize_forward_input(input, layout, data);
+  return true;
 }
 
 bool PackedForwardCodec::input_read(ForwardInput& input,
                                     const torch::Device& device,
-                                    InputDeviceMaterializationPolicy policy) {
-  return read_token_input(input, device, policy);
+                                    Stream* input_copy_stream) {
+  const auto payload = read_shm_input_payload(data_, capacity_);
+  const char* data_ptr = payload.data();
+  RawInputLayoutHeader layout;
+  if (!read_token_layout(data_ptr, payload.size(), layout)) {
+    return false;
+  }
+  if (!input_copy_stream) {
+    // Without a device-buffer session, tensor views need owned host storage
+    // to outlive SHM reuse and unmapping.
+    input.runtime.input_host_buffer =
+        allocate_host_buffer(payload.size(), !device.is_cpu());
+    data_ptr = static_cast<const char*>(std::memcpy(
+        input.runtime.input_host_buffer.data_ptr(), data_ptr, payload.size()));
+  }
+  DeviceBufferSession session;
+  session.stream_ = input_copy_stream;
+  const bool decoded = deserialize_forward_input_payload(
+      data_ptr, layout, input, device, input_copy_stream ? &session : nullptr);
+  if (input_copy_stream) {
+    CHECK_EQ(input_copy_stream->synchronize(), 0)
+        << "failed to synchronize the packed input device copy";
+  }
+  return decoded;
 }
 
 bool PackedForwardCodec::write_token_output(
     const ForwardOutput& output,
-    const std::vector<SpeculativeTokenStats>& speculative_token_stats,
-    const char* domain) {
+    const std::vector<SpeculativeTokenStats>& speculative_token_stats) {
   const SampleOutput& sampled = output.sample_output;
   const torch::Tensor& tokens = sampled.next_tokens;
   const torch::Tensor& embeddings = sampled.embeddings;
-  if ((tokens.defined() &&
-       (!tokens.device().is_cpu() || !tokens.is_contiguous() ||
-        (tokens.scalar_type() != torch::kInt32 &&
-         tokens.scalar_type() != torch::kInt64) ||
-        (tokens.dim() != 1 && tokens.dim() != 2))) ||
-      !valid_host_output_tensor(sampled.logprobs, torch::kFloat32) ||
-      !valid_host_output_tensor(sampled.top_tokens, torch::kInt64) ||
-      !valid_host_output_tensor(sampled.top_logprobs, torch::kFloat32) ||
-      !valid_host_output_tensor(embeddings, torch::kFloat32) ||
-      !valid_host_output_tensor(output.expert_load_data, torch::kInt64)) {
-    LOG(ERROR) << "Invalid " << domain << " shared-memory output tensor layout";
+  const auto sequence_count =
+      validated_token_sequence_count(output, speculative_token_stats);
+  if (!sequence_count) {
+    LOG(ERROR) << "Invalid token shared-memory output layout";
     return false;
   }
-  if (sampled.top_tokens.defined() != sampled.top_logprobs.defined() ||
-      (sampled.top_tokens.defined() && !sampled.logprobs.defined()) ||
-      (sampled.logprobs.defined() &&
-       (!tokens.defined() || sampled.logprobs.sizes() != tokens.sizes()))) {
-    LOG(ERROR) << "Invalid " << domain << " sampled probability layout";
-    return false;
-  }
-  if (sampled.top_tokens.defined()) {
-    if (!tokens.defined() || sampled.top_tokens.dim() != tokens.dim() + 1 ||
-        sampled.top_tokens.sizes() != sampled.top_logprobs.sizes() ||
-        sampled.top_tokens.sizes().slice(0, tokens.dim()) != tokens.sizes()) {
-      LOG(ERROR) << "Invalid " << domain << " top-k output layout";
-      return false;
-    }
-  }
-  if (embeddings.defined()) {
-    const int64_t expected_rank = tokens.defined() && tokens.dim() == 2 ? 3 : 2;
-    if (embeddings.dim() != expected_rank || embeddings.numel() == 0 ||
-        (tokens.defined() && embeddings.size(0) != tokens.size(0)) ||
-        (tokens.defined() && tokens.dim() == 2 &&
-         embeddings.size(1) != tokens.size(1))) {
-      LOG(ERROR) << "Invalid " << domain << " embedding output layout";
-      return false;
-    }
-  }
-  int64_t row_count = tokens.defined() ? tokens.size(0) : 0;
-  if (embeddings.defined()) {
-    row_count = std::max(row_count, embeddings.size(0));
-  }
-  row_count =
-      std::max(row_count, static_cast<int64_t>(sampled.mm_embeddings.size()));
-  if ((tokens.defined() && (tokens.dim() == 2 || tokens.numel() > 0) &&
-       tokens.size(0) != row_count) ||
-      (embeddings.defined() && embeddings.size(0) != row_count) ||
-      (!speculative_token_stats.empty() &&
-       speculative_token_stats.size() != static_cast<size_t>(row_count))) {
-    LOG(ERROR) << "Mismatched " << domain << " shared-memory output row counts";
-    return false;
-  }
+  const int64_t row_count = *sequence_count;
+  uint64_t payload_bytes = sizeof(uint64_t) + row_count * kMinimumRowBytes;
   for (const auto& row : sampled.mm_embeddings) {
-    for (const torch::Tensor& tensor : row) {
-      if (!valid_dense_output_tensor(tensor)) {
-        LOG(ERROR) << "Invalid " << domain << " multimodal embedding tensor";
-        return false;
-      }
+    if (!measure_output_tensors(row, payload_bytes)) {
+      LOG(ERROR) << "Invalid multimodal embedding tensor";
+      return false;
     }
   }
   const bool speculative = tokens.defined() && tokens.dim() == 2;
@@ -2338,28 +1572,27 @@ bool PackedForwardCodec::write_token_output(
       sizeof(int64_t) + sizeof(bool) + (has_logprobs ? sizeof(float) : 0) +
       3 * sizeof(uint64_t) + top_count * (sizeof(int64_t) + sizeof(float)) +
       embedding_count * sizeof(float);
-  uint64_t payload_bytes = sizeof(uint64_t);
-  for (int64_t row_index = 0; row_index < row_count; ++row_index) {
-    const int64_t serialized_tokens =
-        num_accepted_tokens(token_id_at, row_index, token_columns, speculative);
-    payload_bytes += sizeof(uint64_t) +
-                     static_cast<uint64_t>(serialized_tokens) * token_bytes;
-    payload_bytes +=
-        row_index < static_cast<int64_t>(sampled.mm_embeddings.size())
-            ? get_vector_tensor_size(sampled.mm_embeddings[row_index])
-            : sizeof(int32_t);
-    payload_bytes += sizeof(uint64_t) + 3 * sizeof(int64_t);
+  if (speculative) {
+    for (int64_t row_index = 0; row_index < row_count; ++row_index) {
+      const int64_t offset = row_index * token_columns;
+      for (int64_t col = 0;
+           col < token_columns && token_id_at(offset + col) >= 0;
+           ++col) {
+        payload_bytes += token_bytes;
+      }
+    }
+  } else {
+    payload_bytes += row_count * token_bytes;
   }
-  payload_bytes += type_size<uint64_t>;
+  payload_bytes += sizeof(uint64_t);
   for (const JsonObjectOutputError& error : output.json_object_errors) {
-    payload_bytes += get_string_size(error.sample_sequence_id);
-    payload_bytes += get_string_size(error.message);
+    payload_bytes += 2 * sizeof(uint64_t) + error.sample_sequence_id.size() +
+                     error.message.size();
   }
   payload_bytes += sizeof(uint64_t) + expert_count * sizeof(int64_t);
   payload_bytes += sizeof(int64_t) + sizeof(bool);
-  if (size() < 0 || payload_bytes > static_cast<uint64_t>(size())) {
-    LOG(ERROR) << domain
-               << " shared-memory output size exceeds segment capacity";
+  if (payload_bytes > capacity_) {
+    LOG(ERROR) << "Token shared-memory output size exceeds segment capacity";
     return false;
   }
 
@@ -2371,17 +1604,18 @@ bool PackedForwardCodec::write_token_output(
       top_count > 0 ? sampled.top_logprobs.const_data_ptr<float>() : nullptr;
   const float* embedding_values =
       embedding_count > 0 ? embeddings.const_data_ptr<float>() : nullptr;
-  char* cursor = static_cast<char*>(base_address());
-  const char* payload_begin = cursor;
+  char* cursor = data_;
   write_data(cursor, static_cast<uint64_t>(row_count));
   for (int64_t row_index = 0; row_index < row_count; ++row_index) {
-    const int64_t accepted_tokens =
-        num_accepted_tokens(token_id_at, row_index, token_columns, speculative);
-    write_data(cursor, static_cast<uint64_t>(accepted_tokens));
-    for (int64_t token_index = 0; token_index < accepted_tokens;
-         ++token_index) {
+    char* count_position = cursor;
+    cursor += sizeof(uint64_t);
+    int64_t token_index = 0;
+    for (; token_index < token_columns; ++token_index) {
       const int64_t offset = row_index * token_columns + token_index;
       const int64_t token_id = token_id_at(offset);
+      if (speculative && token_id < 0) {
+        break;
+      }
       write_data(cursor, token_id);
       write_data(cursor, has_logprobs);
       if (has_logprobs) {
@@ -2401,6 +1635,7 @@ bool PackedForwardCodec::write_token_output(
                               : nullptr,
                           embedding_count);
     }
+    write_data(count_position, static_cast<uint64_t>(token_index));
     if (row_index < static_cast<int64_t>(sampled.mm_embeddings.size())) {
       write_vector_tensor(cursor, sampled.mm_embeddings[row_index]);
     } else {
@@ -2423,21 +1658,14 @@ bool PackedForwardCodec::write_token_output(
                       expert_count);
   write_data(cursor, output.prepared_token);
   write_data(cursor, /*has_application_output=*/false);
-  CHECK_EQ(static_cast<uint64_t>(cursor - payload_begin), payload_bytes);
+  CHECK_EQ(static_cast<uint64_t>(cursor - data_), payload_bytes);
   return true;
 }
 
-bool PackedForwardCodec::read_token_output(RawForwardOutput& output,
-                                           const char* domain) {
-  if (size() < 0) {
-    return false;
-  }
-  packed::Reader reader(static_cast<const char*>(base_address()),
-                        static_cast<uint64_t>(size()));
+bool PackedForwardCodec::read_token_output(RawForwardOutput& output) {
+  packed::Reader reader(data_, capacity_);
   RawForwardOutput decoded;
   uint64_t rows = 0;
-  constexpr uint64_t kMinimumRowBytes =
-      2 * sizeof(uint64_t) + sizeof(int32_t) + 3 * sizeof(int64_t);
   if (!reader.read_count(rows, kMinimumRowBytes)) {
     return false;
   }
@@ -2448,13 +1676,11 @@ bool PackedForwardCodec::read_token_output(RawForwardOutput& output,
     }
   }
   bool has_application_output = false;
-  bool valid_fields =
-      read_json_object_errors(reader, decoded.json_object_errors) &&
-      reader.read_vector(decoded.expert_load_data) &&
-      reader.read(decoded.prepared_token) &&
-      reader.read(has_application_output) && !has_application_output;
-  if (!valid_fields) {
-    LOG(ERROR) << "Invalid " << domain << " shared-memory output fields";
+  if (!read_json_object_errors(reader, decoded.json_object_errors) ||
+      !reader.read_vector(decoded.expert_load_data) ||
+      !reader.read(decoded.prepared_token) ||
+      !reader.read(has_application_output) || has_application_output) {
+    LOG(ERROR) << "Invalid shared-memory output fields";
     return false;
   }
   output = std::move(decoded);

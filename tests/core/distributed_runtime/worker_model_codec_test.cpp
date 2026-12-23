@@ -71,9 +71,11 @@ TEST_F(WorkerModelTokenCodecTest,
   source.prepared_token = 42;
   source.expert_load_data = torch::tensor({9}, torch::kInt64);
   proto::ForwardResponse encoded;
-  ASSERT_TRUE(encode_forward_output(source, {{1, 2}, {2, 3}}, &encoded));
+  constexpr int64_t kLargeRoundCount = (int64_t{1} << 33) + 5;
+  ASSERT_TRUE(
+      encode_output(source, {{1, 2, kLargeRoundCount}, {2, 3, 1}}, encoded));
   RawForwardOutput decoded = original_output();
-  ASSERT_TRUE(decode_forward_output(encoded, decoded));
+  ASSERT_TRUE(decode_output(encoded, decoded));
 
   ASSERT_EQ(decoded.outputs.size(), 2);
   ASSERT_EQ(decoded.outputs[0].tokens.size(), 1);
@@ -90,6 +92,9 @@ TEST_F(WorkerModelTokenCodecTest,
   EXPECT_EQ(
       decoded.outputs[0].speculative_token_stats.num_accepted_draft_tokens_, 1);
   EXPECT_EQ(decoded.outputs[1].speculative_token_stats.proposed_tokens, 3);
+  EXPECT_EQ(decoded.outputs[0].speculative_token_stats.verified_rounds,
+            kLargeRoundCount);
+  EXPECT_EQ(decoded.outputs[1].speculative_token_stats.verified_rounds, 1);
   EXPECT_EQ(decoded.prepared_token, 42);
   EXPECT_EQ(decoded.expert_load_data, (std::vector<int64_t>{9}));
 
@@ -112,13 +117,13 @@ TEST_F(WorkerModelTokenCodecTest,
       source.expert_load_data = torch::tensor({{0, 2}, {3, 0}}, torch::kInt64);
       source.prepared_token = 0;
       proto::ForwardResponse encoded;
-      ASSERT_TRUE(encode_forward_output(source, {}, &encoded));
+      ASSERT_TRUE(encode_output(source, {}, encoded));
       source.expert_load_data.zero_();
       source.prepared_token = -1;
       EPLBConfig::get_instance().enable_eplb(!global_enabled);
 
       RawForwardOutput decoded;
-      ASSERT_TRUE(decode_forward_output(encoded, decoded));
+      ASSERT_TRUE(decode_output(encoded, decoded));
       EXPECT_EQ(decoded.outputs.size(), has_sampled_tokens ? 1 : 0);
       EXPECT_EQ(decoded.expert_load_data, (std::vector<int64_t>{0, 2, 3, 0}));
       EXPECT_EQ(decoded.prepared_token, 0);
@@ -139,15 +144,28 @@ TEST_F(WorkerModelTokenCodecTest,
       }
       source.prepared_token = prepared_token;
       proto::ForwardResponse encoded;
-      ASSERT_TRUE(encode_forward_output(source, {}, &encoded));
+      ASSERT_TRUE(encode_output(source, {}, encoded));
       RawForwardOutput decoded = original_output();
       decoded.expert_load_data = {9};
-      ASSERT_TRUE(decode_forward_output(encoded, decoded));
+      ASSERT_TRUE(decode_output(encoded, decoded));
       EXPECT_EQ(decoded.outputs.size(), has_sampled_tokens ? 1 : 0);
       EXPECT_TRUE(decoded.expert_load_data.empty());
       EXPECT_EQ(decoded.prepared_token, prepared_token);
     }
   }
+}
+
+TEST_F(WorkerModelTokenCodecTest, ExpertLoadsWithoutSampledTokens) {
+  ForwardOutput source;
+  source.expert_load_data =
+      torch::tensor({{0, 2}, {3, 0}}, /*options=*/torch::kInt64);
+  proto::ForwardResponse encoded;
+  ASSERT_TRUE(encode_output(source, {}, encoded));
+  source.expert_load_data.zero_();
+  RawForwardOutput decoded;
+  ASSERT_TRUE(decode_output(encoded, decoded));
+  EXPECT_TRUE(decoded.outputs.empty());
+  EXPECT_EQ(decoded.expert_load_data, (std::vector<int64_t>{0, 2, 3, 0}));
 }
 
 TEST_F(WorkerModelTokenCodecTest,
@@ -157,7 +175,7 @@ TEST_F(WorkerModelTokenCodecTest,
   const std::string original = destination.SerializeAsString();
   ForwardOutput valid;
   valid.sample_output.next_tokens = torch::tensor({7, 8}, torch::kInt32);
-  std::vector<ForwardOutput> invalid_inputs(8, valid);
+  std::vector<ForwardOutput> invalid_inputs(11, valid);
   invalid_inputs[0].sample_output.next_tokens = torch::tensor({7.0f, 8.0f});
   invalid_inputs[1].sample_output.logprobs = torch::tensor({-0.5f});
   invalid_inputs[2].sample_output.top_tokens =
@@ -173,14 +191,21 @@ TEST_F(WorkerModelTokenCodecTest,
   invalid_inputs[7].sample_output.next_tokens =
       torch::tensor({{7, 8}, {9, 10}}, torch::kInt32);
   invalid_inputs[7].sample_output.mm_embeddings = {{torch::Tensor()}};
+  invalid_inputs[8].sample_output.top_tokens =
+      invalid_inputs[2].sample_output.top_tokens;
+  invalid_inputs[8].sample_output.top_logprobs =
+      torch::tensor({{-0.5f}, {-1.0f}});
+  invalid_inputs[9].sample_output.embeddings = torch::tensor({{1.0f}});
+  invalid_inputs[10].sample_output.next_tokens =
+      torch::empty(/*size=*/{0}, /*options=*/torch::kInt32);
+  invalid_inputs[10].sample_output.embeddings = torch::tensor({{1.0f}, {2.0f}});
 
   for (const ForwardOutput& invalid : invalid_inputs) {
-    EXPECT_FALSE(encode_forward_output(invalid, {}, &destination));
+    EXPECT_FALSE(encode_output(invalid, {}, destination));
     EXPECT_EQ(destination.SerializeAsString(), original);
   }
-  EXPECT_FALSE(encode_forward_output(valid, {{1, 2}}, &destination));
+  EXPECT_FALSE(encode_output(valid, {{1, 2}}, destination));
   EXPECT_EQ(destination.SerializeAsString(), original);
-  EXPECT_FALSE(encode_forward_output(valid, {}, /*response=*/nullptr));
 }
 
 TEST_F(WorkerModelTokenCodecTest, MalformedPayloadsPreserveDecodedDestination) {
@@ -189,7 +214,7 @@ TEST_F(WorkerModelTokenCodecTest, MalformedPayloadsPreserveDecodedDestination) {
   invalid_inputs[1].add_outputs()->mutable_mm_embeddings()->add_tensors();
   for (const proto::ForwardResponse& invalid : invalid_inputs) {
     RawForwardOutput destination = original_output();
-    EXPECT_FALSE(decode_forward_output(invalid, destination));
+    EXPECT_FALSE(decode_output(invalid, destination));
     expect_original_output(destination);
   }
 }
@@ -209,9 +234,9 @@ TEST_F(WorkerModelTokenCodecTest, SpeculativePaddingPreservesPerTokenPayloads) {
   source.sample_output.mm_embeddings = {{torch::tensor({1.0f, 2.0f})},
                                         {torch::tensor({3.0f})}};
   proto::ForwardResponse encoded;
-  ASSERT_TRUE(encode_forward_output(source, {{1, 2}, {2, 2}}, &encoded));
+  ASSERT_TRUE(encode_output(source, {{1, 2}, {2, 2}}, encoded));
   RawForwardOutput decoded;
-  ASSERT_TRUE(decode_forward_output(encoded, decoded));
+  ASSERT_TRUE(decode_output(encoded, decoded));
   ASSERT_EQ(decoded.outputs.size(), 2);
   ASSERT_EQ(decoded.outputs[0].tokens.size(), 1);
   EXPECT_EQ(decoded.outputs[0].tokens[0].id, 7);
@@ -242,12 +267,12 @@ TEST_F(WorkerModelTokenCodecTest,
   ForwardOutput source;
   source.sample_output.next_tokens = torch::empty({0, 2}, torch::kInt64);
   source.sample_output.mm_embeddings = {{torch::tensor({1.0f})}};
-  EXPECT_FALSE(encode_forward_output(source, {}, &destination));
+  EXPECT_FALSE(encode_output(source, {}, destination));
   EXPECT_EQ(destination.SerializeAsString(), original);
 
   source.sample_output.mm_embeddings.clear();
   source.sample_output.embeddings = torch::ones({1, 2, 1}, torch::kFloat32);
-  EXPECT_FALSE(encode_forward_output(source, {}, &destination));
+  EXPECT_FALSE(encode_output(source, {}, destination));
   EXPECT_EQ(destination.SerializeAsString(), original);
 }
 
@@ -257,9 +282,9 @@ TEST_F(WorkerModelTokenCodecTest,
   source.sample_output.next_tokens = torch::empty({1, 0}, torch::kInt64);
   source.sample_output.mm_embeddings = {{torch::tensor({1.0f, 2.0f})}};
   proto::ForwardResponse encoded;
-  ASSERT_TRUE(encode_forward_output(source, {}, &encoded));
+  ASSERT_TRUE(encode_output(source, {}, encoded));
   RawForwardOutput decoded;
-  ASSERT_TRUE(decode_forward_output(encoded, decoded));
+  ASSERT_TRUE(decode_output(encoded, decoded));
   ASSERT_EQ(decoded.outputs.size(), 1);
   EXPECT_TRUE(decoded.outputs[0].tokens.empty());
   ASSERT_EQ(decoded.outputs[0].mm_embeddings.size(), 1);
@@ -273,9 +298,9 @@ TEST_F(WorkerModelTokenCodecTest,
   source.sample_output.embeddings = torch::tensor({{1.0f, 2.0f}});
   proto::ForwardResponse encoded;
   encoded.add_json_object_errors()->set_message("stale");
-  ASSERT_TRUE(encode_forward_output(source, {}, &encoded));
+  ASSERT_TRUE(encode_output(source, {}, encoded));
   RawForwardOutput decoded = original_output();
-  ASSERT_TRUE(decode_forward_output(encoded, decoded));
+  ASSERT_TRUE(decode_output(encoded, decoded));
   ASSERT_EQ(decoded.outputs.size(), 1);
   ASSERT_EQ(decoded.outputs[0].tokens.size(), 1);
   EXPECT_EQ(decoded.outputs[0].tokens[0].id, -1);
@@ -285,8 +310,8 @@ TEST_F(WorkerModelTokenCodecTest,
 
   EXPECT_TRUE(decoded.json_object_errors.empty());
 
-  ASSERT_TRUE(encode_forward_output(ForwardOutput{}, {}, &encoded));
-  ASSERT_TRUE(decode_forward_output(encoded, decoded));
+  ASSERT_TRUE(encode_output(ForwardOutput{}, {}, encoded));
+  ASSERT_TRUE(decode_output(encoded, decoded));
   EXPECT_TRUE(decoded.outputs.empty());
   EXPECT_TRUE(decoded.expert_load_data.empty());
   EXPECT_EQ(decoded.prepared_token, -1);

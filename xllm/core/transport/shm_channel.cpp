@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <glog/logging.h>
 
+#include <type_traits>
 #include <utility>
 
 #include "core/transport/rpc_channel.h"
@@ -33,53 +34,58 @@ ShmChannel::ShmChannel(int32_t dp_group,
     : rpc_(std::move(rpc)),
       enable_shm_(options.enable_shm()),
       input_shm_size_(options.input_shm_size()) {
-  bool is_creator;
-
   std::string name_prefix =
       "xllm_" + net::extract_port(options.master_node_addr().value_or(""));
   if (is_driver) {
-    auto name = SharedMemoryTransport::create_unique_name(
-        name_prefix, dp_group, ForwardType::RAW_INPUT, rank);
-    input_shm_manager_ = std::make_unique<SharedMemoryTransport>(
-        name, options.input_shm_size(), is_creator, ForwardType::RAW_INPUT);
+    auto name = SharedMemoryTransport::input_name(name_prefix, dp_group);
+    input_shm_manager_ =
+        std::make_unique<SharedMemoryTransport>(name, options.input_shm_size());
     LOG(INFO) << "Create input shared memory manager with name: " << name
               << " and size: " << options.input_shm_size();
   }
 
-  auto name = SharedMemoryTransport::create_unique_name(
-      name_prefix, dp_group, ForwardType::RAW_OUTPUT, rank);
-  output_shm_manager_ = std::make_unique<SharedMemoryTransport>(
-      name, options.output_shm_size(), is_creator, ForwardType::RAW_OUTPUT);
+  auto name = SharedMemoryTransport::output_name(name_prefix, rank);
+  output_shm_manager_ =
+      std::make_unique<SharedMemoryTransport>(name, options.output_shm_size());
   LOG(INFO) << "Create output shared memory manager with name: " << name
             << " and size: " << options.output_shm_size();
+}
+
+bool ShmChannel::try_execute_shm(
+    const ForwardInput& input,
+    folly::Promise<std::optional<RawForwardOutput>>& promise) {
+  if (!enable_shm_) {
+    return false;
+  }
+  const bool input_fits =
+      input_shm_manager_
+          ? input_shm_manager_->input_write(input)
+          : SharedMemoryTransport::can_write_input(input, input_shm_size_);
+  if (!input_fits) {
+    enable_shm_ = false;
+    LOG(ERROR) << "Shared-memory input write failed, falling back to BRPC";
+    return false;
+  }
+
+  RawForwardOutput output;
+  const bool decoded = output_shm_manager_->output_read(output);
+  if (decoded) {
+    promise.setValue(std::move(output));
+  } else {
+    // Retrying after publication would execute the step twice.
+    LOG(ERROR) << "Shared-memory output read failed";
+    promise.setValue(std::nullopt);
+  }
+  return true;
 }
 
 void ShmChannel::execute_model_async(
     const ForwardInput& input,
     folly::Promise<std::optional<RawForwardOutput>>& promise,
     ForwardInputEncoding* encoding) {
-  if (enable_shm_) {
-    const bool input_fits =
-        input_shm_manager_
-            ? input_shm_manager_->input_write(input)
-            : SharedMemoryTransport::can_write_input(input, input_shm_size_);
-    if (!input_fits) {
-      enable_shm_ = false;
-      LOG(ERROR) << "Shared-memory input write failed, fallback to brpc";
-    } else {
-      RawForwardOutput output;
-      if (!output_shm_manager_->output_read(output)) {
-        LOG(ERROR) << "Shared-memory output read failed";
-        // The model has already executed. Retrying with BRPC would execute it
-        // twice and advance worker state again.
-        promise.setValue(std::nullopt);
-        return;
-      }
-      promise.setValue(std::move(output));
-      return;
-    }
+  if (!try_execute_shm(input, promise)) {
+    rpc_->execute_model_async(input, promise, encoding);
   }
-  rpc_->execute_model_async(input, promise, encoding);
 }
 
 ShmChannel::~ShmChannel() = default;

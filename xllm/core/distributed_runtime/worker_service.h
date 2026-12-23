@@ -30,9 +30,6 @@ class CollectiveCommunicator;
 class WorkerService final : public WorkerEndpoint {
  public:
   WorkerService(runtime::Options options, const torch::Device& device);
-  WorkerService(runtime::Options options,
-                const torch::Device& device,
-                std::unique_ptr<Worker> worker);
 
   ~WorkerService() override;
 

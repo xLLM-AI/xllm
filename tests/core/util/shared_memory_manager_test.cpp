@@ -40,16 +40,14 @@ TEST(SharedMemoryManagerTest, AttachingPreservesExistingContents) {
       "xllm_shm_attach_test_" + std::to_string(static_cast<int64_t>(getpid()));
   constexpr size_t kSize = 4096;
 
-  bool writer_is_creator = false;
-  SharedMemoryManager writer(name, kSize, writer_is_creator);
-  ASSERT_TRUE(writer_is_creator);
+  SharedMemoryManager writer(name, kSize);
+  ASSERT_TRUE(writer.is_creator());
   auto* writer_bytes = static_cast<uint8_t*>(writer.base_address());
   writer_bytes[0] = 0x5A;
   writer_bytes[kSize - 1] = 0xA5;
 
-  bool reader_is_creator = true;
-  SharedMemoryManager reader(name, kSize, reader_is_creator);
-  ASSERT_FALSE(reader_is_creator);
+  SharedMemoryManager reader(name, kSize);
+  ASSERT_FALSE(reader.is_creator());
   const auto* reader_bytes = static_cast<const uint8_t*>(reader.base_address());
   EXPECT_EQ(reader_bytes[0], 0x5A);
   EXPECT_EQ(reader_bytes[kSize - 1], 0xA5);
@@ -64,9 +62,8 @@ TEST(SharedMemoryManagerTest, ReclaimsStaleSegmentWithoutActiveOwner) {
   const pid_t child = fork();
   ASSERT_NE(child, -1);
   if (child == 0) {
-    bool child_is_creator = false;
-    SharedMemoryManager manager(name, kSize, child_is_creator);
-    if (!child_is_creator) {
+    SharedMemoryManager manager(name, kSize);
+    if (!manager.is_creator()) {
       _exit(2);
     }
     std::memset(manager.base_address(), 0xA5, kSize);
@@ -77,9 +74,8 @@ TEST(SharedMemoryManagerTest, ReclaimsStaleSegmentWithoutActiveOwner) {
   ASSERT_TRUE(WIFEXITED(child_status));
   ASSERT_EQ(WEXITSTATUS(child_status), 0);
 
-  bool is_creator = false;
-  SharedMemoryManager manager(name, kSize, is_creator);
-  EXPECT_TRUE(is_creator);
+  SharedMemoryManager manager(name, kSize);
+  EXPECT_TRUE(manager.is_creator());
   const auto* bytes = static_cast<const uint8_t*>(manager.base_address());
   EXPECT_EQ(bytes[0], 0);
   EXPECT_EQ(bytes[kSize - 1], 0);
@@ -100,10 +96,7 @@ TEST(SharedMemoryManagerTest, RejectsLegacyLayoutWithoutChangingIt) {
   legacy_address[0] = 0x5A;
 
   EXPECT_EXIT(
-      {
-        bool is_creator = false;
-        SharedMemoryManager manager(name, kSize, is_creator);
-      },
+      { SharedMemoryManager manager(name, kSize); },
       testing::KilledBySignal(SIGABRT),
       "incompatible shared memory layout");
 
@@ -123,10 +116,9 @@ TEST(SharedMemoryManagerTest, DoesNotCreatePerSegmentLockObjects) {
   shm_unlink(name.c_str());
   shm_unlink((name + ".lock").c_str());
 
-  bool is_creator = false;
   {
-    SharedMemoryManager manager(name, kSize, is_creator);
-    ASSERT_TRUE(is_creator);
+    SharedMemoryManager manager(name, kSize);
+    ASSERT_TRUE(manager.is_creator());
   }
 
   errno = 0;
@@ -144,13 +136,10 @@ TEST(SharedMemoryManagerTest, ConcurrentLastOwnerHandoffKeepsOneGeneration) {
 
   shm_unlink(name.c_str());
   for (int32_t iteration = 0; iteration < kIterations; ++iteration) {
-    bool owner_is_creator = false;
-    auto owner =
-        std::make_unique<SharedMemoryManager>(name, kSize, owner_is_creator);
-    ASSERT_TRUE(owner_is_creator);
+    auto owner = std::make_unique<SharedMemoryManager>(name, kSize);
+    ASSERT_TRUE(owner->is_creator());
 
     std::array<std::unique_ptr<SharedMemoryManager>, kThreads> managers;
-    std::array<bool, kThreads> creator_flags{};
     std::array<std::thread, kThreads> threads;
     std::atomic<int32_t> ready{0};
     std::atomic<bool> start{false};
@@ -160,8 +149,8 @@ TEST(SharedMemoryManagerTest, ConcurrentLastOwnerHandoffKeepsOneGeneration) {
         while (!start.load(std::memory_order_acquire)) {
           std::this_thread::yield();
         }
-        managers[thread_index] = std::make_unique<SharedMemoryManager>(
-            name, kSize, creator_flags[thread_index]);
+        managers[thread_index] =
+            std::make_unique<SharedMemoryManager>(name, kSize);
       });
     }
     while (ready.load(std::memory_order_acquire) != kThreads) {

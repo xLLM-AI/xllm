@@ -585,7 +585,7 @@ bool finish_forward_rpc(brpc::Controller& controller,
   }
   RawForwardOutput output;
   const BinaryPayload attachment(controller.response_attachment());
-  if (!decode_forward_output(response, output, &attachment)) {
+  if (!decode_output(response, output, &attachment)) {
     LOG(ERROR) << "Failed to decode worker output";
     promise.setValue(std::nullopt);
     return false;
@@ -617,8 +617,7 @@ void RpcChannel::execute_model_async(const ForwardInput& input,
   const bool encoded =
       encoding
           ? encoding->encode(input, request.mutable_packed_input(), attachment)
-          : input.to_packed_attachment(request.mutable_packed_input(),
-                                       attachment);
+          : input.to_packed_proto(request.mutable_packed_input(), &attachment);
   if (!encoded) {
     LOG(ERROR) << "Failed to pack ForwardInput for remote execution";
     promise.setValue(std::nullopt);

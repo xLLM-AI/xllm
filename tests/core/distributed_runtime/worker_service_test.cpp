@@ -16,7 +16,6 @@ limitations under the License.
 #include "core/distributed_runtime/worker_service.h"
 
 #include <brpc/controller.h>
-#include <c10/core/DeviceGuard.h>
 #include <gtest/gtest.h>
 #include <torch/torch.h>
 #include <unistd.h>
@@ -24,16 +23,14 @@ limitations under the License.
 #include <atomic>
 #include <chrono>
 #include <cstdint>
-#include <functional>
 #include <future>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <vector>
 
-#include "core/framework/config/execution_config.h"
 #include "core/framework/parallel_state/parallel_args.h"
-#include "core/platform/stream.h"
 #include "core/runtime/options.h"
 #include "core/runtime/worker_residency_state.h"
 #include "core/util/hash_util.h"
@@ -57,7 +54,7 @@ TEST_P(WorkerServiceOutputTest, WaitsForPendingCpuTokenSnapshot) {
   using namespace std::chrono_literals;
   runtime::Options options;
   options.enable_schedule_overlap(GetParam());
-  WorkerService service(options, torch::Device("npu:0"), nullptr);
+  WorkerService service(options, torch::Device(/*device_string=*/"npu:0"));
   Stream producer(torch::Device("npu:0"));
   ForwardOutput source;
   source.next_tokens_host = torch::full({1}, -1, torch::kInt64);
@@ -412,8 +409,8 @@ TEST(WorkerServiceTransferTest, IndependentStoreWritebacksCanOverlap) {
   const torch::Device device("npu:0");
   const ParallelArgs parallel(
       /*rank=*/0, /*world_size=*/1, /*process_group=*/nullptr);
-  WorkerService service(
-      options, device, std::make_unique<Worker>(parallel, device, options));
+  WorkerService service(options, device);
+  service.set_worker(std::make_unique<Worker>(parallel, device, options));
   service.TransferBlocks(&controllers[0], &request, &responses[0], &first);
   ASSERT_EQ(first.entered.get_future().wait_for(5s), std::future_status::ready);
   block->set_src_block_id(1);
@@ -425,28 +422,23 @@ TEST(WorkerServiceTransferTest, IndependentStoreWritebacksCanOverlap) {
   EXPECT_FALSE(controllers[1].Failed());
 }
 
-template <typename Request>
-void expect_rpc_rejection(
-    runtime::Options options,
-    bool initialized,
-    const Request& request,
-    void (WorkerService::*rpc)(google::protobuf::RpcController*,
-                               const Request*,
-                               proto::ForwardResponse*,
-                               google::protobuf::Closure*),
-    const std::string& expected_error,
-    const butil::IOBuf& attachment = {}) {
+template <typename Request, typename Rpc>
+void expect_rpc_rejection(runtime::Options options,
+                          bool initialized,
+                          const Request& request,
+                          Rpc rpc,
+                          const std::string& expected_error,
+                          const butil::IOBuf& attachment = {}) {
   brpc::Controller controller;
   controller.request_attachment().append(attachment);
   proto::ForwardResponse response;
   CountingClosure done;
   auto completed = done.get_future();
-  // The injected constructor marks the service initialized. A null Worker
-  // ensures rejected requests cannot accidentally enter model execution.
-  auto service = initialized ? std::make_unique<WorkerService>(
-                                   options, torch::Device("npu:0"), nullptr)
-                             : std::make_unique<WorkerService>(
-                                   options, torch::Device("npu:0"));
+  auto service = std::make_unique<WorkerService>(
+      options, torch::Device(/*device_string=*/"npu:0"));
+  if (initialized) {
+    service->set_worker(/*worker=*/nullptr);
+  }
   (service.get()->*rpc)(&controller, &request, &response, &done);
   EXPECT_EQ(completed.wait_for(std::chrono::seconds(5)),
             std::future_status::ready);
@@ -496,7 +488,7 @@ TEST(WorkerServiceModelRpcTest, RejectsMismatchedPackedDomainBeforeExecution) {
 
     butil::IOBuf attachment;
     ASSERT_TRUE(
-        input.to_packed_attachment(request.mutable_packed_input(), attachment));
+        input.to_packed_proto(request.mutable_packed_input(), &attachment));
     expect_rpc_rejection(options,
                          /*initialized=*/true,
                          request,
@@ -524,23 +516,6 @@ TEST(WorkerServiceModelRpcTest, LastStepRequiresInitializedOverlapWorker) {
                        "Last-step results require schedule overlap");
 }
 
-class WorkerServiceInputLifetimeTest : public ::testing::Test {
- protected:
-  void SetUp() override {
-    auto& config = ExecutionConfig::get_instance();
-    previous_contiguous_ = config.use_contiguous_input_buffer();
-    config.use_contiguous_input_buffer(false);
-  }
-
-  void TearDown() override {
-    ExecutionConfig::get_instance().use_contiguous_input_buffer(
-        previous_contiguous_);
-  }
-
- private:
-  bool previous_contiguous_ = false;
-};
-
 void expect_deferred_input_rebuilds_owned_host_views(bool is_multimodal) {
   const torch::Tensor expected_tokens = torch::tensor({11, 12}, torch::kInt32);
   const torch::Tensor expected_positions = torch::tensor({3, 4}, torch::kInt32);
@@ -550,13 +525,8 @@ void expect_deferred_input_rebuilds_owned_host_views(bool is_multimodal) {
     const std::string name =
         "worker_deferred_input_" + std::to_string(getpid()) + "_" +
         ::testing::UnitTest::GetInstance()->current_test_info()->name();
-    bool is_creator = false;
-    SharedMemoryTransport writer(
-        name, /*size=*/1 << 20, is_creator, ForwardType::RAW_INPUT);
-    ASSERT_TRUE(is_creator);
-    SharedMemoryTransport reader(
-        name, /*size=*/1 << 20, is_creator, ForwardType::RAW_INPUT);
-    ASSERT_FALSE(is_creator);
+    SharedMemoryTransport writer(name, /*size=*/1 << 20);
+    SharedMemoryTransport reader(name, /*size=*/1 << 20);
     ForwardInput source(is_multimodal);
     source.token_ids = expected_tokens;
     source.positions = expected_positions;
@@ -593,13 +563,13 @@ void expect_deferred_input_rebuilds_owned_host_views(bool is_multimodal) {
                            expected_blocks));
 }
 
-TEST_F(WorkerServiceInputLifetimeTest,
-       DeferredLlmPreparationRebuildsOwnedHostViewsAfterShmOverwrite) {
+TEST(WorkerServiceInputLifetimeTest,
+     DeferredLlmPreparationRebuildsOwnedHostViewsAfterShmOverwrite) {
   expect_deferred_input_rebuilds_owned_host_views(/*is_multimodal=*/false);
 }
 
-TEST_F(WorkerServiceInputLifetimeTest,
-       DeferredVlmPreparationRebuildsOwnedHostViewsAfterShmOverwrite) {
+TEST(WorkerServiceInputLifetimeTest,
+     DeferredVlmPreparationRebuildsOwnedHostViewsAfterShmOverwrite) {
   expect_deferred_input_rebuilds_owned_host_views(/*is_multimodal=*/true);
 }
 
@@ -612,17 +582,10 @@ TEST(WorkerServiceShutdownTest, JoinsIdleShmPollingThreadForBothInputFormats) {
         std::make_unique<WorkerService>(options, torch::Device("npu:0"));
     const std::string prefix = "worker_shutdown_" + std::to_string(getpid()) +
                                "_" + std::to_string(multimodal);
-    bool is_creator = false;
-    auto input =
-        std::make_unique<SharedMemoryTransport>(prefix + "_input",
-                                                /*size=*/1 << 20,
-                                                is_creator,
-                                                ForwardType::RAW_INPUT);
-    auto output =
-        std::make_unique<SharedMemoryTransport>(prefix + "_output",
-                                                /*size=*/1 << 20,
-                                                is_creator,
-                                                ForwardType::RAW_OUTPUT);
+    auto input = std::make_unique<SharedMemoryTransport>(prefix + "_input",
+                                                         /*size=*/1 << 20);
+    auto output = std::make_unique<SharedMemoryTransport>(prefix + "_output",
+                                                          /*size=*/1 << 20);
     service->create_polling_shm_thread(std::move(input), std::move(output));
     // No input is ever published: destruction must cancel the read and join,
     // including when shutdown races with the polling thread's first read.

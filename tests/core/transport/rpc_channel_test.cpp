@@ -191,7 +191,7 @@ class ModelRoutingService final : public proto::DistributeWorker {
         static_cast<brpc::Controller*>(controller)->request_attachment();
     ForwardInput input;
     if (!request->has_packed_input() ||
-        !input.from_packed_attachment(request->packed_input(), attachment)) {
+        !input.from_packed_proto(request->packed_input(), &attachment)) {
       controller->SetFailed("Invalid packed forward attachment");
       return;
     }
