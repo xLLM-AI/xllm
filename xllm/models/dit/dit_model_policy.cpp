@@ -393,12 +393,11 @@ const char* validate_minimax_h3_request(const DiTRequestParams& params) {
              : validate_minimax_h3_fl2va_request(params);
 }
 
-const char* validate_flux_request(const DiTRequestParams& params) {
+const char* validate_flux_inputs(const DiTRequestParams& params, bool fill) {
   const auto& generation = params.generation_params;
   if (params.request_kind != DiTRequestKind::kImage ||
-      generation.num_images_per_prompt != 1 ||
-      params.input_params.media_sources.size() != 0) {
-    return "Python FLUX.1 requires text-to-image input and one output image";
+      generation.num_images_per_prompt != 1) {
+    return "Python FLUX.1 generates one image per request";
   }
   // The scheduler allocates the full sequence before denoising starts.
   if (generation.num_inference_steps > 1000) {
@@ -438,21 +437,44 @@ const char* validate_flux_request(const DiTRequestParams& params) {
           !tensor.is_floating_point()) {
         return "Python FLUX.1 pooled_prompt_embed must be floating point [768]";
       }
-    } else if (source.name == "latent") {
-      // diffusers takes a given latent already packed.
+    } else if (source.name == "latent" ||
+               (fill && source.name == "masked_image_latent")) {
+      // Fill packs the masked image and all 16x16 mask pixels per token.
+      const bool masked = source.name == "masked_image_latent";
+      const int64_t width = 4 * kFluxLatentChannels +
+                            (masked ? kFluxLatentUnit * kFluxLatentUnit : 0);
       if (tensor.dim() != 2 ||
           tensor.size(0) != (generation.height / kFluxLatentUnit) *
                                 (generation.width / kFluxLatentUnit) ||
-          tensor.size(1) != 4 * kFluxLatentChannels ||
-          !tensor.is_floating_point()) {
-        return "Python FLUX.1 latent must be floating point [height/16 * "
-               "width/16, 64]";
+          tensor.size(1) != width || !tensor.is_floating_point()) {
+        return masked
+                   ? "Python FLUX.1 masked_image_latent must be floating point "
+                     "[height/16 * width/16, 320]"
+                   : "Python FLUX.1 latent must be floating point [height/16 * "
+                     "width/16, 64]";
       }
     } else {
       return "Unsupported tensor source for Python FLUX.1";
     }
   }
   return nullptr;
+}
+
+const char* validate_flux_request(const DiTRequestParams& params) {
+  if (params.input_params.media_sources.size() != 0) {
+    return "Python FLUX.1 requires text-to-image input";
+  }
+  return validate_flux_inputs(params, /*fill=*/false);
+}
+
+const char* validate_flux_fill_request(const DiTRequestParams& params) {
+  const auto& media = params.input_params.media_sources;
+  if (media.size() != 2 || !media.contains("image") ||
+      !media.contains("mask_image") || media.at(0).modality != "image" ||
+      media.at(1).modality != "image") {
+    return "Python FLUX.1 Fill requires one image and one mask_image";
+  }
+  return validate_flux_inputs(params, /*fill=*/true);
 }
 
 // Keyed the way resolve_dit_model_type reports a model: by the checkpoint
@@ -480,6 +502,9 @@ const std::unordered_map<std::string, DiTModelPolicy>& policy_table() {
             validate_qwen_image_edit_request</*AllowMultipleImages=*/true>}},
       {"FluxPipeline",
        {.validate = validate_flux, .validate_request = validate_flux_request}},
+      {"FluxFillPipeline",
+       {.validate = validate_flux,
+        .validate_request = validate_flux_fill_request}},
       {"MiniMaxH3ModularPipeline",
        {.cache_dit = true,
         .online_quantization = true,

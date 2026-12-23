@@ -21,7 +21,7 @@ python tools/build_fast_tokenizer_json.py --tokenizer-dir "$MODEL_PATH/tokenizer
 ## 启动服务
 
 以下示例使用一张 64 GB 昇腾 910B2、BF16 权重、Diffusers 0.43.0 和
-Transformers 5.23.0。将 `--model_impl` 改为 `native` 可使用 libtorch 实现。
+Transformers 5.23.0。FLUX.1-dev 可将 `--model_impl` 改为 `native` 使用 libtorch 实现。
 
 ```bash
 export ASCEND_RT_VISIBLE_DEVICES=0
@@ -66,4 +66,48 @@ curl http://127.0.0.1:8000/v1/image/generation \
       "output_type": "base64"
     }
   }'
+```
+
+## 使用 FLUX.1 Fill 修补图片
+
+将 `MODEL_PATH` 改为完整的 `FLUX.1-Fill-dev` 目录，按上面的命令准备分词器并用 Python 后端重启服务。检查点中的 `_class_name` 应为 `FluxFillPipeline`。示例沿用服务名 `flux-dev`。
+
+准备原图 `image.png` 和同尺寸的黑白掩码 `mask.png`。白色标记要重绘的区域。模型会重新解码整张图，掩码外的像素也可能变化。服务使用完整的去噪时间表，当前接口不读取 `strength`。
+
+如果已预计算 `input.masked_image_latent`，仍需提供两张图片。该张量包含掩码和被遮挡的原图编码，会覆盖本次请求中上传的掩码。
+
+```python
+import base64
+from pathlib import Path
+
+import requests
+
+files = {"image": "image.png", "mask_image": "mask.png"}
+sources = [
+    {
+        "type": "base64",
+        "modality": "image",
+        "name": name,
+        "base64": base64.b64encode(Path(path).read_bytes()).decode(),
+    }
+    for name, path in files.items()
+]
+response = requests.post(
+    "http://127.0.0.1:8000/v1/image/generation",
+    json={
+        "model": "flux-dev",
+        "input": {"prompt": "a blue ceramic teapot with gold trim", "media_sources": sources},
+        "parameters": {
+            "size": "1024*1024",
+            "num_inference_steps": 28,
+            "guidance_scale": 3.5,
+            "seed": 42,
+            "output_type": "base64",
+        },
+    },
+    timeout=180,
+)
+response.raise_for_status()
+result = response.json()["output"]["results"][0]["image"]
+Path("filled.png").write_bytes(base64.b64decode(result))
 ```
