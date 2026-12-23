@@ -39,6 +39,12 @@ def _image(pixels: torch.Tensor) -> Image.Image:
     return Image.fromarray(pixels[0].permute(1, 2, 0).cpu().numpy())
 
 
+def _pack_latents(latents: torch.Tensor) -> torch.Tensor:
+    batch_size, channels, height, width = latents.shape
+    patches = latents.reshape(batch_size, channels, height // 2, 2, width // 2, 2)
+    return patches.permute(0, 2, 4, 1, 3, 5).reshape(batch_size, -1, channels * 4)
+
+
 def _unpack_latents(latents: torch.Tensor, height: int, width: int, vae_scale_factor: int) -> torch.Tensor:
     # The transformer sees one token per 2x2 latent patch, with the four pixels
     # of a patch folded into the channel axis.
@@ -275,8 +281,6 @@ class FluxControlT2IPipeline(FluxT2IPipeline):
         vae = pipeline.vae
         encoded = vae.encode(control).latent_dist.sample(generator=generator)
         encoded = (encoded - vae.config.shift_factor) * vae.config.scaling_factor
-        b, c, h, w = encoded.shape
-        patches = encoded.reshape(b, c, h // 2, 2, w // 2, 2)
-        packed = patches.permute(0, 2, 4, 1, 3, 5).reshape(b, -1, c * 4)
+        packed = _pack_latents(encoded)
         latents, ids, _ = super()._prepare_latents(pipeline, batch, tensors, generator)
         return latents, ids, packed
