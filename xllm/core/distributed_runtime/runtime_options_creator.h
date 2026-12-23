@@ -84,6 +84,7 @@ inline runtime::Options create_runtime_options(
       .enable_service_routing(options.enable_service_routing())
       .server_idx(options.server_idx())
       .enable_graph(options.enable_graph())
+      .disable_graph_warmup(options.disable_graph_warmup())
       .enable_torch_compile(options.enable_torch_compile())
       .enable_dsa_multi_stream(options.enable_dsa_multi_stream())
       .enable_attn_dp_weight_sharding(options.enable_attn_dp_weight_sharding())

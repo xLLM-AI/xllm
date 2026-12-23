@@ -29,6 +29,27 @@ In the xLLM engine, Graph Mode provides the following:
     prepared while it executes, and draft workers keep a single set. The cost is twice the graph
     instances and static inputs, about 450 MB at a decode limit of 32.
 
+### KV capacity graphs for Python decode on Ascend
+
+For ordinary generation with `--model_impl=python --enable_graph=true`, the
+runner can capture paged attention at several KV capacities during startup.
+DP, CP, KV split and layerwise split must each be 1. Tensor parallelism is
+supported. The backend must read live sequence lengths from the device.
+Backends that require host lengths retain the usual decode path, including
+double buffering when enabled.
+
+The host selects the smallest captured tier covering the longest KV bound
+in the batch. Attention masks the unused tail on the device. Tiers start at
+4 pages and grow by a factor of 4. The last tier covers the full table and
+absorbs any tier greater than half its size. A 321-page table uses 4, 16,
+64 and 321 pages.
+
+This avoids updating each layer's host lengths on every replay. Each decode
+batch shape needs one graph per tier, which increases startup time and graph
+memory. Shorter sequences can pay for a longer sequence in the same batch.
+Rounding can change generated tokens. Use `--disable_graph_warmup=true` to
+keep lazy capture for ordinary decode.
+
 ### Multimodal Encoder Graph
   - `enable_graph` captures decode steps, so the vision encoder still dispatches one operator at a
     time from the Host. With `enable_graph_mm_encoder`, Python Qwen3-VL captures a separate encoder

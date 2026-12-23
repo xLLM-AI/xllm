@@ -201,10 +201,9 @@ class DecodeAclGraphRunner(AclGraphRunner):
         self._slots = [_GraphSlot(self._graphs, self._serial_buffers, self._serial_workspace_pool)]
         # The worker's prepare thread fills a second slot during the current replay. Under DP that
         # thread would have to join the graph-key collective, and capacity graphs exist from startup.
-        if enable_double_buffer and kv_capacity_mode is None and dp_size == 1:
-            self._slots.append(_GraphSlot({}, AclGraphBufferPool(self.max_batch), []))
-            for slot in self._slots:
-                slot.released = torch.npu.Event()
+        self._double_buffer = enable_double_buffer and dp_size == 1
+        if self._double_buffer and not self._kv_capacity_graphs:
+            self._add_prepare_slot()
         self._active_slot = 0
         self._slot_lock = threading.Lock()
         self._startup_batch_shapes: set[tuple[int, int | None]] = set()
@@ -213,9 +212,26 @@ class DecodeAclGraphRunner(AclGraphRunner):
         self._update_done_caller_stream: torch.npu.Stream | None = None
         self._taskless_replay_stream: torch.npu.Stream | None = None
 
+    def _add_prepare_slot(self) -> None:
+        self._slots.append(_GraphSlot({}, AclGraphBufferPool(self.max_batch), []))
+        for slot in self._slots:
+            slot.released = torch.npu.Event()
+
     def bind_layer_caches(self, layer_caches: list[LayerCache]) -> None:
         super().bind_layer_caches(layer_caches)
         self._max_capture_tokens = getattr(self.model, "graph_capture_token_limit", None)
+        # The backend classifies itself as MLA from the caches it is given, so
+        # its device-length support is only settled once they are bound.
+        if self._device_kv_lengths and not self.attention_backend.supports_device_kv_lengths:
+            logger.info(
+                "Python decode KV capacity graphs off: backend=%s takes its KV lengths from host",
+                type(self.attention_backend).__name__,
+            )
+            self._kv_capacity_graphs = False
+            self._device_kv_lengths = False
+            self._fixed_graph_kv_bound = False
+            if self._double_buffer:
+                self._add_prepare_slot()
         self._has_index_cache = any(cache.index is not None for cache in layer_caches)
         self._has_linear_cache = any(cache.conv is not None or cache.ssm is not None for cache in layer_caches)
         self._checkpoint_stride = next(
@@ -627,7 +643,10 @@ class DecodeAclGraphRunner(AclGraphRunner):
 
     def _capacity_tiers(self) -> tuple[int, ...]:
         page_limit = self._capacity_page_limit()
-        return kv_capacity_buckets(page_limit) if self._device_kv_lengths else (page_limit,)
+        if not self._device_kv_lengths:
+            return (page_limit,)
+        ordinary_decode = self._fixed_graph_kv_bound and self.num_speculative_tokens == 0
+        return kv_capacity_buckets(page_limit, ordinary_decode=ordinary_decode)
 
     def _capacity_warmup_metadata(
         self, metadata: DecodeAclGraphMetadata, capacity_pages: int
