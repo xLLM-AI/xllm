@@ -360,7 +360,7 @@ DiTModelLoader::DiTModelLoader(const std::string& model_root_path)
     LOG(FATAL) << "Failed to parse model index file: " << model_index_file;
   }
 
-  const nlohmann::json root_json = model_index_reader.data();
+  nlohmann::json root_json = model_index_reader.data();
   if (!root_json.is_object()) {
     LOG(FATAL) << "DiTModelLoader: model_index.json root is not an object!";
   }
@@ -372,9 +372,22 @@ DiTModelLoader::DiTModelLoader(const std::string& model_root_path)
         << "model_index.json doesn't contains the _class_name key, xllm may "
         << "not obtain model type for dit model";
   }
-  // parse model_index.json & initialize model_loader
+  // H3-Image ships native and Diffusers weights side by side. Keep the
+  // public pipeline name, but resolve the sharded modules from the latter.
+  const bool use_modular_index = model_type_ == "MiniMaxH3ImagePipeline";
+  if (use_modular_index) {
+    const std::string path = model_root_path_ + "/modular_model_index.json";
+    JsonReader modular_index;
+    CHECK(modular_index.parse(path)) << "Missing or invalid " << path;
+    root_json = modular_index.data();
+    CHECK_EQ(root_json.value("_class_name", ""),
+             "MiniMaxH3ImageModularPipeline")
+        << "Unexpected pipeline in " << path;
+  }
+
   for (const auto& [json_key, json_value] : root_json.items()) {
-    if (!json_value.is_array() || json_value.size() < 2) {
+    if (!json_value.is_array() || json_value.size() < 2 ||
+        (use_modular_index && json_key == "sample_sigmas")) {
       continue;
     }
 
@@ -386,8 +399,11 @@ DiTModelLoader::DiTModelLoader(const std::string& model_root_path)
     const std::string model_type = json_value[1].get<std::string>();
     const std::string component_name = json_key;
 
-    std::filesystem::path component_folder_path =
-        std::filesystem::path(model_root_path_) / component_name;
+    const std::string subfolder =
+        use_modular_index ? json_value.at(2).at("subfolder").get<std::string>()
+                          : component_name;
+    const std::filesystem::path component_folder_path =
+        std::filesystem::path(model_root_path_) / subfolder;
     const std::string component_folder = component_folder_path.string();
     if (!std::filesystem::exists(component_folder)) {
       LOG(FATAL) << "DiTModelLoader: Component folder not found! "

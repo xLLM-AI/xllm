@@ -19,6 +19,7 @@ from typing import Any
 # Keyed the way resolve_dit_model_type reports a model: by the checkpoint
 # _class_name when the C++ registry knows it, by the model id otherwise.
 _PIPELINES: dict[str, tuple[str, str]] = {
+    "MiniMaxH3ImagePipeline": ("xllm.python.dit.pipelines.minimax_h3_image", "MiniMaxH3ImagePipeline"),
     "MiniMaxH3ModularPipeline": ("xllm.python.dit.pipelines.minimax_h3", "MiniMaxH3Pipeline"),
     "QwenImageEditPipeline": ("xllm.python.dit.pipelines.qwen_image_edit", "QwenImageEditPipeline"),
     "QwenImageEditPlusPipeline": ("xllm.python.dit.pipelines.qwen_image_edit", "QwenImageEditPlusPipeline"),

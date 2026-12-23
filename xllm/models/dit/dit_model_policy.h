@@ -19,14 +19,13 @@ limitations under the License.
 #include <optional>
 #include <string>
 
+#include "core/framework/request/dit_request_state.h"
+
 namespace xllm {
 
 class Options;
 struct DiTRequestParams;
 class DiTModelContext;
-class DiTGenerationParams;
-struct DiTInputParams;
-class DiTTensorSources;
 
 struct VideoRequestPolicy {
   const char* module;
@@ -43,6 +42,7 @@ struct DiTRequestPolicy {
   DiTRequestValidator validator = nullptr;
   std::optional<int32_t> required_batch_size;
   std::optional<VideoRequestPolicy> video_request_policy;
+  DiTGenerationParams image_defaults;
 };
 
 DiTTensorSources prepare_encoder_input(DiTInputParams& inputs,
@@ -59,6 +59,7 @@ struct DiTModelPolicy {
   bool sp_communication_overlap = false;
   bool dual_transformer = false;
   bool minimax_h3 = false;
+  bool minimax_h3_image = false;
   bool image_vae_options = false;
   bool wan_vae = false;
   DiTModelValidator validate = nullptr;

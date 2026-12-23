@@ -28,6 +28,8 @@ limitations under the License.
 #include <type_traits>
 #include <utility>
 
+#include "core/common/options.h"
+#include "core/framework/config/execution_config.h"
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/model/aux_hidden_capture.h"
 #include "core/framework/model/causal_lm.h"
@@ -37,6 +39,7 @@ limitations under the License.
 #include "core/framework/model_loader/hf_model_args.h"
 #include "core/framework/model_loader/hf_model_config.h"
 #include "core/framework/model_loader/model_loader.h"
+#include "core/framework/request/dit_request_params.h"
 #include "core/framework/speculative/draft_config.h"
 #include "core/kv_cache/layout/kv_cache_estimation.h"
 #include "core/kv_cache/layout/kv_cache_shape.h"
@@ -45,6 +48,7 @@ limitations under the License.
 #include "core/platform/platform.h"
 #include "core/util/json_reader.h"
 #include "core/util/utils.h"
+#include "models/dit/dit_model_policy.h"
 #include "models/model_registry.h"
 
 namespace xllm {
@@ -109,6 +113,76 @@ TEST_F(HFModelLoaderBackendTest, LoadsIndexedDiffusionModelWithoutRootConfig) {
 }
 
 #if defined(USE_NPU)
+TEST_F(HFModelLoaderBackendTest, MiniMaxH3ImageResolvesModularComponents) {
+  std::filesystem::remove(model_path_ / "config.json");
+  std::ofstream(model_path_ / "model_index.json") << R"json({
+    "_class_name": "MiniMaxH3ImagePipeline",
+    "_diffusers_version": "0.37.0",
+    "transformer": ["native", "MiniMaxH3DiTModel"]
+  })json";
+  std::ofstream(model_path_ / "modular_model_index.json") << R"json({
+    "_class_name": "MiniMaxH3ImageModularPipeline",
+    "sample_sigmas": [1.0, 0.9, 0.8, 0.7, 0.5, 0.2, 0.0],
+    "transformer": ["diffusers", "MiniMaxH3ImageTransformer2DModel",
+                    {"subfolder": "transformer_diffusers"}],
+    "vae": ["diffusers", "AutoencoderKLMiniMaxH3Image",
+            {"subfolder": "vae_diffusers"}]
+  })json";
+  for (const char* name : {"transformer_diffusers", "vae_diffusers"}) {
+    const auto path = model_path_ / name;
+    std::filesystem::create_directory(path);
+    std::ofstream(path / "config.json") << "{}";
+    std::ofstream(path / "model.safetensors");
+  }
+
+  EXPECT_EQ(get_model_backend(model_path_), "dit");
+  DiTModelLoader loader(model_path_.string());
+  EXPECT_EQ(loader.get_model_type(), "MiniMaxH3ImagePipeline");
+  EXPECT_EQ(loader.get_torch_dtype(), "bfloat16");
+  EXPECT_FALSE(loader.has_component("sample_sigmas"));
+  ASSERT_TRUE(loader.has_component("transformer"));
+  ASSERT_TRUE(loader.has_component("vae"));
+  EXPECT_EQ(loader.take_component_loader("transformer")->model_weights_path(),
+            (model_path_ / "transformer_diffusers").string());
+  EXPECT_EQ(loader.take_component_loader("vae")->model_weights_path(),
+            (model_path_ / "vae_diffusers").string());
+}
+
+TEST_F(HFModelLoaderBackendTest, MiniMaxH3ImageAliasSelectsImageRequestPolicy) {
+  std::filesystem::remove(model_path_ / "config.json");
+  std::ofstream(model_path_ / "model_index.json")
+      << R"({"_class_name":"MiniMaxH3ImagePipeline"})";
+  Options options;
+  options.model_path(model_path_.string()).model_id("art").backend("dit");
+  const auto policy = resolve_dit_request_policy(options, "python");
+  ASSERT_NE(policy.validator, nullptr);
+  EXPECT_FALSE(policy.video_request_policy.has_value());
+
+  DiTRequestParams request;
+  request.input_params.prompt = "A paper boat";
+  request.generation_params = policy.image_defaults;
+  EXPECT_EQ(policy.validator(request), nullptr);
+  auto& media = request.input_params.media_sources;
+  media.add("first", "image", torch::zeros({3, 64, 64}, torch::kUInt8));
+  media.add("second", "image", torch::zeros({3, 48, 32}, torch::kUInt8));
+  EXPECT_EQ(policy.validator(request), nullptr);
+  auto& execution = ExecutionConfig::get_instance();
+  const ExecutionConfig saved = execution;
+  execution.enable_shm(true).output_shm_size(128);
+  request.generation_params.width = 4096;
+  request.generation_params.height = 4096;
+  EXPECT_NE(policy.validator(request), nullptr);
+  execution.output_shm_size(256);
+  EXPECT_EQ(policy.validator(request), nullptr);
+  execution = saved;
+
+  request.generation_params.num_inference_steps = 7;
+  EXPECT_NE(policy.validator(request), nullptr);
+  request.generation_params = policy.image_defaults;
+  media.add("clip", "video", torch::zeros({1, 3, 64, 64}, torch::kUInt8));
+  EXPECT_NE(policy.validator(request), nullptr);
+}
+
 TEST_F(HFModelLoaderBackendTest, QwenImageEditLoadsTransformerDtype) {
   std::ofstream(model_path_ / "model_index.json") << R"json({
     "_class_name": "QwenImageEditPlusPipeline",

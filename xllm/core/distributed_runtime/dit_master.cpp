@@ -46,15 +46,12 @@ DiTMaster::DiTMaster(const Options& options) : Master(options) {
       << "Disaggregated PD is not supported by the DiT engine.";
   CHECK(options_.host_blocks_factor() <= 1.0)
       << "Basic host KV cache offload is not supported by the DiT engine.";
-  const DiTRequestPolicy request_policy =
-      resolve_dit_request_policy(options_, options_.model_impl());
-  if (request_policy.required_batch_size.has_value()) {
+  request_policy_ = resolve_dit_request_policy(options_, options_.model_impl());
+  if (request_policy_.required_batch_size.has_value()) {
     CHECK_EQ(options_.max_requests_per_batch(),
-             *request_policy.required_batch_size);
+             *request_policy_.required_batch_size);
   }
-  request_validator_ = request_policy.validator;
-  video_request_policy_ = request_policy.video_request_policy;
-  CHECK(video_request_policy_.has_value() ||
+  CHECK(request_policy_.video_request_policy.has_value() ||
         DiTConfig::get_instance().dit_video_encoder_device().empty())
       << "The loaded pipeline does not support raw video prompts";
 
@@ -93,7 +90,7 @@ DiTMaster::DiTMaster(const Options& options) : Master(options) {
       .cfg_size(options_.cfg_size())
       .vae_size(options_.vae_size())
       .text_encoder_tp_size(
-          request_policy.encoder_tp.value_or(options_.text_encoder_tp_size()));
+          request_policy_.encoder_tp.value_or(options_.text_encoder_tp_size()));
   dit_engine_ = std::make_unique<DiTEngine>(engine_options);
   if (!is_leader()) {
     return;
@@ -170,8 +167,9 @@ void DiTMaster::schedule_requests(std::vector<DiTRequestParams> inputs,
       if (!params.verify_params(callback)) {
         continue;
       }
-      if (const char* error =
-              request_validator_ ? request_validator_(params) : nullptr) {
+      if (const char* error = request_policy_.validator
+                                  ? request_policy_.validator(params)
+                                  : nullptr) {
         CALLBACK_WITH_ERROR(StatusCode::INVALID_ARGUMENT, error);
         continue;
       }

@@ -150,6 +150,18 @@ PyDiTModel::PyDiTModel(const DiTModelContext& context)
     pipeline_args["video_vae_fp16"] = config.dit_vae_decode_dtype() == "fp16";
   }
 #endif
+  auto bind_encoder_tp = [&pipeline_args](ProcessGroup* group) {
+    pipeline_args["encoder_tp"] =
+        py::make_tuple(group_rank(group),
+                       group_size(group),
+                       py::cpp_function([group](torch::Tensor input) {
+                         py::gil_scoped_release release;
+                         return parallel_state::reduce(input, group);
+                       }));
+  };
+  if (policy.minimax_h3_image) {
+    bind_encoder_tp(parallel.process_group_);
+  }
   if (minimax_h3) {
     if (config.dit_video_encoder_device() == "shared") {
       const int32_t size = config.encoder_group_size(
@@ -171,13 +183,7 @@ PyDiTModel::PyDiTModel(const DiTModelContext& context)
                                   ? parallel.process_group_
                                   : parallel.dit_text_encoder_tp_group_;
         CHECK_EQ(group_size(group), size);
-        pipeline_args["encoder_tp"] =
-            py::make_tuple(group_rank(group),
-                           size,
-                           py::cpp_function([group](torch::Tensor input) {
-                             py::gil_scoped_release release;
-                             return parallel_state::reduce(input, group);
-                           }));
+        bind_encoder_tp(group);
       }
     }
     pipeline_args["rainfusion_enabled"] =
@@ -320,7 +326,7 @@ PyDiTModel::PyDiTModel(const DiTModelContext& context)
       }),
       **pipeline_args);
 #if defined(USE_NPU)
-  if (minimax_h3 && group_size(tp) > 1) {
+  if ((minimax_h3 || policy.minimax_h3_image) && group_size(tp) > 1) {
     pipeline_.attr("set_tp_collectives")(
         py::cpp_function([tp]() {
           py::gil_scoped_release release;

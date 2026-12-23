@@ -20,10 +20,9 @@ from math import lcm, sqrt
 from typing import TYPE_CHECKING
 
 import torch
-from diffusers import MiniMaxH3Transformer3DModel
+from diffusers import MiniMaxH3ImageTransformer2DModel, MiniMaxH3Transformer3DModel
 from diffusers.models.transformers.transformer_minimax_h3 import (
     MiniMaxH3Attention,
-    MiniMaxH3RotaryPosEmbed,
 )
 from torch import nn
 from torch.nn import functional as F
@@ -495,6 +494,19 @@ def _apply_attention(
     return attended
 
 
+def supports_h3_tp_collectives(device: torch.device, tp_size: int) -> bool:
+    if (
+        tp_size not in (2, 4, 8)
+        or device.type != "npu"
+        or not torch.npu.get_device_name(device).startswith("Ascend910B")
+    ):
+        return False
+    _load_kernel_package()
+    from xllm_kernel.ops.collectives import has_matmul_all_reduce, has_matmul_reduce_scatter
+
+    return has_matmul_all_reduce() and has_matmul_reduce_scatter()
+
+
 def _supports_fused_block(device: torch.device) -> bool:
     if (
         device.type != "npu"
@@ -636,7 +648,9 @@ class _RefinerAttention:
         return _dense_attention(attn, hidden_states, rotary_emb, laser=self._laser)
 
 
-class MiniMaxH3Denoiser(nn.Module):
+class _MiniMaxH3Backbone(nn.Module):
+    _model_class = MiniMaxH3Transformer3DModel
+
     def __init__(
         self,
         path: str,
@@ -656,9 +670,10 @@ class MiniMaxH3Denoiser(nn.Module):
         self._sp = sp
         self._laser: _LaserAttention | None = None
         self._fuse_block = _supports_fused_block(device)
-        config = MiniMaxH3Transformer3DModel.load_config(path)
+        config = self._model_class.load_config(path)
         with torch.device("meta"):
-            model = MiniMaxH3Transformer3DModel.from_config(config)
+            model = self._model_class.from_config(config)
+        image = isinstance(model, MiniMaxH3ImageTransformer2DModel)
         serialized = {name for name in serialized_w8a8_tensors if name.endswith(".weight")}
         if serialized:
             unsupported = serialized - minimax_h3_w8a8_weight_names(len(model.transformer_blocks))
@@ -709,11 +724,11 @@ class MiniMaxH3Denoiser(nn.Module):
         if (
             (cfg.num_attention_heads % head_parallel_size and not padded_split_heads)
             or cfg.in_channels * cfg.patch_size[1] * cfg.patch_size[2] % tp.size
-            or cfg.audio_in_channels % tp.size
+            or (not image and cfg.audio_in_channels % tp.size)
             or tuple(cfg.patch_size[:1]) != (1,)
             or cfg.text_dim != 5120
         ):
-            raise ValueError("MiniMax-H3 checkpoint dimensions are incompatible with the T2VA topology")
+            raise ValueError("MiniMax-H3 checkpoint dimensions are incompatible with the parallel topology")
 
         attention_matmul = ffn_matmul = None
         token_ffn = None
@@ -784,16 +799,24 @@ class MiniMaxH3Denoiser(nn.Module):
         model.time_embedder.linear_1 = ParallelLinear(model.time_embedder.linear_1, tp)
         model.time_embedder.linear_2 = ParallelLinear(model.time_embedder.linear_2, tp, row=True)
         model.norm_out.linear = ParallelLinear(model.norm_out.linear, tp, gather=True)
-        model.proj_out = ParallelLinear(model.proj_out, tp)
-        model.audio_proj_out = ParallelLinear(model.audio_proj_out, tp)
+        cpu_prefixes = ()
+        if image:
+            model.pdd_proj_out = nn.ModuleList(ParallelLinear(head, tp) for head in model.pdd_proj_out)
+            # Pure SP replicates the backbone. Stage the 24 GiB of AdaLN weights
+            # one block at a time when preparing the fixed six-step schedule.
+            if tp.size == 1:
+                cpu_prefixes = tuple(f"transformer_blocks.{i}.adaln_proj." for i in range(cfg.num_layers))
+        else:
+            model.proj_out = ParallelLinear(model.proj_out, tp)
+            model.audio_proj_out = ParallelLinear(model.audio_proj_out, tp)
 
         def weight_dtype(name: str) -> torch.dtype:
-            fp32 = ("proj_in", "audio_proj_in", "proj_out", "audio_proj_out", "time_embedder")
+            fp32 = ("proj_in", "audio_proj_in", "proj_out", "audio_proj_out", "pdd_proj_out", "time_embedder")
             return torch.float32 if name.split(".", 1)[0] in fp32 else torch.bfloat16
 
-        load_component_weights(model, shards, device, weight_dtype)
+        load_component_weights(model, shards, device, weight_dtype, cpu_weight_prefixes=cpu_prefixes)
         # The non-persistent frequency buffer is initialized on CPU, then moved.
-        model.rope = MiniMaxH3RotaryPosEmbed(cfg.rope_freq_dim, cfg.rope_theta).to(device)
+        model.rope = type(model.rope)(cfg.rope_freq_dim, cfg.rope_theta).to(device)
         self.model = model
         self.cache_stack: nn.Module | None = None
         if rainfusion_enabled:
@@ -823,6 +846,36 @@ class MiniMaxH3Denoiser(nn.Module):
             padded_rows,
         )
 
+    def _pack_hidden(self, video: torch.Tensor, audio: torch.Tensor, conditioning: PackedConditioning) -> torch.Tensor:
+        layout = conditioning.layout
+        text = conditioning.text
+        start = conditioning.local_start
+        rows = conditioning.local_rows
+        if not layout.text_audio_video_order:
+            hidden = text.new_zeros((1, conditioning.padded_rows, text.size(-1)))
+            hidden.index_copy_(1, layout.text_indices, text)
+            hidden.index_copy_(1, layout.video_indices, self.model.proj_in(video).to(hidden.dtype))
+            hidden.index_copy_(1, layout.audio_indices, self.model.audio_proj_in(audio).to(hidden.dtype))
+            return hidden.narrow(1, start, rows)
+
+        # Contiguous modalities can be projected locally before the SP exchange.
+        end = start + rows
+        audio_offset = text.size(1)
+        video_offset = audio_offset + audio.size(1)
+        parts = [_local_rows(text, 0, start, end)]
+        local_audio = _local_rows(audio, audio_offset, start, end)
+        local_video = _local_rows(video, video_offset, start, end)
+        if local_audio.size(1):
+            parts.append(self.model.audio_proj_in(local_audio).to(text.dtype))
+        if local_video.size(1):
+            parts.append(self.model.proj_in(local_video).to(text.dtype))
+        hidden = torch.cat(parts, dim=1)
+        if hidden.size(1) < rows:
+            hidden = F.pad(hidden, (0, 0, 0, rows - hidden.size(1)))
+        return hidden
+
+
+class MiniMaxH3Denoiser(_MiniMaxH3Backbone):
     def prepare_rainfusion(
         self,
         layout: PackedLayout,
@@ -902,34 +955,6 @@ class MiniMaxH3Denoiser(nn.Module):
 
         return self._project_output(hidden, temb, timestep_indices, conditioning)
 
-    def _pack_hidden(self, video: torch.Tensor, audio: torch.Tensor, conditioning: PackedConditioning) -> torch.Tensor:
-        layout = conditioning.layout
-        text = conditioning.text
-        start = conditioning.local_start
-        rows = conditioning.local_rows
-        if not layout.text_audio_video_order:
-            hidden = text.new_zeros((1, conditioning.padded_rows, text.size(-1)))
-            hidden.index_copy_(1, layout.text_indices, text)
-            hidden.index_copy_(1, layout.video_indices, self.model.proj_in(video).to(hidden.dtype))
-            hidden.index_copy_(1, layout.audio_indices, self.model.audio_proj_in(audio).to(hidden.dtype))
-            return hidden.narrow(1, start, rows)
-
-        # T2VA modalities are contiguous and the input projections act on each row independently.
-        end = start + rows
-        audio_offset = text.size(1)
-        video_offset = audio_offset + audio.size(1)
-        parts = [_local_rows(text, 0, start, end)]
-        local_audio = _local_rows(audio, audio_offset, start, end)
-        local_video = _local_rows(video, video_offset, start, end)
-        if local_audio.size(1):
-            parts.append(self.model.audio_proj_in(local_audio).to(text.dtype))
-        if local_video.size(1):
-            parts.append(self.model.proj_in(local_video).to(text.dtype))
-        hidden = torch.cat(parts, dim=1)
-        if hidden.size(1) < rows:
-            hidden = F.pad(hidden, (0, 0, 0, rows - hidden.size(1)))
-        return hidden
-
     def _project_output(
         self,
         hidden: torch.Tensor,
@@ -952,3 +977,49 @@ class MiniMaxH3Denoiser(nn.Module):
             self._tp.gather(video.index_select(1, layout.video_indices).contiguous()),
             self._tp.gather(audio.index_select(1, layout.audio_indices).contiguous()),
         )
+
+
+class MiniMaxH3ImageDenoiser(_MiniMaxH3Backbone):
+    """Image PDD uses one prediction head per step and a fixed reference time."""
+
+    _model_class = MiniMaxH3ImageTransformer2DModel
+
+    @torch.no_grad()
+    def prepare_timesteps(self, timesteps: torch.Tensor, reference_time: float) -> None:
+        model = self.model
+        if len(model.pdd_proj_out) != timesteps.numel():
+            raise ValueError("MiniMax-H3-Image needs one PDD output head per sampling step")
+        times = torch.cat((timesteps, timesteps.new_tensor([reference_time])))
+        self._temb = model.time_embedder(model.time_proj(times))
+        # Each request uses the same six target times and one edit anchor.
+        # Retain only their modulation tables after projecting the weights.
+        self._modulations = []
+        for block in model.transformer_blocks:
+            projection = block.adaln_proj.to(times.device)
+            self._modulations.append(projection(self._temb))
+            block.adaln_proj = None
+
+    def forward(self, image: torch.Tensor, step: int, conditioning: PackedConditioning) -> torch.Tensor:
+        model = self.model
+        layout = conditioning.layout
+        hidden = self._pack_hidden(image, image[:, :0], conditioning)
+        indices = torch.full_like(layout.tags, step)
+        indices[layout.text_indices.numel() : layout.video_start] = len(model.pdd_proj_out)
+        modulation_indices = conditioning.local_indices(indices * 3 + layout.tags)
+        for layer, block in enumerate(model.transformer_blocks):
+            hidden = _forward_block(
+                block,
+                hidden,
+                temb=self._temb,
+                modulation_indices=modulation_indices,
+                rotary=conditioning.rotary,
+                sp=self._sp,
+                live_rows=layout.tags.numel(),
+                laser=self._laser,
+                fuse_block=self._fuse_block,
+                adaln_params=self._modulations[layer],
+                layer_index=layer,
+            )
+        hidden = model.norm_out(hidden, self._temb, conditioning.local_indices(indices))
+        prediction = self._sp.gather(model.pdd_proj_out[step](hidden.float()))
+        return self._tp.gather(prediction[:, layout.video_start : layout.tags.numel()].contiguous())

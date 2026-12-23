@@ -366,6 +366,11 @@ export default defineConfig({
 											translations: { 'zh-CN': 'MiniMax-H3' },
 											slug: 'cookbook/diffusion_models/minimax/minimax_h3',
 										},
+										{
+											label: 'MiniMax-H3-Image',
+											translations: { 'zh-CN': 'MiniMax-H3-Image' },
+											slug: 'cookbook/diffusion_models/minimax/minimax_h3_image',
+										},
 									],
 								},
 							],
