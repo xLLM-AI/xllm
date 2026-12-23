@@ -38,6 +38,7 @@ limitations under the License.
 #include "core/framework/config/speculative_config.h"
 #include "core/framework/model/model_type.h"
 #include "core/framework/model_loader/model_loader.h"
+#include "core/framework/parallel_state/parallel_topology.h"
 #include "core/framework/speculative/draft_config.h"
 #include "core/kv_cache/layout/kv_cache_allocation.h"
 #include "core/kv_cache/manager/kv_cache_manager_factory.h"
@@ -70,7 +71,8 @@ LLMEngine::LLMEngine(const runtime::Options& options)
       std::make_shared<DistributedWorkerManager>(options);
   worker_clients_ = distributed_worker_manager_->get_worker_clients();
   worker_clients_num_ = static_cast<uint32_t>(worker_clients_.size());
-  dp_local_size_ = get_workers_per_dp_rank(worker_clients_num_, dp_size_);
+  dp_local_size_ =
+      parallel_state::get_workers_per_dp_rank(worker_clients_num_, dp_size_);
   dp_local_tp_size_ = dp_local_size_ / options_.cp_size();
   forward_input_factory_ =
       std::make_unique<ForwardInputFactory>(ForwardInputFactoryOptions{
@@ -91,19 +93,7 @@ LLMEngine::LLMEngine(const runtime::Options& options)
           .enable_shared_kv_cache_deltas =
               KVCacheConfig::get_instance().enable_shared_kv_cache()});
 
-#if !defined(USE_NPU)
-  if (worker_clients_num_ > 1) {
-    std::vector<folly::SemiFuture<folly::Unit>> futures;
-    futures.reserve(worker_clients_num_);
-    for (auto& worker : worker_clients_) {
-      futures.emplace_back(worker->process_group_test_async());
-    }
-    folly::collectAll(futures)
-        .within(std::chrono::seconds(
-            util::get_process_group_test_timeout_seconds()))
-        .get();
-  }
-#endif
+  distributed_worker_manager_->warmup_process_group();
 }
 
 bool LLMEngine::init(MasterStatus master_status) {
@@ -332,21 +322,9 @@ bool LLMEngine::allocate_kv_cache(
       plan.bind(std::move(factory_result.shape));
   kv_cache_manager_ = std::move(factory_result.manager);
 
-  // init kv cache for each worker in parallel
-  std::vector<folly::SemiFuture<bool>> futures;
-  futures.reserve(worker_clients_.size());
-  for (auto& worker : worker_clients_) {
-    futures.emplace_back(
-        instance_role == InstanceRole::DEFAULT
-            ? worker->allocate_kv_cache_async(allocation)
-            : worker->allocate_kv_cache_with_transfer_async(allocation));
-  }
-  // wait for all futures to complete
-  auto results = folly::collectAll(futures).get();
-  for (const auto& result : results) {
-    if (!result.value()) {
-      return false;
-    }
+  if (!distributed_worker_manager_->allocate_kv_cache(allocation,
+                                                      instance_role)) {
+    return false;
   }
   forward_input_factory_->reset_shared_kv_mapping_tracker();
   kv_cache_manager_->reserve_virtual_memory_padding_blocks();
@@ -417,8 +395,7 @@ ForwardOutput LLMEngine::step(BatchGroup& batch) {
       << "The processed forward inputs size " << forward_inputs.size()
       << " is not equal to dp size " << dp_size_ << ".";
 
-  auto results =
-      dispatch_worker_step(worker_clients_, forward_inputs, dp_local_size_);
+  auto results = dispatch_worker_step(worker_clients_, forward_inputs);
   forward_input_factory_->acknowledge_shared_kv_cache();
 
   if (eplb_controller_ != nullptr && !options_.enable_schedule_overlap() &&
@@ -445,29 +422,9 @@ ForwardOutput LLMEngine::step(BatchGroup& batch) {
 std::vector<RawForwardOutput> LLMEngine::collect_step_outputs(
     const BatchGroup& batch) {
   CHECK_EQ(batch.size(), dp_size_);
-  const bool is_graph_warmup = batch.contains_graph_warmup();
-  std::vector<RawForwardOutput> raw_forward_outputs;
-  raw_forward_outputs.reserve(dp_size_);
-
-  // Non-drivers publish no result unless EPLB collects every expert shard.
-  const uint32_t stride =
-      eplb_controller_ != nullptr &&
-              eplb_controller_->requires_all_worker_results()
-          ? 1
-          : dp_local_size_;
-  auto last_step_results = collect_worker_step_results(worker_clients_, stride);
-
-  if (eplb_controller_ != nullptr) {
-    eplb_controller_->on_step_completed(last_step_results, is_graph_warmup);
-  }
-
-  for (int32_t worker_rank = 0; worker_rank < worker_clients_num_;
-       worker_rank += dp_local_size_) {
-    auto& result = last_step_results[worker_rank / stride].value();
-    raw_forward_outputs.emplace_back(std::move(result.value()));
-  }
-
-  for (size_t dp_rank = 0; dp_rank < batch.size(); ++dp_rank) {
+  auto raw_forward_outputs = collect_worker_step_outputs(
+      worker_clients_, batch, eplb_controller_.get());
+  for (size_t dp_rank = 0; dp_rank < raw_forward_outputs.size(); ++dp_rank) {
     attach_embedding_output_metadata(batch[dp_rank].get_sequences(),
                                      raw_forward_outputs[dp_rank]);
   }
@@ -475,47 +432,9 @@ std::vector<RawForwardOutput> LLMEngine::collect_step_outputs(
 }
 
 bool LLMEngine::start_profile() {
-  std::lock_guard<std::mutex> lock(profile_mutex_);
-  if (!profile_workers(/*is_start=*/true)) {
-    if (!profile_workers(/*is_start=*/false)) {
-      LOG(ERROR) << "Failed to stop partially started LLM profiling.";
-    }
-    return false;
-  }
-  return true;
+  return distributed_worker_manager_->start_profile();
 }
-
 bool LLMEngine::stop_profile() {
-  std::lock_guard<std::mutex> lock(profile_mutex_);
-  return profile_workers(/*is_start=*/false);
+  return distributed_worker_manager_->stop_profile();
 }
-
-bool LLMEngine::profile_workers(bool is_start) {
-  if (worker_clients_.empty()) {
-    LOG(ERROR) << "No worker clients available for profiling.";
-    return false;
-  }
-  std::vector<folly::SemiFuture<bool>> futures;
-  futures.reserve(worker_clients_.size());
-  for (auto& worker : worker_clients_) {
-    futures.emplace_back(is_start ? worker->start_profile_async()
-                                  : worker->stop_profile_async());
-  }
-  auto results = folly::collectAll(futures).get();
-  bool success = true;
-  for (const auto& result : results) {
-    if (result.hasException()) {
-      LOG(ERROR) << "Profiling worker RPC failed: "
-                 << result.exception().what();
-      success = false;
-      continue;
-    }
-    if (!result.value()) {
-      LOG(ERROR) << "Profiling failed on a worker (start=" << is_start << ").";
-      success = false;
-    }
-  }
-  return success;
-}
-
 }  // namespace xllm

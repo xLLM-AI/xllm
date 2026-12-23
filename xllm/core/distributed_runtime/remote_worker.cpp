@@ -32,9 +32,8 @@ namespace xllm {
 
 RemoteWorker::RemoteWorker(int32_t global_rank,
                            const std::string& server_address,
-                           const torch::Device& d,
                            std::unique_ptr<WorkerTransport> transport)
-    : global_rank_(global_rank), device_(d), transport_(std::move(transport)) {
+    : global_rank_(global_rank), transport_(std::move(transport)) {
   CHECK(wait_for_server_ready(server_address))
       << "Failed to wait for remote worker server ready: " << server_address
       << ", global_rank: " << global_rank_;
@@ -263,11 +262,6 @@ void RemoteWorker::prefetch_from_storage(
         transport_->prefetch_from_storage(
             *request, std::move(result), worker_index);
       });
-}
-
-const torch::Device& RemoteWorker::device() const {
-  NOT_IMPLEMENTED();
-  return device_;
 }
 
 folly::SemiFuture<std::optional<RawForwardOutput>>

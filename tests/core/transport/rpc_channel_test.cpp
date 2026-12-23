@@ -320,10 +320,7 @@ TEST_F(RpcChannelTest, RemoteWorkerNegotiatesDraftBeforeEitherAllocationRpc) {
       .output_shm_size(4096);
   auto transport = std::make_unique<WorkerTransport>(
       address, /*rank=*/0, /*dp_local_tp_size=*/1, options);
-  RemoteWorker worker(/*global_rank=*/0,
-                      address,
-                      torch::Device(torch::kCPU),
-                      std::move(transport));
+  RemoteWorker worker(/*global_rank=*/0, address, std::move(transport));
 
   EXPECT_TRUE(worker.allocate_kv_cache_async(allocation).get());
   EXPECT_TRUE(worker.allocate_kv_cache_with_transfer_async(allocation).get());
@@ -383,10 +380,7 @@ TEST_F(RpcChannelTest, RestoreAcknowledgesRegistrationBeforeCopyCompletion) {
   options.enable_shm(false);
   auto channel = std::make_unique<WorkerTransport>(
       address, /*rank=*/0, /*dp_local_tp_size=*/1, options);
-  RemoteWorker worker(/*global_rank=*/0,
-                      address,
-                      torch::Device(torch::kCPU),
-                      std::move(channel));
+  RemoteWorker worker(/*global_rank=*/0, address, std::move(channel));
   auto release_restore = folly::makeGuard([this]() {
     service_.allow_restore_registration();
     service_.allow_restore_completion();
