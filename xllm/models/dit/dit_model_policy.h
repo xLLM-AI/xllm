@@ -44,7 +44,7 @@ class DiTRequestPolicy final {
   DiTRequestValidator validator = nullptr;
   std::optional<int32_t> required_batch_size;
   std::optional<VideoRequestPolicy> video_request_policy;
-  int64_t image_cache_blocks = 0;
+  int64_t image_cache_blocks_ = 0;
 
   const char* validate(const DiTRequestParams& params) const;
 };

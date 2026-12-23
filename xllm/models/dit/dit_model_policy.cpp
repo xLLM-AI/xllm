@@ -596,14 +596,14 @@ const char* DiTRequestPolicy::validate(const DiTRequestParams& params) const {
   const auto& generation = params.generation_params;
   if (params.request_kind == DiTRequestKind::kImage &&
       generation.enable_cache_dit) {
-    if (image_cache_blocks == 0) {
+    if (image_cache_blocks_ == 0) {
       return "Image Cache-DiT requires a supported service with "
              "--enable_cache_dit=true";
     }
     const auto& cache = generation.cache_dit_params;
     if (static_cast<int64_t>(cache.fn_compute_blocks) +
             cache.bn_compute_blocks >
-        image_cache_blocks) {
+        image_cache_blocks_) {
       return "Cache-DiT Fn + Bn exceeds the transformer block count";
     }
   }
@@ -628,7 +628,7 @@ DiTRequestPolicy resolve_dit_request_policy(const Options& options,
   DiTRequestPolicy request{.validator = policy->validate_request,
                            .required_batch_size = 1};
   if (config.enable_cache_dit() && policy->image_cache_blocks) {
-    request.image_cache_blocks = policy->image_cache_blocks(options);
+    request.image_cache_blocks_ = policy->image_cache_blocks(options);
   }
   if (policy->minimax_h3) {
     const std::string& task = config.dit_h3_task_type();
