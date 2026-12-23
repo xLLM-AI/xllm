@@ -92,19 +92,6 @@ class _Step(NamedTuple):
     single: tuple[torch.Tensor, ...]
 
 
-def _qkv(
-    projection: torch.Tensor,
-    norm_q: nn.RMSNorm,
-    norm_k: nn.RMSNorm,
-    rotary: _Rotary,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    from xllm_kernel.ops.positional_encoding import wan_rotary_mul
-
-    # Like Wan, FLUX.2 rotates adjacent channels with FP32 coefficients.
-    q, k, v = projection.unflatten(-1, (-1, 128)).chunk(3, dim=2)
-    return wan_rotary_mul(norm_q(q), rotary), wan_rotary_mul(norm_k(k), rotary), v.contiguous()
-
-
 def _attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
     return torch.ops.npu.npu_fusion_attention(
         q,
@@ -155,6 +142,17 @@ class Flux2Transformer(Flux2Transformer2DModel):
             for i, embedding in enumerate(embeddings.split(1)):
                 yield _Step(embedding, image[i], text[i], single[i])
 
+    def _qkv(
+        self,
+        projection: torch.Tensor,
+        norm_q: nn.RMSNorm,
+        norm_k: nn.RMSNorm,
+        rotary: _Rotary,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        # Like Wan, FLUX.2 rotates adjacent channels with FP32 coefficients.
+        q, k, v = projection.unflatten(-1, (-1, 128)).chunk(3, dim=2)
+        return self._rotary(norm_q(q), rotary), self._rotary(norm_k(k), rotary), v.contiguous()
+
     def forward(self, latents: torch.Tensor, condition: _Condition, step: _Step) -> torch.Tensor:
         text, image_rotary, text_rotary, joint_rotary = condition
         image = self.x_embedder(latents)
@@ -164,8 +162,8 @@ class Flux2Transformer(Flux2Transformer2DModel):
             attn = block.attn
             x = block.norm1(image) * img[1] + img[0]
             y = block.norm1_context(text) * ctx[1] + ctx[0]
-            image_qkv = _qkv(F.linear(x, attn.image_qkv), attn.norm_q, attn.norm_k, image_rotary)
-            text_qkv = _qkv(F.linear(y, attn.text_qkv), attn.norm_added_q, attn.norm_added_k, text_rotary)
+            image_qkv = self._qkv(F.linear(x, attn.image_qkv), attn.norm_q, attn.norm_k, image_rotary)
+            text_qkv = self._qkv(F.linear(y, attn.text_qkv), attn.norm_added_q, attn.norm_added_k, text_rotary)
             result = _attention(*(torch.cat(parts, dim=1) for parts in zip(text_qkv, image_qkv, strict=True)))
             image = _update(image, attn.to_out[0](result[:, length:]), img, block.norm2, block.ff)
             text = _update(text, attn.to_add_out(result[:, :length]), ctx, block.norm2_context, block.ff_context)
@@ -176,7 +174,7 @@ class Flux2Transformer(Flux2Transformer2DModel):
             attn = block.attn
             projected = attn.to_qkv_mlp_proj(block.norm(states) * scale + shift)
             width = 3 * attn.inner_dim
-            qkv = _qkv(projected[..., :width], attn.norm_q, attn.norm_k, joint_rotary)
+            qkv = self._qkv(projected[..., :width], attn.norm_q, attn.norm_k, joint_rotary)
             attended = _attention(*qkv)
             mlp = attn.mlp_act_fn(projected[..., width:])
             states = states + gate * attn.to_out(torch.cat((attended, mlp), dim=-1))
@@ -205,5 +203,6 @@ def load_transformer(
 
     if WAN_ROTARY_MUL_OPERATION.prepared is None:
         kernels.initialize(device="npu", execution_mode="eager", operations=("wan_rotary_mul",))
+    model._rotary = WAN_ROTARY_MUL_OPERATION.get_prepared().function
     _prepare_attention(model)
     return model
