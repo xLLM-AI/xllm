@@ -77,6 +77,8 @@ class Flux2T2IPipeline:
         else:
             raise ValueError(f"Unknown FLUX.2 component: {name}")
         self._components[name] = component
+        if name == "scheduler":
+            self._pipeline = Flux2Pipeline(text_encoder=None, tokenizer=None, **self._components)
 
     def _fresh_scheduler(self, num_inference_steps: int, image_seq_len: int) -> FlowMatchEulerDiscreteScheduler:
         """A scheduler for this request, shifted by the packed latent length."""
@@ -111,7 +113,7 @@ class Flux2T2IPipeline:
     def forward(self, batch: Mapping[str, Any]) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
         generation = batch["generation_params"]
         tensors = {name: tensor for name, tensor, _ in batch["tensor_sources"]}
-        pipeline = Flux2Pipeline(text_encoder=None, tokenizer=None, **self._components)
+        pipeline = self._pipeline
         height, width = generation["height"], generation["width"]
         transformer_dtype = pipeline.transformer.dtype
 
