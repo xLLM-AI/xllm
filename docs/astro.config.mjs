@@ -269,6 +269,11 @@ export default defineConfig({
 									translations: { 'zh-CN': 'GLM' },
 									collapsed: true,
 									items: [
+										{
+											label: 'GLM-5.4',
+											translations: { 'zh-CN': 'GLM-5.4' },
+											slug: 'cookbook/autoregressive_models/glm/glm_5_4',
+										},
                                                                                 {
                                                                                         label: 'GLM-5.3-Flash',
                                                                                         translations: { 'zh-CN': 'GLM-5.3-Flash' },
