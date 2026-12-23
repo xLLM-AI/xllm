@@ -48,9 +48,7 @@ static_assert(sizeof(SharedMemoryLayoutHeader) == 64);
 
 }  // namespace
 
-SharedMemoryManager::SharedMemoryManager(const std::string& name,
-                                         size_t size,
-                                         bool& is_creator)
+SharedMemoryManager::SharedMemoryManager(const std::string& name, size_t size)
     : shm_name_(name),
       size_(static_cast<int64_t>(size)),
       mapping_size_(static_cast<int64_t>(sizeof(SharedMemoryLayoutHeader)) +
@@ -127,7 +125,6 @@ SharedMemoryManager::SharedMemoryManager(const std::string& name,
       LOG(FATAL) << "flock(LOCK_SH) failed: " << strerror(errno);
     }
   }
-  is_creator = is_creator_;
 
   addr_ =
       mmap(nullptr, mapping_size_, PROT_READ | PROT_WRITE, MAP_SHARED, fd_, 0);

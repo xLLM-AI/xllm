@@ -59,16 +59,7 @@ constexpr int32_t kUnknownPackedSampleCount = -1;
 
 namespace detail {
 
-constexpr bool supports_contiguous_input_buffer(
-    [[maybe_unused]] torch::DeviceType device_type) {
-#if defined(USE_CUDA)
-  return device_type == torch::kCUDA;
-#elif defined(USE_NPU) || defined(USE_MLU) || defined(USE_MUSA)
-  return device_type == torch::kPrivateUse1;
-#else
-  return false;
-#endif
-}
+bool use_contiguous_input_buffer(const torch::Device& device);
 
 bool unpack_from_input_host_buffer(const ForwardInput& input,
                                    ForwardInput& output,
@@ -163,14 +154,13 @@ class ForwardInput final {
   ForwardInput(ForwardInput&&) = default;
   ForwardInput& operator=(ForwardInput&&) = default;
 
-  bool to_packed_proto(proto::PackedForwardInput* packed_forward_input) const;
-  bool from_packed_proto(const proto::PackedForwardInput& packed_forward_input);
-  // Large continuous CPU tensors are retained by the attachment. Callers must
-  // keep their storage immutable until the attachment is released.
-  bool to_packed_attachment(proto::PackedForwardInput* metadata,
-                            butil::IOBuf& attachment) const;
-  bool from_packed_attachment(const proto::PackedForwardInput& metadata,
-                              const butil::IOBuf& attachment);
+  // Large CPU tensors borrowed by the attachment must remain immutable
+  // until the attachment is released.
+  bool to_packed_proto(proto::PackedForwardInput* packed_forward_input,
+                       butil::IOBuf* attachment = nullptr) const;
+  bool from_packed_proto(const proto::PackedForwardInput& packed_forward_input,
+                         const butil::IOBuf* attachment = nullptr,
+                         std::optional<bool> expected_vlm = std::nullopt);
 
   bool uses_vlm_transport() const {
     return input_params.multimodal.has_value();

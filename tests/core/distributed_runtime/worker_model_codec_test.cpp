@@ -23,39 +23,8 @@ limitations under the License.
 #include <string>
 #include <vector>
 
-#include "core/framework/config/eplb_config.h"
-
 namespace xllm {
 namespace {
-
-class LlmCodec final {
- public:
-  using Response = proto::LLMForwardResponse;
-  static constexpr auto encode = encode_llm_output;
-  static constexpr auto decode = decode_llm_output;
-};
-
-class VlmCodec final {
- public:
-  using Response = proto::VLMForwardResponse;
-  static constexpr auto encode = encode_vlm_output;
-  static constexpr auto decode = decode_vlm_output;
-};
-
-using TokenCodecs = ::testing::Types<LlmCodec, VlmCodec>;
-
-template <typename Codec>
-class WorkerModelTokenCodecTest : public ::testing::Test {
- protected:
-  ~WorkerModelTokenCodecTest() override {
-    EPLBConfig::get_instance().enable_eplb(previous_eplb_);
-  }
-
- private:
-  const bool previous_eplb_ = EPLBConfig::get_instance().enable_eplb();
-};
-
-TYPED_TEST_SUITE(WorkerModelTokenCodecTest, TokenCodecs);
 
 RawForwardOutput original_output() {
   RawForwardOutput output;
@@ -77,8 +46,8 @@ void expect_original_output(const RawForwardOutput& output) {
                            torch::tensor({19.0f})));
 }
 
-TYPED_TEST(WorkerModelTokenCodecTest,
-           RoundTripPreservesTokensEmbeddingsStatsAndJson) {
+TEST(WorkerModelTokenCodecTest,
+     RoundTripPreservesTokensEmbeddingsStatsAndJson) {
   ForwardOutput source;
   source.sample_output.next_tokens = torch::tensor({7, 8}, torch::kInt32);
   source.sample_output.logprobs = torch::tensor({-0.5f, -1.0f});
@@ -93,14 +62,14 @@ TYPED_TEST(WorkerModelTokenCodecTest,
   source.json_object_errors = {{"sequence-0", "invalid JSON"}};
   source.prepared_token = 42;
   source.expert_load_data = torch::tensor({9}, torch::kInt64);
-  // Token domains do not serialize diffusion output.
   source.dit_forward_output.tensors = {torch::Tensor()};
   source.dit_forward_output.audio_tensors = {torch::tensor({7.0f})};
-  typename TypeParam::Response encoded;
-  ASSERT_TRUE(TypeParam::encode(
-      source, {{1, 2}, {2, 3}}, &encoded, /*attachment=*/nullptr));
+  proto::LLMForwardResponse encoded;
+  constexpr int64_t kLargeRoundCount = (int64_t{1} << 33) + 5;
+  ASSERT_TRUE(
+      encode_output(source, {{1, 2, kLargeRoundCount}, {2, 3, 1}}, encoded));
   RawForwardOutput decoded = original_output();
-  ASSERT_TRUE(TypeParam::decode(encoded, decoded, /*attachment=*/nullptr));
+  ASSERT_TRUE(decode_output(encoded, decoded));
 
   ASSERT_EQ(decoded.outputs.size(), 2);
   ASSERT_EQ(decoded.outputs[0].tokens.size(), 1);
@@ -117,6 +86,9 @@ TYPED_TEST(WorkerModelTokenCodecTest,
   EXPECT_EQ(
       decoded.outputs[0].speculative_token_stats.num_accepted_draft_tokens_, 1);
   EXPECT_EQ(decoded.outputs[1].speculative_token_stats.proposed_tokens, 3);
+  EXPECT_EQ(decoded.outputs[0].speculative_token_stats.verified_rounds,
+            kLargeRoundCount);
+  EXPECT_EQ(decoded.outputs[1].speculative_token_stats.verified_rounds, 1);
   EXPECT_EQ(decoded.prepared_token, 42);
   EXPECT_EQ(decoded.expert_load_data, (std::vector<int64_t>{9}));
 
@@ -127,68 +99,27 @@ TYPED_TEST(WorkerModelTokenCodecTest,
   EXPECT_TRUE(decoded.dit_forward_output.audio_tensors.empty());
 }
 
-TYPED_TEST(WorkerModelTokenCodecTest,
-           EplbPayloadSurvivesGlobalConfigurationChanges) {
-  for (bool global_enabled : {false, true}) {
-    SCOPED_TRACE(global_enabled);
-    for (bool has_sampled_tokens : {false, true}) {
-      SCOPED_TRACE(has_sampled_tokens);
-      EPLBConfig::get_instance().enable_eplb(global_enabled);
-      ForwardOutput source;
-      if (has_sampled_tokens) {
-        source.sample_output.next_tokens = torch::tensor({7}, torch::kInt32);
-      }
-      source.expert_load_data = torch::tensor({{0, 2}, {3, 0}}, torch::kInt64);
-      source.prepared_token = 0;
-      typename TypeParam::Response encoded;
-      ASSERT_TRUE(
-          TypeParam::encode(source, {}, &encoded, /*attachment=*/nullptr));
-      source.expert_load_data.zero_();
-      source.prepared_token = -1;
-      EPLBConfig::get_instance().enable_eplb(!global_enabled);
-
-      RawForwardOutput decoded;
-      ASSERT_TRUE(TypeParam::decode(encoded, decoded, /*attachment=*/nullptr));
-      EXPECT_EQ(decoded.outputs.size(), has_sampled_tokens ? 1 : 0);
-      EXPECT_EQ(decoded.expert_load_data, (std::vector<int64_t>{0, 2, 3, 0}));
-      EXPECT_EQ(decoded.prepared_token, 0);
-    }
-  }
+TEST(WorkerModelTokenCodecTest, ExpertLoadsWithoutSampledTokens) {
+  ForwardOutput source;
+  source.expert_load_data =
+      torch::tensor({{0, 2}, {3, 0}}, /*options=*/torch::kInt64);
+  proto::VLMForwardResponse encoded;
+  ASSERT_TRUE(encode_output(source, {}, encoded));
+  source.expert_load_data.zero_();
+  RawForwardOutput decoded;
+  ASSERT_TRUE(decode_output(encoded, decoded));
+  EXPECT_TRUE(decoded.outputs.empty());
+  EXPECT_EQ(decoded.expert_load_data, (std::vector<int64_t>{0, 2, 3, 0}));
 }
 
-TYPED_TEST(WorkerModelTokenCodecTest,
-           EplbTokensAndDefaultsDoNotRequireExpertLoads) {
-  EPLBConfig::get_instance().enable_eplb(true);
-  for (bool has_sampled_tokens : {false, true}) {
-    SCOPED_TRACE(has_sampled_tokens);
-    for (int64_t prepared_token : {-1, 42}) {
-      SCOPED_TRACE(prepared_token);
-      ForwardOutput source;
-      if (has_sampled_tokens) {
-        source.sample_output.next_tokens = torch::tensor({7}, torch::kInt32);
-      }
-      source.prepared_token = prepared_token;
-      typename TypeParam::Response encoded;
-      ASSERT_TRUE(
-          TypeParam::encode(source, {}, &encoded, /*attachment=*/nullptr));
-      RawForwardOutput decoded = original_output();
-      decoded.expert_load_data = {9};
-      ASSERT_TRUE(TypeParam::decode(encoded, decoded, /*attachment=*/nullptr));
-      EXPECT_EQ(decoded.outputs.size(), has_sampled_tokens ? 1 : 0);
-      EXPECT_TRUE(decoded.expert_load_data.empty());
-      EXPECT_EQ(decoded.prepared_token, prepared_token);
-    }
-  }
-}
-
-TYPED_TEST(WorkerModelTokenCodecTest,
-           InvalidTensorLayoutsPreserveEncodedDestination) {
-  typename TypeParam::Response destination;
+TEST(WorkerModelTokenCodecTest,
+     InvalidTensorLayoutsPreserveEncodedDestination) {
+  proto::LLMForwardResponse destination;
   destination.add_outputs()->add_tokens()->set_id(19);
   const std::string original = destination.SerializeAsString();
   ForwardOutput valid;
   valid.sample_output.next_tokens = torch::tensor({7, 8}, torch::kInt32);
-  std::vector<ForwardOutput> invalid_inputs(8, valid);
+  std::vector<ForwardOutput> invalid_inputs(11, valid);
   invalid_inputs[0].sample_output.next_tokens = torch::tensor({7.0f, 8.0f});
   invalid_inputs[1].sample_output.logprobs = torch::tensor({-0.5f});
   invalid_inputs[2].sample_output.top_tokens =
@@ -204,33 +135,35 @@ TYPED_TEST(WorkerModelTokenCodecTest,
   invalid_inputs[7].sample_output.next_tokens =
       torch::tensor({{7, 8}, {9, 10}}, torch::kInt32);
   invalid_inputs[7].sample_output.mm_embeddings = {{torch::Tensor()}};
+  invalid_inputs[8].sample_output.top_tokens =
+      invalid_inputs[2].sample_output.top_tokens;
+  invalid_inputs[8].sample_output.top_logprobs =
+      torch::tensor({{-0.5f}, {-1.0f}});
+  invalid_inputs[9].sample_output.embeddings = torch::tensor({{1.0f}});
+  invalid_inputs[10].sample_output.next_tokens =
+      torch::empty(/*size=*/{0}, /*options=*/torch::kInt32);
+  invalid_inputs[10].sample_output.embeddings = torch::tensor({{1.0f}, {2.0f}});
 
   for (const ForwardOutput& invalid : invalid_inputs) {
-    EXPECT_FALSE(
-        TypeParam::encode(invalid, {}, &destination, /*attachment=*/nullptr));
+    EXPECT_FALSE(encode_output(invalid, {}, destination));
     EXPECT_EQ(destination.SerializeAsString(), original);
   }
-  EXPECT_FALSE(
-      TypeParam::encode(valid, {{1, 2}}, &destination, /*attachment=*/nullptr));
+  EXPECT_FALSE(encode_output(valid, {{1, 2}}, destination));
   EXPECT_EQ(destination.SerializeAsString(), original);
-  EXPECT_FALSE(TypeParam::encode(valid, {}, nullptr, /*attachment=*/nullptr));
 }
 
-TYPED_TEST(WorkerModelTokenCodecTest,
-           MalformedPayloadsPreserveDecodedDestination) {
-  std::vector<typename TypeParam::Response> invalid_inputs(2);
+TEST(WorkerModelTokenCodecTest, MalformedPayloadsPreserveDecodedDestination) {
+  std::vector<proto::LLMForwardResponse> invalid_inputs(2);
   invalid_inputs[0].add_outputs()->add_tokens()->add_top_tokens(7);
   invalid_inputs[1].add_outputs()->mutable_mm_embeddings()->add_tensors();
-  for (const typename TypeParam::Response& invalid : invalid_inputs) {
+  for (const proto::LLMForwardResponse& invalid : invalid_inputs) {
     RawForwardOutput destination = original_output();
-    EXPECT_FALSE(
-        TypeParam::decode(invalid, destination, /*attachment=*/nullptr));
+    EXPECT_FALSE(decode_output(invalid, destination));
     expect_original_output(destination);
   }
 }
 
-TYPED_TEST(WorkerModelTokenCodecTest,
-           SpeculativePaddingPreservesPerTokenPayloads) {
+TEST(WorkerModelTokenCodecTest, SpeculativePaddingPreservesPerTokenPayloads) {
   ForwardOutput source;
   source.sample_output.next_tokens =
       torch::tensor({{7, -1, 99}, {8, 9, -1}}, torch::kInt64);
@@ -244,11 +177,10 @@ TYPED_TEST(WorkerModelTokenCodecTest,
       torch::tensor({{{1.0f}, {2.0f}, {3.0f}}, {{4.0f}, {5.0f}, {6.0f}}});
   source.sample_output.mm_embeddings = {{torch::tensor({1.0f, 2.0f})},
                                         {torch::tensor({3.0f})}};
-  typename TypeParam::Response encoded;
-  ASSERT_TRUE(TypeParam::encode(
-      source, {{1, 2}, {2, 2}}, &encoded, /*attachment=*/nullptr));
+  proto::LLMForwardResponse encoded;
+  ASSERT_TRUE(encode_output(source, {{1, 2}, {2, 2}}, encoded));
   RawForwardOutput decoded;
-  ASSERT_TRUE(TypeParam::decode(encoded, decoded, /*attachment=*/nullptr));
+  ASSERT_TRUE(decode_output(encoded, decoded));
   ASSERT_EQ(decoded.outputs.size(), 2);
   ASSERT_EQ(decoded.outputs[0].tokens.size(), 1);
   EXPECT_EQ(decoded.outputs[0].tokens[0].id, 7);
@@ -271,34 +203,32 @@ TYPED_TEST(WorkerModelTokenCodecTest,
   }
 }
 
-TYPED_TEST(WorkerModelTokenCodecTest,
-           ZeroSpeculativeRowsRejectEmbeddingRowsWithoutChangingDestination) {
-  typename TypeParam::Response destination;
+TEST(WorkerModelTokenCodecTest,
+     ZeroSpeculativeRowsRejectEmbeddingRowsWithoutChangingDestination) {
+  proto::LLMForwardResponse destination;
   destination.add_outputs()->add_tokens()->set_id(19);
   const std::string original = destination.SerializeAsString();
   ForwardOutput source;
   source.sample_output.next_tokens = torch::empty({0, 2}, torch::kInt64);
   source.sample_output.mm_embeddings = {{torch::tensor({1.0f})}};
-  EXPECT_FALSE(
-      TypeParam::encode(source, {}, &destination, /*attachment=*/nullptr));
+  EXPECT_FALSE(encode_output(source, {}, destination));
   EXPECT_EQ(destination.SerializeAsString(), original);
 
   source.sample_output.mm_embeddings.clear();
   source.sample_output.embeddings = torch::ones({1, 2, 1}, torch::kFloat32);
-  EXPECT_FALSE(
-      TypeParam::encode(source, {}, &destination, /*attachment=*/nullptr));
+  EXPECT_FALSE(encode_output(source, {}, destination));
   EXPECT_EQ(destination.SerializeAsString(), original);
 }
 
-TYPED_TEST(WorkerModelTokenCodecTest,
-           EmptySpeculativeColumnsPreserveMultimodalEmbeddingRows) {
+TEST(WorkerModelTokenCodecTest,
+     EmptySpeculativeColumnsPreserveMultimodalEmbeddingRows) {
   ForwardOutput source;
   source.sample_output.next_tokens = torch::empty({1, 0}, torch::kInt64);
   source.sample_output.mm_embeddings = {{torch::tensor({1.0f, 2.0f})}};
-  typename TypeParam::Response encoded;
-  ASSERT_TRUE(TypeParam::encode(source, {}, &encoded, /*attachment=*/nullptr));
+  proto::LLMForwardResponse encoded;
+  ASSERT_TRUE(encode_output(source, {}, encoded));
   RawForwardOutput decoded;
-  ASSERT_TRUE(TypeParam::decode(encoded, decoded, /*attachment=*/nullptr));
+  ASSERT_TRUE(decode_output(encoded, decoded));
   ASSERT_EQ(decoded.outputs.size(), 1);
   EXPECT_TRUE(decoded.outputs[0].tokens.empty());
   ASSERT_EQ(decoded.outputs[0].mm_embeddings.size(), 1);
@@ -306,15 +236,15 @@ TYPED_TEST(WorkerModelTokenCodecTest,
                            source.sample_output.mm_embeddings[0][0]));
 }
 
-TYPED_TEST(WorkerModelTokenCodecTest,
-           EmbeddingOnlyAndEmptyOutputReplacePreviousPayloads) {
+TEST(WorkerModelTokenCodecTest,
+     EmbeddingOnlyAndEmptyOutputReplacePreviousPayloads) {
   ForwardOutput source;
   source.sample_output.embeddings = torch::tensor({{1.0f, 2.0f}});
-  typename TypeParam::Response encoded;
+  proto::LLMForwardResponse encoded;
   encoded.add_json_object_errors()->set_message("stale");
-  ASSERT_TRUE(TypeParam::encode(source, {}, &encoded, /*attachment=*/nullptr));
+  ASSERT_TRUE(encode_output(source, {}, encoded));
   RawForwardOutput decoded = original_output();
-  ASSERT_TRUE(TypeParam::decode(encoded, decoded, /*attachment=*/nullptr));
+  ASSERT_TRUE(decode_output(encoded, decoded));
   ASSERT_EQ(decoded.outputs.size(), 1);
   ASSERT_EQ(decoded.outputs[0].tokens.size(), 1);
   EXPECT_EQ(decoded.outputs[0].tokens[0].id, -1);
@@ -325,9 +255,8 @@ TYPED_TEST(WorkerModelTokenCodecTest,
   EXPECT_TRUE(decoded.json_object_errors.empty());
   EXPECT_TRUE(decoded.dit_forward_output.audio_tensors.empty());
 
-  ASSERT_TRUE(
-      TypeParam::encode(ForwardOutput{}, {}, &encoded, /*attachment=*/nullptr));
-  ASSERT_TRUE(TypeParam::decode(encoded, decoded, /*attachment=*/nullptr));
+  ASSERT_TRUE(encode_output(ForwardOutput{}, {}, encoded));
+  ASSERT_TRUE(decode_output(encoded, decoded));
   EXPECT_TRUE(decoded.outputs.empty());
   EXPECT_TRUE(decoded.expert_load_data.empty());
   EXPECT_EQ(decoded.prepared_token, -1);

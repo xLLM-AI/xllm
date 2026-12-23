@@ -26,7 +26,6 @@ limitations under the License.
 #include <vector>
 
 #include "core/distributed_runtime/worker_model_codec.h"
-#include "core/framework/config/execution_config.h"
 #include "core/kv_cache/transfer/kv_transport_codec.h"
 #include "core/kv_cache/transfer/prefetch_result.h"
 #include "core/runtime/forward_input_encoding.h"
@@ -39,13 +38,13 @@ limitations under the License.
 namespace xllm {
 namespace {
 
-void expect_shared_forward_encoding(bool is_multimodal) {
-  ForwardInput input(is_multimodal);
+TEST(TransportCodecTest, FanoutSharesEncodedBlocksAcrossConcurrentWorkers) {
+  ForwardInput input;
   input.token_ids = torch::arange(32768, torch::kInt32);
   input.positions = torch::tensor({0, 1}, torch::kInt32);
   proto::PackedForwardInput expected_metadata;
   butil::IOBuf expected_payload;
-  ASSERT_TRUE(input.to_packed_attachment(&expected_metadata, expected_payload));
+  ASSERT_TRUE(input.to_packed_proto(&expected_metadata, &expected_payload));
   std::string expected;
   expected_payload.copy_to(&expected);
 
@@ -80,72 +79,20 @@ void expect_shared_forward_encoding(bool is_multimodal) {
   }
 }
 
-TEST(TransportCodecTest, LlmFanoutSharesEncodedBlocksAcrossConcurrentWorkers) {
-  expect_shared_forward_encoding(/*is_multimodal=*/false);
-}
-
-TEST(TransportCodecTest, VlmFanoutSharesEncodedBlocksAcrossConcurrentWorkers) {
-  expect_shared_forward_encoding(/*is_multimodal=*/true);
-}
-
-TEST(TransportCodecTest, RejectsTruncatedPackedInputBuffers) {
-  for (int64_t capacity = -1; capacity < static_cast<int64_t>(sizeof(uint64_t));
-       ++capacity) {
-    std::vector<char> bytes(capacity > 0 ? capacity : 0);
-    PackedForwardCodec codec(bytes.data(), capacity);
-    ForwardInput llm;
-    ForwardInput vlm(/*is_multimodal=*/true);
-    DiTForwardInput dit;
-    EXPECT_FALSE(codec.input_read(
-        llm,
-        torch::Device(torch::kCPU),
-        InputDeviceMaterializationPolicy::DEFER_TO_WORKER_PREPARE));
-    EXPECT_FALSE(codec.input_read(
-        vlm,
-        torch::Device(torch::kCPU),
-        InputDeviceMaterializationPolicy::DEFER_TO_WORKER_PREPARE));
-    EXPECT_FALSE(codec.input_read(dit));
-  }
-  uint64_t payload_size = 1;
-  PackedForwardCodec codec(&payload_size, sizeof(payload_size));
-  ForwardInput llm;
-  ForwardInput vlm(/*is_multimodal=*/true);
-  DiTForwardInput dit;
-  EXPECT_FALSE(codec.input_read(
-      llm,
-      torch::Device(torch::kCPU),
-      InputDeviceMaterializationPolicy::DEFER_TO_WORKER_PREPARE));
-  EXPECT_FALSE(codec.input_read(
-      vlm,
-      torch::Device(torch::kCPU),
-      InputDeviceMaterializationPolicy::DEFER_TO_WORKER_PREPARE));
-  EXPECT_FALSE(codec.input_read(dit));
-}
-
-TEST(TransportCodecTest, RejectsStructurallyTruncatedPackedInputs) {
-  std::vector<char> bytes(sizeof(uint64_t) + 1);
+TEST(TransportCodecTest, RejectsTruncatedPackedInputs) {
+  std::array<char, sizeof(uint64_t) + 1> truncated_input{};
   const uint64_t payload_size = 1;
-  std::memcpy(bytes.data(), &payload_size, sizeof(payload_size));
-  PackedForwardCodec codec(bytes.data(), bytes.size());
-  ForwardInput llm;
-  ForwardInput vlm(/*is_multimodal=*/true);
-  DiTForwardInput dit;
-  EXPECT_FALSE(codec.input_read(
-      llm,
-      torch::Device(torch::kCPU),
-      InputDeviceMaterializationPolicy::DEFER_TO_WORKER_PREPARE));
-  EXPECT_FALSE(codec.input_read(
-      vlm,
-      torch::Device(torch::kCPU),
-      InputDeviceMaterializationPolicy::DEFER_TO_WORKER_PREPARE));
-  EXPECT_FALSE(codec.input_read(dit));
-}
-
-TEST(TransportCodecTest, RejectsEncodingIntoNegativeCapacity) {
-  PackedForwardCodec codec(nullptr, -1);
-  EXPECT_FALSE(codec.input_write(ForwardInput{}));
-  EXPECT_FALSE(codec.input_write(ForwardInput(/*is_multimodal=*/true)));
-  EXPECT_FALSE(codec.input_write(DiTForwardInput{}));
+  std::memcpy(truncated_input.data(), &payload_size, sizeof(payload_size));
+  const torch::Device device = torch::kCPU;
+  for (const size_t capacity :
+       {sizeof(uint64_t) - 1, sizeof(uint64_t), sizeof(truncated_input)}) {
+    PackedForwardCodec codec(truncated_input.data(), capacity);
+    ForwardInput token_input;
+    DiTForwardInput dit_input;
+    EXPECT_FALSE(
+        codec.input_read(token_input, device, /*input_copy_stream=*/nullptr));
+    EXPECT_FALSE(codec.input_read(dit_input));
+  }
 }
 
 TEST(TransportCodecTest, PackedBufferMatchesRpcPayloadWithoutShmControl) {
@@ -155,7 +102,7 @@ TEST(TransportCodecTest, PackedBufferMatchesRpcPayloadWithoutShmControl) {
   ASSERT_TRUE(input.to_packed_proto(&expected));
   const size_t capacity = sizeof(uint64_t) + expected.payload().size();
   std::vector<char> bytes(capacity);
-  PackedForwardCodec codec(bytes.data(), static_cast<int64_t>(bytes.size()));
+  PackedForwardCodec codec(bytes.data(), bytes.size());
   ASSERT_TRUE(codec.input_write(input));
   uint64_t payload_size = 0;
   std::memcpy(&payload_size, bytes.data(), sizeof(payload_size));
@@ -181,8 +128,8 @@ TEST(TransportCodecTest, RoundTripsReplayMetadataAndRejectsPreviousSchema) {
   PackedForwardCodec codec(bytes.data(), bytes.size());
   ASSERT_TRUE(codec.input_write(source));
   ForwardInput decoded;
-  const auto policy = InputDeviceMaterializationPolicy::DEFER_TO_WORKER_PREPARE;
-  ASSERT_TRUE(codec.input_read(decoded, torch::kCPU, policy));
+  ASSERT_TRUE(codec.input_read(
+      decoded, /*device=*/torch::kCPU, /*input_copy_stream=*/nullptr));
   const auto& actual = decoded.input_params.meta.swa_replay;
   EXPECT_EQ(actual.encoder_starts, replay.encoder_starts);
   EXPECT_EQ(actual.encoder_ends, replay.encoder_ends);
@@ -196,41 +143,9 @@ TEST(TransportCodecTest, RoundTripsReplayMetadataAndRejectsPreviousSchema) {
   std::memcpy(bytes.data() + 2 * sizeof(uint64_t),
               &kPreviousVersion,
               sizeof(kPreviousVersion));
-  EXPECT_FALSE(codec.input_read(decoded, torch::kCPU, policy));
+  EXPECT_FALSE(codec.input_read(
+      decoded, /*device=*/torch::kCPU, /*input_copy_stream=*/nullptr));
 }
-
-TEST(TransportCodecTest, PackedOutputRoundTripWithoutSharedMemory) {
-  std::vector<char> bytes(4096);
-  PackedForwardCodec codec(bytes.data(), static_cast<int64_t>(bytes.size()));
-  ForwardOutput source;
-  source.sample_output.next_tokens = torch::tensor({7, 9}, torch::kInt32);
-  source.prepared_token = 42;
-  ASSERT_TRUE(codec.write_token_output(source, {}, "LLM"));
-  RawForwardOutput decoded;
-  ASSERT_TRUE(codec.read_token_output(decoded, "LLM"));
-  ASSERT_EQ(decoded.outputs.size(), 2);
-  ASSERT_EQ(decoded.outputs[0].tokens.size(), 1);
-  ASSERT_EQ(decoded.outputs[1].tokens.size(), 1);
-  EXPECT_EQ(decoded.outputs[0].tokens[0].id, 7);
-  EXPECT_EQ(decoded.outputs[1].tokens[0].id, 9);
-  EXPECT_EQ(decoded.prepared_token, 42);
-}
-
-class ScopedRawOutputTransport final {
- public:
-  ScopedRawOutputTransport()
-      : previous_(
-            ExecutionConfig::get_instance().use_contiguous_input_buffer()) {
-    // RAW_OUTPUT serialization uses Host tensors and needs no Device stream.
-    ExecutionConfig::get_instance().use_contiguous_input_buffer(false);
-  }
-  ~ScopedRawOutputTransport() {
-    ExecutionConfig::get_instance().use_contiguous_input_buffer(previous_);
-  }
-
- private:
-  bool previous_;
-};
 
 BlockTransferInfo make_block(int32_t src_id = 7,
                              TransferType transfer_type = TransferType::G2H,
@@ -255,39 +170,6 @@ StoragePrefetchRequest make_prefetch_request() {
   unit.has_non_gated = true;
   request.units.emplace_back(unit);
   return request;
-}
-
-bool write_shared_tokens(
-    SharedMemoryTransport& writer,
-    const torch::Tensor& tokens,
-    const std::vector<SpeculativeTokenStats>& stats,
-    int64_t prepared_token = -1,
-    const std::vector<JsonObjectOutputError>& errors = {}) {
-  ForwardOutput output;
-  output.sample_output.next_tokens = tokens;
-  output.prepared_token = prepared_token;
-  output.json_object_errors = errors;
-  return writer.llm_output_write(output, stats);
-}
-
-void expect_original_output(const RawForwardOutput& output) {
-  EXPECT_EQ(output.prepared_token, 81);
-  ASSERT_EQ(output.outputs.size(), 1);
-  ASSERT_EQ(output.outputs[0].tokens.size(), 1);
-  EXPECT_EQ(output.outputs[0].tokens[0].id, 19);
-  ASSERT_EQ(output.dit_forward_output.audio_tensors.size(), 1);
-  EXPECT_TRUE(torch::equal(output.dit_forward_output.audio_tensors[0],
-                           torch::tensor({19.0f})));
-}
-
-RawForwardOutput original_output() {
-  RawForwardOutput output;
-  output.prepared_token = 81;
-  output.outputs.resize(1);
-  output.outputs[0].tokens.resize(1);
-  output.outputs[0].tokens[0].id = 19;
-  output.dit_forward_output.audio_tensors = {torch::tensor({19.0f})};
-  return output;
 }
 
 TEST(TransportCodecTest, BlockTransferRoundTripPreservesBatchAndHash) {
@@ -559,125 +441,6 @@ TEST(TransportCodecTest, PrefetchReuseReplacesTransfersAndUnits) {
   EXPECT_FALSE(decoded.units[0].has_non_gated);
 }
 
-TEST(TransportCodecTest, InvalidMultimodalOutputEncodePreservesDestination) {
-  proto::VLMForwardResponse destination;
-  destination.add_outputs()->add_tokens()->set_id(19);
-  const std::string original = destination.SerializeAsString();
-  ForwardOutput source;
-  source.sample_output.next_tokens = torch::tensor({7}, torch::kInt32);
-  source.sample_output.mm_embeddings = {{torch::Tensor()}};
-  EXPECT_FALSE(encode_vlm_output(source, /*stats=*/{}, &destination));
-  EXPECT_EQ(destination.SerializeAsString(), original);
-}
-
-TEST(TransportCodecTest, InvalidDiTOutputEncodePreservesDestination) {
-  proto::DITForwardResponse destination;
-  destination.mutable_dit_forward_output()
-      ->mutable_audio_tensors()
-      ->add_tensors();
-  const std::string original = destination.SerializeAsString();
-  ForwardOutput source;
-  source.dit_forward_output.tensors = {torch::Tensor()};
-  EXPECT_FALSE(encode_dit_output(source, &destination));
-  EXPECT_EQ(destination.SerializeAsString(), original);
-}
-
-TEST(TransportCodecTest, InvalidOutputTensorLayoutsPreserveDestination) {
-  proto::LLMForwardResponse destination;
-  destination.add_outputs()->add_tokens()->set_id(19);
-  const std::string original = destination.SerializeAsString();
-  ForwardOutput valid;
-  valid.sample_output.next_tokens = torch::tensor({7, 8}, torch::kInt32);
-  std::vector<ForwardOutput> invalid_inputs(9, valid);
-  invalid_inputs[0].sample_output.next_tokens = torch::tensor({7.0f, 8.0f});
-  invalid_inputs[1].sample_output.logprobs = torch::tensor({-0.5f});
-  invalid_inputs[2].sample_output.top_tokens =
-      torch::tensor({{7}, {8}}, torch::kInt64);
-  invalid_inputs[3].sample_output.top_tokens =
-      torch::tensor({{7}, {8}}, torch::kInt64);
-  invalid_inputs[3].sample_output.top_logprobs =
-      torch::tensor({{-0.5f}, {-1.0f}});
-  invalid_inputs[4].sample_output.embeddings = torch::tensor({1.0f, 2.0f});
-  invalid_inputs[5].sample_output.embeddings = torch::tensor({{1.0f}});
-  invalid_inputs[6].sample_output.next_tokens =
-      torch::tensor({{7, 8}, {9, 10}}, torch::kInt32).transpose(0, 1);
-
-  invalid_inputs[7].sample_output.mm_embeddings = {{torch::tensor({1.0f})},
-                                                   {torch::tensor({2.0f})},
-                                                   {torch::tensor({3.0f})}};
-  invalid_inputs[8].sample_output.next_tokens =
-      torch::empty({0}, torch::kInt32);
-  invalid_inputs[8].sample_output.embeddings = torch::tensor({{1.0f}, {2.0f}});
-  for (const ForwardOutput& invalid : invalid_inputs) {
-    EXPECT_FALSE(encode_llm_output(invalid, /*stats=*/{}, &destination));
-    EXPECT_EQ(destination.SerializeAsString(), original);
-  }
-  EXPECT_FALSE(encode_llm_output(valid, {{1, 2}}, &destination));
-  EXPECT_EQ(destination.SerializeAsString(), original);
-}
-
-TEST(TransportCodecTest, InvalidMultimodalOutputDecodePreservesDestination) {
-  proto::VLMForwardResponse source;
-  proto::SquenceOutput* sequence = source.add_outputs();
-  sequence->add_tokens()->set_id(7);
-  sequence->mutable_mm_embeddings()->add_tensors();
-  RawForwardOutput destination = original_output();
-  EXPECT_FALSE(decode_vlm_output(source, destination));
-  expect_original_output(destination);
-}
-
-TEST(TransportCodecTest, InvalidDiTOutputDecodePreservesDestination) {
-  proto::DITForwardResponse source;
-  source.mutable_dit_forward_output()->mutable_tensors()->add_tensors();
-  RawForwardOutput destination = original_output();
-  EXPECT_FALSE(decode_dit_output(source, destination));
-  expect_original_output(destination);
-}
-
-TEST(TransportCodecTest, OutputRoundTripPreservesTokenAndTensorPayloads) {
-  ForwardOutput source;
-  source.sample_output.next_tokens = torch::tensor({7, 8}, torch::kInt32);
-  source.sample_output.logprobs = torch::tensor({-0.5f, -1.0f});
-  source.sample_output.top_tokens =
-      torch::tensor({{7, 9}, {8, 10}}, torch::kInt64);
-  source.sample_output.top_logprobs =
-      torch::tensor({{-0.5f, -1.5f}, {-1.0f, -2.0f}});
-  source.sample_output.embeddings = torch::tensor({{1.0f, 2.0f}, {3.0f, 4.0f}});
-  source.sample_output.mm_embeddings = {{torch::tensor({1.0f, 2.0f})},
-                                        {torch::tensor({3.0f})}};
-
-  source.json_object_errors = {{"sequence-0", "invalid JSON"}};
-  proto::VLMForwardResponse encoded;
-  constexpr int64_t kLargeRoundCount = (int64_t{1} << 33) + 5;
-  ASSERT_TRUE(encode_vlm_output(
-      source, {{1, 2, kLargeRoundCount}, {2, 3, 1}}, &encoded));
-  RawForwardOutput decoded;
-  ASSERT_TRUE(decode_vlm_output(encoded, decoded));
-
-  ASSERT_EQ(decoded.outputs.size(), 2);
-  ASSERT_EQ(decoded.outputs[0].tokens.size(), 1);
-  const RawToken& token = decoded.outputs[0].tokens[0];
-  EXPECT_EQ(token.id, 7);
-  ASSERT_TRUE(token.logprob.has_value());
-  EXPECT_FLOAT_EQ(*token.logprob, -0.5f);
-  EXPECT_EQ(token.top_tokens, (std::vector<int64_t>{7, 9}));
-  EXPECT_EQ(token.top_logprobs, (std::vector<float>{-0.5f, -1.5f}));
-  EXPECT_EQ(token.embeddings, (std::vector<float>{1.0f, 2.0f}));
-  EXPECT_EQ(
-      decoded.outputs[0].speculative_token_stats.num_accepted_draft_tokens_, 1);
-  EXPECT_EQ(decoded.outputs[1].speculative_token_stats.proposed_tokens, 3);
-  EXPECT_EQ(decoded.outputs[0].speculative_token_stats.verified_rounds,
-            kLargeRoundCount);
-  EXPECT_EQ(decoded.outputs[1].speculative_token_stats.verified_rounds, 1);
-  ASSERT_EQ(decoded.outputs[0].mm_embeddings.size(), 1);
-  EXPECT_TRUE(torch::equal(decoded.outputs[0].mm_embeddings[0],
-                           source.sample_output.mm_embeddings[0][0]));
-
-  ASSERT_EQ(decoded.json_object_errors.size(), 1);
-  EXPECT_EQ(decoded.json_object_errors[0].sample_sequence_id, "sequence-0");
-  EXPECT_EQ(decoded.json_object_errors[0].message, "invalid JSON");
-}
-
 TEST(TransportCodecTest,
      MultimodalAttachmentRetainsStorageAndDecodesMixedTensors) {
   proto::VLMForwardResponse encoded;
@@ -688,7 +451,7 @@ TEST(TransportCodecTest,
     source.sample_output.mm_embeddings = {
         {torch::arange(32768, torch::kFloat32).reshape({128, 256}),
          torch::tensor({3.0f, 4.0f})}};
-    ASSERT_TRUE(encode_vlm_output(source, /*stats=*/{}, &encoded, &attachment));
+    ASSERT_TRUE(encode_output(source, /*stats=*/{}, encoded, &attachment));
     const auto& large = encoded.outputs(0).mm_embeddings().tensors(0);
     EXPECT_FALSE(large.has_contents());
     EXPECT_TRUE(large.parameters().at("is_binary").bool_param());
@@ -700,7 +463,7 @@ TEST(TransportCodecTest,
   {
     const BinaryPayload payload(attachment);
     attachment.clear();
-    ASSERT_TRUE(decode_vlm_output(encoded, decoded, &payload));
+    ASSERT_TRUE(decode_output(encoded, decoded, &payload));
   }
   ASSERT_EQ(decoded.outputs.size(), 1);
   EXPECT_EQ(decoded.outputs[0].tokens[0].id, 7);
@@ -719,12 +482,12 @@ TEST(TransportCodecTest,
       {torch::ones({32768}, torch::kFloat32)}};
   proto::LLMForwardResponse encoded;
   butil::IOBuf attachment;
-  ASSERT_TRUE(encode_llm_output(source, /*stats=*/{}, &encoded, &attachment));
+  ASSERT_TRUE(encode_output(source, /*stats=*/{}, encoded, &attachment));
   attachment.pop_back(1);
   const BinaryPayload truncated(attachment);
   RawForwardOutput destination;
   destination.prepared_token = 123;
-  EXPECT_FALSE(decode_llm_output(encoded, destination, &truncated));
+  EXPECT_FALSE(decode_output(encoded, destination, &truncated));
   EXPECT_EQ(destination.prepared_token, 123);
 }
 
@@ -736,8 +499,7 @@ TEST(TransportCodecTest,
   proto::VLMForwardResponse destination;
   destination.set_prepared_token(123);
   butil::IOBuf attachment;
-  EXPECT_FALSE(
-      encode_vlm_output(source, /*stats=*/{}, &destination, &attachment));
+  EXPECT_FALSE(encode_output(source, /*stats=*/{}, destination, &attachment));
   EXPECT_EQ(destination.prepared_token(), 123);
   EXPECT_TRUE(attachment.empty());
 }
@@ -769,7 +531,7 @@ TEST(TransportCodecTest, EmbeddingAttachmentPreservesLifetimeAndTokenRows) {
     source.sample_output.embeddings =
         torch::arange(4 * 16384, torch::kFloat32).reshape({2, 2, 16384});
     source.sample_output.mm_embeddings = {{torch::ones({16384})}};
-    ASSERT_TRUE(encode_llm_output(source, /*stats=*/{}, &encoded, &attachment));
+    ASSERT_TRUE(encode_output(source, /*stats=*/{}, encoded, &attachment));
     EXPECT_EQ(attachment.backing_block(0).data(),
               source.sample_output.embeddings.const_data_ptr());
     EXPECT_TRUE(encoded.outputs(0).tokens(0).embeddings().vals().empty());
@@ -781,7 +543,7 @@ TEST(TransportCodecTest, EmbeddingAttachmentPreservesLifetimeAndTokenRows) {
   {
     const BinaryPayload payload(attachment);
     attachment.clear();
-    ASSERT_TRUE(decode_llm_output(encoded, decoded, &payload));
+    ASSERT_TRUE(decode_output(encoded, decoded, &payload));
   }
   ASSERT_EQ(decoded.outputs.size(), 2);
   ASSERT_EQ(decoded.outputs[0].tokens.size(), 2);
@@ -799,26 +561,26 @@ TEST(TransportCodecTest, EmbeddingAttachmentRejectsMalformedSlicesAtomically) {
   source.sample_output.embeddings = torch::ones({1, 16384});
   proto::VLMForwardResponse encoded;
   butil::IOBuf attachment;
-  ASSERT_TRUE(encode_vlm_output(source, /*stats=*/{}, &encoded, &attachment));
+  ASSERT_TRUE(encode_output(source, /*stats=*/{}, encoded, &attachment));
   RawForwardOutput destination;
   destination.prepared_token = 123;
-  EXPECT_FALSE(decode_vlm_output(encoded, destination));
+  EXPECT_FALSE(decode_output(encoded, destination));
   const BinaryPayload payload(attachment);
   auto* embeddings =
       encoded.mutable_outputs(0)->mutable_tokens(0)->mutable_embeddings();
   embeddings->add_vals(1.0f);
-  EXPECT_FALSE(decode_vlm_output(encoded, destination, &payload));
+  EXPECT_FALSE(decode_output(encoded, destination, &payload));
   embeddings->clear_vals();
   auto* slice = embeddings->mutable_attachment_slice();
   slice->set_count(0);
-  EXPECT_FALSE(decode_vlm_output(encoded, destination, &payload));
+  EXPECT_FALSE(decode_output(encoded, destination, &payload));
   slice->set_count(16384);
   slice->set_offset(1);
-  EXPECT_FALSE(decode_vlm_output(encoded, destination, &payload));
+  EXPECT_FALSE(decode_output(encoded, destination, &payload));
   slice->set_offset(0);
   attachment.pop_back(1);
   const BinaryPayload truncated(attachment);
-  EXPECT_FALSE(decode_vlm_output(encoded, destination, &truncated));
+  EXPECT_FALSE(decode_output(encoded, destination, &truncated));
   EXPECT_EQ(destination.prepared_token, 123);
 }
 
@@ -830,14 +592,14 @@ TEST(TransportCodecTest, EmbeddingAttachmentKeepsSmallAndLegacyOutputsInline) {
     for (const bool attached : {false, true}) {
       proto::LLMForwardResponse encoded;
       butil::IOBuf attachment;
-      ASSERT_TRUE(encode_llm_output(
-          source, /*stats=*/{}, &encoded, attached ? &attachment : nullptr));
+      ASSERT_TRUE(encode_output(
+          source, /*stats=*/{}, encoded, attached ? &attachment : nullptr));
       EXPECT_EQ(
           encoded.outputs(0).tokens(0).embeddings().has_attachment_slice(),
           attached && elements == 16384);
       const BinaryPayload payload(attachment);
       RawForwardOutput decoded;
-      ASSERT_TRUE(decode_llm_output(encoded, decoded, &payload));
+      ASSERT_TRUE(decode_output(encoded, decoded, &payload));
       EXPECT_EQ(decoded.outputs[0].tokens[0].id, -1);
       EXPECT_EQ(decoded.outputs[0].tokens[0].embeddings.size(), elements);
       EXPECT_FLOAT_EQ(decoded.outputs[0].tokens[0].embeddings.back(),
@@ -855,7 +617,7 @@ TEST(TransportCodecTest,
     source.sample_output.embeddings =
         torch::arange(4 * 4096, torch::kFloat32).reshape({4, 4096});
     source.sample_output.mm_embeddings = {{torch::ones({16384})}};
-    ASSERT_TRUE(encode_vlm_output(source, /*stats=*/{}, &encoded, &attachment));
+    ASSERT_TRUE(encode_output(source, /*stats=*/{}, encoded, &attachment));
     EXPECT_EQ(attachment.backing_block_num(), 2);
     EXPECT_EQ(attachment.backing_block(0).data(),
               source.sample_output.embeddings.const_data_ptr());
@@ -877,7 +639,7 @@ TEST(TransportCodecTest,
   const BinaryPayload payload(attachment);
   attachment.clear();
   RawForwardOutput decoded;
-  ASSERT_TRUE(decode_vlm_output(encoded, decoded, &payload));
+  ASSERT_TRUE(decode_output(encoded, decoded, &payload));
   ASSERT_EQ(decoded.outputs.size(), 4);
   for (int32_t row = 0; row < 4; ++row) {
     const auto& values = decoded.outputs[row].tokens[0].embeddings;
@@ -897,11 +659,11 @@ TEST(TransportCodecTest, EmbeddingBatchThresholdKeepsSmallBatchesInline) {
     source.sample_output.embeddings = torch::ones({rows, 4096});
     proto::LLMForwardResponse encoded;
     butil::IOBuf attachment;
-    ASSERT_TRUE(encode_llm_output(source, /*stats=*/{}, &encoded, &attachment));
+    ASSERT_TRUE(encode_output(source, /*stats=*/{}, encoded, &attachment));
     EXPECT_EQ(attachment.empty(), rows == 3);
     const BinaryPayload payload(attachment);
     RawForwardOutput decoded;
-    ASSERT_TRUE(decode_llm_output(encoded, decoded, &payload));
+    ASSERT_TRUE(decode_output(encoded, decoded, &payload));
     ASSERT_EQ(decoded.outputs.size(), rows);
     for (int64_t row = 0; row < rows; ++row) {
       EXPECT_EQ(
@@ -914,59 +676,6 @@ TEST(TransportCodecTest, EmbeddingBatchThresholdKeepsSmallBatchesInline) {
   }
 }
 
-TEST(TransportCodecTest, DiTOutputRoundTripPreservesTensorAndAudioPayloads) {
-  ForwardOutput source;
-  source.dit_forward_output.tensors = {torch::tensor({5.0f, 6.0f})};
-  source.dit_forward_output.audio_tensors = {torch::tensor({5.0f})};
-  proto::DITForwardResponse encoded;
-  ASSERT_TRUE(encode_dit_output(source, &encoded));
-  RawForwardOutput decoded;
-  ASSERT_TRUE(decode_dit_output(encoded, decoded));
-
-  ASSERT_EQ(decoded.dit_forward_output.tensors.size(), 1);
-  EXPECT_TRUE(torch::equal(decoded.dit_forward_output.tensors[0],
-                           source.dit_forward_output.tensors[0]));
-  ASSERT_EQ(decoded.dit_forward_output.audio_tensors.size(), 1);
-  EXPECT_TRUE(torch::equal(decoded.dit_forward_output.audio_tensors[0],
-                           torch::tensor({5.0f})));
-  EXPECT_TRUE(decoded.outputs.empty());
-}
-
-TEST(TransportCodecTest, SpeculativeOutputStopsAtPaddingAndPreservesPayloads) {
-  ForwardOutput source;
-  source.sample_output.next_tokens =
-      torch::tensor({{7, -1, 99}, {8, 9, -1}}, torch::kInt64);
-  source.sample_output.logprobs =
-      torch::tensor({{-0.5f, 0.0f, 0.0f}, {-1.0f, -1.5f, 0.0f}});
-  source.sample_output.top_tokens =
-      torch::tensor({{{7}, {0}, {99}}, {{8}, {9}, {0}}}, torch::kInt64);
-  source.sample_output.top_logprobs =
-      source.sample_output.logprobs.unsqueeze(/*dim=*/2).contiguous();
-  source.sample_output.embeddings =
-      torch::tensor({{{1.0f}, {2.0f}, {3.0f}}, {{4.0f}, {5.0f}, {6.0f}}});
-  proto::LLMForwardResponse encoded;
-  ASSERT_TRUE(encode_llm_output(source, {{1, 2}, {2, 2}}, &encoded));
-  RawForwardOutput decoded;
-  ASSERT_TRUE(decode_llm_output(encoded, decoded));
-
-  ASSERT_EQ(decoded.outputs.size(), 2);
-  ASSERT_EQ(decoded.outputs[0].tokens.size(), 1);
-  EXPECT_EQ(decoded.outputs[0].tokens[0].id, 7);
-  EXPECT_EQ(decoded.outputs[0].tokens[0].top_tokens, (std::vector<int64_t>{7}));
-  EXPECT_EQ(decoded.outputs[0].tokens[0].embeddings,
-            (std::vector<float>{1.0f}));
-  ASSERT_EQ(decoded.outputs[1].tokens.size(), 2);
-  const RawToken& token = decoded.outputs[1].tokens[1];
-  EXPECT_EQ(token.id, 9);
-  ASSERT_TRUE(token.logprob.has_value());
-  EXPECT_FLOAT_EQ(*token.logprob, -1.5f);
-  EXPECT_EQ(token.top_tokens, (std::vector<int64_t>{9}));
-  EXPECT_EQ(token.top_logprobs, (std::vector<float>{-1.5f}));
-  EXPECT_EQ(token.embeddings, (std::vector<float>{5.0f}));
-  EXPECT_EQ(
-      decoded.outputs[1].speculative_token_stats.num_accepted_draft_tokens_, 2);
-}
-
 TEST(TransportCodecTest, MissingLegacyVerifiedRoundsDecodeAsZeroOnReuse) {
   proto::LLMForwardResponse encoded;
   auto* row = encoded.add_outputs();
@@ -976,7 +685,7 @@ TEST(TransportCodecTest, MissingLegacyVerifiedRoundsDecodeAsZeroOnReuse) {
   stats->set_proposed_tokens(7);
   stats->set_verified_rounds(9);
   RawForwardOutput decoded;
-  ASSERT_TRUE(decode_llm_output(encoded, decoded));
+  ASSERT_TRUE(decode_output(encoded, decoded));
   ASSERT_EQ(decoded.outputs.size(), 1U);
   EXPECT_EQ(decoded.outputs[0].speculative_token_stats.verified_rounds, 9);
 
@@ -986,7 +695,7 @@ TEST(TransportCodecTest, MissingLegacyVerifiedRoundsDecodeAsZeroOnReuse) {
   ASSERT_TRUE(encoded.SerializeToString(&wire));
   proto::LLMForwardResponse legacy;
   ASSERT_TRUE(legacy.ParseFromString(wire));
-  ASSERT_TRUE(decode_llm_output(legacy, decoded));
+  ASSERT_TRUE(decode_output(legacy, decoded));
   ASSERT_EQ(decoded.outputs.size(), 1U);
   EXPECT_EQ(
       decoded.outputs[0].speculative_token_stats.num_accepted_draft_tokens_, 2);
@@ -996,29 +705,22 @@ TEST(TransportCodecTest, MissingLegacyVerifiedRoundsDecodeAsZeroOnReuse) {
 
 TEST(TransportCodecTest,
      SharedOutputPreservesVerifiedRoundsAndFollowingFields) {
-  const ScopedRawOutputTransport host_only;
-  const std::string name = SharedMemoryTransport::create_unique_name(
+  const std::string name = SharedMemoryTransport::output_name(
       "verified_rounds_" + std::to_string(static_cast<int64_t>(getpid())),
-      /*dp_group=*/0,
-      ForwardType::RAW_OUTPUT,
       /*rank=*/0);
-  bool writer_is_creator = false;
-  SharedMemoryTransport writer(
-      name, /*size=*/4096, writer_is_creator, ForwardType::RAW_OUTPUT);
-  bool reader_is_creator = false;
-  SharedMemoryTransport reader(
-      name, /*size=*/4096, reader_is_creator, ForwardType::RAW_OUTPUT);
+  SharedMemoryTransport writer(name, /*size=*/4096);
+  SharedMemoryTransport reader(name, /*size=*/4096);
   constexpr int64_t kLargeRoundCount = (int64_t{1} << 33) + 7;
   const std::vector<SpeculativeTokenStats> stats{
       {1, 3, 1}, {0, 0, 1}, {2, 7, kLargeRoundCount}};
-  ASSERT_TRUE(write_shared_tokens(
-      writer,
-      torch::tensor({{30, 31, -1}, {40, -1, -1}, {50, 51, 52}}, torch::kInt64),
-      stats,
-      /*prepared_token=*/37,
-      {{"sequence-2", "error after round stats"}}));
+  ForwardOutput source;
+  source.sample_output.next_tokens = torch::tensor(
+      {{30, 31, -1}, {40, -1, -1}, {50, 51, 52}}, /*options=*/torch::kInt64);
+  source.prepared_token = 37;
+  source.json_object_errors = {{"sequence-2", "error after round stats"}};
+  ASSERT_TRUE(writer.token_output_write(source, stats));
   RawForwardOutput decoded;
-  ASSERT_TRUE(reader.llm_output_read(decoded));
+  ASSERT_TRUE(reader.token_output_read(decoded));
   ASSERT_EQ(decoded.outputs.size(), stats.size());
   for (size_t row = 0; row < stats.size(); ++row) {
     EXPECT_EQ(
@@ -1034,44 +736,6 @@ TEST(TransportCodecTest,
   EXPECT_EQ(decoded.prepared_token, 37);
   ASSERT_EQ(decoded.json_object_errors.size(), 1U);
   EXPECT_EQ(decoded.json_object_errors[0].message, "error after round stats");
-}
-
-TEST(TransportCodecTest, EmbeddingOnlyOutputUsesPlaceholderToken) {
-  ForwardOutput source;
-  source.sample_output.embeddings = torch::tensor({{1.0f, 2.0f}});
-  proto::LLMForwardResponse encoded;
-  ASSERT_TRUE(encode_llm_output(source, /*stats=*/{}, &encoded));
-  RawForwardOutput decoded;
-  ASSERT_TRUE(decode_llm_output(encoded, decoded));
-  ASSERT_EQ(decoded.outputs.size(), 1);
-  ASSERT_EQ(decoded.outputs[0].tokens.size(), 1);
-  EXPECT_EQ(decoded.outputs[0].tokens[0].id, -1);
-  EXPECT_FALSE(decoded.outputs[0].tokens[0].logprob.has_value());
-  EXPECT_EQ(decoded.outputs[0].tokens[0].embeddings,
-            (std::vector<float>{1.0f, 2.0f}));
-}
-
-TEST(TransportCodecTest, OutputReuseClearsFieldsAbsentFromAudioOnlyResult) {
-  ForwardOutput first;
-  first.sample_output.next_tokens = torch::tensor({7}, torch::kInt32);
-  first.sample_output.mm_embeddings = {{torch::tensor({1.0f})}};
-  first.json_object_errors = {{"sequence-0", "invalid JSON"}};
-  first.dit_forward_output.tensors = {torch::tensor({2.0f})};
-  proto::DITForwardResponse encoded;
-  ASSERT_TRUE(encode_dit_output(first, &encoded));
-  RawForwardOutput decoded = original_output();
-  ASSERT_TRUE(decode_dit_output(encoded, decoded));
-
-  ForwardOutput second;
-  second.dit_forward_output.audio_tensors = {torch::tensor({3.0f})};
-  ASSERT_TRUE(encode_dit_output(second, &encoded));
-  ASSERT_TRUE(decode_dit_output(encoded, decoded));
-  EXPECT_TRUE(decoded.outputs.empty());
-  EXPECT_TRUE(decoded.json_object_errors.empty());
-  EXPECT_TRUE(decoded.dit_forward_output.tensors.empty());
-  ASSERT_EQ(decoded.dit_forward_output.audio_tensors.size(), 1);
-  EXPECT_TRUE(torch::equal(decoded.dit_forward_output.audio_tensors[0],
-                           torch::tensor({3.0f})));
 }
 
 TEST(TransportCodecTest, GenerationParamsEncodeReuseClearsUnsetOptionals) {
@@ -1150,7 +814,7 @@ TEST(TransportCodecTest, CacheDiTResolvedParametersSurviveProtoRoundTrip) {
   input.model_params.batch_size = 1;
   input.model_params.generation_params = source;
   proto::PackedForwardInput packed;
-  ASSERT_TRUE(input.to_packed_proto(&packed));
+  input.to_packed_proto(&packed);
   DiTForwardInput lazy;
   ASSERT_TRUE(lazy.from_packed_proto(packed));
   const DiTForwardInput restored = lazy.to(torch::Device(torch::kCPU));

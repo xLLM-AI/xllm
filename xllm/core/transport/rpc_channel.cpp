@@ -21,6 +21,7 @@ limitations under the License.
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 #include "common/global_flags.h"
 #include "core/distributed_runtime/kv_cache_allocation_codec.h"
@@ -288,13 +289,6 @@ bool RpcChannel::pull_kv_blocks(
   stub_->PullKVCache(&cntl, &request, &s, nullptr);
 
   return !cntl.Failed() && s.ok();
-}
-
-void RpcChannel::execute_llm_model_async(
-    const ForwardInput& input,
-    folly::Promise<std::optional<RawForwardOutput>>& promise,
-    ForwardInputEncoding* encoding) {
-  execute_llm_model_with_brpc(input, promise, encoding);
 }
 
 bool RpcChannel::process_group_test() {
@@ -577,174 +571,114 @@ void RpcChannel::prefetch_from_storage(const StoragePrefetchRequest& request,
   }
 }
 
-bool RpcChannel::get_last_llm_step_result_async(
-    folly::Promise<std::optional<RawForwardOutput>>& promise) {
+namespace {
+using OutputPromise = folly::Promise<std::optional<RawForwardOutput>>;
+
+template <typename Response>
+bool complete_forward(brpc::Controller& controller,
+                      const Response& response,
+                      OutputPromise& promise) {
+  if (controller.Failed()) {
+    LOG(ERROR) << "Forward RPC failed: " << controller.ErrorText();
+    promise.setValue(std::nullopt);
+    return false;
+  }
+  RawForwardOutput output;
+  bool decoded;
+  if constexpr (std::is_same_v<Response, proto::DITForwardResponse>) {
+    decoded = decode_dit_output(response, output);
+  } else {
+    const BinaryPayload attachment(controller.response_attachment());
+    decoded = decode_output(response, output, &attachment);
+  }
+  if (!decoded) {
+    LOG(ERROR) << "Failed to decode " << response.GetTypeName();
+    promise.setValue(std::nullopt);
+    return false;
+  }
+  promise.setValue(std::move(output));
+  return true;
+}
+
+template <typename Response>
+class ForwardClosure final : public google::protobuf::Closure {
+ public:
+  void Run() override {
+    std::unique_ptr<ForwardClosure> self_guard(this);
+    complete_forward(controller_, response_, promise_);
+  }
+
+  brpc::Controller controller_;
+  Response response_;
+  OutputPromise promise_;
+};
+
+template <typename Response>
+ForwardClosure<Response>* prepare_token_rpc(const ForwardInput& input,
+                                            proto::PackedForwardInput* packed,
+                                            OutputPromise& promise,
+                                            ForwardInputEncoding* encoding) {
+  auto done = std::make_unique<ForwardClosure<Response>>();
+  auto& attachment = done->controller_.request_attachment();
+  const bool encoded = encoding ? encoding->encode(input, packed, attachment)
+                                : input.to_packed_proto(packed, &attachment);
+  if (!encoded) {
+    LOG(ERROR) << "Failed to pack ForwardInput for remote execution";
+    promise.setValue(std::nullopt);
+    return nullptr;
+  }
+  done->promise_ = std::move(promise);
+  return done.release();
+}
+}  // namespace
+
+bool RpcChannel::get_last_llm_step_result_async(OutputPromise& promise) {
   proto::Empty request;
   proto::LLMForwardResponse response;
   brpc::Controller controller;
-  stub_->GetLastLLMStepResult(&controller, &request, &response, nullptr);
-  if (controller.Failed()) {
-    LOG(ERROR) << "Get last LLM step result failed: " << controller.ErrorText();
-    promise.setValue(std::optional<RawForwardOutput>{});
-    return false;
-  }
-  RawForwardOutput output;
-  const BinaryPayload attachment(controller.response_attachment());
-  if (!decode_llm_output(response, output, &attachment)) {
-    LOG(ERROR) << "Failed to decode last LLM step result";
-    promise.setValue(std::optional<RawForwardOutput>{});
-    return false;
-  }
-  promise.setValue(std::move(output));
-  return true;
+  stub_->GetLastLLMStepResult(
+      &controller, &request, &response, /*done=*/nullptr);
+  return complete_forward(controller, response, promise);
 }
 
-bool RpcChannel::get_last_vlm_step_result_async(
-    folly::Promise<std::optional<RawForwardOutput>>& promise) {
+void RpcChannel::execute_llm_model_async(const ForwardInput& input,
+                                         OutputPromise& promise,
+                                         ForwardInputEncoding* encoding) {
+  proto::LLMForwardRequest request;
+  if (auto* done = prepare_token_rpc<proto::LLMForwardResponse>(
+          input, request.mutable_packed_input(), promise, encoding)) {
+    stub_->ExecuteLLMModel(
+        &done->controller_, &request, &done->response_, done);
+  }
+}
+
+bool RpcChannel::get_last_vlm_step_result_async(OutputPromise& promise) {
   proto::Empty request;
   proto::VLMForwardResponse response;
   brpc::Controller controller;
-  stub_->GetLastVLMStepResult(&controller, &request, &response, nullptr);
-  if (controller.Failed()) {
-    LOG(ERROR) << "Get last VLM step result failed: " << controller.ErrorText();
-    promise.setValue(std::optional<RawForwardOutput>{});
-    return false;
-  }
-  RawForwardOutput output;
-  const BinaryPayload attachment(controller.response_attachment());
-  if (!decode_vlm_output(response, output, &attachment)) {
-    LOG(ERROR) << "Failed to decode last VLM step result";
-    promise.setValue(std::optional<RawForwardOutput>{});
-    return false;
-  }
-  promise.setValue(std::move(output));
-  return true;
+  stub_->GetLastVLMStepResult(
+      &controller, &request, &response, /*done=*/nullptr);
+  return complete_forward(controller, response, promise);
 }
 
-bool RpcChannel::execute_llm_model_with_brpc(
-    const ForwardInput& input,
-    folly::Promise<std::optional<RawForwardOutput>>& promise,
-    ForwardInputEncoding* encoding) {
-  proto::LLMForwardRequest request;
-  auto done = std::make_unique<ExecuteLLMModelClosure>();
-  const bool encoded =
-      encoding ? encoding->encode(input,
-                                  request.mutable_packed_input(),
-                                  done->cntl.request_attachment())
-               : input.to_packed_attachment(request.mutable_packed_input(),
-                                            done->cntl.request_attachment());
-  if (!encoded) {
-    LOG(ERROR) << "Failed to pack ForwardInput for remote execution";
-    promise.setValue(std::optional<RawForwardOutput>{});
-    return false;
-  }
-  done->promise = std::move(promise);
-  auto* closure = done.release();
-  stub_->ExecuteLLMModel(
-      &closure->cntl, &request, &closure->pb_output, closure);
-  return true;
-}
-
-void ExecuteLLMModelClosure::Run() {
-  std::unique_ptr<ExecuteLLMModelClosure> self_guard(this);
-  if (cntl.Failed()) {
-    LOG(ERROR) << "ExecuteLLMModel failed: " << cntl.ErrorText();
-    promise.setValue(std::optional<RawForwardOutput>{});
-    return;
-  }
-  RawForwardOutput output;
-  const BinaryPayload attachment(cntl.response_attachment());
-  if (!decode_llm_output(pb_output, output, &attachment)) {
-    LOG(ERROR) << "Failed to decode LLM model output";
-    promise.setValue(std::optional<RawForwardOutput>{});
-    return;
-  }
-  promise.setValue(std::move(output));
-}
-
-void RpcChannel::execute_dit_model_async(
-    const DiTForwardInput& input,
-    folly::Promise<std::optional<RawForwardOutput>>& promise) {
-  execute_dit_model_with_brpc(input, promise);
-}
-
-bool RpcChannel::execute_dit_model_with_brpc(
-    const DiTForwardInput& input,
-    folly::Promise<std::optional<RawForwardOutput>>& promise) {
-  proto::DITForwardRequest request;
-  if (!input.to_packed_proto(request.mutable_packed_input())) {
-    LOG(ERROR) << "Failed to pack DiTForwardInput for remote execution";
-    promise.setValue(std::optional<RawForwardOutput>{});
-    return false;
-  }
-  auto* done = new ExecuteDITModelClosure();
-  done->promise = std::move(promise);
-  stub_->ExecuteDITModel(&done->cntl, &request, &done->pb_output, done);
-  return true;
-}
-
-void ExecuteDITModelClosure::Run() {
-  std::unique_ptr<ExecuteDITModelClosure> self_guard(this);
-  if (cntl.Failed()) {
-    LOG(ERROR) << "ExecuteDITModel failed: " << cntl.ErrorText();
-    promise.setValue(std::optional<RawForwardOutput>{});
-    return;
-  }
-  RawForwardOutput output;
-  if (!decode_dit_output(pb_output, output)) {
-    LOG(ERROR) << "Failed to decode DIT model output";
-    promise.setValue(std::optional<RawForwardOutput>{});
-    return;
-  }
-  promise.setValue(std::move(output));
-}
-
-void RpcChannel::execute_vlm_model_async(
-    const ForwardInput& input,
-    folly::Promise<std::optional<RawForwardOutput>>& promise,
-    ForwardInputEncoding* encoding) {
-  execute_vlm_model_with_brpc(input, promise, encoding);
-}
-
-bool RpcChannel::execute_vlm_model_with_brpc(
-    const ForwardInput& input,
-    folly::Promise<std::optional<RawForwardOutput>>& promise,
-    ForwardInputEncoding* encoding) {
+void RpcChannel::execute_vlm_model_async(const ForwardInput& input,
+                                         OutputPromise& promise,
+                                         ForwardInputEncoding* encoding) {
   proto::VLMForwardRequest request;
-  auto done = std::make_unique<ExecuteVLMModelClosure>();
-  const bool encoded =
-      encoding ? encoding->encode(input,
-                                  request.mutable_packed_input(),
-                                  done->cntl.request_attachment())
-               : input.to_packed_attachment(request.mutable_packed_input(),
-                                            done->cntl.request_attachment());
-  if (!encoded) {
-    LOG(ERROR) << "Failed to pack ForwardInput for remote execution";
-    promise.setValue(std::optional<RawForwardOutput>{});
-    return false;
+  if (auto* done = prepare_token_rpc<proto::VLMForwardResponse>(
+          input, request.mutable_packed_input(), promise, encoding)) {
+    stub_->ExecuteVLMModel(
+        &done->controller_, &request, &done->response_, done);
   }
-  done->promise = std::move(promise);
-  auto* closure = done.release();
-  stub_->ExecuteVLMModel(
-      &closure->cntl, &request, &closure->pb_output, closure);
-  return true;
 }
 
-void ExecuteVLMModelClosure::Run() {
-  std::unique_ptr<ExecuteVLMModelClosure> self_guard(this);
-  if (cntl.Failed()) {
-    LOG(ERROR) << "ExecuteVLMModel failed: " << cntl.ErrorText();
-    promise.setValue(std::optional<RawForwardOutput>{});
-    return;
-  }
-  RawForwardOutput output;
-  const BinaryPayload attachment(cntl.response_attachment());
-  if (!decode_vlm_output(pb_output, output, &attachment)) {
-    LOG(ERROR) << "Failed to decode VLM model output";
-    promise.setValue(std::optional<RawForwardOutput>{});
-    return;
-  }
-  promise.setValue(std::move(output));
+void RpcChannel::execute_dit_model_async(const DiTForwardInput& input,
+                                         OutputPromise& promise) {
+  proto::DITForwardRequest request;
+  input.to_packed_proto(request.mutable_packed_input());
+  auto* done = new ForwardClosure<proto::DITForwardResponse>();
+  done->promise_ = std::move(promise);
+  stub_->ExecuteDITModel(&done->controller_, &request, &done->response_, done);
 }
 
 void InitModelClosure::Run() {
