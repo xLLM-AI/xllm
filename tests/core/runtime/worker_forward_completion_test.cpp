@@ -29,6 +29,7 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "core/common/constants.h"
 #include "core/framework/config/eplb_config.h"
 #include "core/framework/config/execution_config.h"
 #include "core/framework/config/kernel_config.h"
@@ -45,6 +46,7 @@ limitations under the License.
 #include "core/platform/npu/npu_layer_synchronizer.h"
 #include "core/runtime/dflash_worker_impl.h"
 #include "core/runtime/llm_worker_impl.h"
+#include "core/runtime/speculative_worker_impl.h"
 #include "core/runtime/vlm_worker_impl.h"
 #include "models/model_registry.h"
 
@@ -346,6 +348,40 @@ TEST(DFlashInputPaddingTest,
     verify_padding(algorithm, /*is_multimodal=*/false);
     verify_padding(algorithm, /*is_multimodal=*/true);
   }
+}
+
+TEST(SpeculativeInputTest, IdleMtpPrefillProvidesPagedMlaTable) {
+  const torch::Device device(torch::kPrivateUse1, /*index=*/0);
+  ParallelArgs parallel_args(
+      /*rank=*/0, /*world_size=*/2, /*process_group=*/nullptr);
+  parallel_args.dp_size(2);
+  runtime::Options options;
+  options.backend("llm")
+      .model_impl("python")
+      .speculative_algorithm("MTP")
+      .num_speculative_tokens(3);
+  LLMWorkerImpl target(parallel_args, device, options);
+  target.context_ = ModelContext(parallel_args,
+                                 ModelArgs{},
+                                 QuantArgs{},
+                                 torch::TensorOptions().device(device),
+                                 options.num_speculative_tokens());
+  target.context_.set_model_impl(options.model_impl());
+  ForwardInput input;
+  input.input_params.meta.batch_forward_type = BatchForwardType::PREFILL;
+  input.input_params.parallel.dp_global_token_nums = {0, 8};
+
+  ::xllm::prepare_dummy_input(input, target);
+  const auto metadata = layer::AttentionMetadataBuilder::build(
+      input.input_params, /*enable_mla=*/true);
+  EXPECT_EQ(input.input_params.meta.num_sequences, 0);
+  EXPECT_TRUE(metadata.is_chunked_prefill());
+  EXPECT_EQ(metadata.slot_mapping.numel(), 4);
+  EXPECT_TRUE(torch::all(metadata.slot_mapping == kPadSlotId).item<bool>());
+  ASSERT_TRUE(metadata.block_table.defined());
+  EXPECT_EQ(metadata.block_table.device(), device);
+  EXPECT_EQ(metadata.block_table.sizes(), torch::IntArrayRef({1, 1}));
+  EXPECT_EQ(metadata.block_table.item<int32_t>(), kPaddingBlockId);
 }
 
 using CompletionCase = std::tuple<WorkerKind, ForwardCompletion, bool>;

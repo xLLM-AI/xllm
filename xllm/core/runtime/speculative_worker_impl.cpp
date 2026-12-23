@@ -26,6 +26,7 @@ limitations under the License.
 #include "core/framework/model/model_args.h"
 #include "core/kv_cache/layout/kv_cache_allocation.h"
 #include "core/util/tensor_helper.h"
+#include "core/util/utils.h"
 #include "runtime/decode_graph_bucket.h"
 #include "runtime/llm_worker_impl.h"
 #include "runtime/vlm_worker_impl.h"
@@ -85,6 +86,13 @@ void prepare_dummy_input(ForwardInput& input, const WorkerImpl& worker) {
     params.attention.host.kv_seq_lens = {query_width};
     params.attention.host.kv_cache_tokens_nums = {0};
     params.attention.host.new_cache_slots.assign(query_width, kPadSlotId);
+    // Multi-token padding bypasses the one-token dummy path. Paged attention
+    // still needs valid block addresses even though all writes are dropped.
+    const int32_t logical_block_size =
+        worker.options().block_size() * parallel.kv_split_size_effective();
+    const int32_t num_blocks = util::ceil_div(query_width, logical_block_size);
+    params.attention.host.block_tables =
+        torch::full({1, num_blocks}, kPaddingBlockId, torch::kInt32);
   }
   params.attention.rebuild_device_buffer(context.get_tensor_options().device());
 }
