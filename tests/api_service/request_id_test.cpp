@@ -18,12 +18,16 @@ limitations under the License.
 #include <brpc/controller.h>
 #include <gtest/gtest.h>
 
+#include <memory>
+#include <stdexcept>
 #include <string>
 
 #include "anthropic.pb.h"
 #include "api_service/non_stream_call.h"
 #include "chat.pb.h"
 #include "completion.pb.h"
+#include "core/framework/request/dit_request.h"
+#include "video_generation.pb.h"
 
 namespace xllm {
 namespace {
@@ -35,6 +39,53 @@ class NoopClosure final : public google::protobuf::Closure {
 
 using CompletionCallForTest =
     NonStreamCall<proto::CompletionRequest, proto::CompletionResponse>;
+
+TEST(RequestIdTest, VideoAdmissionPreservesIdAndTransfersOneSlot) {
+  RateLimiter limiter(/*max_concurrent_requests=*/3);
+  ASSERT_TRUE(limiter.acquire(/*num_requests=*/2).ok());
+  brpc::Controller controller;
+  controller.http_request().SetHeader("x-request-id", "legacy");
+  proto::VideoGenerationRequest request;
+  proto::VideoGenerationResponse response;
+  NoopClosure done;
+  NonStreamCall<proto::VideoGenerationRequest, proto::VideoGenerationResponse>
+      call(&controller,
+           &done,
+           &request,
+           &response,
+           /*use_arena=*/true,
+           /*is_http_request=*/true);
+  auto fail = [] { throw std::runtime_error("submission failed"); };
+  EXPECT_THROW(call.submit_with_admission(limiter, fail), std::runtime_error);
+  EXPECT_EQ(limiter.get_num_concurrent_requests(), 2);
+
+  for (bool cancel : {false, true}) {
+    std::unique_ptr<DiTRequest> pending;
+    call.submit_with_admission(limiter, [&] {
+      DiTRequestState state({}, {}, {}, DiTRequestKind::kVideo);
+      pending = std::make_unique<DiTRequest>("request",
+                                             call.get_x_request_id(),
+                                             call.get_x_request_time(),
+                                             std::move(state),
+                                             /*service_request_id=*/"",
+                                             /*source_xservice_addr=*/"",
+                                             &limiter);
+    });
+    ASSERT_NE(pending, nullptr);
+    EXPECT_EQ(limiter.get_num_concurrent_requests(), 3);
+    if (cancel) {
+      pending->set_cancel();
+    }
+    pending.reset();
+    EXPECT_EQ(limiter.get_num_concurrent_requests(), 2);
+  }
+  ASSERT_TRUE(limiter.acquire().ok());
+  call.submit_with_admission(limiter, [] { FAIL() << "over-admitted"; });
+  EXPECT_EQ(limiter.get_num_concurrent_requests(), 3);
+  EXPECT_EQ(controller.http_response().status_code(), 429);
+  ASSERT_NE(controller.http_response().GetHeader("x-request-id"), nullptr);
+  EXPECT_EQ(*controller.http_response().GetHeader("x-request-id"), "legacy");
+}
 
 TEST(RequestIdTest, HeaderTakesPrecedenceOverBody) {
   brpc::Controller controller;

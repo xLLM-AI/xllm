@@ -28,7 +28,9 @@ limitations under the License.
 
 #include "api_service/call.h"
 #include "api_service/openai_http.h"
+#include "core/common/rate_limiter.h"
 #include "core/common/types.h"
+#include "core/util/scope_guard.h"
 #include "core/util/verbose_trace_logger.h"
 
 namespace xllm {
@@ -133,6 +135,24 @@ class NonStreamCall : public Call {
   }
 
   bool is_disconnected() const override { return controller_->IsCanceled(); }
+
+  template <typename Submit>
+  void submit_with_admission(RateLimiter& limiter, Submit submit) {
+    const Status admission = limiter.acquire();
+    if (!admission.ok()) {
+      if (is_http_request_) {
+        api_service::write_openai_error(
+            controller_, admission.code(), admission.message());
+      } else {
+        finish_with_error(admission.code(), admission.message());
+      }
+      return;
+    }
+    // The master owns the slot only once submission succeeds.
+    ScopeGuard rollback([&limiter] { limiter.decrease_one_request(); });
+    submit();
+    rollback.dismiss();
+  }
 
   const Request& request() const { return *request_; }
   Response& response() { return *response_; }
