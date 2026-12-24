@@ -55,7 +55,7 @@ python setup.py install
    ```bash
    ctest --test-dir build -R diffusion_acceleration_test --output-on-failure
    ```
-   本地（212 服务器，torch 2.10.0 CPU，g++ 10.3）独立编译运行结果为 25/25 通过，日志见 `自验数据与日志/unit_test_run.log`。
+   本地（212 服务器，torch 2.10.0 CPU，g++ 10.3）独立编译运行结果为 30/30 通过，日志见 `自验数据与日志/unit_test_run.log`。
 2. **对照生成**：以 `--dit_acceleration_enabled=false` 启动 xLLM，按 `vbench50_seed42.json` 全部 50 条生成 960×544、124 帧、24 FPS、50 sigma 点视频与音频，保存 `reference/<id>/`。种子 `42 + id`，文本特征与初始噪声由原生流程生成并保持与候选组一致。
 3. **候选生成**：以开启参数启动 xLLM，用相同输入生成并保存 `candidate/<id>/`，同时保留 `candidate_step_log.jsonl` 与各 rank 计时、显存记录。
 4. **配对指标**：
@@ -70,4 +70,4 @@ python setup.py install
 
 ## 已知环境限制
 
-本地开发机（212 服务器）仅有 910B2 8 卡（限制使用 6/7 卡）、CANN 9.0.0、g++ 10.3，缺少 910C、CANN 9.1.0、C++20 完整构建工具链与 MiniMax-H3 FL2VA 权重，无法在本地完成 50 条 vbench 全量开关对照与真实加速比测量。本地已完成：核心算法 + 并行同步模块在 torch 2.10 C++ 头文件下独立编译、25 个 GTest 用例全部通过、合成轨迹精度/复用模拟、指标与日志脚本冒烟；pipeline 接线与配置项已按仓库接口核对（详细核对项与待评测环境执行清单见 `自验用例及代码/README.md` 与 `自验数据与日志/README.md`）。完整验收需在评测环境按上述步骤 1–7 执行并保留原始日志。
+本地开发机（212 服务器）仅有 910B2 8 卡（限制使用 6/7 卡）、CANN 9.0.0、g++ 10.3，缺少 910C、CANN 9.1.0、C++20 完整构建工具链与 MiniMax-H3 FL2VA 权重，无法在本地完成 50 条 vbench 全量开关对照与真实加速比测量。本地已完成：核心算法 + 并行同步模块在 torch 2.10 C++ 头文件下独立编译、30 个 GTest 用例全部通过、合成轨迹精度/复用模拟、指标与日志脚本冒烟；pipeline 接线与配置项已按仓库接口核对（详细核对项与待评测环境执行清单见 `自验用例及代码/README.md` 与 `自验数据与日志/README.md`）。完整验收需在评测环境按上述步骤 1–7 执行并保留原始日志。

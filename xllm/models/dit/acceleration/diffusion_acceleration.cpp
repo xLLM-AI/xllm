@@ -220,14 +220,67 @@ bool compute_sgve_estimate(const torch::Tensor& state_a,
     return false;
   }
   const double weight = kDiTAccelerationSecantDamping * tau;
-  torch::Tensor difference = velocity_b - velocity_a;
-  torch::Tensor candidate = velocity_b + difference * weight;
-  if (!all_finite(candidate)) {
+  torch::Tensor velocity_a_fp32 = velocity_a.to(torch::kFloat32);
+  torch::Tensor velocity_b_fp32 = velocity_b.to(torch::kFloat32);
+  torch::Tensor difference = velocity_b_fp32 - velocity_a_fp32;
+  torch::Tensor candidate = velocity_b_fp32 + difference * weight;
+  if (!all_finite(difference) || !all_finite(candidate)) {
     *estimate_invalid = true;
     return false;
   }
-  *estimate = candidate.to(torch::kFloat32).contiguous();
+  *estimate = candidate.contiguous();
   return true;
+}
+
+enum class SgveFeasibility {
+  kOk,
+  kTimeInvalid,
+  kEstimateInvalid,
+};
+
+// Scalar feasibility check used by before_step to decide whether a reuse step
+// can be accepted and synchronized across ranks without materializing the
+// SGVE estimate. The estimate itself is produced by after_step.
+SgveFeasibility check_sgve_feasible(const torch::Tensor& velocity_a,
+                                    double time_a,
+                                    const torch::Tensor& velocity_b,
+                                    double time_b,
+                                    double time) {
+  if (!velocity_a.defined() || !velocity_b.defined()) {
+    return SgveFeasibility::kEstimateInvalid;
+  }
+  const double denominator = time_b - time_a;
+  if (!std::isfinite(denominator) ||
+      std::abs(denominator) <= kDiTAccelerationMinTimeDelta ||
+      !std::isfinite(time) || !std::isfinite(time_b) ||
+      !std::isfinite(time_a)) {
+    return SgveFeasibility::kTimeInvalid;
+  }
+  const double tau = (time - time_b) / denominator;
+  if (!std::isfinite(tau) || tau < 0.0 ||
+      tau > kDiTAccelerationMaxTimeStepRatio) {
+    return SgveFeasibility::kTimeInvalid;
+  }
+  const double max_a =
+      velocity_a.to(torch::kCPU, torch::kFloat32).abs().max().item<double>();
+  const double max_b =
+      velocity_b.to(torch::kCPU, torch::kFloat32).abs().max().item<double>();
+  if (!std::isfinite(max_a) || !std::isfinite(max_b)) {
+    return SgveFeasibility::kEstimateInvalid;
+  }
+  const double max_float =
+      static_cast<double>(std::numeric_limits<float>::max());
+  // Reject both an overflowing secant difference (velocity_b - velocity_a) and
+  // an overflowing final estimate before the reuse decision is synchronized.
+  if (!std::isfinite(max_a + max_b) || max_a + max_b > max_float) {
+    return SgveFeasibility::kEstimateInvalid;
+  }
+  const double bound =
+      max_b + kDiTAccelerationSecantDamping * tau * (max_a + max_b);
+  if (!std::isfinite(bound) || bound > max_float) {
+    return SgveFeasibility::kEstimateInvalid;
+  }
+  return SgveFeasibility::kOk;
 }
 
 bool matches_rows(const torch::Tensor& velocity,
@@ -403,8 +456,6 @@ void DiTAccelerationRequestContext::clear_request_cache() {
   segment_time_valid_ = true;
   segment_video_dt_integral_ = 0.0;
   segment_audio_dt_integral_ = 0.0;
-  segment_video_dv_integral_ = torch::Tensor();
-  segment_audio_dv_integral_ = torch::Tensor();
 
   needs_refresh_ = false;
   reuse_in_segment_ = 0;
@@ -437,9 +488,7 @@ bool DiTAccelerationRequestContext::has_cached_state() const {
          last_valid_video_velocity_.defined() ||
          last_valid_audio_velocity_.defined() ||
          pending_video_correction_.defined() ||
-         pending_audio_correction_.defined() ||
-         segment_video_dv_integral_.defined() ||
-         segment_audio_dv_integral_.defined();
+         pending_audio_correction_.defined();
 }
 
 DiffusionAccelerationStrategy::DiffusionAccelerationStrategy(
@@ -690,9 +739,6 @@ DiTAccelerationBeforeStepResult DiffusionAccelerationStrategy::before_step(
 
   bool local_refresh = true;
   DiTAccelerationTrigger trigger = DiTAccelerationTrigger::kCacheNotReady;
-  torch::Tensor video_estimate;
-  torch::Tensor audio_estimate;
-  bool estimate_ready = false;
 
   if (context.needs_refresh_) {
     trigger = DiTAccelerationTrigger::kStateInvalid;
@@ -710,43 +756,47 @@ DiTAccelerationBeforeStepResult DiffusionAccelerationStrategy::before_step(
   } else if (context.reuse_in_segment_ >= context.config_.max_reuse_steps) {
     trigger = DiTAccelerationTrigger::kMaxReuseReached;
   } else {
-    bool video_time_invalid = false;
-    bool video_estimate_invalid = false;
-    bool audio_time_invalid = false;
-    bool audio_estimate_invalid = false;
     const auto& video_a = context.video_history_[0];
     const auto& video_b = context.video_history_[1];
     const auto& audio_a = context.audio_history_[0];
     const auto& audio_b = context.audio_history_[1];
-    const bool video_ok = compute_sgve_estimate(video_a.state,
-                                                video_a.velocity,
-                                                video_a.time,
-                                                video_b.state,
-                                                video_b.velocity,
-                                                video_b.time,
-                                                video_time,
-                                                &video_estimate,
-                                                &video_time_invalid,
-                                                &video_estimate_invalid);
-    const bool audio_ok = compute_sgve_estimate(audio_a.state,
-                                                audio_a.velocity,
-                                                audio_a.time,
-                                                audio_b.state,
-                                                audio_b.velocity,
-                                                audio_b.time,
-                                                audio_time,
-                                                &audio_estimate,
-                                                &audio_time_invalid,
-                                                &audio_estimate_invalid);
-    if (video_time_invalid || audio_time_invalid) {
+    const bool video_shape_ok =
+        video_a.state.defined() && video_a.velocity.defined() &&
+        video_b.state.defined() && video_b.velocity.defined() &&
+        video_a.velocity.sizes() == video_generated.sizes() &&
+        video_b.velocity.sizes() == video_generated.sizes() &&
+        video_a.state.sizes() == video_generated.sizes() &&
+        video_b.state.sizes() == video_generated.sizes();
+    const bool audio_shape_ok =
+        audio_a.state.defined() && audio_a.velocity.defined() &&
+        audio_b.state.defined() && audio_b.velocity.defined() &&
+        audio_a.velocity.sizes() == audio_generated.sizes() &&
+        audio_b.velocity.sizes() == audio_generated.sizes() &&
+        audio_a.state.sizes() == audio_generated.sizes() &&
+        audio_b.state.sizes() == audio_generated.sizes();
+    const SgveFeasibility video_feasible =
+        video_shape_ok ? check_sgve_feasible(video_a.velocity,
+                                             video_a.time,
+                                             video_b.velocity,
+                                             video_b.time,
+                                             video_time)
+                       : SgveFeasibility::kEstimateInvalid;
+    const SgveFeasibility audio_feasible =
+        audio_shape_ok ? check_sgve_feasible(audio_a.velocity,
+                                             audio_a.time,
+                                             audio_b.velocity,
+                                             audio_b.time,
+                                             audio_time)
+                       : SgveFeasibility::kEstimateInvalid;
+    if (video_feasible == SgveFeasibility::kTimeInvalid ||
+        audio_feasible == SgveFeasibility::kTimeInvalid) {
       trigger = DiTAccelerationTrigger::kTimeIntervalInvalid;
-    } else if (!video_ok || !audio_ok || video_estimate_invalid ||
-               audio_estimate_invalid) {
+    } else if (video_feasible == SgveFeasibility::kEstimateInvalid ||
+               audio_feasible == SgveFeasibility::kEstimateInvalid) {
       trigger = DiTAccelerationTrigger::kEstimateInvalid;
     } else {
       local_refresh = false;
       trigger = DiTAccelerationTrigger::kReuseAccepted;
-      estimate_ready = true;
     }
   }
 
@@ -763,7 +813,6 @@ DiTAccelerationBeforeStepResult DiffusionAccelerationStrategy::before_step(
     result.parallel_fallback = true;
     trigger = DiTAccelerationTrigger::kParallelFallback;
     local_refresh = true;
-    estimate_ready = false;
   }
   result.trigger = trigger;
   result.branch = local_refresh ? DiTAccelerationBranch::kRefresh
@@ -790,13 +839,8 @@ DiTAccelerationBeforeStepResult DiffusionAccelerationStrategy::before_step(
         generated_slice(prediction.second, condition_audio_rows);
     result.consecutive_reuse = 0;
   } else {
-    if (!estimate_ready) {
-      result.ok = false;
-      result.error = "reuse decision without a valid SGVE estimate";
-      return result;
-    }
-    result.video_velocity = video_estimate;
-    result.audio_velocity = audio_estimate;
+    // SGVE estimation is performed by after_step; before_step only returns the
+    // reuse decision and leaves the velocity outputs undefined.
     context.reuse_in_segment_ += 1;
     result.consecutive_reuse = context.reuse_in_segment_;
   }
@@ -855,25 +899,115 @@ DiTAccelerationAfterStepResult DiffusionAccelerationStrategy::after_step(
     result.error = "after_step called out of order";
     return result;
   }
-  if (!matches_rows(
-          video_velocity, video_rows, context.num_condition_video_rows_) ||
-      !matches_rows(
-          audio_velocity, audio_rows, context.num_condition_audio_rows_)) {
+  const int64_t condition_video_rows = context.num_condition_video_rows_;
+  const int64_t condition_audio_rows = context.num_condition_audio_rows_;
+  const bool reuse_branch = before.branch == DiTAccelerationBranch::kReuse;
+  if (!reuse_branch &&
+      (!matches_rows(video_velocity, video_rows, condition_video_rows) ||
+       !matches_rows(audio_velocity, audio_rows, condition_audio_rows))) {
     result.ok = false;
     result.error = "velocity rows do not match latent rows";
     return result;
   }
 
-  if (before.branch == DiTAccelerationBranch::kReuse) {
-    // Estimates are never written into the true refresh history.
-    result.video_velocity = video_velocity;
-    result.audio_velocity = audio_velocity;
+  if (reuse_branch) {
+    // SGVE: damped secant velocity estimation from the true refresh history.
+    // The estimate is produced here (not in before_step) and is never written
+    // into the true refresh history.
+    const auto& video_a = context.video_history_[0];
+    const auto& video_b = context.video_history_[1];
+    const auto& audio_a = context.audio_history_[0];
+    const auto& audio_b = context.audio_history_[1];
+    const double video_time = context.video_times_[step];
+    const double audio_time = context.audio_times_[step];
+    torch::Tensor video_estimate;
+    torch::Tensor audio_estimate;
+    bool video_time_invalid = false;
+    bool video_estimate_invalid = false;
+    bool audio_time_invalid = false;
+    bool audio_estimate_invalid = false;
+    const bool video_ok = compute_sgve_estimate(video_a.state,
+                                                video_a.velocity,
+                                                video_a.time,
+                                                video_b.state,
+                                                video_b.velocity,
+                                                video_b.time,
+                                                video_time,
+                                                &video_estimate,
+                                                &video_time_invalid,
+                                                &video_estimate_invalid);
+    const bool audio_ok = compute_sgve_estimate(audio_a.state,
+                                                audio_a.velocity,
+                                                audio_a.time,
+                                                audio_b.state,
+                                                audio_b.velocity,
+                                                audio_b.time,
+                                                audio_time,
+                                                &audio_estimate,
+                                                &audio_time_invalid,
+                                                &audio_estimate_invalid);
+    const bool video_estimate_valid =
+        video_ok && !video_time_invalid && !video_estimate_invalid;
+    const bool audio_estimate_valid =
+        audio_ok && !audio_time_invalid && !audio_estimate_invalid;
+    torch::Tensor video_converted;
+    if (video_estimate_valid) {
+      video_converted =
+          video_estimate.to(video_rows.scalar_type()).contiguous();
+    }
+    torch::Tensor audio_converted;
+    if (audio_estimate_valid) {
+      audio_converted =
+          audio_estimate.to(audio_rows.scalar_type()).contiguous();
+    }
+    const bool video_valid =
+        video_estimate_valid && all_finite(video_converted);
+    const bool audio_valid =
+        audio_estimate_valid && all_finite(audio_converted);
+    if (video_valid) {
+      result.video_velocity = video_converted;
+    } else {
+      torch::Tensor generated =
+          generated_slice(video_rows, condition_video_rows);
+      torch::Tensor fallback =
+          context.has_last_valid_video_velocity_
+              ? context.last_valid_video_velocity_
+              : torch::zeros_like(generated.to(torch::kFloat32));
+      result.video_velocity =
+          fallback.to(video_rows.scalar_type()).contiguous();
+    }
+    if (audio_valid) {
+      result.audio_velocity = audio_converted;
+    } else {
+      torch::Tensor generated =
+          generated_slice(audio_rows, condition_audio_rows);
+      torch::Tensor fallback =
+          context.has_last_valid_audio_velocity_
+              ? context.last_valid_audio_velocity_
+              : torch::zeros_like(generated.to(torch::kFloat32));
+      result.audio_velocity =
+          fallback.to(audio_rows.scalar_type()).contiguous();
+    }
+    result.video_velocity_valid = video_valid;
+    result.audio_velocity_valid = audio_valid;
+    const bool invalid_this_step = !video_valid || !audio_valid;
+    if (invalid_this_step) {
+      result.trigger = (video_time_invalid || audio_time_invalid)
+                           ? DiTAccelerationTrigger::kTimeIntervalInvalid
+                           : DiTAccelerationTrigger::kEstimateInvalid;
+      result.state_invalid = true;
+      context.needs_refresh_ = true;
+      context.staging_log_.trigger = result.trigger;
+    }
+    context.staging_log_.video_velocity_valid = result.video_velocity_valid;
+    context.staging_log_.audio_velocity_valid = result.audio_velocity_valid;
+    context.staging_video_velocity_valid_ = result.video_velocity_valid;
+    context.staging_audio_velocity_valid_ = result.audio_velocity_valid;
     result.after_step_ms = elapsed_ms(start_time);
+    context.staging_log_.after_step_ms = result.after_step_ms;
     return result;
   }
 
-  const int64_t condition_video_rows = context.num_condition_video_rows_;
-  const int64_t condition_audio_rows = context.num_condition_audio_rows_;
   torch::Tensor video_generated =
       generated_slice(video_rows, condition_video_rows);
   torch::Tensor audio_generated =
@@ -931,10 +1065,9 @@ DiTAccelerationAfterStepResult DiffusionAccelerationStrategy::after_step(
 
   // RAIC: trapezoidal refresh-anchored integration correction over the reuse
   // segment that just ended. It is only computed when at least one reuse step
-  // happened since the previous refresh.
-  torch::Tensor video_anchor_state;
-  torch::Tensor audio_anchor_state;
-
+  // happened since the previous refresh. The true history stores the actual
+  // pre-correction DiT latent state and velocity; corrections are never
+  // written back into history.
   const bool video_valid_for_history = result.video_velocity_valid &&
                                        !before.video_state_sanitized &&
                                        video_dt_valid;
@@ -970,7 +1103,6 @@ DiTAccelerationAfterStepResult DiffusionAccelerationStrategy::after_step(
         if (all_finite(error)) {
           context.pending_video_correction_ = error.clone();
           result.video_correction_pending = true;
-          video_anchor_state = corrected;
         } else {
           invalid_this_step = true;
         }
@@ -978,16 +1110,13 @@ DiTAccelerationAfterStepResult DiffusionAccelerationStrategy::after_step(
         invalid_this_step = true;
       }
     }
-    if (!video_anchor_state.defined()) {
-      video_anchor_state = video_state.clone();
-    }
     context.push_history(context.video_history_,
                          context.video_history_count_,
                          video_time,
-                         video_anchor_state.clone(),
+                         video_state.clone(),
                          video_velocity_fp32.clone());
-    // Update the spectral gate reference from the corrected anchor state.
-    torch::Tensor reference = video_anchor_state.detach()
+    // Update the spectral gate reference from the true refreshed latent state.
+    torch::Tensor reference = video_state.detach()
                                   .to(torch::kCPU, torch::kFloat32)
                                   .contiguous()
                                   .reshape({context.video_spatial_grid_.frames,
@@ -1037,7 +1166,6 @@ DiTAccelerationAfterStepResult DiffusionAccelerationStrategy::after_step(
         if (all_finite(error)) {
           context.pending_audio_correction_ = error.clone();
           result.audio_correction_pending = true;
-          audio_anchor_state = corrected;
         } else {
           invalid_this_step = true;
         }
@@ -1045,13 +1173,10 @@ DiTAccelerationAfterStepResult DiffusionAccelerationStrategy::after_step(
         invalid_this_step = true;
       }
     }
-    if (!audio_anchor_state.defined()) {
-      audio_anchor_state = audio_state.clone();
-    }
     context.push_history(context.audio_history_,
                          context.audio_history_count_,
                          audio_time,
-                         audio_anchor_state.clone(),
+                         audio_state.clone(),
                          audio_velocity_fp32.clone());
   }
 
@@ -1060,8 +1185,6 @@ DiTAccelerationAfterStepResult DiffusionAccelerationStrategy::after_step(
   context.segment_time_valid_ = true;
   context.segment_video_dt_integral_ = 0.0;
   context.segment_audio_dt_integral_ = 0.0;
-  context.segment_video_dv_integral_ = torch::zeros_like(video_state);
-  context.segment_audio_dv_integral_ = torch::zeros_like(audio_state);
 
   if (invalid_this_step &&
       result.trigger != DiTAccelerationTrigger::kStateInvalid &&
@@ -1149,31 +1272,11 @@ DiffusionAccelerationStrategy::scheduler_step(
     if (!result.time_valid) {
       context.segment_time_valid_ = false;
     }
-    torch::Tensor video_velocity_generated =
-        generated_slice(video_velocity, context.num_condition_video_rows_)
-            .to(torch::kFloat32);
-    torch::Tensor audio_velocity_generated =
-        generated_slice(audio_velocity, context.num_condition_audio_rows_)
-            .to(torch::kFloat32);
     if (video_dt_valid) {
       context.segment_video_dt_integral_ += video_dt;
-      if (context.segment_video_dv_integral_.defined() &&
-          context.segment_video_dv_integral_.sizes() ==
-              video_velocity_generated.sizes()) {
-        context.segment_video_dv_integral_ =
-            context.segment_video_dv_integral_ +
-            video_velocity_generated * video_dt;
-      }
     }
     if (audio_dt_valid) {
       context.segment_audio_dt_integral_ += audio_dt;
-      if (context.segment_audio_dv_integral_.defined() &&
-          context.segment_audio_dv_integral_.sizes() ==
-              audio_velocity_generated.sizes()) {
-        context.segment_audio_dv_integral_ =
-            context.segment_audio_dv_integral_ +
-            audio_velocity_generated * audio_dt;
-      }
     }
   }
 
@@ -1219,8 +1322,23 @@ DiTAccelerationCorrectionResult DiffusionAccelerationStrategy::apply_correction(
     }
     torch::Tensor corrected = generated.to(torch::kFloat32) +
                               pending.to(generated.device(), torch::kFloat32);
-    generated.copy_(corrected.to(generated.scalar_type()));
-    *norm = pending.to(torch::kFloat32).norm().item<double>();
+    torch::Tensor converted;
+    if (all_finite(corrected)) {
+      converted = corrected.to(generated.scalar_type());
+    }
+    if (!all_finite(converted)) {
+      // A non-finite corrected latent (including a target-dtype overflow)
+      // would corrupt the final output: skip the correction instead, force a
+      // refresh and report no correction applied.
+      pending = torch::Tensor();
+      context.needs_refresh_ = true;
+      *applied = false;
+      *norm = 0.0;
+      return true;
+    }
+    generated.copy_(converted);
+    const double norm_value = pending.to(torch::kFloat32).norm().item<double>();
+    *norm = std::isfinite(norm_value) ? norm_value : 0.0;
     *applied = true;
     pending = torch::Tensor();
     return true;

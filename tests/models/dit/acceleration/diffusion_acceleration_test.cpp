@@ -634,11 +634,17 @@ TEST(DiffusionAccelerationBehaviorTest, SpectralChangeTriggersRefresh) {
   EXPECT_EQ(log[3].trigger, DiTAccelerationTrigger::kSpectralChanged);
   EXPECT_TRUE(log[3].gate_valid);
   EXPECT_GT(log[3].gate_value, 0.3);
-  EXPECT_EQ(forward_calls, 3);
-  // RAIC removes the injected state perturbation on the refresh step.
+  EXPECT_EQ(forward_calls, 4);
+  // RAIC corrects the drift on the refresh step, but the true history and the
+  // gate reference keep the actual pre-correction refresh state, so the next
+  // step observes the correction as a spectral change and refreshes again
+  // (no RAIC is applied because the new segment had no reuse).
   EXPECT_TRUE(log[3].video_correction_applied);
   EXPECT_GT(log[3].video_correction_norm, 1.0);
-  EXPECT_EQ(log[4].trigger, DiTAccelerationTrigger::kReuseAccepted);
+  EXPECT_EQ(log[4].branch, DiTAccelerationBranch::kRefresh);
+  EXPECT_EQ(log[4].trigger, DiTAccelerationTrigger::kSpectralChanged);
+  EXPECT_FALSE(log[4].video_correction_applied);
+  EXPECT_TRUE(tensor_all_finite(video_rows));
 }
 
 // ===========================================================================
@@ -1146,6 +1152,110 @@ TEST(DiffusionAccelerationRobustnessTest,
   EXPECT_EQ(log[2].branch, DiTAccelerationBranch::kRefresh);
   EXPECT_EQ(log[2].trigger, DiTAccelerationTrigger::kTimeIntervalInvalid);
   EXPECT_EQ(forward_calls, 3);
+}
+
+TEST(DiffusionAccelerationRobustnessTest,
+     SgveDifferenceOverflowTriggersRefresh) {
+  DiffusionAccelerationStrategy strategy;
+  std::unique_ptr<DiTAccelerationRequestContext> context;
+  const std::vector<double> times = {0.0, 1.0, 1.01, 1.02};
+  const int64_t num_steps = 3;
+  ASSERT_TRUE(strategy
+                  .initialize(make_request(
+                                  make_config(true, 0.3, 3.0, 4), times, times),
+                              &context)
+                  .ok);
+  const float huge = 3.0e38f;
+  const VelocityFn velocity_fn = [huge](const torch::Tensor&,
+                                        const torch::Tensor&,
+                                        int64_t step,
+                                        double,
+                                        double) {
+    const float audio_value = step == 0 ? huge : (step == 1 ? -huge : 0.25f);
+    return std::make_pair(
+        torch::full(
+            {1, kVideoGenRows, kVideoFeatureDim}, 0.25f, float32_options()),
+        torch::full({1, kAudioGenRows, kAudioFeatureDim},
+                    audio_value,
+                    float32_options()));
+  };
+  torch::Tensor video_rows = make_video_rows(kCondVideoRows);
+  torch::Tensor audio_rows = make_audio_rows(kCondAudioRows);
+  int64_t forward_calls = 0;
+  std::string error;
+  const std::vector<DiTAccelerationStepLog> log = run_denoising(strategy,
+                                                                *context,
+                                                                video_rows,
+                                                                audio_rows,
+                                                                num_steps,
+                                                                times,
+                                                                times,
+                                                                kCondVideoRows,
+                                                                kCondAudioRows,
+                                                                velocity_fn,
+                                                                &forward_calls,
+                                                                &error);
+  ASSERT_TRUE(error.empty()) << error;
+  EXPECT_EQ(log[2].branch, DiTAccelerationBranch::kRefresh);
+  EXPECT_EQ(log[2].trigger, DiTAccelerationTrigger::kEstimateInvalid);
+  EXPECT_EQ(forward_calls, 3);
+  EXPECT_TRUE(tensor_all_finite(video_rows));
+  EXPECT_TRUE(tensor_all_finite(audio_rows));
+}
+
+TEST(DiffusionAccelerationRobustnessTest,
+     HalfPrecisionEstimateOverflowFallsBack) {
+  DiffusionAccelerationStrategy strategy;
+  std::unique_ptr<DiTAccelerationRequestContext> context;
+  const int64_t num_steps = 4;
+  const std::vector<double> times = uniform_times(num_steps);
+  ASSERT_TRUE(strategy
+                  .initialize(make_request(
+                                  make_config(true, 1e9, 3.0, 4), times, times),
+                              &context)
+                  .ok);
+  const VelocityFn velocity_fn = [](const torch::Tensor&,
+                                    const torch::Tensor&,
+                                    int64_t step,
+                                    double,
+                                    double) {
+    const float value = step == 0 ? 0.0f : 60000.0f;
+    return std::make_pair(
+        torch::full(
+            {1, kVideoGenRows, kVideoFeatureDim}, value, float32_options()),
+        torch::full(
+            {1, kAudioGenRows, kAudioFeatureDim}, value, float32_options()));
+  };
+  torch::Tensor video_rows =
+      make_video_rows(kCondVideoRows).to(torch::kFloat16);
+  torch::Tensor audio_rows =
+      make_audio_rows(kCondAudioRows).to(torch::kFloat16);
+  int64_t forward_calls = 0;
+  std::string error;
+  const std::vector<DiTAccelerationStepLog> log = run_denoising(strategy,
+                                                                *context,
+                                                                video_rows,
+                                                                audio_rows,
+                                                                num_steps,
+                                                                times,
+                                                                times,
+                                                                kCondVideoRows,
+                                                                kCondAudioRows,
+                                                                velocity_fn,
+                                                                &forward_calls,
+                                                                &error);
+  ASSERT_TRUE(error.empty()) << error;
+  // The FP32 SGVE estimate 90000 is finite but overflows FP16; it must be
+  // treated as invalid and replaced by the last-valid velocity.
+  EXPECT_EQ(log[2].branch, DiTAccelerationBranch::kReuse);
+  EXPECT_EQ(log[2].trigger, DiTAccelerationTrigger::kEstimateInvalid);
+  EXPECT_FALSE(log[2].video_velocity_valid);
+  EXPECT_FALSE(log[2].audio_velocity_valid);
+  EXPECT_EQ(log[3].branch, DiTAccelerationBranch::kRefresh);
+  EXPECT_EQ(log[3].trigger, DiTAccelerationTrigger::kStateInvalid);
+  EXPECT_EQ(forward_calls, 3);
+  EXPECT_TRUE(tensor_all_finite(video_rows));
+  EXPECT_TRUE(tensor_all_finite(audio_rows));
 }
 
 TEST(DiffusionAccelerationRobustnessTest, OverflowingEstimateTriggersRefresh) {
@@ -1832,6 +1942,202 @@ TEST(DiffusionAccelerationEndToEndTest, MatchesNativeWithinTolerance) {
       native_audio_generated.norm().item<double>();
   EXPECT_LT(relative_video_error, 0.05);
   EXPECT_LT(relative_audio_error, 0.05);
+  EXPECT_TRUE(tensor_all_finite(video_rows));
+  EXPECT_TRUE(tensor_all_finite(audio_rows));
+}
+
+TEST(DiffusionAccelerationEstimatorTest,
+     BeforeStepLeavesReuseVelocityEmptyAndAfterStepEstimates) {
+  DiffusionAccelerationStrategy strategy;
+  std::unique_ptr<DiTAccelerationRequestContext> context;
+  const int64_t num_steps = 3;
+  const std::vector<double> times = uniform_times(num_steps);
+  ASSERT_TRUE(strategy
+                  .initialize(make_request(
+                                  make_config(true, 1e9, 3.0, 4), times, times),
+                              &context)
+                  .ok);
+  const torch::Tensor base_video = make_base_video_field();
+  const torch::Tensor base_audio = make_base_audio_field();
+  const VelocityFn velocity_fn = [base_video, base_audio](const torch::Tensor&,
+                                                          const torch::Tensor&,
+                                                          int64_t,
+                                                          double video_time,
+                                                          double audio_time) {
+    return std::make_pair(base_video * (1.0 + 2.0 * video_time),
+                          base_audio * (3.0 - 2.0 * audio_time));
+  };
+  torch::Tensor video_rows = make_video_rows(kCondVideoRows);
+  torch::Tensor audio_rows = make_audio_rows(kCondAudioRows);
+  int64_t forward_calls = 0;
+  for (int64_t step = 0; step < num_steps; ++step) {
+    const double video_time = times[step];
+    const double audio_time = times[step];
+    const double dt = times[step + 1] - times[step];
+    const DiTAccelerationForwardFn forward_fn = [&]() {
+      ++forward_calls;
+      return pack_prediction(
+          velocity_fn(video_rows, audio_rows, step, video_time, audio_time),
+          video_rows,
+          audio_rows,
+          kCondVideoRows,
+          kCondAudioRows);
+    };
+    DiTAccelerationBeforeStepResult before = strategy.before_step(
+        *context, video_rows, audio_rows, step, forward_fn);
+    ASSERT_TRUE(before.ok) << before.error;
+    if (step == 2) {
+      EXPECT_EQ(before.branch, DiTAccelerationBranch::kReuse);
+      EXPECT_FALSE(before.video_velocity.defined());
+      EXPECT_FALSE(before.audio_velocity.defined());
+    } else {
+      EXPECT_EQ(before.branch, DiTAccelerationBranch::kRefresh);
+      EXPECT_TRUE(before.video_velocity.defined());
+      EXPECT_TRUE(before.audio_velocity.defined());
+    }
+    DiTAccelerationAfterStepResult after =
+        strategy.after_step(*context,
+                            video_rows,
+                            audio_rows,
+                            before.video_velocity,
+                            before.audio_velocity,
+                            before,
+                            step);
+    ASSERT_TRUE(after.ok) << after.error;
+    if (step == 2) {
+      // Uniform times {0, 1/3, 2/3, 1}, tau = 1.
+      // Video: v(1/3) + 0.5 * (v(1/3) - v(0)) = (5/3) + (1/3) = 2.0.
+      EXPECT_TRUE(
+          torch::allclose(after.video_velocity, base_video * 2.0, 1e-5, 1e-5));
+      // Audio: v(1/3) + 0.5 * (v(1/3) - v(0)) = (7/3) - (1/3) = 2.0.
+      EXPECT_TRUE(
+          torch::allclose(after.audio_velocity, base_audio * 2.0, 1e-5, 1e-5));
+    }
+    DiTAccelerationSchedulerStepResult scheduler =
+        strategy.scheduler_step(*context,
+                                video_rows,
+                                audio_rows,
+                                after.video_velocity,
+                                after.audio_velocity,
+                                step,
+                                make_scheduler_step_fn(dt, kCondVideoRows),
+                                make_scheduler_step_fn(dt, kCondAudioRows));
+    ASSERT_TRUE(scheduler.ok) << scheduler.error;
+    DiTAccelerationCorrectionResult correction =
+        strategy.apply_correction(*context, video_rows, audio_rows, step);
+    ASSERT_TRUE(correction.ok) << correction.error;
+    DiTAccelerationVerifyResult verify = strategy.verify_step(*context, step);
+    ASSERT_TRUE(verify.ok) << verify.error;
+  }
+  EXPECT_EQ(forward_calls, 2);
+  EXPECT_TRUE(tensor_all_finite(video_rows));
+  EXPECT_TRUE(tensor_all_finite(audio_rows));
+}
+
+TEST(DiffusionAccelerationRaicTest, HalfPrecisionCorrectionOverflowIsSkipped) {
+  DiffusionAccelerationStrategy strategy;
+  std::unique_ptr<DiTAccelerationRequestContext> context;
+  const int64_t num_steps = 4;
+  const std::vector<double> times = {0.0, 1.0, 2.0, 3.0, 3.01};
+  ASSERT_TRUE(strategy
+                  .initialize(make_request(
+                                  make_config(true, 0.3, 3.0, 1), times, times),
+                              &context)
+                  .ok);
+  const VelocityFn velocity_fn = [](const torch::Tensor&,
+                                    const torch::Tensor&,
+                                    int64_t step,
+                                    double,
+                                    double) {
+    const float video_value = step == 3 ? 65504.0f : 0.0f;
+    return std::make_pair(
+        torch::full({1, kVideoGenRows, kVideoFeatureDim},
+                    video_value,
+                    float32_options()),
+        torch::full(
+            {1, kAudioGenRows, kAudioFeatureDim}, 0.0f, float32_options()));
+  };
+  torch::Tensor video_rows =
+      make_video_rows(kCondVideoRows).to(torch::kFloat16);
+  torch::Tensor audio_rows =
+      make_audio_rows(kCondAudioRows).to(torch::kFloat16);
+  int64_t forward_calls = 0;
+  std::string error;
+  const std::vector<DiTAccelerationStepLog> log = run_denoising(strategy,
+                                                                *context,
+                                                                video_rows,
+                                                                audio_rows,
+                                                                num_steps,
+                                                                times,
+                                                                times,
+                                                                kCondVideoRows,
+                                                                kCondAudioRows,
+                                                                velocity_fn,
+                                                                &forward_calls,
+                                                                &error);
+  ASSERT_TRUE(error.empty()) << error;
+  EXPECT_EQ(log[2].branch, DiTAccelerationBranch::kReuse);
+  EXPECT_EQ(log[3].branch, DiTAccelerationBranch::kRefresh);
+  // The FP32 RAIC sum is finite (~66160) but overflows FP16, so the correction
+  // must be skipped rather than writing Inf into the output.
+  EXPECT_FALSE(log[3].video_correction_applied);
+  EXPECT_NEAR(log[3].video_correction_norm, 0.0, 1e-6);
+  EXPECT_EQ(forward_calls, 3);
+  EXPECT_TRUE(tensor_all_finite(video_rows));
+  EXPECT_TRUE(tensor_all_finite(audio_rows));
+}
+
+TEST(DiffusionAccelerationRaicTest, TrueHistoryStoresUncorrectedRefreshState) {
+  DiffusionAccelerationStrategy strategy;
+  std::unique_ptr<DiTAccelerationRequestContext> context;
+  const int64_t num_steps = 6;
+  const std::vector<double> times = {0.0, 0.2, 0.4, 0.6, 0.8, 1.0, 1.2};
+  ASSERT_TRUE(strategy
+                  .initialize(make_request(
+                                  make_config(true, 1e9, 3.0, 1), times, times),
+                              &context)
+                  .ok);
+  const torch::Tensor base_video = make_base_video_field();
+  const torch::Tensor base_audio = make_base_audio_field();
+  const VelocityFn velocity_fn = [base_video, base_audio](const torch::Tensor&,
+                                                          const torch::Tensor&,
+                                                          int64_t,
+                                                          double video_time,
+                                                          double) {
+    return std::make_pair(base_video * (1.0 + 2.0 * video_time), base_audio);
+  };
+  torch::Tensor video_rows = make_video_rows(kCondVideoRows);
+  torch::Tensor audio_rows = make_audio_rows(kCondAudioRows);
+  int64_t forward_calls = 0;
+  std::string error;
+  const std::vector<DiTAccelerationStepLog> log = run_denoising(strategy,
+                                                                *context,
+                                                                video_rows,
+                                                                audio_rows,
+                                                                num_steps,
+                                                                times,
+                                                                times,
+                                                                kCondVideoRows,
+                                                                kCondAudioRows,
+                                                                velocity_fn,
+                                                                &forward_calls,
+                                                                &error);
+  ASSERT_TRUE(error.empty()) << error;
+  ASSERT_EQ(log.size(), static_cast<size_t>(num_steps));
+  EXPECT_EQ(log[2].branch, DiTAccelerationBranch::kReuse);
+  EXPECT_EQ(log[3].branch, DiTAccelerationBranch::kRefresh);
+  EXPECT_EQ(log[3].trigger, DiTAccelerationTrigger::kMaxReuseReached);
+  EXPECT_EQ(log[4].branch, DiTAccelerationBranch::kReuse);
+  EXPECT_EQ(log[5].branch, DiTAccelerationBranch::kRefresh);
+  EXPECT_EQ(log[5].trigger, DiTAccelerationTrigger::kMaxReuseReached);
+  EXPECT_EQ(forward_calls, 4);
+  // The step-5 anchor must be the actual pre-correction step-3 latent state
+  // (x3 = x0 + 0.8 * base) rather than the corrected state
+  // (x3 + e3 = x0 + 0.92 * base). With the true state the trapezoidal
+  // prediction cancels the realized trajectory exactly; using the corrected
+  // anchor would leave a nonzero 0.12 * base correction norm.
+  EXPECT_NEAR(log[5].video_correction_norm, 0.0, 1e-4);
+  EXPECT_EQ(log[3].video_correction_applied, true);
   EXPECT_TRUE(tensor_all_finite(video_rows));
   EXPECT_TRUE(tensor_all_finite(audio_rows));
 }

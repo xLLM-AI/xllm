@@ -115,7 +115,7 @@ python parse_step_log.py candidate_step_log.jsonl --output step_summary.json
 
 | 自验项 | 执行环境 | 结果 | 日志 |
 | --- | --- | --- | --- |
-| C++ GTest 单元测试（25 用例 / 9 套件） | 212 服务器，torch 2.10.0 CPU，g++ 10.3（clang-format 20.1.6 格式化后重新编译） | 25/25 通过（53 ms） | `自验数据与日志/unit_test_run.log` |
+| C++ GTest 单元测试（30 用例 / 9 套件） | 212 服务器，torch 2.10.0 CPU，g++ 10.3（clang-format 20.1.6 格式化后重新编译） | 30/30 通过（64 ms） | `自验数据与日志/unit_test_run.log` |
 | 合成轨迹精度/复用模拟（`sim_proto*.py`，6 种速度场 × 4 种 max_reuse） | Python 3.11 + numpy | 相对误差表与名义加速比表 | `自验数据与日志/synthetic_accuracy_sim.log`、`synthetic_speedup_sim.log` |
 | 配对指标脚本与 step_log 解析脚本 | 本地 Python 3.14 + torch 2.12.1 CPU，合成帧数据 | 通过（合成帧 PSNR/SSIM 与期望一致；step_log 汇总输出正确；LPIPS 需评测环境的 `lpips` 包权重） | `自验数据与日志/script_smoke.log` |
 
@@ -125,9 +125,9 @@ python parse_step_log.py candidate_step_log.jsonl --output step_summary.json
 | --- | --- | --- |
 | Config | `DefaultsAndValidation`、`RequestValidationRejectsBadInputs`、`DisabledRequestAcceptsEmptyTimes` | 默认值 0.3/3.0、非法配置/时间网格/网格/条件行拒绝、关闭加速不要求时间网格 |
 | Behavior | `DisabledPathRunsNativeLoopOnly`、`TriggerSequenceWithMaxReuse`、`ZeroVelocityReusesWithZeroGate`、`SpectralChangeTriggersRefresh` | 关闭路径纯原生；触发优先级与最大复用；零速度门控为 0 可复用；频谱突变触发 refresh + RAIC |
-| Estimator | `DampedSecantUsesPerDirectionTimes`、`SgveExactOnLinearVelocityWhenTauTwo` | 音视频独立时间网格下 SGVE 公式与阻尼系数 |
-| Raic | `CorrectsGeneratedRowsOnly`、`NoCorrectionWithoutPrecedingReuse` | RAIC 公式、只改生成 suffix、条件行不变、连续刷新不重复校正 |
-| Robustness | `InvalidVelocityIsSanitized`、`InvalidStateIsSanitizedAndRecovers`、`ZeroTimeDeltaFallsBackToRefresh`、`ExcessiveExtrapolationRatioFallsBackToRefresh`、`OverflowingEstimateTriggersRefresh`、`ExtremeStateForcesRefreshFallback` | NaN/Inf 速度与状态清理、无效值不传播、dt=0、τ>8、估计溢出、极端状态回退 |
+| Estimator | `DampedSecantUsesPerDirectionTimes`、`SgveExactOnLinearVelocityWhenTauTwo`、`BeforeStepLeavesReuseVelocityEmptyAndAfterStepEstimates` | 音视频独立时间网格下 SGVE 公式与阻尼系数；reuse 时 `before_step` 不返回估计速度、`after_step` 计算并返回 SGVE |
+| Raic | `CorrectsGeneratedRowsOnly`、`NoCorrectionWithoutPrecedingReuse`、`HalfPrecisionCorrectionOverflowIsSkipped`、`TrueHistoryStoresUncorrectedRefreshState` | RAIC 公式、只改生成 suffix、条件行不变、连续刷新不重复校正；FP16 校正和溢出时跳过不写出 Inf；真实历史只存校正前实际 DiT 状态 |
+| Robustness | `InvalidVelocityIsSanitized`、`InvalidStateIsSanitizedAndRecovers`、`ZeroTimeDeltaFallsBackToRefresh`、`ExcessiveExtrapolationRatioFallsBackToRefresh`、`SgveDifferenceOverflowTriggersRefresh`、`HalfPrecisionEstimateOverflowFallsBack`、`OverflowingEstimateTriggersRefresh`、`ExtremeStateForcesRefreshFallback` | NaN/Inf 速度与状态清理、无效值不传播、dt=0、τ>8、估计溢出（含差值中间溢出与 FP16 转换溢出）、极端状态回退 |
 | Gating | `ConditionRowsNeverAffectGateOrState` | 条件行不参与门控与状态更新 |
 | Parallel | `AnyRefreshForcesGlobalFallback` | 任一 rank refresh 时全体回退，所有 rank 每步同步 |
 | Lifecycle | `RequestsAreIsolatedAndResetReleases`、`StageOrderingRejectsOutOfOrderCalls`、`VerifyDetectsUnappliedCorrection`、`StepLogJsonAndFileOutput`、`RejectsMalformedLatentShapes` | 请求隔离、reset 释放与可重复、阶段顺序、pending 校正校验、日志字段与 JSONL、形状异常拒绝 |

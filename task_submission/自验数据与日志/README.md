@@ -4,8 +4,8 @@
 
 | 文件 | 内容 | 说明 |
 | --- | --- | --- |
-| `unit_test_run.log` | `diffusion_acceleration_test` 原始输出（clang-format 20.1.6 格式化后的源码，torch 2.10.0 CPU，g++ 10.3，212 服务器） | 25/25 通过，9 个测试套件 |
-| `unit_test_run_preformat.log` | 格式化前同一套测试输出 | 25/25 通过（用于对比确认格式化未改变行为） |
+| `unit_test_run.log` | `diffusion_acceleration_test` 原始输出（clang-format 20.1.6 格式化后的源码，torch 2.10.0 CPU，g++ 10.3，212 服务器；含复审后新增的接口/历史语义与 dtype 溢出用例） | 30/30 通过，9 个测试套件 |
+| `unit_test_run_preformat.log` | 早期 25 用例版本格式化前输出 | 25/25 通过（历史记录） |
 | `synthetic_accuracy_sim.log` | `sim_proto3.py` 输出：6 种合成速度场 × 6 种速度估计器 × 4 种 `max_reuse` 的轨迹相对误差 | 用于算法选型（e3 = 阻尼 SGVE γ=0.5 + RAIC） |
 | `synthetic_speedup_sim.log` | `sim_summary.py` 输出：选定算法在 6 种速度场 × `max_reuse ∈ {2,3,4,6}` 的 refresh/reuse 步数、名义加速比与相对误差 | `max_reuse=4` 时名义加速比约 4.1× |
 | `script_smoke.log` | `compute_metrics.py` 与 `parse_step_log.py` 的合成数据冒烟输出（本地 Python 3.14 + torch 2.12.1 CPU） | 验证配对指标（PSNR/SSIM）与 step_log 解析脚本可运行；LPIPS 需 `lpips` 包权重，未在本地冒烟 |

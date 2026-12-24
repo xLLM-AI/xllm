@@ -59,7 +59,7 @@ def run(dim, field='a', estimator='e1', max_reuse=4, tau_max=8.0, gamma=0.5, thr
                     pending=c; x_corr=x+c
                 else: x_corr=x
             else: pending=None; x_corr=x
-            seg_reuse=0; hist.append((t,x_corr.copy(),v.copy())); hist=hist[-2:]; last_ref=x_corr.copy()
+            seg_reuse=0; hist.append((t,x.copy(),v.copy())); hist=hist[-2:]; last_ref=x.copy()
         else:
             reuse+=1; seg_reuse+=1; cons+=1; pending=None
         x=x+dt*v

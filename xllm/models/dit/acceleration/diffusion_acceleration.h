@@ -137,8 +137,8 @@ struct DiTAccelerationBeforeStepResult {
   int64_t consecutive_reuse = 0;
   bool video_state_sanitized = false;
   bool audio_state_sanitized = false;
-  // Generated-suffix velocities: true DiT velocity on refresh, SGVE estimate
-  // on reuse.
+  // Generated-suffix true DiT velocities on refresh. On reuse these remain
+  // undefined; the SGVE estimate is produced by after_step.
   torch::Tensor video_velocity;
   torch::Tensor audio_velocity;
   double gate_ms = 0.0;
@@ -310,8 +310,6 @@ class DiTAccelerationRequestContext final {
   bool segment_time_valid_ = true;
   double segment_video_dt_integral_ = 0.0;
   double segment_audio_dt_integral_ = 0.0;
-  torch::Tensor segment_video_dv_integral_;
-  torch::Tensor segment_audio_dv_integral_;
 
   bool needs_refresh_ = false;
   int64_t reuse_in_segment_ = 0;

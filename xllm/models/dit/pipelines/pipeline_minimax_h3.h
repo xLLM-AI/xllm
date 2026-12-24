@@ -735,6 +735,7 @@ class MiniMaxH3PipelineImpl final : public torch::nn::Module {
                                   layout.text_indices,
                                   before_layer_cb,
                                   after_layer_cb);
+        synchronize_for_acceleration_timing();
         return std::make_pair(prediction.sample, prediction.audio_sample);
       };
       DiTAccelerationBeforeStepResult before =
@@ -760,6 +761,7 @@ class MiniMaxH3PipelineImpl final : public torch::nn::Module {
                                               layout.num_condition_video_rows,
                                               scheduler_,
                                               video_timestep);
+            synchronize_for_acceleration_timing();
           };
       const DiTAccelerationModalityStepFn audio_step_fn =
           [this, &audio_timestep, &layout](torch::Tensor& rows,
@@ -769,6 +771,7 @@ class MiniMaxH3PipelineImpl final : public torch::nn::Module {
                                               layout.num_condition_audio_rows,
                                               audio_scheduler_,
                                               audio_timestep);
+            synchronize_for_acceleration_timing();
           };
       DiTAccelerationSchedulerStepResult scheduler_result =
           acceleration_strategy_.scheduler_step(*context,
@@ -921,6 +924,22 @@ class MiniMaxH3PipelineImpl final : public torch::nn::Module {
       return;
     }
     tp_group_->barrier();
+  }
+
+  // NPU kernels execute asynchronously. When the per-step log is enabled, drain
+  // the device around DiT forward and native scheduler calls so the logged
+  // stage timings reflect actual device execution time.
+  void synchronize_for_acceleration_timing() const {
+#if defined(USE_NPU)
+    if (!acceleration_config_.step_log_path.empty()) {
+      const aclError result = aclrtSynchronizeDevice();
+      if (result != ACL_SUCCESS) {
+        LOG(WARNING) << "Failed to synchronize MiniMax-H3 acceleration stage, "
+                        "result="
+                     << result;
+      }
+    }
+#endif
   }
 
   PackedLayout build_layout(
