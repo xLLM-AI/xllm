@@ -375,6 +375,32 @@ class WanI2VTransformer(WanTransformer3DModel):
             sin.chunk(self._sp.size, dim=1)[self._sp.rank].contiguous(),
         )
 
+    def _embed_patches(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, tuple[int, int, int]]:
+        if self._sp.size == 1:
+            states = self.patch_embedding(hidden_states)
+            return states.flatten(2).transpose(1, 2).contiguous(), tuple(states.shape[2:])
+
+        # Wan's (1, 2, 2) patches never span frames. Only boundary frames
+        # can contribute tokens to more than one rotary shard.
+        batch, _, frames, height, width = hidden_states.shape
+        _, patch_height, patch_width = self.config.patch_size
+        grid = (frames, height // patch_height, width // patch_width)
+        tokens_per_frame = grid[1] * grid[2]
+        tokens = prod(grid)
+        shard_size = (tokens + self._sp.size - 1) // self._sp.size
+        start = self._sp.rank * shard_size
+        if start >= tokens:
+            return hidden_states.new_zeros((batch, shard_size, self.patch_embedding.out_channels)), grid
+
+        end = min(start + shard_size, tokens)
+        first_frame, offset = divmod(start, tokens_per_frame)
+        end_frame = (end + tokens_per_frame - 1) // tokens_per_frame
+        states = self.patch_embedding(hidden_states[:, :, first_frame:end_frame].contiguous())
+        states = states.flatten(2).transpose(1, 2).narrow(1, offset, end - start)
+        if states.size(1) < shard_size:
+            states = F.pad(states, (0, 0, 0, shard_size - states.size(1)))
+        return states.contiguous(), grid
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -391,10 +417,8 @@ class WanI2VTransformer(WanTransformer3DModel):
         stage_conditions: dict[tuple[str, int], _ProjectedCondition] | None = None,
     ) -> Transformer2DModelOutput | tuple[torch.Tensor]:
         rotary = self.prepare_rotary(hidden_states) if rotary_emb is None else rotary_emb
-        states = self.patch_embedding(hidden_states)
-        grid = tuple(states.shape[2:])
-        states = states.flatten(2).transpose(1, 2)
-        live_rows = states.shape[1]
+        states, grid = self._embed_patches(hidden_states)
+        live_rows = prod(grid)
         # Select once per scheduler step, even when Cache-DiT skips the middle blocks.
         # MindIE-SD rearranges 8x8 tiles. Keep short sequences (<32 blocks) dense.
         rainfusion = None
@@ -405,10 +429,6 @@ class WanI2VTransformer(WanTransformer3DModel):
             and min(grid[1:]) >= 8
         ):
             rainfusion = partial(self._rainfusion, grid=grid)
-        padding = (-live_rows) % self._sp.size
-        if padding:
-            states = F.pad(states, (0, 0, 0, padding))
-        states = states.chunk(self._sp.size, dim=1)[self._sp.rank].contiguous()
         temb, timestep_proj, text, image = self.condition_embedder(
             timestep, encoder_hidden_states, encoder_hidden_states_image
         )
