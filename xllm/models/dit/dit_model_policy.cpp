@@ -77,19 +77,54 @@ void require_eager_single_request(const char* pipeline) {
   CHECK_EQ(DiTConfig::get_instance().max_requests_per_batch(), 1);
 }
 
-void validate_flux2(const DiTModelContext& context) {
-  require_eager_single_request("Python FLUX.2");
+void validate_flux_tp(const DiTModelContext& context, const char* pipeline) {
+  require_eager_single_request(pipeline);
   const DiTConfig& config = DiTConfig::get_instance();
   const ParallelArgs& parallel = context.get_parallel_args();
   CHECK(!config.dit_laser_attention_enabled() &&
         !config.dit_sparse_attention_enabled())
-      << "Python FLUX.2 requires dense attention";
+      << pipeline << " requires dense attention";
   CHECK(parallel.world_size() == parallel.tp_size() &&
         parallel.vae_size() == 1 && parallel.text_encoder_tp_size() == 1 &&
         (parallel.tp_size() == 1 || parallel.dit_tp_group_ != nullptr))
-      << "Python FLUX.2 supports tensor parallelism only";
+      << pipeline << " supports tensor parallelism only";
   CHECK(context.get_quant_args("transformer").quant_method().empty())
-      << "Python FLUX.2 requires dense floating point weights";
+      << pipeline << " requires dense floating point weights";
+}
+
+void validate_flux2(const DiTModelContext& context) {
+  validate_flux_tp(context, "Python FLUX.2");
+}
+
+void validate_flux3(const DiTModelContext& context) {
+  validate_flux_tp(context, "Python FLUX.3");
+}
+
+const char* validate_flux3_request(const DiTRequestParams& params) {
+  const auto& generation = params.generation_params;
+  const auto& input = params.input_params;
+  if (params.request_kind != DiTRequestKind::kImage ||
+      generation.num_images_per_prompt != 1 || input.prompt.empty() ||
+      !input.prompt_2.empty() || input.media_sources.size() != 0 ||
+      !input.tensor_sources.entries().empty()) {
+    return "Python FLUX.3 requires one caption and one output image";
+  }
+  if (generation.max_sequence_length < 1 ||
+      generation.max_sequence_length > 8192) {
+    return "Python FLUX.3 requires max_sequence_length between 1 and 8192";
+  }
+  if (generation.num_inference_steps > 1000 ||
+      generation.height % kFluxLatentUnit != 0 ||
+      generation.width % kFluxLatentUnit != 0) {
+    return "Python FLUX.3 requires 16-aligned dimensions and at most 1000 "
+           "steps";
+  }
+  if (!std::isfinite(generation.guidance_scale) ||
+      generation.true_cfg_scale != 1.0f || !input.negative_prompt.empty() ||
+      !input.negative_prompt_2.empty()) {
+    return "Python FLUX.3 does not support true CFG or negative prompts";
+  }
+  return nullptr;
 }
 
 const char* validate_flux2_request(const DiTRequestParams& params) {
@@ -564,6 +599,9 @@ const char* validate_flux_control_request(const DiTRequestParams& params) {
 // _class_name when the C++ registry knows it, by the model id otherwise.
 const std::unordered_map<std::string, DiTModelPolicy>& policy_table() {
   static const std::unordered_map<std::string, DiTModelPolicy> table = {
+      {"Flux3DistilledModularPipeline",
+       {.validate = validate_flux3,
+        .validate_request = validate_flux3_request}},
       {"Flux2Pipeline",
        {.validate = validate_flux2,
         .validate_request = validate_flux2_request}},

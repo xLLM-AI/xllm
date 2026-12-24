@@ -25,6 +25,7 @@ limitations under the License.
 #include <vector>
 
 #include "core/framework/config/model_config.h"
+#include "core/framework/model_loader/hf_model_config.h"
 #include "core/framework/tokenizer/tokenizer_args.h"
 #include "core/framework/tokenizer/tokenizer_factory.h"
 #include "core/util/json_reader.h"
@@ -354,7 +355,8 @@ DiTModelLoader::DiTModelLoader(const std::string& model_root_path)
     LOG(FATAL) << "Model root path does not exist: " << model_root_path_;
   }
 
-  const std::string model_index_file = model_root_path_ + "/model_index.json";
+  const std::string model_index_file =
+      dit_model_index_path(model_root_path_).string();
   JsonReader model_index_reader;
   if (!model_index_reader.parse(model_index_file)) {
     LOG(FATAL) << "Failed to parse model index file: " << model_index_file;
@@ -374,6 +376,13 @@ DiTModelLoader::DiTModelLoader(const std::string& model_root_path)
   }
   // parse model_index.json & initialize model_loader
   for (const auto& [json_key, json_value] : root_json.items()) {
+    // FLUX.3 reads the tokenizer from text_encoder and takes a full
+    // caption directly, without loading the external prompt upsampler.
+    if (get_model_type() == "Flux3DistilledModularPipeline" &&
+        (json_key == "tokenizer" || json_key == "prompt_upsampler" ||
+         json_key == "prompt_upsampler_processor")) {
+      continue;
+    }
     if (!json_value.is_array() || json_value.size() < 2) {
       continue;
     }
