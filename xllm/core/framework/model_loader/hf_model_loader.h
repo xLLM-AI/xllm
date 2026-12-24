@@ -31,7 +31,8 @@ class HFModelLoader : public ModelLoader {
  public:
   HFModelLoader(std::string model_weights_path,
                 const std::string& backend,
-                const ModelArgsAdapter& transform_model_args = {});
+                const ModelArgsAdapter& transform_model_args = {},
+                const std::string& extension_impl = {});
 
   std::unique_ptr<Tokenizer> tokenizer() const override;
 
@@ -45,7 +46,8 @@ class HFModelLoader : public ModelLoader {
 
  private:
   bool load_args(const std::string& backend,
-                 const ModelArgsAdapter& transform_model_args);
+                 const ModelArgsAdapter& transform_model_args,
+                 const std::string& extension_impl);
   bool load_quant_args(const JsonReader& reader);
   bool load_tokenizer_args();
   std::string model_weights_path() const override {

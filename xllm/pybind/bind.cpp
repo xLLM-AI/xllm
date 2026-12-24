@@ -448,7 +448,8 @@ PYBIND11_MODULE(xllm_export, m) {
   // 12. export helpers
   m.def("get_model_backend",
         &ModelRegistry::get_model_backend,
-        py::arg("model_type"));
+        py::arg(/*name=*/"model_type"),
+        py::arg(/*name=*/"extension_impl") = "");
 }
 
 }  // namespace xllm

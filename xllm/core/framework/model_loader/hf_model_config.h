@@ -28,7 +28,9 @@ class JsonReader;
 enum class ModelLoadMode { TEXT_ONLY, ALLOW_MULTIMODAL };
 
 ModelLoadMode model_load_mode(std::string_view backend);
-bool supports_multimodal(const std::string& model_type, ModelLoadMode mode);
+bool supports_multimodal(const std::string& model_type,
+                         ModelLoadMode mode,
+                         const std::string& extension_impl = {});
 
 std::string get_model_type(const JsonReader& reader,
                            const std::filesystem::path& model_path,
@@ -42,7 +44,8 @@ std::string get_model_type(const std::filesystem::path& model_path,
 // Resolves the backend name ("llm", "vlm", "dit", ...) of a checkpoint. DiT
 // checkpoints are recognized from their model_index.json / component layout,
 // every other checkpoint is mapped through ModelRegistry from its model type.
-std::string get_model_backend(const std::filesystem::path& model_path);
+std::string get_model_backend(const std::filesystem::path& model_path,
+                              const std::string& extension_impl = {});
 
 bool should_enable_mla(std::string_view model_type, std::string_view backend);
 

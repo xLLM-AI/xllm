@@ -490,7 +490,8 @@ bool load_quant_cfg(const JsonReader& reader, QuantArgs& quant_args) {
 bool load_hf_model_args(const std::filesystem::path& model_weights_path,
                         const std::string& backend,
                         ModelArgs* args,
-                        JsonReader* checkpoint_config) {
+                        JsonReader* checkpoint_config,
+                        const std::string& extension_impl) {
   JsonReader local_reader;
   JsonReader& reader = checkpoint_config ? *checkpoint_config : local_reader;
   const std::filesystem::path args_file_path =
@@ -572,7 +573,8 @@ bool load_hf_model_args(const std::filesystem::path& model_weights_path,
       std::vector<std::string>{"text_config.layers_to_capture",
                                "layers_to_capture"},
       args->layers_to_capture()));
-  args->supports_multimodal(supports_multimodal(resolved_model_type, mode));
+  args->supports_multimodal(
+      supports_multimodal(resolved_model_type, mode, extension_impl));
   args->enable_mla(should_enable_mla(model_type, backend));
 
   return true;

@@ -409,7 +409,8 @@ int run() {
   }
 
   if (model_config.backend().empty()) {
-    model_config.backend(xllm::get_model_backend(model_path));
+    model_config.backend(
+        xllm::get_model_backend(model_path, execution_config.extension_impl()));
     if (model_config.backend().empty()) {
       LOG(FATAL) << "Model is not supported currently, model type: "
                  << xllm::get_model_type(model_path);

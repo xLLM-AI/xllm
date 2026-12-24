@@ -337,7 +337,7 @@ std::optional<ForwardOutput> DFlashWorkerImpl::step_decode(
   ForwardInput input = raw_input.clone();
   update_decode_step_input(input, last_states);
   if (!params.embedding.linear_state_ids.empty() ||
-      impl_->get_causal_lm()->is_hybrid_linear_attention()) {
+      impl_->get_causal_lm()->model().is_hybrid_linear_attention()) {
     correct_target_decode_positions(input);
   }
   c10::StreamGuard stream_guard = compute_stream_->set_stream_guard();

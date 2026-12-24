@@ -66,14 +66,14 @@ def _infer_model_type(model_path: str) -> str:
     return str(model_type)
 
 
-def _get_model_backend(model_type: str) -> str:
+def _get_model_backend(model_type: str, extension_impl: str = "") -> str:
     get_backend = getattr(xllm_export, "get_model_backend", None)
     if not callable(get_backend):
         raise ValueError(
             "xllm_export.get_model_backend is not available. Please rebuild xllm_export or explicitly specify backend."
         )
     try:
-        backend = get_backend(model_type)
+        backend = get_backend(model_type, extension_impl) if extension_impl else get_backend(model_type)
     except Exception as exc:
         raise ValueError(f"Failed to resolve backend for model_type: {model_type}") from exc
     if not backend:
@@ -81,11 +81,11 @@ def _get_model_backend(model_type: str) -> str:
     return backend
 
 
-def _infer_backend(model_path: str) -> str:
+def _infer_backend(model_path: str, extension_impl: str = "") -> str:
     model_index_path = os.path.join(model_path, "model_index.json")
     if os.path.exists(model_index_path):
         data = _read_json(model_index_path)
         if "_diffusers_version" in data:
             return "dit"
 
-    return _get_model_backend(_infer_model_type(model_path))
+    return _get_model_backend(_infer_model_type(model_path), extension_impl)
