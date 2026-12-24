@@ -941,10 +941,7 @@ DiTAccelerationAfterStepResult DiffusionAccelerationStrategy::after_step(
   if (!video_valid_for_history) {
     // The state, velocity or interval of this refresh is untrustworthy: do not
     // pollute the true history and force the next step to refresh.
-    if (!result.video_velocity_valid || before.video_state_sanitized ||
-        !video_dt_valid) {
-      invalid_this_step = true;
-    }
+    invalid_this_step = true;
     if (before.video_state_sanitized || !result.video_velocity_valid) {
       context.video_history_[0] = DiTAccelerationRequestContext::HistoryEntry();
       context.video_history_[1] = DiTAccelerationRequestContext::HistoryEntry();
@@ -1016,10 +1013,8 @@ DiTAccelerationAfterStepResult DiffusionAccelerationStrategy::after_step(
 
   if (!result.audio_velocity_valid || before.audio_state_sanitized ||
       !audio_dt_valid) {
-    if (!result.audio_velocity_valid || before.audio_state_sanitized) {
-      invalid_this_step = true;
-    }
-    if (before.audio_state_sanitized) {
+    invalid_this_step = true;
+    if (before.audio_state_sanitized || !result.audio_velocity_valid) {
       context.audio_history_[0] = DiTAccelerationRequestContext::HistoryEntry();
       context.audio_history_[1] = DiTAccelerationRequestContext::HistoryEntry();
       context.audio_history_count_ = 0;
