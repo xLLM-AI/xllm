@@ -107,12 +107,12 @@ class Qwen3_5Attention(nn.Module):
         load_gqa_fused_attention(self, state, context, self.cfg.n_kv_heads)
         self._finish_loading()
 
-    def forward(
+    def _project_qkv(
         self,
         positions: torch.Tensor,
         hidden: torch.Tensor,
         mrope_cos_sin: torch.Tensor | None = None,
-    ) -> torch.Tensor:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
         if positions.dim() not in (1, 2) or (positions.dim() == 2 and positions.shape[0] != 3):
             raise ValueError("unfused Qwen3.5 attention requires [N] or [3, N] positions")
         qkv = self.qkv_proj(hidden)
@@ -135,7 +135,16 @@ class Qwen3_5Attention(nn.Module):
         k = self.k_norm(k)
         q = self.rotary(positions, q).reshape(-1, self.q_size)
         k = self.rotary(positions, k).reshape(-1, self.kv_size)
+        return q, k, v, None if gate is None else gate.reshape(-1, self.q_size)
+
+    def forward(
+        self,
+        positions: torch.Tensor,
+        hidden: torch.Tensor,
+        mrope_cos_sin: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        q, k, v, gate = self._project_qkv(positions, hidden, mrope_cos_sin)
         output = self.attn(q, k, v)
         if gate is not None:
-            output = output * torch.sigmoid(gate.reshape(-1, self.q_size))
+            output = output * torch.sigmoid(gate)
         return self.o_proj(output)

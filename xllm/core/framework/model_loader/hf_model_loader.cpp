@@ -603,14 +603,18 @@ std::optional<std::string> load_chat_template_file(const std::string& dir) {
 }  // namespace
 
 bool HFModelLoader::load_tokenizer_args() {
-  // tokenizer args from tokenizer_config.json
+  std::string tokenizer_dir = model_weights_path_;
+  if ((args_.model_type() == "qwen4_moe" ||
+       args_.model_type() == "qwen4_moe_text") &&
+      !std::filesystem::exists(tokenizer_dir + "/tokenizer.json") &&
+      std::filesystem::exists(tokenizer_dir +
+                              "/tokenizer-compat/tokenizer.json")) {
+    tokenizer_dir += "/tokenizer-compat";
+  }
   JsonReader tokenizer_reader;
   const std::string tokenizer_args_file_path =
-      model_weights_path_ + "/tokenizer_config.json";
-
-  // check if tokenizer.json exists, if exists, set the tokenizer type to fast
-  const std::string tokenizer_json_path =
-      model_weights_path_ + "/tokenizer.json";
+      tokenizer_dir + "/tokenizer_config.json";
+  const std::string tokenizer_json_path = tokenizer_dir + "/tokenizer.json";
   if (std::filesystem::exists(tokenizer_json_path)) {
     tokenizer_args_.tokenizer_type() = "fast";
     tokenizer_args_.vocab_file() = tokenizer_json_path;
@@ -618,7 +622,7 @@ bool HFModelLoader::load_tokenizer_args() {
 
   if (tokenizer_reader.parse(tokenizer_args_file_path)) {
     // read chat template if exists
-    if (auto v = load_chat_template_file(model_weights_path_)) {
+    if (auto v = load_chat_template_file(tokenizer_dir)) {
       tokenizer_args_.chat_template() = v.value();
     } else if (auto v = tokenizer_reader.value<std::string>("chat_template")) {
       tokenizer_args_.chat_template() = v.value();

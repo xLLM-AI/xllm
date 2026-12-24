@@ -77,7 +77,8 @@ inline bool is_qwen3_5_mtp_model_type(std::string_view model_type) {
 }
 
 inline bool supports_recurrent_partition(std::string_view model_type) {
-  return model_type == "qwen3_next" ||
+  return model_type == "qwen3_next" || model_type == "qwen4_moe" ||
+         model_type == "qwen4_moe_text" ||
          is_qwen3_5_target_model_type(model_type) ||
          is_glm5_next_family(model_type) || model_type == "glm5_next_text";
 }

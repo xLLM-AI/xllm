@@ -217,6 +217,15 @@ REGISTER_MODEL_ARGS(qwen3_5_moe_text, [&] {
 });
 
 #if defined(USE_NPU)
+REGISTER_MODEL_BACKEND(qwen4_moe_text, /*Backend=*/"llm");
+REGISTER_MODEL_ARGS(qwen4_moe_text, [&] {
+  LOAD_QWEN3_5_TEXT_TYPE_AND_DTYPE(/*default_model_type=*/"qwen4_moe_text");
+  LOAD_QWEN3_5_NEXT_COMPAT_ARGS(/*moe_intermediate_size=*/512,
+                                /*num_experts=*/256,
+                                /*num_experts_per_tok=*/8,
+                                /*shared_expert_intermediate_size=*/512);
+});
+
 const bool qwen3_5_dcp_registered = []() {
   ModelRegistry::register_dcp_capability("qwen3_5_text");
   ModelRegistry::register_dcp_capability("qwen3_5_moe_text");

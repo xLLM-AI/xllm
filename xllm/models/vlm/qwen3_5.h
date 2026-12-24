@@ -349,6 +349,19 @@ REGISTER_MODEL_ARGS(qwen3_5_moe, [&] {
           std::unordered_set<int32_t>({args->eos_token_id(), 248046}));
 });
 
+#if defined(USE_NPU)
+REGISTER_MODEL_BACKEND(qwen4_moe, /*Backend=*/"vlm");
+REGISTER_MPOSITION_GENERATOR(qwen4_moe, Qwen3VLMPositionGenerator);
+REGISTER_MULTIMODAL_PROCESSOR(qwen4_moe, Qwen35MultimodalProcessor);
+REGISTER_MODEL_ARGS(qwen4_moe, [&] {
+  LOAD_QWEN3_5_COMMON_ARGS();
+  LOAD_QWEN3_5_VISION_ARGS();
+  LOAD_QWEN3_5_MOE_ARGS();
+  SET_ARG(stop_token_ids,
+          std::unordered_set<int32_t>({args->eos_token_id(), 248046}));
+});
+#endif
+
 // Text-only model registrations. On NPU these are handled by llm/qwen3_5.h.
 #if !defined(USE_NPU)
 // qwen3_5 without vision config (text-only serving).

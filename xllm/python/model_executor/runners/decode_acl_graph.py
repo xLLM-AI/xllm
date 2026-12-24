@@ -448,7 +448,10 @@ class DecodeAclGraphRunner(AclGraphRunner):
                     return None
             return DecodeAclGraphPreparation(metadata, padded_batch_size, padded_num_requests, page_capacity=pages)
 
-        granularity = 0 if full_tables else getattr(backend, "graph_token_capacity_granularity", 0)
+        if self._uses_grouped_verify:
+            return DecodeAclGraphMetadata(block_table, kv_seq_lens.to(torch.int32), None, 0)
+
+        granularity = 0 if full_tables else int(getattr(backend, "graph_token_capacity_granularity", 0) or 0)
         token_capacity = self.max_model_len if full_tables else 0
         history_limit = self._index_history_limit
         if history_limit is not None:
@@ -456,6 +459,16 @@ class DecodeAclGraphRunner(AclGraphRunner):
                 return None
             if self.dp_size == 1 and block_table.shape[1] * backend.logical_page_size > history_limit:
                 return None
+        kv_seq_lens_host_values = host_lengths
+        if kv_seq_lens_host_values is None:
+            kv_seq_lens_host_values = getattr(metadata, "kv_seq_lens_host_values", None)
+        graph_limit = getattr(self.model, "graph_max_kv_tokens", None)
+        if graph_limit is not None and (not kv_seq_lens_host_values or max(kv_seq_lens_host_values) > graph_limit):
+            return None
+        if not self._has_compatible_index_history(metadata, block_table):
+            return None
+
+        max_ctx = 0
         if self.dp_size > 1 and (history_limit is not None or granularity):
             lengths = metadata.dp_global_kv_max_seq_lens
             if not lengths:
@@ -466,7 +479,7 @@ class DecodeAclGraphRunner(AclGraphRunner):
             if history_limit is not None and max_ctx + self.num_speculative_tokens > history_limit:
                 return None
         elif granularity:
-            max_ctx = max(host_lengths or (), default=0)
+            max_ctx = max(kv_seq_lens_host_values or (), default=0)
         if granularity:
             capacity_bucket = (max_ctx + granularity - 1) // granularity
             if not 0 < capacity_bucket <= (self.max_model_len + granularity - 1) // granularity:

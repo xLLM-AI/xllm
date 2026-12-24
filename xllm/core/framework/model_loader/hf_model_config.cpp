@@ -71,6 +71,10 @@ std::string get_model_type(const JsonReader& reader,
     }
   }
 
+  if (*model_type == "qwen4_moe" && mode != ModelLoadMode::ALLOW_MULTIMODAL) {
+    return "qwen4_moe_text";
+  }
+
   const bool is_qwen35_native_model_type =
       *model_type == "qwen3_5" || *model_type == "qwen3_5_moe";
   if (!is_qwen35_native_model_type || mode == ModelLoadMode::ALLOW_MULTIMODAL) {
