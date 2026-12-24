@@ -111,6 +111,8 @@ if(USE_NPU)
     VmmKVRegistryTest.ModelsKeepIndependentMappingsAndMetadata
     VmmKVRegistryTest.ShortageDoesNotPartiallyMapAnotherModel
     VmmKVRegistryTest.TensorAllocatorUsesItsInjectedRegistry
+    VmmKVRegistryTest.TensorViewsReuseTheirPhysicalRow
+    VmmIndexedKVCacheRegistryTest.IsolatesNamespacesAndPartitions
     VmmKVRegistryTest.TransferRejectsBlocksThatDoNotDivideOnePage
     VmmMLAKVCacheRegistryTest.LatentAndRopeBoundariesKeepIndependentMappings
     VmmMLAKVCacheRegistryTest.TransferOffsetsUseIndependentRoleBlockSizes

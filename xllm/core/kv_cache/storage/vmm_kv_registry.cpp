@@ -35,8 +35,10 @@ void VmmKVRegistry::init(const torch::Device& device, size_t page_size) {
   initialized_ = true;
 }
 
-std::vector<torch::Tensor> VmmKVRegistry::create_k_tensors(
+std::vector<torch::Tensor> VmmKVRegistry::create_tensors(
     const std::string& model_id,
+    VmmKVPartition partition,
+    KVCacheTensorRole role,
     const std::vector<int64_t>& dims,
     torch::ScalarType dtype,
     int64_t num_layers,
@@ -44,8 +46,45 @@ std::vector<torch::Tensor> VmmKVRegistry::create_k_tensors(
   std::lock_guard<std::mutex> lock(mutex_);
   CHECK(initialized_) << "KV cache registry is not initialized";
   CHECK(!model_id.empty());
-  return regions_[model_id].create_k_tensors(
-      dims, dtype, num_layers, device_, page_size_, layer_owned);
+  CHECK(!mapping_started_.contains(model_id) &&
+        !member_groups_.contains(model_id))
+      << "Cannot change virtual cache storage after binding or mapping";
+  auto& partitions = regions_[model_id];
+  const auto it =
+      std::ranges::find(partitions, partition, &PartitionRegions::partition);
+  auto& regions =
+      it == partitions.end()
+          ? partitions.emplace_back(partition, VmmKVRegions{}).regions
+          : it->regions;
+  switch (role) {
+    case KVCacheTensorRole::KEY:
+      return regions.create_k_tensors(
+          dims, dtype, num_layers, device_, page_size_, layer_owned);
+    case KVCacheTensorRole::VALUE:
+      return regions.create_v_tensors(
+          dims, dtype, num_layers, device_, page_size_, layer_owned);
+    case KVCacheTensorRole::INDEX:
+      return regions.create_index_tensors(
+          dims, dtype, num_layers, device_, page_size_, layer_owned);
+    default:
+      LOG(FATAL) << "Unsupported virtual cache storage: " << role.to_string();
+      return {};
+  }
+}
+
+std::vector<torch::Tensor> VmmKVRegistry::create_k_tensors(
+    const std::string& model_id,
+    const std::vector<int64_t>& dims,
+    torch::ScalarType dtype,
+    int64_t num_layers,
+    const std::vector<bool>& layer_owned) {
+  return create_tensors(model_id,
+                        {},
+                        KVCacheTensorRole::KEY,
+                        dims,
+                        dtype,
+                        num_layers,
+                        layer_owned);
 }
 
 std::vector<torch::Tensor> VmmKVRegistry::create_v_tensors(
@@ -54,11 +93,13 @@ std::vector<torch::Tensor> VmmKVRegistry::create_v_tensors(
     torch::ScalarType dtype,
     int64_t num_layers,
     const std::vector<bool>& layer_owned) {
-  std::lock_guard<std::mutex> lock(mutex_);
-  CHECK(initialized_) << "KV cache registry is not initialized";
-  CHECK(!model_id.empty());
-  return regions_[model_id].create_v_tensors(
-      dims, dtype, num_layers, device_, page_size_, layer_owned);
+  return create_tensors(model_id,
+                        {},
+                        KVCacheTensorRole::VALUE,
+                        dims,
+                        dtype,
+                        num_layers,
+                        layer_owned);
 }
 
 std::vector<torch::Tensor> VmmKVRegistry::create_index_tensors(
@@ -67,11 +108,29 @@ std::vector<torch::Tensor> VmmKVRegistry::create_index_tensors(
     torch::ScalarType dtype,
     int64_t num_layers,
     const std::vector<bool>& layer_owned) {
-  std::lock_guard<std::mutex> lock(mutex_);
-  CHECK(initialized_) << "KV cache registry is not initialized";
-  CHECK(!model_id.empty());
-  return regions_[model_id].create_index_tensors(
-      dims, dtype, num_layers, device_, page_size_, layer_owned);
+  return create_tensors(model_id,
+                        {},
+                        KVCacheTensorRole::INDEX,
+                        dims,
+                        dtype,
+                        num_layers,
+                        layer_owned);
+}
+
+const VmmKVRegions* VmmKVRegistry::find_regions(
+    const std::string& model_id,
+    std::optional<VmmKVPartition> partition) const {
+  const auto it = regions_.find(model_id);
+  if (it == regions_.end()) {
+    return nullptr;
+  }
+  const auto& partitions = it->second;
+  if (!partition) {
+    return partitions.size() == 1 ? &partitions.front().regions : nullptr;
+  }
+  const auto match =
+      std::ranges::find(partitions, *partition, &PartitionRegions::partition);
+  return match == partitions.end() ? nullptr : &match->regions;
 }
 
 bool VmmKVRegistry::bind_mapping_group(const std::string& group_id,
@@ -94,8 +153,8 @@ bool VmmKVRegistry::bind_mapping_group(const std::string& group_id,
     return group->second == member_ids;
   }
   for (const std::string& member_id : member_ids) {
-    const auto member = regions_.find(member_id);
-    if (member == regions_.end() || member->second.mapping_block_bytes() == 0 ||
+    const auto* member = find_regions(member_id);
+    if (!member || member->mapping_block_bytes() == 0 ||
         mapping_started_.count(member_id) != 0 ||
         member_groups_.count(member_id) != 0) {
       LOG(ERROR) << "KV mapping group member is unavailable: " << member_id;
@@ -111,27 +170,28 @@ bool VmmKVRegistry::bind_mapping_group(const std::string& group_id,
 
 bool VmmKVRegistry::collect_page_targets(
     const std::string& model_id,
+    std::optional<VmmKVPartition> partition,
     const std::vector<offset_t>& offsets,
     std::vector<std::pair<MappedVirtualMemoryRegion*, offset_t>>& targets)
     const {
-  const auto model = regions_.find(model_id);
-  if (model == regions_.end()) {
-    LOG(ERROR) << "Model " << model_id << " has no KV cache regions";
+  const auto* regions = find_regions(model_id, partition);
+  if (!regions) {
+    LOG(ERROR) << "Missing or ambiguous KV cache partition for " << model_id;
     return false;
   }
   const auto membership = member_groups_.find(model_id);
   if (membership == member_groups_.end()) {
-    return model->second.collect_page_targets(
-        offsets, model->second.mapping_block_bytes(), targets);
+    return regions->collect_page_targets(
+        offsets, regions->mapping_block_bytes(), targets);
   }
   const auto& members = mapping_groups_.at(membership->second);
   size_t common_block_bytes = 0;
   for (const std::string& member_id : members) {
-    common_block_bytes = std::gcd(common_block_bytes,
-                                  regions_.at(member_id).mapping_block_bytes());
+    common_block_bytes = std::gcd(
+        common_block_bytes, find_regions(member_id)->mapping_block_bytes());
   }
   for (const std::string& member_id : members) {
-    if (!regions_.at(member_id).collect_page_targets(
+    if (!find_regions(member_id)->collect_page_targets(
             offsets, common_block_bytes, targets)) {
       return false;
     }
@@ -141,7 +201,8 @@ bool VmmKVRegistry::collect_page_targets(
 
 bool VmmKVRegistry::can_prepare_mapping(
     const std::string& model_id,
-    const std::vector<offset_t>& offsets) const {
+    const std::vector<offset_t>& offsets,
+    std::optional<VmmKVPartition> partition) const {
   std::lock_guard<std::mutex> lock(mutex_);
   const std::unordered_set<offset_t> unique_offsets(offsets.begin(),
                                                     offsets.end());
@@ -149,7 +210,7 @@ bool VmmKVRegistry::can_prepare_mapping(
     return false;
   }
   std::vector<std::pair<MappedVirtualMemoryRegion*, offset_t>> targets;
-  if (!collect_page_targets(model_id, offsets, targets)) {
+  if (!collect_page_targets(model_id, partition, offsets, targets)) {
     return false;
   }
   return std::all_of(targets.begin(), targets.end(), [](const auto& target) {
@@ -171,10 +232,11 @@ void VmmKVRegistry::mark_mapping_started(const std::string& model_id) {
 }
 
 bool VmmKVRegistry::map(const std::string& model_id,
-                        const std::vector<offset_t>& offsets) {
+                        const std::vector<offset_t>& offsets,
+                        std::optional<VmmKVPartition> partition) {
   std::lock_guard<std::mutex> lock(mutex_);
   std::vector<std::pair<MappedVirtualMemoryRegion*, offset_t>> targets;
-  if (!collect_page_targets(model_id, offsets, targets) ||
+  if (!collect_page_targets(model_id, partition, offsets, targets) ||
       !MappedVirtualMemoryRegion::map_pages(targets)) {
     return false;
   }
@@ -185,10 +247,11 @@ bool VmmKVRegistry::map(const std::string& model_id,
 }
 
 bool VmmKVRegistry::unmap(const std::string& model_id,
-                          const std::vector<offset_t>& offsets) {
+                          const std::vector<offset_t>& offsets,
+                          std::optional<VmmKVPartition> partition) {
   std::lock_guard<std::mutex> lock(mutex_);
   std::vector<std::pair<MappedVirtualMemoryRegion*, offset_t>> targets;
-  if (!collect_page_targets(model_id, offsets, targets)) {
+  if (!collect_page_targets(model_id, partition, offsets, targets)) {
     return false;
   }
   for (const auto& [region, offset] : targets) {
@@ -198,26 +261,29 @@ bool VmmKVRegistry::unmap(const std::string& model_id,
 }
 
 std::optional<int64_t> VmmKVRegistry::num_layers(
-    const std::string& model_id) const {
+    const std::string& model_id,
+    std::optional<VmmKVPartition> partition) const {
   std::lock_guard<std::mutex> lock(mutex_);
-  const auto it = regions_.find(model_id);
-  if (it == regions_.end()) {
+  const auto* regions = find_regions(model_id, partition);
+  if (!regions) {
     return std::nullopt;
   }
-  return it->second.num_layers();
+  return regions->num_layers();
 }
 
 std::optional<VmmKVBlockGlobalOffsets>
-VmmKVRegistry::get_global_offsets_for_block(const std::string& model_id,
-                                            int64_t layer_id,
-                                            int64_t block_id) const {
+VmmKVRegistry::get_global_offsets_for_block(
+    const std::string& model_id,
+    int64_t layer_id,
+    int64_t block_id,
+    std::optional<VmmKVPartition> partition) const {
   std::lock_guard<std::mutex> lock(mutex_);
-  const auto it = regions_.find(model_id);
-  if (it == regions_.end()) {
+  const auto* regions = find_regions(model_id, partition);
+  if (!regions) {
     LOG(ERROR) << "Model " << model_id << " has no KV cache regions";
     return std::nullopt;
   }
-  return it->second.get_global_offsets_for_block(layer_id, block_id);
+  return regions->get_global_offsets_for_block(layer_id, block_id);
 }
 
 std::pair<uint64_t, uint64_t> VmmKVRegistry::get_global_offsets_for_block(
@@ -226,13 +292,12 @@ std::pair<uint64_t, uint64_t> VmmKVRegistry::get_global_offsets_for_block(
     int64_t block_id,
     size_t block_size) const {
   std::lock_guard<std::mutex> lock(mutex_);
-  const auto it = regions_.find(model_id);
-  if (it == regions_.end()) {
+  const auto* regions = find_regions(model_id);
+  if (!regions) {
     LOG(ERROR) << "Model " << model_id << " has no KV cache regions";
     return {UINT64_MAX, UINT64_MAX};
   }
-  return it->second.get_global_offsets_for_block(
-      layer_id, block_id, block_size);
+  return regions->get_global_offsets_for_block(layer_id, block_id, block_size);
 }
 
 void VmmKVRegistry::erase(const std::string& model_id) {

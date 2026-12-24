@@ -29,6 +29,8 @@ limitations under the License.
 
 #include "core/framework/allocator/virtual_memory/physical_page_pool.h"
 #include "core/framework/allocator/virtual_memory/shared_physical_page_mapping.h"
+#include "core/kv_cache/layout/cache_allocation_row.h"
+#include "core/kv_cache/layout/model_cache_layout.h"
 #include "core/kv_cache/storage/kv_cache.h"
 #include "core/kv_cache/storage/vmm_kv_tensor_allocator.h"
 #include "core/platform/vmm_api.h"
@@ -36,6 +38,8 @@ limitations under the License.
 
 namespace xllm {
 namespace {
+
+using Role = KVCacheTensorRole;
 
 constexpr size_t kPoolPages = 4;
 constexpr int64_t kBlockSize = 128;
@@ -118,6 +122,10 @@ class RecordingForwardingKVTensorAllocator final : public KVTensorAllocator {
   explicit RecordingForwardingKVTensorAllocator(
       std::shared_ptr<KVTensorAllocator> delegate)
       : delegate_(std::move(delegate)) {}
+
+  void begin_layer(int64_t layer_id) override {
+    delegate_->begin_layer(layer_id);
+  }
 
   torch::Tensor allocate(KVCacheTensorRole role,
                          const std::vector<int64_t>& shape,
@@ -333,25 +341,106 @@ TEST_F(VmmKVRegistryTest, ShortageDoesNotPartiallyMapAnotherModel) {
 }
 
 TEST_F(VmmKVRegistryTest, TensorAllocatorUsesItsInjectedRegistry) {
-  auto allocator =
-      create_vmm_kv_tensor_allocator(registry_, "model", /*num_layers=*/2);
-  const std::vector<int64_t> shape{static_cast<int64_t>(page_size_ / 2)};
-  const torch::Tensor first_key = allocator->allocate(
-      KVCacheTensorRole::KEY, shape, torch::kBFloat16, device_);
-  const torch::Tensor second_key = allocator->allocate(
-      KVCacheTensorRole::KEY, shape, torch::kBFloat16, device_);
-  const torch::Tensor first_value = allocator->allocate(
-      KVCacheTensorRole::VALUE, shape, torch::kBFloat16, device_);
-  const torch::Tensor second_value = allocator->allocate(
-      KVCacheTensorRole::VALUE, shape, torch::kBFloat16, device_);
+  const int64_t blocks = page_size_ / sizeof(uint16_t);
+  const std::vector<CacheAllocationRow> rows{
+      {BlockType::KV, Role::KEY, {0, 1}, {1}, torch::kBFloat16},
+      {BlockType::KV, Role::VALUE, {0, 1}, {1}, torch::kBFloat16}};
+  auto allocator = create_vmm_kv_tensor_allocator(
+      registry_, "model", {}, /*num_layers=*/2, rows, blocks);
+  const auto bind = [&](Role role) {
+    return allocator->allocate(role, {blocks, 1}, torch::kBFloat16, device_);
+  };
+
+  EXPECT_DEATH(bind(Role::KEY), "begin_layer");
+  allocator->begin_layer(1);
+  const auto second_key = bind(Role::KEY);
+  allocator->begin_layer(0);
+  const auto first_value = bind(Role::VALUE);
+  const auto first_key = bind(Role::KEY);
+  allocator->begin_layer(1);
+  const auto second_value = bind(Role::VALUE);
+  EXPECT_EQ(bind(Role::KEY).data_ptr(), second_key.data_ptr());
   EXPECT_NE(first_key.data_ptr(), second_key.data_ptr());
   EXPECT_NE(first_value.data_ptr(), second_value.data_ptr());
-  EXPECT_EQ(first_key.sizes().vec(), shape);
-  EXPECT_EQ(first_value.scalar_type(), torch::kBFloat16);
-  EXPECT_EQ(first_value.device(), device_);
-  EXPECT_EQ(registry_.num_layers("model"), 2);
-  EXPECT_TRUE(registry_.map("model", {0}));
-  EXPECT_EQ(PhysicalPagePool::get_instance().num_available(), 0);
+  ASSERT_TRUE(registry_.map("model", {0}));
+  auto& pool = PhysicalPagePool::get_instance();
+  EXPECT_EQ(pool.num_available(), 0);
+  SharedPhysicalPageMapping mapping;
+  mapping.init(device_, pool.get_all_pages(), page_size_);
+  fill_block_pattern(second_key, 0, 41);
+  fill_block_pattern(first_value, 0, 53);
+  const auto first = registry_.get_global_offsets_for_block("model", 0, 0);
+  const auto second = registry_.get_global_offsets_for_block("model", 1, 0);
+  ASSERT_TRUE(first);
+  ASSERT_TRUE(second);
+  expect_global_block_pattern(mapping, second->k_offset, second_key, 41);
+  expect_global_block_pattern(mapping, first->v_offset, first_value, 53);
+}
+
+TEST_F(VmmIndexedKVCacheRegistryTest, IsolatesNamespacesAndPartitions) {
+  const VmmKVPartition target{CacheNamespace::MAIN, 0};
+  const VmmKVPartition other{CacheNamespace::MAIN, 1};
+  const VmmKVPartition draft{CacheNamespace::SPEC_DRAFT, 0};
+  const int64_t blocks = page_size_ / sizeof(uint16_t);
+  const std::vector<CacheAllocationRow> rows{
+      {BlockType::KV, Role::KEY, {0}, {1}, torch::kBFloat16},
+      {BlockType::KV, Role::VALUE, {0}, {1}, torch::kBFloat16}};
+  const auto key = [&](VmmKVPartition partition) {
+    auto allocator = create_vmm_kv_tensor_allocator(
+        registry_, "model", partition, /*num_layers=*/1, rows, blocks);
+    allocator->begin_layer(0);
+    return allocator->allocate(
+        Role::KEY, {blocks, 1}, torch::kBFloat16, device_);
+  };
+  const auto draft_key = key(draft);
+  const auto target_key = key(target);
+  const auto other_key = key(other);
+  EXPECT_FALSE(registry_.map("model", {0}));
+  ASSERT_TRUE(registry_.map("model", {0}, target));
+  ASSERT_TRUE(registry_.can_prepare_mapping("model", {0}, draft));
+  ASSERT_TRUE(registry_.map("model", {0}, draft));
+  ASSERT_TRUE(registry_.map("model", {0}, other));
+  fill_block_pattern(target_key, 0, 11);
+  fill_block_pattern(draft_key, 0, 22);
+  fill_block_pattern(other_key, 0, 33);
+  expect_block_pattern(target_key, 0, 11);
+  expect_block_pattern(draft_key, 0, 22);
+  expect_block_pattern(other_key, 0, 33);
+  ASSERT_TRUE(registry_.unmap("model", {0}, target));
+  EXPECT_FALSE(registry_.get_global_offsets_for_block("model", 0, 0, target));
+  EXPECT_TRUE(registry_.get_global_offsets_for_block("model", 0, 0, draft));
+  expect_block_pattern(draft_key, 0, 22);
+  expect_block_pattern(other_key, 0, 33);
+  registry_.erase("model");
+  EXPECT_EQ(PhysicalPagePool::get_instance().num_available(), pool_pages());
+}
+
+TEST_F(VmmKVRegistryTest, TensorViewsReuseTheirPhysicalRow) {
+  const int64_t blocks = page_size_ / (2 * sizeof(uint16_t));
+  const std::vector<CacheAllocationRow> rows{
+      {BlockType::KV,
+       Role::KEY,
+       {0},
+       {2},
+       torch::kBFloat16,
+       1,
+       CachePacking::PLAIN,
+       {{Role::INDEX, 1, 1}}},
+      {BlockType::KV, Role::VALUE, {0}, {2}, torch::kBFloat16}};
+  auto allocator = create_vmm_kv_tensor_allocator(
+      registry_, "model", {}, /*num_layers=*/1, rows, blocks);
+  allocator->begin_layer(0);
+  const auto view =
+      allocator->allocate(Role::INDEX, {blocks, 1}, torch::kBFloat16, device_);
+  const auto key =
+      allocator->allocate(Role::KEY, {blocks, 2}, torch::kBFloat16, device_);
+  ASSERT_TRUE(registry_.map("model", {0}));
+  EXPECT_EQ(PhysicalPagePool::get_instance().num_available(), pool_pages() - 2);
+  EXPECT_EQ(view.stride(0), key.stride(0));
+  fill_block_pattern(key, 0, 77);
+  fill_block_pattern(view.select(0, 0), 0, 88);
+  expect_block_pattern(key.select(0, 0), 0, 77);
+  expect_block_pattern(key.select(0, 0), 1, 88);
 }
 
 TEST_F(VmmMLAKVCacheRegistryTest,
@@ -687,8 +776,23 @@ TEST_F(VmmIndexedKVCacheRegistryTest,
 
 TEST_F(VmmIndexedKVCacheRegistryTest, TensorAllocatorSkipsSharedIndexLayers) {
   const std::vector<bool> index_layer_owned{false, true, false, true};
+  const std::vector<CacheAllocationRow> rows{{BlockType::KV,
+                                              Role::KEY,
+                                              {0, 1, 2, 3},
+                                              {kBlockSize, 1, kLatentSize},
+                                              torch::kBFloat16},
+                                             {BlockType::KV,
+                                              Role::VALUE,
+                                              {0, 1, 2, 3},
+                                              {kBlockSize, 1, kRopeSize},
+                                              torch::kBFloat16},
+                                             {BlockType::KV,
+                                              Role::INDEX,
+                                              {1, 3},
+                                              {kBlockSize, 1, kIndexSize},
+                                              torch::kBFloat16}};
   auto allocator = create_vmm_kv_tensor_allocator(
-      registry_, "indexed", /*num_layers=*/4, index_layer_owned);
+      registry_, "indexed", {}, /*num_layers=*/4, rows, blocks_per_page());
   const std::vector<int64_t> key_shape{
       blocks_per_page(), kBlockSize, 1, kLatentSize};
   const std::vector<int64_t> value_shape{
@@ -696,7 +800,8 @@ TEST_F(VmmIndexedKVCacheRegistryTest, TensorAllocatorSkipsSharedIndexLayers) {
   const std::vector<int64_t> index_shape{
       blocks_per_page(), kBlockSize, 1, kIndexSize};
   std::vector<torch::Tensor> indices(4);
-  for (size_t layer = 0; layer < index_layer_owned.size(); ++layer) {
+  for (int64_t layer : {3, 0, 2, 1}) {
+    allocator->begin_layer(layer);
     allocator->allocate(
         KVCacheTensorRole::KEY, key_shape, torch::kBFloat16, device_);
     allocator->allocate(
@@ -706,6 +811,10 @@ TEST_F(VmmIndexedKVCacheRegistryTest, TensorAllocatorSkipsSharedIndexLayers) {
           KVCacheTensorRole::INDEX, index_shape, torch::kBFloat16, device_);
     }
   }
+  allocator->begin_layer(2);
+  EXPECT_DEATH(
+      allocator->allocate(Role::INDEX, index_shape, torch::kBFloat16, device_),
+      "does not own");
   ASSERT_TRUE(indices[1].defined());
   ASSERT_TRUE(indices[3].defined());
   EXPECT_NE(indices[1].data_ptr(), indices[3].data_ptr());
@@ -721,11 +830,17 @@ TEST_F(VmmIndexedKVCacheRegistryTest, TensorAllocatorSkipsSharedIndexLayers) {
 
 TEST_F(VmmIndexedKVCacheRegistryTest,
        DefaultIndexOwnershipMapsAllLayersAndRejectsTransfer) {
-  auto allocator =
-      create_vmm_kv_tensor_allocator(registry_, "indexed", /*num_layers=*/2);
+  const std::vector<int64_t> row_shape{kBlockSize, 1, kRopeSize};
+  const std::vector<CacheAllocationRow> rows{
+      {BlockType::KV, Role::KEY, {0, 1}, row_shape, torch::kBFloat16},
+      {BlockType::KV, Role::VALUE, {0, 1}, row_shape, torch::kBFloat16},
+      {BlockType::KV, Role::INDEX, {0, 1}, row_shape, torch::kBFloat16}};
+  auto allocator = create_vmm_kv_tensor_allocator(
+      registry_, "indexed", {}, /*num_layers=*/2, rows, blocks_per_page());
   const std::vector<int64_t> shape{blocks_per_page(), kBlockSize, 1, kRopeSize};
   std::vector<torch::Tensor> indices;
   for (size_t layer = 0; layer < 2; ++layer) {
+    allocator->begin_layer(layer);
     allocator->allocate(
         KVCacheTensorRole::KEY, shape, torch::kBFloat16, device_);
     allocator->allocate(
@@ -820,7 +935,11 @@ TEST_F(VmmIndexedKVCacheRegistryTest,
       .qk_rope_head_dim(kRopeSize)
       .index_n_heads(1)
       .index_head_dim(kIndexSize);
-  const KVCacheShape shape(capacity, model_args, /*world_size=*/1);
+  model_args.n_layers(3).index_topk(4).indexer_enabled_layers({1, 0, 1});
+  CacheLayoutOptions layout_options;
+  layout_options.block_size = kBlockSize;
+  const ModelCacheLayout layout(model_args, layout_options);
+  const KVCacheShape shape(capacity, layout);
   ASSERT_EQ(
       shape.key_cache_shape(),
       (std::vector<int64_t>{2 * blocks_per_group, kBlockSize, 1, kLatentSize}));
@@ -832,17 +951,13 @@ TEST_F(VmmIndexedKVCacheRegistryTest,
       (std::vector<int64_t>{2 * blocks_per_group, kBlockSize, 1, kIndexSize}));
 
   auto virtual_allocator = create_vmm_kv_tensor_allocator(
-      registry_, "indexed", /*num_layers=*/3, index_layer_owned);
+      registry_, "indexed", CacheNamespace::MAIN, layout, capacity.n_blocks());
   auto allocator = std::make_shared<RecordingForwardingKVTensorAllocator>(
       std::move(virtual_allocator));
-  KVCacheCreateOptions options;
+  KVCacheCreateOptions options(layout);
   options.device(device_)
-      .dtype(torch::kBFloat16)
-      .num_layers(3)
       .model_id("indexed")
       .enable_vmm_kvcache(true)
-      .enable_indexer_cache(true)
-      .indexer_cache_enabled_layers(index_layer_owned)
       .tensor_allocator(allocator);
 
   std::vector<KVCache> caches;
@@ -1072,12 +1187,17 @@ TEST_F(VmmIndexedKVCacheRegistryTest,
 
 TEST_F(VmmIndexedKVCacheRegistryTest,
        TensorAllocatorSkipsLinearAttentionLayers) {
-  const std::vector<bool> kv_layer_owned{false, true, false, true};
-  auto allocator = create_vmm_kv_tensor_allocator(registry_,
-                                                  "hybrid",
-                                                  /*num_layers=*/4,
-                                                  /*index_layer_owned=*/{},
-                                                  kv_layer_owned);
+  const std::vector<CacheAllocationRow> rows{
+      {BlockType::KV, Role::KEY, {1, 3}, {1}, torch::kBFloat16},
+      {BlockType::KV, Role::VALUE, {1, 3}, {1}, torch::kBFloat16},
+      {BlockType::KV, Role::INDEX, {1, 3}, {1}, torch::kBFloat16}};
+  auto allocator =
+      create_vmm_kv_tensor_allocator(registry_,
+                                     "hybrid",
+                                     {},
+                                     /*num_layers=*/4,
+                                     rows,
+                                     page_size_ / sizeof(uint16_t));
   const std::vector<int64_t> shape{
       static_cast<int64_t>(page_size_ / sizeof(uint16_t)), 1};
   std::vector<torch::Tensor> keys;
@@ -1086,7 +1206,8 @@ TEST_F(VmmIndexedKVCacheRegistryTest,
   keys.reserve(2);
   values.reserve(2);
   indices.reserve(2);
-  for (size_t index = 0; index < 2; ++index) {
+  for (int64_t layer : {1, 3}) {
+    allocator->begin_layer(layer);
     keys.emplace_back(allocator->allocate(
         KVCacheTensorRole::KEY, shape, torch::kBFloat16, device_));
     values.emplace_back(allocator->allocate(
@@ -1119,18 +1240,27 @@ TEST_F(VmmIndexedKVCacheRegistryTest,
 
 TEST_F(VmmIndexedKVCacheRegistryTest,
        TensorAllocatorRestrictsIndexToFullAttentionLayers) {
-  const std::vector<bool> kv_layer_owned{false, true, false, true};
-  const std::vector<bool> index_layer_owned{true, true, true, false};
-  auto allocator = create_vmm_kv_tensor_allocator(
-      registry_, "hybrid", /*num_layers=*/4, index_layer_owned, kv_layer_owned);
+  const std::vector<CacheAllocationRow> rows{
+      {BlockType::KV, Role::KEY, {1, 3}, {1}, torch::kBFloat16},
+      {BlockType::KV, Role::VALUE, {1, 3}, {1}, torch::kBFloat16},
+      {BlockType::KV, Role::INDEX, {1}, {1}, torch::kBFloat16}};
+  auto allocator =
+      create_vmm_kv_tensor_allocator(registry_,
+                                     "hybrid",
+                                     {},
+                                     /*num_layers=*/4,
+                                     rows,
+                                     page_size_ / sizeof(uint16_t));
   const std::vector<int64_t> shape{
       static_cast<int64_t>(page_size_ / sizeof(uint16_t)), 1};
-  for (size_t index = 0; index < 2; ++index) {
+  for (int64_t layer : {1, 3}) {
+    allocator->begin_layer(layer);
     allocator->allocate(
         KVCacheTensorRole::KEY, shape, torch::kBFloat16, device_);
     allocator->allocate(
         KVCacheTensorRole::VALUE, shape, torch::kBFloat16, device_);
   }
+  allocator->begin_layer(1);
   auto indices = allocator->allocate(
       KVCacheTensorRole::INDEX, shape, torch::kBFloat16, device_);
   ASSERT_TRUE(registry_.map("hybrid", {0}));

@@ -327,8 +327,6 @@ void WorkerImpl::allocate_kv_cache_storage(const KVCacheAllocation& allocation,
   CHECK(model_ != nullptr) << "Model is not initialized.";
   CHECK(kv_caches_.empty()) << "KV caches are already initialized.";
 
-  const ModelArgs& args = context_.get_model_args();
-  const int64_t num_layers = args.n_layers();
   const auto& kv_cache_shape = allocation.shape;
   cache_layout_ = allocation.layout;
   KVCacheCreateOptions create_options(*cache_layout_);
@@ -358,9 +356,9 @@ void WorkerImpl::allocate_kv_cache_storage(const KVCacheAllocation& allocation,
     tensor_allocator = create_vmm_kv_tensor_allocator(
         WorkerMemoryResources::get_instance().kv_cache_memory(),
         options_.model_id(),
-        num_layers,
-        create_options.indexer_cache_enabled_layers(),
-        cache_layout_->full_layer_mask());
+        options_.cache_namespace(),
+        *cache_layout_,
+        kv_cache_shape.key_cache_shape().at(0));
   }
   create_options.enable_vmm_kvcache(enable_vmm)
       .tensor_allocator(std::move(tensor_allocator));

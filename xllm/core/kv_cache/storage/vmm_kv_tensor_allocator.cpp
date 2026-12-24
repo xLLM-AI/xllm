@@ -17,9 +17,12 @@ limitations under the License.
 
 #include <glog/logging.h>
 
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
+#include "core/kv_cache/layout/model_cache_layout.h"
+#include "core/kv_cache/layout/vmm_kv_layout.h"
 #include "core/kv_cache/storage/vmm_kv_registry.h"
 
 namespace xllm {
@@ -28,99 +31,102 @@ namespace {
 class VmmKVTensorAllocator final : public KVTensorAllocator {
  public:
   VmmKVTensorAllocator(VmmKVRegistry& registry,
-                       std::string model_id,
+                       const std::string& model_id,
+                       VmmKVPartition partition,
                        int64_t num_layers,
-                       std::vector<bool> index_layer_owned,
-                       std::vector<bool> kv_layer_owned)
-      : registry_(registry),
-        model_id_(std::move(model_id)),
-        num_layers_(num_layers),
-        index_layer_owned_(std::move(index_layer_owned)),
-        kv_layer_owned_(std::move(kv_layer_owned)) {
-    CHECK(!model_id_.empty());
-    CHECK_GT(num_layers_, 0);
-    CHECK(index_layer_owned_.empty() ||
-          index_layer_owned_.size() == static_cast<size_t>(num_layers_))
-        << "INDEX cache ownership mask must match num_layers";
-    CHECK(kv_layer_owned_.empty() ||
-          kv_layer_owned_.size() == static_cast<size_t>(num_layers_))
-        << "KV cache ownership mask must match num_layers";
-    if (!kv_layer_owned_.empty()) {
-      if (index_layer_owned_.empty()) {
-        index_layer_owned_ = kv_layer_owned_;
-      } else {
-        for (size_t layer = 0; layer < kv_layer_owned_.size(); ++layer) {
-          index_layer_owned_[layer] =
-              index_layer_owned_[layer] && kv_layer_owned_[layer];
-        }
+                       const std::vector<CacheAllocationRow>& rows,
+                       int64_t num_blocks)
+      : num_layers_(num_layers) {
+    for (const auto& row : rows) {
+      if (row.layers().empty() ||
+          VmmKVLayout::placement(row.role()) == CachePlacement::RESIDENT) {
+        continue;
       }
+      std::vector<bool> owned(num_layers, false);
+      for (int32_t layer : row.layers()) {
+        owned.at(layer) = true;
+      }
+      auto tensors = registry.create_tensors(model_id,
+                                             partition,
+                                             row.role(),
+                                             row.bind(num_blocks),
+                                             row.dtype(),
+                                             num_layers,
+                                             owned);
+      // Views share their physical row and never reserve a second region.
+      for (const auto& view : row.views()) {
+        std::vector<torch::Tensor> aliases(num_layers);
+        for (int32_t layer : row.layers()) {
+          aliases[layer] = tensors[layer].narrow(-1, view.offset, view.width);
+        }
+        bind(view.role, std::move(aliases));
+      }
+      bind(row.role(), std::move(tensors));
     }
+  }
+
+  void begin_layer(int64_t layer_id) override {
+    CHECK_GE(layer_id, 0);
+    CHECK_LT(layer_id, num_layers_);
+    layer_id_ = layer_id;
   }
 
   torch::Tensor allocate(KVCacheTensorRole role,
                          const std::vector<int64_t>& shape,
                          torch::ScalarType dtype,
                          const torch::Device& device) override {
-    CHECK(role == KVCacheTensorRole::KEY || role == KVCacheTensorRole::VALUE ||
-          role == KVCacheTensorRole::INDEX)
-        << "Virtual memory KV cache supports only KEY, VALUE and INDEX tensors";
-    auto& tensors = role == KVCacheTensorRole::KEY     ? k_tensors_
-                    : role == KVCacheTensorRole::VALUE ? v_tensors_
-                                                       : index_tensors_;
-    size_t& layer_id = role == KVCacheTensorRole::KEY     ? next_k_layer_
-                       : role == KVCacheTensorRole::VALUE ? next_v_layer_
-                                                          : next_index_layer_;
-    if (tensors.empty()) {
-      if (role == KVCacheTensorRole::KEY) {
-        tensors = registry_.create_k_tensors(
-            model_id_, shape, dtype, num_layers_, kv_layer_owned_);
-      } else if (role == KVCacheTensorRole::VALUE) {
-        tensors = registry_.create_v_tensors(
-            model_id_, shape, dtype, num_layers_, kv_layer_owned_);
-      } else {
-        tensors = registry_.create_index_tensors(
-            model_id_, shape, dtype, num_layers_, index_layer_owned_);
-      }
-    }
-    while (layer_id < tensors.size() && !tensors[layer_id].defined()) {
-      ++layer_id;
-    }
-    CHECK_LT(layer_id, tensors.size())
-        << "Virtual memory KV cache allocator cannot be reused across models.";
-    torch::Tensor tensor = tensors[layer_id++];
+    CHECK_GE(layer_id_, 0)
+        << "Call begin_layer before allocating virtual cache tensors";
+    const auto it = tensors_.find(role);
+    CHECK(it != tensors_.end() && it->second[layer_id_].defined())
+        << "Layer " << layer_id_ << " does not own virtual cache tensor "
+        << role.to_string();
+    const auto& tensor = it->second[layer_id_];
     CHECK_EQ(tensor.device(), device);
     CHECK_EQ(tensor.scalar_type(), dtype);
-    CHECK(tensor.sizes().vec() == shape);
+    CHECK(tensor.sizes().equals(shape));
     return tensor;
   }
 
  private:
-  VmmKVRegistry& registry_;
-  std::string model_id_;
+  void bind(KVCacheTensorRole role, std::vector<torch::Tensor> tensors) {
+    const bool inserted = tensors_.emplace(role, std::move(tensors)).second;
+    CHECK(inserted) << "Duplicate virtual cache tensor " << role.to_string();
+  }
+
   int64_t num_layers_;
-  std::vector<bool> index_layer_owned_;
-  std::vector<bool> kv_layer_owned_;
-  size_t next_k_layer_ = 0;
-  size_t next_v_layer_ = 0;
-  size_t next_index_layer_ = 0;
-  std::vector<torch::Tensor> k_tensors_;
-  std::vector<torch::Tensor> v_tensors_;
-  std::vector<torch::Tensor> index_tensors_;
+  int64_t layer_id_ = -1;
+  std::unordered_map<KVCacheTensorRole::Value, std::vector<torch::Tensor>>
+      tensors_;
 };
 
 }  // namespace
 
 std::shared_ptr<KVTensorAllocator> create_vmm_kv_tensor_allocator(
     VmmKVRegistry& registry,
-    std::string model_id,
+    const std::string& model_id,
+    CacheNamespace cache_namespace,
+    const ModelCacheLayout& layout,
+    int64_t num_blocks) {
+  const auto& partition = layout.paged_partition();
+  return create_vmm_kv_tensor_allocator(
+      registry,
+      model_id,
+      {cache_namespace, partition ? partition->id().ordinal : 0},
+      layout.num_layers(),
+      layout.allocation_rows(),
+      num_blocks);
+}
+
+std::shared_ptr<KVTensorAllocator> create_vmm_kv_tensor_allocator(
+    VmmKVRegistry& registry,
+    const std::string& model_id,
+    VmmKVPartition partition,
     int64_t num_layers,
-    std::vector<bool> index_layer_owned,
-    std::vector<bool> kv_layer_owned) {
-  return std::make_shared<VmmKVTensorAllocator>(registry,
-                                                std::move(model_id),
-                                                num_layers,
-                                                std::move(index_layer_owned),
-                                                std::move(kv_layer_owned));
+    const std::vector<CacheAllocationRow>& rows,
+    int64_t num_blocks) {
+  return std::make_shared<VmmKVTensorAllocator>(
+      registry, model_id, partition, num_layers, rows, num_blocks);
 }
 
 }  // namespace xllm
