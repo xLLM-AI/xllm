@@ -120,6 +120,32 @@ def _attention(
     return attn.to_out[0](image_out), attn.to_add_out(text_out)
 
 
+def joint_block(
+    block: torch.nn.Module,
+    image: torch.Tensor,
+    text: torch.Tensor,
+    img: _Modulation,
+    ctx: _Modulation,
+    rotary: tuple[torch.Tensor, torch.Tensor],
+) -> tuple[torch.Tensor, torch.Tensor]:
+    image_norm = block.norm1.norm(image) * img[1] + img[0]
+    text_norm = block.norm1_context.norm(text) * ctx[1] + ctx[0]
+    image_out, text_out = _attention(block.attn, image_norm, text_norm, rotary)
+    image = _feed_forward(image, image_out, img, block.norm2, block.ff)
+    text = _feed_forward(text, text_out, ctx, block.norm2_context, block.ff_context)
+    return image, text
+
+
+def single_block(
+    block: torch.nn.Module, states: torch.Tensor, modulation: _Modulation, rotary: tuple[torch.Tensor, torch.Tensor]
+) -> torch.Tensor:
+    shift, scale, gate = modulation
+    normalized = block.norm.norm(states) * scale + shift
+    mlp = block.act_mlp(block.proj_mlp(normalized))
+    attended = _attention(block.attn, normalized, None, rotary)
+    return states + gate * block.proj_out(torch.cat((attended, mlp), dim=-1))
+
+
 class FluxTransformer(FluxTransformer2DModel):
     def prepare_condition(
         self, prompt: torch.Tensor, text_ids: torch.Tensor, image_ids: torch.Tensor
@@ -148,24 +174,30 @@ class FluxTransformer(FluxTransformer2DModel):
                     embedding, tuple((image[i], text[i]) for image, text in joint), tuple(layer[i] for layer in single)
                 )
 
-    def forward(self, latents: torch.Tensor, condition: _FluxCondition, step: _StepCondition) -> torch.Tensor:
+    def forward(
+        self,
+        latents: torch.Tensor,
+        condition: _FluxCondition,
+        step: _StepCondition,
+        cache_stack: torch.nn.Module | None = None,
+    ) -> torch.Tensor:
         image = self.x_embedder(latents)
+        if cache_stack is None:
+            image = self._run_blocks(image, condition, step)
+        else:
+            image = cache_stack(image, condition.text, rotary=condition.rotary, step=step)
+        return self.proj_out(self.norm_out(image, step.embedding))
+
+    def _run_blocks(self, image: torch.Tensor, condition: _FluxCondition, step: _StepCondition) -> torch.Tensor:
         text = condition.text
         for block, (img, ctx) in zip(self.transformer_blocks, step.joint, strict=True):
-            image_norm = block.norm1.norm(image) * img[1] + img[0]
-            text_norm = block.norm1_context.norm(text) * ctx[1] + ctx[0]
-            image_out, text_out = _attention(block.attn, image_norm, text_norm, condition.rotary)
-            image = _feed_forward(image, image_out, img, block.norm2, block.ff)
-            text = _feed_forward(text, text_out, ctx, block.norm2_context, block.ff_context)
+            image, text = joint_block(block, image, text, img, ctx, condition.rotary)
 
         # Single-stream blocks keep the prefix until the final projection.
         states = torch.cat((text, image), dim=1)
-        for block, (shift, scale, gate) in zip(self.single_transformer_blocks, step.single, strict=True):
-            normalized = block.norm.norm(states) * scale + shift
-            mlp = block.act_mlp(block.proj_mlp(normalized))
-            attended = _attention(block.attn, normalized, None, condition.rotary)
-            states = states + gate * block.proj_out(torch.cat((attended, mlp), dim=-1))
-        return self.proj_out(self.norm_out(states[:, text.size(1) :], step.embedding))
+        for block, modulation in zip(self.single_transformer_blocks, step.single, strict=True):
+            states = single_block(block, states, modulation, condition.rotary)
+        return states[:, text.size(1) :]
 
 
 @torch.no_grad()

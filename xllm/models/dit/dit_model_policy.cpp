@@ -220,6 +220,16 @@ void validate_minimax_h3(const DiTModelContext& context) {
       << "Python MiniMax-H3 requires the configured TP, SP and VAE groups";
 }
 
+int64_t flux_cache_blocks(const Options& options) {
+  JsonReader reader;
+  CHECK(reader.parse(options.model_path() + "/transformer/config.json"));
+  const int32_t joint = reader.value_or<int32_t>("num_layers", 19);
+  const int32_t single = reader.value_or<int32_t>("num_single_layers", 38);
+  CHECK_GE(joint, 0);
+  CHECK_GE(single, 0);
+  return static_cast<int64_t>(joint) + single;
+}
+
 void validate_flux(const DiTModelContext& context) {
   const DiTConfig& config = DiTConfig::get_instance();
   CHECK(!config.dit_laser_attention_enabled())
@@ -576,12 +586,19 @@ const std::unordered_map<std::string, DiTModelPolicy>& policy_table() {
         .validate_request =
             validate_qwen_image_edit_request</*AllowMultipleImages=*/true>}},
       {"FluxPipeline",
-       {.validate = validate_flux, .validate_request = validate_flux_request}},
+       {.cache_dit = true,
+        .image_cache_blocks = flux_cache_blocks,
+        .validate = validate_flux,
+        .validate_request = validate_flux_request}},
       {"FluxFillPipeline",
-       {.validate = validate_flux,
+       {.cache_dit = true,
+        .image_cache_blocks = flux_cache_blocks,
+        .validate = validate_flux,
         .validate_request = validate_flux_fill_request}},
       {"FluxControlPipeline",
-       {.validate = validate_flux,
+       {.cache_dit = true,
+        .image_cache_blocks = flux_cache_blocks,
+        .validate = validate_flux,
         .validate_request = validate_flux_control_request}},
       {"MiniMaxH3ModularPipeline",
        {.cache_dit = true,
@@ -642,6 +659,24 @@ std::string resolve_dit_model_type(const std::string& checkpoint_model_type,
              : model_id;
 }
 
+const char* DiTRequestPolicy::validate(const DiTRequestParams& params) const {
+  const auto& generation = params.generation_params;
+  if (params.request_kind == DiTRequestKind::kImage &&
+      generation.enable_cache_dit) {
+    if (image_cache_blocks_ == 0) {
+      return "Image Cache-DiT requires a supported service with "
+             "--enable_cache_dit=true";
+    }
+    const auto& cache = generation.cache_dit_params;
+    if (static_cast<int64_t>(cache.fn_compute_blocks) +
+            cache.bn_compute_blocks >
+        image_cache_blocks_) {
+      return "Cache-DiT Fn + Bn exceeds the transformer block count";
+    }
+  }
+  return validator ? validator(params) : nullptr;
+}
+
 DiTRequestPolicy resolve_dit_request_policy(const Options& options,
                                             const std::string& model_impl) {
   const DiTModelPolicy* policy = nullptr;
@@ -659,6 +694,9 @@ DiTRequestPolicy resolve_dit_request_policy(const Options& options,
   // Every Python DiT pipeline serves one request at a time.
   DiTRequestPolicy request{.validator = policy->validate_request,
                            .required_batch_size = 1};
+  if (config.enable_cache_dit() && policy->image_cache_blocks) {
+    request.image_cache_blocks_ = policy->image_cache_blocks(options);
+  }
   if (policy->minimax_h3) {
     const std::string& task = config.dit_h3_task_type();
     request.encoder_tp = minimax_h3_encoder_tp(options);

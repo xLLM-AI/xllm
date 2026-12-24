@@ -258,7 +258,7 @@ Current support covers ordinary non-PD text inference with prefix caching enable
 | Parameter | Type | Default | Description |
 |:----------|:-----|:--------|:------------|
 | `max_requests_per_batch` | `int32` | `1` | Maximum number of requests per batch. |
-| `enable_cache_dit` | `bool` | `false` | Enable optional Cache-DiT for Python eager MiniMax-H3 T2VA, MiniMax-H3 Ref2VA on supported 4- or 8-NPU Ascend 910B2 or 4-, 8-, or 16-NPU Ascend A3 layouts, and Wan2.1 / Wan2.2 I2V. Requires resident weights. |
+| `enable_cache_dit` | `bool` | `false` | Enable optional Cache-DiT for Python eager FLUX.1-dev, FLUX.1 Fill, FLUX.1 Canny, MiniMax-H3 T2VA, MiniMax-H3 Ref2VA on supported 4- or 8-NPU Ascend 910B2 or 4-, 8-, or 16-NPU Ascend A3 layouts, and Wan2.1 / Wan2.2 I2V. Requires resident weights. |
 | `cache_dit_config` | `string` | `""` | JSON file containing Cache-DiT parameter overrides. Request fields override these values. |
 | `dit_sp_communication_overlap` | `bool` | `true` | Whether to overlap communication and computation for sequence parallelism. |
 | `dit_debug_print` | `bool` | `false` | Whether to print debug information for DiT models. |

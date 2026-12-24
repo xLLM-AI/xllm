@@ -12,7 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from copy import copy
 from typing import Any, ClassVar
 
@@ -29,6 +30,7 @@ from diffusers.pipelines.flux.pipeline_flux import calculate_shift
 from PIL import Image
 from transformers import CLIPTextConfig, CLIPTextModel, CLIPTokenizer, T5Config, T5EncoderModel, T5TokenizerFast
 
+from scripts.logger import logger
 from xllm.python.dit import ComponentLoad
 from xllm.python.dit.models.transformers.flux import load_transformer
 from xllm.python.dit.parallel import StateDictShard, load_component_weights
@@ -80,6 +82,47 @@ class FluxT2IPipeline:
         self._device = torch.device(device)
         self._is_driver = is_driver
         self._components: dict[str, Any] = {}
+        self._cache_reduce_mean: Callable[[torch.Tensor], torch.Tensor] | None = None
+        self._cache_runtime = None
+        self._cache_stack = None
+
+    def set_cache_reduce_mean(self, callback: Callable[[torch.Tensor], torch.Tensor]) -> None:
+        self._cache_reduce_mean = callback
+
+    def _disable_cache(self) -> None:
+        runtime = self._cache_runtime
+        self._cache_runtime = None
+        self._cache_stack = None
+        if runtime is not None:
+            runtime.disable()
+
+    @contextmanager
+    def _cache_request(self, generation: Mapping[str, Any], steps: int) -> Iterator[torch.nn.Module | None]:
+        if not generation["enable_cache_dit"]:
+            self._disable_cache()
+            yield None
+            return
+
+        from xllm.python.dit.cache_dit.adapters.flux import FluxCacheStack
+        from xllm.python.dit.cache_dit.runtime import CacheDiTRuntime
+
+        if self._cache_runtime is None:
+            if self._cache_reduce_mean is None:
+                raise RuntimeError("Cache-DiT requires the xLLM statistics callback")
+            self._cache_stack = FluxCacheStack(self._components["transformer"])
+            self._cache_runtime = CacheDiTRuntime(
+                self._cache_reduce_mean, rank=0, parallel_size=1, forward_pattern="Pattern_1"
+            )
+        try:
+            self._cache_runtime.begin_request(self._cache_stack, generation["cache_dit_params"], steps)
+            yield self._cache_stack
+            self._cache_runtime.end_request()
+        except BaseException:
+            try:
+                self._disable_cache()
+            except Exception:
+                logger.exception("Failed to detach FLUX Cache-DiT after a request error")
+            raise
 
     def checkpoint_components(self) -> tuple[ComponentLoad, ...]:
         return (
@@ -94,6 +137,7 @@ class FluxT2IPipeline:
 
     def load_component(self, name: str, path: str, shards: Sequence[StateDictShard]) -> None:
         if name == "transformer":
+            self._disable_cache()
             component = load_transformer(path, shards, self._device, self.in_channels)
         elif name == "text_encoder":
             config = CLIPTextConfig.from_pretrained(path, local_files_only=True)
@@ -199,10 +243,11 @@ class FluxT2IPipeline:
         condition = pipeline.transformer.prepare_condition(prompt_embed, text_ids, latent_ids)
         guidance = torch.full([1], generation["guidance_scale"], device=self._device, dtype=transformer_dtype)
         conditions = pipeline.transformer.step_conditions(scheduler.timesteps, pooled_embed, guidance)
-        for timestep, step in zip(scheduler.timesteps, conditions, strict=True):
-            model_input = latents if extra is None else torch.cat((latents, extra), dim=-1)
-            noise = pipeline.transformer(model_input, condition, step)
-            latents = scheduler.step(noise, timestep, latents, return_dict=False)[0]
+        with self._cache_request(generation, len(scheduler.timesteps)) as cache_stack:
+            for timestep, step in zip(scheduler.timesteps, conditions, strict=True):
+                model_input = latents if extra is None else torch.cat((latents, extra), dim=-1)
+                noise = pipeline.transformer(model_input, condition, step, cache_stack)
+                latents = scheduler.step(noise, timestep, latents, return_dict=False)[0]
 
         if not self._is_driver:
             return [], []

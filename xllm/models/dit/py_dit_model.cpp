@@ -332,6 +332,10 @@ PyDiTModel::PyDiTModel(const DiTModelContext& context)
         }));
   }
 #endif
+  if (config.enable_cache_dit() && policy.image_cache_blocks) {
+    py::module_::import("xllm.python.dit.cache_dit.runtime")
+        .attr("load_cache_dit")();
+  }
   if (policy.cache_dit) {
     pipeline_.attr("set_cache_reduce_mean")(
         py::cpp_function([tp, sp](torch::Tensor stats) {
