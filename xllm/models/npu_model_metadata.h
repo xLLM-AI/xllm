@@ -46,6 +46,7 @@ REGISTER_MODEL_BACKEND(FluxPipeline, "dit");
 REGISTER_MODEL_BACKEND(FluxFillPipeline, "dit");
 REGISTER_MODEL_BACKEND(FluxControlPipeline, "dit");
 REGISTER_MODEL_BACKEND(Flux2Pipeline, "dit");
+REGISTER_MODEL_BACKEND(Flux2KleinPipeline, "dit");
 REGISTER_MODEL_BACKEND(MiniMaxH3ModularPipeline, "dit");
 REGISTER_MODEL_BACKEND(QwenImageEditPipeline, "dit");
 REGISTER_MODEL_BACKEND(QwenImageEditPlusPipeline, "dit");

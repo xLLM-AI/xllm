@@ -8,10 +8,51 @@ sidebar:
 ## Prepare the checkpoint
 
 Install xLLM using the [Ascend NPU guide](/en/hardware/ascend_npu/).
+
+## FLUX.2 Klein
+
+Use the distilled [4B](https://huggingface.co/black-forest-labs/FLUX.2-klein-4B) or [9B](https://huggingface.co/black-forest-labs/FLUX.2-klein-9B) checkpoint.
+Set `MODEL_PATH` to the selected directory. The service encodes a single
+`input.prompt` with the checkpoint's Qwen3 model. Each tensor-parallel rank
+loads its own encoder. The example uses one Ascend NPU.
+`max_sequence_length` controls truncation and padding (1 to 512, default 512).
+
+Set `num_inference_steps` to 4 explicitly. The service defaults to 28.
+Distilled Klein ignores `guidance_scale`. The backend supports text-to-image
+with dimensions divisible by 16. Base checkpoints, reference images,
+negative prompts and external prompt embeddings are unsupported.
+
+```bash
+export MODEL_PATH=/path/to/FLUX.2-klein-4B
+export ASCEND_RT_VISIBLE_DEVICES=0
+export OMP_NUM_THREADS=8 TASK_QUEUE_ENABLE=2
+export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+xllm serve \
+  --model="$MODEL_PATH" --model_id=klein --backend=dit --model_impl=python \
+  --nnodes=1 --tp_size=1 --max_requests_per_batch=1 \
+  --enable_graph=false --enable_rolling_load=false --enable_cache_dit=false \
+  --master_node_addr=127.0.0.1:19885 --host=127.0.0.1 --port=8000
+```
+
+```bash
+curl -fsS http://127.0.0.1:8000/v1/image/generation \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "model": "klein",
+    "input": {"prompt": "a blue ceramic teapot with gold trim"},
+    "parameters": {
+      "size": "512*512", "num_inference_steps": 4,
+      "guidance_scale": 1, "seed": 42, "output_type": "base64"
+    }
+  }' | python3 -c 'import base64,json,sys
+data = json.load(sys.stdin)["output"]["results"][0]["image"]
+open("klein.png", "wb").write(base64.b64decode(data))'
+```
+
+## FLUX.2-dev
+
 Download [FLUX.2-dev](https://www.modelscope.cn/models/black-forest-labs/FLUX.2-dev/)
 and keep the original tokenizer template.
-
-## Generate an image with the Python DiT backend
 
 The DiT service runs the transformer, scheduler and VAE. It reads Mistral
 hidden states from `input.prompt_embed`. Changing the text alone does not
