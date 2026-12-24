@@ -1,0 +1,83 @@
+Running main() from ./googletest/src/gtest_main.cc
+[==========] Running 25 tests from 9 test suites.
+[----------] Global test environment set-up.
+[----------] 3 tests from DiffusionAccelerationConfigTest
+[ RUN      ] DiffusionAccelerationConfigTest.DefaultsAndValidation
+[       OK ] DiffusionAccelerationConfigTest.DefaultsAndValidation (0 ms)
+[ RUN      ] DiffusionAccelerationConfigTest.RequestValidationRejectsBadInputs
+[       OK ] DiffusionAccelerationConfigTest.RequestValidationRejectsBadInputs (0 ms)
+[ RUN      ] DiffusionAccelerationConfigTest.DisabledRequestAcceptsEmptyTimes
+[       OK ] DiffusionAccelerationConfigTest.DisabledRequestAcceptsEmptyTimes (0 ms)
+[----------] 3 tests from DiffusionAccelerationConfigTest (0 ms total)
+
+[----------] 4 tests from DiffusionAccelerationBehaviorTest
+[ RUN      ] DiffusionAccelerationBehaviorTest.DisabledPathRunsNativeLoopOnly
+[       OK ] DiffusionAccelerationBehaviorTest.DisabledPathRunsNativeLoopOnly (10 ms)
+[ RUN      ] DiffusionAccelerationBehaviorTest.TriggerSequenceWithMaxReuse
+[       OK ] DiffusionAccelerationBehaviorTest.TriggerSequenceWithMaxReuse (4 ms)
+[ RUN      ] DiffusionAccelerationBehaviorTest.ZeroVelocityReusesWithZeroGate
+[       OK ] DiffusionAccelerationBehaviorTest.ZeroVelocityReusesWithZeroGate (1 ms)
+[ RUN      ] DiffusionAccelerationBehaviorTest.SpectralChangeTriggersRefresh
+[       OK ] DiffusionAccelerationBehaviorTest.SpectralChangeTriggersRefresh (1 ms)
+[----------] 4 tests from DiffusionAccelerationBehaviorTest (19 ms total)
+
+[----------] 2 tests from DiffusionAccelerationEstimatorTest
+[ RUN      ] DiffusionAccelerationEstimatorTest.DampedSecantUsesPerDirectionTimes
+[       OK ] DiffusionAccelerationEstimatorTest.DampedSecantUsesPerDirectionTimes (1 ms)
+[ RUN      ] DiffusionAccelerationEstimatorTest.SgveExactOnLinearVelocityWhenTauTwo
+[       OK ] DiffusionAccelerationEstimatorTest.SgveExactOnLinearVelocityWhenTauTwo (1 ms)
+[----------] 2 tests from DiffusionAccelerationEstimatorTest (3 ms total)
+
+[----------] 2 tests from DiffusionAccelerationRaicTest
+[ RUN      ] DiffusionAccelerationRaicTest.CorrectsGeneratedRowsOnly
+[       OK ] DiffusionAccelerationRaicTest.CorrectsGeneratedRowsOnly (1 ms)
+[ RUN      ] DiffusionAccelerationRaicTest.NoCorrectionWithoutPrecedingReuse
+[       OK ] DiffusionAccelerationRaicTest.NoCorrectionWithoutPrecedingReuse (1 ms)
+[----------] 2 tests from DiffusionAccelerationRaicTest (3 ms total)
+
+[----------] 6 tests from DiffusionAccelerationRobustnessTest
+[ RUN      ] DiffusionAccelerationRobustnessTest.InvalidVelocityIsSanitized
+[       OK ] DiffusionAccelerationRobustnessTest.InvalidVelocityIsSanitized (1 ms)
+[ RUN      ] DiffusionAccelerationRobustnessTest.InvalidStateIsSanitizedAndRecovers
+[       OK ] DiffusionAccelerationRobustnessTest.InvalidStateIsSanitizedAndRecovers (2 ms)
+[ RUN      ] DiffusionAccelerationRobustnessTest.ZeroTimeDeltaFallsBackToRefresh
+[       OK ] DiffusionAccelerationRobustnessTest.ZeroTimeDeltaFallsBackToRefresh (1 ms)
+[ RUN      ] DiffusionAccelerationRobustnessTest.ExcessiveExtrapolationRatioFallsBackToRefresh
+[       OK ] DiffusionAccelerationRobustnessTest.ExcessiveExtrapolationRatioFallsBackToRefresh (1 ms)
+[ RUN      ] DiffusionAccelerationRobustnessTest.OverflowingEstimateTriggersRefresh
+[       OK ] DiffusionAccelerationRobustnessTest.OverflowingEstimateTriggersRefresh (1 ms)
+[ RUN      ] DiffusionAccelerationRobustnessTest.ExtremeStateForcesRefreshFallback
+[       OK ] DiffusionAccelerationRobustnessTest.ExtremeStateForcesRefreshFallback (1 ms)
+[----------] 6 tests from DiffusionAccelerationRobustnessTest (9 ms total)
+
+[----------] 1 test from DiffusionAccelerationGatingTest
+[ RUN      ] DiffusionAccelerationGatingTest.ConditionRowsNeverAffectGateOrState
+[       OK ] DiffusionAccelerationGatingTest.ConditionRowsNeverAffectGateOrState (1 ms)
+[----------] 1 test from DiffusionAccelerationGatingTest (1 ms total)
+
+[----------] 1 test from DiffusionAccelerationParallelTest
+[ RUN      ] DiffusionAccelerationParallelTest.AnyRefreshForcesGlobalFallback
+[       OK ] DiffusionAccelerationParallelTest.AnyRefreshForcesGlobalFallback (1 ms)
+[----------] 1 test from DiffusionAccelerationParallelTest (1 ms total)
+
+[----------] 5 tests from DiffusionAccelerationLifecycleTest
+[ RUN      ] DiffusionAccelerationLifecycleTest.RequestsAreIsolatedAndResetReleases
+[       OK ] DiffusionAccelerationLifecycleTest.RequestsAreIsolatedAndResetReleases (3 ms)
+[ RUN      ] DiffusionAccelerationLifecycleTest.StageOrderingRejectsOutOfOrderCalls
+[       OK ] DiffusionAccelerationLifecycleTest.StageOrderingRejectsOutOfOrderCalls (0 ms)
+[ RUN      ] DiffusionAccelerationLifecycleTest.VerifyDetectsUnappliedCorrection
+[       OK ] DiffusionAccelerationLifecycleTest.VerifyDetectsUnappliedCorrection (1 ms)
+[ RUN      ] DiffusionAccelerationLifecycleTest.StepLogJsonAndFileOutput
+[       OK ] DiffusionAccelerationLifecycleTest.StepLogJsonAndFileOutput (2 ms)
+[ RUN      ] DiffusionAccelerationLifecycleTest.RejectsMalformedLatentShapes
+[       OK ] DiffusionAccelerationLifecycleTest.RejectsMalformedLatentShapes (0 ms)
+[----------] 5 tests from DiffusionAccelerationLifecycleTest (8 ms total)
+
+[----------] 1 test from DiffusionAccelerationEndToEndTest
+[ RUN      ] DiffusionAccelerationEndToEndTest.MatchesNativeWithinTolerance
+[       OK ] DiffusionAccelerationEndToEndTest.MatchesNativeWithinTolerance (5 ms)
+[----------] 1 test from DiffusionAccelerationEndToEndTest (5 ms total)
+
+[----------] Global test environment tear-down
+[==========] 25 tests from 9 test suites ran. (53 ms total)
+[  PASSED  ] 25 tests.

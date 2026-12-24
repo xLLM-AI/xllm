@@ -1,0 +1,78 @@
+=== compute_metrics.py smoke (synthetic uint8 frames; skip lpips) ===
+s0: frames=4 psnr=56.9844 ssim=1.0000
+s1: frames=4 psnr=34.3848 ssim=0.9978
+{
+  "sample_count": 2,
+  "psnr": 45.6846101398979,
+  "ssim": 0.9988904595375061
+}
+=== metrics.json ===
+{
+  "reference": "C:\\Users\\CHENGU~1\\AppData\\Local\\Temp\\tmp.XG6YE0nniN\\ref",
+  "candidate": "C:\\Users\\CHENGU~1\\AppData\\Local\\Temp\\tmp.XG6YE0nniN\\cand",
+  "missing_reference": [],
+  "missing_candidate": [],
+  "thresholds": {
+    "psnr": 25.4,
+    "lpips": 0.12,
+    "ssim": 0.84
+  },
+  "aggregate": {
+    "sample_count": 2,
+    "psnr": 45.6846101398979,
+    "ssim": 0.9988904595375061
+  },
+  "per_sample": [
+    {
+      "sample": "s0",
+      "frames": 4,
+      "psnr": 56.984414375723276,
+      "ssim": 1.0
+    },
+    {
+      "sample": "s1",
+      "frames": 4,
+      "psnr": 34.384805904072515,
+      "ssim": 0.9977809190750122
+    }
+  ]
+}
+=== parse_step_log.py smoke ===
+{
+  "per_request_rank": {
+    "r1|rank0": {
+      "request_id": "r1",
+      "rank": 0,
+      "steps": 2,
+      "refresh_count": 1,
+      "reuse_count": 1,
+      "reuse_fraction": 0.5,
+      "nominal_dit_speedup": 2.0,
+      "correction_steps": 0,
+      "parallel_fallback_steps": 0,
+      "sanitized_steps": 0,
+      "trigger_counts": {
+        "cache_not_ready": 1,
+        "reuse_accepted": 1
+      },
+      "timings_ms_sum": {
+        "before_step": 2.1,
+        "gate": 0.30000000000000004,
+        "sync": 0.0,
+        "dit": 10.0,
+        "after_step": 0.30000000000000004,
+        "scheduler": 0.2,
+        "correction": 0.0,
+        "verify": 0.0
+      }
+    }
+  },
+  "rank_consistency": {
+    "r1": {
+      "ranks": [
+        0
+      ],
+      "branch_consistent_across_ranks": true
+    }
+  }
+}
