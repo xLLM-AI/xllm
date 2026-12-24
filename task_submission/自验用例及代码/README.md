@@ -116,6 +116,7 @@ python parse_step_log.py candidate_step_log.jsonl --output step_summary.json
 | 自验项 | 执行环境 | 结果 | 日志 |
 | --- | --- | --- | --- |
 | C++ GTest 单元测试（30 用例 / 9 套件） | 212 服务器，torch 2.10.0 CPU，g++ 10.3（clang-format 20.1.6 格式化后重新编译） | 30/30 通过（64 ms） | `自验数据与日志/unit_test_run.log` |
+| `pipeline_minimax_h3.h` 整 TU C++20 编译 | 212 服务器，g++-12.2.0 `-std=c++20 -O0 -c -DUSE_NPU`，torch 2.10.0/torch_npu 2.10.0/CANN 9.1.0/ATB 9.1.0 头文件 | 编译成功（exit=0，产物 17 MB，仅第三方头文件 8 条告警） | `自验数据与日志/pipeline_cpp20_compile.log`、`pipeline_cpp20_compile_summary.log` |
 | 合成轨迹精度/复用模拟（`sim_proto*.py`，6 种速度场 × 4 种 max_reuse） | Python 3.11 + numpy | 相对误差表与名义加速比表 | `自验数据与日志/synthetic_accuracy_sim.log`、`synthetic_speedup_sim.log` |
 | 配对指标脚本与 step_log 解析脚本 | 本地 Python 3.14 + torch 2.12.1 CPU，合成帧数据 | 通过（合成帧 PSNR/SSIM 与期望一致；step_log 汇总输出正确；LPIPS 需评测环境的 `lpips` 包权重） | `自验数据与日志/script_smoke.log` |
 

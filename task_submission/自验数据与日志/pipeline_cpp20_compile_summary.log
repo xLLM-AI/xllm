@@ -1,0 +1,17 @@
+# pipeline_minimax_h3.h 整 TU C++20 编译验证（2026-12-24）
+
+环境：212 服务器 aarch64；g++-12.2.0（从 Docker 镜像层提取，经 layer loader 运行）
+      -std=c++20 -O0 -c -DUSE_NPU
+      头文件：torch 2.10.0 + torch_npu 2.10.0（镜像层 python3.12.13 site-packages）、
+      CANN 9.1.0 + ATB 9.1.0（镜像层 /usr/local/Ascend）、xllm_atb_layers（commit 4c0c0257）、
+      spdlog（commit 9ca67e9a）、xxHash（commit ce037363）、protoc 35.1 生成的 xllm proto 头文件、
+      c10d 头文件目录软链与 torch_npu 伞形头文件 shim（<torch_npu/torch_npu.h> -> csrc/libs/torch_npu.h）
+源码：xllm/models/dit/pipelines/pipeline_minimax_h3.h（md5 f7e8f59bb7e141fd7222efd4e1c84447，与本地提交一致）
+翻译单元：/tmp/pipeline_tu.cpp（#include "models/dit/pipelines/pipeline_minimax_h3.h"; int main(){return 0;}）
+
+结果：
+- -fsyntax-only：EXIT=0（0 error / 0 fatal error）
+- -O0 -c：COMPILE_EXIT=0，耗时约 74.6s，产物 pipeline_tu.o 17 MB
+- 另有 8 条第三方头文件告警（torch c10 logging_is_not_google_glog.h 对 LOG/VLOG/CHECK 等宏重定义 7 条、
+  torch nn/functional/upsampling.h 非 void 函数控制流告警 1 条），无本仓库代码告警/错误
+原始日志：pipeline_cpp20_compile.log

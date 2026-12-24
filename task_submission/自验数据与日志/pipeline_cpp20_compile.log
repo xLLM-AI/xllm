@@ -1,0 +1,68 @@
+In file included from /mnt/nvme/docker/overlay2/d68158344b51a5bcb8edf8a8dbd840e0e0345a463664957f007e9bf6ac63def0/diff/usr/local/python3.12.13/lib/python3.12/site-packages/torch/include/c10/util/Logging.h:30,
+                 from /mnt/nvme/docker/overlay2/d68158344b51a5bcb8edf8a8dbd840e0e0345a463664957f007e9bf6ac63def0/diff/usr/local/python3.12.13/lib/python3.12/site-packages/torch/include/ATen/core/ivalue_inl.h:28,
+                 from /mnt/nvme/docker/overlay2/d68158344b51a5bcb8edf8a8dbd840e0e0345a463664957f007e9bf6ac63def0/diff/usr/local/python3.12.13/lib/python3.12/site-packages/torch/include/ATen/core/ivalue.h:1638,
+                 from /mnt/nvme/docker/overlay2/d68158344b51a5bcb8edf8a8dbd840e0e0345a463664957f007e9bf6ac63def0/diff/usr/local/python3.12.13/lib/python3.12/site-packages/torch/include/ATen/core/List_inl.h:5,
+                 from /mnt/nvme/docker/overlay2/d68158344b51a5bcb8edf8a8dbd840e0e0345a463664957f007e9bf6ac63def0/diff/usr/local/python3.12.13/lib/python3.12/site-packages/torch/include/ATen/core/List.h:492,
+                 from /mnt/nvme/docker/overlay2/d68158344b51a5bcb8edf8a8dbd840e0e0345a463664957f007e9bf6ac63def0/diff/usr/local/python3.12.13/lib/python3.12/site-packages/torch/include/ATen/core/IListRef_inl.h:4,
+                 from /mnt/nvme/docker/overlay2/d68158344b51a5bcb8edf8a8dbd840e0e0345a463664957f007e9bf6ac63def0/diff/usr/local/python3.12.13/lib/python3.12/site-packages/torch/include/ATen/core/IListRef.h:634,
+                 from /mnt/nvme/docker/overlay2/d68158344b51a5bcb8edf8a8dbd840e0e0345a463664957f007e9bf6ac63def0/diff/usr/local/python3.12.13/lib/python3.12/site-packages/torch/include/ATen/WrapDimUtils.h:4,
+                 from /mnt/nvme/docker/overlay2/d68158344b51a5bcb8edf8a8dbd840e0e0345a463664957f007e9bf6ac63def0/diff/usr/local/python3.12.13/lib/python3.12/site-packages/torch/include/ATen/TensorNames.h:4,
+                 from /mnt/nvme/docker/overlay2/d68158344b51a5bcb8edf8a8dbd840e0e0345a463664957f007e9bf6ac63def0/diff/usr/local/python3.12.13/lib/python3.12/site-packages/torch/include/ATen/NamedTensorUtils.h:4,
+                 from /mnt/nvme/docker/overlay2/d68158344b51a5bcb8edf8a8dbd840e0e0345a463664957f007e9bf6ac63def0/diff/usr/local/python3.12.13/lib/python3.12/site-packages/torch/include/torch/csrc/autograd/variable.h:12,
+                 from /mnt/nvme/docker/overlay2/d68158344b51a5bcb8edf8a8dbd840e0e0345a463664957f007e9bf6ac63def0/diff/usr/local/python3.12.13/lib/python3.12/site-packages/torch/include/torch/csrc/autograd/autograd.h:4,
+                 from /mnt/nvme/docker/overlay2/d68158344b51a5bcb8edf8a8dbd840e0e0345a463664957f007e9bf6ac63def0/diff/usr/local/python3.12.13/lib/python3.12/site-packages/torch/include/torch/csrc/api/include/torch/autograd.h:4,
+                 from /mnt/nvme/docker/overlay2/d68158344b51a5bcb8edf8a8dbd840e0e0345a463664957f007e9bf6ac63def0/diff/usr/local/python3.12.13/lib/python3.12/site-packages/torch/include/torch/csrc/api/include/torch/all.h:8,
+                 from /mnt/nvme/docker/overlay2/d68158344b51a5bcb8edf8a8dbd840e0e0345a463664957f007e9bf6ac63def0/diff/usr/local/python3.12.13/lib/python3.12/site-packages/torch/include/torch/csrc/api/include/torch/torch.h:4,
+                 from /mnt/nvme/xllm-da/full/xllm/models/dit/pipelines/pipeline_minimax_h3.h:19,
+                 from /mnt/nvme/xllm-da/build/pipeline_tu.cpp:1:
+/mnt/nvme/docker/overlay2/d68158344b51a5bcb8edf8a8dbd840e0e0345a463664957f007e9bf6ac63def0/diff/usr/local/python3.12.13/lib/python3.12/site-packages/torch/include/c10/util/logging_is_not_google_glog.h:73: warning: "LOG" redefined
+   73 | #define LOG(n)                                 \
+      | 
+In file included from /mnt/nvme/xllm-da/full/xllm/models/dit/pipelines/pipeline_minimax_h3.h:18:
+/mnt/nvme/docker/overlay2/6aa3a50b5d08a924226c9303c89a8f1c675bff7f414b901c6e117487182e80ef/diff/usr/include/glog/logging.h:506: note: this is the location of the previous definition
+  506 | #define LOG(severity) COMPACT_GOOGLE_LOG_ ## severity.stream()
+      | 
+/mnt/nvme/docker/overlay2/d68158344b51a5bcb8edf8a8dbd840e0e0345a463664957f007e9bf6ac63def0/diff/usr/local/python3.12.13/lib/python3.12/site-packages/torch/include/c10/util/logging_is_not_google_glog.h:76: warning: "VLOG" redefined
+   76 | #define VLOG(n)                   \
+      | 
+/mnt/nvme/docker/overlay2/6aa3a50b5d08a924226c9303c89a8f1c675bff7f414b901c6e117487182e80ef/diff/usr/include/glog/logging.h:1098: note: this is the location of the previous definition
+ 1098 | #define VLOG(verboselevel) LOG_IF(INFO, VLOG_IS_ON(verboselevel))
+      | 
+/mnt/nvme/docker/overlay2/d68158344b51a5bcb8edf8a8dbd840e0e0345a463664957f007e9bf6ac63def0/diff/usr/local/python3.12.13/lib/python3.12/site-packages/torch/include/c10/util/logging_is_not_google_glog.h:80: warning: "LOG_IF" redefined
+   80 | #define LOG_IF(n, condition)                                  \
+      | 
+/mnt/nvme/docker/overlay2/6aa3a50b5d08a924226c9303c89a8f1c675bff7f414b901c6e117487182e80ef/diff/usr/include/glog/logging.h:570: note: this is the location of the previous definition
+  570 | #define LOG_IF(severity, condition) \
+      | 
+/mnt/nvme/docker/overlay2/d68158344b51a5bcb8edf8a8dbd840e0e0345a463664957f007e9bf6ac63def0/diff/usr/local/python3.12.13/lib/python3.12/site-packages/torch/include/c10/util/logging_is_not_google_glog.h:83: warning: "VLOG_IF" redefined
+   83 | #define VLOG_IF(n, condition)                    \
+      | 
+/mnt/nvme/docker/overlay2/6aa3a50b5d08a924226c9303c89a8f1c675bff7f414b901c6e117487182e80ef/diff/usr/include/glog/logging.h:1100: note: this is the location of the previous definition
+ 1100 | #define VLOG_IF(verboselevel, condition) \
+      | 
+/mnt/nvme/docker/overlay2/d68158344b51a5bcb8edf8a8dbd840e0e0345a463664957f007e9bf6ac63def0/diff/usr/local/python3.12.13/lib/python3.12/site-packages/torch/include/c10/util/logging_is_not_google_glog.h:87: warning: "VLOG_IS_ON" redefined
+   87 | #define VLOG_IS_ON(verboselevel) (CAFFE2_LOG_THRESHOLD <= -(verboselevel))
+      | 
+In file included from /mnt/nvme/docker/overlay2/6aa3a50b5d08a924226c9303c89a8f1c675bff7f414b901c6e117487182e80ef/diff/usr/include/glog/logging.h:513:
+/mnt/nvme/docker/overlay2/6aa3a50b5d08a924226c9303c89a8f1c675bff7f414b901c6e117487182e80ef/diff/usr/include/glog/vlog_is_on.h:82: note: this is the location of the previous definition
+   82 | #define VLOG_IS_ON(verboselevel)                                \
+      | 
+/mnt/nvme/docker/overlay2/d68158344b51a5bcb8edf8a8dbd840e0e0345a463664957f007e9bf6ac63def0/diff/usr/local/python3.12.13/lib/python3.12/site-packages/torch/include/c10/util/logging_is_not_google_glog.h:102: warning: "CHECK" redefined
+  102 | #define CHECK(condition) FATAL_IF(condition) << "Check failed: " #condition " "
+      | 
+/mnt/nvme/docker/overlay2/6aa3a50b5d08a924226c9303c89a8f1c675bff7f414b901c6e117487182e80ef/diff/usr/include/glog/logging.h:586: note: this is the location of the previous definition
+  586 | #define CHECK(condition)  \
+      | 
+/mnt/nvme/docker/overlay2/d68158344b51a5bcb8edf8a8dbd840e0e0345a463664957f007e9bf6ac63def0/diff/usr/local/python3.12.13/lib/python3.12/site-packages/torch/include/c10/util/logging_is_not_google_glog.h:106: warning: "DCHECK" redefined
+  106 | #define DCHECK(condition) FATAL_IF(condition) << "Check failed: " #condition " "
+      | 
+/mnt/nvme/docker/overlay2/6aa3a50b5d08a924226c9303c89a8f1c675bff7f414b901c6e117487182e80ef/diff/usr/include/glog/logging.h:994: note: this is the location of the previous definition
+  994 | #define DCHECK(condition) CHECK(condition)
+      | 
+In file included from /mnt/nvme/docker/overlay2/d68158344b51a5bcb8edf8a8dbd840e0e0345a463664957f007e9bf6ac63def0/diff/usr/local/python3.12.13/lib/python3.12/site-packages/torch/include/torch/csrc/api/include/torch/nn/functional.h:17,
+                 from /mnt/nvme/docker/overlay2/d68158344b51a5bcb8edf8a8dbd840e0e0345a463664957f007e9bf6ac63def0/diff/usr/local/python3.12.13/lib/python3.12/site-packages/torch/include/torch/csrc/api/include/torch/nn.h:5,
+                 from /mnt/nvme/docker/overlay2/d68158344b51a5bcb8edf8a8dbd840e0e0345a463664957f007e9bf6ac63def0/diff/usr/local/python3.12.13/lib/python3.12/site-packages/torch/include/torch/csrc/api/include/torch/all.h:16:
+/mnt/nvme/docker/overlay2/d68158344b51a5bcb8edf8a8dbd840e0e0345a463664957f007e9bf6ac63def0/diff/usr/local/python3.12.13/lib/python3.12/site-packages/torch/include/torch/csrc/api/include/torch/nn/functional/upsampling.h: In function ‘at::Tensor torch::nn::functional::detail::interpolate(const at::Tensor&, const std::optional<std::vector<long int> >&, const std::optional<std::vector<double, std::allocator<double> > >&, torch::nn::functional::InterpolateFuncOptions::mode_t, std::optional<bool>, std::optional<bool>, bool)’:
+/mnt/nvme/docker/overlay2/d68158344b51a5bcb8edf8a8dbd840e0e0345a463664957f007e9bf6ac63def0/diff/usr/local/python3.12.13/lib/python3.12/site-packages/torch/include/torch/csrc/api/include/torch/nn/functional/upsampling.h:257:1: warning: control reaches end of non-void function [-Wreturn-type]
+  257 | }
+      | ^
