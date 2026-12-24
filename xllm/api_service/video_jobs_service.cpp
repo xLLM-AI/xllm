@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "video_jobs_service.h"
+#include "api_service/video_jobs_service.h"
 
 #include <brpc/closure_guard.h>
 #include <bthread/condition_variable.h>
@@ -32,16 +32,17 @@ limitations under the License.
 #include "api_service/multipart_form_data.h"
 #include "api_service/openai_json.h"
 #include "api_service/request_id.h"
+#include "api_service/video_request_adapter.h"
 #include "core/distributed_runtime/dit_master.h"
+#include "core/framework/config/dit_config.h"
 #include "core/util/scope_guard.h"
 #include "core/util/uuid.h"
-#include "models/dit/video_request_processor.h"
 
 namespace xllm {
 namespace {
-namespace py = pybind11;
 using Json = nlohmann::json;
 using Clock = std::chrono::steady_clock;
+using api_service::ParsedVideoRequest;
 using api_service::VideoHttpResponse;
 constexpr size_t kMaxUpload = 128ULL << 20;
 
@@ -283,12 +284,12 @@ class __attribute__((visibility("hidden"))) VideoJobService::Impl {
   DiTMaster* master;
   std::shared_ptr<VideoJobStore> store =
       std::make_shared<VideoJobStore>(DiTConfig::get_instance());
-  VideoRequestProcessor processor;
+  api_service::VideoRequestAdapter request_adapter;
   Impl(DiTMaster* owner, const std::string& model)
       : master(owner),
-        processor(owner->options().model_path(),
-                  model,
-                  owner->video_request_policy()) {}
+        request_adapter(owner->options().model_path(),
+                        model,
+                        owner->video_request_policy()) {}
   ThreadPool encoding_pool{/*num_threads=*/1};
   std::unique_ptr<ThreadPool> cache_hit_pool =
       DiTConfig::get_instance().dit_video_encoder_device() == "shared"
@@ -320,7 +321,7 @@ class __attribute__((visibility("hidden"))) VideoJobService::Impl {
     }
     const auto& type = ctrl->http_request().content_type();
     api_service::MultipartFormData form;
-    bool multipart = type.starts_with("multipart/form-data");
+    const bool multipart = type.starts_with("multipart/form-data");
     if (multipart) {
       auto status = api_service::parse_multipart_form_data(
           type, ctrl->request_attachment(), kMaxUpload, form);
@@ -333,66 +334,43 @@ class __attribute__((visibility("hidden"))) VideoJobService::Impl {
     auto parsed_request = std::make_unique<ParsedVideoRequest>();
     parsed_request->x_request_id = api_service::resolve_x_request_id(ctrl);
 
+    const Status parse_status =
+        request_adapter.parse(ctrl->request_attachment(),
+                              multipart ? &form : nullptr,
+                              *parsed_request);
+    if (!parse_status.ok()) {
+      return error(ctrl,
+                   api_service::openai_http_status(parse_status.code()),
+                   parse_status.message());
+    }
+    job->pending_outputs = parsed_request->num_outputs_per_prompt;
+    if (const char* reason = VideoHttpResponse::validate_outputs(
+            ctrl->http_request(), job->pending_outputs)) {
+      return error(ctrl, 400, reason);
+    }
     thread_local ShortUUID uuid;
     job->id = "video_" + uuid.random();
-    {
-      py::gil_scoped_acquire gil;
-      try {
-        py::dict fields;
-        py::list uploads;
-        for (const auto& part : form.parts) {
-          if (part.name == "media" || part.name == "input_reference") {
-            uploads.append(py::bytes(part.value.to_string()));
-          } else {
-            fields[py::str(part.name)] = py::str(part.value.to_string());
-          }
-        }
-        py::object body = fields;
-        if (!multipart) {
-          body = py::bytes(ctrl->request_attachment().to_string());
-        }
-        if (const char* reason =
-                processor.parse(body, uploads, *parsed_request)) {
-          return error(ctrl, 400, reason);
-        }
-        job->pending_outputs = parsed_request->num_outputs_per_prompt;
-        if (const char* reason = VideoHttpResponse::validate_outputs(
-                ctrl->http_request(), job->pending_outputs)) {
-          return error(ctrl, 400, reason);
-        }
-        job->videos.resize(job->pending_outputs);
-        job->controls.reserve(job->pending_outputs);
-        for (int32_t i = 0; i < job->pending_outputs; ++i) {
-          job->controls.emplace_back(std::make_shared<DiTRequestControl>());
-        }
-        job->metadata = {
-            {"id", job->id},
-            {"object", "video"},
-            {"created_at", std::time(nullptr)},
-            {"model", parsed_request->request.model()},
-            {"task", parsed_request->task},
-            {"size", parsed_request->size},
-            {"seed", parsed_request->request.parameters().seed()},
-            {"requested_frames", parsed_request->num_frames},
-            {"num_inference_steps",
-             parsed_request->request.parameters().num_inference_steps()},
-            {"num_outputs_per_prompt", job->pending_outputs},
-            {"status", "queued"},
-            {"progress", 0},
-            {"outputs", Json::array()},
-            {"error", nullptr}};
-      } catch (const py::error_already_set& e) {
-        if (e.matches(PyExc_ValueError) || e.matches(PyExc_TypeError) ||
-            e.matches(PyExc_OverflowError) || e.matches(PyExc_RecursionError)) {
-          return error(ctrl, 400, "Invalid video request or incompatible task");
-        }
-        LOG(ERROR) << "Video request parsing failed: "
-                   << Py_TYPE(e.value().ptr())->tp_name;
-        return error(ctrl, 500, "Failed to parse video request");
-      } catch (const py::cast_error&) {
-        return error(ctrl, 400, "Video parameter out of range");
-      }
+    job->videos.resize(job->pending_outputs);
+    job->controls.reserve(job->pending_outputs);
+    for (int32_t i = 0; i < job->pending_outputs; ++i) {
+      job->controls.emplace_back(std::make_shared<DiTRequestControl>());
     }
+    job->metadata = {
+        {"id", job->id},
+        {"object", "video"},
+        {"created_at", std::time(nullptr)},
+        {"model", parsed_request->request.model()},
+        {"task", parsed_request->task},
+        {"size", parsed_request->size},
+        {"seed", parsed_request->request.parameters().seed()},
+        {"requested_frames", parsed_request->num_frames},
+        {"num_inference_steps",
+         parsed_request->request.parameters().num_inference_steps()},
+        {"num_outputs_per_prompt", job->pending_outputs},
+        {"status", "queued"},
+        {"progress", 0},
+        {"outputs", Json::array()},
+        {"error", nullptr}};
     if (job->pending_outputs > 1) {
       auto status = limiter->acquire(job->pending_outputs - 1);
       if (!status.ok()) {
@@ -488,7 +466,7 @@ class __attribute__((visibility("hidden"))) VideoJobService::Impl {
     DiTRequestParams prepared;
     // Media decoders run concurrently while the original upload is still held.
     bool input_budget_exceeded = false;
-    const auto status = processor.prepare(
+    const auto status = request_adapter.prepare(
         *parsed_request, prepared, *job->controls.front(), [&](size_t bytes) {
           std::lock_guard lock(store->mutex);
           if (is_job_cancelled(*job)) {

@@ -115,7 +115,15 @@ provides process group operations to the Python pipeline. The
 prepares keyframes and calls the video and audio VAEs to encode reference
 images, video and audio.
 
-Each request supplies H3 prompt embeddings and token tags for one video.
+For `/v1/videos` and `/v1/videos/sync`, the API service's
+[`VideoRequestAdapter`](https://github.com/xLLM-AI/xllm/blob/main/xllm/api_service/video_request_adapter.cpp)
+passes JSON or multipart inputs to the Python
+[`VideoRequestProcessor`](https://github.com/xLLM-AI/xllm/blob/main/xllm/python/dit/video_request.py).
+The adapter applies the model policy before admission. After admission,
+`DiTRequestParams` decodes media and the adapter attaches prompt embeddings
+or the inputs for the shared encoder on the workers.
+
+Each video uses H3 prompt embeddings and token tags.
 `prepare_conditioning()` refines these features before denoising. The
 [H3 recipe](/en/cookbook/diffusion_models/minimax/minimax_h3/) covers input
 format, parallel layouts and optional Cache-DiT with resident weights.

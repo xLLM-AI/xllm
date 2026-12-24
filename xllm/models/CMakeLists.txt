@@ -8,7 +8,6 @@ cc_library(
     speech_model.h
     models.h
     dit/dit_model_policy.h
-    dit/video_request_processor.h
     dit/minimax_h3_ref2va_topology.h
     dit/py_dit_model.h
     py_model_helper.h
