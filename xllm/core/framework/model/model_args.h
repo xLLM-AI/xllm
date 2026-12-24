@@ -121,6 +121,7 @@ class MlaArgs final {
   PROPERTY(int32_t, v_head_dim) = 0;
   PROPERTY(int32_t, q_lora_rank) = 0;
   PROPERTY(int32_t, kv_lora_rank) = 0;
+  PROPERTY(bool, mla_use_nope) = false;
 };
 
 class AttentionArgs final {
@@ -142,6 +143,7 @@ class LinearAttentionArgs final {
   PROPERTY(int64_t, linear_num_key_heads) = 0;
   PROPERTY(int32_t, linear_num_value_heads) = 0;
   PROPERTY(float, linear_lower_bound) = -5.0f;
+  PROPERTY(bool, linear_use_full_rank_gate) = false;
   PROPERTY(std::string, mamba_ssm_dtype);
 };
 
@@ -703,6 +705,7 @@ struct ModelArgs {
   FORWARD_PROPERTY(int32_t, v_head_dim, mla_args);
   FORWARD_PROPERTY(int32_t, q_lora_rank, mla_args);
   FORWARD_PROPERTY(int32_t, kv_lora_rank, mla_args);
+  FORWARD_PROPERTY(bool, mla_use_nope, mla_args);
 
   PROPERTY(MtpArgs, mtp_args);
 
@@ -858,6 +861,7 @@ struct ModelArgs {
   FORWARD_PROPERTY(int64_t, linear_num_key_heads, linear_attention_args);
   FORWARD_PROPERTY(int32_t, linear_num_value_heads, linear_attention_args);
   FORWARD_PROPERTY(float, linear_lower_bound, linear_attention_args);
+  FORWARD_PROPERTY(bool, linear_use_full_rank_gate, linear_attention_args);
   FORWARD_PROPERTY(std::string, mamba_ssm_dtype, linear_attention_args);
 
   PROPERTY(ImagePreprocessArgs, image_preprocess_args);

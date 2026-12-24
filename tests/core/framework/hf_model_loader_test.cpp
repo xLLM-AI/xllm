@@ -15,11 +15,13 @@ limitations under the License.
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <functional>
 #include <memory>
+#include <nlohmann/json.hpp>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -27,6 +29,7 @@ limitations under the License.
 #include <tuple>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/model/aux_hidden_capture.h"
@@ -267,6 +270,124 @@ TEST_F(HFModelLoaderBackendTest, ValidatesResolvedLinearAttentionHeadDims) {
   ModelArgs invalid_value;
   EXPECT_FALSE(
       load_hf_model_args(model_path_, /*backend=*/"llm", &invalid_value));
+}
+
+TEST_F(HFModelLoaderBackendTest, LoadsKimiK3AttentionLayers) {
+  std::ofstream(model_path_ / "config.json") << R"json({
+    "model_type": "kimi_k3",
+    "dtype": "float16",
+    "text_config": {
+      "model_type": "kimi_linear",
+      "dtype": "bfloat16",
+      "num_hidden_layers": 93,
+      "num_attention_heads": 96,
+      "num_key_value_heads": 96,
+      "q_lora_rank": 1536,
+      "kv_lora_rank": 512,
+      "qk_nope_head_dim": 128,
+      "qk_rope_head_dim": 64,
+      "v_head_dim": 128,
+      "mla_use_nope": true,
+      "mla_use_output_gate": true,
+      "linear_attn_config": {
+        "full_attn_layers": [
+          4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48,
+          52, 56, 60, 64, 68, 72, 76, 80, 84, 88, 92, 93
+        ],
+        "kda_layers": [
+          1, 2, 3, 5, 6, 7, 9, 10, 11, 13, 14, 15, 17, 18, 19, 21, 22, 23,
+          25, 26, 27, 29, 30, 31, 33, 34, 35, 37, 38, 39, 41, 42, 43,
+          45, 46, 47, 49, 50, 51, 53, 54, 55, 57, 58, 59, 61, 62, 63,
+          65, 66, 67, 69, 70, 71, 73, 74, 75, 77, 78, 79, 81, 82, 83,
+          85, 86, 87, 89, 90, 91
+        ],
+        "num_heads": 96,
+        "head_dim": 128,
+        "short_conv_kernel_size": 4,
+        "use_full_rank_gate": true,
+        "gate_lower_bound": -5.0
+      }
+    }
+  })json";
+
+  ModelArgs args;
+  ASSERT_TRUE(load_hf_model_args(model_path_, /*backend=*/"llm", &args));
+  EXPECT_EQ(args.model_type(), "kimi_k3");
+  EXPECT_EQ(args.dtype(), "bfloat16");
+  EXPECT_EQ(args.n_layers(), 93);
+  const auto& layers = args.layer_types();
+  ASSERT_EQ(layers.size(), 93);
+  EXPECT_EQ(std::count(layers.begin(), layers.end(), "full_attention"), 24);
+  EXPECT_EQ(std::count(layers.begin(), layers.end(), "linear_attention"), 69);
+  EXPECT_TRUE(is_linear_attention_layer(args, /*layer_id=*/0));
+  EXPECT_TRUE(is_full_attention_layer(args, /*layer_id=*/3));
+  EXPECT_TRUE(is_linear_attention_layer(args, /*layer_id=*/90));
+  EXPECT_TRUE(is_full_attention_layer(args, /*layer_id=*/91));
+  EXPECT_TRUE(is_full_attention_layer(args, /*layer_id=*/92));
+
+  EXPECT_TRUE(args.enable_mla());
+  EXPECT_TRUE(args.mla_use_nope());
+  EXPECT_TRUE(args.attn_output_gate());
+  EXPECT_EQ(args.n_heads(), 96);
+  EXPECT_EQ(args.n_kv_heads(), 96);
+  EXPECT_EQ(args.q_lora_rank(), 1536);
+  EXPECT_EQ(args.kv_lora_rank(), 512);
+  EXPECT_EQ(args.qk_nope_head_dim(), 128);
+  EXPECT_EQ(args.qk_rope_head_dim(), 64);
+  EXPECT_EQ(args.head_dim(), 192);
+  EXPECT_EQ(args.v_head_dim(), 128);
+  EXPECT_EQ(args.linear_num_key_heads(), 96);
+  EXPECT_EQ(args.linear_num_value_heads(), 96);
+  EXPECT_EQ(args.linear_key_head_dim(), 128);
+  EXPECT_EQ(args.linear_value_head_dim(), 128);
+  EXPECT_EQ(args.linear_conv_kernel_dim(), 4);
+  EXPECT_TRUE(args.linear_use_full_rank_gate());
+}
+
+nlohmann::json kimi_k3_config() {
+  return {{"model_type", "kimi_k3"},
+          {"torch_dtype", "float16"},
+          {"text_config",
+           {{"num_hidden_layers", 4},
+            {"mamba_ssm_dtype", "float32"},
+            {"linear_attn_config",
+             {{"full_attn_layers", {3, 1}},
+              {"kda_layers", {4, 2}},
+              {"num_heads", 8},
+              {"head_dim", 64},
+              {"gate_lower_bound", -3.0},
+              {"short_conv_kernel_size", 3}}}}}};
+}
+
+TEST_F(HFModelLoaderBackendTest, MapsKimiK3LayersByNumber) {
+  std::ofstream(model_path_ / "config.json") << kimi_k3_config();
+  ModelArgs args;
+  ASSERT_TRUE(load_hf_model_args(model_path_, /*backend=*/"llm", &args));
+  EXPECT_EQ(args.layer_types(),
+            (std::vector<std::string>{"full_attention",
+                                      "linear_attention",
+                                      "full_attention",
+                                      "linear_attention"}));
+  EXPECT_EQ(args.dtype(), "float16");
+  EXPECT_EQ(args.mamba_ssm_dtype(), "float32");
+  EXPECT_EQ(args.linear_num_key_heads(), 8);
+  EXPECT_EQ(args.linear_value_head_dim(), 64);
+  EXPECT_EQ(args.linear_conv_kernel_dim(), 3);
+  EXPECT_FLOAT_EQ(args.linear_lower_bound(), -3.0f);
+}
+
+TEST_F(HFModelLoaderBackendTest, RejectsInvalidKimiK3AttentionLayers) {
+  auto config = kimi_k3_config();
+  auto& linear = config["text_config"]["linear_attn_config"];
+  const nlohmann::json invalid_kda_layers[] = {
+      {4}, {4, 3}, {4, 4}, {0, 2}, {5, 2}, {4.5, 2}, "4,2", nullptr};
+  for (const auto& layers : invalid_kda_layers) {
+    SCOPED_TRACE(layers.dump());
+    linear["kda_layers"] = layers;
+    std::ofstream(model_path_ / "config.json") << config;
+    ModelArgs args;
+    EXPECT_FALSE(load_hf_model_args(model_path_, /*backend=*/"llm", &args));
+  }
 }
 
 TEST_F(HFModelLoaderBackendTest, ResolvesCompleteAttentionLayerTypes) {
