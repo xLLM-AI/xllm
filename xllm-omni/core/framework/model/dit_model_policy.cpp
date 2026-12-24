@@ -90,6 +90,7 @@ void validate_flux2(const DiTModelContext& context) {
       << "Python FLUX.2 requires dense floating point weights";
 }
 
+template <bool RequiresPromptEmbed>
 const char* validate_flux2_request(const DiTRequestParams& params) {
   const auto& generation = params.generation_params;
   const auto& input = params.input_params;
@@ -113,16 +114,27 @@ const char* validate_flux2_request(const DiTRequestParams& params) {
     return "Python FLUX.2 does not support true CFG or negative prompts";
   }
 
-  // Mistral supplies the hidden states of layers 10, 20 and 30.
-  const auto embed = input.tensor_sources.get("prompt_embed");
-  if (!embed || !embed->is_floating_point() || embed->dim() != 3 ||
-      embed->size(0) != 3 || embed->size(1) < 1 || embed->size(1) > 512 ||
-      embed->size(2) != 5120) {
-    return "Python FLUX.2 requires floating point prompt_embed [3, 1..512, "
-           "5120]";
+  if constexpr (RequiresPromptEmbed) {
+    // Mistral supplies the hidden states of layers 10, 20 and 30.
+    const auto embed = input.tensor_sources.get("prompt_embed");
+    if (!embed || !embed->is_floating_point() || embed->dim() != 3 ||
+        embed->size(0) != 3 || embed->size(1) < 1 || embed->size(1) > 512 ||
+        embed->size(2) != 5120) {
+      return "Python FLUX.2 requires floating point prompt_embed [3, 1..512, "
+             "5120]";
+    }
+  } else {
+    if (generation.max_sequence_length < 1 ||
+        generation.max_sequence_length > kFluxMaxSequenceLength) {
+      return "Python FLUX.2 Klein requires max_sequence_length between 1 and "
+             "512";
+    }
+    if (input.prompt.empty() || !input.prompt_2.empty()) {
+      return "Python FLUX.2 Klein requires a single text prompt";
+    }
   }
   for (const NamedTensor& source : input.tensor_sources.entries()) {
-    if (source.name == "prompt_embed") {
+    if (RequiresPromptEmbed && source.name == "prompt_embed") {
       continue;
     }
     if (source.name != "latent") {
@@ -561,7 +573,12 @@ const std::unordered_map<std::string, DiTModelPolicy>& policy_table() {
   static const std::unordered_map<std::string, DiTModelPolicy> table = {
       {"Flux2Pipeline",
        {.validate = validate_flux2,
-        .validate_request = validate_flux2_request}},
+        .validate_request =
+            validate_flux2_request</*RequiresPromptEmbed=*/true>}},
+      {"Flux2KleinPipeline",
+       {.validate = validate_flux2,
+        .validate_request =
+            validate_flux2_request</*RequiresPromptEmbed=*/false>}},
       {"WanImageToVideoPipeline",
        {.cache_dit = true,
         .online_quantization = true,
