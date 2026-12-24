@@ -16,6 +16,7 @@ limitations under the License.
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 
@@ -36,7 +37,7 @@ struct VideoRequestPolicy {
   const char* (*validate_references)(size_t, size_t, size_t) = nullptr;
 };
 
-using DiTRequestValidator = const char* (*)(const DiTRequestParams&);
+using DiTRequestValidator = std::function<const char*(const DiTRequestParams&)>;
 
 class DiTRequestPolicy final {
  public:
@@ -67,7 +68,7 @@ struct DiTModelPolicy {
   bool wan_vae = false;
   int64_t (*image_cache_blocks)(const Options&) = nullptr;
   DiTModelValidator validate = nullptr;
-  DiTRequestValidator validate_request = nullptr;
+  const char* (*validate_request)(const DiTRequestParams&) = nullptr;
 };
 
 // Null when no Python pipeline serves this model type.
