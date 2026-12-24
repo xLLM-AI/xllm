@@ -22,19 +22,20 @@ from collections.abc import Sequence
 REQUEST_DECODE_WARMUP_CONTEXT_PAGES = 16
 
 
-def kv_capacity_buckets(max_pages: int) -> tuple[int, ...]:
-    """Retain full context with four-page, eightfold-growing graph tiers.
+def kv_capacity_buckets(max_pages: int, *, ordinary_decode: bool = False) -> tuple[int, ...]:
+    """Keep the full table and fold tiers larger than half its size into it.
 
-    A tier within a factor of two of the final capacity is folded into that
-    final tier, including the ordinary runner's extra lookahead page.
+    Ordinary decode reads the whole tier on each step. Use closer tiers
+    there to limit unused reads and keep the existing MTP capture count.
     """
     if type(max_pages) is not int or max_pages <= 0:
         raise ValueError("Graph block-table capacity must be positive")
+    growth = 4 if ordinary_decode else 8
     pages = 4
     buckets = []
     while pages * 2 <= max_pages:
         buckets.append(pages)
-        pages *= 8
+        pages *= growth
     return (*buckets, max_pages)
 
 

@@ -27,7 +27,8 @@ class ModelArgs;
 namespace xllm::npu {
 
 std::optional<std::string> kv_capacity_mode(const ModelArgs& args,
-                                            std::string_view algorithm);
+                                            std::string_view algorithm,
+                                            int32_t num_speculative_tokens);
 
 inline bool is_acl_graph_compatibility_batch_size(uint64_t batch_size,
                                                   uint64_t max_batch_size) {

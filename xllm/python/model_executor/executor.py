@@ -386,7 +386,7 @@ class ModelExecutor:
 
     @property
     def prepares_graph_input(self) -> bool:
-        """Whether the worker should call `prepare_graph_input` one step ahead; asked once at startup."""
+        """Whether the worker should call `prepare_graph_input` one step ahead."""
         from xllm.python.model_executor.runners.decode_acl_graph import DecodeAclGraphRunner
 
         runner = self.decode_graph_runner

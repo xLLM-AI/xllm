@@ -239,12 +239,17 @@ PyExecutorImpl::PyExecutorImpl(CausalLM* model,
   executor_config["acl_graph_decode_batch_size_limit"] =
       options.acl_graph_decode_batch_size_limit();
   executor_config["num_speculative_tokens"] = options.num_speculative_tokens();
+  // Ordinary capacity graphs must capture all tiers before the first replay.
   if (options.task_type() == "generate" &&
-      options.num_speculative_tokens() > 0 && cp_size == 1 &&
-      kv_split_size == 1 && parallel_config["dp_size"].cast<int32_t>() == 1 &&
+      (!options.disable_graph_warmup() ||
+       options.num_speculative_tokens() > 0) &&
+      cp_size == 1 && kv_split_size == 1 &&
+      parallel_config["dp_size"].cast<int32_t>() == 1 &&
       options.layerwise_split_size() == 1) {
     executor_config["kv_capacity_mode"] =
-        npu::kv_capacity_mode(args, options.speculative_algorithm());
+        npu::kv_capacity_mode(args,
+                              options.speculative_algorithm(),
+                              options.num_speculative_tokens());
   }
   executor_config["enable_graph_mode_decode_no_padding"] =
       options.enable_graph_mode_decode_no_padding();
@@ -285,6 +290,9 @@ void PyExecutorImpl::bind_kv_caches(const std::vector<KVCache>& kv_caches) {
   }
   py_executor_.attr(/*key=*/"bind_kv_caches")(
       build_python_kv_caches(kv_caches));
+  // A backend may discover MLA at binding and switch to prepared slots.
+  prepares_graph_input_ =
+      py_executor_.attr("prepares_graph_input").cast<bool>();
   kv_bound_ = true;
 }
 

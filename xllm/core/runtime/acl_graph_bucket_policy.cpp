@@ -23,7 +23,11 @@ limitations under the License.
 namespace xllm::npu {
 
 std::optional<std::string> kv_capacity_mode(const ModelArgs& args,
-                                            std::string_view algorithm) {
+                                            std::string_view algorithm,
+                                            int32_t num_speculative_tokens) {
+  if (num_speculative_tokens == 0) {
+    return "fixed_device";
+  }
   if (!SpeculativeConfig::is_mtp_algorithm(algorithm) ||
       args.n_routed_experts() != 0) {
     return std::nullopt;
