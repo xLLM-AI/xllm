@@ -514,6 +514,7 @@ void KVCacheState::reset() {
   }
   prefix_producer_.reset();
   prefix_consumer_.reset();
+  slab_placement_ = {};
   kv_cache_tokens_num_ = 0;
   prefix_cache_matched_ = false;
   restore_tokens_.clear();

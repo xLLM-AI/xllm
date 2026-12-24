@@ -32,7 +32,7 @@ SlidingWindowBlockManager::reserve_window_blocks(size_t count,
                                                  const Slice<Block>& expired) {
   std::vector<size_t> recycled_positions;
   auto blocks = reserve_growth_blocks(
-      count, /*placement_hint=*/nullptr, expired, &recycled_positions);
+      count, /*placement=*/nullptr, expired, &recycled_positions);
   if (blocks.size() != count) {
     return std::nullopt;
   }

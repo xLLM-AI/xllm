@@ -34,14 +34,8 @@ namespace xllm {
 class BlockManager;
 class PrefixCacheProducer;
 
-// Identity of a KV block's cache role inside a sequence's KVCacheState. Used as
-// the key of the per-sequence block map: the legacy flat attention KV lives
-// under KV, DSV4's three groups under SWA/C4/C128. EMBEDDING and LINEAR are
-// per-sequence state slots: EMBEDDING backs
-// the spec-decode embedding-row id, LINEAR backs the GDN recurrent state (its
-// slot id also indexes the conv/ssm KV tensors, which are tagged as the LINEAR
-// cache group). A block carries no type identity itself; the owning
-// BlockManager decides which key to store it under when it fills the state.
+// Physical block categories also identify legacy worker and transfer slots.
+// The owning pool determines a block's category.
 enum class BlockType : int8_t {
   KV = 0,   // normal/Qwen flat attention KV, exported to block_tables
   SWA = 1,  // DSV4 sliding window, exported to multi_block_tables[0]
@@ -56,6 +50,16 @@ enum class BlockType : int8_t {
                   // from LinearStateBlockManager; exported via
                   // get_linear_block_id() (linear_state_ids). Also the cache
                   // group for the conv/ssm recurrent-state KV tensors.
+};
+
+// A placement hint owns no blocks. Generations distinguish a preferred slab
+// from a later use of the same storage after retyping.
+struct SlabPlacement {
+  struct Affinity {
+    uint32_t slab_id = 0;
+    uint64_t generation = 0;
+  };
+  std::array<Affinity, 3> recent_slabs;  // KV, Conv, SSM.
 };
 
 // Only active history pools follow SWA. The exported tables must

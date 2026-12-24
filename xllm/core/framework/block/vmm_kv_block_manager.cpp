@@ -136,7 +136,7 @@ std::vector<int32_t> VmmKVBlockManager::alloc_internal(size_t need_size) {
 }
 
 std::vector<Block> VmmKVBlockManager::allocate(size_t num_blocks,
-                                               const void* /*placement_hint*/) {
+                                               SlabPlacement* /*placement*/) {
   auto indices = alloc_internal(num_blocks);
   if (indices.size() != num_blocks) {
     free_blocks(indices);

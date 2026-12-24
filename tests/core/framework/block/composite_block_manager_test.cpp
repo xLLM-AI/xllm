@@ -2930,11 +2930,10 @@ TEST_P(LinearStateWindowTest,
                                 /*speculative_tokens=*/0,
                                 concurrent);
     BlockManager& leaf = *manager->leaf_of(BlockType::LINEAR);
-    Sequence sequence = make_sequence(0, std::vector<int32_t>(9, 7));
     {
-      auto first = leaf.reserve_recurrent_slot({}, &sequence);
+      auto first = leaf.reserve_recurrent_slot({});
       ASSERT_TRUE(first.has_value());
-      auto second = leaf.reserve_recurrent_slot({}, &sequence);
+      auto second = leaf.reserve_recurrent_slot({});
       ASSERT_TRUE(second.has_value());
       ASSERT_EQ(leaf.num_used_blocks(), 2u);
       first = std::move(second);
@@ -2942,6 +2941,7 @@ TEST_P(LinearStateWindowTest,
     }
     EXPECT_EQ(leaf.num_used_blocks(), 0u);
     EXPECT_EQ(leaf.num_free_blocks(), leaf.num_total_blocks());
+    Sequence sequence = make_sequence(0, std::vector<int32_t>(9, 7));
     ASSERT_TRUE(manager->allocate_sequence(&sequence, /*num_tokens=*/4));
     ASSERT_EQ(sequence.kv_state().num_blocks(BlockType::LINEAR), 1u);
     EXPECT_EQ(sequence.kv_state().blocks(BlockType::LINEAR).back().manager(),
@@ -2972,9 +2972,9 @@ TEST_P(LinearStateWindowTest, PartialKvGrowthReleasesOnlyNewBlocks) {
         : BlockManagerImpl(options) {}
 
     std::vector<Block> allocate(size_t num_blocks,
-                                const void* placement_hint) override {
+                                SlabPlacement* placement) override {
       return BlockManagerImpl::allocate(std::min(num_blocks, size_t{2}),
-                                        placement_hint);
+                                        placement);
     }
   };
 
@@ -3983,6 +3983,41 @@ TEST_F(SharedSlabKVCacheBlockTest, ReportsSharedPayloadBytesAndTypedCapacity) {
   linear.clear();
   EXPECT_EQ(manager.num_used_blocks(), 0u);
   EXPECT_EQ(manager.num_free_blocks(), 1024u);
+}
+
+TEST_F(SharedSlabKVCacheBlockTest,
+       ResetDropsSlabAffinityWhileBlocksRemainLeased) {
+  const BlockManager::Options options =
+      slab_options(/*num_allocatable_slabs=*/6);
+  for (const bool reset : {false, true}) {
+    SCOPED_TRACE(reset);
+    CompositeBlockManager manager(build_composite_partitions(options), options);
+    BlockManager& full = *manager.leaf_of(BlockType::KV);
+    const auto& pool = full.options().shared_block_pool();
+    Sequence sequence = MakeTestSequence(/*index=*/0, {1, 2, 3, 4});
+
+    // Fill two KV slabs and pin the first page across a possible reset.
+    ASSERT_TRUE(manager.allocate_sequence(&sequence, /*num_tokens=*/2));
+    KVCacheBlockLease lease(
+        {sequence.kv_state().blocks(BlockType::KV).front()});
+    auto other = full.allocate(/*num_blocks=*/3);
+    ASSERT_EQ(other.size(), 3u);
+    const int32_t first_page = pool->final_full_page(other.front().id());
+    const int32_t second_page = pool->final_full_page(other.back().id());
+    if (reset) {
+      manager.deallocate_for_sequence(&sequence);
+    }
+
+    // Open a hole in each slab. Growth prefers the first slab, but after a
+    // reset the newest free page should win even at the same sequence address.
+    other.front() = Block();
+    other.pop_back();
+    ASSERT_TRUE(manager.allocate_sequence(&sequence, reset ? 2 : 4));
+    const auto& block = sequence.kv_state().blocks(BlockType::KV).back();
+    EXPECT_EQ(pool->final_full_page(block.id()),
+              reset ? second_page : first_page);
+    manager.deallocate_for_sequence(&sequence);
+  }
 }
 
 TEST_F(SharedSlabKVCacheBlockTest,
