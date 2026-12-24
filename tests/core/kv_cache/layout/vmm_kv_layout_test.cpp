@@ -112,6 +112,26 @@ TEST(VmmKVLayoutTest, CountsHybridTargetAndFullAttentionDraftLayers) {
 }
 
 #if defined(USE_NPU)
+TEST(VmmKVLayoutTest, UnownedIndexerDoesNotChangePageAlignment) {
+  ModelArgs args;
+  args.n_layers(2)
+      .n_heads(1)
+      .n_kv_heads(1)
+      .head_dim(128)
+      .index_n_heads(1)
+      .index_head_dim(64)
+      .indexer_enabled_layers({false, false});
+  KVCacheCapacity capacity;
+  capacity.n_blocks(128).block_size(128).n_layers(2);
+  attach_model_layout(capacity, args);
+  const VmmKVLayout layout(capacity);
+
+  // The narrower INDEX would double the number of blocks per group.
+  EXPECT_EQ(layout.physical_pages(kPageSize), 4u);
+  EXPECT_EQ(layout.block_capacity(4, kPageSize), 64u);
+  EXPECT_EQ(layout.resident_bytes(), 0);
+}
+
 TEST(VmmKVLayoutTest, SparseIndexerOwnershipChangesPagesWithoutChangingBlocks) {
   ModelArgs args;
   args.model_type("glm_moe_dsa")
@@ -131,6 +151,10 @@ TEST(VmmKVLayoutTest, SparseIndexerOwnershipChangesPagesWithoutChangingBlocks) {
   attach_model_layout(capacity, args);
   VmmKVLayout sparse(capacity);
   // 128 blocks per group: 32 key pages + 4 rotary + 4 index pages.
+  const auto pages = sparse.page_layout(kPageSize);
+  EXPECT_EQ(pages.pages_per_tensor(0), 8u);
+  EXPECT_EQ(pages.pages_per_tensor(1), 1u);
+  EXPECT_EQ(pages.pages_per_tensor(2), 2u);
   EXPECT_EQ(sparse.physical_pages(kPageSize), 40u);
   EXPECT_EQ(sparse.block_capacity(40, kPageSize), 128u);
   args.index_topk_pattern("FFFF");

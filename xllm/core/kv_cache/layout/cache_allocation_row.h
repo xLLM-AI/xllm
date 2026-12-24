@@ -15,6 +15,7 @@ limitations under the License.
 
 #pragma once
 
+#include <glog/logging.h>
 #include <torch/types.h>
 
 #include <cstdint>
@@ -65,7 +66,9 @@ class CacheAllocationRow final {
         views_(std::move(views)),
         row_stride_bytes_(torch::elementSize(dtype)) {
     for (const int64_t dim : shape_) {
-      row_stride_bytes_ *= dim;
+      const bool overflow =
+          __builtin_mul_overflow(row_stride_bytes_, dim, &row_stride_bytes_);
+      CHECK(!overflow) << "Cache row size overflow for " << role_.to_string();
     }
   }
 
@@ -83,6 +86,10 @@ class CacheAllocationRow final {
   }
   int64_t row_stride_bytes() const { return row_stride_bytes_; }
   int64_t bytes_per_unit() const { return rows_per_unit_ * row_stride_bytes_; }
+
+  int64_t bytes_per_unit_across_layers() const {
+    return bytes_per_unit() * static_cast<int64_t>(layers_.size());
+  }
 
   std::vector<int64_t> bind(int64_t units) const {
     std::vector<int64_t> dims;

@@ -26,6 +26,9 @@ enum class CacheNamespace : int8_t {
   SPEC_DRAFT = 1,
 };
 
+// Physical backing of a tensor, independent of how its partition retains data.
+enum class CachePlacement : int8_t { RESIDENT, SHARED_SLAB, VMM };
+
 // Selected once by the backend, then carried with capacity and shape metadata.
 enum class KPoolCacheLayout : int8_t { PACKED = 0, COMPRESSED_WITH_TAIL = 1 };
 

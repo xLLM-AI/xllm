@@ -50,15 +50,12 @@ torch::Tensor alloc_cache_tensor(KVCacheTensorRole role,
                                  const std::vector<int64_t>& shape,
                                  torch::ScalarType dtype,
                                  const KVCacheCreateOptions& create_options) {
-  std::shared_ptr<KVTensorAllocator> allocator =
-      create_options.tensor_allocator();
-  // Linear state is indexed by request slots and remains resident independently
-  // of the scheduler's paged KV blocks.
-  const bool resident_state =
-      create_options.enable_vmm_kvcache() &&
-      (role == KVCacheTensorRole::CONV || role == KVCacheTensorRole::SSM);
-  if (allocator == nullptr || resident_state) {
-    allocator = default_kv_tensor_allocator();
+  const auto& allocator = create_options.tensor_allocator();
+  if (allocator == nullptr ||
+      (create_options.enable_vmm_kvcache() &&
+       create_options.placement(role) == CachePlacement::RESIDENT)) {
+    return default_kv_tensor_allocator()->allocate(
+        role, shape, dtype, create_options.device());
   }
   return allocator->allocate(role, shape, dtype, create_options.device());
 }
@@ -140,17 +137,6 @@ KVCacheTensors create_kv_cache_tensors(
                                              create_options);
   }
 #elif defined(USE_NPU)
-  if (create_options.static_layout() != nullptr) {
-    tensors.key_cache = alloc_cache_tensor(KVCacheTensorRole::KEY,
-                                           kv_cache_shape.key_cache_shape(),
-                                           create_options.kv_dtype(),
-                                           create_options);
-    tensors.value_cache = alloc_cache_tensor(KVCacheTensorRole::VALUE,
-                                             kv_cache_shape.value_cache_shape(),
-                                             create_options.kv_dtype(),
-                                             create_options);
-    return tensors;
-  }
   CHECK(!create_options.enable_vmm_kvcache() ||
         !create_options.use_npu_nz_layout())
       << "Virtual memory does not support the NPU NZ KV cache layout.";
@@ -163,6 +149,9 @@ KVCacheTensors create_kv_cache_tensors(
   auto allocate = [&](KVCacheTensorRole role,
                       const std::vector<int64_t>& shape,
                       torch::ScalarType dtype) -> torch::Tensor {
+    if (create_options.placement(role) == CachePlacement::SHARED_SLAB) {
+      return alloc_cache_tensor(role, shape, dtype, create_options);
+    }
     if (create_options.tensor_allocator() != nullptr) {
       return at_npu::native::npu_format_cast(
           alloc_cache_tensor(role, shape, dtype, create_options),
@@ -276,7 +265,8 @@ IndexedKVCacheTensors create_indexed_kv_cache_tensors(
                                            kv_cache_shape.index_cache_shape(),
                                            index_dtype,
                                            create_options);
-  if (!create_options.enable_vmm_kvcache() &&
+  if (create_options.placement(KVCacheTensorRole::INDEX) !=
+          CachePlacement::VMM &&
       create_options.tensor_allocator() != nullptr) {
     tensors.index_cache.zero_();
   }
@@ -355,37 +345,22 @@ LinearAttentionKVCacheTensors create_linear_attention_kv_cache_tensors(
   CHECK_NE(conv_dtype, torch::kFloat8_e4m3fn)
       << "FP8 KV pages require the model dtype for Conv state.";
 
+  auto allocate = [&](KVCacheTensorRole role,
+                      const std::vector<int64_t>& shape,
+                      torch::ScalarType dtype) {
 #if defined(USE_NPU)
-  if (create_options.static_layout() != nullptr) {
-    tensors.conv_cache = alloc_cache_tensor(KVCacheTensorRole::CONV,
-                                            kv_cache_shape.conv_cache_shape(),
-                                            conv_dtype,
-                                            create_options);
-    tensors.ssm_cache = alloc_cache_tensor(KVCacheTensorRole::SSM,
-                                           kv_cache_shape.ssm_cache_shape(),
-                                           create_options.ssm_dtype(),
-                                           create_options);
-    return tensors;
-  }
-  tensors.conv_cache =
-      alloc_npu_zeroed_tensor(kv_cache_shape.conv_cache_shape(),
-                              conv_dtype,
-                              ACL_FORMAT_ND,
-                              create_options);
-  tensors.ssm_cache = alloc_npu_zeroed_tensor(kv_cache_shape.ssm_cache_shape(),
-                                              create_options.ssm_dtype(),
-                                              ACL_FORMAT_ND,
-                                              create_options);
-#else
-  tensors.conv_cache = alloc_cache_tensor(KVCacheTensorRole::CONV,
-                                          kv_cache_shape.conv_cache_shape(),
-                                          conv_dtype,
-                                          create_options);
-  tensors.ssm_cache = alloc_cache_tensor(KVCacheTensorRole::SSM,
-                                         kv_cache_shape.ssm_cache_shape(),
-                                         create_options.ssm_dtype(),
-                                         create_options);
+    if (create_options.placement(role) == CachePlacement::RESIDENT) {
+      return alloc_npu_zeroed_tensor(
+          shape, dtype, ACL_FORMAT_ND, create_options);
+    }
 #endif
+    return alloc_cache_tensor(role, shape, dtype, create_options);
+  };
+  tensors.conv_cache = allocate(
+      KVCacheTensorRole::CONV, kv_cache_shape.conv_cache_shape(), conv_dtype);
+  tensors.ssm_cache = allocate(KVCacheTensorRole::SSM,
+                               kv_cache_shape.ssm_cache_shape(),
+                               create_options.ssm_dtype());
 
   return tensors;
 }

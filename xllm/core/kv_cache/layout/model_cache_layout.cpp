@@ -713,7 +713,7 @@ int64_t ModelCacheLayout::bytes_per_unit(BlockType pool) const {
   int64_t bytes = 0;
   for (const auto& row : allocation_rows_) {
     if (row.pool() == pool) {
-      bytes += row.bytes_per_unit() * static_cast<int64_t>(row.layers().size());
+      bytes += row.bytes_per_unit_across_layers();
     }
   }
   return bytes;
