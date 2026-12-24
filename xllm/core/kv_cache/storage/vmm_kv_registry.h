@@ -27,15 +27,37 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "core/kv_cache/layout/cache_layout_types.h"
+#include "core/kv_cache/layout/kv_cache_tensor_role.h"
 #include "core/kv_cache/storage/vmm_kv_regions.h"
 
 namespace xllm {
+
+// Local to a registry model ID. Target and draft may use the same ordinals.
+struct VmmKVPartition {
+  CacheNamespace cache_namespace = CacheNamespace::MAIN;
+  uint32_t ordinal = 0;
+};
+
+inline bool operator==(const VmmKVPartition& lhs, const VmmKVPartition& rhs) {
+  return lhs.cache_namespace == rhs.cache_namespace &&
+         lhs.ordinal == rhs.ordinal;
+}
 
 // Owns and synchronizes worker-local model KV mappings. The runtime supplies
 // device/page geometry and must stop all tensor users before erasing mappings.
 class VmmKVRegistry final {
  public:
   void init(const torch::Device& device, size_t page_size);
+
+  std::vector<torch::Tensor> create_tensors(
+      const std::string& model_id,
+      VmmKVPartition partition,
+      KVCacheTensorRole role,
+      const std::vector<int64_t>& dims,
+      torch::ScalarType dtype,
+      int64_t num_layers,
+      const std::vector<bool>& layer_owned);
 
   std::vector<torch::Tensor> create_k_tensors(
       const std::string& model_id,
@@ -62,16 +84,27 @@ class VmmKVRegistry final {
   bool bind_mapping_group(const std::string& group_id,
                           std::vector<std::string> member_ids);
 
-  bool can_prepare_mapping(const std::string& model_id,
-                           const std::vector<offset_t>& offsets) const;
-  bool map(const std::string& model_id, const std::vector<offset_t>& offsets);
-  bool unmap(const std::string& model_id, const std::vector<offset_t>& offsets);
-  std::optional<int64_t> num_layers(const std::string& model_id) const;
+  // A model-only request addresses its sole partition, including an MTP
+  // draft registered under its own model ID.
+  bool can_prepare_mapping(
+      const std::string& model_id,
+      const std::vector<offset_t>& offsets,
+      std::optional<VmmKVPartition> partition = std::nullopt) const;
+  bool map(const std::string& model_id,
+           const std::vector<offset_t>& offsets,
+           std::optional<VmmKVPartition> partition = std::nullopt);
+  bool unmap(const std::string& model_id,
+             const std::vector<offset_t>& offsets,
+             std::optional<VmmKVPartition> partition = std::nullopt);
+  std::optional<int64_t> num_layers(
+      const std::string& model_id,
+      std::optional<VmmKVPartition> partition = std::nullopt) const;
 
   std::optional<VmmKVBlockGlobalOffsets> get_global_offsets_for_block(
       const std::string& model_id,
       int64_t layer_id,
-      int64_t block_id) const;
+      int64_t block_id,
+      std::optional<VmmKVPartition> partition = std::nullopt) const;
 
   // Returns offsets relative to the shared physical-page mapping, or
   // {UINT64_MAX, UINT64_MAX} when the model/block has no valid mapping.
@@ -86,8 +119,18 @@ class VmmKVRegistry final {
   void clear();
 
  private:
+  struct PartitionRegions {
+    VmmKVPartition partition;
+    VmmKVRegions regions;
+  };
+
+  const VmmKVRegions* find_regions(
+      const std::string& model_id,
+      std::optional<VmmKVPartition> partition = std::nullopt) const;
+
   bool collect_page_targets(
       const std::string& model_id,
+      std::optional<VmmKVPartition> partition,
       const std::vector<offset_t>& offsets,
       std::vector<std::pair<MappedVirtualMemoryRegion*, offset_t>>& targets)
       const;
@@ -97,7 +140,7 @@ class VmmKVRegistry final {
   bool initialized_ = false;
   torch::Device device_{torch::kCPU};
   size_t page_size_ = 0;
-  std::unordered_map<std::string, VmmKVRegions> regions_;
+  std::unordered_map<std::string, std::vector<PartitionRegions>> regions_;
   std::unordered_map<std::string, std::vector<std::string>> mapping_groups_;
   std::unordered_map<std::string, std::string> member_groups_;
   std::unordered_set<std::string> mapping_started_;

@@ -104,6 +104,7 @@ cc_library(
     vmm_kv_tensor_allocator.cpp
   DEPS
     :kv_cache_memory_interfaces
+    :kv_cache_shape
     :virtual_memory_torch
     glog::glog
     torch

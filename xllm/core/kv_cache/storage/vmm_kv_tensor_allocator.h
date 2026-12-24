@@ -20,19 +20,30 @@ limitations under the License.
 #include <string>
 #include <vector>
 
+#include "core/kv_cache/layout/cache_layout_types.h"
 #include "core/kv_cache/storage/kv_tensor_allocator.h"
 
 namespace xllm {
 
+class CacheAllocationRow;
+class ModelCacheLayout;
 class VmmKVRegistry;
+struct VmmKVPartition;
 
-// Supplies model-wide virtual mappings through the cache allocation interface.
 // The registry must outlive the allocator and all uses of its tensor views.
 std::shared_ptr<KVTensorAllocator> create_vmm_kv_tensor_allocator(
     VmmKVRegistry& registry,
-    std::string model_id,
+    const std::string& model_id,
+    CacheNamespace cache_namespace,
+    const ModelCacheLayout& layout,
+    int64_t num_blocks);
+
+std::shared_ptr<KVTensorAllocator> create_vmm_kv_tensor_allocator(
+    VmmKVRegistry& registry,
+    const std::string& model_id,
+    VmmKVPartition partition,
     int64_t num_layers,
-    std::vector<bool> index_layer_owned = {},
-    std::vector<bool> kv_layer_owned = {});
+    const std::vector<CacheAllocationRow>& rows,
+    int64_t num_blocks);
 
 }  // namespace xllm

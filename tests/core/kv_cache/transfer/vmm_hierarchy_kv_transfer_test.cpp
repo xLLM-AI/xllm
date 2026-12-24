@@ -85,8 +85,12 @@ class VmmHierarchyKVTransferTest : public ::testing::Test {
     create_options.device(device_.unwrap())
         .model_id("host_round_trip")
         .enable_vmm_kvcache(true)
-        .tensor_allocator(create_vmm_kv_tensor_allocator(
-            registry_, "host_round_trip", kLayerCount));
+        .tensor_allocator(
+            create_vmm_kv_tensor_allocator(registry_,
+                                           "host_round_trip",
+                                           CacheNamespace::MAIN,
+                                           *capacity.model_layout(),
+                                           capacity.n_blocks()));
     std::vector<KVCache> caches;
     allocate_kv_caches(caches, cache_shape, create_options);
     ASSERT_EQ(caches.size(), static_cast<size_t>(kLayerCount));
