@@ -110,7 +110,10 @@ MiniMax-H3 runs with `--model_impl=python` on Ascend. The
 [backend registration](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/npu_model_metadata.h)
 preserves the checkpoint type even with a custom `--model_id`.
 [`PyDiTModel`](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/dit/py_dit_model.cpp)
-provides media preprocessing and process group operations to the Python pipeline.
+provides process group operations to the Python pipeline. The pipeline prepares
+keyframes and reference images, video and audio in
+[`minimax_h3_media.py`](https://github.com/xLLM-AI/xllm/blob/main/xllm/python/dit/models/vaes/minimax_h3_media.py)
+before VAE encoding.
 
 Each request supplies H3 prompt embeddings and token tags for one video.
 `prepare_conditioning()` refines these features before denoising. The

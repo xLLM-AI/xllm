@@ -23,6 +23,12 @@ from diffusers.models.autoencoders.autoencoder_kl_minimax_h3 import MiniMaxH3Vid
 from torch import nn
 
 from xllm.python.dit.models.transformers.minimax_h3 import AUDIO_CHANNELS, ReferenceBlock
+from xllm.python.dit.models.vaes.minimax_h3_media import (
+    AudioGeometry,
+    prepare_reference_audio,
+    prepare_reference_image,
+    prepare_reference_video,
+)
 from xllm.python.dit.parallel import StateDictShard, TensorParallel, load_component_weights
 
 _VIDEO_TILE_BATCH_SIZE = 2
@@ -202,37 +208,6 @@ class _StagedDecoder(nn.Module):
         return result
 
 
-def _unbatched_reference_media(tensor: torch.Tensor, dim: int, description: str) -> torch.Tensor:
-    if tensor.dim() == dim:
-        if tensor.size(0) != 1:
-            raise ValueError(f"MiniMax-H3 {description} batch size must be 1")
-        return tensor[0]
-    if tensor.dim() == dim - 1:
-        return tensor
-    raise ValueError(f"MiniMax-H3 {description} must have {dim} dimensions")
-
-
-def _unbatch_reference_image(tensor: torch.Tensor) -> torch.Tensor:
-    image = _unbatched_reference_media(tensor, 4, "reference image")
-    if image.dim() != 3 or image.size(0) != 3:
-        raise ValueError("MiniMax-H3 reference image must be [3, H, W]")
-    return image
-
-
-def _unbatch_reference_video(tensor: torch.Tensor) -> torch.Tensor:
-    video = _unbatched_reference_media(tensor, 5, "reference video")
-    if video.dim() != 4 or video.size(1) != 3 or video.size(0) <= 0:
-        raise ValueError("MiniMax-H3 reference video must be [T, 3, H, W] with T > 0")
-    return video
-
-
-def _unbatch_reference_audio(tensor: torch.Tensor, channels: int) -> torch.Tensor:
-    audio = _unbatched_reference_media(tensor, 3, "reference audio")
-    if audio.dim() != 2 or audio.size(0) != channels:
-        raise ValueError(f"MiniMax-H3 reference audio must be [{channels}, S]")
-    return audio
-
-
 class MiniMaxH3VideoDecoder(AutoencoderKLMiniMaxH3):
     _tile_parallel: TileParallel
     _decode_fp16: bool
@@ -380,6 +355,8 @@ def load_video_decoder(
     config = MiniMaxH3VideoDecoder.load_config(path)
     with torch.device("meta"):
         model = MiniMaxH3VideoDecoder.from_config(config)
+    if not 0 <= model.config.token_drop < model.tokens_chunk_size < model.config.clip_length:
+        raise ValueError("Invalid MiniMax-H3 video VAE clip length or token drop")
     if not with_encoder:
         del model.encoder, model.quant_conv
     if partition is not None and partition.rank != group.rank % 2:
@@ -418,13 +395,6 @@ class MiniMaxH3AudioCodec(AutoencoderKLMiniMaxH3Audio):
 
 
 @dataclass(frozen=True)
-class AudioGeometry:
-    sampling_rate: int
-    hop_length: int
-    latent_channels: int
-
-
-@dataclass(frozen=True)
 class _ReferenceData:
     blocks: tuple[ReferenceBlock, ...]
     video_latents: tuple[torch.Tensor, ...]
@@ -436,8 +406,7 @@ def encode_reference_media(
     num_frames: int,
     fps: float,
     *,
-    prepare_visual: Callable[[torch.Tensor, float | None, float, int], torch.Tensor],
-    prepare_audio: Callable[[torch.Tensor, int, float], tuple[torch.Tensor, int]],
+    canvas_multiple: int,
     video_encoder: MiniMaxH3VideoDecoder,
     audio_codec: MiniMaxH3AudioCodec | None,
     audio_geometry: AudioGeometry,
@@ -451,22 +420,29 @@ def encode_reference_media(
         if name == "prompt_audio_in_video":
             continue
         if name == "image":
-            image = _unbatch_reference_image(tensor)
-            pixels = prepare_visual(image, None, fps, num_frames)
+            pixels = prepare_reference_image(tensor, canvas_multiple)
             latent = video_encoder.encode_reference_condition(pixels.to(device, torch.uint8).unsqueeze(0).unsqueeze(2))
             blocks.append(ReferenceBlock("image", *latent.shape[2:]))
             video_latents.append(latent)
             continue
         if name == "prompt_video":
-            video = _unbatch_reference_video(tensor)
             source_fps = float(parameters["prompt_video_fps"])
             has_audio = index + 1 < len(media_sources) and media_sources[index + 1][0] == "prompt_audio_in_video"
             audio_latents = 0
             soundtrack = None
             if has_audio:
-                soundtrack = _unbatch_reference_audio(media_sources[index + 1][2], AUDIO_CHANNELS)
-                soundtrack, audio_latents = prepare_audio(soundtrack, num_frames, fps)
-            video_pixels = prepare_visual(video, source_fps, fps, num_frames)
+                soundtrack, audio_latents = prepare_reference_audio(
+                    media_sources[index + 1][2], num_frames, fps, audio_geometry
+                )
+            video_pixels = prepare_reference_video(
+                tensor,
+                source_fps,
+                fps,
+                num_frames,
+                canvas_multiple=canvas_multiple,
+                clip_length=video_encoder.config.clip_length,
+                latents_per_clip=video_encoder.tokens_chunk_size,
+            )
             latent = video_encoder.encode_reference_condition(
                 video_pixels.permute(1, 0, 2, 3).to(device, torch.uint8).unsqueeze(0)
             )
@@ -475,8 +451,7 @@ def encode_reference_media(
             if soundtrack is not None:
                 audio_inputs.append((soundtrack, AUDIO_CHANNELS * audio_latents))
             continue
-        audio = _unbatch_reference_audio(tensor, AUDIO_CHANNELS)
-        audio, audio_latents = prepare_audio(audio, num_frames, fps)
+        audio, audio_latents = prepare_reference_audio(tensor, num_frames, fps, audio_geometry)
         blocks.append(ReferenceBlock("audio", audio_latents=audio_latents))
         audio_inputs.append((audio, AUDIO_CHANNELS * audio_latents))
 
@@ -496,8 +471,11 @@ def encode_reference_media(
 
 def load_audio_geometry(path: str) -> AudioGeometry:
     config = AutoencoderKLMiniMaxH3Audio.load_config(path)
-    hop_length = prod(config["encoder_rates"])
-    if config["sampling_rate"] != 32000 or hop_length <= 0 or 32000 % hop_length:
+    rates = config["encoder_rates"]
+    if not rates or min(rates) <= 0:
+        raise ValueError("MiniMax-H3 audio VAE requires positive encoder rates")
+    hop_length = prod(rates)
+    if config["sampling_rate"] != 32000 or 32000 % hop_length:
         raise ValueError("MiniMax-H3 T2VA requires a 32 kHz audio VAE with an integral latent rate")
     return AudioGeometry(config["sampling_rate"], hop_length, config["latent_channels"])
 

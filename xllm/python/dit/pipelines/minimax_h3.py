@@ -37,6 +37,7 @@ from xllm.python.dit.models.transformers.minimax_h3 import (
     fill_audio_rope_positions,
     video_rope_time_positions,
 )
+from xllm.python.dit.models.vaes.minimax_h3_media import prepare_keyframe_image
 from xllm.python.dit.models.vaes.minimax_h3_vae import (
     TileParallel,
     encode_reference_media,
@@ -268,9 +269,6 @@ class MiniMaxH3Pipeline:
         video_vae_fp16: bool = False,
         vae_barrier: Callable[[], None] | None = None,
         sp_exchange_async: AsyncExchange | None = None,
-        prepare_keyframe_image: Callable[[torch.Tensor, int, int, bool], torch.Tensor] | None = None,
-        prepare_reference_media: Callable[[torch.Tensor, float | None, float, int], torch.Tensor] | None = None,
-        prepare_reference_audio: Callable[[torch.Tensor, int, float], tuple[torch.Tensor, int]] | None = None,
     ) -> None:
         if video_vae_fp16 and vae_decoder_partition:
             raise ValueError("MiniMax-H3 FP16 video VAE decode cannot be combined with VAE decoder partitioning")
@@ -279,12 +277,8 @@ class MiniMaxH3Pipeline:
             raise ValueError("MiniMax-H3 FP16 video VAE decode requires an NPU")
         if task_type not in ("fl2va", "ref2va"):
             raise ValueError(f"Unsupported MiniMax-H3 task_type: {task_type}")
-        if task_type == "fl2va" and prepare_keyframe_image is None:
-            raise ValueError("MiniMax-H3 FL2VA requires the xLLM keyframe image processor")
         if tp_size > 1 and tp_broadcast is None:
             raise ValueError("MiniMax-H3 requires a TP broadcast callback for media conditioning")
-        if task_type == "ref2va" and (prepare_reference_media is None or prepare_reference_audio is None):
-            raise ValueError("MiniMax-H3 Ref2VA requires the xLLM reference media processors")
         self._cache_runtime = None
         self._cache_stack = None
         self._cache_reduce_mean = None
@@ -316,9 +310,6 @@ class MiniMaxH3Pipeline:
             )
         if w8a8_enabled and self._serialized_w8a8_tensors:
             raise ValueError("Disable dit_online_quantization when loading a serialized MiniMax-H3 W8A8 checkpoint")
-        self._prepare_keyframe_image = prepare_keyframe_image
-        self._prepare_reference_media = prepare_reference_media
-        self._prepare_reference_audio = prepare_reference_audio
         self._rainfusion_enabled = rainfusion_enabled
         self._rainfusion_wide = rainfusion_wide
         self._w8a8_enabled = w8a8_enabled
@@ -560,7 +551,7 @@ class MiniMaxH3Pipeline:
             width = geometry.latent_width * geometry.spatial_ratio
             latents = []
             for index, image in enumerate(images):
-                pixels = self._prepare_keyframe_image(image[0], height, width, index > 0)
+                pixels = prepare_keyframe_image(image, height, width, is_follower=index > 0)
                 pixels = pixels.to(self._device, torch.uint8).unsqueeze(0).unsqueeze(2)
                 latents.append(self._video_decoder.encode_reference_condition(pixels))
             rows = torch.cat(_pack_video_conditions(latents, geometry, scheduler, seed), dim=1)
@@ -635,8 +626,7 @@ class MiniMaxH3Pipeline:
                 media_sources,
                 geometry.output_frames,
                 fps,
-                prepare_visual=self._prepare_reference_media,
-                prepare_audio=self._prepare_reference_audio,
+                canvas_multiple=geometry.spatial_ratio * geometry.patch_height,
                 video_encoder=self._video_decoder,
                 audio_codec=self._audio_codec if self._tp.rank == 0 else None,
                 audio_geometry=self._audio_geometry,

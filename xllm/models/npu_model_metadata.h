@@ -83,33 +83,8 @@ REGISTER_MODEL_ARGS(QwenImageTransformer2DModel,
                     [&] { LOAD_ARG_OR(dtype, "dtype", "bfloat16"); });
 REGISTER_MODEL_ARGS(WanTransformer3DModel,
                     [&] { LOAD_ARG_OR(dtype, "dtype", "bfloat16"); });
-
-// Python loads the H3 weights. The worker still needs the transformer dtype
-// and the checkpoint geometry used by the C++ media processors.
-REGISTER_MODEL_ARGS(MiniMaxH3Transformer3DModel, [&] {
-  LOAD_ARG_OR(dtype, "dtype", "bfloat16");
-  LOAD_ARG_OR(video_patch_size, "patch_size", (std::vector<int64_t>{1, 2, 2}));
-});
-
-REGISTER_MODEL_ARGS(AutoencoderKLMiniMaxH3, [&] {
-  LOAD_ARG_OR(block_out_channels,
-              "block_out_channels",
-              (std::vector<int64_t>{128, 256, 256, 512, 512, 1024}));
-  LOAD_ARG_OR(spatial_downsample_factors,
-              "spatial_downsample_factors",
-              (std::vector<int64_t>{2, 2, 2, 2, 1, 1}));
-  LOAD_ARG_OR(temporal_downsample_factors,
-              "temporal_downsample_factors",
-              (std::vector<int64_t>{1, 2, 2, 1, 1, 1}));
-  LOAD_ARG_OR(clip_length, "clip_length", 17);
-  LOAD_ARG_OR(token_drop, "token_drop", 3);
-});
-
-REGISTER_MODEL_ARGS(AutoencoderKLMiniMaxH3Audio, [&] {
-  LOAD_ARG_OR(
-      encoder_rates, "encoder_rates", (std::vector<int64_t>{2, 4, 4, 5, 5}));
-  LOAD_ARG_OR(sampling_rate, "sampling_rate", 32000);
-});
+REGISTER_MODEL_ARGS(MiniMaxH3Transformer3DModel,
+                    [&] { LOAD_ARG_OR(dtype, "dtype", "bfloat16"); });
 
 REGISTER_MODEL_ARGS(deepseek_v2, [&] {
   LOAD_ARG_OR(model_type, "model_type", "deepseek_v2");
