@@ -157,14 +157,9 @@ TYPED_TEST(SharedMemoryFullLeaseInputTest,
                          ->current_test_info()
                          ->test_suite_name();
   std::replace(name.begin(), name.end(), '/', '_');
-  bool is_creator = false;
   constexpr size_t kSegmentBytes = 1 << 20;
-  SharedMemoryTransport writer(
-      name, kSegmentBytes, is_creator, ForwardType::RAW_INPUT);
-  ASSERT_TRUE(is_creator);
-  SharedMemoryTransport reader(
-      name, kSegmentBytes, is_creator, ForwardType::RAW_INPUT);
-  ASSERT_FALSE(is_creator);
+  SharedMemoryTransport writer(name, kSegmentBytes);
+  SharedMemoryTransport reader(name, kSegmentBytes);
   TypeParam source = make_input<TypeParam>({});
   source.input_params.embedding.full_block_slot_rows = {
       4, 120, 122, 6, 180, 182};
@@ -223,18 +218,17 @@ TYPED_TEST(SharedMemoryInputTest, PreservesSparseCacheSlotsAcrossShmAndRpc) {
   TypeParam lazy;
   ASSERT_TRUE(lazy.from_packed_attachment(metadata, attachment));
   attachment.clear();
-  const TypeParam rpc = lazy.to(torch::kCPU, torch::kFloat32);
+  const TypeParam rpc =
+      lazy.to(/*device=*/torch::kCPU, /*dtype=*/torch::kFloat32);
 
   const std::string name = "forward_cache_slots_" + std::to_string(getpid());
-  bool creator = false;
-  SharedMemoryTransport writer(
-      name, /*size=*/1 << 20, creator, ForwardType::RAW_INPUT);
-  SharedMemoryTransport reader(
-      name, /*size=*/1 << 20, creator, ForwardType::RAW_INPUT);
+  constexpr size_t kSegmentBytes = 1 << 20;
+  SharedMemoryTransport writer(name, kSegmentBytes);
+  SharedMemoryTransport reader(name, kSegmentBytes);
   const auto policy = InputDeviceMaterializationPolicy::DEFER_TO_WORKER_PREPARE;
   TypeParam decoded;
   ASSERT_TRUE(writer.input_write(source));
-  ASSERT_TRUE(reader.input_read(decoded, torch::kCPU, policy));
+  ASSERT_TRUE(reader.input_read(decoded, /*device=*/torch::kCPU, policy));
   ASSERT_EQ(rpc.input_params.multi_block_tables.size(), tables.size());
   ASSERT_EQ(decoded.input_params.multi_block_tables.size(), tables.size());
   for (size_t slot = 0; slot < tables.size(); ++slot) {
@@ -249,7 +243,7 @@ TYPED_TEST(SharedMemoryInputTest, PreservesSparseCacheSlotsAcrossShmAndRpc) {
   tables.erase(tables.begin() + 1);
   tables.pop_back();
   ASSERT_TRUE(writer.input_write(source));
-  ASSERT_TRUE(reader.input_read(decoded, torch::kCPU, policy));
+  ASSERT_TRUE(reader.input_read(decoded, /*device=*/torch::kCPU, policy));
   ASSERT_EQ(decoded.input_params.multi_block_tables.size(), 2u);
   EXPECT_TRUE(
       torch::equal(decoded.input_params.multi_block_tables[1], tables[1]));
@@ -316,14 +310,9 @@ TYPED_TEST(SharedMemoryInputTest,
                          ->current_test_info()
                          ->test_suite_name();
   std::replace(name.begin(), name.end(), '/', '_');
-  bool is_creator = false;
   constexpr size_t kSegmentBytes = 1 << 20;
-  SharedMemoryTransport writer(
-      name, kSegmentBytes, is_creator, ForwardType::RAW_INPUT);
-  ASSERT_TRUE(is_creator);
-  SharedMemoryTransport reader(
-      name, kSegmentBytes, is_creator, ForwardType::RAW_INPUT);
-  ASSERT_FALSE(is_creator);
+  SharedMemoryTransport writer(name, kSegmentBytes);
+  SharedMemoryTransport reader(name, kSegmentBytes);
   const LayerOffsets expected = make_sparse_role_offsets();
   TypeParam source = make_input<TypeParam>(expected);
   ASSERT_TRUE(SharedMemoryTransport::can_write_input(source, kSegmentBytes));
@@ -408,11 +397,8 @@ TEST_F(VlmSharedMemoryInputTest,
        SharedVisualPayloadSurvivesPublisherSourceRelease) {
   const auto expected = torch::arange(12, torch::kFloat32).reshape({3, 4});
   const std::string name = "/xllm_visual_input_" + std::to_string(getpid());
-  bool creator = false;
-  SharedMemoryTransport writer(
-      name, /*size=*/1 << 20, creator, ForwardType::RAW_INPUT);
-  SharedMemoryTransport reader(
-      name, /*size=*/1 << 20, creator, ForwardType::RAW_INPUT);
+  SharedMemoryTransport writer(name, /*size=*/1 << 20);
+  SharedMemoryTransport reader(name, /*size=*/1 << 20);
   {
     ForwardInput source = make_input<ForwardInput>({});
     source.input_params.multimodal.emplace();

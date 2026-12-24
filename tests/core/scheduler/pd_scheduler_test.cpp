@@ -364,15 +364,14 @@ class TestPDScheduler final : public PDScheduler {
         [&] { PDScheduler::enqueue_dispatched_request(std::move(request)); });
   }
 
-  bool decode_recv_first_generation(
-      const std::string& req_id,
-      const std::string& reservation_id,
-      const Token& first_token,
-      double time_to_first_token_latency_seconds,
-      double upstream_elapsed_seconds,
-      std::optional<PDPullSource> pull_source,
-      torch::Tensor mtp_bootstrap_embedding = torch::Tensor(),
-      int32_t num_cached_tokens = 0) {
+  bool decode_recv_first_generation(const std::string& req_id,
+                                    const std::string& reservation_id,
+                                    const Token& first_token,
+                                    double time_to_first_token_latency_seconds,
+                                    double upstream_elapsed_seconds,
+                                    std::optional<PDPullSource> pull_source,
+                                    EagleDraftInput eagle_draft_input = {},
+                                    int32_t num_cached_tokens = 0) {
     return run_with_releases([&] {
       return PDScheduler::decode_recv_first_generation(
           req_id,
@@ -381,7 +380,7 @@ class TestPDScheduler final : public PDScheduler {
           time_to_first_token_latency_seconds,
           upstream_elapsed_seconds,
           std::move(pull_source),
-          std::move(mtp_bootstrap_embedding),
+          std::move(eagle_draft_input),
           num_cached_tokens,
           /*mrope_position_delta=*/0);
     });
@@ -558,7 +557,7 @@ class DelayedReservationService final : public proto::DisaggPDService {
         wire_token.time_to_first_token_latency_seconds(),
         gen.upstream_elapsed_seconds(),
         std::nullopt,
-        /*mtp_bootstrap_embedding=*/{},
+        /*eagle_draft_input=*/{},
         gen.num_cached_tokens(),
         gen.mrope_position_delta()));
     if (before_first_generation_ack) {
@@ -750,7 +749,7 @@ void release_prefix_cache(KVCacheManager* block_manager) {
 }
 
 bool recv_first_generation(TestPDScheduler* scheduler,
-                           const torch::Tensor& mtp_embedding,
+                           EagleDraftInput eagle_draft_input = {},
                            int32_t num_cached_tokens = 0,
                            double time_to_first_token_latency_seconds = 0.1,
                            double upstream_elapsed_seconds = 0.0,
@@ -762,7 +761,7 @@ bool recv_first_generation(TestPDScheduler* scheduler,
       time_to_first_token_latency_seconds,
       upstream_elapsed_seconds,
       std::nullopt,
-      mtp_embedding,
+      std::move(eagle_draft_input),
       num_cached_tokens);
 }
 
@@ -1042,7 +1041,7 @@ TEST(PDSchedulerTest, CacheSkipsExistingSharedBlocks) {
   release_prefix_cache(block_manager);
 }
 
-TEST(PDSchedulerTest, FirstGenerationRequiresInstanceBootstrapBeforeQueue) {
+TEST(PDSchedulerTest, FirstGenerationRequiresDraftContextBeforeQueue) {
   auto& config = SpeculativeConfig::get_instance();
   const std::string original_algorithm = config.speculative_algorithm();
   ScopeGuard restore_algorithm([&config, original_algorithm] {
@@ -1057,16 +1056,13 @@ TEST(PDSchedulerTest, FirstGenerationRequiresInstanceBootstrapBeforeQueue) {
     auto options = make_mtp_decode_options();
     options.speculative_algorithm(algorithm);
     TestPDScheduler scheduler(&engine, options);
-    for (const auto& embedding :
-         {torch::Tensor(), torch::ones(/*size=*/{2, 1})}) {
-      auto request = make_request(/*prompt_token_ids=*/{1, 2, 3, 4});
-      ASSERT_TRUE(scheduler.register_prepared(request));
-      ASSERT_GE(request->sequences().front()->get_embedding_block_id(), 0);
-      EXPECT_FALSE(recv_first_generation(&scheduler, embedding));
-      std::shared_ptr<Request> queued;
-      EXPECT_FALSE(scheduler.pop_decode_request_for_test(&queued));
-      EXPECT_EQ(engine.kv_cache_manager()->num_used_blocks()[0], 0u);
-    }
+    auto request = make_request(/*prompt_token_ids=*/{1, 2, 3, 4});
+    ASSERT_TRUE(scheduler.register_prepared(request));
+    ASSERT_GE(request->sequences().front()->get_embedding_block_id(), 0);
+    EXPECT_FALSE(recv_first_generation(&scheduler));
+    std::shared_ptr<Request> queued;
+    EXPECT_FALSE(scheduler.pop_decode_request_for_test(&queued));
+    EXPECT_EQ(engine.kv_cache_manager()->num_used_blocks()[0], 0u);
   }
 }
 
@@ -1076,13 +1072,13 @@ TEST(PDSchedulerTest, FirstGenerationHandoffUsesInstanceSpeculativeAlgorithm) {
       [initialized] { XServiceClientTestPeer::set_initialized(initialized); });
   auto& config = SpeculativeConfig::get_instance();
   const std::string original_algorithm = config.speculative_algorithm();
-  ScopeGuard restore_algorithm([&config, original_algorithm] {
+  ScopeGuard restore_config([&config, original_algorithm] {
     config.speculative_algorithm(original_algorithm);
   });
   for (const std::string algorithm : {"MTP", "EAGLE3", "SUFFIX"}) {
     SCOPED_TRACE(algorithm);
-    const bool needs_bootstrap = algorithm != "SUFFIX";
-    config.speculative_algorithm(needs_bootstrap ? "SUFFIX" : "MTP");
+    const bool needs_eagle_draft_input = algorithm != "SUFFIX";
+    config.speculative_algorithm(needs_eagle_draft_input ? "SUFFIX" : "MTP");
     FakeEngine decode_engine(/*num_blocks=*/8,
                              /*block_size=*/2,
                              /*num_speculative_tokens=*/1);
@@ -1127,11 +1123,12 @@ TEST(PDSchedulerTest, FirstGenerationHandoffUsesInstanceSpeculativeAlgorithm) {
     Sequence* local_sequence = local->sequences()[0].get();
     finish_prefill(local_sequence);
     local_sequence->first_token() = RemoteToken{.token_id = 999};
-    torch::Tensor embedding = torch::tensor({1.0f, 2.0f});
-    if (algorithm == "EAGLE3") {
-      embedding = embedding.unsqueeze(/*dim=*/0);
+    const EagleDraftInput draft_input{
+        torch::tensor(/*values=*/{1000}, /*options=*/torch::kInt),
+        torch::tensor(/*values=*/{{3.0f, 4.0f}})};
+    if (needs_eagle_draft_input) {
+      local_sequence->set_eagle_draft_input(draft_input);
     }
-    local_sequence->update_mtp_bootstrap_embedding(embedding);
 
     prefill.prefill_send_first_generation();
     prefill.wait_prefill_completion(&decode);
@@ -1141,11 +1138,13 @@ TEST(PDSchedulerTest, FirstGenerationHandoffUsesInstanceSpeculativeAlgorithm) {
     ASSERT_TRUE(decode.pop_decode_request_for_test(&queued));
     EXPECT_EQ(queued, remote);
     EXPECT_EQ(remote_sequence->tokens().back(), 999);
-    const torch::Tensor received =
-        remote_sequence->get_mtp_bootstrap_embedding();
-    EXPECT_EQ(received.defined(), needs_bootstrap);
-    if (needs_bootstrap) {
-      EXPECT_TRUE(torch::equal(received, embedding));
+    const auto& received_draft_input = remote_sequence->eagle_draft_input();
+    ASSERT_EQ(received_draft_input.defined(), needs_eagle_draft_input);
+    if (needs_eagle_draft_input) {
+      EXPECT_TRUE(torch::equal(received_draft_input.token_ids_,
+                               draft_input.token_ids_));
+      EXPECT_TRUE(torch::equal(received_draft_input.hidden_states_,
+                               draft_input.hidden_states_));
     }
     EXPECT_EQ(prefill_engine.kv_cache_manager()->num_used_blocks()[0], 0u);
   }
@@ -1484,10 +1483,8 @@ TEST(PDSchedulerTest, DecodeLatencyIncludesPrefillTtft) {
   ASSERT_TRUE(scheduler.register_prepared(request));
 
   constexpr double kPrefillTtftSeconds = 10.0;
-  EXPECT_TRUE(recv_first_generation(&scheduler,
-                                    torch::Tensor(),
-                                    /*num_cached_tokens=*/0,
-                                    kPrefillTtftSeconds));
+  EXPECT_TRUE(recv_first_generation(
+      &scheduler, {}, /*num_cached_tokens=*/0, kPrefillTtftSeconds));
 
   std::shared_ptr<Request> queued;
   ASSERT_TRUE(scheduler.pop_decode_request_for_test(&queued));
@@ -1504,7 +1501,7 @@ TEST(PDSchedulerTest, DecodeLatencyUsesCumulativeUpstreamElapsed) {
   constexpr double kTtftSeconds = 2.0;
   constexpr double kUpstreamElapsedSeconds = 10.0;
   EXPECT_TRUE(recv_first_generation(&scheduler,
-                                    torch::Tensor(),
+                                    {},
                                     /*num_cached_tokens=*/0,
                                     kTtftSeconds,
                                     kUpstreamElapsedSeconds));
@@ -1541,8 +1538,7 @@ TEST(PDSchedulerTest, PreservesPrefillCachedTokensOnDecodeRequest) {
   sequence->kv_state().set_kv_cache_tokens_num(sequence->num_prompt_tokens());
   ASSERT_TRUE(scheduler.register_prepared(request));
 
-  ASSERT_TRUE(recv_first_generation(
-      &scheduler, torch::Tensor(), /*num_cached_tokens=*/2));
+  ASSERT_TRUE(recv_first_generation(&scheduler, {}, /*num_cached_tokens=*/2));
 
   std::shared_ptr<Request> queued;
   ASSERT_TRUE(scheduler.pop_decode_request_for_test(&queued));
@@ -2022,8 +2018,7 @@ TEST(PDSchedulerTest, InvalidPrefillCachedTokensFallBackToZero) {
     sequence->kv_state().set_kv_cache_tokens_num(sequence->num_prompt_tokens());
     ASSERT_TRUE(scheduler.register_prepared(request));
 
-    ASSERT_TRUE(
-        recv_first_generation(&scheduler, torch::Tensor(), num_cached_tokens));
+    ASSERT_TRUE(recv_first_generation(&scheduler, {}, num_cached_tokens));
 
     std::shared_ptr<Request> queued;
     ASSERT_TRUE(scheduler.pop_decode_request_for_test(&queued));
@@ -2275,6 +2270,9 @@ class ReservationTest : public ::testing::Test {
   TestPDScheduler decode_{&engine_, make_mtp_decode_options(/*dp_size=*/2)};
   ReservationService service_{&decode_};
   brpc::Server server_;
+  const EagleDraftInput eagle_draft_input_{
+      torch::tensor(/*values=*/{43}, /*options=*/torch::kInt),
+      torch::tensor(/*values=*/{{1.0f}})};
 
   void SetUp() override {
     ASSERT_EQ(server_.AddService(&service_, brpc::SERVER_DOESNT_OWN_SERVICE),
@@ -2493,13 +2491,22 @@ TEST_F(ReservationTest, ReleasePreventsLateHandoff) {
   auto request = reserve();
   EXPECT_TRUE(decode_.release_reservation("req", "reservation"));
   auto replacement = reserve("req", "replacement");
-  EXPECT_FALSE(recv_first_generation(
-      &decode_, torch::tensor({1.0f}), 0, 0.1, 0.0, "reservation"));
+  EXPECT_FALSE(
+      recv_first_generation(&decode_,
+                            eagle_draft_input_,
+                            /*num_cached_tokens=*/0,
+                            /*time_to_first_token_latency_seconds=*/0.1,
+                            /*upstream_elapsed_seconds=*/0.0,
+                            /*reservation_id=*/"reservation"));
   std::shared_ptr<Request> queued;
   EXPECT_FALSE(decode_.pop_decode_request_for_test(&queued));
   EXPECT_GE(replacement->sequences()[0]->get_embedding_block_id(), 0);
-  EXPECT_TRUE(recv_first_generation(
-      &decode_, torch::tensor({1.0f}), 0, 0.1, 0.0, "replacement"));
+  EXPECT_TRUE(recv_first_generation(&decode_,
+                                    eagle_draft_input_,
+                                    /*num_cached_tokens=*/0,
+                                    /*time_to_first_token_latency_seconds=*/0.1,
+                                    /*upstream_elapsed_seconds=*/0.0,
+                                    /*reservation_id=*/"replacement"));
   ASSERT_TRUE(decode_.pop_decode_request_for_test(&queued));
   EXPECT_EQ(queued, replacement);
   engine_.kv_cache_manager()->deallocate_without_cache(
@@ -2508,8 +2515,12 @@ TEST_F(ReservationTest, ReleasePreventsLateHandoff) {
 
 TEST_F(ReservationTest, HandoffPreventsReleaseOfRunningResources) {
   auto request = reserve();
-  EXPECT_TRUE(recv_first_generation(
-      &decode_, torch::tensor({1.0f}), 0, 0.1, 0.0, "reservation"));
+  EXPECT_TRUE(recv_first_generation(&decode_,
+                                    eagle_draft_input_,
+                                    /*num_cached_tokens=*/0,
+                                    /*time_to_first_token_latency_seconds=*/0.1,
+                                    /*upstream_elapsed_seconds=*/0.0,
+                                    /*reservation_id=*/"reservation"));
   EXPECT_FALSE(decode_.release_reservation("req", "reservation"));
   EXPECT_GE(request->sequences()[0]->get_embedding_block_id(), 0);
   std::shared_ptr<Request> queued;
@@ -2527,8 +2538,13 @@ TEST_F(ReservationTest, ConcurrentHandoffAndReleaseHaveOneOwner) {
     return decode_.PDScheduler::release_reservation("req", "reservation");
   });
   start.arrive_and_wait();
-  const bool handed_off = recv_first_generation(
-      &decode_, torch::tensor({1.0f}), 0, 0.1, 0.0, "reservation");
+  const bool handed_off =
+      recv_first_generation(&decode_,
+                            eagle_draft_input_,
+                            /*num_cached_tokens=*/0,
+                            /*time_to_first_token_latency_seconds=*/0.1,
+                            /*upstream_elapsed_seconds=*/0.0,
+                            /*reservation_id=*/"reservation");
   EXPECT_EQ(decode_.wait_for_ready(release, std::chrono::seconds(5)),
             std::future_status::ready);
   EXPECT_NE(release.get(), handed_off);
@@ -2912,7 +2928,7 @@ TEST(PDSchedulerTest, DecodeEmitsFirstTokenAsynchronouslyBeforeAnyDecodeStep) {
           /*time_to_first_token_latency_seconds=*/0.1,
           /*upstream_elapsed_seconds=*/0,
           std::nullopt,
-          torch::Tensor(),
+          {},
           /*num_cached_tokens=*/0,
           /*mrope_position_delta=*/0);
     });
@@ -2977,7 +2993,7 @@ TEST(PDSchedulerTest, DecodeTerminatesFirstTokenWithoutQueueingDecodeWork) {
     ASSERT_TRUE(engine.kv_cache_manager()->allocate(sequence));
     sequence->kv_state().set_kv_cache_tokens_num(sequence->num_prompt_tokens());
     ASSERT_TRUE(scheduler.register_prepared(request));
-    ASSERT_TRUE(recv_first_generation(&scheduler, torch::Tensor()));
+    ASSERT_TRUE(recv_first_generation(&scheduler));
     scheduler.wait_for_responses();
     std::shared_ptr<Request> queued;
     EXPECT_FALSE(scheduler.pop_decode_request_for_test(&queued));
@@ -3015,7 +3031,7 @@ TEST(PDSchedulerTest, FullDecodeQueueFailsAfterFirstTokenAndReleasesKv) {
   ASSERT_TRUE(engine.kv_cache_manager()->allocate(sequence));
   sequence->kv_state().set_kv_cache_tokens_num(sequence->num_prompt_tokens());
   ASSERT_TRUE(scheduler.register_prepared(request));
-  EXPECT_FALSE(recv_first_generation(&scheduler, torch::Tensor()));
+  EXPECT_FALSE(recv_first_generation(&scheduler));
   scheduler.wait_for_responses();
   EXPECT_FALSE(sequence->has_any_blocks());
   std::shared_ptr<Request> queued;

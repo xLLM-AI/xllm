@@ -83,6 +83,9 @@ bool SpeculativeEngineBase<TargetEngine>::init(
   draft_options.validate(draft_model_args.model_type());
   const torch::ScalarType draft_dtype = util::parse_dtype(
       draft_model_args.dtype(), draft_options.devices().front());
+  draft_vocab_size_ = draft_model_args.draft_vocab_size();
+  draft_hidden_size_ = draft_model_args.hidden_size();
+  draft_dtype_ = draft_dtype;
   if (prepare_model && !prepare_model(*draft_loader,
                                       draft_model_args.n_layers(),
                                       engine_->dp_size_,

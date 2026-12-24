@@ -24,6 +24,7 @@ limitations under the License.
 #include <cerrno>
 #include <csignal>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <new>
 
@@ -48,23 +49,21 @@ static_assert(sizeof(SharedMemoryLayoutHeader) == 64);
 
 }  // namespace
 
-SharedMemoryManager::SharedMemoryManager(const std::string& name,
-                                         size_t size,
-                                         bool& is_creator)
-    : shm_name_(name),
-      size_(static_cast<int64_t>(size)),
-      mapping_size_(static_cast<int64_t>(sizeof(SharedMemoryLayoutHeader)) +
-                    static_cast<int64_t>(size)) {
+SharedMemoryManager::SharedMemoryManager(const std::string& name, size_t size)
+    : shm_name_(name), size_(size) {
+  CHECK_GT(size, 0) << "Shared memory payload size must be positive.";
+  CHECK_LE(
+      size,
+      std::numeric_limits<int64_t>::max() - sizeof(SharedMemoryLayoutHeader))
+      << "Shared memory mapping size overflow.";
+  mapping_size_ = sizeof(SharedMemoryLayoutHeader) + size;
+
   // Register cleanup handlers for signals (once per process)
   static std::once_flag flag;
   std::call_once(flag, [] {
     signal(SIGINT, cleanup_handler);
     signal(SIGTERM, cleanup_handler);
-    // signal(SIGSEGV, cleanup_handler);
   });
-
-  CHECK_GT(size_, 0) << "Shared memory payload size must be positive.";
-  CHECK_GT(mapping_size_, size_) << "Shared memory mapping size overflow.";
 
   // A single persistent lock serializes name generation transitions for every
   // xLLM SHM object. Its namespace is bounded and it prevents
@@ -127,7 +126,6 @@ SharedMemoryManager::SharedMemoryManager(const std::string& name,
       LOG(FATAL) << "flock(LOCK_SH) failed: " << strerror(errno);
     }
   }
-  is_creator = is_creator_;
 
   addr_ =
       mmap(nullptr, mapping_size_, PROT_READ | PROT_WRITE, MAP_SHARED, fd_, 0);

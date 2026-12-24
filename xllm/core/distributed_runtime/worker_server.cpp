@@ -454,23 +454,21 @@ void WorkerServer::prepare_shm(
     std::unique_ptr<SharedMemoryTransport>& input_shm_manager,
     std::unique_ptr<SharedMemoryTransport>& output_shm_manager) {
   if (options.is_local() && options.enable_shm()) {
-    bool is_creator;
     int32_t dp_local_tp_size =
         parallel_args.world_size() / parallel_args.dp_size();
     int32_t dp_group = parallel_args.rank() / dp_local_tp_size;
 
     std::string name_prefix =
         "xllm_" + net::extract_port(options.master_node_addr().value());
-    std::string name = SharedMemoryTransport::create_unique_name(
-        name_prefix, dp_group, ForwardType::RAW_INPUT, parallel_args.rank());
-    input_shm_manager = std::make_unique<SharedMemoryTransport>(
-        name, options.input_shm_size(), is_creator, ForwardType::RAW_INPUT);
+    std::string name = SharedMemoryTransport::input_name(name_prefix, dp_group);
+    input_shm_manager =
+        std::make_unique<SharedMemoryTransport>(name, options.input_shm_size());
     LOG(INFO) << "Create input shared memory manager with name: " << name;
 
-    name = SharedMemoryTransport::create_unique_name(
-        name_prefix, dp_group, ForwardType::RAW_OUTPUT, parallel_args.rank());
+    name =
+        SharedMemoryTransport::output_name(name_prefix, parallel_args.rank());
     output_shm_manager = std::make_unique<SharedMemoryTransport>(
-        name, options.output_shm_size(), is_creator, ForwardType::RAW_OUTPUT);
+        name, options.output_shm_size());
     LOG(INFO) << "Create output shared memory manager with name: " << name;
   }
 }

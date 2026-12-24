@@ -118,6 +118,11 @@ class ShmChannel final : public CommChannel {
   bool stop_profile() override;
 
  private:
+  template <typename Input>
+  bool try_execute_shm(
+      const Input& input,
+      folly::Promise<std::optional<RawForwardOutput>>& promise);
+
   std::unique_ptr<RpcChannel> rpc_;
   bool enable_shm_ = false;
   size_t input_shm_size_ = 0;

@@ -131,10 +131,9 @@ ExpertBufferShm::ExpertBufferShm(const std::string& service_namespace,
                       kAlignment) *
                      kAlignment;
 
-  bool is_creator;
   // Create/attach shared memory segment with calculated size
   shm_ = std::make_shared<SharedMemoryManager>(
-      shm_name_, header_size + meta_size + total_size, is_creator);
+      shm_name_, header_size + meta_size + total_size);
 
   // Memory region pointers setup:
   header_ = static_cast<SharedHeader*>(shm_->base_address());
@@ -143,7 +142,7 @@ ExpertBufferShm::ExpertBufferShm(const std::string& service_namespace,
   data_base_ =
       static_cast<char*>(shm_->base_address()) + header_size + meta_size;
 
-  if (is_creator) {
+  if (shm_->is_creator()) {
     initialize_as_creator();
   }
   verify_and_recover();

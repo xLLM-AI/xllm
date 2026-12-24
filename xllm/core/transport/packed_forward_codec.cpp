@@ -17,9 +17,11 @@ limitations under the License.
 #include <gflags/gflags.h>
 #include <glog/logging.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <mutex>
 #include <numeric>
@@ -33,6 +35,7 @@ limitations under the License.
 #include "core/framework/config/execution_config.h"
 #include "core/framework/config/model_config.h"
 #include "core/framework/model/seq_lens.h"
+#include "core/transport/token_output_layout.h"
 #if defined(USE_MUSA)
 #include "layers/common/attention_metadata.h"
 #endif
@@ -69,6 +72,7 @@ namespace {
 template <typename T>
 constexpr size_t type_size = sizeof(T);
 
+constexpr uint8_t kEagleDraftTensorCount = 2;
 constexpr std::uintptr_t kCudaZeroCopyAlignment = 16;
 constexpr uint64_t kMinBorrowedTensorBytes = 64 * 1024;
 constexpr uint64_t kRawInputTensorArenaAlignment =
@@ -94,7 +98,7 @@ PackedInputDomain packed_input_domain(const ForwardInput& input) {
 }
 constexpr uint64_t kPackedInputMagic = 0x584c4c4d494e5032;
 constexpr uint16_t packed_input_schema_version(PackedInputDomain domain) {
-  return domain == PackedInputDomain::DIT ? 31 : 24;
+  return domain == PackedInputDomain::DIT ? 31 : 25;
 }
 constexpr uint32_t kPackedInputHeaderBytes = 40;
 
@@ -1158,13 +1162,13 @@ inline torch::Tensor materialize_tensor_from_current_cursor(
         meta.shape, meta.dtype, device_buffer, session.owner_buffer);
   }
 
-  auto options = torch::TensorOptions()
-                     .dtype(meta.dtype)
 #if defined(USE_MUSA)
-                     .device(torch::kPrivateUse1);
+  const auto device_type = torch::kPrivateUse1;
 #else
-                     .device(torch::kCUDA);
+  const auto device_type = torch::kCUDA;
 #endif
+  const auto options =
+      torch::TensorOptions().dtype(meta.dtype).device(device_type);
   auto tensor = torch::empty(meta.shape, options);
 #if defined(USE_MUSA)
   musaError_t err;
@@ -2246,27 +2250,41 @@ inline void deserialize_forward_input_payload(
   read_vector(context, input_params.parallel.decoder_replay_dp_token_counts);
   read_vector(context, input_params.parallel.dp_global_kv_max_seq_lens);
   read_vector(context, input_params.parallel.dp_is_decode);
-  read_vector(context, input_params.embedding.embedding_ids);
-  read_vector(context, input_params.embedding.linear_state_ids);
-  read_vector(context, input_params.embedding.linear_state_read_ids);
-  normalize_linear_state_ids(input_params.embedding.linear_state_ids,
+  auto& embedding = input_params.embedding;
+  read_vector(context, embedding.embedding_ids);
+  read_vector(context, embedding.linear_state_ids);
+  read_vector(context, embedding.linear_state_read_ids);
+  normalize_linear_state_ids(embedding.linear_state_ids,
                              input_params.meta.num_sequences);
-  if (materialize_device_buffer &&
-      !input_params.embedding.linear_state_ids.empty()) {
-    input_params.embedding.linear_state_indices =
-        async_h2d_tensor(input_params.embedding.linear_state_ids, device);
-    if (!input_params.embedding.linear_state_read_ids.empty()) {
-      input_params.embedding.linear_state_read_indices = async_h2d_tensor(
-          input_params.embedding.linear_state_read_ids, device);
+  if (materialize_device_buffer && !embedding.linear_state_ids.empty()) {
+    embedding.linear_state_indices =
+        async_h2d_tensor(embedding.linear_state_ids, device);
+    if (!embedding.linear_state_read_ids.empty()) {
+      embedding.linear_state_read_indices =
+          async_h2d_tensor(embedding.linear_state_read_ids, device);
     }
   }
-  read_string_vector(context, input_params.embedding.request_ids);
-  read_vector(context, input_params.embedding.linear_state_slot_rows);
-  read_vector(context, input_params.embedding.full_block_slot_rows);
-  read_vector(context, input_params.embedding.full_block_lease_epochs);
-  read_vector(context, input_params.embedding.extra_token_ids);
-  read_vector(context, input_params.embedding.mtp_bootstrap_row_idxes);
-  read_tensor(context, input_params.embedding.mtp_bootstrap_embeddings, stream);
+  read_string_vector(context, embedding.request_ids);
+  read_vector(context, embedding.linear_state_slot_rows);
+  read_vector(context, embedding.full_block_slot_rows);
+  read_vector(context, embedding.full_block_lease_epochs);
+  read_vector(context, embedding.extra_token_ids);
+  auto& draft_indices = embedding.eagle_draft_input_indices_;
+  read_vector(context, draft_indices);
+  EagleDraftInput draft_input;
+  if (!draft_indices.empty()) {
+    CHECK(draft_indices.front() >= 0 &&
+          static_cast<size_t>(draft_indices.back()) <
+              embedding.embedding_ids.size() &&
+          std::ranges::adjacent_find(draft_indices, std::greater_equal<>()) ==
+              draft_indices.end())
+        << "Invalid packed Eagle draft input indices";
+    read_tensor(context, draft_input.token_ids_, stream);
+    read_tensor(context, draft_input.hidden_states_, stream);
+    CHECK(draft_input.has_sequences(draft_indices.size()))
+        << "Invalid packed Eagle draft input tensors";
+  }
+  embedding.eagle_draft_input_ = std::move(draft_input);
   if (input_params.multimodal.has_value()) {
     read_mm_batch_data(context, input_params.multimodal->mm_data);
     read_vector_tensor(context, input_params.multimodal->deep_stacks, stream);
@@ -2592,20 +2610,21 @@ inline void serialize_forward_input_sections(
   write_vector(context.descriptor,
                input_params.parallel.dp_global_kv_max_seq_lens);
   write_vector(context.descriptor, input_params.parallel.dp_is_decode);
-  write_vector(context.descriptor, input_params.embedding.embedding_ids);
-  write_vector(context.descriptor, input_params.embedding.linear_state_ids);
-  write_vector(context.descriptor,
-               input_params.embedding.linear_state_read_ids);
-  write_string_vector(context.descriptor, input_params.embedding.request_ids);
-  write_vector(context.descriptor,
-               input_params.embedding.linear_state_slot_rows);
-  write_vector(context.descriptor, input_params.embedding.full_block_slot_rows);
-  write_vector(context.descriptor,
-               input_params.embedding.full_block_lease_epochs);
-  write_vector(context.descriptor, input_params.embedding.extra_token_ids);
-  write_vector(context.descriptor,
-               input_params.embedding.mtp_bootstrap_row_idxes);
-  write_tensor(context, input_params.embedding.mtp_bootstrap_embeddings);
+  const auto& write_embedding = input_params.embedding;
+  write_vector(context.descriptor, write_embedding.embedding_ids);
+  write_vector(context.descriptor, write_embedding.linear_state_ids);
+  write_vector(context.descriptor, write_embedding.linear_state_read_ids);
+  write_string_vector(context.descriptor, write_embedding.request_ids);
+  write_vector(context.descriptor, write_embedding.linear_state_slot_rows);
+  write_vector(context.descriptor, write_embedding.full_block_slot_rows);
+  write_vector(context.descriptor, write_embedding.full_block_lease_epochs);
+  write_vector(context.descriptor, write_embedding.extra_token_ids);
+  write_vector(context.descriptor, write_embedding.eagle_draft_input_indices_);
+  const auto& draft_input = write_embedding.eagle_draft_input_;
+  if (!write_embedding.eagle_draft_input_indices_.empty()) {
+    write_tensor(context, draft_input.token_ids_);
+    write_tensor(context, draft_input.hidden_states_);
+  }
   if (input_params.multimodal.has_value()) {
     write_mm_batch_data(context, input_params.multimodal->mm_data);
     write_vector_tensor(context, input_params.multimodal->deep_stacks);
@@ -2761,13 +2780,6 @@ void serialize_dit_input(const DiTForwardInput& input,
                                  layout.descriptor_bytes;
   std::memset(buffer + layout.descriptor_bytes, 0, padding_bytes);
   buffer = payload_base + get_input_layout_size(layout);
-}
-
-bool valid_host_output_tensor(const torch::Tensor& tensor,
-                              torch::ScalarType dtype) {
-  return !tensor.defined() ||
-         (tensor.device().is_cpu() && tensor.is_contiguous() &&
-          tensor.scalar_type() == dtype);
 }
 
 bool valid_dense_output_tensor(const torch::Tensor& tensor) {
@@ -3124,20 +3136,6 @@ bool token_input_to_packed_proto(
   return true;
 }
 
-template <typename TokenIdAt>
-int64_t num_accepted_tokens(const TokenIdAt& token_id_at,
-                            int64_t row_index,
-                            int64_t token_columns,
-                            bool speculative) {
-  int64_t count = 0;
-  for (; count < token_columns; ++count) {
-    if (speculative && token_id_at(row_index * token_columns + count) < 0) {
-      break;
-    }
-  }
-  return count;
-}
-
 }  // namespace
 
 bool ForwardInput::to_packed_proto(
@@ -3216,7 +3214,7 @@ bool PackedForwardCodec::input_read(DiTForwardInput& input) {
   return deserialize_dit_input_payload(cursor, payload_size, input);
 }
 
-bool PackedForwardCodec::write_token_input(const ForwardInput& input) {
+bool PackedForwardCodec::input_write(const ForwardInput& input) {
   const RawInputLayoutHeader layout = calculate_forward_input_layout(input);
   const uint64_t payload_size = get_input_layout_size(layout);
   const uint64_t total_size = type_size<uint64_t> + payload_size;
@@ -3236,10 +3234,9 @@ bool PackedForwardCodec::write_token_input(const ForwardInput& input) {
   return true;
 }
 
-bool PackedForwardCodec::read_token_input(
-    ForwardInput& input,
-    const torch::Device& device,
-    InputDeviceMaterializationPolicy policy) {
+bool PackedForwardCodec::input_read(ForwardInput& input,
+                                    const torch::Device& device,
+                                    InputDeviceMaterializationPolicy policy) {
   constexpr int64_t kPrefixSize = sizeof(uint64_t);
   if (size() < kPrefixSize) {
     return false;
@@ -3278,88 +3275,35 @@ bool PackedForwardCodec::read_token_input(
   return true;
 }
 
-bool PackedForwardCodec::input_write(const ForwardInput& input) {
-  return write_token_input(input);
-}
-
-bool PackedForwardCodec::input_read(ForwardInput& input,
-                                    const torch::Device& device,
-                                    InputDeviceMaterializationPolicy policy) {
-  return read_token_input(input, device, policy);
-}
-
 bool PackedForwardCodec::write_token_output(
     const ForwardOutput& output,
-    const std::vector<SpeculativeTokenStats>& speculative_token_stats,
-    const char* domain) {
+    const std::vector<SpeculativeTokenStats>& speculative_token_stats) {
   const SampleOutput& sampled = output.sample_output;
   const torch::Tensor& tokens = sampled.next_tokens;
   const torch::Tensor& embeddings = sampled.embeddings;
   if (!output.dit_forward_output.tensors.empty() ||
-      !output.dit_forward_output.audio_tensors.empty() ||
-      (tokens.defined() &&
-       (!tokens.device().is_cpu() || !tokens.is_contiguous() ||
-        (tokens.scalar_type() != torch::kInt32 &&
-         tokens.scalar_type() != torch::kInt64) ||
-        (tokens.dim() != 1 && tokens.dim() != 2))) ||
-      !valid_host_output_tensor(sampled.logprobs, torch::kFloat32) ||
-      !valid_host_output_tensor(sampled.top_tokens, torch::kInt64) ||
-      !valid_host_output_tensor(sampled.top_logprobs, torch::kFloat32) ||
-      !valid_host_output_tensor(embeddings, torch::kFloat32) ||
-      !valid_host_output_tensor(output.expert_load_data, torch::kInt64)) {
-    LOG(ERROR) << "Invalid " << domain << " shared-memory output tensor layout";
+      !output.dit_forward_output.audio_tensors.empty()) {
+    LOG(ERROR) << "Invalid shared-memory token output domain";
     return false;
   }
-  if (sampled.top_tokens.defined() != sampled.top_logprobs.defined() ||
-      (sampled.top_tokens.defined() && !sampled.logprobs.defined()) ||
-      (sampled.logprobs.defined() &&
-       (!tokens.defined() || sampled.logprobs.sizes() != tokens.sizes()))) {
-    LOG(ERROR) << "Invalid " << domain << " sampled probability layout";
+  const auto sequence_count =
+      host_sequence_output_count(output, speculative_token_stats);
+  if (!sequence_count) {
+    LOG(ERROR) << "Invalid shared-memory token output layout";
     return false;
   }
-  if (sampled.top_tokens.defined()) {
-    if (!tokens.defined() || sampled.top_tokens.dim() != tokens.dim() + 1 ||
-        sampled.top_tokens.sizes() != sampled.top_logprobs.sizes() ||
-        sampled.top_tokens.sizes().slice(0, tokens.dim()) != tokens.sizes()) {
-      LOG(ERROR) << "Invalid " << domain << " top-k output layout";
-      return false;
-    }
-  }
-  if (embeddings.defined()) {
-    const int64_t expected_rank = tokens.defined() && tokens.dim() == 2 ? 3 : 2;
-    if (embeddings.dim() != expected_rank || embeddings.numel() == 0 ||
-        (tokens.defined() && embeddings.size(0) != tokens.size(0)) ||
-        (tokens.defined() && tokens.dim() == 2 &&
-         embeddings.size(1) != tokens.size(1))) {
-      LOG(ERROR) << "Invalid " << domain << " embedding output layout";
-      return false;
-    }
-  }
-  int64_t row_count = tokens.defined() ? tokens.size(0) : 0;
-  if (embeddings.defined()) {
-    row_count = std::max(row_count, embeddings.size(0));
-  }
-  row_count =
-      std::max(row_count, static_cast<int64_t>(sampled.mm_embeddings.size()));
-  if ((tokens.defined() && (tokens.dim() == 2 || tokens.numel() > 0) &&
-       tokens.size(0) != row_count) ||
-      (embeddings.defined() && embeddings.size(0) != row_count) ||
-      (!speculative_token_stats.empty() &&
-       speculative_token_stats.size() != static_cast<size_t>(row_count))) {
-    LOG(ERROR) << "Mismatched " << domain << " shared-memory output row counts";
-    return false;
-  }
+  const int64_t row_count = *sequence_count;
+  const bool speculative = tokens.defined() && tokens.dim() == 2;
+  const bool has_tokens = tokens.defined() && tokens.numel() > 0;
   for (const auto& row : sampled.mm_embeddings) {
     for (const torch::Tensor& tensor : row) {
       if (!valid_dense_output_tensor(tensor)) {
-        LOG(ERROR) << "Invalid " << domain << " multimodal embedding tensor";
+        LOG(ERROR) << "Invalid shared-memory multimodal embedding tensor";
         return false;
       }
     }
   }
-  const bool speculative = tokens.defined() && tokens.dim() == 2;
   const int64_t token_columns = speculative ? tokens.size(1) : 1;
-  const bool has_tokens = tokens.defined() && tokens.numel() > 0;
   const int32_t* token_ids_i32 =
       has_tokens && tokens.scalar_type() == torch::kInt32
           ? tokens.const_data_ptr<int32_t>()
@@ -3374,6 +3318,17 @@ bool PackedForwardCodec::write_token_output(
       return token_ids_i32[offset];
     }
     return token_ids_i64 != nullptr ? token_ids_i64[offset] : -1;
+  };
+  const auto num_accepted_tokens = [&](int64_t row_index) {
+    if (!speculative) {
+      return int64_t{1};
+    }
+    int64_t count = 0;
+    while (count < token_columns &&
+           token_id_at(row_index * token_columns + count) >= 0) {
+      ++count;
+    }
+    return count;
   };
   const bool has_logprobs = has_tokens && sampled.logprobs.defined();
   const uint64_t top_count =
@@ -3392,8 +3347,7 @@ bool PackedForwardCodec::write_token_output(
       embedding_count * sizeof(float);
   uint64_t payload_bytes = sizeof(uint64_t);
   for (int64_t row_index = 0; row_index < row_count; ++row_index) {
-    const int64_t serialized_tokens =
-        num_accepted_tokens(token_id_at, row_index, token_columns, speculative);
+    const int64_t serialized_tokens = num_accepted_tokens(row_index);
     payload_bytes += sizeof(uint64_t) +
                      static_cast<uint64_t>(serialized_tokens) * token_bytes;
     payload_bytes +=
@@ -3408,10 +3362,15 @@ bool PackedForwardCodec::write_token_output(
     payload_bytes += get_string_size(error.message);
   }
   payload_bytes += sizeof(uint64_t) + expert_count * sizeof(int64_t);
-  payload_bytes += sizeof(int64_t) + sizeof(bool);
-  if (size() < 0 || payload_bytes > static_cast<uint64_t>(size())) {
-    LOG(ERROR) << domain
-               << " shared-memory output size exceeds segment capacity";
+  const auto& draft_input = sampled.eagle_draft_input_;
+  const bool has_eagle_draft_input = draft_input.defined();
+  payload_bytes += sizeof(int64_t) + sizeof(uint8_t);
+  if (has_eagle_draft_input) {
+    payload_bytes += get_tensor_size(draft_input.token_ids_) +
+                     get_tensor_size(draft_input.hidden_states_);
+  }
+  if (payload_bytes > static_cast<uint64_t>(size())) {
+    LOG(ERROR) << "Shared-memory token output size exceeds segment capacity";
     return false;
   }
 
@@ -3427,8 +3386,7 @@ bool PackedForwardCodec::write_token_output(
   const char* payload_begin = cursor;
   write_data(cursor, static_cast<uint64_t>(row_count));
   for (int64_t row_index = 0; row_index < row_count; ++row_index) {
-    const int64_t accepted_tokens =
-        num_accepted_tokens(token_id_at, row_index, token_columns, speculative);
+    const int64_t accepted_tokens = num_accepted_tokens(row_index);
     write_data(cursor, static_cast<uint64_t>(accepted_tokens));
     for (int64_t token_index = 0; token_index < accepted_tokens;
          ++token_index) {
@@ -3474,16 +3432,17 @@ bool PackedForwardCodec::write_token_output(
                           : nullptr,
                       expert_count);
   write_data(cursor, output.prepared_token);
-  write_data(cursor, /*has_dit_output=*/false);
+  write_data(cursor,
+             has_eagle_draft_input ? kEagleDraftTensorCount : uint8_t{0});
+  if (has_eagle_draft_input) {
+    write_tensor(cursor, draft_input.token_ids_);
+    write_tensor(cursor, draft_input.hidden_states_);
+  }
   CHECK_EQ(static_cast<uint64_t>(cursor - payload_begin), payload_bytes);
   return true;
 }
 
-bool PackedForwardCodec::read_token_output(RawForwardOutput& output,
-                                           const char* domain) {
-  if (size() < 0) {
-    return false;
-  }
+bool PackedForwardCodec::read_token_output(RawForwardOutput& output) {
   PackedOutputReader reader(static_cast<const char*>(base_address()),
                             static_cast<uint64_t>(size()));
   RawForwardOutput decoded;
@@ -3499,15 +3458,28 @@ bool PackedForwardCodec::read_token_output(RawForwardOutput& output,
       return false;
     }
   }
-  bool has_dit_output = false;
-  bool valid_fields =
+  uint8_t draft_input_flag = 0;
+  const bool valid_fields =
       read_json_object_errors(reader, decoded.json_object_errors) &&
       reader.read_vector(decoded.expert_load_data) &&
-      reader.read(decoded.prepared_token) && reader.read_bool(has_dit_output) &&
-      !has_dit_output;
+      reader.read(decoded.prepared_token) && reader.read(draft_input_flag) &&
+      (draft_input_flag == 0 || draft_input_flag == kEagleDraftTensorCount);
   if (!valid_fields) {
-    LOG(ERROR) << "Invalid " << domain << " shared-memory output fields";
+    LOG(ERROR) << "Invalid shared-memory output fields";
     return false;
+  }
+  if (draft_input_flag != 0) {
+    EagleDraftInput draft_input;
+    if (!reader.read_tensor(draft_input.token_ids_) ||
+        !reader.read_tensor(draft_input.hidden_states_) ||
+        !draft_input.has_sequences(rows)) {
+      LOG(ERROR) << "Invalid shared-memory Eagle draft input";
+      return false;
+    }
+    for (uint64_t sequence_index = 0; sequence_index < rows; ++sequence_index) {
+      decoded.outputs[sequence_index].eagle_draft_input_ =
+          draft_input.select(sequence_index);
+    }
   }
   output = std::move(decoded);
   return true;
@@ -3534,7 +3506,7 @@ bool PackedForwardCodec::dit_output_write(const DiTForwardOutput& output) {
   if (has_output) {
     payload_bytes += get_dit_forward_output_size(output);
   }
-  if (size() < 0 || payload_bytes > static_cast<uint64_t>(size())) {
+  if (payload_bytes > static_cast<uint64_t>(size())) {
     LOG(ERROR) << "DiT shared-memory output size exceeds segment capacity";
     return false;
   }
@@ -3553,9 +3525,6 @@ bool PackedForwardCodec::dit_output_write(const DiTForwardOutput& output) {
 }
 
 bool PackedForwardCodec::dit_output_read(RawForwardOutput& output) {
-  if (size() < 0) {
-    return false;
-  }
   PackedOutputReader reader(static_cast<const char*>(base_address()),
                             static_cast<uint64_t>(size()));
   uint64_t token_rows = 0;

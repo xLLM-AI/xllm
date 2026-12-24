@@ -350,8 +350,6 @@ class UnifiedPolicy : public SchedulerPolicy {
                         const SchedulerState& state);
 };
 
-void clear_mtp_bootstrap(Request& request, const SchedulerOptions& options);
-
 // Builds the BatchMode that selects the scheduler policy. Constraints
 // (chunked prefill, CP/KV split/MTP, PD PREFILL) override the raw options.
 BatchMode create_batch_mode(const SchedulerOptions& options);

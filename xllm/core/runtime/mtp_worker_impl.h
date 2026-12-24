@@ -18,12 +18,13 @@ limitations under the License.
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 #include "core/framework/parallel_state/parallel_state.h"
 #include "core/framework/speculative/embedding_cache.h"
+#include "core/framework/speculative/first_draft_cache.h"
 #include "core/util/tensor_helper.h"
 #include "runtime/draft_model_spec_worker_impl.h"
 
@@ -75,6 +76,7 @@ class MTPWorkerImpl : public DraftModelSpecWorkerImpl {
       const ForwardInput& input) const;
   ForwardInput prepare_decode_inputs(
       const ForwardInput& input,
+      std::span<const EmbeddingCache::DecodeState> states,
       std::optional<int64_t> graph_block_table_capacity);
 
   ForwardInput prepare_draft_inputs(const ForwardInput& input,
@@ -92,36 +94,19 @@ class MTPWorkerImpl : public DraftModelSpecWorkerImpl {
 
   ForwardInput prepare_draft_extend_inputs(
       const ForwardInput& base_input,
-      const std::vector<EmbeddingCache::DecodeState>& last_states);
+      const torch::Tensor& accepted_tokens = {},
+      const torch::Tensor& target_hidden = {});
 
   torch::Tensor acquire_accepted_tokens_host_buffer(
       const torch::Tensor& accepted_tokens);
   enum class DraftExtendMode : uint8_t { HOST, DEVICE, VERIFIER_PREFIX };
   DraftExtendMode draft_extend_mode(const ForwardInput& input) const;
-  bool device_target_context_ready_for_batch(const ForwardInput& input) const;
-
   std::vector<torch::Tensor> accepted_tokens_host_pool_;
-  std::vector<int32_t> device_context_ready_embedding_ids_;
-  std::vector<std::string> device_context_ready_request_ids_;
   torch::Tensor accepted_tokens_host_buffer_;
   // Model-managed KV layouts do not publish a primary block table. Expanded
   // verification still needs a zero-filled host control table, so retain one
   // pinned allocation and expose a row view for each batch.
   torch::Tensor decode_control_block_table_buffer_;
-
-  struct DraftPrefixContext {
-    std::string request_id;
-    torch::Tensor tokens;
-    torch::Tensor hidden;
-    torch::Tensor base_position;
-    torch::Tensor base_kv_seq_len;
-    // Host-only capacity bound for all S verifier rows, independent of how
-    // many tokens were accepted. Device lengths remain exact and separate.
-    int32_t host_kv_upper_bound = 0;
-  };
-  // Own the complete verifier prefix across Host cache flushes and scheduler
-  // reorder/retire transitions. A reused embedding slot must match request_id.
-  std::unordered_map<int32_t, DraftPrefixContext> draft_prefix_contexts_;
 
   DraftExtendMode draft_extend_mode_ = DraftExtendMode::HOST;
 
@@ -146,27 +131,24 @@ class MTPWorkerImpl : public DraftModelSpecWorkerImpl {
   struct PendingTargetContext {
     std::vector<int32_t> embedding_ids_;
     std::vector<std::string> request_ids_;
-    torch::Tensor tokens_;
-    torch::Tensor hidden_;
-    torch::Tensor positions_;
-    torch::Tensor kv_seq_lens_;
     torch::Tensor accepted_tokens_host_;
     std::vector<size_t> failed_sequence_indices_;
     StreamEventPtr ready_event_;
   };
 
-  void prepare_draft_from_pending_target(ForwardInput& draft_input);
-  ForwardInput prepare_draft_prefix(
-      const ForwardInput& input,
-      const std::vector<EmbeddingCache::DecodeState>& bootstrap_states);
-
-  struct PendingDraftContext {
-    ForwardOutput output;
-    ForwardInput prepared_input;
-  };
-
-  void drain_and_discard_first_draft();
-
+  void prepare_draft_from_verifier(ForwardInput& draft_input,
+                                   const torch::Tensor& tokens,
+                                   const torch::Tensor& hidden_states,
+                                   const torch::Tensor& positions_base,
+                                   const torch::Tensor& kv_base);
+  ForwardInput prepare_draft_prefix(const ForwardInput& input,
+                                    const torch::Tensor& tokens,
+                                    const torch::Tensor& hidden,
+                                    const torch::Tensor& verifier_positions,
+                                    const torch::Tensor& verifier_kv_seq_lens);
+  void cache_first_draft(const ForwardInput& prepared_input,
+                         ForwardOutput&& output,
+                         std::span<const size_t> failed_sequence_indices = {});
   std::optional<ForwardOutput> run_validate(
       const ForwardInput& input,
       const std::vector<ForwardOutput>& draft_outputs,
@@ -175,7 +157,7 @@ class MTPWorkerImpl : public DraftModelSpecWorkerImpl {
   void flush_pending_target_context();
 
   std::optional<PendingTargetContext> pending_target_context_;
-  std::optional<PendingDraftContext> pending_draft_context_;
+  FirstDraftCache first_draft_cache_;
   torch::Tensor embedding_placeholder_;
 };
 }  // namespace xllm
