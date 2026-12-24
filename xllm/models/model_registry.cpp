@@ -261,10 +261,10 @@ void resolve_npu_kernel_backend(Options* options,
 
 int64_t get_npu_linear_state_cache_block_limit(const std::string& model_type) {
 #if defined(USE_NPU)
-  // Native and Python Qwen3.5 use the same MegaGdn state-slot layout.
+  // Qwen3.5 and Qwen4 use the same MegaGdn state-slot layout.
   if (is_qwen3_5_target_model_type(model_type) ||
-      is_qwen3_5_mtp_model_type(model_type) || model_type == "qwen4_moe" ||
-      model_type == "qwen4_moe_text") {
+      is_qwen3_5_mtp_model_type(model_type) ||
+      is_qwen4_moe_family(model_type)) {
     return 1024;
   }
 #endif
