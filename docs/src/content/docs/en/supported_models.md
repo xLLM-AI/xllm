@@ -101,7 +101,7 @@ Diffusion models for image and video generation.
 
 | Model / family | Ascend NPU | Cambricon MLU | Hygon DCU | Deployment guide |
 | :--- | :---: | :---: | :---: | :--- |
-| Flux | ✅ | ❌ | ❌ | Not yet available |
+| Flux | ✅ | ❌ | ❌ | [Guide ↗](/en/cookbook/diffusion_models/flux/flux/) |
 | Flux2 | ✅ | — | — | [Guide ↗](/en/cookbook/diffusion_models/flux/flux2/) |
 | Qwen-Image-Edit / Qwen-Image-Edit-2511 | ✅ | — | — | [Guide ↗](/en/cookbook/diffusion_models/qwen_image/qwen_image/) |
 | Wan2.1 I2V | ✅ | — | ❌ | [Guide ↗](/en/cookbook/diffusion_models/wan/wan2_1/) |

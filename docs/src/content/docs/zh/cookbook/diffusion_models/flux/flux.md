@@ -111,3 +111,43 @@ response.raise_for_status()
 result = response.json()["output"]["results"][0]["image"]
 Path("filled.png").write_bytes(base64.b64decode(result))
 ```
+
+## 使用 FLUX.1 Canny 控制构图
+
+将 `MODEL_PATH` 改为完整的 `FLUX.1-Canny-dev` 目录，按上面的命令准备分词器并用 Python 后端重启服务。检查点中的 `_class_name` 应为 `FluxControlPipeline`。先在客户端生成黑底白线的 Canny 边缘图 `canny.png`。只需上传一张控制图。服务按位置读取，示例中的名称 `control_image` 可以省略。
+
+```python
+import base64
+from pathlib import Path
+
+import requests
+
+files = {"control_image": "canny.png"}
+sources = [
+    {
+        "type": "base64",
+        "modality": "image",
+        "name": name,
+        "base64": base64.b64encode(Path(path).read_bytes()).decode(),
+    }
+    for name, path in files.items()
+]
+response = requests.post(
+    "http://127.0.0.1:8000/v1/image/generation",
+    json={
+        "model": "flux-dev",
+        "input": {"prompt": "a blue ceramic teapot with gold trim", "media_sources": sources},
+        "parameters": {
+            "size": "1024*1024",
+            "num_inference_steps": 28,
+            "guidance_scale": 3.5,
+            "seed": 42,
+            "output_type": "base64",
+        },
+    },
+    timeout=180,
+)
+response.raise_for_status()
+result = response.json()["output"]["results"][0]["image"]
+Path("controlled.png").write_bytes(base64.b64decode(result))
+```
