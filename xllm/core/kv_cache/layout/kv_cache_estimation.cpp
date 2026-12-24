@@ -46,6 +46,10 @@ namespace {
 
 CacheLayoutOptions cache_layout_options(const ModelArgs& model_args,
                                         const KVCacheEstimateOptions& options) {
+  if (is_qwen4_moe_family(model_args.model_type())) {
+    CHECK(!options.enable_shared_kv_cache)
+        << "Qwen4 requires separate paged and recurrent caches";
+  }
   if (options.kv_cache_dtype == "fp8_e4m3") {
     CHECK(!options.enable_shared_kv_cache)
         << "Shared static storage requires model-dtype Full KV rows.";
@@ -89,37 +93,23 @@ CacheLayoutOptions cache_layout_options(const ModelArgs& model_args,
   return layout;
 }
 
-int64_t max_linear_state_blocks(int64_t cache_size_in_bytes,
-                                int64_t state_slot_bytes,
-                                int64_t full_cache_block_size_in_bytes) {
-  if (state_slot_bytes <= 0) {
-    return kPaddingLinearStateBlocks;
-  }
-
-  CHECK_GT(cache_size_in_bytes, 0);
-  CHECK_GT(full_cache_block_size_in_bytes, 0);
-
-  int64_t max_linear_blocks = (cache_size_in_bytes - 1) / state_slot_bytes;
-  const int64_t balanced_max_linear_blocks =
-      (cache_size_in_bytes +
-       kPaddingLinearStateBlocks * full_cache_block_size_in_bytes) /
-      (state_slot_bytes + full_cache_block_size_in_bytes);
-  max_linear_blocks = std::min(max_linear_blocks, balanced_max_linear_blocks);
-
-  return std::max<int64_t>(max_linear_blocks, kPaddingLinearStateBlocks);
-}
-
 int64_t calculate_linear_state_blocks(int64_t cache_size_in_bytes,
                                       int64_t state_slot_bytes,
                                       int64_t full_cache_block_size_in_bytes,
                                       const KVCacheEstimateOptions& options) {
   CHECK_GE(options.max_linear_state_cache_slots, 0)
       << "max_linear_state_cache_slots must be greater than or equal to 0.";
-  if (state_slot_bytes <= 0) {
+  CHECK_GT(cache_size_in_bytes, kPaddingLinearStateBlocks * state_slot_bytes)
+      << "No KV cache budget left after reserving padding";
+  if (state_slot_bytes == 0) {
     return kPaddingLinearStateBlocks;
   }
-  const int64_t max_blocks = max_linear_state_blocks(
-      cache_size_in_bytes, state_slot_bytes, full_cache_block_size_in_bytes);
+  const int64_t balanced_blocks =
+      (cache_size_in_bytes +
+       kPaddingLinearStateBlocks * full_cache_block_size_in_bytes) /
+      (state_slot_bytes + full_cache_block_size_in_bytes);
+  const int64_t max_blocks =
+      std::min((cache_size_in_bytes - 1) / state_slot_bytes, balanced_blocks);
   if (options.max_linear_state_cache_slots > 0) {
     const int64_t requested_blocks =
         options.max_linear_state_cache_slots + kPaddingLinearStateBlocks;
@@ -138,10 +128,8 @@ int64_t calculate_linear_state_blocks(int64_t cache_size_in_bytes,
                                                 options.max_concurrent_requests)
                                      : options.max_concurrent_requests;
     }
-    if (running_seqs_upper_bound <= 0) {
-      return max_blocks;
-    }
-    if (running_seqs_upper_bound > max_blocks - kPaddingLinearStateBlocks) {
+    if (running_seqs_upper_bound <= 0 ||
+        running_seqs_upper_bound > max_blocks - kPaddingLinearStateBlocks) {
       return max_blocks;
     }
     return running_seqs_upper_bound + kPaddingLinearStateBlocks;
@@ -154,13 +142,10 @@ int64_t calculate_linear_state_blocks(int64_t cache_size_in_bytes,
       kLinearStateFullKvMemoryRatio / (1.0 + kLinearStateFullKvMemoryRatio);
   const double linear_memory_bytes =
       static_cast<double>(cache_size_in_bytes) * linear_memory_fraction;
-  const int64_t auto_blocks = std::max<int64_t>(
+  return std::clamp<int64_t>(
       static_cast<int64_t>(linear_memory_bytes / state_slot_bytes),
-      kPaddingLinearStateBlocks);
-  // Both bounds already sit at or above kPaddingLinearStateBlocks (auto_blocks
-  // is floored above; max_blocks is floored in max_linear_state_blocks), so the
-  // min of the two cannot drop below it.
-  return std::min<int64_t>(auto_blocks, max_blocks);
+      kPaddingLinearStateBlocks,
+      max_blocks);
 }
 
 int64_t dsv4_common_unit_bytes(const DeepSeekV4KVCacheEstimateCost& cache_cost,
@@ -521,19 +506,22 @@ void init_standard_counts(const ModelCacheLayout& layout,
     return;
   }
 
+  CHECK_GE(options.linear_state_cache_block_limit, 0);
   CHECK_GE(options.embedding_context_bytes_per_block, 0);
+  const int64_t extra_block_bytes =
+      options.embedding_context_bytes_per_block + layout.qsa_block_bytes();
   const int64_t full_cache_block_size_in_bytes =
-      standard_block_bytes(*kv_cache_cap) +
-      options.embedding_context_bytes_per_block;
+      standard_block_bytes(*kv_cache_cap) + extra_block_bytes;
   CHECK_GT(full_cache_block_size_in_bytes, 0)
       << "logical block bytes must be positive";
-  const int64_t total_state_bytes = layout.bytes_per_unit(BlockType::LINEAR);
-  int64_t num_linear_state_blocks =
-      calculate_linear_state_blocks(kv_cache_cap->cache_size_in_bytes(),
-                                    total_state_bytes,
-                                    full_cache_block_size_in_bytes,
-                                    options);
-  CHECK_GE(options.linear_state_cache_block_limit, 0);
+  // QSA redirects padded writes to one extra page per full-attention layer.
+  const int64_t budget =
+      kv_cache_cap->cache_size_in_bytes() - layout.qsa_block_bytes();
+  const int64_t total_state_bytes =
+      layout.bytes_per_unit(/*pool=*/BlockType::LINEAR) +
+      layout.ple_slot_bytes();
+  int64_t num_linear_state_blocks = calculate_linear_state_blocks(
+      budget, total_state_bytes, full_cache_block_size_in_bytes, options);
   if (options.linear_state_cache_block_limit > 0 &&
       kv_cache_cap->num_linear_attention_layers() > 0) {
     CHECK_LE(options.max_linear_state_cache_slots + kPaddingLinearStateBlocks,
@@ -549,25 +537,11 @@ void init_standard_counts(const ModelCacheLayout& layout,
   kv_cache_cap->linear_cache_size_in_bytes(
       kv_cache_cap->num_linear_state_blocks() * total_state_bytes);
   const int64_t available_full_cache_size_in_bytes =
-      kv_cache_cap->cache_size_in_bytes() -
-      kv_cache_cap->linear_cache_size_in_bytes();
-  if (total_state_bytes > 0) {
-    CHECK_GT(kv_cache_cap->cache_size_in_bytes(),
-             kv_cache_cap->linear_cache_size_in_bytes())
-        << "failed to reserve linear state cache for linear-attention "
-           "layers: "
-        << "max_seqs_per_batch (" << options.max_seqs_per_batch
-        << ") is too large. Please reduce max_seqs_per_batch to less than "
-        << kv_cache_cap->cache_size_in_bytes() / total_state_bytes - 2;
-  }
-  CHECK_GT(available_full_cache_size_in_bytes, 0)
-      << "no memory left for full-attention kv cache after reserving linear "
-         "state cache";
+      budget - kv_cache_cap->linear_cache_size_in_bytes();
+
   if (layout.layerwise_split_size() > 1) {
     kv_cache_cap->n_blocks(estimate_layerwise_split_block_count(
-        layout,
-        available_full_cache_size_in_bytes,
-        options.embedding_context_bytes_per_block));
+        layout, available_full_cache_size_in_bytes, extra_block_bytes));
   } else {
     kv_cache_cap->n_blocks(available_full_cache_size_in_bytes /
                            full_cache_block_size_in_bytes);

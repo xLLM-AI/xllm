@@ -261,7 +261,7 @@ void resolve_npu_kernel_backend(Options* options,
 
 int64_t get_npu_linear_state_cache_block_limit(const std::string& model_type) {
 #if defined(USE_NPU)
-  // Qwen3.5 and Qwen4 use the same MegaGdn state-slot layout.
+  // Native and Python Qwen3.5 use the same MegaGdn state-slot layout.
   if (is_qwen3_5_target_model_type(model_type) ||
       is_qwen3_5_mtp_model_type(model_type) ||
       is_qwen4_moe_family(model_type)) {
@@ -530,15 +530,6 @@ TokenizerArgsLoader ModelRegistry::get_tokenizer_args_loader(
   ModelRegistry* instance = get_instance();
 
   return instance->model_registry_[name].tokenizer_args_loader;
-}
-
-bool ModelRegistry::has_dit_model_factory(const std::string& name) {
-  ModelRegistry* instance = get_instance();
-  const auto it = instance->model_registry_.find(name);
-  if (it == instance->model_registry_.end()) {
-    return false;
-  }
-  return it->second.dit_model_factory != nullptr;
 }
 
 void ModelRegistry::register_graph_kv_capacity(const std::string& name,

@@ -265,6 +265,12 @@ class KVCacheArgs final {
 
   PROPERTY(int64_t, max_batch_size) = 0;
   PROPERTY(int64_t, max_seq_len) = 0;
+  PROPERTY(int32_t, indexer_head_dim) = 0;
+  PROPERTY(int32_t, indexer_compress_ratio) = 0;
+  PROPERTY(int32_t, hc_count) = 0;
+  PROPERTY(int32_t, ngram_size) = 0;
+  PROPERTY(int32_t, ple_conv_kernel_size) = 0;
+  PROPERTY(std::vector<int32_t>, ple_layer_ids);
 };
 
 // Attention normalization, projection, and model-specific bias switches.

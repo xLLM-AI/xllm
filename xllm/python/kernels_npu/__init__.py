@@ -116,7 +116,6 @@ _EXPORTS = {
         "build_split_qkv_rmsnorm_mrope_gather_pattern",
         "fused_qk_norm_rope",
         "has_fused_qk_rotary",
-        "has_split_qkv_rmsnorm_mrope_specialization",
         "interleaved_rotary_embedding",
         "npu_inplace_partial_rotary_mul",
         "split_qkv_rmsnorm_mrope",

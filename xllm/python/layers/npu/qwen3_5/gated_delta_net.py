@@ -34,68 +34,34 @@ from xllm.python.layers.npu.qwen3_5.gdn_metadata import (
     GdnVerifyMetadata,
 )
 from xllm.python.layers.qwen3_5.common import Qwen3_5GatedDeltaNetConfig
-from xllm.python.layers.qwen3_5.gated_delta_net import load_gdn_weights
-from xllm.python.model_executor.forward_context import get_execution_context
-from xllm.python.model_loader import ParallelLoadContext, ScopedWeightLoader
+from xllm.python.layers.qwen3_5.gated_delta_net import Qwen3_5GatedDeltaNetBase
+from xllm.python.model_executor.forward_context import get_execution_context, get_forward_context
 
 _MEGA_GDN_MAX_DECODE_BATCH_SIZE = 32
-_MEGA_GDN_FIXED_RMS_NORM_EPS = 1e-6
-_SUPPORTED_MEGA_PREFILL_HEAD_COUNTS = frozenset((1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64))
+_INV_SILU_ONE = 1.0 + math.exp(-1.0)
 
 
-class NpuQwen3_5GatedDeltaNet(nn.Module):
+class NpuQwen3_5GatedDeltaNet(Qwen3_5GatedDeltaNetBase):
     """NPU graph whose nodes match the native fused operator boundaries."""
+
+    conv_channels_last = True
 
     def __init__(
         self,
         cfg: Qwen3_5GatedDeltaNetConfig,
         layer_id: int,
-        dtype: torch.dtype,
         device: torch.device,
     ) -> None:
-        super().__init__()
-        if not math.isclose(
-            cfg.rms_norm_eps,
-            _MEGA_GDN_FIXED_RMS_NORM_EPS,
-            rel_tol=1e-6,
-            abs_tol=0.0,
-        ):
-            raise NotImplementedError(
-                "Qwen3.5 MegaGdn fuses RMSNorm with a fixed epsilon; "
-                f"cfg.rms_norm_eps={cfg.rms_norm_eps} is unsupported"
-            )
-        self.cfg = cfg
+        super().__init__(cfg, layer_id, device)
         self._sigmoid_gate = getattr(cfg, "output_gate_type", "silu") == "sigmoid"
-        self.layer_id = layer_id
-        self.num_k_heads = cfg.linear_num_key_heads // cfg.tp_size
-        self.num_v_heads = cfg.linear_num_value_heads // cfg.tp_size
-        if self.num_v_heads not in _SUPPORTED_MEGA_PREFILL_HEAD_COUNTS:
-            raise NotImplementedError(f"Qwen3.5 MegaGdnPrefill does not support {self.num_v_heads} local value heads")
-        if self.num_k_heads <= 0 or self.num_k_heads > 16:
-            raise NotImplementedError("Qwen3.5 MegaGdnDecode supports 1 to 16 local key heads")
-        if self.num_k_heads & (self.num_k_heads - 1):
-            raise NotImplementedError("Qwen3.5 MegaGdnDecode requires a power-of-two local key-head count")
-        if self.num_v_heads % self.num_k_heads != 0:
-            raise NotImplementedError("Qwen3.5 MegaGdn requires Nv divisible by Nk")
-        if self.num_v_heads // self.num_k_heads > 4:
-            raise NotImplementedError("Qwen3.5 MegaGdnDecode supports at most four value heads per key head")
-        self.key_head_dim = cfg.linear_key_head_dim
-        self.value_head_dim = cfg.linear_value_head_dim
-        self.key_dim = self.num_k_heads * self.key_head_dim
-        self.value_dim = self.num_v_heads * self.value_head_dim
-        self.conv_dim = 2 * self.key_dim + self.value_dim
-        self.conv_kernel_size = cfg.linear_conv_kernel_dim
-
-        self.A_log = nn.Parameter(torch.empty(self.num_v_heads, dtype=torch.float32, device=device))
         # MegaGdn consumes dt_bias as FP32. Keep it in the required dtype once
         # instead of allocating a converted tensor on every forward.
         self.dt_bias = nn.Parameter(torch.empty(self.num_v_heads, dtype=torch.float32, device=device))
-        self.norm_weight = nn.Parameter(torch.ones(self.value_head_dim, dtype=dtype, device=device))
         self.out_proj = FlashComm1RowParallelLinear(
             self.value_dim,
             cfg.hidden_size,
             cfg.tp_size,
-            dtype=dtype,
+            dtype=cfg.dtype,
             device=device,
             use_checkpoint_layout=True,
         )
@@ -105,23 +71,15 @@ class NpuQwen3_5GatedDeltaNet(nn.Module):
             cfg.hidden_size,
             self.conv_dim + self.value_dim,
             cfg.tp_size,
-            dtype=dtype,
+            dtype=cfg.dtype,
             device=device,
         )
         self.in_proj_ba = ColumnParallelLinear(
             cfg.hidden_size,
             2 * self.num_v_heads,
             cfg.tp_size,
-            dtype=dtype,
+            dtype=cfg.dtype,
             device=device,
-        )
-        self.conv1d_weight = nn.Parameter(
-            torch.empty(
-                self.conv_kernel_size,
-                self.conv_dim,
-                dtype=dtype,
-                device=device,
-            )
         )
         self._prefill_projection_sources: tuple[torch.Tensor, torch.Tensor] | None = None
         self._prefill_projection_weights: list[torch.Tensor] = []
@@ -140,24 +98,9 @@ class NpuQwen3_5GatedDeltaNet(nn.Module):
     def _input_projection_weight_views(
         self,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        qkv_weight = self.in_proj_qkvz.weight[: self.conv_dim]
-        z_weight = self.in_proj_qkvz.weight[self.conv_dim :]
-        b_weight = self.in_proj_ba.weight[: self.num_v_heads]
-        a_weight = self.in_proj_ba.weight[self.num_v_heads :]
-        return qkv_weight, z_weight, b_weight, a_weight
-
-    def load_weights(
-        self,
-        state: ScopedWeightLoader,
-        context: ParallelLoadContext,
-    ) -> None:
-        load_gdn_weights(
-            self,
-            state,
-            context,
-            self._input_projection_weight_views(),
-            transpose_conv=True,
-        )
+        qkvz = self.in_proj_qkvz.weight
+        gates = self.in_proj_ba.weight
+        return qkvz[: self.conv_dim], qkvz[self.conv_dim :], gates[: self.num_v_heads], gates[self.num_v_heads :]
 
     def _project_prefill_inputs(
         self,
@@ -190,11 +133,12 @@ class NpuQwen3_5GatedDeltaNet(nn.Module):
         return mixed_qkv, a, b, z
 
     @staticmethod
-    def _apply_sigmoid_gate(output: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
-        # MegaGDN applies SiLU internally. A unit input makes its factor constant,
-        # so zero and subnormal logits never require division by the gate.
-        scale = 1.0 + math.exp(-1.0)
-        return (output.float() * (gate.reshape_as(output).float().sigmoid() * scale)).to(output.dtype)
+    def _unit_gate(z: torch.Tensor) -> torch.Tensor:
+        cache = get_forward_context().layer_shared_cache
+        gate = cache.get(NpuQwen3_5GatedDeltaNet)
+        if not isinstance(gate, torch.Tensor):
+            gate = cache[NpuQwen3_5GatedDeltaNet] = torch.ones_like(z)
+        return gate
 
     def _prefill(self, hidden: torch.Tensor, metadata: GdnPrefillMetadata) -> torch.Tensor:
         state_cache = metadata.state_caches[self.layer_id]
@@ -206,7 +150,7 @@ class NpuQwen3_5GatedDeltaNet(nn.Module):
             mixed_qkv,
             b,
             a,
-            torch.ones_like(z) if self._sigmoid_gate else z,
+            self._unit_gate(z) if self._sigmoid_gate else z,
             self.conv1d_weight,
             state_cache.conv,
             self.A_log,
@@ -220,7 +164,9 @@ class NpuQwen3_5GatedDeltaNet(nn.Module):
             self.norm_weight,
             metadata.num_matrices,
         )
-        return self._apply_sigmoid_gate(output, z) if self._sigmoid_gate else output
+        if self._sigmoid_gate:
+            output = kernels.fused_sigmoid_mul(output, z, _INV_SILU_ONE)
+        return output
 
     def _decode(self, hidden: torch.Tensor, metadata: GdnDecodeMetadata) -> torch.Tensor:
         state_cache = metadata.state_caches[self.layer_id]
@@ -236,29 +182,30 @@ class NpuQwen3_5GatedDeltaNet(nn.Module):
         mixed_qkv, z = mixed_qkvz.split((self.conv_dim, self.value_dim), dim=-1)
         b, a = mixed_ba.split((self.num_v_heads, self.num_v_heads), dim=-1)
         z = z.view(batch_size, self.num_v_heads, self.value_head_dim)
-        kernel_gate = torch.ones_like(z) if self._sigmoid_gate else z
+        kernel_gate = self._unit_gate(z) if self._sigmoid_gate else z
         chunk_outputs: list[torch.Tensor] = []
         for start in range(0, batch_size, _MEGA_GDN_MAX_DECODE_BATCH_SIZE):
-            end = min(start + _MEGA_GDN_MAX_DECODE_BATCH_SIZE, batch_size)
+            chunk = slice(start, start + _MEGA_GDN_MAX_DECODE_BATCH_SIZE)
             chunk_outputs.append(
                 kernels.mega_gdn_decode(
-                    mixed_qkv[start:end].contiguous(),
-                    kernel_gate[start:end].contiguous(),
-                    b[start:end].contiguous(),
-                    a[start:end].contiguous(),
+                    mixed_qkv[chunk].contiguous(),
+                    kernel_gate[chunk].contiguous(),
+                    b[chunk].contiguous(),
+                    a[chunk].contiguous(),
                     self.conv1d_weight,
                     state_cache.conv,
                     self.A_log,
                     self.dt_bias,
                     state_cache.ssm,
-                    read_indices[start:end],
-                    write_indices[start:end],
+                    read_indices[chunk],
+                    write_indices[chunk],
                     self.norm_weight,
-                    True,
                 )
             )
         output = chunk_outputs[0] if len(chunk_outputs) == 1 else torch.cat(chunk_outputs, dim=0)
-        return self._apply_sigmoid_gate(output, z) if self._sigmoid_gate else output
+        if self._sigmoid_gate:
+            output = kernels.fused_sigmoid_mul(output, z, _INV_SILU_ONE)
+        return output
 
     def _verify(self, hidden: torch.Tensor, metadata: GdnVerifyMetadata) -> torch.Tensor:
         batch_size = metadata.state_indices.numel()
@@ -280,14 +227,14 @@ class NpuQwen3_5GatedDeltaNet(nn.Module):
         mixed_qkv, a, b, z = (_pad(tensor) for tensor in self._project_verify_inputs(hidden))
         chunk_outputs: list[torch.Tensor] = []
         for start in range(0, batch_size, _MEGA_GDN_MAX_DECODE_BATCH_SIZE):
-            end = min(start + _MEGA_GDN_MAX_DECODE_BATCH_SIZE, batch_size)
-            indices = state_indices[start:end]
+            chunk = slice(start, start + _MEGA_GDN_MAX_DECODE_BATCH_SIZE)
+            indices = state_indices[chunk]
             chunk_outputs.append(
                 kernels.mega_gdn_mtp_decode(
-                    mixed_qkv[start:end].contiguous(),
-                    z[start:end].contiguous(),
-                    b[start:end].contiguous(),
-                    a[start:end].contiguous(),
+                    mixed_qkv[chunk].contiguous(),
+                    z[chunk].contiguous(),
+                    b[chunk].contiguous(),
+                    a[chunk].contiguous(),
                     self.conv1d_weight,
                     state_cache.conv,
                     self.A_log,
@@ -295,9 +242,8 @@ class NpuQwen3_5GatedDeltaNet(nn.Module):
                     state_cache.ssm,
                     indices,
                     indices,
-                    metadata.num_accepted_tokens[start:end],
+                    metadata.num_accepted_tokens[chunk],
                     self.norm_weight,
-                    True,
                 )
             )
         output = chunk_outputs[0] if len(chunk_outputs) == 1 else torch.cat(chunk_outputs, dim=0)
@@ -316,8 +262,6 @@ class NpuQwen3_5GatedDeltaNet(nn.Module):
         if isinstance(metadata, GdnDummyMetadata):
             return torch.zeros_like(hidden)
         if isinstance(metadata, GdnVerifyMetadata):
-            if self._sigmoid_gate:
-                raise NotImplementedError("Sigmoid GDN does not support speculative verification")
             output = self._verify(hidden, metadata)
         elif isinstance(metadata, GdnPrefillMetadata):
             output = self._prefill(hidden, metadata)

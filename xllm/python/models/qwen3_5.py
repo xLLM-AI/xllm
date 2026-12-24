@@ -94,15 +94,21 @@ class Qwen3_5Config:
     @classmethod
     def from_dict(cls, d: dict[str, Any], parallel_config: dict[str, Any]) -> Qwen3_5Config:
         n_layers = int(pick_config_value(d, "n_layers", "num_hidden_layers", default=0))
-        interval = int(pick_config_value(d, "full_attention_interval", default=4))
         layer_types = list(pick_config_value(d, "layer_types", default=[]))
         if not layer_types:
+            interval = int(pick_config_value(d, "full_attention_interval", default=4))
+            if interval <= 0:
+                raise ValueError("full_attention_interval must be positive")
             layer_types = ["full_attention" if (i + 1) % interval == 0 else "linear_attention" for i in range(n_layers)]
-        if len(layer_types) != n_layers:
+        elif len(layer_types) != n_layers:
             raise ValueError("layer_types must contain one entry per hidden layer")
+        elif any(kind not in ("linear_attention", "full_attention") for kind in layer_types):
+            raise ValueError("unsupported Qwen layer type")
 
         hidden_size = int(pick_config_value(d, "hidden_size", default=0))
         n_heads = int(pick_config_value(d, "n_heads", "num_attention_heads", default=0))
+        if n_heads <= 0:
+            raise ValueError("num_attention_heads must be positive")
         tp_size = int(pick_config_value(parallel_config, "tp_size", default=1))
         dp_size = int(pick_config_value(parallel_config, "dp_size", default=1))
         world_size = int(pick_config_value(parallel_config, "world_size", default=tp_size * dp_size))
@@ -192,7 +198,7 @@ class Qwen3_5Config:
             and self.mmrs_comm_mode not in ("aiv", "ai_cpu", "none", "")
         ):
             raise ValueError("mmrs_comm_mode must be aiv, ai_cpu, or none")
-        if self.hidden_size <= 0 or self.n_heads <= 0 or self.n_kv_heads <= 0 or self.n_layers <= 0:
+        if min(self.hidden_size, self.head_dim, self.n_kv_heads, self.n_layers) <= 0:
             raise ValueError("invalid Qwen3.5 model dimensions")
         if min(self.tp_size, self.dp_size, self.moe_tp_size, self.ep_size) <= 0:
             raise ValueError("parallel sizes must be positive")
@@ -210,7 +216,6 @@ class Qwen3_5Config:
             raise ValueError("ep_rank must be in [0, ep_size)")
         for name, count in (
             ("hidden size", self.hidden_size),
-            ("attention heads", self.n_heads),
             ("linear key heads", self.linear_num_key_heads),
             ("linear value heads", self.linear_num_value_heads),
             ("dense intermediate size", self.intermediate_size),
@@ -218,16 +223,12 @@ class Qwen3_5Config:
         ):
             if count % self.tp_size:
                 raise ValueError(f"{name} must be divisible by tp_size")
-        if self.n_kv_heads >= self.tp_size:
-            if self.n_kv_heads % self.tp_size:
-                raise ValueError("KV heads must be divisible by tp_size when KV heads are sharded")
-        elif self.tp_size % self.n_kv_heads:
-            raise ValueError("tp_size must be divisible by KV heads when KV heads are replicated")
+        gqa_head_split(self.n_heads, self.n_kv_heads, self.tp_size)
         if self.decoder_sparse_step <= 0:
             raise ValueError("decoder_sparse_step must be positive")
         if self.num_experts:
-            if self.num_experts_per_tok <= 0:
-                raise ValueError("num_experts_per_tok must be positive for MoE")
+            if not 0 < self.num_experts_per_tok <= self.num_experts:
+                raise ValueError("num_experts_per_tok must be between 1 and num_experts")
             if self.num_experts % self.ep_size:
                 raise ValueError("num_experts must be divisible by ep_size")
             if self.moe_intermediate_size <= 0:
@@ -241,7 +242,7 @@ class Qwen3_5Config:
         if self.enable_mega_moe:
             if self.num_experts <= 0 or self.tp_size <= 1 or self.dp_size <= 1:
                 raise ValueError("MegaMoe token ownership requires MoE, TP > 1 and DP > 1")
-            if self.moe_tp_size != 1 or self.ep_size != self.world_size:
+            if self.moe_tp_size != 1:
                 raise ValueError("MegaMoe token ownership requires MoE-TP = 1 and EP = world_size")
             if self.mega_moe_context is None:
                 raise ValueError("MegaMoe token ownership requires a communication context")
@@ -255,15 +256,13 @@ class Qwen3_5Config:
             and layer_id not in self.mlp_only_layers
         )
 
-    def head_split(self) -> tuple[int, int]:
-        return gqa_head_split(self.n_heads, self.n_kv_heads, self.tp_size)
-
 
 class Qwen3_5Model(nn.Module):
     supports_layerwise_kv_load = True
 
     def __init__(self, cfg: Qwen3_5Config, device: torch.device) -> None:
         super().__init__()
+        decoder_layer_cls = get_qwen3_5_decoder_layer_class(device)
         if device.type in ("npu", "privateuseone"):
             builders: list[ExecutionMetadataBuilder] = []
             if cfg.enable_flashcomm1 and cfg.num_experts == 0 and cfg.tp_size > 1:
@@ -293,8 +292,6 @@ class Qwen3_5Model(nn.Module):
                 builders.append(DenseDcpMetadataBuilder(dcp_group.size(), dcp_group.rank()))
             if builders:
                 self.execution_metadata_builders = tuple(builders)
-        if cfg.hidden_size % cfg.tp_size:
-            raise ValueError("hidden_size must be divisible by tp_size")
         self.embed_tokens = HiddenParallelEmbedding(
             cfg.vocab_size,
             cfg.hidden_size // cfg.tp_size,
@@ -302,24 +299,10 @@ class Qwen3_5Model(nn.Module):
             dtype=cfg.dtype,
             device=device,
         )
-        rotary_dim = int(cfg.head_dim * cfg.partial_rotary_factor)
-        self.rotary = PartialRotaryEmbedding(
-            cfg.head_dim,
-            rotary_dim,
-            cfg.max_position_embeddings,
-            cfg.rope_theta,
-            cfg.dtype,
-            device,
-            mrope_section=cfg.rope_scaling_mrope_section,
-            mrope_interleaved=cfg.rope_scaling_mrope_interleaved,
-        )
-        decoder_layer_cls = get_qwen3_5_decoder_layer_class(device)
+        self.rotary = PartialRotaryEmbedding(cfg, device) if "full_attention" in cfg.layer_types else nn.Identity()
         self.layers = cast(
             Sequence[Qwen3_5DecoderLayer],
             nn.ModuleList(decoder_layer_cls(cfg, i, device, self.rotary) for i in range(cfg.n_layers)),
-        )
-        self._use_fused_mrope = any(
-            layer.layer_type == "full_attention" and layer.self_attn.use_fused_qkv for layer in self.layers
         )
         self.norm = decoder_layer_cls.normalization_cls(
             cfg.hidden_size,
@@ -335,7 +318,7 @@ class Qwen3_5Model(nn.Module):
         positions: torch.Tensor,
         input_embedding: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-        mrope_cos_sin = self.rotary.build_mrope_cos_sin(positions) if self._use_fused_mrope else None
+        rotary = self.rotary(positions)
         hidden = self.embed_tokens(input_ids) if input_embedding is None else input_embedding
         flash_comm1 = get_flash_comm1_context()
         if flash_comm1 is not None:
@@ -343,7 +326,7 @@ class Qwen3_5Model(nn.Module):
         residual: torch.Tensor | None = None
         aux_hidden_buffer = self.aux_hidden_capture.create_buffer(hidden)
         for layer_id, layer in enumerate(self.layers):
-            hidden, residual = layer(hidden, residual, positions, mrope_cos_sin)
+            hidden, residual = layer(hidden, residual, rotary)
             self.aux_hidden_capture.capture_layer(layer_id, hidden, residual, aux_hidden_buffer)
             record_layer_event(layer_id)
         hidden, _ = self.norm(hidden, residual)
@@ -354,16 +337,16 @@ class Qwen3_5Model(nn.Module):
         return self.aux_hidden_capture.finalize(hidden, aux_hidden_buffer)
 
 
-class Qwen3_5ForCausalLM(PyModelBase):
-    model_cls: type[Qwen3_5Model] = Qwen3_5Model
-    model: Qwen3_5Model
+class QwenHybridForCausalLM(PyModelBase):
+    config_cls: type[Qwen3_5Config] = Qwen3_5Config
+    model_cls: type[nn.Module]
     lm_head: ColumnParallelLinear
 
     def __init__(self, config: dict[str, Any], parallel_config: dict[str, Any], device: torch.device) -> None:
         super().__init__()
-        self.cfg = Qwen3_5Config.from_dict(config, parallel_config)
+        self.cfg = self.config_cls.from_dict(config, parallel_config)
         self.cfg.validate()
-        self.model = self.model_cls(self.cfg, device)  # pyright: ignore[reportIncompatibleVariableOverride]
+        self.model = self.model_cls(self.cfg, device)
         self.lm_head = ColumnParallelLinear(  # pyright: ignore[reportIncompatibleVariableOverride]
             self.cfg.hidden_size,
             self.cfg.vocab_size // self.cfg.tp_size,
@@ -373,6 +356,10 @@ class Qwen3_5ForCausalLM(PyModelBase):
             device=device,
         )
 
+
+class Qwen3_5ForCausalLM(QwenHybridForCausalLM):
+    model_cls: type[nn.Module] = Qwen3_5Model
+
     def load_weights(self, state_dicts: Sequence[StateDictLike]) -> None:
         all_weights = ScopedWeightLoader(
             state_dicts,
@@ -380,7 +367,7 @@ class Qwen3_5ForCausalLM(PyModelBase):
         )
         context = ParallelLoadContext.from_config(self.cfg)
         load_causal_lm_weights(
-            self.model,
+            cast("Qwen3_5Model", self.model),
             self.lm_head.weight,
             all_weights,
             context,

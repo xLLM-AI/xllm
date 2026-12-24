@@ -28,7 +28,7 @@ Deepstack flow:
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, cast
 
 import torch
@@ -38,8 +38,6 @@ from xllm.python import kernels
 from xllm.python.layers import (
     ColumnParallelLinear,
     HiddenParallelEmbedding,
-    RMSNorm,
-    RotaryEmbedding,
     RowParallelLinear,
 )
 from xllm.python.model_executor.runners.vision_acl_graph import (
@@ -61,7 +59,7 @@ from xllm.python.models.base import (
 )
 from xllm.python.models.qwen3 import (
     Qwen3Config,
-    Qwen3DecoderLayer,
+    Qwen3Model,
 )
 
 # ---------------------------------------------------------------------------
@@ -594,45 +592,11 @@ class Qwen3VLVisionTransformer(nn.Module):
 
 
 # ---------------------------------------------------------------------------
-# mRoPE cos/sin cache (LLM)
-# ---------------------------------------------------------------------------
-
-
-def build_mrope_table(
-    head_dim: int,
-    max_position_embeddings: int,
-    rope_theta: float,
-    dtype: torch.dtype,
-    device: torch.device | str,
-) -> torch.Tensor:
-    """Build the ``[max_pos, head_dim]`` = ``[cos_half | sin_half]`` cache.
-
-    Consumed by ``torch_npu.npu_mrope`` (``cache_mode='default'``): the
-    time/height/width section combination and the rotation are done by
-    ``npu_mrope`` from ``positions [3, N]`` + ``mrope_section``, so — unlike a
-    hand-rolled apply — no Python-side section slicing is needed. Mirrors
-    Mirrors vllm-ascend's ``AscendMRotaryEmbedding`` usage. The caller passes
-    ``rotary_mode='half'`` (NeoX ``rotate_half``) and ``cache_mode='interleave'``
-    (interleaved cos/sin layout): ``mrope_interleaved`` governs how the T/H/W
-    frequencies are arranged, which ``npu_mrope`` applies via ``mrope_section``
-    + the interleaved cache; the Q/K rotation itself stays NeoX. Verified
-    bit-identical to HF ``apply_rotary_pos_emb`` by
-    ``tests/python/verify_qwen3_vl_mrope_vs_hf.py`` (maxdiff 0).
-    """
-    inv_freq = 1.0 / (rope_theta ** (torch.arange(0, head_dim, 2, dtype=torch.float32, device=device) / head_dim))
-    t = torch.arange(max_position_embeddings, dtype=torch.float32, device=device)
-    freqs = torch.outer(t, inv_freq)  # [max_pos, head_dim/2]
-    cos_half = freqs.cos().to(dtype)
-    sin_half = freqs.sin().to(dtype)
-    return torch.cat([cos_half, sin_half], dim=-1).contiguous()
-
-
-# ---------------------------------------------------------------------------
 # LLM with deepstack injection
 # ---------------------------------------------------------------------------
 
 
-class Qwen3VLModel(nn.Module):
+class Qwen3VLModel(Qwen3Model):
     """Qwen3 LLM extended with deepstack residual injection.
 
     After each of the first ``num_deepstacks`` decoder layers, the
@@ -640,48 +604,8 @@ class Qwen3VLModel(nn.Module):
     """
 
     def __init__(self, cfg: Qwen3Config, device: torch.device) -> None:
-        super().__init__()
-        dtype = cfg.dtype
-        self.cfg = cfg
-        tp = cfg.tp_size
-        assert cfg.hidden_size % tp == 0
-        self.embed_tokens = HiddenParallelEmbedding(
-            cfg.vocab_size,
-            cfg.hidden_size // tp,
-            tp,
-            dtype=dtype,
-            device=device,
-        )
-        self.rotary = RotaryEmbedding(
-            cfg.head_dim,
-            cfg.max_position_embeddings,
-            cfg.rope_theta,
-            dtype=dtype,
-            device=device,
-        )
-        self.head_dim = cfg.head_dim
-        # mRoPE: build the concat [cos|sin] table when configured. Layout is
-        # [max_pos, 2*head_dim] = [cos(freqs),cos(freqs) | sin(freqs),sin(freqs)],
-        # matching C++ get_concat_rotary_embedding(head_dim, ...)
-        # (rotary_embedding_util.cpp) so apply_sliced_mrope indexing is in-bounds.
-        self.mrope_section = list(getattr(cfg, "mrope_section", []) or [])
-        if self.mrope_section:
-            self.register_buffer(
-                "_mrope_cos_sin",
-                build_mrope_table(
-                    cfg.head_dim,
-                    cfg.max_position_embeddings,
-                    cfg.rope_theta,
-                    dtype,
-                    device,
-                ),
-                persistent=False,
-            )
-        self.layers = cast(
-            Sequence[Qwen3DecoderLayer],
-            nn.ModuleList([Qwen3DecoderLayer(cfg, i, device) for i in range(cfg.n_layers)]),
-        )
-        self.norm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, dtype=dtype, device=device)
+        super().__init__(replace(cfg, rope_scaling={}), device)
+        self.mrope_section = list(cfg.mrope_section) or None
 
     def forward(
         self,
@@ -691,25 +615,16 @@ class Qwen3VLModel(nn.Module):
         *,
         deepstack_input_embeds: tuple[torch.Tensor, ...] = (),
     ) -> torch.Tensor:
-        hidden = self.embed_tokens(input_ids) if input_embedding is None else input_embedding
+        hidden = (
+            cast(HiddenParallelEmbedding, self.embed_tokens)(input_ids) if input_embedding is None else input_embedding
+        )
 
         positions = positions.to(torch.int64).contiguous()
-        cos, sin = None, None
-        mrope_sec: list[int] | None = None
         cos_sin_cache = self.rotary.cos_sin_cache
-        # Prefill carries mRoPE positions [3, N] (time/height/width): the
-        # attention applies torch_npu.npu_mrope with the [cos_half|sin_half]
-        # table + mrope_section. Decode positions are collapsed to 1-D by
-        # PyExecutorImpl (mRoPE == standard RoPE then) -> fused qk_norm+rope.
-        if positions.dim() == 2 and self.mrope_section:
-            cos_sin_cache = self._mrope_cos_sin
-            mrope_sec = self.mrope_section
-        else:
-            cos, sin = self.rotary(positions)
-
         residual: torch.Tensor | None = None
+        mrope_section = self.mrope_section if positions.ndim == 2 else None
         for i, layer in enumerate(self.layers):
-            hidden, residual = layer(hidden, residual, positions, cos_sin_cache, cos, sin, mrope_sec)
+            hidden, residual = layer(hidden, residual, positions, cos_sin_cache, mrope_section)
             # Deepstack injection: add deepstack embeds after the first
             # N layers.
             if i < len(deepstack_input_embeds):
@@ -773,9 +688,7 @@ class Qwen3VLForConditionalGeneration(PyModelBase):
 
         vision_cfg = Qwen3VLVisionConfig.from_dict(config)
         text_cfg = Qwen3Config.from_dict(config, parallel_config)
-        # Qwen3-VL uses multimodal RoPE (mRoPE): positions arrive as [3, N]
-        # (time/height/width). Propagate mrope_section so the LLM can build the
-        # mRoPE cos/sin table for prefill.
+        vocab_size = text_cfg.vocab_size_per_rank
         rope_scaling = config.get("text_config", {}).get("rope_scaling", {}) or {}
         mrope_section = config.get("rope_scaling_mrope_section") or rope_scaling.get("mrope_section") or []
         text_cfg.mrope_section = list(mrope_section)
@@ -783,30 +696,23 @@ class Qwen3VLForConditionalGeneration(PyModelBase):
         self.text_cfg = text_cfg
         self.image_token_id = int(config.get("image_token_id", 151655))
         self.video_token_id = int(config.get("video_token_id", 151656))
-        self.vision_start_token_id = int(config.get("vision_start_token_id", 151652))
-        self.vision_end_token_id = int(config.get("vision_end_token_id", 151653))
 
         # Deepstack parameters
         self.deepstack_num_level = len(vision_cfg.deepstack_visual_indexes)
         self.visual_dim = vision_cfg.out_hidden_size
 
         # Vision tower
-        self.vision_model = Qwen3VLVisionTransformer(
-            vision_cfg, device, ParallelLoadContext(text_cfg.tp_rank, text_cfg.tp_size)
-        )
+        self.vision_model = Qwen3VLVisionTransformer(vision_cfg, device, text_cfg.load_context())
         # Armed by configure_runtime when the worker runs graph execution.
         self._vision_graph_runner: VisionAclGraphRunner | None = None
 
         # LLM (self.model is required by PyModelBase / the executor runner)
         self.model = Qwen3VLModel(text_cfg, device)  # pyright: ignore[reportIncompatibleVariableOverride]
 
-        # LM head
-        tp = text_cfg.tp_size
-        assert text_cfg.vocab_size % tp == 0
         self.lm_head = ColumnParallelLinear(  # pyright: ignore[reportIncompatibleVariableOverride]
             text_cfg.hidden_size,
-            text_cfg.vocab_size // tp,
-            tp,
+            vocab_size,
+            text_cfg.tp_size,
             gather_output=True,
             dtype=text_cfg.dtype,
             device=device,
@@ -864,7 +770,7 @@ class Qwen3VLForConditionalGeneration(PyModelBase):
         The C++ gather selects the current chunk's visual rows. Return both
         decoder inputs explicitly so a later request cannot overwrite them.
         """
-        inputs_embeds = self.model.embed_tokens(input_ids)
+        inputs_embeds = cast(HiddenParallelEmbedding, self.model.embed_tokens)(input_ids)
 
         modalities: list[tuple[torch.Tensor, int]] = []
         if image_embeds is not None:
@@ -916,6 +822,6 @@ class Qwen3VLForConditionalGeneration(PyModelBase):
             self.model,
             self.lm_head.weight,
             all_weights,
-            ParallelLoadContext(self.text_cfg.tp_rank, self.text_cfg.tp_size),
+            self.text_cfg.load_context(),
             tie_word_embeddings=self.text_cfg.tie_word_embeddings,
         )

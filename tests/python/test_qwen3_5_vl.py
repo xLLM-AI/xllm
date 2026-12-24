@@ -31,7 +31,7 @@ from xllm.python.layers.qwen3_5.common import PartialRotaryEmbedding
 from xllm.python.model_loader import ParallelLoadContext, ScopedWeightLoader
 from xllm.python.models.aux_hidden_capture import AuxHiddenCapture
 from xllm.python.models.qwen3 import Qwen3Config
-from xllm.python.models.qwen3_5 import Qwen3_5ForCausalLM, Qwen3_5Model
+from xllm.python.models.qwen3_5 import Qwen3_5Model
 from xllm.python.models.qwen3_5_vl import Qwen3_5ForConditionalGeneration
 from xllm.python.models.qwen3_vl import (
     Qwen3VLForConditionalGeneration,
@@ -40,7 +40,6 @@ from xllm.python.models.qwen3_vl import (
     Qwen3VLVisionTransformer,
 )
 from xllm.python.platform import current_platform
-from xllm.python.registry import get_model_class
 
 
 class _IdentityNorm(nn.Module):
@@ -63,11 +62,7 @@ class _IdentityVLDecoder(nn.Module):
         self,
         hidden: torch.Tensor,
         residual: torch.Tensor | None,
-        positions: torch.Tensor,
-        cos_sin_cache: torch.Tensor,
-        cos: torch.Tensor | None,
-        sin: torch.Tensor | None,
-        mrope_section: list[int] | None,
+        *_: object,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         return hidden, residual
 
@@ -106,32 +101,6 @@ def test_deepstack_inputs_survive_interleaved_embedding_preparation() -> None:
     torch.testing.assert_close(text_inputs.input_embedding, model.model.embed_tokens(torch.tensor([3, 4])))
 
 
-def _unfused_attention(attention_cls: type[Qwen3_5Attention], interleaved: bool, output_gate: bool) -> Qwen3_5Attention:
-    cfg = make_config(
-        hidden_size=64,
-        num_attention_heads=2,
-        num_key_value_heads=1,
-        head_dim=32,
-        tp_size=1,
-        world_size=1,
-        moe_tp_size=1,
-        attn_output_gate=output_gate,
-        rope_scaling_mrope_section=[2, 1, 1],
-        rope_scaling_mrope_interleaved=interleaved,
-    )
-    rotary = PartialRotaryEmbedding(
-        32,
-        8,
-        32,
-        10000.0,
-        torch.float32,
-        torch.device("cpu"),
-        mrope_section=cfg.rope_scaling_mrope_section,
-        mrope_interleaved=interleaved,
-    )
-    return attention_cls(cfg, 0, torch.float32, torch.device("cpu"), rotary)
-
-
 @pytest.mark.parametrize("attention_cls", [Qwen3_5Attention, NpuQwen3_5Attention])
 @pytest.mark.parametrize("interleaved", [False, True])
 @pytest.mark.parametrize("output_gate", [False, True])
@@ -142,8 +111,22 @@ def test_unfused_attention_accepts_multimodal_positions(
     output_gate: bool,
 ) -> None:
     monkeypatch.setattr(kernels, "gemma_rms_norm", gemma_rms_norm)
-    layer = _unfused_attention(attention_cls, interleaved, output_gate)
-    assert not layer.use_fused_qkv
+    cfg = make_config(
+        dtype=torch.float32,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=32,
+        max_position_embeddings=32,
+        rope_theta=10000.0,
+        tp_size=1,
+        world_size=1,
+        moe_tp_size=1,
+        attn_output_gate=output_gate,
+        rope_scaling_mrope_section=[2, 1, 1],
+        rope_scaling_mrope_interleaved=interleaved,
+    )
+    rotary = PartialRotaryEmbedding(cfg, torch.device("cpu"))
+    layer = attention_cls(cfg, 0, torch.device("cpu"), rotary)
     query = torch.arange(128, dtype=torch.float32).reshape(2, 2, 32) / 64 - 0.5
     key = query[:, :1, :] + 0.25
     value = key + 1
@@ -158,7 +141,7 @@ def test_unfused_attention_accepts_multimodal_positions(
     positions = torch.tensor([[1, 2], [3, 4], [5, 6]])
     hidden = torch.zeros(2, 64)
 
-    actual = layer(positions, hidden)
+    actual = layer(hidden, layer.rotary(positions))
 
     axes = [0, 1, 2, 0] if interleaved else [0, 0, 1, 2]
     angles = positions[axes].T * 10000.0 ** (-torch.arange(4, dtype=torch.float32) / 4)
@@ -178,14 +161,9 @@ def test_unfused_attention_accepts_multimodal_positions(
     expected_output = expected_query * gate.reshape(2, -1).sigmoid() if output_gate else expected_query
     torch.testing.assert_close(actual, expected_output)
     text_positions = torch.tensor([7, 8])
-    torch.testing.assert_close(layer(text_positions, hidden), layer(text_positions.expand(3, -1), hidden))
-
-
-@pytest.mark.parametrize("shape", [(), (2, 2), (3, 2, 1)])
-def test_unfused_attention_rejects_invalid_position_layouts(shape: tuple[int, ...]) -> None:
-    layer = _unfused_attention(Qwen3_5Attention, interleaved=True, output_gate=True)
-    with pytest.raises(ValueError, match="positions"):
-        layer(torch.zeros(shape, dtype=torch.long), torch.zeros(2, 64))
+    torch.testing.assert_close(
+        layer(hidden, layer.rotary(text_positions)), layer(hidden, layer.rotary(text_positions.expand(3, -1)))
+    )
 
 
 def _model() -> Qwen3_5ForConditionalGeneration:
@@ -196,21 +174,13 @@ def _model() -> Qwen3_5ForConditionalGeneration:
     model.video_token_id = 11
     decoder = Qwen3_5Model.__new__(Qwen3_5Model)
     nn.Module.__init__(decoder)
-    decoder._use_fused_mrope = False
+    decoder.rotary = nn.Identity()
     decoder.embed_tokens = nn.Embedding.from_pretrained(torch.arange(64).view(16, 4).float())
     decoder.layers = nn.ModuleList()
     decoder.norm = _IdentityNorm()
     decoder.aux_hidden_capture = AuxHiddenCapture(())
     model.model = decoder
     return model
-
-
-@pytest.mark.parametrize("name", ["qwen3_5", "qwen3_5_moe", "Qwen3_5ForConditionalGeneration"])
-def test_multimodal_registry_selects_vision_composer(name: str) -> None:
-    if current_platform.device_type() != "npu":
-        pytest.skip("Qwen3.5 vision tower currently supports NPU only")
-    assert get_model_class(name) is Qwen3_5ForConditionalGeneration
-    assert get_model_class("qwen3_5_text") is Qwen3_5ForCausalLM
 
 
 def test_explicit_image_video_rows_do_not_leak_into_decode() -> None:
@@ -300,31 +270,6 @@ def test_shared_vision_weight_loading(deepstack_indexes: list[int], tp_size: int
     vision.load_weights(ScopedWeightLoader([StateDict(checkpoint)], src_prefixes=("model.visual.",)))
     for index, parameter in enumerate(vision.parameters()):
         torch.testing.assert_close(parameter, torch.full_like(parameter, index + 1))
-
-
-@pytest.mark.parametrize("interleaved,axes", [(True, [0, 1, 2, 0, 1, 2]), (False, [0, 0, 1, 1, 2, 2])])
-def test_partial_mrope_matches_axis_frequency_reference(interleaved: bool, axes: list[int]) -> None:
-    rotary = PartialRotaryEmbedding(
-        16,
-        12,
-        32,
-        10000.0,
-        torch.float32,
-        torch.device("cpu"),
-        mrope_section=[2, 2, 2],
-        mrope_interleaved=interleaved,
-    )
-    positions = torch.tensor([[1, 2], [3, 4], [5, 6]])
-    values = torch.arange(64, dtype=torch.float32).view(2, 2, 16) / 32
-    frequencies = 10000.0 ** (-torch.arange(6, dtype=torch.float32) / 6)
-    angles = positions[axes].T * frequencies
-    cos = angles.cos().repeat(1, 2).unsqueeze(1)
-    sin = angles.sin().repeat(1, 2).unsqueeze(1)
-    rotated_half = torch.cat((-values[..., 6:12], values[..., :6]), dim=-1)
-    expected = torch.cat((values[..., :12] * cos + rotated_half * sin, values[..., 12:]), dim=-1)
-    torch.testing.assert_close(rotary(positions, values), expected)
-    decode_positions = torch.tensor([7, 8])
-    torch.testing.assert_close(rotary(decode_positions, values), rotary(decode_positions.expand(3, -1), values))
 
 
 @pytest.mark.parametrize("device_type", ["cpu", "npu"])

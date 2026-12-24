@@ -7,7 +7,6 @@ import pytest
 import torch
 from xllm_kernel.ops.positional_encoding import (
     build_split_qkv_rmsnorm_mrope_gather_pattern,
-    has_split_qkv_rmsnorm_mrope_specialization,
     prepare_split_qkv_rmsnorm_mrope,
     split_qkv_rmsnorm_mrope,
 )
@@ -19,10 +18,7 @@ from xllm_kernel.ops.positional_encoding import (
 def test_fused_mrope_replays_strided_inputs(tokens: int) -> None:
     device = torch.device("npu:0")
     q_heads, kv_heads, head_size = 4, 1, 256
-    assert has_split_qkv_rmsnorm_mrope_specialization(q_heads, kv_heads, head_size)
-    assert not has_split_qkv_rmsnorm_mrope_specialization(q_heads, kv_heads, 128)
-    assert not has_split_qkv_rmsnorm_mrope_specialization(5, kv_heads, head_size)
-    prepare_split_qkv_rmsnorm_mrope(q_heads, kv_heads, head_size)
+    prepare_split_qkv_rmsnorm_mrope(q_heads, kv_heads)
     dtype = torch.bfloat16
     q_width = q_heads * head_size
     kv_width = kv_heads * head_size
@@ -33,7 +29,7 @@ def test_fused_mrope_replays_strided_inputs(tokens: int) -> None:
     cos_sin = torch.zeros((tokens, 192), dtype=dtype, device=device)
     for axis in range(3):
         cos_sin[:, axis * 64 : axis * 64 + 32].fill_(axis + 1)
-    pattern = build_split_qkv_rmsnorm_mrope_gather_pattern(64, [11, 11, 10], False, device)
+    pattern = build_split_qkv_rmsnorm_mrope_gather_pattern([11, 11, 10], False, device)
     rotary_scale = torch.tensor([1] * 11 + [2] * 11 + [3] * 10, dtype=torch.float32).repeat(2)
 
     def forward() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -44,9 +40,7 @@ def test_fused_mrope_replays_strided_inputs(tokens: int) -> None:
             cos_sin,
             pattern,
             1e-6,
-            q_heads,
             kv_heads,
-            head_size,
         )
 
     def reference() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:

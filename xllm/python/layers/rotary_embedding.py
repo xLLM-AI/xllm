@@ -83,28 +83,14 @@ class RotaryEmbedding(nn.Module):
         elif rope_type != "default":
             raise NotImplementedError(f"unsupported Qwen RoPE type: {rope_type}")
         t = torch.arange(max_position, dtype=torch.float32, device=device)
-        freqs = torch.outer(t, inv_freq)  # [max_position, head_dim/2]
-        cos_half = freqs.cos() * attention_factor  # [max_position, head_dim/2]
-        sin_half = freqs.sin() * attention_factor
+        freqs = torch.outer(t, inv_freq)
+        cos, sin = freqs.cos(), freqs.sin()
+        if attention_factor != 1.0:
+            cos.mul_(attention_factor)
+            sin.mul_(attention_factor)
         if dtype is not None:
-            cos_half = cos_half.to(dtype)
-            sin_half = sin_half.to(dtype)
-
-        device_type = torch.device(device).type if device else "cpu"
-        cos_sin_cache = torch.cat([cos_half, sin_half], dim=-1)
-        self.register_buffer("cos_sin_cache", cos_sin_cache.contiguous(), persistent=False)
-
-    def forward(self, positions: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Index into the cache and return per-token (cos, sin).
-
-        Returns cos/sin as ``[1, num_tokens, 1, head_dim]`` via index + view
-        (zero allocation on the hot path).
-        """
-        num_tokens = positions.size(0)
-        cos_half = self.cos_sin_cache[positions]
-        cos = cos_half.view(1, num_tokens, 1, self.head_dim)
-        sin = cos_half.view(1, num_tokens, 1, self.head_dim)
-        return cos, sin
+            cos, sin = cos.to(dtype), sin.to(dtype)
+        self.register_buffer("cos_sin_cache", torch.cat((cos, sin), dim=-1), persistent=False)
 
 
 def gather_half_rope_cos_sin(cos_sin_cache: torch.Tensor, positions: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:

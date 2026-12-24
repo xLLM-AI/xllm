@@ -85,38 +85,18 @@ if current_platform.is_npu():
         q: torch.Tensor,
         k: torch.Tensor,
         cos_sin_cache: torch.Tensor,
-        head_dim: int,
         *,
         mrope_section: list[int],
-        rotary_mode: str = "half",
-        cache_mode: str = "interleave",
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Apply multi-dimensional RoPE (mRoPE) to query and key tensors.
-
-        Wraps ``torch_npu.npu_mrope``.
-
-        Args:
-            positions: ``[3, num_tokens]`` position ids (time/height/width), dtype int64.
-            q: ``[num_tokens, q_size]`` query tensor.
-            k: ``[num_tokens, kv_size]`` key tensor.
-            cos_sin_cache: ``[max_pos, head_dim]`` cos/sin table.
-            head_dim: Per-head dimension.
-            mrope_section: Section sizes for time/height/width.
-            rotary_mode: Rotation mode (default ``"half"``).
-            cache_mode: Cache layout mode (default ``"interleave"``).
-
-        Returns:
-            Rotated (q, k) with same shapes as inputs.
-        """
         return torch_npu.npu_mrope(
             positions,
             q,
             k,
             cos_sin_cache,
-            head_dim,
-            mrope_section=list(mrope_section),
-            rotary_mode=rotary_mode,
-            cache_mode=cache_mode,
+            cos_sin_cache.size(-1),
+            mrope_section=mrope_section,
+            rotary_mode="half",
+            cache_mode="interleave",
         )
 
     def vision_rotary_mul(

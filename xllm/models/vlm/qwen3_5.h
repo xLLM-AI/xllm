@@ -385,11 +385,16 @@ REGISTER_MODEL_BACKEND(qwen4_moe, /*Backend=*/"vlm");
 REGISTER_MPOSITION_GENERATOR(qwen4_moe, Qwen3VLMPositionGenerator);
 REGISTER_MULTIMODAL_PROCESSOR(qwen4_moe, Qwen35MultimodalProcessor);
 REGISTER_MODEL_ARGS(qwen4_moe, [&] {
-  LOAD_QWEN3_5_COMMON_ARGS();
+  args->rope_scaling_mrope_section() =
+      std::vector<int64_t>(/*init=*/{11, 11, 10});
+  args->rope_scaling_mrope_interleaved() = true;
+  load_qwen4_args(json, args, /*model_type=*/"qwen4_moe");
+  LOAD_ARG_OR(
+      rope_scaling_rope_type, "text_config.rope_parameters.rope_type", "mrope");
+  if (args->rope_scaling_rope_type() == "default") {
+    args->rope_scaling_rope_type() = "mrope";
+  }
   LOAD_QWEN3_5_VISION_ARGS();
-  LOAD_QWEN3_5_MOE_ARGS();
-  SET_ARG(stop_token_ids,
-          std::unordered_set<int32_t>({args->eos_token_id(), 248046}));
 });
 #endif
 

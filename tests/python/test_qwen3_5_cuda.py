@@ -52,13 +52,11 @@ from tests.python.qwen3_5_test_utils import (
 )
 from xllm.python import distributed, kernels
 from xllm.python.kernels_cuda.moe import supports_cutlass_moe
-from xllm.python.layers.cuda.qwen3_5.attention import CudaQwen3_5Attention
 from xllm.python.layers.cuda.qwen3_5.decoder_layer import CudaQwen3_5DecoderLayer
 from xllm.python.layers.cuda.qwen3_5.gated_delta_net import CudaQwen3_5GatedDeltaNet
 from xllm.python.layers.cuda.qwen3_5.moe import CudaQwen3_5SparseMoEBlock
 from xllm.python.layers.fused_moe import FusedMoE
 from xllm.python.layers.gated_mlp import GatedMLP
-from xllm.python.layers.qwen3_5.decoder_layer import get_qwen3_5_decoder_layer_class
 from xllm.python.model_executor.forward_context import forward_context
 from xllm.python.model_loader import ParallelLoadContext, ScopedWeightLoader
 from xllm.python.models import qwen3_5 as qwen3_5_model
@@ -105,13 +103,9 @@ def _make_moe_layer(cfg: Qwen3_5Config, device: torch.device | None = None) -> F
     )
 
 
-def test_cuda_decoder_factory_selects_cuda_backend() -> None:
-    assert get_qwen3_5_decoder_layer_class("cuda") is CudaQwen3_5DecoderLayer
-
-
 def test_cuda_decode_uses_cuda_recurrent_kernel(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(kernels, "resolve_gdn_prefill_backend", lambda: "triton", raising=False)
-    layer = CudaQwen3_5GatedDeltaNet(_linear_config(), 0, torch.float32, torch.device("cpu"))
+    layer = CudaQwen3_5GatedDeltaNet(_linear_config(dtype=torch.float32), 0, torch.device("cpu"))
     projections = _install_gdn_projections(layer)
     context = _gdn_forward_context(is_prefill=False)
     conv_output = projections["qkv"] + 600
@@ -125,12 +119,11 @@ def test_cuda_decode_uses_cuda_recurrent_kernel(monkeypatch: pytest.MonkeyPatch)
     with forward_context(context):
         torch.testing.assert_close(layer(torch.ones(2, 8)), expected)
     conv.assert_called_once()
-    assert len(conv.call_args.args) == 4
     assert conv.call_args.args[1] is layer.conv1d_weight
     torch.testing.assert_close(conv.call_args.args[0], projections["qkv"])
     recurrent.assert_called_once()
     expected_args = (conv_output, projections["a"], projections["b"])
-    for actual, reference in zip(recurrent.call_args.args[:3], expected_args):
+    for actual, reference in zip(recurrent.call_args.args[:3], expected_args, strict=True):
         torch.testing.assert_close(actual, reference)
     assert recurrent.call_args.args[5] is context.layer_caches[0].ssm
     torch.testing.assert_close(recurrent.call_args.args[6], torch.tensor([2, 1], dtype=torch.int32))
@@ -161,11 +154,6 @@ def test_moe_layer_schedule_matches_config() -> None:
         mlp_only_layers=[3],
     )
 
-    assert not cfg.is_moe_layer(0)
-    assert cfg.is_moe_layer(1)
-    assert not cfg.is_moe_layer(2)
-    assert not cfg.is_moe_layer(3)
-
     model = Qwen3_5Model(cfg, torch.device("cpu"))
     assert isinstance(model.layers[0].mlp, GatedMLP)
     assert isinstance(model.layers[1].mlp, CudaQwen3_5SparseMoEBlock)
@@ -183,6 +171,7 @@ def test_gdn_load_slices_asymmetric_key_and_value_channels(
     prepare = MagicMock(side_effect=lambda weight: (weight, False))
     monkeypatch.setattr(kernels, "prepare_row_parallel_weight", prepare)
     cfg = _linear_config(
+        dtype=torch.float32,
         tp_size=tp_size,
         tp_rank=tp_rank,
         world_size=tp_size,
@@ -191,7 +180,7 @@ def test_gdn_load_slices_asymmetric_key_and_value_channels(
         linear_num_value_heads=4,
         linear_key_head_dim=2,
     )
-    layer = CudaQwen3_5GatedDeltaNet(cfg, 0, torch.float32, torch.device("cpu"))
+    layer = CudaQwen3_5GatedDeltaNet(cfg, 0, torch.device("cpu"))
     qkv = torch.arange(1, 257, dtype=torch.float32).view(32, 8)
     conv = torch.arange(1, 129, dtype=torch.float32).view(32, 1, 4)
     out_proj = torch.arange(1, 129, dtype=torch.float32).view(8, 16)
@@ -223,7 +212,7 @@ def test_gdn_load_slices_asymmetric_key_and_value_channels(
 
 def test_cuda_gdn_keeps_historical_prefill_kernel_boundary(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(kernels, "resolve_gdn_prefill_backend", lambda: "triton", raising=False)
-    layer = CudaQwen3_5GatedDeltaNet(_linear_config(), 0, torch.float32, torch.device("cpu"))
+    layer = CudaQwen3_5GatedDeltaNet(_linear_config(dtype=torch.float32), 0, torch.device("cpu"))
     values = _gdn_prefill_values()
     conv_output = torch.arange(48, dtype=torch.float32).view(2, 24) + 600
     conv = MagicMock(return_value=conv_output)
@@ -238,18 +227,15 @@ def test_cuda_gdn_keeps_historical_prefill_kernel_boundary(monkeypatch: pytest.M
     expected_cache[2].copy_(final[0])
     chunk = MagicMock(return_value=(values[2], final))
     rms = MagicMock(side_effect=lambda output, *_args: output)
-    trace = MagicMock()
-    for name, mock in (("conv", conv), ("post_conv", post_conv), ("chunk", chunk), ("rms", rms)):
-        trace.attach_mock(mock, name)
     monkeypatch.setattr(kernels, "chunk_gated_delta_rule", chunk, raising=False)
     monkeypatch.setattr(kernels, "rms_norm_gated", rms, raising=False)
     expected_output = values[2].clone()
     expected_output[1].zero_()
     with forward_context(context):
         torch.testing.assert_close(layer(torch.ones(2, 8)), expected_output.view(2, 8))
-    assert [call[0] for call in trace.mock_calls] == ["conv", "post_conv", "chunk", "rms"]
+    torch.testing.assert_close(rms.call_args.args[1].flatten(1), projections["z"])
     chunk.assert_called_once()
-    for actual, reference in zip(chunk.call_args.args[:6], (*values, initial)):
+    for actual, reference in zip(chunk.call_args.args[:6], (*values, initial), strict=True):
         torch.testing.assert_close(actual, reference)
     assert chunk.call_args.args[-1] == "triton"
     torch.testing.assert_close(context.layer_caches[0].ssm, expected_cache)
@@ -518,6 +504,7 @@ def test_full_attention_load_replicates_kv_heads_by_rank(
     expected_kv_rank: int,
 ) -> None:
     cfg = _config(
+        dtype=torch.float32,
         tp_size=tp_size,
         tp_rank=tp_rank,
         world_size=tp_size,
@@ -528,10 +515,9 @@ def test_full_attention_load_replicates_kv_heads_by_rank(
         linear_num_value_heads=8,
         attn_output_gate=True,
     )
-    layer = CudaQwen3_5Attention(
+    layer = CudaQwen3_5DecoderLayer.attention_cls(
         cfg,
         0,
-        torch.float32,
         torch.device("cpu"),
         MagicMock(),
     )

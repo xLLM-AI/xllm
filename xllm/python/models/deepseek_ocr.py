@@ -56,24 +56,21 @@ import torch.nn.functional as F
 
 from xllm.python import kernels
 from xllm.python.layers import (
-    Attention,
     ColumnParallelLinear,
     GatedMLP,
     HiddenParallelEmbedding,
     RMSNorm,
     RotaryEmbedding,
-    RowParallelLinear,
     apply_rotary_half,
     gather_half_rope_cos_sin,
 )
+from xllm.python.layers.attention import GqaAttention
 from xllm.python.model_executor.forward_context import record_layer_event
 from xllm.python.model_loader import (
     ParallelLoadContext,
     ScopedWeightLoader,
     StateDictLike,
-    gqa_head_split,
     load_causal_lm_weights,
-    load_gqa_fused_attention,
 )
 from xllm.python.models.base import MultimodalEmbeddings, PyModelBase
 
@@ -675,46 +672,12 @@ class DeepseekVisionModel(nn.Module):
 # ---------------------------------------------------------------------------
 
 
-class DeepseekOCRAttention(nn.Module):
-    """Plain MHA with standard 1-D RoPE (no q/k norm, no bias)."""
+class DeepseekOCRAttention(GqaAttention):
+    qkv_bias_only = True
 
     def __init__(self, cfg: DeepseekOCRConfig, layer_id: int, device: torch.device) -> None:
-        super().__init__()
-        dtype = cfg.dtype
-        self._use_fused_rope = kernels.has_fused_qk_rotary(cfg.head_dim, dtype, device)
-        num_heads, num_kv_heads = gqa_head_split(cfg.n_heads, cfg.n_kv_heads, cfg.tp_size)
-        tp = cfg.tp_size
-        self.num_heads = num_heads
-        self.num_kv_heads = num_kv_heads
-        # Unsharded kv head count (the fused loader derives the split from it).
-        self.n_kv_heads_full = cfg.n_kv_heads
-        self.head_dim = cfg.head_dim
-        self.q_size = num_heads * self.head_dim
-        self.kv_size = num_kv_heads * self.head_dim
-
-        self.qkv_proj = ColumnParallelLinear(
-            cfg.hidden_size,
-            self.q_size + 2 * self.kv_size,
-            tp,
-            bias=cfg.attention_bias,
-            dtype=dtype,
-            device=device,
-        )
-        self.o_proj = RowParallelLinear(
-            self.q_size,
-            cfg.hidden_size,
-            tp,
-            bias=False,
-            dtype=dtype,
-            device=device,
-        )
-        self.attn = Attention(
-            num_heads=self.num_heads,
-            num_kv_heads=self.num_kv_heads,
-            head_dim=self.head_dim,
-            sliding_window=cfg.sliding_window,
-            layer_id=layer_id,
-        )
+        super().__init__(cfg, layer_id, device)
+        self._use_fused_rope = kernels.has_fused_qk_rotary(cfg.head_dim, cfg.dtype, device)
 
     def forward(
         self,
@@ -722,11 +685,10 @@ class DeepseekOCRAttention(nn.Module):
         rope_cos: torch.Tensor,
         rope_sin: torch.Tensor,
     ) -> torch.Tensor:
-        qkv = self.qkv_proj(hidden)
-        num_tokens = qkv.size(0)
-        q = qkv[:, : self.q_size].view(num_tokens, self.num_heads, self.head_dim)
-        k = qkv[:, self.q_size : self.q_size + self.kv_size].view(num_tokens, self.num_kv_heads, self.head_dim)
-        v = qkv[:, self.q_size + self.kv_size :]
+        q, k, v = self.qkv_proj(hidden).split(self.qkv_split, dim=-1)
+        num_tokens = hidden.size(0)
+        q = q.view(num_tokens, self.num_heads, self.head_dim)
+        k = k.view(num_tokens, self.num_kv_heads, self.head_dim)
 
         if self._use_fused_rope:
             q, k = kernels.apply_qk_rotary(q, k, rope_cos, rope_sin)
@@ -740,10 +702,6 @@ class DeepseekOCRAttention(nn.Module):
             v,
         )
         return self.o_proj(attn_out)
-
-    def load_weights(self, weights: ScopedWeightLoader, context: ParallelLoadContext) -> None:
-        load_gqa_fused_attention(self, weights, context, self.n_kv_heads_full, qk_norm=False)
-        self.o_proj.process_weights_after_loading()
 
 
 class DeepseekMoE(nn.Module):

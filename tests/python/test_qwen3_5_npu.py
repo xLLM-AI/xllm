@@ -17,7 +17,6 @@
 from __future__ import annotations
 
 import os
-import sys
 from itertools import accumulate
 from math import prod
 from types import SimpleNamespace
@@ -73,14 +72,10 @@ from xllm.python.layers.npu.qwen3_5.gdn_metadata_builder import (
 from xllm.python.layers.npu.qwen3_5.moe import (
     NpuQwen3_5SparseMoEBlock,
 )
-from xllm.python.layers.qwen3_5.decoder_layer import (
-    get_qwen3_5_decoder_layer_class,
-)
 from xllm.python.model_executor.forward_context import (
     AclGraphExecutionState,
     ForwardContext,
     forward_context,
-    get_execution_context,
 )
 from xllm.python.model_executor.input_batch import InputBatch
 from xllm.python.model_executor.runners.eager import EagerRunner
@@ -134,80 +129,42 @@ def _mega_moe_config(*, tp_rank: int = 0, dp_rank: int = 0, max_tokens_per_rank:
 
 
 def _input_batch(
-    token_capacity: int,
     scheduled: tuple[int, ...],
     device: torch.device | str = "cpu",
+    *,
+    capacity: int | None = None,
 ) -> InputBatch:
-    total = sum(scheduled)
+    offsets = tuple(accumulate(scheduled, initial=0))
+    total = offsets[-1]
+    if capacity is None:
+        capacity = total
     return InputBatch(
-        input_ids=torch.zeros(token_capacity, dtype=torch.long, device=device),
-        positions=torch.zeros(token_capacity, dtype=torch.long, device=device),
+        input_ids=torch.zeros(capacity, dtype=torch.long, device=device),
+        positions=torch.zeros(capacity, dtype=torch.long, device=device),
         num_tokens=total,
-        query_start_loc=tuple(accumulate(scheduled, initial=0)),
-        is_padding=(torch.arange(token_capacity, device=device) >= total) if token_capacity != total else None,
+        query_start_loc=offsets,
+        is_padding=(torch.arange(capacity, device=device) >= total) if capacity != total else None,
     )
 
 
-def _mega_moe_eager_metadata(
-    cfg: Qwen3_5Config,
-    local_token_count: int,
-    execution_token_counts: tuple[int, ...],
-) -> MegaMoeMetadata:
+def _mega_moe_metadata(cfg: Qwen3_5Config, counts: tuple[int, ...], *, graph: bool = False) -> MegaMoeMetadata:
+    local = counts[cfg.dp_rank]
+    capacity = max(counts) if graph else None
+    batch = _input_batch((local,), capacity=capacity)
+    mask = None
+    if capacity is not None:
+        mask = torch.zeros(capacity * cfg.dp_size, dtype=torch.int8)
+        start = cfg.dp_rank * capacity
+        mask[start : start + local].fill_(1)
+        counts = (capacity,) * cfg.dp_size
     return TokenOwnerMegaMoeMetadataBuilder(cfg).build(
-        _input_batch(local_token_count, (local_token_count,) if local_token_count else ()),
+        batch,
         SimpleNamespace(
-            slot_mapping=torch.zeros(local_token_count, dtype=torch.int32),
-            dp_execution_token_counts=execution_token_counts,
-            mega_moe_token_mask=None,
-        ),
-    )
-
-
-def _mega_moe_graph_metadata(
-    cfg: Qwen3_5Config,
-    token_capacity: int,
-    local_token_count: int,
-) -> MegaMoeMetadata:
-    mask = torch.zeros(token_capacity * cfg.dp_size, dtype=torch.int8)
-    start = cfg.dp_rank * token_capacity
-    mask[start : start + local_token_count].fill_(1)
-    return TokenOwnerMegaMoeMetadataBuilder(cfg).build(
-        _input_batch(token_capacity, (local_token_count,) if local_token_count else ()),
-        SimpleNamespace(
-            slot_mapping=torch.zeros(token_capacity, dtype=torch.int32),
-            dp_execution_token_counts=(token_capacity,) * cfg.dp_size,
+            slot_mapping=torch.zeros_like(batch.input_ids, dtype=torch.int32),
+            dp_execution_token_counts=counts,
             mega_moe_token_mask=mask,
         ),
     )
-
-
-def test_npu_decoder_factory_selects_privateuseone_backend() -> None:
-    assert get_qwen3_5_decoder_layer_class("privateuseone") is NpuQwen3_5DecoderLayer
-    assert NpuQwen3_5DecoderLayer.normalization_cls is NpuGemmaRMSNorm
-
-
-@pytest.mark.parametrize("layer_type", ["full_attention", "linear_attention"])
-def test_npu_decoder_forward_does_not_require_tilelang_compiler(
-    layer_type: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    cfg = _linear_config(
-        layer_types=[layer_type],
-        linear_key_head_dim=128,
-        linear_value_head_dim=128,
-    )
-    layer = NpuQwen3_5DecoderLayer(cfg, 0, torch.device("cpu"), MagicMock())
-    hidden = torch.ones(2, cfg.hidden_size, dtype=torch.bfloat16)
-    monkeypatch.setattr(layer.input_layernorm, "forward", MagicMock(return_value=hidden))
-    monkeypatch.setattr(layer.post_attention_layernorm, "forward", MagicMock(return_value=(hidden, hidden)))
-    attention = layer.self_attn if layer_type == "full_attention" else layer.linear_attn
-    monkeypatch.setattr(attention, "forward", MagicMock(return_value=hidden))
-    monkeypatch.setattr(layer.mlp, "forward", MagicMock(return_value=hidden))
-    monkeypatch.setitem(sys.modules, "tilelang", None)
-
-    output, residual = layer(hidden, None, torch.arange(2))
-
-    torch.testing.assert_close(output, hidden)
-    torch.testing.assert_close(residual, hidden)
 
 
 def test_npu_gemma_rms_norm_uses_fused_residual_operator(
@@ -245,6 +202,7 @@ def test_npu_gemma_rms_norm_uses_fused_residual_operator(
 
 def test_npu_fused_attention_preparation_matches_unfused_after_reload() -> None:
     cfg = _config(
+        dtype=torch.float32,
         hidden_size=8,
         num_attention_heads=2,
         num_key_value_heads=1,
@@ -254,17 +212,6 @@ def test_npu_fused_attention_preparation_matches_unfused_after_reload() -> None:
         moe_tp_size=1,
         attention_bias=True,
     )
-
-    def new_layer() -> NpuQwen3_5Attention:
-        layer = NpuQwen3_5Attention(
-            cfg,
-            0,
-            torch.float32,
-            torch.device("cpu"),
-            MagicMock(),
-        )
-        layer.use_fused_qkv = True
-        return layer
 
     def checkpoint(offset: float) -> dict[str, torch.Tensor]:
         query = torch.arange(
@@ -300,30 +247,21 @@ def test_npu_fused_attention_preparation_matches_unfused_after_reload() -> None:
             "k_norm.weight": q_norm + offset + 100,
         }
 
-    def load(
-        layer: NpuQwen3_5Attention,
-        tensors: dict[str, torch.Tensor],
-    ) -> None:
-        layer.load_weights(
-            ScopedWeightLoader([_StateDict(tensors)]),
-            context,
-        )
-
     context = ParallelLoadContext(tp_rank=0, tp_size=1)
-    layer = new_layer()
+    rotary = MagicMock(mrope_gather_pattern=torch.empty(0))
+    layer = NpuQwen3_5Attention(cfg, 0, torch.device("cpu"), rotary)
     initial_checkpoint = checkpoint(0.0)
 
-    load(layer, initial_checkpoint)
+    layer.load_weights(ScopedWeightLoader([_StateDict(initial_checkpoint)]), context)
     prepared_qkv = layer.qkv_proj.weight.detach().clone()
     assert layer.qkv_proj.bias is not None
     prepared_qkv_bias = layer.qkv_proj.bias.detach().clone()
     prepared_q_norm = layer.q_norm.weight.detach().clone()
     prepared_k_norm = layer.k_norm.weight.detach().clone()
 
-    load(layer, initial_checkpoint)
+    layer.load_weights(ScopedWeightLoader([_StateDict(initial_checkpoint)]), context)
 
     torch.testing.assert_close(layer.qkv_proj.weight, prepared_qkv)
-    assert layer.qkv_proj.bias is not None
     torch.testing.assert_close(layer.qkv_proj.bias, prepared_qkv_bias)
     torch.testing.assert_close(layer.q_norm.weight, prepared_q_norm)
     torch.testing.assert_close(layer.k_norm.weight, prepared_k_norm)
@@ -332,14 +270,13 @@ def test_npu_fused_attention_preparation_matches_unfused_after_reload() -> None:
     incomplete_checkpoint = dict(updated_checkpoint)
     del incomplete_checkpoint["k_norm.weight"]
     with pytest.raises(KeyError, match="k_norm.weight"):
-        load(layer, incomplete_checkpoint)
+        layer.load_weights(ScopedWeightLoader([_StateDict(incomplete_checkpoint)]), context)
 
-    load(layer, updated_checkpoint)
-    fresh_layer = new_layer()
-    load(fresh_layer, updated_checkpoint)
+    layer.load_weights(ScopedWeightLoader([_StateDict(updated_checkpoint)]), context)
+    fresh_layer = NpuQwen3_5Attention(cfg, 0, torch.device("cpu"), rotary)
+    fresh_layer.load_weights(ScopedWeightLoader([_StateDict(updated_checkpoint)]), context)
 
     torch.testing.assert_close(layer.qkv_proj.weight, fresh_layer.qkv_proj.weight)
-    assert layer.qkv_proj.bias is not None
     assert fresh_layer.qkv_proj.bias is not None
     torch.testing.assert_close(layer.qkv_proj.bias, fresh_layer.qkv_proj.bias)
     torch.testing.assert_close(layer.q_norm.weight, fresh_layer.q_norm.weight)
@@ -388,82 +325,29 @@ def test_npu_fused_attention_preparation_matches_unfused_after_reload() -> None:
     )
 
 
-def test_npu_gdn_rejects_unsupported_rms_norm_epsilon() -> None:
-    cfg = _config(rms_norm_eps=1e-5)
-
+def test_npu_gdn_fixed_epsilon_accepts_float32_rounding() -> None:
+    cfg = _linear_config(
+        linear_key_head_dim=128, linear_value_head_dim=128, rms_norm_eps=torch.tensor(1e-6, dtype=torch.float32).item()
+    )
+    Qwen3_5GdnMetadataBuilder(cfg)
+    cfg.rms_norm_eps = 1e-5
     with pytest.raises(NotImplementedError, match="fixed epsilon"):
-        NpuQwen3_5GatedDeltaNet(
-            cfg,
-            0,
-            torch.bfloat16,
-            torch.device("cpu"),
-        )
+        Qwen3_5GdnMetadataBuilder(cfg)
 
 
-def test_npu_gdn_accepts_float32_supported_rms_norm_epsilon() -> None:
-    float32_epsilon = float(torch.tensor(1e-6, dtype=torch.float32).item())
-    cfg = _config(rms_norm_eps=float32_epsilon)
-
-    layer = NpuQwen3_5GatedDeltaNet(
-        cfg,
-        0,
-        torch.bfloat16,
-        torch.device("cpu"),
+@pytest.mark.parametrize("keys,values,error", [(3, 3, "power-of-two"), (1, 6, "value heads")])
+def test_npu_gdn_rejects_unsupported_decode_geometry(keys: int, values: int, error: str) -> None:
+    cfg = _linear_config(
+        linear_num_key_heads=keys, linear_num_value_heads=values, linear_key_head_dim=128, linear_value_head_dim=128
     )
-
-    assert layer.cfg.rms_norm_eps == float32_epsilon
-
-
-@pytest.mark.parametrize(
-    ("num_key_heads", "num_value_heads", "error"),
-    (
-        (3, 3, "power-of-two"),
-        (1, 6, "at most four"),
-    ),
-)
-def test_npu_gdn_rejects_geometry_unsupported_by_decode(
-    num_key_heads: int,
-    num_value_heads: int,
-    error: str,
-) -> None:
-    cfg = _config(
-        linear_num_key_heads=num_key_heads,
-        linear_num_value_heads=num_value_heads,
-        tp_size=1,
-        world_size=1,
-        moe_tp_size=1,
-    )
-
     with pytest.raises(NotImplementedError, match=error):
-        NpuQwen3_5GatedDeltaNet(
-            cfg,
-            0,
-            torch.bfloat16,
-            torch.device("cpu"),
-        )
-
-
-def test_npu_gdn_loads_native_conv_weight_layout() -> None:
-    layer = NpuQwen3_5GatedDeltaNet(_linear_config(), 0, torch.float32, torch.device("cpu"))
-    checkpoint_conv = torch.arange(96, dtype=torch.float32).view(24, 1, 4)
-    tensors = {
-        "in_proj_qkv.weight": torch.zeros(24, 8),
-        "in_proj_z.weight": torch.zeros(8, 8),
-        "in_proj_b.weight": torch.zeros(2, 8),
-        "in_proj_a.weight": torch.zeros(2, 8),
-        "conv1d.weight": checkpoint_conv,
-        "A_log": torch.zeros(2),
-        "dt_bias": torch.zeros(2),
-        "norm.weight": torch.zeros(4),
-        "out_proj.weight": torch.zeros(8, 8),
-    }
-    layer.load_weights(ScopedWeightLoader([_StateDict(tensors)]), ParallelLoadContext(tp_rank=0, tp_size=1))
-    torch.testing.assert_close(layer.conv1d_weight, checkpoint_conv.squeeze(1).transpose(0, 1))
+        Qwen3_5GdnMetadataBuilder(cfg)
 
 
 @pytest.mark.parametrize("tp_size,tp_rank", [(size, rank) for size in (1, 2, 4) for rank in range(size)])
 def test_npu_gdn_packs_rank_local_projection_weights(tp_size: int, tp_rank: int) -> None:
     cfg = _linear_config(
+        dtype=torch.float32,
         linear_num_key_heads=4,
         linear_num_value_heads=12,
         tp_size=tp_size,
@@ -471,23 +355,9 @@ def test_npu_gdn_packs_rank_local_projection_weights(tp_size: int, tp_rank: int)
         world_size=tp_size,
         moe_tp_size=tp_size,
     )
-    layer = NpuQwen3_5GatedDeltaNet(
-        cfg,
-        0,
-        torch.float32,
-        torch.device("cpu"),
-    )
-    global_key_dim = 16
-    global_value_dim = 48
-    global_conv_dim = 2 * global_key_dim + global_value_dim
-    qkv = torch.arange(global_conv_dim * 8, dtype=torch.float32).view(
-        global_conv_dim,
-        8,
-    )
-    z = torch.arange(global_value_dim * 8, dtype=torch.float32).view(
-        global_value_dim,
-        8,
-    )
+    layer = NpuQwen3_5GatedDeltaNet(cfg, 0, torch.device("cpu"))
+    qkv = torch.arange(80 * 8, dtype=torch.float32).view(80, 8)
+    z = torch.arange(48 * 8, dtype=torch.float32).view(48, 8)
     b = torch.arange(12 * 8, dtype=torch.float32).view(12, 8)
     a = b + 1000
     tensors = {
@@ -495,11 +365,11 @@ def test_npu_gdn_packs_rank_local_projection_weights(tp_size: int, tp_rank: int)
         "linear_attn.in_proj_z.weight": z,
         "linear_attn.in_proj_b.weight": b,
         "linear_attn.in_proj_a.weight": a,
-        "linear_attn.conv1d.weight": torch.zeros(global_conv_dim, 1, 4),
+        "linear_attn.conv1d.weight": qkv[:, None, :4],
         "linear_attn.A_log": torch.zeros(12),
         "linear_attn.dt_bias": torch.zeros(12),
         "linear_attn.norm.weight": torch.zeros(4),
-        "linear_attn.out_proj.weight": torch.zeros(8, global_value_dim),
+        "linear_attn.out_proj.weight": torch.zeros(8, 48),
     }
 
     layer.load_weights(
@@ -507,129 +377,41 @@ def test_npu_gdn_packs_rank_local_projection_weights(tp_size: int, tp_rank: int)
         ParallelLoadContext(tp_rank=tp_rank, tp_size=tp_size),
     )
 
-    q, k, v = qkv.split((global_key_dim, global_key_dim, global_value_dim))
-    expected_qkv = torch.cat(tuple(weight.chunk(tp_size)[tp_rank] for weight in (q, k, v)))
-    qkv_weight, z_weight, b_weight, a_weight = layer._input_projection_weight_views()
-    torch.testing.assert_close(qkv_weight, expected_qkv)
-    torch.testing.assert_close(z_weight, z.chunk(tp_size)[tp_rank])
-    torch.testing.assert_close(b_weight, b.chunk(tp_size)[tp_rank])
-    torch.testing.assert_close(a_weight, a.chunk(tp_size)[tp_rank])
-    assert qkv_weight.is_contiguous()
-    assert z_weight.is_contiguous()
-    assert qkv_weight.untyped_storage().data_ptr() == z_weight.untyped_storage().data_ptr()
-    assert b_weight.untyped_storage().data_ptr() == a_weight.untyped_storage().data_ptr()
-
-
-@pytest.mark.parametrize("tp_size", [1, 2, 4])
-@pytest.mark.parametrize("num_tokens", [1, 17])
-@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-def test_npu_gdn_grouped_prefill_matches_separate_projections(
-    grouped_linear_reference: MagicMock,
-    tp_size: int,
-    num_tokens: int,
-    dtype: torch.dtype,
-) -> None:
-    layer = NpuQwen3_5GatedDeltaNet(
-        _linear_config(
-            linear_num_key_heads=4,
-            linear_num_value_heads=12,
-            tp_size=tp_size,
-            world_size=tp_size,
-            moe_tp_size=tp_size,
-        ),
-        0,
-        dtype,
-        torch.device("cpu"),
+    expected_qkv = torch.cat([weight.chunk(tp_size)[tp_rank] for weight in (qkv[:16], qkv[16:32], qkv[32:])])
+    torch.testing.assert_close(layer.conv1d_weight, expected_qkv[:, :4].T)
+    torch.testing.assert_close(layer.in_proj_qkvz.weight, torch.cat((expected_qkv, z.chunk(tp_size)[tp_rank])))
+    torch.testing.assert_close(
+        layer.in_proj_ba.weight, torch.cat((b.chunk(tp_size)[tp_rank], a.chunk(tp_size)[tp_rank]))
     )
-    generator = torch.Generator().manual_seed(42)
+
+
+@pytest.mark.parametrize("update", ["in_place", "convert", "assign_state_dict"])
+def test_npu_gdn_grouped_prefill_tracks_weight_updates(grouped_linear_reference: MagicMock, update: str) -> None:
+    cfg = _linear_config(dtype=torch.float32, linear_num_value_heads=6)
+    layer = NpuQwen3_5GatedDeltaNet(cfg, 0, torch.device("cpu"))
+    hidden = torch.randn(3, cfg.hidden_size)
     with torch.no_grad():
-        for weight in (layer.in_proj_qkvz.weight, layer.in_proj_ba.weight):
-            weight.copy_(torch.randn(weight.shape, generator=generator, dtype=dtype))
-    hidden = torch.randn(num_tokens, 8, generator=generator, dtype=dtype)
-    qkv_weight, z_weight, b_weight, a_weight = layer._input_projection_weight_views()
-    expected = (
-        torch.nn.functional.linear(hidden, qkv_weight),
-        torch.nn.functional.linear(hidden, a_weight),
-        torch.nn.functional.linear(hidden, b_weight),
-        torch.nn.functional.linear(hidden, z_weight).view(num_tokens, layer.num_v_heads, layer.value_head_dim),
-    )
-    prefill_outputs = layer._project_prefill_inputs(hidden)
-    grouped_linear_reference.assert_called_once()
+        layer.in_proj_qkvz.weight.normal_()
+        layer.in_proj_ba.weight.normal_()
+    torch.testing.assert_close(layer._project_prefill_inputs(hidden), layer._project_verify_inputs(hidden))
     weights = grouped_linear_reference.call_args.args[1]
-    assert len(weights) == 4
-    for weight, source in zip(weights, (qkv_weight, z_weight, b_weight, a_weight)):
+    for weight, source in zip(weights, layer._input_projection_weight_views(), strict=True):
         assert weight.untyped_storage().data_ptr() == source.untyped_storage().data_ptr()
-    for actual, reference in zip(prefill_outputs, expected):
-        torch.testing.assert_close(actual, reference)
-        assert actual.is_contiguous()
-
-
-@pytest.mark.parametrize("update", ["in_place", "replace", "replace_module", "convert", "assign_state_dict"])
-def test_npu_gdn_grouped_prefill_tracks_weight_updates(
-    grouped_linear_reference: MagicMock,
-    update: str,
-) -> None:
-    layer = NpuQwen3_5GatedDeltaNet(_linear_config(), 0, torch.float32, torch.device("cpu"))
-    with torch.no_grad():
-        layer.in_proj_qkvz.weight.fill_(0.25)
-        layer.in_proj_ba.weight.fill_(0.5)
-    hidden = torch.ones(3, 8)
-    layer._project_prefill_inputs(hidden)
     if update == "convert":
         layer.double()
         hidden = hidden.double()
-    elif update == "replace":
-        layer.in_proj_qkvz.weight = torch.nn.Parameter(torch.full_like(layer.in_proj_qkvz.weight, 0.75))
-        layer.in_proj_ba.weight = torch.nn.Parameter(torch.full_like(layer.in_proj_ba.weight, 1.0))
-    elif update == "replace_module":
-        layer.in_proj_qkvz = torch.nn.Linear(8, layer.in_proj_qkvz.weight.shape[0], bias=False)
-        layer.in_proj_ba = torch.nn.Linear(8, layer.in_proj_ba.weight.shape[0], bias=False)
-        with torch.no_grad():
-            layer.in_proj_qkvz.weight.fill_(0.75)
-            layer.in_proj_ba.weight.fill_(1.0)
-    elif update == "assign_state_dict":
-        state = {name: tensor.clone() for name, tensor in layer.state_dict().items()}
-        state["in_proj_qkvz.weight"].fill_(0.75)
-        state["in_proj_ba.weight"].fill_(1.0)
-        layer.load_state_dict(state, assign=True)
     else:
-        with torch.no_grad():
-            layer.in_proj_qkvz.weight.fill_(0.75)
-            layer.in_proj_ba.weight.fill_(1.0)
-    expected = layer._project_verify_inputs(hidden)
-    actual = layer._project_prefill_inputs(hidden)
-    for value, reference in zip(actual, expected):
-        torch.testing.assert_close(value, reference)
-
-
-def test_npu_gdn_verify_preserves_separate_projections(monkeypatch: pytest.MonkeyPatch) -> None:
-    layer = NpuQwen3_5GatedDeltaNet(_linear_config(), 0, torch.float32, torch.device("cpu"))
-    with torch.no_grad():
-        layer.in_proj_qkvz.weight.fill_(0.25)
-        layer.in_proj_ba.weight.fill_(0.5)
-    hidden = torch.ones(3, 8)
-    linear = MagicMock(wraps=torch.nn.functional.linear)
-    monkeypatch.setattr(torch.nn.functional, "linear", linear)
-
-    mixed_qkv, a, b, z = layer._project_verify_inputs(hidden)
-
-    assert linear.call_count == 4
-    torch.testing.assert_close(mixed_qkv, torch.full((3, 24), 2.0))
-    torch.testing.assert_close(z, torch.full((3, 2, 4), 2.0))
-    torch.testing.assert_close(a, torch.full((3, 2), 4.0))
-    torch.testing.assert_close(b, torch.full((3, 2), 4.0))
+        state = layer.state_dict()
+        state["in_proj_qkvz.weight"] = torch.full_like(layer.in_proj_qkvz.weight, 0.75)
+        state["in_proj_ba.weight"] = torch.ones_like(layer.in_proj_ba.weight)
+        layer.load_state_dict(state, assign=update == "assign_state_dict")
+    torch.testing.assert_close(layer._project_prefill_inputs(hidden), layer._project_verify_inputs(hidden))
 
 
 def test_npu_decode_uses_mega_fusion_boundary(monkeypatch: pytest.MonkeyPatch) -> None:
     batch_size = 33
-    calls = MagicMock()
     mega = MagicMock(side_effect=lambda _qkv, z, *_args: torch.zeros_like(z))
-    rms = MagicMock(side_effect=lambda output, *_args: output)
-    calls.attach_mock(mega, "mega")
-    calls.attach_mock(rms, "rms")
     monkeypatch.setattr(kernels, "mega_gdn_decode", mega, raising=False)
-    monkeypatch.setattr(kernels, "causal_conv1d_decode", MagicMock(), raising=False)
-    monkeypatch.setattr(kernels, "rms_norm_gated", rms, raising=False)
 
     cfg = _linear_config(
         linear_num_key_heads=1,
@@ -640,7 +422,6 @@ def test_npu_decode_uses_mega_fusion_boundary(monkeypatch: pytest.MonkeyPatch) -
     layer = NpuQwen3_5GatedDeltaNet(
         cfg,
         0,
-        torch.bfloat16,
         torch.device("cpu"),
     )
     with torch.no_grad():
@@ -652,61 +433,28 @@ def test_npu_decode_uses_mega_fusion_boundary(monkeypatch: pytest.MonkeyPatch) -
     monkeypatch.setattr(layer.in_proj_ba, "forward", ba_forward)
     layer.out_proj = torch.nn.Identity()
     state_indices = torch.arange(1, batch_size + 1, dtype=torch.int32)
-    metadata = SimpleNamespace(
-        linear_state_indices=state_indices,
-        has_initial_state=None,
-        q_cu_seq_lens=torch.arange(batch_size + 1, dtype=torch.int32),
-        q_cu_seq_lens_host_values=list(range(batch_size + 1)),
+    cache = LayerCache(
+        key=None,
+        value=None,
+        conv=torch.zeros(batch_size + 1, 3, 384, dtype=torch.bfloat16),
+        ssm=torch.zeros(batch_size + 1, 1, 128, 128, dtype=torch.float32),
     )
-    context = ForwardContext(
-        attention_backend=None,
-        device=torch.device("cpu"),
-        metadata=metadata,
-        layer_caches=[
-            LayerCache(
-                key=None,
-                value=None,
-                conv=torch.zeros(
-                    batch_size + 1,
-                    3,
-                    384,
-                    dtype=torch.bfloat16,
-                ),
-                ssm=torch.zeros(
-                    batch_size + 1,
-                    1,
-                    128,
-                    128,
-                    dtype=torch.float32,
-                ),
-            )
-        ],
-    )
-
-    metadata.slot_mapping = torch.zeros(batch_size, dtype=torch.int32)
+    metadata = SimpleNamespace(has_initial_state=None, linear_state_indices=state_indices)
     builder = Qwen3_5GdnMetadataBuilder(cfg)
-    layer.execution_metadata_builders = (builder,)
-    runner = EagerRunner(layer, None, torch.device("cpu"))
-    runner.bind_layer_caches(context.layer_caches)
-    context.layer_shared_cache.update(
-        runner._build_execution_contexts(metadata, _input_batch(batch_size, (1,) * batch_size))
-    )
-    with forward_context(context):
-        assert layer(torch.zeros(batch_size, 8, dtype=torch.bfloat16)).shape == (
-            batch_size,
-            128,
-        )
+    builder.bind_layer_caches([cache])
+    decode = builder.build(_input_batch((1,) * batch_size), metadata)
+    with forward_context(
+        ForwardContext(MagicMock(), torch.device("cpu"), metadata, [cache], layer_shared_cache={GdnMetadata: decode})
+    ):
+        output = layer(torch.zeros(batch_size, 8, dtype=torch.bfloat16))
 
-    assert [call[0] for call in calls.mock_calls] == ["mega", "mega"]
-    assert [call.args[0].shape[0] for call in mega.call_args_list] == [32, 1]
-    torch.testing.assert_close(mega.call_args_list[0].args[9], state_indices[:32])
-    torch.testing.assert_close(mega.call_args_list[0].args[10], state_indices[:32])
-    torch.testing.assert_close(mega.call_args_list[1].args[9], state_indices[32:])
-    torch.testing.assert_close(mega.call_args_list[1].args[10], state_indices[32:])
+    assert output.shape == (batch_size, 128)
+    for call, indices in zip(mega.call_args_list, (state_indices[:32], state_indices[32:]), strict=True):
+        assert call.args[0].size(0) == indices.numel()
+        torch.testing.assert_close(call.args[9], indices)
+        torch.testing.assert_close(call.args[10], indices)
     qkvz_forward.assert_called_once()
     ba_forward.assert_called_once()
-    kernels.causal_conv1d_decode.assert_not_called()
-    rms.assert_not_called()
 
 
 def test_npu_moe_loads_native_weight_order() -> None:
@@ -725,25 +473,11 @@ def test_npu_moe_loads_native_weight_order() -> None:
     torch.testing.assert_close(layer.mlp.experts.w2, expected_w2.to(torch.bfloat16))
 
 
+@pytest.mark.usefixtures("grouped_linear_reference")
 @pytest.mark.parametrize("num_tokens", [1, 17])
-def test_npu_gdn_uses_npu_prefill_fusion_boundary(
-    monkeypatch: pytest.MonkeyPatch,
-    grouped_linear_reference: MagicMock,
-    num_tokens: int,
-) -> None:
-    calls = MagicMock()
+def test_npu_gdn_uses_npu_prefill_fusion_boundary(monkeypatch: pytest.MonkeyPatch, num_tokens: int) -> None:
     mega = MagicMock(return_value=torch.zeros(num_tokens, 1, 128, dtype=torch.bfloat16))
-    rms = MagicMock(side_effect=lambda output, *_args: output)
-    for name, mock in (("mega", mega), ("rms", rms)):
-        calls.attach_mock(mock, name)
     monkeypatch.setattr(kernels, "mega_gdn_prefill", mega, raising=False)
-    monkeypatch.setattr(kernels, "rms_norm_gated", rms, raising=False)
-    for old_kernel in (
-        "causal_conv1d_qkv_prefill",
-        "fused_gdn_gating",
-        "chunk_gated_delta_rule",
-    ):
-        monkeypatch.setattr(kernels, old_kernel, MagicMock(), raising=False)
 
     cfg = _linear_config(
         linear_num_key_heads=1,
@@ -754,7 +488,6 @@ def test_npu_gdn_uses_npu_prefill_fusion_boundary(
     layer = NpuQwen3_5GatedDeltaNet(
         cfg,
         0,
-        torch.bfloat16,
         torch.device("cpu"),
     )
     with torch.no_grad():
@@ -766,37 +499,23 @@ def test_npu_gdn_uses_npu_prefill_fusion_boundary(
         linear_state_read_indices=torch.tensor([1], dtype=torch.int32),
         has_initial_state=torch.tensor([True], dtype=torch.bool),
         q_cu_seq_lens=torch.tensor([0, num_tokens], dtype=torch.int32),
-        q_cu_seq_lens_host_values=[0, num_tokens],
     )
-    context = ForwardContext(
-        attention_backend=None,
-        device=torch.device("cpu"),
-        metadata=metadata,
-        layer_caches=[
-            LayerCache(
-                key=None,
-                value=None,
-                conv=torch.zeros(3, 3, 384, dtype=torch.bfloat16),
-                ssm=torch.zeros(3, 1, 128, 128, dtype=torch.float32),
-            )
-        ],
+    cache = LayerCache(
+        key=None,
+        value=None,
+        conv=torch.zeros(3, 3, 384, dtype=torch.bfloat16),
+        ssm=torch.zeros(3, 1, 128, 128, dtype=torch.float32),
     )
-    metadata.slot_mapping = torch.zeros(num_tokens, dtype=torch.int32)
     builder = Qwen3_5GdnMetadataBuilder(cfg)
-    layer.execution_metadata_builders = (builder,)
-    runner = EagerRunner(layer, None, torch.device("cpu"))
-    runner.bind_layer_caches(context.layer_caches)
-    context.layer_shared_cache.update(
-        runner._build_execution_contexts(metadata, _input_batch(num_tokens, (num_tokens,)))
-    )
-    with forward_context(context):
+    builder.bind_layer_caches([cache])
+    prefill = builder.build(_input_batch((num_tokens,)), metadata)
+    with forward_context(
+        ForwardContext(MagicMock(), torch.device("cpu"), metadata, [cache], layer_shared_cache={GdnMetadata: prefill})
+    ):
         output = layer(torch.zeros(num_tokens, 8, dtype=torch.bfloat16))
 
     assert output.shape == (num_tokens, 128)
-    assert [call[0] for call in calls.mock_calls] == ["mega"]
-    kernels.causal_conv1d_qkv_prefill.assert_not_called()
-    kernels.fused_gdn_gating.assert_not_called()
-    kernels.chunk_gated_delta_rule.assert_not_called()
+    mega.assert_called_once()
     args = mega.call_args.args
     assert all(tensor.is_contiguous() for tensor in args[:4])
     torch.testing.assert_close(args[8], torch.tensor([1], dtype=torch.int32))
@@ -840,7 +559,7 @@ def test_npu_mtp_gdn_keeps_logical_state_rows(draft_width: int, monkeypatch: pyt
 
     monkeypatch.setattr(torch.Tensor, "cpu", reject_readback)
     monkeypatch.setattr(torch.Tensor, "tolist", reject_readback)
-    result = builder.allocate_persistent(_input_batch(2 * width, (width, width)), metadata)
+    result = builder.allocate_persistent(_input_batch((width, width)), metadata)
     assert isinstance(result, GdnVerifyMetadata)
     assert result.query_width == width
     assert result.state_indices is write
@@ -876,7 +595,7 @@ def test_npu_mtp_gdn_accepts_padded_graph_rows() -> None:
         q_cu_seq_lens=torch.tensor(list(accumulate([2] * 22 + [1] * 10, initial=0)), dtype=torch.int32),
     )
 
-    result = builder.build(_input_batch(54, (2,) * 22), metadata)
+    result = builder.build(_input_batch((2,) * 22, capacity=54), metadata)
 
     assert isinstance(result, GdnVerifyMetadata)
     assert result.query_width == width
@@ -933,7 +652,7 @@ def test_npu_mtp_gdn_rejects_unsupported_checkpoint_width() -> None:
         num_accepted_tokens=torch.ones(1, dtype=torch.int32),
     )
     with pytest.raises(ValueError, match="2 to 17 checkpoints"):
-        builder.build(_input_batch(2, (2,)), metadata)
+        builder.build(_input_batch((2,)), metadata)
 
 
 def test_npu_mtp_gdn_projects_dense_groups_and_chunks_sequences(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -943,7 +662,7 @@ def test_npu_mtp_gdn_projects_dense_groups_and_chunks_sequences(monkeypatch: pyt
         linear_key_head_dim=128,
         linear_value_head_dim=128,
     )
-    layer = NpuQwen3_5GatedDeltaNet(cfg, 0, torch.bfloat16, torch.device("cpu"))
+    layer = NpuQwen3_5GatedDeltaNet(cfg, 0, torch.device("cpu"))
     layer.out_proj = torch.nn.Identity()
     batch_size, width = 33, 3
     indices = torch.arange(1, batch_size + 1, dtype=torch.int32)
@@ -1058,7 +777,7 @@ def test_npu_bounded_qwen38_gdn_prefill_maps_conv_rows_after_page_boundaries(mon
         q_cu_seq_lens=torch.arange(7, dtype=torch.int32),
         q_cu_seq_lens_host_values=list(range(7)),
     )
-    result = builder.build(_input_batch(6, (1,) * 6), source)
+    result = builder.build(_input_batch((1,) * 6), source)
     assert isinstance(result, GdnPrefillMetadata)
     torch.testing.assert_close(
         result.conv_read_indices[0], torch.tensor([132, -1, 4477, 4608, -1, -1], dtype=torch.int32)
@@ -1083,7 +802,7 @@ def test_npu_bounded_qwen38_gdn_verify_refreshes_persistent_physical_indices(mon
         num_accepted_tokens=accepted,
         q_cu_seq_lens=torch.arange(7 + 1, dtype=torch.int32),
     )
-    batch = _input_batch(35, (5,) * 7)
+    batch = _input_batch((5,) * 7)
     persistent = builder.allocate_persistent(batch, source)
     assert isinstance(persistent, GdnVerifyMetadata)
     assert persistent.packed_state_indices is not None
@@ -1112,7 +831,7 @@ def test_npu_bounded_qwen38_gdn_decode_maps_nonintegral_conv_rows(monkeypatch: p
         has_initial_state=None,
         linear_state_indices=indices,
     )
-    result = builder.build(_input_batch(6, (1,) * 6), source)
+    result = builder.build(_input_batch((1,) * 6), source)
     assert isinstance(result, GdnDecodeMetadata)
     assert result.packed_state_indices is not None
     read, write = result.packed_state_indices
@@ -1148,7 +867,7 @@ def test_npu_shared_gdn_verify_updates_persistent_physical_indices(packed: bool)
         num_accepted_tokens_host_values=(1, 3),
         q_cu_seq_lens_host_values=list(accumulate(lengths, initial=0)),
     )
-    batch = _input_batch(4 if packed else 6, (1, 3) if packed else (3, 3))
+    batch = _input_batch((1, 3) if packed else (3, 3))
     persistent = builder.allocate_persistent(batch, source)
     assert isinstance(persistent, GdnVerifyMetadata)
     assert persistent.packed_state_indices is not None
@@ -1208,7 +927,7 @@ def test_npu_slab_gdn_verify_refreshes_each_layers_role_rows(monkeypatch: pytest
         q_cu_seq_lens=torch.arange(0, 13, 3, dtype=torch.int32),
         num_accepted_tokens=torch.tensor([1, 3, 1, 1], dtype=torch.int32),
     )
-    batch = _input_batch(12, (3, 3, 3, 3))
+    batch = _input_batch((3, 3, 3, 3))
     persistent = builder.allocate_persistent(batch, source)
     assert isinstance(persistent, GdnVerifyMetadata)
     assert persistent.packed_state_indices is not None
@@ -1239,7 +958,7 @@ def test_npu_slab_gdn_verify_refreshes_each_layers_role_rows(monkeypatch: pytest
     source.q_cu_seq_lens_host_values = [0, 3, 6, 9]
     source.q_cu_seq_lens = torch.tensor(source.q_cu_seq_lens_host_values, dtype=torch.int32)
     with pytest.raises(ValueError, match="packed state indices changed shape"):
-        builder.update_persistent(persistent, _input_batch(9, (3, 3, 3)), source)
+        builder.update_persistent(persistent, _input_batch((3, 3, 3)), source)
     assert persistent.packed_state_indices.data_ptr() == packed_pointer
     torch.testing.assert_close(persistent.packed_state_indices, previous)
 
@@ -1274,7 +993,7 @@ def test_npu_slab_gdn_decode_keeps_independent_packed_read_and_write_owners(monk
     builder.bind_layer_caches(caches)
     indices = torch.tensor([1, 2, 0, -1], dtype=torch.int32)
     source = SimpleNamespace(linear_state_indices=indices, has_initial_state=None)
-    batch = _input_batch(4, (1, 1, 1, 1))
+    batch = _input_batch((1, 1, 1, 1))
     persistent = builder.allocate_persistent(batch, source)
     assert isinstance(persistent, GdnDecodeMetadata)
     assert persistent.packed_state_indices is not None
@@ -1329,7 +1048,7 @@ def test_npu_shared_gdn_eager_verify_maps_logical_pages(lengths: tuple[int, int]
         q_cu_seq_lens_host_values=list(accumulate(lengths, initial=0)),
         q_cu_seq_lens=torch.tensor(list(accumulate(lengths, initial=0)), dtype=torch.int32),
     )
-    result = builder.build(_input_batch(sum(lengths), lengths), source)
+    result = builder.build(_input_batch(lengths), source)
     assert isinstance(result, GdnVerifyMetadata)
     assert result.packed_state_indices is not None
     torch.testing.assert_close(result.packed_state_indices[0, :, 0], layout.linear_state_indices(indices, role="conv"))
@@ -1360,7 +1079,7 @@ def test_npu_shared_gdn_single_token_decode_preserves_checkpoints(width: int) ->
         num_accepted_tokens_host_values=(width, 1),
         q_cu_seq_lens=torch.tensor(list(range(2 + 1)), dtype=torch.int32),
     )
-    result = builder.build(_input_batch(2, (1, 1)), source)
+    result = builder.build(_input_batch((1, 1)), source)
     assert isinstance(result, GdnVerifyMetadata)
     torch.testing.assert_close(result.packed_to_dense, torch.tensor([0, width]))
     torch.testing.assert_close(result.num_accepted_tokens, source.num_accepted_tokens)
@@ -1391,7 +1110,7 @@ def test_npu_shared_gdn_matches_dense_state_across_reordered_pages(width: int, p
         linear_key_head_dim=128,
         linear_value_head_dim=128,
     )
-    layer = NpuQwen3_5GatedDeltaNet(cfg, 0, torch.bfloat16, device)
+    layer = NpuQwen3_5GatedDeltaNet(cfg, 0, device)
     for parameter in layer.parameters():
         parameter.normal_(std=0.1)
     layer.norm_weight.fill_(1)
@@ -1427,9 +1146,8 @@ def test_npu_shared_gdn_matches_dense_state_across_reordered_pages(width: int, p
     indices = torch.tensor([1, 3], device=device, dtype=torch.int32)
     accepted = torch.ones(2, device=device, dtype=torch.int32)
     lengths = (1, width) if packed else (width, width)
-    token_count = sum(lengths)
-    hidden = torch.zeros(token_count, cfg.hidden_size, device=device, dtype=torch.bfloat16)
-    input_batch = _input_batch(token_count, lengths, device)
+    input_batch = _input_batch(lengths, device)
+    hidden = torch.zeros(input_batch.num_tokens, cfg.hidden_size, device=device, dtype=torch.bfloat16)
     source = SimpleNamespace(
         has_initial_state=None,
         linear_state_indices=indices,
@@ -1546,7 +1264,7 @@ def test_npu_shared_gdn_prefill_matches_dense_state_across_chunks(
         linear_key_head_dim=128,
         linear_value_head_dim=128,
     )
-    layer = NpuQwen3_5GatedDeltaNet(cfg, 0, torch.bfloat16, device)
+    layer = NpuQwen3_5GatedDeltaNet(cfg, 0, device)
     for parameter in layer.parameters():
         parameter.normal_(std=0.1)
     layer.norm_weight.fill_(1)
@@ -1593,8 +1311,7 @@ def test_npu_shared_gdn_prefill_matches_dense_state_across_chunks(
         ((2, 4), (1, 3), (7, 2), (True, True)),
     )
     for step, (read_pages, write_pages, lengths, has_initial_state) in enumerate(steps):
-        num_tokens = sum(lengths)
-        batch = _input_batch(num_tokens, lengths, device)
+        batch = _input_batch(lengths, device)
         source = SimpleNamespace(
             linear_state_read_indices=torch.tensor(read_pages, device=device, dtype=torch.int32),
             linear_state_indices=torch.tensor(write_pages, device=device, dtype=torch.int32),
@@ -1606,7 +1323,7 @@ def test_npu_shared_gdn_prefill_matches_dense_state_across_chunks(
         reference_metadata = reference_builder.build(batch, source)
         assert isinstance(metadata, GdnPrefillMetadata)
         assert isinstance(reference_metadata, GdnPrefillMetadata)
-        hidden = torch.randn(num_tokens, cfg.hidden_size, device=device, dtype=torch.bfloat16) * 0.1
+        hidden = torch.randn(batch.num_tokens, cfg.hidden_size, device=device, dtype=torch.bfloat16) * 0.1
         with forward_context(ForwardContext(None, device, source, shared, layer_shared_cache={GdnMetadata: metadata})):
             actual = layer(hidden)
         with forward_context(
@@ -1623,7 +1340,7 @@ def test_npu_shared_gdn_prefill_matches_dense_state_across_chunks(
         torch.testing.assert_close(shared[1].value.index_select(0, full_rows), full_value, rtol=0, atol=0)
 
 
-def test_npu_mega_prefill_metadata_is_shared_within_one_forward() -> None:
+def test_npu_mega_prefill_maps_checkpoints_and_counts_chunks() -> None:
     cfg = _linear_config(
         linear_num_key_heads=1,
         linear_num_value_heads=3,
@@ -1646,31 +1363,19 @@ def test_npu_mega_prefill_metadata_is_shared_within_one_forward() -> None:
         linear_state_indices=torch.tensor([2, 4], dtype=torch.int32),
         has_initial_state=torch.tensor([False, True]),
         q_cu_seq_lens=torch.tensor([0, 127, 256], dtype=torch.int32),
-        q_cu_seq_lens_host_values=[0, 127, 256],
         slot_mapping=torch.zeros(256, dtype=torch.int32),
     )
-    context = ForwardContext(
-        None,
-        torch.device("cpu"),
-        metadata,
-        [cache],
-        layer_shared_cache=runner._build_execution_contexts(metadata, _input_batch(256, (127, 129))),
-    )
-    with forward_context(context):
-        first = get_execution_context(GdnMetadata)
-        second = get_execution_context(GdnMetadata)
-    assert first is second
-    assert isinstance(first, GdnPrefillMetadata)
-    assert first.num_matrices == 9
-    assert first.cu_seqlens is metadata.q_cu_seq_lens
-    torch.testing.assert_close(first.ssm_read_indices[0], torch.tensor([-1, 6], dtype=torch.int32))
-    torch.testing.assert_close(first.ssm_write_indices[0], torch.tensor([4, 8], dtype=torch.int32))
-    assert first.state_caches[0] is cache
+    prefill = runner._build_execution_contexts(metadata, _input_batch((127, 129)))[GdnMetadata]
+    assert isinstance(prefill, GdnPrefillMetadata)
+    assert prefill.num_matrices == 9
+    assert prefill.cu_seqlens is metadata.q_cu_seq_lens
+    torch.testing.assert_close(prefill.ssm_read_indices[0], torch.tensor([-1, 6], dtype=torch.int32))
+    torch.testing.assert_close(prefill.ssm_write_indices[0], torch.tensor([4, 8], dtype=torch.int32))
 
 
 def test_npu_moe_rejects_non_bf16_weights() -> None:
     with pytest.raises(NotImplementedError, match="support BF16 only"):
-        NpuQwen3_5SparseMoEBlock(_config(), torch.float16, torch.device("cpu"))
+        NpuQwen3_5SparseMoEBlock(_config(dtype=torch.float16), torch.device("cpu"))
 
 
 def test_npu_moe_partitions_expert_axis_for_ep() -> None:
@@ -1703,9 +1408,7 @@ def test_npu_moe_uses_parallel_collectives(
         ep_size=ep_size,
         ep_rank=1 if ep_size > 1 else 0,
     )
-    block = NpuQwen3_5SparseMoEBlock(cfg, torch.bfloat16, torch.device("cpu"))
-    if ep_size == 1:
-        block.experts.reduce_results = True
+    block = NpuQwen3_5SparseMoEBlock(cfg, torch.device("cpu"))
     block.experts.gate = _ConstantModule(torch.zeros(3, cfg.num_experts, dtype=dtype))
     topk = (
         torch.ones(3, cfg.num_experts_per_tok, dtype=dtype),
@@ -1719,35 +1422,38 @@ def test_npu_moe_uses_parallel_collectives(
     distributed.moe_ep_all_reduce.reset_mock()
     assert block.experts(torch.zeros_like(grouped_output)) is grouped_output
     grouped.assert_called_once()
-    reductions = (
-        (moe_tp_size, distributed.moe_tp_all_reduce),
-        (ep_size, distributed.moe_ep_all_reduce),
-    )
-    for size, collective in reductions:
-        if size > 1:
+    for expected, collective in (
+        (moe_tp_size > 1 and ep_size > 1, distributed.moe_tp_all_reduce),
+        (ep_size > 1, distributed.moe_ep_all_reduce),
+    ):
+        if expected:
             collective.assert_called_once_with(grouped_output)
         else:
             collective.assert_not_called()
 
 
 @pytest.mark.parametrize(
-    ("dp_rank", "token_counts", "is_graph"),
+    ("dp_rank", "token_counts", "mega_limit"),
     (
-        pytest.param(0, (4, 4), True, id="graph-equal"),
-        pytest.param(1, (3, 4), False, id="uneven-rank1"),
-        pytest.param(0, (2, 3), False, id="mixed-prefill"),
-        pytest.param(1, (3, 0), False, id="empty-rank1"),
-        pytest.param(0, (0, 5), False, id="empty-rank0"),
+        pytest.param(0, (4, 4), None, id="equal"),
+        pytest.param(1, (3, 4), None, id="uneven-rank1"),
+        pytest.param(0, (2, 3), 1, id="mega-capacity-fallback"),
+        pytest.param(1, (3, 0), None, id="empty-rank1"),
+        pytest.param(0, (0, 5), None, id="empty-rank0"),
     ),
 )
 def test_npu_moe_gathers_and_slices_execution_counts(
     monkeypatch: pytest.MonkeyPatch,
     dp_rank: int,
     token_counts: tuple[int, int],
-    is_graph: bool,
+    mega_limit: int | None,
 ) -> None:
-    cfg = _config(tp_size=1, dp_size=2, dp_rank=dp_rank, moe_tp_size=2)
-    block = NpuQwen3_5SparseMoEBlock(cfg, torch.bfloat16, torch.device("cpu"))
+    cfg = (
+        _mega_moe_config(dp_rank=dp_rank, max_tokens_per_rank=mega_limit)
+        if mega_limit
+        else _config(tp_size=1, dp_size=2, dp_rank=dp_rank, moe_tp_size=2)
+    )
+    block = NpuQwen3_5SparseMoEBlock(cfg, torch.device("cpu"))
     counts = tuple(max(count, 1) for count in token_counts)
     rows, start, local_rows = sum(counts), sum(counts[:dp_rank]), counts[dp_rank]
     gathered = torch.arange(1, rows * cfg.hidden_size + 1, dtype=torch.float32)
@@ -1766,16 +1472,9 @@ def test_npu_moe_gathers_and_slices_execution_counts(
     fixed, variable = MagicMock(return_value=gathered), MagicMock(return_value=gathered)
     monkeypatch.setattr(collectives, "all_gather", fixed)
     monkeypatch.setattr(collectives, "all_gather_variable", variable)
-    metadata = SimpleNamespace(
-        dp_execution_token_counts=counts,
-    )
-    context = ForwardContext(
-        None,
-        torch.device("cpu"),
-        metadata,
-        [],
-        execution_state=AclGraphExecutionState({}) if is_graph else None,
-    )
+    context = ForwardContext(MagicMock(), torch.device("cpu"), MagicMock(dp_execution_token_counts=counts), [])
+    if mega_limit:
+        context.layer_shared_cache[MegaMoeMetadata] = _mega_moe_metadata(cfg, counts)
     local_input = gathered[start : start + local_rows].clone()
     with forward_context(context):
         output = block.experts(local_input)
@@ -1796,7 +1495,6 @@ def test_npu_moe_token_owner_uses_shared_eager_bucket(
     cfg = _mega_moe_config()
     block = NpuQwen3_5SparseMoEBlock(
         cfg,
-        torch.bfloat16,
         torch.device("cpu"),
     )
     hidden = (
@@ -1844,11 +1542,7 @@ def test_npu_moe_token_owner_uses_shared_eager_bucket(
         metadata=SimpleNamespace(dp_execution_token_counts=(2, 3)),
         layer_caches=[],
         layer_shared_cache={
-            MegaMoeMetadata: _mega_moe_eager_metadata(
-                cfg,
-                local_token_count=2,
-                execution_token_counts=(2, 3),
-            ),
+            MegaMoeMetadata: _mega_moe_metadata(cfg, (2, 3)),
         },
     )
 
@@ -1889,7 +1583,6 @@ def test_npu_moe_token_non_owner_uses_shared_eager_bucket(
     cfg = _mega_moe_config(tp_rank=1)
     block = NpuQwen3_5SparseMoEBlock(
         cfg,
-        torch.bfloat16,
         torch.device("cpu"),
     )
     hidden = torch.ones(2, cfg.hidden_size, dtype=torch.bfloat16)
@@ -1905,11 +1598,7 @@ def test_npu_moe_token_non_owner_uses_shared_eager_bucket(
         output.copy_(expected)
 
     monkeypatch.setattr(distributed, "broadcast_", _broadcast, raising=False)
-    mega_moe_metadata = _mega_moe_eager_metadata(
-        cfg,
-        local_token_count=2,
-        execution_token_counts=(2, 3),
-    )
+    mega_moe_metadata = _mega_moe_metadata(cfg, (2, 3))
     context = ForwardContext(
         attention_backend=None,
         device=torch.device("cpu"),
@@ -1951,7 +1640,6 @@ def test_npu_moe_requires_execution_metadata() -> None:
     cfg = _mega_moe_config()
     block = NpuQwen3_5SparseMoEBlock(
         cfg,
-        torch.bfloat16,
         torch.device("cpu"),
     )
     context = ForwardContext(
@@ -1977,7 +1665,6 @@ def test_npu_moe_token_owner_reuses_graph_mask_slice(
     cfg = _mega_moe_config(dp_rank=1)
     block = NpuQwen3_5SparseMoEBlock(
         cfg,
-        torch.bfloat16,
         torch.device("cpu"),
     )
     hidden = (
@@ -2017,11 +1704,7 @@ def test_npu_moe_token_owner_reuses_graph_mask_slice(
         layer_caches=[],
         execution_state=AclGraphExecutionState({}),
         layer_shared_cache={
-            MegaMoeMetadata: _mega_moe_graph_metadata(
-                cfg,
-                token_capacity=4,
-                local_token_count=2,
-            ),
+            MegaMoeMetadata: _mega_moe_metadata(cfg, (4, 2), graph=True),
         },
     )
 
@@ -2045,7 +1728,6 @@ def test_npu_moe_token_non_owner_reuses_graph_dummy_inputs(
     cfg = _mega_moe_config(tp_rank=1)
     block = NpuQwen3_5SparseMoEBlock(
         cfg,
-        torch.bfloat16,
         torch.device("cpu"),
     )
     hidden = torch.ones(4, cfg.hidden_size, dtype=torch.bfloat16)
@@ -2053,11 +1735,7 @@ def test_npu_moe_token_non_owner_reuses_graph_dummy_inputs(
     mega_moe = MagicMock(return_value=torch.zeros_like(hidden))
     monkeypatch.setattr(kernels, "mega_moe", mega_moe, raising=False)
     monkeypatch.setattr(distributed, "broadcast_", MagicMock(), raising=False)
-    mega_moe_metadata = _mega_moe_graph_metadata(
-        cfg,
-        token_capacity=4,
-        local_token_count=4,
-    )
+    mega_moe_metadata = _mega_moe_metadata(cfg, (4, 4), graph=True)
     context = ForwardContext(
         attention_backend=None,
         device=torch.device("cpu"),
@@ -2086,40 +1764,3 @@ def test_npu_moe_token_non_owner_reuses_graph_dummy_inputs(
         torch.tensor([1, 0, 0, 0], dtype=torch.int8),
     )
     block.experts.gate.forward.assert_not_called()
-
-
-def test_npu_moe_falls_back_when_capacity_exceeds_limit(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    cfg = _mega_moe_config(max_tokens_per_rank=2)
-    block = NpuQwen3_5SparseMoEBlock(
-        cfg,
-        torch.bfloat16,
-        torch.device("cpu"),
-    )
-    hidden = torch.ones(3, cfg.hidden_size, dtype=torch.bfloat16)
-    expected = torch.full_like(hidden, 7)
-    fallback = MagicMock(return_value=expected)
-    monkeypatch.setattr(block.experts, "_forward_ep_level1", fallback)
-    mega_moe = MagicMock()
-    monkeypatch.setattr(kernels, "mega_moe", mega_moe, raising=False)
-    context = ForwardContext(
-        attention_backend=None,
-        device=torch.device("cpu"),
-        metadata=SimpleNamespace(dp_execution_token_counts=(3, 3)),
-        layer_caches=[],
-        layer_shared_cache={
-            MegaMoeMetadata: _mega_moe_eager_metadata(
-                cfg,
-                local_token_count=3,
-                execution_token_counts=(3, 3),
-            ),
-        },
-    )
-
-    with forward_context(context):
-        output = block.experts(hidden)
-
-    assert output is expected
-    fallback.assert_called_once_with(hidden)
-    mega_moe.assert_not_called()

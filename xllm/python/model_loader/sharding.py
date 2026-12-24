@@ -28,19 +28,13 @@ if TYPE_CHECKING:
 
 def validate_gqa_kv_split(n_kv_heads: int, tp_size: int) -> None:
     """Assert GQA K/V heads tile evenly against ``tp_size`` (shared by the KV shard/head helpers)."""
+    if n_kv_heads <= 0 or tp_size <= 0:
+        raise ValueError("GQA requires positive KV head and tensor parallel counts")
     if n_kv_heads >= tp_size:
         if n_kv_heads % tp_size:
             raise ValueError(f"n_kv_heads {n_kv_heads} not divisible by tp_size {tp_size}")
     elif tp_size % n_kv_heads:
         raise ValueError(f"tp_size {tp_size} not divisible by n_kv_heads {n_kv_heads}")
-
-
-def _kv_head_replica_shard(n_kv_heads: int, tp_rank: int, tp_size: int) -> tuple[int, int]:
-    """Per-rank ``(kv_rank, kv_world)`` for GQA K/V projections under TP head replication."""
-    validate_gqa_kv_split(n_kv_heads, tp_size)
-    if n_kv_heads >= tp_size:
-        return tp_rank, tp_size
-    return tp_rank // (tp_size // n_kv_heads), n_kv_heads
 
 
 def gqa_qkv_shards(
@@ -49,13 +43,9 @@ def gqa_qkv_shards(
     tp_rank: int,
     tp_size: int,
 ) -> list[tuple[str, int, int]]:
-    """``(name, rank, world_size)`` fuse triple for a GQA q/k/v projection.
-
-    ``q`` rides the attention TP split; ``k``/``v`` ride the replicated-kv split
-    (:func:`_kv_head_replica_shard`) so the fused qkv tensor is packed per rank. Callers
-    pass ``suffix`` (e.g. ``".weight"`` or ``".bias"``) and own the fused report name.
-    """
-    kv_rank, kv_world = _kv_head_replica_shard(n_kv_heads, tp_rank, tp_size)
+    validate_gqa_kv_split(n_kv_heads, tp_size)
+    kv_world = min(n_kv_heads, tp_size)
+    kv_rank = tp_rank // (tp_size // kv_world)
     return [
         ("q_proj" + suffix, tp_rank, tp_size),
         ("k_proj" + suffix, kv_rank, kv_world),
@@ -68,11 +58,10 @@ def gqa_head_split(n_heads: int, n_kv_heads: int, tp_size: int) -> tuple[int, in
 
     ``n_kv_heads < tp_size`` -> K/V heads replicated (one KV head per rank).
     """
+    validate_gqa_kv_split(n_kv_heads, tp_size)
     if n_heads % tp_size:
         raise ValueError(f"n_heads {n_heads} not divisible by tp_size {tp_size}")
-    validate_gqa_kv_split(n_kv_heads, tp_size)
-    num_heads = n_heads // tp_size
-    return num_heads, n_kv_heads // tp_size if n_kv_heads >= tp_size else 1
+    return n_heads // tp_size, max(1, n_kv_heads // tp_size)
 
 
 def shard_tensor(
