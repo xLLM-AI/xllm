@@ -14,6 +14,8 @@
 
 from __future__ import annotations
 
+from functools import partial
+from operator import attrgetter
 from typing import TYPE_CHECKING, Any, cast
 
 import torch
@@ -27,6 +29,7 @@ from xllm.python.attention.backend import (
     LayerCacheInput,
     normalize_layer_caches,
 )
+from xllm.python.layers import sampling
 from xllm.python.layers.attention import Attention
 from xllm.python.model_executor.forward_context import (
     EplbRuntimeState,
@@ -45,6 +48,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
     from xllm.python.attention.backend import LayerCache
+    from xllm.python.layers.linear import ColumnParallelLinear
     from xllm.python.model_executor.runners.decode_acl_graph import DecodeAclGraphRunner
     from xllm.python.models.deepseek_v41 import DeepseekV41Attention
 
@@ -66,46 +70,48 @@ def _create_attention_backend(
             f"DeepSeek-V4.1 runs on NPU only; no attention backend available for device type '{device.type}'"
         )
     if is_npu and is_deepseek_v4_model(model_type):
-        n_layers = int(config.get("n_layers", config.get("num_hidden_layers", 0)))
-        ratios = list(config.get("compress_ratios", []))
         private_swa_window = config.get("private_swa_window", False)
-        dsa_kwargs: dict[str, Any] = dict(
-            history_ratios=config.get("cache_history_ratios"),
-            sliding_window=first_attention.sliding_window,
-            n_layers=n_layers,
-            num_heads=first_attention.num_heads,
-            index_topk=int(config.get("index_topk", 512)),
-            index_n_heads=int(config.get("index_n_heads", 32 if is_v41 else 64)),
-            rope_head_dim=int(config.get("qk_rope_head_dim", 64)),
-            device=device,
-        )
+        history_ratios = config.get("cache_history_ratios")
         if is_v41:
             from xllm.python.attention.csa2_attention import Csa2AttentionBackend
-            from xllm.python.attention.dsa_metadata import decoder_swa_start_layer
 
-            serving_len = int(config.get("max_position_embeddings", 0) or 0)
-            kv_sources = list(config.get("kv_source_layer_ids", []))
+            cfg = cast("DeepseekV41Attention", first_attention).cfg
             return Csa2AttentionBackend(
-                **dsa_kwargs,
+                history_ratios=history_ratios,
+                sliding_window=first_attention.sliding_window,
+                num_heads=first_attention.num_heads,
+                index_topk=cfg.index_topk,
+                index_n_heads=cfg.index_n_heads,
+                rope_head_dim=cfg.qk_rope_head_dim,
+                device=device,
                 dtype=dtype,
-                compress_ratios=ratios,
-                kv_source_layer_ids=kv_sources,
-                index_source_layer_ids=list(config.get("index_source_layer_ids", [])),
-                candidate_source_layer_id=int(config.get("candidate_source_layer_id", -1)),
-                candidate_topk_blocks=int(config.get("candidate_topk_blocks", 2048)),
-                candidate_block_size=int(config.get("candidate_block_size", 8)),
-                max_model_len=serving_len,
-                quant_mode=cast("DeepseekV41Attention", first_attention).quant_mode,
+                n_layers=cfg.n_layers,
+                compress_ratios=cfg.compress_ratios,
+                kv_source_layer_ids=cfg.kv_source_layer_ids,
+                index_source_layer_ids=cfg.index_source_layer_ids,
+                candidate_source_layer_id=cfg.candidate_source_layer_id,
+                candidate_topk_blocks=cfg.candidate_topk_blocks,
+                candidate_block_size=cfg.candidate_block_size,
+                max_model_len=int(config.get("max_position_embeddings", 0) or 0),
+                quant_mode=cfg.quant_mode,
                 enable_graph=bool(config.get("enable_graph", False)),
                 private_swa_window=private_swa_window and num_decode_tokens_per_req > 1,
-                dp_rank=int(parallel_config.get("dp_rank", 0)),
-                decoder_swa_start_layer=decoder_swa_start_layer(config, kv_sources),
+                dp_rank=cfg.dp_rank,
+                decoder_swa_start_layer=cfg.decoder_swa_start_layer,
             )
         from xllm.python.attention.dsa_attention import DsaAttentionBackend
 
+        n_layers = int(config.get("n_layers", config.get("num_hidden_layers", 0)))
         return DsaAttentionBackend(
-            **dsa_kwargs,
-            compress_ratios=ratios[:n_layers],
+            history_ratios=history_ratios,
+            sliding_window=first_attention.sliding_window,
+            num_heads=first_attention.num_heads,
+            index_topk=int(config.get("index_topk", 512)),
+            index_n_heads=int(config.get("index_n_heads", 64)),
+            rope_head_dim=int(config.get("qk_rope_head_dim", 64)),
+            device=device,
+            n_layers=n_layers,
+            compress_ratios=list(config.get("compress_ratios", []))[:n_layers],
             block_size=int(config.get("block_size", 128)),
             max_swa_kv_len=first_attention.sliding_window + num_decode_tokens_per_req if private_swa_window else None,
         )
@@ -235,21 +241,16 @@ class ModelExecutor:
         if not attention_layers:
             raise ValueError("Python model does not contain an Attention layer")
 
-        # GLM-Next mixes DSA (MLA) and KDA (linear-attention) layers with
-        # different head/dim configs; the paged backend only serves the DSA
-        # layers, so it is built from the first DSA layer and the "identical
-        # config across all layers" check is skipped. Non-GLM-Next models keep
-        # the upstream behavior: backend from the first layer plus the
-        # identical-config check. DSA layers are tagged with the
-        # ``is_glm_next_mla`` class attribute so this dispatch does not have to
-        # import glm5_next (that import pulls KDA kernel transitive deps and
-        # fails on builds without them).
+        self._required_cache_layers = max(layer.layer_id for layer in attention_layers) + 1
+
+        # GLM-Next mixes MLA and linear attention. Only MLA uses the paged backend.
         first_attention = next((layer for layer in attention_layers if getattr(layer, "is_glm_next_mla", False)), None)
         if first_attention is None:
             first_attention = attention_layers[0]
-            expected_config = self._attention_config(first_attention)
+            attention_config = attrgetter("num_heads", "num_kv_heads", "head_dim", "scale", "sliding_window", "causal")
+            expected_config = attention_config(first_attention)
             for layer in attention_layers[1:]:
-                if self._attention_config(layer) != expected_config:
+                if attention_config(layer) != expected_config:
                     raise ValueError("Attention backend requires identical attention configuration across all layers")
 
         max_seqs_per_batch = int(config["max_seqs_per_batch"])
@@ -272,6 +273,8 @@ class ModelExecutor:
         self.eager_runner.cp_rank = cp_rank
         self.layerwise_split_size = int(parallel_config.get("layerwise_split_size", 1))
         self.decode_graph_runner: DecodeCudaGraphRunner | DecodeAclGraphRunner | None = None
+        self._replay_context_kv: Callable[[torch.Tensor, torch.Tensor, torch.Tensor], bool] | None = None
+        self.prepare_graph_input = None
         self._serving_acl_graph_logged = False
         self.inductor_runner = None
 
@@ -320,34 +323,28 @@ class ModelExecutor:
                 enable_double_buffer=bool(config.get("enable_graph_double_buffer", False)),
                 fixed_dp_graph_layout=dp_size > 1 and model_type == "deepseek_v41" and num_decode_tokens_per_req > 1,
             )
-        self.requires_input_batch_metadata = any(
-            runner is not None and runner.execution_metadata_builders
-            for runner in (
-                self.eager_runner,
-                self.inductor_runner,
-                self.decode_graph_runner,
-            )
-        )
+            if self.decode_graph_runner.has_prepared_slots:
+                self.prepare_graph_input = self.decode_graph_runner.prepare_next_slot
+        self.greedy_sample = None
+        self.greedy_sample_with_bias = None
+        if getattr(model, "supports_vocab_parallel_sampling", False):
+            head = cast("ColumnParallelLinear", model.lm_head)
+            bias = getattr(model, "markov_bias", None)
+            if bias is None:
+                self.greedy_sample = partial(sampling.greedy_sample, head, int(parallel_config.get("tp_rank", 0)))
+            elif self.decode_graph_runner is not None and platform == PlatformEnum.NPU:
+                from xllm_kernel.ops.sampling.add_argmax import prepare_add_argmax
 
-    @staticmethod
-    def _attention_config(
-        layer: Attention,
-    ) -> tuple[int, int, int, float, int, bool]:
-        return (
-            layer.num_heads,
-            layer.num_kv_heads,
-            layer.head_dim,
-            layer.scale,
-            layer.sliding_window,
-            layer.causal,
-        )
+                if prepare_add_argmax(head.weight, head.tp_size):
+                    runner = cast("DecodeAclGraphRunner", self.decode_graph_runner)
+                    self.greedy_sample_with_bias = partial(runner.replay_sampling, bias=bias)
+        self.requires_input_batch_metadata = bool(self.eager_runner.execution_metadata_builders)
 
     def bind_kv_caches(self, kv_caches: Sequence[LayerCacheInput]) -> None:
         if self._layer_caches:
             return
         layer_caches = normalize_layer_caches(kv_caches)
-        required_layers = max(layer.layer_id for layer in self.model.modules() if isinstance(layer, Attention)) + 1
-        if len(layer_caches) < required_layers:
+        if len(layer_caches) < self._required_cache_layers:
             raise ValueError("cache layer count does not match the model layer layout")
         if self._requires_kpool_tail_cache:
             indexed_caches = [cache for cache in layer_caches if cache.index is not None]
@@ -361,6 +358,8 @@ class ModelExecutor:
                 # Capture before prefill populates live KV state. CUDA decode
                 # admission only accepts buckets captured during startup.
                 self.decode_graph_runner.warmup()
+            elif self.decode_graph_runner.captures_kv_writes:
+                self._replay_context_kv = self.decode_graph_runner.replay_context_kv
         if self.inductor_runner is not None:
             self.inductor_runner.bind_layer_caches(layer_caches)
         self._layer_caches = layer_caches
@@ -373,34 +372,14 @@ class ModelExecutor:
         layer_synchronizer: LayerSynchronizer | None,
         is_decode: bool,
     ) -> bool:
-        if is_decode and layer_synchronizer is None:
-            runner = self.decode_graph_runner
-            if runner is not None and not isinstance(runner, DecodeCudaGraphRunner) and runner.captures_kv_writes:
-                if runner.replay_context_kv(target_hidden, positions, slots):
-                    return True
+        replay = self._replay_context_kv
+        if is_decode and layer_synchronizer is None and replay is not None and replay(target_hidden, positions, slots):
+            return True
         eager_writer = self.execution_model.write_context_kv
         if is_decode:
             eager_writer = getattr(self.execution_model, "write_decode_context_kv", eager_writer)
         write_context_kv = cast("Callable[..., torch.Tensor | None]", eager_writer)
         return write_context_kv(target_hidden, positions, slots, self._layer_caches, layer_synchronizer) is not None
-
-    @property
-    def prepares_graph_input(self) -> bool:
-        """Whether the worker should call `prepare_graph_input` one step ahead; asked once at startup."""
-        from xllm.python.model_executor.runners.decode_acl_graph import DecodeAclGraphRunner
-
-        runner = self.decode_graph_runner
-        return isinstance(runner, DecodeAclGraphRunner) and runner.has_prepared_slots
-
-    @torch.inference_mode()
-    def prepare_graph_input(
-        self,
-        input_ids: torch.Tensor,
-        positions: torch.Tensor,
-        metadata: AttentionMetadata,
-    ) -> None:
-        """Fill the next decode graph slot from the worker's prepare thread."""
-        cast("DecodeAclGraphRunner", self.decode_graph_runner).prepare_next_slot(input_ids, positions, metadata)
 
     @torch.inference_mode()
     def execute(
@@ -420,6 +399,17 @@ class ModelExecutor:
         kv_load_layers_per_event: int = 1,
         deepstack_input_embeds: tuple[torch.Tensor, ...] | None = None,
     ) -> ModelExecutionOutput:
+        if not self._layer_caches:
+            raise RuntimeError("KV caches are not bound")
+        if self.layerwise_split_size > 1 and (metadata.is_prefill or metadata.is_chunked_prefill):
+            raise NotImplementedError("Python GLM5.2 layerwise split is decode-only")
+
+        kv_load = None
+        if kv_load_synchronizer is not None:
+            if not self.supports_layerwise_kv_load or not (metadata.is_prefill or metadata.is_chunked_prefill):
+                raise ValueError("Layerwise Host KV load requires a supported eager prefill model")
+            layers = cast("nn.ModuleList", self.execution_model.layers)
+            kv_load = KVLoadContext(kv_load_synchronizer, kv_load_layers_per_event, len(layers))
         input_batch = None
         if self.requires_input_batch_metadata:
             if is_prefilling is None:
@@ -427,38 +417,11 @@ class ModelExecutor:
             input_batch = InputBatch.from_runtime(
                 input_ids, positions, is_prefilling, metadata.q_cu_seq_lens_host_values
             )
-        if not self._layer_caches:
-            raise RuntimeError("KV caches are not bound")
-        if self.layerwise_split_size > 1 and (metadata.is_prefill or metadata.is_chunked_prefill):
-            raise NotImplementedError("Python GLM5.2 layerwise split is decode-only")
-
         eplb = None
         if expert_load_data is not None:
             eplb = EplbRuntimeState(expert_load_data, eplb_decode_token_mask, is_graph_warmup)
-        visual_inputs = {} if deepstack_input_embeds is None else {"deepstack_input_embeds": deepstack_input_embeds}
-        if kv_load_synchronizer is not None:
-            if not self.supports_layerwise_kv_load or not (metadata.is_prefill or metadata.is_chunked_prefill):
-                raise ValueError("Layerwise Host KV load requires a supported eager prefill model")
-            layers = cast("nn.ModuleList", self.execution_model.layers)
-            kv_load = KVLoadContext(kv_load_synchronizer, kv_load_layers_per_event, len(layers))
-            return self.eager_runner.execute(
-                input_ids,
-                positions,
-                metadata,
-                input_embedding,
-                layer_synchronizer,
-                mtp_topk_indices,
-                eplb=eplb,
-                kv_load=kv_load,
-                input_batch=input_batch,
-                **visual_inputs,
-            )
-        # Transfer completion events belong to this step. Graph replay cannot
-        # record them through Python, and compilation must not retain a prior
-        # step's synchronizer. Decode steps without a transfer can use graphs.
-        graph_runner = (
-            self.decode_graph_runner if layer_synchronizer is None and deepstack_input_embeds is None else None
-        )
+        eager_only = layer_synchronizer is not None or kv_load is not None or deepstack_input_embeds is not None
+        graph_runner = None if eager_only else self.decode_graph_runner
         if graph_runner is not None and (eplb is None or current_platform.is_npu()):
             from xllm.python.model_executor.runners.decode_acl_graph import DecodeAclGraphRunner
 
@@ -509,18 +472,12 @@ class ModelExecutor:
                     eplb=eplb,
                     input_batch=input_batch,
                 )
-        if (
-            mtp_topk_indices is None
-            and self.inductor_runner is not None
-            and layer_synchronizer is None
-            and deepstack_input_embeds is None
-        ):
+        if self.inductor_runner is not None and not eager_only and mtp_topk_indices is None:
             return self.inductor_runner.execute(
                 input_ids,
                 positions,
                 metadata,
                 input_embedding,
-                layer_synchronizer,
                 eplb=eplb,
                 input_batch=input_batch,
             )
@@ -533,5 +490,6 @@ class ModelExecutor:
             mtp_topk_indices,
             eplb=eplb,
             input_batch=input_batch,
-            **visual_inputs,
+            kv_load=kv_load,
+            deepstack_input_embeds=deepstack_input_embeds,
         )

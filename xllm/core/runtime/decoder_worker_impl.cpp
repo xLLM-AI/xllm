@@ -31,6 +31,7 @@ limitations under the License.
 #include "core/kv_cache/transfer/kv_transfer_completion.h"
 #include "core/runtime/executor.h"
 #include "core/util/timer.h"
+#include "models/llm/py_causal_lm.h"
 
 namespace xllm {
 namespace {
@@ -54,19 +55,6 @@ torch::Tensor selected_token_positions(const ForwardInput& input) {
       query_ends, indices, /*out_int32=*/false, /*right=*/true);
   const auto offsets = attention.kv_seq_lens - query_ends;
   return indices + offsets.index_select(/*dim=*/0, sequences);
-}
-
-SampleOutput sample_decoder_tokens(torch::Tensor& logits,
-                                   const ForwardInput& input) {
-  const auto& params = input.sampling_params;
-  if (!params.min_token_positions().defined()) {
-    return sample(logits, params);
-  }
-  // Overlap can leave the scheduler's generated count one step behind.
-  SamplingParameters current = params;
-  current.min_tokens_remaining() =
-      params.min_token_positions() - selected_token_positions(input);
-  return sample(logits, current);
 }
 
 }  // namespace
@@ -183,14 +171,25 @@ std::optional<ForwardOutput> DecoderWorkerImpl::step_internal(
     return std::nullopt;
   }
 
+  const bool overlap = enable_schedule_overlap();
+  const bool speculative = options_.num_speculative_tokens() > 0;
+  auto* python = dynamic_cast<PyCausalLM*>(model_.get());
+  // Sharded argmax requires every TP rank to enter sampling.
+  const bool sample_shards =
+      python && overlap && !speculative && options_.cp_size() == 1 &&
+      input.lm_head_output == LmHeadOutput::LOGITS &&
+      !input.skip_sampling_for_logits_only &&
+      input.json_object_states.empty() && python->supports_sharded_sampling() &&
+      PyCausalLM::can_sample_greedy(sampling_params);
   torch::Tensor lm_head_input_indices;
   torch::Tensor selected_hidden;
-  torch::Tensor logits = compute_logits(model_output,
-                                        sampling_params,
-                                        input.input_params.parallel,
-                                        input.lm_head_output,
-                                        lm_head_input_indices,
-                                        selected_hidden);
+  torch::Tensor logits = compute_logits(
+      model_output,
+      sampling_params,
+      input.input_params.parallel,
+      sample_shards ? LmHeadOutput::HIDDEN_ONLY : input.lm_head_output,
+      lm_head_input_indices,
+      selected_hidden);
   ForwardOutput output;
   output.mtp_topk_state = std::move(model_output.mtp_topk_state);
   if (eplb_executor_ != nullptr) {
@@ -200,8 +199,7 @@ std::optional<ForwardOutput> DecoderWorkerImpl::step_internal(
 
   COUNTER_ADD(execution_latency_seconds_model, timer.elapsed_seconds());
 
-  const bool return_model_output = enable_schedule_overlap() || is_driver() ||
-                                   options_.num_speculative_tokens() > 0;
+  const bool return_model_output = overlap || is_driver() || speculative;
   if (return_model_output) {
     if (sampling_params.num_sample_seqs() > 0 &&
         input.lm_head_output != LmHeadOutput::HIDDEN_ONLY) {
@@ -212,12 +210,29 @@ std::optional<ForwardOutput> DecoderWorkerImpl::step_internal(
           prepare_sampling();
         }
         AUTO_COUNTER(execution_latency_seconds_sampling);
-        output.sample_output = sample_decoder_tokens(logits, input);
+        const auto draw = [&](const SamplingParameters& params) {
+          if (sample_shards) {
+            output.sample_output.next_tokens =
+                python->greedy_sample(selected_hidden, params);
+          } else {
+            output.sample_output = sample(logits, params);
+          }
+        };
+        if (sampling_params.min_token_positions().defined()) {
+          // Overlap can leave the scheduler's generated count one step behind.
+          SamplingParameters current = sampling_params;
+          current.min_tokens_remaining() =
+              sampling_params.min_token_positions() -
+              selected_token_positions(input);
+          draw(current);
+        } else {
+          draw(sampling_params);
+        }
       }
-      output.logits = logits;
+      output.logits = std::move(logits);
     }
 
-    if (options_.num_speculative_tokens() > 0) {
+    if (speculative) {
       set_hidden_states_for_drafter(output.sample_output,
                                     model_output,
                                     lm_head_input_indices,

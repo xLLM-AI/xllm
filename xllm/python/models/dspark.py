@@ -57,10 +57,8 @@ class DSparkForCausalLMBase(PyModelBase):
             dtype,
             device,
         )
+        self.markov_bias = self.markov_head.bias
 
     def configure_runtime(self, config: dict[str, Any]) -> None:
         """Keep draft SWA writes separate from the target window."""
         config["private_swa_window"] = True
-
-    def dspark_markov_bias(self, previous_token_ids: torch.Tensor) -> torch.Tensor:
-        return self.markov_head.bias(previous_token_ids)
