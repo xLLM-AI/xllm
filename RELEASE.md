@@ -1,3 +1,61 @@
+# Release xllm 0.13.0
+
+## **Major Features and Improvements**
+
+### Highlights
+
+- Serve DeepSeek-V4.1 Flash with multimodal inputs and DSML tool calls, and run MiniMax-M3.1-Flash with W8A8 weights and DSpark on Ascend A3.
+- Generate and edit images and videos through Python diffusion pipelines for MiniMax-H3, Wan, FLUX and Qwen Image Edit. MiniMax-H3 supports both synchronous MP4 responses and asynchronous video jobs.
+- Reuse KV cache across requests and workers with virtual prefix caching, shared hybrid cache storage and an LMCache backend for Global KV Store.
+- Deploy the xLLM Service gateway from this repository or its standalone Linux wheel. The gateway supports image-text chat with disaggregated prefill and decode.
+
+### Model Support
+
+- Add DeepSeek-V4.1 Flash inference on Ascend, including W4A8 and W8A8 ACL graphs, data-parallel decode and incremental parsing of tool arguments. Reduce DSpark decode overhead by copying only live sliding-window page entries into the draft graph.
+- Add GLM-5.x inference on Ascend A5 and a deployment guide for GLM-5.4. Extend GLM-5.3 with sequence parallelism and native chat rendering for both GLM-5.3 and GLM-5.3-Flash.
+- Support W8A8 MiniMax-M3 and MiniMax-M3.1-Flash on Ascend A3. Add DeepSeek-OCR on NPU and GLM5-Next multi-token prediction (MTP) on MLU.
+- Add Python Qwen3-MoE execution with expert parallelism. Extend Qwen3.5 with DSpark on NPU and support graph capture for the Qwen3-VL vision encoder.
+- Support resident FP8 E4M3 KV pages in the CUDA Python executor on SM90 GPUs with virtual memory disabled.
+
+### Image and Video Generation
+
+- Run MiniMax-H3 in Python for text, keyframe and reference inputs. Distribute prompt encoding across workers, overlap video and audio decoding, and support online and offline W8A8 quantization.
+- Add Wan2.1 and Wan2.2 image-to-video pipelines on Ascend. Wan2.1 supports W8A8, parallel VAE processing and reuse of static cross-attention keys and values across denoising steps.
+- Add FLUX.1-dev, Fill and Control, tensor-parallel FLUX.2-dev, and Qwen Image Edit and Edit Plus pipelines.
+- Enable optional Cache-DiT on supported eager FLUX.1, MiniMax-H3 and Wan pipelines. Add MindIE-SD attention options and configurable VAE decode precision for supported video models.
+- Submit MiniMax-H3 video jobs through `xllm serve`, inspect progress and cancel queued or running jobs.
+
+### KV Cache and Distributed Serving
+
+- Enable prefix reuse for virtual KV blocks and host offload for virtual caches and linear attention states. Reclaim memory under pressure and invalidate prefixes before releasing virtual pages.
+- Use `--enable_shared_kv_cache=true` to share a physical pool across full attention, linear states and compatible MTP drafts on supported Qwen hybrid models.
+- Connect Global KV Store to an LMCache server or Mooncake. Add Mooncake prefetch for linear states and configurable KV splitting across context-parallel ranks.
+- Support Ascend Fabric transfers between device and host, with host KV reuse across data-parallel groups on one machine in supported configurations.
+- Extend Python vision-language serving with batched text preprocessing, expert load balancing, speculative decoding and prefill/decode (PD) handoff. Isolate KV transfer failures by request.
+
+### Decoding and Request Processing
+
+- Share target verification with ordinary decode and extend KV capacity graphs to ordinary Python decoding. Reuse graph buffers and update captured attention tasks before replay.
+- Add lookahead prefix hashing for Eagle3 and load DeepSeek-V4 MTP drafts in Python. Correct MTP draft positions, KV slots and accepted-prefix handling across prefill and decode.
+- Use Rust MiniJinja for Jinja chat templates and select Fastokens automatically for compatible tokenizers. Reduce prompt copies and batch token ID transfers.
+- Accept a positional model path in `xllm serve` and align HTTP chat routing and tool handling across backends.
+
+### Build and Packaging
+
+- Split Ascend images into runtime, release and development targets. The ARM64 release images use CANN 9.3, Python 3.12 and PyTorch 2.10 and start `xllm serve` by default.
+- Package Ascend operators and Triton binaries in `xllm-kernel`, include the native extension SDK in xLLM wheels and build the ATB customization plugin from source.
+- Adopt upstream Mooncake 0.3.14 and cache vcpkg, Mooncake and Rust dependencies in development images.
+
+### Upgrade Notes
+
+- Replace `--enable_kvcache_store` and the individual `--store_*` flags with `--kv_store_config`. Enable prefix caching and set `--host_blocks_factor` above 1. See the [Global KV Store configuration](https://docs.xllm-ai.com/en/features/global_kvcache/#kv_store_config) for backend-specific settings.
+- With a draft checkpoint, omitting `--num_speculative_tokens` lets DFlash and DFlash2 use the checkpoint block size minus one and DSpark use the full block size. Set it to `0` to disable speculative decoding explicitly.
+- Switch MiniMax-H3, Wan I2V, FLUX and Qwen Image Edit deployments to `--backend=dit --model_impl=python`. The corresponding LibTorch pipelines have been removed.
+- Remove beam-search and xlite settings from launch configurations. Legacy ATB-based model implementations and native DFlash2 have been retired. Use the Python executor for DFlash2.
+- Check deployments that relied on removed models, including Phi-3, RWKV-7-World, LongCat-Image, LongCat-Image-Edit, LongCat-AudioDiT, JoyAI ASR, JoyAI LLM Flash and JoyImage Edit Plus.
+
+**Full Changelog** [v0.12.0...v0.13.0](https://github.com/xLLM-AI/xllm/compare/v0.12.0...v0.13.0)
+
 # Release xllm 0.12.0
 
 ## **Major Features and Improvements**
