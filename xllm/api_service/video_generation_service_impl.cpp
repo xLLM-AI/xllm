@@ -116,25 +116,26 @@ void VideoGenerationServiceImpl::process_async_impl(
 
   std::string saved_request_id = request_params.request_id;
   std::string output_type = request_params.output_type;
-  master_->handle_request(
-      std::move(request_params),
-      call.get(),
-      [call,
-       model,
-       request_id = std::move(saved_request_id),
-       output_type = std::move(output_type),
-       created_time = absl::ToUnixSeconds(absl::Now())](
-          const DiTRequestOutput& req_output) -> bool {
-        if (req_output.status.has_value()) {
-          const auto& status = req_output.status.value();
-          if (!status.ok()) {
-            return call->finish_with_error(status.code(), status.message());
-          }
-        }
+  auto callback = [call,
+                   model,
+                   request_id = std::move(saved_request_id),
+                   output_type = std::move(output_type),
+                   created_time = absl::ToUnixSeconds(absl::Now())](
+                      const DiTRequestOutput& req_output) -> bool {
+    if (req_output.status.has_value()) {
+      const auto& status = req_output.status.value();
+      if (!status.ok()) {
+        return call->finish_with_error(status.code(), status.message());
+      }
+    }
 
-        return send_result_to_client_brpc(
-            call, request_id, created_time, model, output_type, req_output);
-      });
+    return send_result_to_client_brpc(
+        call, request_id, created_time, model, output_type, req_output);
+  };
+  call->submit_with_admission(*master_->get_rate_limiter(), [&] {
+    master_->handle_request(
+        std::move(request_params), call.get(), std::move(callback));
+  });
 }
 
 }  // namespace xllm
