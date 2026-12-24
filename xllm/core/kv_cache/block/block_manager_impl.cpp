@@ -70,11 +70,11 @@ CacheBlockCapacity BlockManagerImpl::capacity_snapshot() const {
 }
 
 std::vector<Block> BlockManagerImpl::allocate(size_t num_blocks,
-                                              const void* placement_hint) {
+                                              SlabPlacement* placement) {
   if (const auto& pool = options_.shared_block_pool()) {
     const BlockType block_type = this->block_type();
     std::vector<int32_t> ids =
-        pool->allocate(num_blocks, block_type, placement_hint);
+        pool->allocate(num_blocks, block_type, placement);
     // Composite coordinates typed-slab victims across leaves; coarse legacy
     // pools retain their leaf-local cache reclamation.
     while (ids.size() != num_blocks && !pool->uses_slabs() &&
@@ -298,10 +298,10 @@ void BlockManagerImpl::free(int32_t block_id) {
 
 std::vector<Block> BlockManagerImpl::reserve_growth_blocks(
     size_t count,
-    const void* placement_hint,
+    SlabPlacement* placement,
     const Slice<Block>& recyclable,
     std::vector<size_t>* recycled_positions) {
-  std::vector<Block> blocks = allocate(count, placement_hint);
+  std::vector<Block> blocks = allocate(count, placement);
   if (blocks.size() == count) {
     return blocks;
   }
@@ -324,7 +324,7 @@ std::vector<Block> BlockManagerImpl::reserve_growth_blocks(
     }
   }
   const size_t remaining = count - blocks.size();
-  std::vector<Block> allocated = allocate(remaining, placement_hint);
+  std::vector<Block> allocated = allocate(remaining, placement);
   if (allocated.size() != remaining) {
     Block::release(std::move(allocated));
     Block::release(std::move(blocks));

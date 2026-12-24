@@ -19,7 +19,7 @@ limitations under the License.
 #include <cstdint>
 
 #include "core/kv_cache/block/block.h"
-#include "core/kv_cache/layout/sequence_cache_view.h"
+#include "core/kv_cache/layout/cache_partition.h"
 
 namespace xllm {
 

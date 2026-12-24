@@ -26,6 +26,7 @@ limitations under the License.
 #include "core/common/types.h"
 #include "core/kv_cache/block/block.h"
 #include "core/kv_cache/block/cache_partition_binding.h"
+#include "core/kv_cache/layout/sequence_cache_view.h"
 #include "core/kv_cache/transfer/pd_cache_transfer.h"
 #include "core/util/slice.h"
 
@@ -50,6 +51,11 @@ class KVCacheState {
   size_t kv_cache_tokens_num() const { return kv_cache_tokens_num_; }
   void set_kv_cache_tokens_num(size_t num);
   void incr_kv_cache_tokens_num(size_t num);
+
+  const SlabPlacement& slab_placement() const { return slab_placement_; }
+  void set_slab_placement(const SlabPlacement& placement) {
+    slab_placement_ = placement;
+  }
 
   // Register layout identity before mounting resources. A legacy binding is
   // optional and exists only for worker/export callers still using BlockType.
@@ -222,6 +228,8 @@ class KVCacheState {
   std::shared_ptr<const CacheTableLayout> cache_tables_;
   std::map<BlockType, CachePartitionId> legacy_bindings_;
   std::map<CachePartitionId, CacheRetention> retentions_;
+
+  SlabPlacement slab_placement_;
 
   // Sorted identities keep allocation/release traversal deterministic.
   std::map<CachePartitionId, std::vector<Block>> composite_blocks_;

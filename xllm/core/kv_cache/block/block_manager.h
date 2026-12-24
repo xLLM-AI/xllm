@@ -126,29 +126,17 @@ class BlockManager {
     }
   }
 
-  // Shared slabs use placement_hint only as an opaque request identity.
+  // Shared slabs update the caller's placement only on success. No allocator
+  // retains the hint or needs it when releasing a block.
   virtual std::vector<Block> allocate(size_t num_blocks,
-                                      const void* placement_hint = nullptr) = 0;
+                                      SlabPlacement* placement = nullptr) = 0;
 
   // Pin a published page beyond the contiguous Host restore point.
   virtual Block acquire_cached(const XXH3Key&) { return {}; }
 
-  // Returns the shared-prefix vector for the caller's Sequence. The vector's
-  // shape is leaf-defined:
-  //   - KV / C4 / C128 return a solid prefix `[valid, valid, ..., valid]`;
-  //     length in blocks × block_size() is the matched-token count.
-  //   - SWA returns a gap-tolerant `[opt_valid, ..., valid_last]` where the
-  //     length equals last-hit-index + 1 in base blocks (attention only reads
-  //     the last swa_blocks_per_seq base blocks; the composite enforces the
-  //     tail-continuity check).
-  //   - LINEAR (constraint leaf) returns `[inv, inv, ..., deepest_valid]` at
-  //     chunk-stride granularity; the deepest slot is the class-A checkpoint
-  //     restore source, and length in chunks × block_size() is the recoverable
-  //     prefix length. The composite pulls that block out and never mounts
-  //     LINEAR blocks into the sequence's live LINEAR vector.
-  //
-  // Matched-token count is `returned.size() * block_size()`; callers derive
-  // it directly, so no separate out-param is needed.
+  // Prefix positions are in units of block_size(). History is contiguous,
+  // while windows and recurrent checkpoints can leave holes. The composite
+  // reconciles these positions across partitions before mounting any blocks.
   virtual std::vector<Block> allocate_shared(
       const Slice<int32_t>& token_ids,
       const Slice<Block>& existed_shared_blocks = {},
@@ -215,7 +203,7 @@ class BlockManager {
   // just the writable output until the composite commits every partition.
   virtual std::optional<CacheGrowthReservation> reserve_recurrent_slot(
       const Slice<Block>& /*recyclable*/,
-      const void* /*placement_hint*/) {
+      SlabPlacement* /*placement*/ = nullptr) {
     return std::nullopt;
   }
   virtual bool has_checkpoint(
@@ -228,9 +216,7 @@ class BlockManager {
       const std::shared_ptr<PrefixCacheProducer>& /*producer*/) {}
 
   // Store can read a shorter prefix when some cached pages are pinned.
-  virtual std::vector<Block> allocate_prefetch_blocks(
-      size_t max_blocks,
-      const void* placement_hint = nullptr);
+  virtual std::vector<Block> allocate_prefetch_blocks(size_t max_blocks);
 
   // Post-construction init hook: only the virtual memory leaf needs it (KV
   // tensors must be created on the worker before VMM physical pages can be

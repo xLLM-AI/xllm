@@ -40,10 +40,9 @@ class StaticKVBlockPool final {
 
   ~StaticKVBlockPool();
 
-  // The optional non-owning request identity affects placement only.
   std::vector<int32_t> allocate(size_t num_blocks,
                                 BlockType type,
-                                const void* placement_hint = nullptr);
+                                SlabPlacement* placement = nullptr);
   void release(int32_t block_id, BlockType type);
   void mark_active(int32_t block_id, BlockType type);
   void mark_inactive(int32_t block_id, BlockType type);
@@ -84,12 +83,10 @@ class StaticKVBlockPool final {
   int32_t full_read_padding_page() const;
 
  private:
-  friend class StaticKVBlockPoolTestPeer;
-
   size_t block_type_index(BlockType type) const;
   std::vector<int32_t> allocate_slab_blocks(size_t num_blocks,
                                             BlockType type,
-                                            const void* placement_hint);
+                                            SlabPlacement* placement);
   void append_rows(int32_t block_id,
                    BlockType type,
                    std::vector<int32_t>* rows,
@@ -118,7 +115,6 @@ class StaticKVBlockPool final {
   // Full logical ID allocation epochs survive physical row and type reuse.
   std::vector<uint64_t> full_block_lease_epochs_;
   std::vector<uint64_t> linear_state_lease_epochs_;
-  std::array<std::vector<const void*>, 2> placement_hints_;
 };
 
 }  // namespace xllm

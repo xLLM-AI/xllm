@@ -33,10 +33,10 @@ LinearStateBlockManager::LinearStateBlockManager(BlockManager::Options options)
 
 std::optional<CacheGrowthReservation>
 LinearStateBlockManager::reserve_recurrent_slot(const Slice<Block>& recyclable,
-                                                const void* placement_hint) {
+                                                SlabPlacement* placement) {
   std::vector<size_t> recycled_positions;
   auto blocks = reserve_growth_blocks(
-      /*count=*/1, placement_hint, recyclable, &recycled_positions);
+      /*count=*/1, placement, recyclable, &recycled_positions);
   if (blocks.empty()) {
     return std::nullopt;
   }

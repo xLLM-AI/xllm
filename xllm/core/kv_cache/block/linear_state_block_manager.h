@@ -33,7 +33,7 @@ class LinearStateBlockManager final : public BlockManagerImpl {
 
   std::optional<CacheGrowthReservation> reserve_recurrent_slot(
       const Slice<Block>& recyclable,
-      const void* placement_hint) override;
+      SlabPlacement* placement = nullptr) override;
   bool has_checkpoint(
       const XXH3Key& hash,
       const std::shared_ptr<PrefixCacheProducer>& consumer) const override;

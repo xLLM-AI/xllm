@@ -18,16 +18,7 @@ limitations under the License.
 #include <cstddef>
 #include <optional>
 
-#include "core/kv_cache/layout/cache_partition.h"
-
 namespace xllm {
-
-enum class CacheRetention {
-  HISTORY,
-  WINDOW,
-  RECURRENT,
-  SEQUENCE,
-};
 
 // An ownership-free snapshot of one partition on a sequence. Logical positions
 // include SWA holes and sparse recurrent checkpoints; resident_blocks counts

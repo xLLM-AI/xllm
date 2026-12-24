@@ -25,9 +25,9 @@ ConcurrentBlockManagerImpl::ConcurrentBlockManagerImpl(
 
 std::vector<Block> ConcurrentBlockManagerImpl::allocate(
     size_t num_blocks,
-    const void* placement_hint) {
+    SlabPlacement* placement) {
   std::lock_guard<std::recursive_mutex> lock(mutex_);
-  std::vector<Block> blocks = inner_->allocate(num_blocks, placement_hint);
+  std::vector<Block> blocks = inner_->allocate(num_blocks, placement);
   // Route Block dtor -> free through this wrapper so the wrapper's lock covers
   // the free path. inner_ remains the physical owner; free(id) re-acquires the
   // wrapper lock and forwards.
@@ -113,9 +113,9 @@ ConcurrentBlockManagerImpl::reserve_window_blocks(size_t count,
 std::optional<CacheGrowthReservation>
 ConcurrentBlockManagerImpl::reserve_recurrent_slot(
     const Slice<Block>& recyclable,
-    const void* placement_hint) {
+    SlabPlacement* placement) {
   std::lock_guard<std::recursive_mutex> lock(mutex_);
-  auto reservation = inner_->reserve_recurrent_slot(recyclable, placement_hint);
+  auto reservation = inner_->reserve_recurrent_slot(recyclable, placement);
   if (reservation) {
     reservation->set_block_manager(this);
   }
@@ -137,10 +137,9 @@ void ConcurrentBlockManagerImpl::cache_checkpoint(
 }
 
 std::vector<Block> ConcurrentBlockManagerImpl::allocate_prefetch_blocks(
-    size_t max_blocks,
-    const void* placement_hint) {
+    size_t max_blocks) {
   std::lock_guard<std::recursive_mutex> lock(mutex_);
-  auto blocks = inner_->allocate_prefetch_blocks(max_blocks, placement_hint);
+  auto blocks = inner_->allocate_prefetch_blocks(max_blocks);
   for (Block& block : blocks) {
     block.set_manager(this);
   }
