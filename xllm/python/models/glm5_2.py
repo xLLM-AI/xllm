@@ -121,12 +121,10 @@ class Glm52Config:
     rope_beta_slow: int = 1
     rope_mscale: float = 1.0
     rope_mscale_all_dim: float = 1.0
-    tie_word_embeddings: bool = False
     q_lora_rank: int = 2048
     kv_lora_rank: int = 512
     qk_nope_head_dim: int = 192
     qk_rope_head_dim: int = 64
-    qk_head_dim: int = 256
     v_head_dim: int = 256
     index_n_heads: int = 32
     index_head_dim: int = 128
@@ -139,7 +137,6 @@ class Glm52Config:
     n_group: int = 1
     topk_group: int = 1
     routed_scaling_factor: float = 2.5
-    topk_method: str = "noaux_tc"
     norm_topk_prob: bool = True
     moe_intermediate_size: int = 2048
     tp_size: int = 1
@@ -162,7 +159,6 @@ class Glm52Config:
     index_topk_pattern: str | list[str] | None = None
     indexer_rope_interleave: bool = True
     enable_dsa_multi_stream: bool = False
-    num_nextn_predict_layers: int = 0
     index_share_for_mtp_iteration: bool = False
     enable_mlapo: bool = True
     enable_attn_dp_weight_sharding: bool = False
@@ -227,7 +223,6 @@ class Glm52Config:
             rope_beta_slow=int(rpick_nz("beta_slow", default=1)),
             rope_mscale=float(rpick_nz("mscale", default=1.0)),
             rope_mscale_all_dim=float(rpick_nz("mscale_all_dim", default=1.0)),
-            tie_word_embeddings=bool(pick_config_value(d, "tie_word_embeddings", default=False)),
             q_lora_rank=int(pick_config_value(d, "q_lora_rank", default=2048)),
             kv_lora_rank=int(pick_config_value(d, "kv_lora_rank", default=512)),
             index_n_heads=int(pick_config_value(d, "index_n_heads", default=32)),
@@ -235,7 +230,6 @@ class Glm52Config:
             index_topk=int(pick_config_value(d, "index_topk", default=2048)),
             qk_nope_head_dim=int(pick_config_value(d, "qk_nope_head_dim", default=192)),
             qk_rope_head_dim=int(pick_config_value(d, "qk_rope_head_dim", default=64)),
-            qk_head_dim=int(pick_config_value(d, "qk_head_dim", default=256)),
             v_head_dim=int(pick_config_value(d, "v_head_dim", default=256)),
             first_k_dense_replace=int(pick_config_value(d, "first_k_dense_replace", default=3)),
             moe_layer_freq=int(pick_config_value(d, "moe_layer_freq", default=1)),
@@ -247,7 +241,6 @@ class Glm52Config:
             n_group=int(pick_config_value(d, "n_group", default=1)),
             topk_group=int(pick_config_value(d, "topk_group", default=1)),
             routed_scaling_factor=float(pick_config_value(d, "routed_scaling_factor", default=2.5)),
-            topk_method=str(pick_config_value(d, "topk_method", default="noaux_tc")),
             norm_topk_prob=bool(pick_config_value(d, "norm_topk_prob", default=True)),
             moe_intermediate_size=int(pick_config_value(d, "moe_intermediate_size", default=2048)),
             tp_size=tp_size,
@@ -270,7 +263,6 @@ class Glm52Config:
             index_topk_pattern=d.get("index_topk_pattern"),
             indexer_rope_interleave=bool(pick_config_value(d, "indexer_rope_interleave", default=True)),
             enable_dsa_multi_stream=bool(d.get("enable_dsa_multi_stream", False)),
-            num_nextn_predict_layers=int(pick_config_value(d, "num_nextn_predict_layers", default=0)),
             index_share_for_mtp_iteration=bool(pick_config_value(d, "index_share_for_mtp_iteration", default=False)),
             enable_mlapo=bool(pick_config_value(d, "enable_mlapo", default=True)),
             enable_attn_dp_weight_sharding=bool(pick_config_value(d, "enable_attn_dp_weight_sharding", default=False)),

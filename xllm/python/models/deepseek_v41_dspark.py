@@ -18,7 +18,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from functools import cached_property, partialmethod
-from typing import Any, Sequence
+from typing import Any, Sequence, cast
 
 import torch
 import torch.nn.functional as F
@@ -180,8 +180,9 @@ class DeepseekV41DSparkForCausalLM(DeepseekV41ForCausalLM, DSparkForCausalLMBase
     def rotate_context_projection(self, target: PyModelBase) -> None:
         """The embedded mtp.0.main_proj already consumes the checkpoint's target residuals."""
 
-    def compute_logits(self, hidden: torch.Tensor, selected_idxes: torch.Tensor | None) -> torch.Tensor:
-        return super().compute_logits(self.model.norm(hidden), selected_idxes)
+    def logits_processor(self, hidden: torch.Tensor) -> torch.Tensor:
+        model = cast("DeepseekV41DSparkModel", self.model)
+        return super().logits_processor(model.norm(hidden))
 
     def write_context_kv(
         self,

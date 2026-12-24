@@ -21,7 +21,7 @@ namespace xllm {
 
 bool VLMWorkerImpl::init_model(ModelContext& context) {
   context.set_encoder_embedding_mode(false);
-  return init_decoder(context, create_decoder_model);
+  return init_decoder(context, create_decoder_model(context));
 }
 
 bool VLMWorkerImpl::virtual_memory_sleep(MasterStatus master_status) {
