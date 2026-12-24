@@ -31,14 +31,11 @@ limitations under the License.
 
 namespace xllm {
 
-class VAEImageProcessorImpl : public torch::nn::Module {
+class VAEImageProcessorImpl final : public torch::nn::Module {
  public:
   explicit VAEImageProcessorImpl(const ModelContext& context,
                                  bool do_resize = true,
                                  bool do_normalize = true,
-                                 bool do_binarize = false,
-                                 bool do_convert_rgb = false,
-                                 bool do_convert_grayscale = false,
                                  int64_t latent_channels = 4) {
     const auto& model_args = context.get_model_args();
     options_ = context.get_tensor_options();
@@ -46,9 +43,6 @@ class VAEImageProcessorImpl : public torch::nn::Module {
     latent_channels_ = latent_channels;
     do_resize_ = do_resize;
     do_normalize_ = do_normalize;
-    do_binarize_ = do_binarize;
-    do_convert_rgb_ = do_convert_rgb;
-    do_convert_grayscale_ = do_convert_grayscale;
   }
 
   std::pair<int64_t, int64_t> adjust_dimensions(int64_t height,
@@ -98,9 +92,6 @@ class VAEImageProcessorImpl : public torch::nn::Module {
     }
     if (do_normalize_) {
       processed = normalize(processed);
-    }
-    if (do_binarize_) {
-      processed = (processed >= 0.5f).to(torch::kFloat32);
     }
     processed = processed.to(options_);
     return processed;
@@ -222,9 +213,6 @@ class VAEImageProcessorImpl : public torch::nn::Module {
   int64_t latent_channels_ = 4;
   bool do_resize_ = true;
   bool do_normalize_ = true;
-  bool do_binarize_ = false;
-  bool do_convert_rgb_ = false;
-  bool do_convert_grayscale_ = false;
   torch::TensorOptions options_;
 };
 TORCH_MODULE(VAEImageProcessor);

@@ -147,7 +147,7 @@ TEST_F(RmsNormDcuTest, MatchesReference) {
   }
 }
 
-TEST_F(RmsNormDcuTest, FluxQKTransposedInputMatchesReference) {
+TEST_F(RmsNormDcuTest, TransposedQKInputMatchesReference) {
   torch::ScalarType dtype = torch::kBFloat16;
   torch::TensorOptions opts = Opts(dtype, device_);
 
@@ -182,7 +182,7 @@ TEST_F(RmsNormDcuTest, FluxQKTransposedInputMatchesReference) {
         (output.cpu().to(torch::kFloat32) - expected.to(torch::kFloat32)).abs();
 
     EXPECT_TRUE(torch::allclose(output.cpu(), expected, 1e-2, 1e-2))
-        << "Flux q/k transposed input mismatch, chunk_idx=" << chunk_idx
+        << "Transposed Q/K input mismatch, chunk_idx=" << chunk_idx
         << ", max_abs_diff=" << diff.max().item<float>()
         << ", mean_abs_diff=" << diff.mean().item<float>();
   }
