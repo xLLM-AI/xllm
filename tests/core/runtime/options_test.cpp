@@ -36,6 +36,18 @@ class RuntimeOptionsTest : public ::testing::Test {
   const ModelConfig previous_model_ = ModelConfig::get_instance();
 };
 
+TEST_F(RuntimeOptionsTest, BlockDiffusionRequiresPythonWhenEnabled) {
+  Options options;
+  options.model_impl(/*value=*/"native").num_speculative_tokens(/*value=*/5);
+  for (const char* algorithm : {"DSpark", "DFlash", "DFlash2"}) {
+    options.speculative_algorithm(algorithm);
+    EXPECT_DEATH(options.validate_startup(), "requires --model_impl=python");
+    EXPECT_DEATH(options.validate(/*model_type=*/"deepseek_v41"),
+                 "requires --model_impl=python");
+  }
+  options.model_impl(/*value=*/"py").validate_startup();
+}
+
 TEST_F(RuntimeOptionsTest, EnabledShardingChecksIndependentPythonSnapshots) {
   const ParallelArgs parallel_args(/*rank=*/0,
                                    /*world_size=*/1,

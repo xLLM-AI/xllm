@@ -15,6 +15,7 @@ limitations under the License.
 
 #pragma once
 
+#include <string>
 #include <utility>
 
 #include "runtime/dflash_worker_impl.h"
@@ -25,20 +26,25 @@ class DSparkWorkerImpl final : public DFlashWorkerImpl {
  public:
   using DFlashWorkerImpl::DFlashWorkerImpl;
 
- protected:
+ private:
+  void init_draft_state() override;
+
   std::optional<ForwardOutput> run_draft_and_verify(
       const ForwardInput& input) override;
 
   std::pair<torch::Tensor, torch::Tensor> run_decode_draft(
       ForwardInput& input,
       ForwardInput& validate_input,
-      ForwardInput& draft_forward_input) override;
+      ForwardInput& draft_forward_input);
 
- private:
   bool commit_verified_slots(const ForwardInput& input,
                              const ForwardInput& verify_input,
                              ForwardOutput& target_output,
                              torch::Tensor& accepted_tokens);
+
+  bool use_greedy_target_ = false;
+  bool reuse_verify_slots_ = false;
+  bool use_markov_sampler_ = false;
 };
 
 }  // namespace xllm

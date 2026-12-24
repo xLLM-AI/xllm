@@ -19,10 +19,8 @@ limitations under the License.
 
 #include <cstdint>
 #include <memory>
-#include <optional>
 #include <vector>
 
-#include "common/macros.h"
 #include "core/kv_cache/storage/kv_cache.h"
 #include "framework/model/causal_lm.h"
 #include "framework/model/model_output.h"
@@ -54,12 +52,11 @@ class ExecutorImpl {
                           std::vector<KVCache>& kv_caches,
                           ModelParams& params) = 0;
 
-  virtual std::optional<bool> write_context_kv(
-      const torch::Tensor& target_hidden,
-      const torch::Tensor& positions,
-      const torch::Tensor& slots,
-      std::vector<KVCache>& kv_caches,
-      const ModelParams& params);
+  virtual void write_context_kv(const torch::Tensor& target_hidden,
+                                const torch::Tensor& positions,
+                                const torch::Tensor& slots,
+                                const std::vector<KVCache>& kv_caches,
+                                const ModelParams& params);
 
   virtual void prepare_graph_input(const torch::Tensor& /*tokens*/,
                                    const torch::Tensor& /*positions*/,

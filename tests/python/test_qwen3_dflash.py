@@ -182,7 +182,8 @@ def test_context_projection_writes_each_layer_cache(monkeypatch: pytest.MonkeyPa
     synchronizer = Mock(record_event=Mock(side_effect=_record_event))
     hidden = torch.tensor([[2.0, 2.0], [2.0, -2.0]])
     positions, slots = torch.tensor([1, 2]), torch.tensor([3, 1], dtype=torch.int32)
-    projected = model.write_context_kv(hidden, positions, slots, [LayerCache(*cache) for cache in caches], synchronizer)
+    layer_caches = [LayerCache(*cache) for cache in caches]
+    projected = model.write_context_kv(hidden, positions, slots, layer_caches, synchronizer)
 
     expected_hidden = hidden / (4.0 + config.rms_norm_eps) ** 0.5
     torch.testing.assert_close(projected, expected_hidden)
@@ -197,6 +198,12 @@ def test_context_projection_writes_each_layer_cache(monkeypatch: pytest.MonkeyPa
         torch.testing.assert_close(key_cache, expected_keys)
         torch.testing.assert_close(value_cache, expected_values)
     assert trace == [("cache", 0), ("event", 0), ("cache", 1), ("event", 1)]
+
+    trace.clear()
+    synchronizer = Mock()
+    synchronizer.record_event.return_value = False
+    assert model.write_context_kv(hidden, positions, slots, layer_caches, synchronizer) is None
+    assert trace == [("cache", 0)]
 
 
 def test_checkpoint_weight_names_load_into_fused_modules(

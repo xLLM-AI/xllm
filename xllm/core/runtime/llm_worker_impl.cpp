@@ -93,11 +93,11 @@ void LLMWorkerImpl::prepare_decode_graph_tasks(
 }
 #endif
 
-bool LLMWorkerImpl::write_context_kv(const torch::Tensor& target_hidden,
+void LLMWorkerImpl::write_context_kv(const torch::Tensor& target_hidden,
                                      const torch::Tensor& positions,
                                      const torch::Tensor& slots,
                                      const ModelParams& params) {
-  return model_executor_->write_context_kv(
+  model_executor_->write_context_kv(
       target_hidden, positions, slots, kv_caches_, params);
 }
 

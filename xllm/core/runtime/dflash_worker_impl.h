@@ -18,8 +18,6 @@ limitations under the License.
 #include <cstdint>
 #include <optional>
 #include <string>
-#include <utility>
-#include <vector>
 
 #include "core/framework/speculative/embedding_cache.h"
 #include "core/kv_cache/transfer/kv_transfer.h"
@@ -42,6 +40,8 @@ class DFlashWorkerImpl : public DraftModelSpecWorkerImpl {
                   MasterStatus master_status) override;
 
  protected:
+  virtual void init_draft_state();
+
   std::optional<ForwardOutput> step_prefill(const ForwardInput& input) override;
 
   std::optional<ForwardOutput> step_decode(const ForwardInput& input) override;
@@ -50,11 +50,6 @@ class DFlashWorkerImpl : public DraftModelSpecWorkerImpl {
 
   virtual std::optional<ForwardOutput> run_draft_and_verify(
       const ForwardInput& input);
-
-  virtual std::pair<torch::Tensor, torch::Tensor> run_decode_draft(
-      ForwardInput& input,
-      ForwardInput& validate_input,
-      ForwardInput& draft_forward_input);
 
   ForwardOutput run_target_forward(const torch::Tensor& draft_token_ids,
                                    ForwardInput& validate_input,

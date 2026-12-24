@@ -307,10 +307,6 @@ class DeepseekV4DecoderLayerTest : public ::testing::Test {
     dsa->input_positions = torch::tensor(input_positions, int_options);
     dsa->actual_seq_lengths_query = dsa->q_cu_seq_lens;
     dsa->actual_seq_lengths_kv = dsa->kv_seq_lens;
-    dsa->swa_history_lens = torch::zeros({batch_size}, int_options);
-    dsa->swa_context_lens = torch::arange(1, total_tokens + 1, int_options);
-    dsa->swa_max_history_len = 0;
-    dsa->swa_max_context_len = total_tokens;
     const int64_t block_count = 1;
     torch::Tensor table = make_paged_table(batch_size, block_count, device_);
     torch::Tensor slots = make_slots(start_pos, q_lens, block_count, device_);

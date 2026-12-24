@@ -66,6 +66,10 @@ class SpeculativeConfig final {
   // Drafts that generate a block of speculative tokens in one forward.
   static bool is_block_diffusion_algorithm(std::string_view algorithm);
 
+  static void validate_model_impl(int32_t num_speculative_tokens,
+                                  std::string_view algorithm,
+                                  std::string_view model_impl);
+
   static int32_t num_decode_tokens_per_req(int32_t num_speculative_tokens,
                                            std::string_view algorithm = {},
                                            bool is_draft_engine = false);

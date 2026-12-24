@@ -28,7 +28,7 @@ class LLMWorkerImpl : public DecoderWorkerImpl {
 
   bool init_model(ModelContext& context) override;
 
-  bool write_context_kv(const torch::Tensor& target_hidden,
+  void write_context_kv(const torch::Tensor& target_hidden,
                         const torch::Tensor& positions,
                         const torch::Tensor& slots,
                         const ModelParams& params);

@@ -55,7 +55,6 @@ limitations under the License.
 #include "core/util/scope_guard.h"
 #include "core/util/tensor_helper.h"
 #include "models/llm/deepseek_v4.h"
-#include "models/llm/dspark_weight_source.h"
 #include "models/model_registry.h"
 #include "tests/npu_test_environment.h"
 
@@ -88,39 +87,6 @@ class AclGraphExecutorTestEnvironment : public ::testing::Environment {
     ::testing::AddGlobalTestEnvironment(new AclGraphExecutorTestEnvironment);
 
 namespace xllm {
-
-TEST(DeepseekV4MetadataInputTest, KeepsOnlyDraftRegisteredBlockTables) {
-  ModelParams target_input_params;
-  target_input_params.multi_block_tables = {
-      torch::tensor({{10}}, torch::kInt32),
-      torch::tensor({{20}}, torch::kInt32),
-      torch::tensor({{30}}, torch::kInt32)};
-
-  ModelParams draft_input_params = target_input_params.clone();
-  deepseek_v4_clamp_multi_block_tables(draft_input_params,
-                                       /*registered_group_count=*/1);
-
-  ASSERT_EQ(target_input_params.multi_block_tables.size(), 3);
-  ASSERT_EQ(draft_input_params.multi_block_tables.size(), 1);
-  EXPECT_TRUE(torch::equal(draft_input_params.multi_block_tables.front(),
-                           target_input_params.multi_block_tables.front()));
-}
-
-TEST(DeepseekV4MetadataInputTest, PreservesMatchingTargetBlockTables) {
-  ModelParams input_params_owner;
-  ModelParams& input_params = input_params_owner;
-  input_params.multi_block_tables = {torch::tensor({{10}}, torch::kInt32),
-                                     torch::tensor({{20}}, torch::kInt32),
-                                     torch::tensor({{30}}, torch::kInt32)};
-
-  deepseek_v4_clamp_multi_block_tables(input_params,
-                                       /*registered_group_count=*/3);
-
-  ASSERT_EQ(input_params.multi_block_tables.size(), 3);
-  EXPECT_EQ(input_params.multi_block_tables[0].item<int32_t>(), 10);
-  EXPECT_EQ(input_params.multi_block_tables[1].item<int32_t>(), 20);
-  EXPECT_EQ(input_params.multi_block_tables[2].item<int32_t>(), 30);
-}
 
 TEST(Qwen35FiaRoutingTest, UsesExactModelTypeWhitelist) {
   const std::vector<std::string> supported_model_types = {
@@ -542,11 +508,12 @@ TEST(DeepseekV4ModelTest, ReturnsPreHcHiddenStatesForMtp) {
       torch::zeros({1}, torch::dtype(torch::kInt).device(device));
   const torch::Tensor positions =
       torch::zeros({1}, torch::dtype(torch::kInt).device(device));
-  ModelParams input_params_owner;
-  ModelParams& input_params = input_params_owner;
+  ModelParams input_params;
   input_params.meta.num_sequences = 1;
   input_params.embedding.input_embedding = pre_hc_hidden;
   input_params.attn_metadata = std::make_shared<layer::AttentionMetadata>();
+  input_params.attn_metadata->dsa_metadata =
+      std::make_shared<layer::DSAMetadata>();
   std::vector<KVCache> kv_caches;
 
   const ModelOutput output =
@@ -1157,23 +1124,6 @@ TEST(DSparkWorkerInputTest, ScalesPaddedAndRawDpTokenCountsTogether) {
             (std::vector<int32_t>{10, 0, 20}));
   EXPECT_EQ(params.parallel.raw_dp_global_token_nums,
             (std::vector<int32_t>{5, 0, 15}));
-}
-
-TEST(DSparkWorkerWeightsTest, DedicatedVocabularyOverridesFallbackInAnyOrder) {
-  using Source = dspark_detail::VocabularyWeightSource;
-  dspark_detail::VocabularyWeightSelector fallback_first;
-  EXPECT_TRUE(fallback_first.should_load(Source::TARGET_FALLBACK));
-  fallback_first.mark_loaded(Source::TARGET_FALLBACK);
-  EXPECT_TRUE(fallback_first.should_load(Source::DEDICATED));
-  fallback_first.mark_loaded(Source::DEDICATED);
-  EXPECT_FALSE(fallback_first.should_load(Source::DEDICATED));
-  EXPECT_FALSE(fallback_first.should_load(Source::TARGET_FALLBACK));
-
-  dspark_detail::VocabularyWeightSelector dedicated_first;
-  EXPECT_TRUE(dedicated_first.should_load(Source::DEDICATED));
-  dedicated_first.mark_loaded(Source::DEDICATED);
-  EXPECT_FALSE(dedicated_first.should_load(Source::TARGET_FALLBACK));
-  EXPECT_FALSE(dedicated_first.should_load(Source::DEDICATED));
 }
 
 TEST(AclGraphPersistentParamTest, SpecVerifyGraphUpdateSupportsRuntimeBatch) {

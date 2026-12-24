@@ -188,7 +188,7 @@ torch::Tensor DeepseekV4IndexerImpl::select_qli(
   auto kv_source = cp_enabled ? x_kv : x;
   const auto& query_cu_seq_lens = attn_metadata.actual_seq_lengths_query;
   const auto& compress_cu_seq_lens =
-      cp_enabled ? attn_metadata.v4_cp_context->global_q_cu_seq_lens
+      cp_enabled ? attn_metadata.v4_cp_context->global_q_cu_seq_lens_
                  : query_cu_seq_lens;
   auto compressed_sin = attn_metadata.c4_sin;
   auto compressed_cos = attn_metadata.c4_cos;

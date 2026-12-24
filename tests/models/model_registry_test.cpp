@@ -235,29 +235,6 @@ TEST(ModelRegistryTest, PythonWanResolvesAliasAndTransformerDtype) {
   EXPECT_EQ(args.dtype(), "float16");
 }
 
-TEST(ModelRegistryTest, DeepseekV4DSparkUsesTorchBackend) {
-  std::string effective_backend;
-  std::string resolved_name;
-  std::string error_message;
-
-  EXPECT_TRUE(resolve_model_registration("deepseek_v4_dspark",
-                                         "AUTO",
-                                         &effective_backend,
-                                         &resolved_name,
-                                         &error_message));
-  EXPECT_EQ(effective_backend, "TORCH");
-  EXPECT_EQ(resolved_name, "deepseek_v4_dspark");
-  EXPECT_TRUE(error_message.empty());
-
-  EXPECT_TRUE(resolve_model_registration("deepseek_v4_dspark",
-                                         "TORCH",
-                                         &effective_backend,
-                                         &resolved_name,
-                                         &error_message));
-  EXPECT_EQ(effective_backend, "TORCH");
-  EXPECT_EQ(resolved_name, "deepseek_v4_dspark");
-}
-
 TEST(ModelRegistryTest, ExtensionModelUsesTorchRouting) {
   std::string effective_backend;
   std::string resolved_name;

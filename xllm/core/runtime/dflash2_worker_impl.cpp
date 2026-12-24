@@ -23,36 +23,29 @@ limitations under the License.
 #include <utility>
 
 #include "common/metrics.h"
-#include "core/framework/model/causal_lm.h"
 #include "core/framework/sampling/logits_processor.h"
 #include "core/framework/sampling/sampler.h"
 #include "core/framework/sampling/sampling_params.h"
 #include "core/framework/speculative/rejection_sampler.h"
 #include "core/util/tensor_helper.h"
+#include "models/llm/py_causal_lm.h"
 #include "runtime/forward_params.h"
 #include "runtime/llm_worker_impl.h"
 #include "util/timer.h"
 
 namespace xllm {
 
-bool DFlash2WorkerImpl::init_model(const std::string& model_weights_path,
-                                   int32_t random_seed,
-                                   MasterStatus master_status) {
-  const bool result = DFlashWorkerImpl::init_model(
-      model_weights_path, random_seed, master_status);
-  if (result && draft_impl_->get_status() == WorkerImpl::Status::LOADED) {
-    CHECK(!target_is_hybrid_recurrent_ || impl_->options().enable_graph())
-        << "DFlash2 requires ACL Graph to preserve hybrid recurrent target "
-           "checkpoints.";
-    if (options_.enable_probabilistic_draft()) {
-      const ModelArgs& draft_args = draft_impl_->context_.get_model_args();
-      const ModelArgs& target_args = impl_->context_.get_model_args();
-      CHECK_EQ(draft_args.draft_vocab_size(), target_args.vocab_size())
-          << "DFlash2 probabilistic drafts require draft and target vocabulary "
-             "sizes to match.";
-    }
+void DFlash2WorkerImpl::init_draft_state() {
+  CHECK(!target_is_hybrid_recurrent_ || impl_->options().enable_graph())
+      << "DFlash2 requires ACL Graph to preserve hybrid recurrent target "
+         "checkpoints.";
+  if (options_.enable_probabilistic_draft()) {
+    const ModelArgs& draft_args = draft_impl_->context_.get_model_args();
+    const ModelArgs& target_args = impl_->context_.get_model_args();
+    CHECK_EQ(draft_args.draft_vocab_size(), target_args.vocab_size())
+        << "DFlash2 probabilistic drafts require draft and target vocabulary "
+           "sizes to match.";
   }
-  return result;
 }
 
 std::optional<ForwardOutput> DFlash2WorkerImpl::run_draft_and_verify(
@@ -67,6 +60,7 @@ std::optional<ForwardOutput> DFlash2WorkerImpl::run_draft_and_verify(
   torch::Tensor candidate_ids;
   {
     Timer draft_timer;
+    auto& draft = dynamic_cast<PyCausalLM&>(*draft_impl_->get_causal_lm());
     auto query_input = make_draft_query_input(input);
     query_input.skip_sampling_for_logits_only = true;
     prepare_query_inputs(query_input);
@@ -112,12 +106,12 @@ std::optional<ForwardOutput> DFlash2WorkerImpl::run_draft_and_verify(
          num_speculative_tokens,
          draft_output.selected_hidden.size(/*dim=*/-1)});
 
-    auto candidates = draft_impl_->get_causal_lm()->dflash2_candidates(
-        hidden_states, unary_logits, anchors);
-    const auto shape = candidates.candidate_ids.sizes();
+    auto [ids, edge_logits] =
+        draft.dflash2_candidates(hidden_states, unary_logits, anchors);
+    const auto shape = ids.sizes();
     const int64_t draft_width = shape[1];
     const int64_t top_k = shape[2];
-    auto edge_scores = candidates.edge_logits.to(/*dtype=*/torch::kFloat32);
+    auto edge_scores = edge_logits.to(/*dtype=*/torch::kFloat32);
     if (temperatures.defined()) {
       apply_temperatures(edge_scores, temperatures);
     }
@@ -128,8 +122,8 @@ std::optional<ForwardOutput> DFlash2WorkerImpl::run_draft_and_verify(
       }
     }
 
-    auto path_indices = torch::empty(shape.slice(/*N=*/0, /*M=*/2),
-                                     candidates.candidate_ids.options());
+    auto path_indices =
+        torch::empty(shape.slice(/*N=*/0, /*M=*/2), ids.options());
     torch::Tensor previous_indices;
     for (int64_t step = 0; step < draft_width; ++step) {
       const auto step_scores = edge_scores.select(/*dim=*/1, step);
@@ -153,12 +147,11 @@ std::optional<ForwardOutput> DFlash2WorkerImpl::run_draft_and_verify(
       }
     }
 
-    draft_token_ids =
-        index_select_2d(candidates.candidate_ids, /*dim=*/-1, path_indices);
+    draft_token_ids = index_select_2d(ids, /*dim=*/-1, path_indices);
     if (draft_logprobs.defined()) {
       draft_token_logprobs =
           index_select_2d(draft_logprobs, /*dim=*/-1, path_indices);
-      candidate_ids = std::move(candidates.candidate_ids);
+      candidate_ids = std::move(ids);
     }
     COUNTER_ADD(speculative_execution_latency_seconds_draft,
                 draft_timer.elapsed_seconds());

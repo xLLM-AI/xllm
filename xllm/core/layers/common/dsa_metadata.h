@@ -46,7 +46,7 @@ namespace layer {
 
 namespace v4_cp {
 // Forward-declared so this header stays independent of the npu_torch layer.
-struct DeepseekV4CpContext;
+class DeepseekV4CpContext;
 }  // namespace v4_cp
 
 struct DSACompressedAttentionMetadata {
@@ -136,8 +136,6 @@ struct DSAMetadata {
   torch::Tensor c4_metadata;
   torch::Tensor c128_metadata;
   torch::Tensor qli_metadata;
-  torch::Tensor ori_sparse_indices_;
-  torch::Tensor ori_topk_length_;
 
   // hadamard: Hadamard transform matrix
   torch::Tensor hadamard;
@@ -150,15 +148,6 @@ struct DSAMetadata {
   // Host-side batch metadata for MLU small operators.
   std::vector<int64_t> query_start_offsets;
   std::vector<int64_t> start_pos_vec;
-  // SWA window plan derived from start_pos_vec and model window_size.
-  // swa_start_pos_vec[i] is the absolute first token retained for sequence i.
-  std::vector<int64_t> swa_start_pos_vec;
-  // swa_history_lens: per-sequence persisted SWA history to read before q.
-  torch::Tensor swa_history_lens;
-  // swa_context_lens: per-query-token local context length from swa_start.
-  torch::Tensor swa_context_lens;
-  int64_t swa_max_history_len = 0;
-  int64_t swa_max_context_len = 0;
 
   // MLU-only canonical query sequence lengths consumed by DSA operators.
   // q_cu_seq_lens: (batch_size+1,) with leading 0.

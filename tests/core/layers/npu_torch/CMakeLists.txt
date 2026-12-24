@@ -33,6 +33,7 @@ cc_test(
   SRCS
     deepseek_v4_indexer_tests.cpp
   DEPS
+    :model_context
     :npu_torch_layers
     :state_dict
     :xllm_ops

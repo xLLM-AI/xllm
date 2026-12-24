@@ -23,11 +23,9 @@ class DFlash2WorkerImpl final : public DFlashWorkerImpl {
  public:
   using DFlashWorkerImpl::DFlashWorkerImpl;
 
-  bool init_model(const std::string& model_weights_path,
-                  int32_t random_seed,
-                  MasterStatus master_status) override;
-
  protected:
+  void init_draft_state() override;
+
   std::optional<ForwardOutput> run_draft_and_verify(
       const ForwardInput& input) override;
 };

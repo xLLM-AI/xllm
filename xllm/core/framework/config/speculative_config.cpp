@@ -24,6 +24,7 @@ limitations under the License.
 
 #include "core/framework/config/config_input.h"
 #include "core/framework/config/config_utils.h"
+#include "core/framework/config/model_config.h"
 
 DEFINE_string(draft_model, "", "draft hf model path to the model file.");
 
@@ -77,6 +78,15 @@ bool SpeculativeConfig::is_dflash_family(std::string_view algorithm) {
 bool SpeculativeConfig::is_block_diffusion_algorithm(
     std::string_view algorithm) {
   return is_dflash_family(algorithm) || is_dspark_algorithm(algorithm);
+}
+
+void SpeculativeConfig::validate_model_impl(int32_t num_speculative_tokens,
+                                            std::string_view algorithm,
+                                            std::string_view model_impl) {
+  if (num_speculative_tokens > 0 && is_block_diffusion_algorithm(algorithm)) {
+    CHECK(ModelConfig::is_python_model_impl(model_impl))
+        << algorithm << " requires --model_impl=python.";
+  }
 }
 
 int32_t SpeculativeConfig::num_decode_tokens_per_req(

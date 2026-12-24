@@ -18,30 +18,18 @@ limitations under the License.
 #include <glog/logging.h>
 
 #include <algorithm>
-#include <atomic>
-#include <bit>
-#include <cctype>
-#include <cmath>
 #include <cstdint>
 #include <memory>
 #include <optional>
-#include <tuple>
-#include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
-#include "core/framework/model/seq_lens.h"
 #include "core/framework/state_dict/utils.h"
 #include "core/layers/common/dsa_metadata.h"
-#include "core/layers/common/dsa_metadata_builder.h"
-#include "core/layers/common/linear.h"
 #include "core/layers/common/rms_norm.h"
 #include "core/layers/common/word_embedding.h"
 #include "core/layers/deepseek_v4_decoder_layer.h"
 #include "core/layers/npu_torch/deepseek_sparse_attention.h"
-#include "core/util/linalg.h"
-#include "layers/npu/deepseek_v4_rotary_embedding.h"
 #include "layers/npu_torch/deepseek_v4_cp_context.h"
 #include "models/llm/deepseek_v4.h"
 #include "models/llm/llm_model_base.h"
@@ -49,111 +37,18 @@ limitations under the License.
 
 namespace xllm {
 
-class DeepseekV4MultiTokenPredictorLayerImpl
-    : public MtpDecoderLayerImplBase<layer::DeepseekV4DecoderLayer> {
- public:
-  DeepseekV4MultiTokenPredictorLayerImpl(const ModelContext& context,
-                                         int32_t layer_index)
-      : MtpDecoderLayerImplBase<layer::DeepseekV4DecoderLayer>(context,
-                                                               layer_index) {}
-
-  torch::Tensor forward(torch::Tensor inputs_embeds,
-                        torch::Tensor previous_hidden_states,
-                        torch::Tensor positions,
-                        layer::AttentionMetadata& attn_metadata,
-                        KVCache& kv_cache,
-                        const ModelParams& input_params,
-                        torch::Tensor tokens,
-                        torch::Tensor* aux_hidden_states) {
-    ModelParams modified_input_params = input_params.clone();
-    modified_input_params.embedding.input_embedding = previous_hidden_states;
-    std::optional<torch::Tensor> residual;
-    return MtpDecoderLayerImplBase<layer::DeepseekV4DecoderLayer>::forward(
-        inputs_embeds,
-        residual,
-        positions,
-        attn_metadata,
-        kv_cache,
-        modified_input_params,
-        tokens,
-        aux_hidden_states);
-  }
-};
-TORCH_MODULE(DeepseekV4MultiTokenPredictorLayer);
-
 class DeepseekV4MtpModelImpl final : public torch::nn::Module {
+  using MtpLayer = MtpDecoderLayerImplBase<layer::DeepseekV4DecoderLayer>;
+
  public:
   explicit DeepseekV4MtpModelImpl(const ModelContext& context)
-      : model_args_(context.get_model_args()) {
-    auto options = context.get_tensor_options();
-    auto parallel_args = context.get_parallel_args();
-    device_ = options.device();
-
-    CHECK_GT(model_args_.n_layers(), 0)
-        << "deepseek_v4_mtp requires n_layers > 0";
-    CHECK_GE(model_args_.num_nextn_predict_layers(), 0)
-        << "deepseek_v4_mtp requires num_nextn_predict_layers >= 0";
-
-    const int32_t mtp_n_layers = model_args_.n_layers();
-
-    const int64_t num_heads = model_args_.n_heads();
-    // Attention TP width under the orthogonal dp * cp * attn_tp == world
-    // layout, matching the narrowed tp_group_ the draft's DSAttention shards
-    // heads by. See DeepseekV4ModelImpl for why dividing by dp alone is wrong.
-    cp_size_ = std::max<int64_t>(parallel_args.cp_size(), 1);
-    cp_group_ = parallel_args.cp_group_;
-    dp_local_tp_size_ = std::max<int64_t>(
-        parallel_args.world_size() /
-            std::max<int64_t>(parallel_args.dp_size(), 1) / cp_size_,
-        1);
-    CHECK_EQ(num_heads % dp_local_tp_size_, 0)
-        << "[DeepseekV4Mtp] n_heads must be divisible by local tp "
-           "size. n_heads="
-        << num_heads << ", local_tp_size=" << dp_local_tp_size_;
-
-    const int64_t rope_head_dim = model_args_.rope_head_dim();
-    const int64_t max_pos = model_args_.max_position_embeddings();
-    if (rope_head_dim > 0 && max_pos > 0) {
-      const int64_t original_max_pos =
-          model_args_.rope_scaling_original_max_position_embeddings() > 0
-              ? model_args_.rope_scaling_original_max_position_embeddings()
-              : max_pos;
-      dsa_rotary_embedding_ =
-          std::make_shared<layer::DeepseekV4RotaryEmbedding>(
-              /*rotary_dim=*/rope_head_dim,
-              /*max_position_embeddings=*/max_pos,
-              /*interleaved=*/true,
-              /*rope_theta=*/model_args_.rope_theta(),
-              /*compress_rope_theta=*/model_args_.compress_rope_theta(),
-              /*scaling_factor=*/model_args_.factor(),
-              /*extrapolation_factor=*/1.0f,
-              /*beta_fast=*/model_args_.beta_fast(),
-              /*beta_slow=*/model_args_.beta_slow(),
-              /*attn_factor=*/model_args_.rope_scaling_attn_factor(),
-              /*mscale=*/1.0f,
-              /*mscale_all_dim=*/1.0f,
-              /*original_max_position_embeddings=*/original_max_pos,
-              options);
-    }
-
-    if (model_args_.index_head_dim() > 0) {
-      const auto padded_head_dim = static_cast<int64_t>(
-          std::bit_ceil(static_cast<uint64_t>(model_args_.index_head_dim())));
-      dsa_hadamard_ =
-          util::create_hadamard_matrix(padded_head_dim,
-                                       options.dtype().toScalarType(),
-                                       options.device(),
-                                       /*normalize=*/false);
-    }
-
-    build_deepseek_v4_cache_config(context, caches_info_, group_infos_);
-
+      : metadata_(context), model_args_(context.get_model_args()) {
+    const auto mtp_n_layers = model_args_.n_layers();
     mtp_layers_.reserve(mtp_n_layers);
     for (int32_t i = 0; i < mtp_n_layers; ++i) {
-      const int32_t layer_index = i;
-      mtp_layers_.emplace_back(
-          DeepseekV4MultiTokenPredictorLayer(context, layer_index));
-      register_module("layer_" + std::to_string(i), mtp_layers_.back());
+      mtp_layers_.push_back(
+          register_module("layer_" + std::to_string(i),
+                          std::make_shared<MtpLayer>(context, i)));
     }
 
     final_norm_ = register_module("final_norm", layer::RMSNorm(context));
@@ -191,33 +86,11 @@ class DeepseekV4MtpModelImpl final : public torch::nn::Module {
                       const ModelParams& input_params) {
     torch::NoGradGuard no_grad;
 
-    const bool acl_graph_forward = deepseek_v4_uses_acl_graph(input_params);
-    CHECK_GE(static_cast<int32_t>(kv_caches.size()),
-             static_cast<int32_t>(mtp_layers_.size()))
-        << "deepseek_v4_mtp requires kv_caches size >= mtp layer count";
-    if (acl_graph_forward) {
-      CHECK(input_params.attn_metadata)
-          << "[DeepseekV4Mtp] ACL graph requires prebuilt attention metadata";
-      CHECK(input_params.attention.device.new_cache_slots.defined())
-          << "[DeepseekV4Mtp] ACL graph requires persistent new_cache_slots";
-      CHECK(input_params.attention.device.block_tables.defined())
-          << "[DeepseekV4Mtp] ACL graph requires persistent block_tables";
-    }
-    const bool is_graph_empty_dp_rank =
-        acl_graph_forward && input_params.meta.actual_num_sequences == 0 &&
-        input_params.meta.num_sequences > 0;
-    const bool is_empty_dp_rank = input_params.meta.num_sequences == 0 ||
-                                  is_graph_empty_dp_rank || !tokens.defined() ||
-                                  tokens.numel() == 0;
-    if (is_empty_dp_rank && !acl_graph_forward) {
-      tokens = torch::tensor(
-          {0}, torch::TensorOptions().dtype(torch::kInt32).device(device_));
-      positions = torch::tensor(
-          {0}, torch::TensorOptions().dtype(torch::kInt32).device(device_));
-    }
-
-    torch::Tensor previous_hidden_states =
-        input_params.embedding.input_embedding;
+    auto modified_input_params = input_params.clone();
+    const auto [acl_graph_forward, is_empty_dp_rank] = metadata_.prepare_inputs(
+        tokens, positions, kv_caches, modified_input_params);
+    auto& previous_hidden_states =
+        modified_input_params.embedding.input_embedding;
     CHECK(previous_hidden_states.defined() || is_empty_dp_rank)
         << "input_params.embedding.input_embedding must be defined for MTP "
            "model";
@@ -228,123 +101,71 @@ class DeepseekV4MtpModelImpl final : public torch::nn::Module {
 
     const torch::Device runtime_device = hidden_states.device();
 
-    auto modified_input_params = input_params.clone();
-    if (is_empty_dp_rank && !acl_graph_forward) {
-      fill_empty_dp_rank_input_params(modified_input_params);
-    }
-
-    if (acl_graph_forward) {
-      CHECK(tokens.defined() && tokens.device() == runtime_device)
-          << "[DeepseekV4Mtp] ACL graph requires tokens on the runtime device";
-      CHECK(positions.defined() && positions.device() == runtime_device)
-          << "[DeepseekV4Mtp] ACL graph requires positions on the runtime "
-             "device";
-    } else {
-      tokens = maybe_to_device(tokens, runtime_device);
-      positions = maybe_to_device(positions, runtime_device);
-    }
-
     hidden_states.masked_fill_((positions == 0).unsqueeze(/*dim=*/-1),
                                /*value=*/0);
 
-    if (acl_graph_forward) {
-      normalize_graph_metadata_input_params(modified_input_params);
-    }
-    auto& dp_token_nums = modified_input_params.parallel.dp_global_token_nums;
-    std::replace(dp_token_nums.begin(), dp_token_nums.end(), 0, 1);
-
     if (!modified_input_params.attn_metadata) {
       modified_input_params.attn_metadata =
-          build_attention_metadata_for_forward(positions,
-                                               modified_input_params);
+          metadata_.build(modified_input_params, positions);
+      auto& dsa = *modified_input_params.attn_metadata->dsa_metadata;
+      metadata_.pack(dsa);
+      prepare_for_forward(dsa);
     }
 
-    if (modified_input_params.attn_metadata &&
-        modified_input_params.attn_metadata->dsa_metadata) {
-      auto& dsa = *(modified_input_params.attn_metadata->dsa_metadata);
-      const bool graph_metadata_ready = acl_graph_forward &&
-                                        dsa.packed_metadata_buffer.defined() &&
-                                        dsa.start_pos.defined();
-      if (graph_metadata_ready) {
-        build_dsa_rope_metadata(dsa);
-        build_precomputed_metadata(dsa, modified_input_params);
-      }
+    auto& attn_metadata = *modified_input_params.attn_metadata;
+    auto& dsa = *attn_metadata.dsa_metadata;
+    if (acl_graph_forward && dsa.packed_metadata_buffer.defined() &&
+        dsa.start_pos.defined()) {
+      prepare_for_forward(dsa);
     }
 
     if (!modified_input_params.parallel.synchronize_layer(/*layer_idx=*/0)) {
       return ModelOutput();
     }
 
-    // Prefill CP, symmetric with the main model. The draft owns its own
-    // DSAttention instances whose heads are sharded by the same narrowed
-    // tp_group_, so it must localize its query rows too -- otherwise its
-    // metadata advertises global q lengths while attention runs local rows.
-    // previous_hidden_states arrives already gathered to full global order (it
-    // is the main model's aux output), so re-splitting it here is well defined.
-    layer::v4_cp::DeepseekV4CpContext cp_ctx;
-    const bool cp_enabled =
-        cp_size_ > 1 && cp_group_ != nullptr && !is_empty_dp_rank &&
-        input_params.meta.batch_forward_type.no_decode() &&
-        modified_input_params.attn_metadata != nullptr &&
-        modified_input_params.attn_metadata->dsa_metadata != nullptr;
-    if (cp_enabled) {
-      auto& dsa = *(modified_input_params.attn_metadata->dsa_metadata);
-      cp_ctx = layer::v4_cp::build_deepseek_v4_cp_context(
-          static_cast<int32_t>(cp_size_),
-          cp_group_->rank(),
-          cp_group_,
-          util::make_q_seq_lens(
-              modified_input_params.attention.host.q_cu_seq_lens),
-          modified_input_params.attention.host.kv_seq_lens,
-          dsa.input_positions);
-      if (cp_ctx.enabled()) {
-        // Save global-position RoPE per ratio before localizing.
-        // prepare_for_layer swaps dsa.cos to the layer's ratio table, so the
-        // KV path must pair with the global table of that same ratio.
-        cp_ctx.global_rope_by_ratio[1] = {dsa.cos, dsa.sin};
-        if (dsa.c4_cos.defined()) {
-          cp_ctx.global_rope_by_ratio[4] = {dsa.c4_cos, dsa.c4_sin};
-        }
-        if (dsa.c128_cos.defined()) {
-          cp_ctx.global_rope_by_ratio[128] = {dsa.c128_cos, dsa.c128_sin};
-        }
-        dsa.v4_cp_context = &cp_ctx;
-        rebuild_cp_local_query_metadata(dsa, modified_input_params, cp_ctx);
-        hidden_states = cp_ctx.shard_rows(hidden_states);
-        previous_hidden_states = cp_ctx.shard_rows(previous_hidden_states);
-        positions = cp_ctx.shard_rows(positions);
-        // tokens stays global on purpose: see the matching note in
-        // deepseek_v4.h. The decoder layer re-gathers before the MoE gate, so
-        // input_ids and dp_global_token_nums both stay on the global token set.
+    layer::v4_cp::DeepseekV4CpContext cp_ctx(
+        is_empty_dp_rank ? nullptr : metadata_.cp_group_,
+        modified_input_params);
+    if (dsa.v4_cp_context) {
+      // Pair local query RoPE with global KV positions for each ratio.
+      cp_ctx.global_rope_by_ratio_[1] = {dsa.cos, dsa.sin};
+      if (dsa.c4_cos.defined()) {
+        cp_ctx.global_rope_by_ratio_[4] = {dsa.c4_cos, dsa.c4_sin};
       }
+      if (dsa.c128_cos.defined()) {
+        cp_ctx.global_rope_by_ratio_[128] = {dsa.c128_cos, dsa.c128_sin};
+      }
+      prepare_for_forward(dsa);
+      hidden_states = cp_ctx.shard_rows(hidden_states);
+      previous_hidden_states = cp_ctx.shard_rows(previous_hidden_states);
+      positions = dsa.input_positions;
     }
 
     torch::Tensor aux_hidden_states;
     for (size_t i = 0; i < mtp_layers_.size(); ++i) {
-      const int32_t layer_id = static_cast<int32_t>(i);
-      prepare_for_layer(*modified_input_params.attn_metadata, layer_id);
-      if (cp_ctx.enabled()) {
-        // prepare_for_layer just picked the localized table for this ratio;
-        // pair it with the global table of the same ratio for the KV path.
-        auto& dsa = *(modified_input_params.attn_metadata->dsa_metadata);
-        auto [kv_cos, kv_sin] =
-            cp_ctx.global_rope(deepseek_v4_normalize_compress_ratio(
-                (layer_id <
-                 static_cast<int32_t>(model_args_.compress_ratios().size()))
-                    ? model_args_
-                          .compress_ratios()[static_cast<size_t>(layer_id)]
-                    : 1));
+      dsa.layer_id = static_cast<int32_t>(i);
+      const int32_t ratio = model_args_.compress_ratios()[i];
+      if (ratio == 4 && dsa.c4_cos.defined()) {
+        dsa.cos = dsa.c4_cos;
+        dsa.sin = dsa.c4_sin;
+      } else if (ratio == 128 && dsa.c128_cos.defined()) {
+        dsa.cos = dsa.c128_cos;
+        dsa.sin = dsa.c128_sin;
+      }
+      if (dsa.v4_cp_context) {
+        auto [kv_cos, kv_sin] = cp_ctx.global_rope(ratio);
         dsa.kv_cos = kv_cos;
         dsa.kv_sin = kv_sin;
       }
-      hidden_states = mtp_layers_[i](hidden_states,
-                                     previous_hidden_states,
-                                     positions,
-                                     *modified_input_params.attn_metadata,
-                                     kv_caches[i],
-                                     modified_input_params,
-                                     tokens,
-                                     &aux_hidden_states);
+      std::optional<torch::Tensor> residual;
+      hidden_states = mtp_layers_[i]->forward(hidden_states,
+                                              residual,
+                                              positions,
+                                              attn_metadata,
+                                              kv_caches[i],
+                                              modified_input_params,
+                                              tokens,
+                                              &aux_hidden_states);
 #if defined(USE_NPU)
       if (modified_input_params.parallel.layer_synchronizer != nullptr &&
           !modified_input_params.parallel.layer_synchronizer->record_event(
@@ -354,7 +175,7 @@ class DeepseekV4MtpModelImpl final : public torch::nn::Module {
 #endif
     }
 
-    if (cp_ctx.enabled()) {
+    if (dsa.v4_cp_context) {
       // Restore global order before final_norm / lm_head, which are not
       // CP-aware. aux_hidden_states feeds the next draft step, so it has to be
       // restored as well or its row count would not match the batch.
@@ -363,253 +184,37 @@ class DeepseekV4MtpModelImpl final : public torch::nn::Module {
       hidden_states = gathered_hidden_states;
       aux_hidden_states =
           gathered_aux_hidden_states.value_or(aux_hidden_states);
-      modified_input_params.attn_metadata->dsa_metadata->v4_cp_context =
-          nullptr;
     }
 
     auto [output, _] = final_norm_(hidden_states, std::nullopt);
     return ModelOutput(output, torch::Tensor(), aux_hidden_states.flatten(1));
   }
 
-  bool requires_graph_forward_metadata() { return true; }
-
-  std::unique_ptr<ModelGraphMetadataState>
-  create_graph_forward_metadata_state() {
-    return std::make_unique<DeepseekV4GraphMetadataState>();
-  }
-
   void prepare_graph_forward_metadata(ModelGraphMetadataState* state,
                                       const torch::Tensor& positions,
                                       ModelParams& input_params) {
-    auto* dsa_state = dynamic_cast<DeepseekV4GraphMetadataState*>(state);
-    CHECK(dsa_state != nullptr)
-        << "[DeepseekV4Mtp] received incompatible graph metadata state";
-
-    auto modified_input_params = input_params.clone();
-    if (modified_input_params.meta.actual_num_sequences == 0) {
-      if (modified_input_params.meta.num_sequences > 0) {
-        fill_empty_dp_rank_graph_metadata_input_params(
-            modified_input_params,
-            static_cast<int32_t>(group_infos_.size()),
-            /*min_kv_len=*/1);
-      } else {
-        fill_empty_dp_rank_input_params(modified_input_params);
-      }
-    }
-    normalize_graph_metadata_input_params(modified_input_params);
-    auto& dp_token_nums = modified_input_params.parallel.dp_global_token_nums;
-    std::replace(dp_token_nums.begin(), dp_token_nums.end(), 0, 1);
-
-    auto attn_metadata = std::make_shared<layer::AttentionMetadata>(
-        layer::DSAMetadataBuilder::build(
-            modified_input_params, positions, caches_info_, group_infos_));
-    auto& dsa = *attn_metadata->dsa_metadata;
-    auto& persistent = dsa_state->dsa_metadata_persistent;
-    DeepseekV4ModelImpl::copy_to_graph_packed_metadata_buffer(
-        dsa, persistent, positions.device());
-    prepare_for_forward(*attn_metadata,
-                        positions.device(),
-                        modified_input_params,
-                        /*pack_metadata=*/false,
-                        /*build_rope=*/false);
-    dsa.start_pos = DeepseekV4ModelImpl::copy_to_persistent_tensor(
-        dsa.start_pos, persistent.start_pos);
-    input_params.attn_metadata = std::move(attn_metadata);
+    input_params.attn_metadata =
+        metadata_.build_graph(state, positions, input_params);
+    auto& dsa = *input_params.attn_metadata->dsa_metadata;
+    layer::build_deepseek_v4_sparse_metadata(
+        dsa, model_args_, metadata_.local_heads_, dsa.max_query_len > 1);
   }
 
  private:
-  void fill_empty_dp_rank_input_params(ModelParams& params) const {
-    auto cpu_int_options = torch::TensorOptions()
-                               .dtype(torch::kInt32)
-                               .device(torch::kCPU)
-                               .pinned_memory(true);
-    params.meta.num_sequences = 1;
-    params.meta.actual_num_sequences = 1;
-    params.meta.kv_max_seq_len =
-        std::max<int32_t>(params.meta.kv_max_seq_len, 1);
-    params.meta.q_max_seq_len = 1;
-    params.meta.batch_forward_type = BatchForwardType::DECODE;
-    params.attention.host.kv_seq_lens = {1};
-    params.attention.host.q_cu_seq_lens = {0, 1};
-    params.attention.device.kv_seq_lens =
-        torch::tensor(params.attention.host.kv_seq_lens, cpu_int_options);
-    params.attention.device.q_cu_seq_lens =
-        torch::tensor(params.attention.host.q_cu_seq_lens, cpu_int_options);
-    params.attention.device.kv_cache_tokens_nums =
-        torch::tensor({1}, cpu_int_options);
-    params.attention.host.kv_cache_tokens_nums = {1};
-    params.attention.device.new_cache_slots =
-        torch::tensor({0}, cpu_int_options);
-    params.attention.device.block_tables =
-        torch::zeros({1, 1}, cpu_int_options);
-
-    if (!params.multi_block_tables.empty()) {
-      return;
+  void prepare_for_forward(layer::DSAMetadata& dsa) const {
+    if (metadata_.rotary_) {
+      build_dsa_rope_metadata(*metadata_.rotary_, dsa);
     }
-
-    const int32_t manager_num = static_cast<int32_t>(group_infos_.size());
-    params.multi_block_tables.reserve(manager_num);
-    for (int32_t manager_id = 0; manager_id < manager_num; ++manager_id) {
-      params.multi_block_tables.emplace_back(
-          torch::zeros({1, 1}, cpu_int_options));
-    }
-  }
-
-  std::shared_ptr<layer::AttentionMetadata>
-  build_attention_metadata_for_forward(const torch::Tensor& positions,
-                                       const ModelParams& input_params) {
-    auto modified_input_params = input_params.clone();
-    auto& dp_token_nums = modified_input_params.parallel.dp_global_token_nums;
-    std::replace(dp_token_nums.begin(), dp_token_nums.end(), 0, 1);
-
-    auto attn_metadata = std::make_shared<layer::AttentionMetadata>(
-        layer::DSAMetadataBuilder::build(
-            modified_input_params, positions, caches_info_, group_infos_));
-    if (attn_metadata->dsa_metadata) {
-      prepare_for_forward(
-          *attn_metadata, positions.device(), modified_input_params);
-    }
-    return attn_metadata;
-  }
-
-  void prepare_for_forward(layer::AttentionMetadata& attn_metadata,
-                           const torch::Device& runtime_device,
-                           const ModelParams& input_params,
-                           bool pack_metadata = true,
-                           bool build_rope = true) const {
-    CHECK(attn_metadata.dsa_metadata)
-        << "[DeepseekV4Mtp] attn_metadata.dsa_metadata must be populated";
-
-    auto& dsa = *(attn_metadata.dsa_metadata);
-
-    if (dsa_hadamard_.defined()) {
-      dsa.hadamard = dsa_hadamard_;
-    }
-    if (pack_metadata) {
-      deepseek_v4_pack_dsa_metadata_to_device(dsa, runtime_device);
-    }
-
-    if (build_rope) {
-      build_dsa_rope_metadata(dsa);
-    }
-
-    if (dsa.actual_seq_lengths_kv.defined() && dsa.q_seq_lens.defined()) {
-      dsa.start_pos = (dsa.actual_seq_lengths_kv - dsa.q_seq_lens)
-                          .to(/*dtype=*/torch::kInt32);
-    }
-
-    build_precomputed_metadata(dsa, input_params);
-  }
-
-  // Draft-side twin of DeepseekV4ModelImpl::rebuild_cp_local_query_metadata:
-  // localizes the query axis plus the kv extent the attention / indexer kernels
-  // read, and leaves slot_mapping and block_tables global because every CP rank
-  // holds a full KV replica. See DeepseekV4CpContext::local_kv_seq_lens for why
-  // the kv extent has to shrink even though the replica is full.
-  void rebuild_cp_local_query_metadata(
-      layer::DSAMetadata& dsa,
-      ModelParams& params,
-      layer::v4_cp::DeepseekV4CpContext& cp_ctx) const {
-    build_dcp_local_seq_lens(dsa, params, cp_ctx, device_);
-
-    if (cp_ctx.local_positions.defined()) {
-      dsa.input_positions = cp_ctx.local_positions;
-    }
-    // Rebuild all ratio tables from local positions. prepare_for_layer() swaps
-    // dsa.cos to dsa.c4_cos / dsa.c128_cos, so those must be localized too or a
-    // compressed layer would silently fall back to the global table.
-    build_dsa_rope_metadata(dsa);
-
-    // start_pos deliberately keeps the global value: see the matching note in
-    // deepseek_v4.h. The compressor and the indexer's compress_kv are its only
-    // consumers and both run on the CP-gathered global token set, so localizing
-    // it makes them skip a nonexistent prefix and launch with blockDim == 0.
-    // It must not be recomputed after this point either, since both fields it
-    // derives from are localized above.
-
-    build_precomputed_metadata(dsa, params);
-  }
-
-  void build_dsa_rope_metadata(layer::DSAMetadata& dsa) const {
-    if (dsa_rotary_embedding_) {
-      xllm::build_dsa_rope_metadata(*dsa_rotary_embedding_, dsa);
-    }
-  }
-
-  void build_precomputed_metadata(layer::DSAMetadata& dsa,
-                                  const ModelParams& params) const {
-    const bool is_prefill =
-        util::max_query_len(params.attention.host.q_cu_seq_lens) > 1;
     layer::build_deepseek_v4_sparse_metadata(
-        dsa, model_args_, dp_local_tp_size_, is_prefill);
+        dsa, model_args_, metadata_.local_heads_, dsa.max_query_len > 1);
   }
 
-  void prepare_for_layer(layer::AttentionMetadata& attn_metadata,
-                         int32_t layer_id) const {
-    CHECK(attn_metadata.dsa_metadata)
-        << "[DeepseekV4Mtp] attn_metadata.dsa_metadata must be populated";
-
-    auto& dsa = *(attn_metadata.dsa_metadata);
-    dsa.layer_id = layer_id;
-
-    const int32_t layer_compress_ratio = deepseek_v4_normalize_compress_ratio(
-        (layer_id < static_cast<int32_t>(model_args_.compress_ratios().size()))
-            ? model_args_.compress_ratios()[static_cast<size_t>(layer_id)]
-            : 1);
-
-    if (layer_compress_ratio == 4 && dsa.c4_cos.defined()) {
-      dsa.cos = dsa.c4_cos;
-      dsa.sin = dsa.c4_sin;
-    } else if (layer_compress_ratio == 128 && dsa.c128_cos.defined()) {
-      dsa.cos = dsa.c128_cos;
-      dsa.sin = dsa.c128_sin;
-    }
-
-    if (layer_id < static_cast<int32_t>(dsa.block_tables.size()) &&
-        layer_id < static_cast<int32_t>(dsa.slot_mappings.size()) &&
-        !dsa.block_tables[layer_id].empty() &&
-        !dsa.slot_mappings[layer_id].empty()) {
-      size_t attn_cache_idx = 0;
-      if (layer_id < static_cast<int32_t>(caches_info_.size())) {
-        const auto& layer_caches = caches_info_[layer_id];
-        for (size_t cache_idx = 0; cache_idx < layer_caches.size();
-             ++cache_idx) {
-          if (layer_caches[cache_idx].type == DSACacheType::SLIDING_WINDOW) {
-            attn_cache_idx = cache_idx;
-            break;
-          }
-        }
-      }
-
-      if (attn_cache_idx < dsa.block_tables[layer_id].size() &&
-          dsa.block_tables[layer_id][attn_cache_idx].defined()) {
-        attn_metadata.block_table = dsa.block_tables[layer_id][attn_cache_idx];
-      }
-      if (attn_cache_idx < dsa.slot_mappings[layer_id].size() &&
-          dsa.slot_mappings[layer_id][attn_cache_idx].defined()) {
-        attn_metadata.slot_mapping =
-            dsa.slot_mappings[layer_id][attn_cache_idx];
-      }
-    }
-  }
-
-  std::shared_ptr<layer::DeepseekV4RotaryEmbedding> dsa_rotary_embedding_;
-  torch::Tensor dsa_hadamard_;
-
-  std::vector<std::vector<DSACacheInfo>> caches_info_;
-  std::vector<DSAGroupInfo> group_infos_;
-
-  int64_t dp_local_tp_size_ = 1;
-  // Prefill CP geometry. cp_size_ == 1 means CP is off everywhere below.
-  int64_t cp_size_ = 1;
-  ProcessGroup* cp_group_ = nullptr;
-
+  DeepseekV4MetadataBuilder metadata_;
   ModelArgs model_args_;
-  torch::Device device_{torch::kCPU};
 
   layer::RMSNorm final_norm_{nullptr};
   layer::WordEmbedding embed_tokens_{nullptr};
-  std::vector<DeepseekV4MultiTokenPredictorLayer> mtp_layers_;
+  std::vector<std::shared_ptr<MtpLayer>> mtp_layers_;
 };
 TORCH_MODULE(DeepseekV4MtpModel);
 
@@ -634,13 +239,11 @@ class DeepseekV4MtpForCausalLMImpl final
         state_dict.get_dict_with_prefix(prefix + "layers.0.head."));
   }
 
-  bool requires_graph_forward_metadata() {
-    return this->model_->requires_graph_forward_metadata();
-  }
+  bool requires_graph_forward_metadata() { return true; }
 
   std::unique_ptr<ModelGraphMetadataState>
   create_graph_forward_metadata_state() {
-    return this->model_->create_graph_forward_metadata_state();
+    return std::make_unique<DeepseekV4GraphMetadataState>();
   }
 
   void prepare_graph_forward_metadata(ModelGraphMetadataState* state,
@@ -652,23 +255,15 @@ class DeepseekV4MtpForCausalLMImpl final
 };
 TORCH_MODULE(DeepseekV4MtpForCausalLM);
 
-inline void load_deepseek_v4_mtp_model_args(const JsonReader& json,
-                                            ModelArgs* args) {
-  load_deepseek_v4_model_args(json, args);
-  LOAD_ARG_OR(model_type, "model_type", "deepseek_v4_mtp");
-  LOAD_ARG_OR(num_nextn_predict_layers, "num_nextn_predict_layers", 1);
-  SET_ARG(n_hash_layers, 0);
-}
-
 REGISTER_CAUSAL_MODEL(deepseek_v4_mtp, DeepseekV4MtpForCausalLM);
 
 REGISTER_MODEL_ARGS(deepseek_v4_mtp, [&] {
-  constexpr auto preset = DeepseekV4PolicyPreset::kDefault;
-  const auto args_policy = build_deepseek_v4_args_policy(preset);
-  load_deepseek_v4_mtp_model_args(json, args);
-  process_deepseek_v4_args(args, args_policy);
-  validate_deepseek_v4_args(*args, args_policy);
-  normalize_deepseek_v4_args(args);
+  LOAD_ARG_OR(model_type, "model_type", "deepseek_v4_mtp");
+  LOAD_ARG_OR(num_nextn_predict_layers, "num_nextn_predict_layers", 1);
+  CHECK_GE(args->num_nextn_predict_layers(), 0)
+      << "deepseek_v4_mtp requires num_nextn_predict_layers >= 0";
+  SET_ARG(n_hash_layers, /*value=*/0);
+  load_deepseek_v4_model_args(json, args);
 });
 
 }  // namespace xllm

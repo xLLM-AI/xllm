@@ -20,12 +20,15 @@ limitations under the License.
 
 #include <algorithm>
 #include <cstdint>
-#include <numeric>
 #include <optional>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
+#include "core/framework/model/model_params.h"
+#include "core/framework/model/seq_lens.h"
+#include "core/layers/common/attention_metadata.h"
+#include "core/util/tensor_helper.h"
 #include "framework/parallel_state/parallel_state.h"
 #include "framework/parallel_state/process_group.h"
 
@@ -36,83 +39,45 @@ namespace xllm::layer::v4_cp {
 // Cache slot mappings derive from global KV lengths. Keep that axis global
 // while localizing query rows, with one metadata row per sequence and 3D
 // hidden states.
-struct DeepseekV4CpContext {
-  // Global row indices this rank owns, in ascending (global) order.
-  torch::Tensor local_row_indices;
-  // Maps global row -> its position in the rank-major gathered buffer, so
-  // gathered.index_select(0, restore_indices) restores global order.
-  torch::Tensor restore_indices;
+class DeepseekV4CpContext final {
+ public:
+  DeepseekV4CpContext(ProcessGroup* group, ModelParams& params);
+  DeepseekV4CpContext(const DeepseekV4CpContext&) = delete;
+  DeepseekV4CpContext& operator=(const DeepseekV4CpContext&) = delete;
+
+  ~DeepseekV4CpContext() {
+    if (dsa_) {
+      dsa_->v4_cp_context = nullptr;
+    }
+  }
+
   // Row count per rank; segments may differ in length, so the gather is uneven.
-  std::vector<int32_t> tokens_per_rank;
-  // True global positions of the local rows (never renumbered), so query RoPE
-  // stays correct without a separate position table.
-  torch::Tensor local_positions;
+  std::vector<int32_t> tokens_per_rank_;
+  // Compression and index writes still address global rows.
+  torch::Tensor global_q_cu_seq_lens_;
 
-  // Query axis is localized; KV axis stays global. Both are needed because the
-  // KV/compressor/index-cache write path runs on all tokens while attention
-  // runs on this rank's queries only.
-  std::vector<int32_t> global_q_seq_lens;
-  std::vector<int32_t> global_kv_seq_lens;
-  std::vector<int32_t> local_q_seq_lens;
-  // Per-sequence kv extent this rank's queries may attend to, in global
-  // coordinates: cached prefix + one past this rank's last local row.
-  //
-  // sparse_attn_sharedkv and the lightning indexer align the query block to the
-  // END of the kv window, so the query at local row j is treated as sitting at
-  // global position kv_len - local_q + j. With a contiguous split that only
-  // holds for the last cp_rank. Handing every rank the global kv length shifts
-  // rank r's queries to the tail of the whole sequence: rank 0 of a 145-token
-  // prompt at cp=2 attends as if its rows were at 72..144 instead of 0..72, so
-  // its causal mask, its window and its top-k all address the wrong prefix.
-  // Only the attention / indexer read path uses this; slot_mapping, the block
-  // tables, the compressor and the index-cache writes stay global because each
-  // rank holds a full KV replica written from all tokens.
-  std::vector<int32_t> local_kv_seq_lens;
-  // (batch+1,) leading-zero cumsum of local_kv_seq_lens, matching the layout
-  // DSAMetadataBuilder gives kv_cu_seq_lens.
-  torch::Tensor local_kv_cu_seq_lens;
-  // Global q cumulative lengths (leading 0), matching the layout
-  // DSAMetadataBuilder gives actual_seq_lengths_query. The model localizes that
-  // field for the attention path, so the compressor / index-cache writes --
-  // which run on all tokens -- read their global view from here instead. Cached
-  // at build time so the layer loop does not redo a cumsum per layer.
-  torch::Tensor global_q_cu_seq_lens;
-
-  // Global-position RoPE tables keyed by the layer's compression ratio, saved
-  // before the query axis is localized. A c4 or c128 layer swaps dsa.cos to its
-  // own ratio table, so the KV path needs the global table of that same ratio;
-  // capturing only the ratio-1 table would apply the wrong RoPE on compressed
-  // layers. Populated by the model; empty when CP is off.
+  // KV uses the global RoPE table for the layer's compression ratio.
   std::unordered_map<int32_t, std::pair<torch::Tensor, torch::Tensor>>
-      global_rope_by_ratio;
+      global_rope_by_ratio_;
 
   // Returns the global RoPE pair for `ratio`, falling back to ratio 1.
   std::pair<torch::Tensor, torch::Tensor> global_rope(int32_t ratio) const {
-    auto it = global_rope_by_ratio.find(ratio);
-    if (it == global_rope_by_ratio.end()) {
-      it = global_rope_by_ratio.find(1);
+    auto it = global_rope_by_ratio_.find(ratio);
+    if (it == global_rope_by_ratio_.end()) {
+      it = global_rope_by_ratio_.find(/*ratio=*/1);
     }
-    if (it == global_rope_by_ratio.end()) {
+    if (it == global_rope_by_ratio_.end()) {
       return {torch::Tensor(), torch::Tensor()};
     }
     return it->second;
   }
 
-  int32_t cp_size = 1;
-  int32_t cp_rank = 0;
-  int32_t global_token_count = 0;
-  int32_t local_token_count = 0;
-  ProcessGroup* cp_group = nullptr;
-
-  bool enabled() const { return cp_size > 1 && cp_group != nullptr; }
-
   // Select this rank's rows from a global-ordered tensor (dim 0).
   torch::Tensor shard_rows(const torch::Tensor& global_tensor) const {
-    if (!global_tensor.defined() || !enabled()) {
+    if (!global_tensor.defined()) {
       return global_tensor;
     }
-    return global_tensor.index_select(/*dim=*/0,
-                                      local_row_indices.to(torch::kLong));
+    return global_tensor.index_select(/*dim=*/0, shard_token_indices_);
   }
 
   // AllGather local rows across the CP group, then restore global order. Two
@@ -123,29 +88,30 @@ struct DeepseekV4CpContext {
       const torch::Tensor& sharded_last_hidden_states,
       const std::optional<torch::Tensor>& sharded_aux_hidden_states =
           std::nullopt) const {
-    if (!sharded_last_hidden_states.defined() || !enabled()) {
-      return {sharded_last_hidden_states, sharded_aux_hidden_states};
-    }
     if (!sharded_aux_hidden_states.has_value()) {
       torch::Tensor gathered = xllm::parallel_state::gather(
-          sharded_last_hidden_states.contiguous(), cp_group, tokens_per_rank);
-      return {
-          gathered.index_select(/*dim=*/0, restore_indices.to(torch::kLong)),
-          std::nullopt};
+          sharded_last_hidden_states.contiguous(), cp_group_, tokens_per_rank_);
+      return {gathered.index_select(/*dim=*/0, restore_indices_), std::nullopt};
     }
     const torch::Tensor& aux_hidden_states = sharded_aux_hidden_states.value();
     const int64_t cols = sharded_last_hidden_states.size(1);
     torch::Tensor gathered = xllm::parallel_state::gather(
         torch::cat({sharded_last_hidden_states, aux_hidden_states}, /*dim=*/1),
-        cp_group,
-        tokens_per_rank);
+        cp_group_,
+        tokens_per_rank_);
     // Row order restored to global; the two cat halves are still joined on
     // dim 1, so narrow splits them back apart.
     const torch::Tensor gathered_hidden_states =
-        gathered.index_select(/*dim=*/0, restore_indices.to(torch::kLong));
+        gathered.index_select(/*dim=*/0, restore_indices_);
     return {gathered_hidden_states.narrow(1, 0, cols),
             gathered_hidden_states.narrow(1, cols, aux_hidden_states.size(1))};
   }
+
+ private:
+  torch::Tensor shard_token_indices_;
+  torch::Tensor restore_indices_;
+  ProcessGroup* cp_group_ = nullptr;
+  DSAMetadata* dsa_ = nullptr;
 };
 
 // Splits each sequence into cp_size contiguous segments and keeps segment
@@ -156,9 +122,6 @@ struct DeepseekV4CpContext {
 // Short sequences yield empty segments on the higher ranks. That is legal and
 // must stay working -- chunked prefill routinely schedules chunks smaller than
 // cp_size.
-// Pure split arithmetic, factored out so it is unit-testable without a
-// ProcessGroup or an accelerator: returns the global row indices owned by each
-// rank, outer index = cp_rank.
 inline std::vector<std::vector<int64_t>> compute_cp_rows_by_rank(
     int32_t cp_size,
     const std::vector<int32_t>& global_q_seq_lens) {
@@ -179,11 +142,6 @@ inline std::vector<std::vector<int64_t>> compute_cp_rows_by_rank(
   return rows_by_rank;
 }
 
-// Per-sequence local q length and the kv extent that q block ends at, for one
-// rank. Factored out of build_deepseek_v4_cp_context for the same reason as
-// compute_cp_rows_by_rank: it is pure arithmetic and the accuracy of the whole
-// CP path hinges on it, so it must be unit-testable without a ProcessGroup.
-//
 // local_kv[i] is a GLOBAL position count, not a row count: cached prefix +
 // one past this rank's last row in sequence i. That is what makes the kernel's
 // end-of-window query alignment land on this rank's true global positions.
@@ -195,7 +153,6 @@ inline void compute_cp_local_seq_lens(
     std::vector<int32_t>* local_q_seq_lens,
     std::vector<int32_t>* local_kv_seq_lens) {
   CHECK_GT(cp_size, 0);
-  CHECK_EQ(global_q_seq_lens.size(), global_kv_seq_lens.size());
   local_q_seq_lens->clear();
   local_kv_seq_lens->clear();
   local_q_seq_lens->reserve(global_q_seq_lens.size());
@@ -213,51 +170,40 @@ inline void compute_cp_local_seq_lens(
   }
 }
 
-inline DeepseekV4CpContext build_deepseek_v4_cp_context(
-    int32_t cp_size,
-    int32_t cp_rank,
-    ProcessGroup* cp_group,
-    const std::vector<int32_t>& global_q_seq_lens,
-    const std::vector<int32_t>& global_kv_seq_lens,
-    const torch::Tensor& global_positions) {
-  DeepseekV4CpContext ctx;
-  ctx.cp_size = cp_size;
-  ctx.cp_rank = cp_rank;
-  ctx.cp_group = cp_group;
-  ctx.global_q_seq_lens = global_q_seq_lens;
-  ctx.global_kv_seq_lens = global_kv_seq_lens;
-  if (cp_size <= 1 || cp_group == nullptr) {
-    return ctx;
+inline DeepseekV4CpContext::DeepseekV4CpContext(ProcessGroup* group,
+                                                ModelParams& params) {
+  if (!group || !params.meta.batch_forward_type.no_decode()) {
+    return;
   }
-  CHECK_GE(cp_rank, 0);
-  CHECK_LT(cp_rank, cp_size);
-  CHECK_EQ(global_q_seq_lens.size(), global_kv_seq_lens.size())
-      << "V4 CP expects one kv length per q length";
-
-  const int32_t global_token_count = std::accumulate(
-      global_q_seq_lens.begin(), global_q_seq_lens.end(), int32_t{0});
-  ctx.global_token_count = global_token_count;
+  cp_group_ = group;
+  const int32_t cp_size = group->world_size();
+  const int32_t cp_rank = group->rank();
+  auto& host = params.attention.host;
+  CHECK_EQ(host.q_cu_seq_lens.size(), host.kv_seq_lens.size() + 1);
+  const auto global_q_seq_lens = util::make_q_seq_lens(host.q_cu_seq_lens);
+  const auto global_token_count = host.q_cu_seq_lens.back();
+  auto& dsa = *params.attn_metadata->dsa_metadata;
+  global_q_cu_seq_lens_ = dsa.actual_seq_lengths_query;
 
   const std::vector<std::vector<int64_t>> rows_by_rank =
       compute_cp_rows_by_rank(cp_size, global_q_seq_lens);
 
-  // Local per-sequence q lengths, in the same sequence order as the input, and
-  // the kv extent each of those local query blocks ends at.
+  std::vector<int32_t> local_q, local_kv;
   compute_cp_local_seq_lens(cp_size,
                             cp_rank,
                             global_q_seq_lens,
-                            global_kv_seq_lens,
-                            &ctx.local_q_seq_lens,
-                            &ctx.local_kv_seq_lens);
+                            host.kv_seq_lens,
+                            &local_q,
+                            &local_kv);
 
   // gather() concatenates rank-major, so walk ranks in order to learn where
   // each global row lands, then invert: index_select needs
   // restore[global_row] = gathered_position.
   std::vector<int64_t> restore(static_cast<size_t>(global_token_count), 0);
-  ctx.tokens_per_rank.reserve(cp_size);
+  tokens_per_rank_.reserve(cp_size);
   int64_t gathered_pos = 0;
   for (int32_t r = 0; r < cp_size; ++r) {
-    ctx.tokens_per_rank.push_back(static_cast<int32_t>(rows_by_rank[r].size()));
+    tokens_per_rank_.push_back(static_cast<int32_t>(rows_by_rank[r].size()));
     for (const int64_t global_row : rows_by_rank[r]) {
       restore[static_cast<size_t>(global_row)] = gathered_pos++;
     }
@@ -265,42 +211,30 @@ inline DeepseekV4CpContext build_deepseek_v4_cp_context(
   CHECK_EQ(gathered_pos, global_token_count)
       << "V4 CP segments must cover every global row exactly once";
 
-  const auto cpu_i64 =
-      torch::TensorOptions().dtype(torch::kInt64).device(torch::kCPU);
-  const torch::Device device =
-      global_positions.defined() ? global_positions.device() : torch::kCPU;
-  ctx.local_token_count = static_cast<int32_t>(rows_by_rank[cp_rank].size());
-  ctx.local_row_indices =
-      torch::tensor(rows_by_rank[cp_rank], cpu_i64).to(device);
-  ctx.restore_indices = torch::tensor(restore, cpu_i64).to(device);
+  const auto device = dsa.actual_seq_lengths_query.device();
+  shard_token_indices_ = async_h2d_tensor(rows_by_rank[cp_rank], device);
+  restore_indices_ = async_h2d_tensor(restore, device);
+  dsa.input_positions = shard_rows(dsa.input_positions);
 
-  // Leading 0 then cumsum, matching DSAMetadataBuilder's convention.
-  std::vector<int32_t> q_cu;
-  q_cu.reserve(global_q_seq_lens.size() + 1);
-  q_cu.push_back(0);
-  int32_t q_running = 0;
-  for (const int32_t q_i : global_q_seq_lens) {
-    q_running += q_i;
-    q_cu.push_back(q_running);
-  }
-  const auto cpu_i32 =
-      torch::TensorOptions().dtype(torch::kInt32).device(torch::kCPU);
-  ctx.global_q_cu_seq_lens = torch::tensor(q_cu, cpu_i32).to(device);
+  // Only attention reads the local extent. Compressor and index writes
+  // still use the global start_pos and query offsets.
+  util::fill_query_start_loc(host.q_cu_seq_lens, local_q);
+  dsa.q_seq_lens = async_h2d_tensor(local_q, device);
+  dsa.actual_seq_lengths_query = async_h2d_tensor(host.q_cu_seq_lens, device);
+  params.attention.device.q_cu_seq_lens = dsa.actual_seq_lengths_query;
+  params.meta.q_max_seq_len = util::max_len(local_q);
+  dsa.max_query_len = params.meta.q_max_seq_len;
 
-  std::vector<int32_t> kv_cu;
-  kv_cu.reserve(ctx.local_kv_seq_lens.size() + 1);
-  kv_cu.push_back(0);
-  int32_t kv_running = 0;
-  for (const int32_t kv_i : ctx.local_kv_seq_lens) {
-    kv_running += kv_i;
-    kv_cu.push_back(kv_running);
-  }
-  ctx.local_kv_cu_seq_lens = torch::tensor(kv_cu, cpu_i32).to(device);
-  if (global_positions.defined()) {
-    ctx.local_positions = global_positions.index_select(
-        /*dim=*/0, ctx.local_row_indices.to(torch::kLong));
-  }
-  return ctx;
+  host.kv_seq_lens = std::move(local_kv);
+  dsa.actual_seq_lengths_kv = async_h2d_tensor(host.kv_seq_lens, device);
+  dsa.seq_lens = dsa.actual_seq_lengths_kv;
+  params.attention.device.kv_seq_lens = dsa.seq_lens;
+  dsa.kv_cu_seq_lens =
+      async_h2d_tensor(util::query_start_loc(host.kv_seq_lens), device);
+  params.meta.kv_max_seq_len = util::max_len(host.kv_seq_lens);
+  dsa.max_seq_len = params.meta.kv_max_seq_len;
+  dsa_ = &dsa;
+  dsa.v4_cp_context = this;
 }
 
 }  // namespace xllm::layer::v4_cp

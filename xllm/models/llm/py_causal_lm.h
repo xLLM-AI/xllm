@@ -41,7 +41,7 @@ class MegaMoeCommResource;
 // Inherits CausalVLM so that ``--backend vlm --model_impl python`` can route a
 // Python VLM (e.g. GLM-5.3-Flash-VL) through the VLM engine while
 // PyExecutorImpl drives it. The CausalVLM ``encode`` / ``get_input_embeddings``
-// virtuals are stubbed: in the Python path, PyExecutorImpl::run calls the
+// virtuals are stubbed: in the Python path, PyExecutorImpl::forward calls the
 // Python model's own encode/get_input_embeddings via pybind (they are never
 // reached here).
 class __attribute__((visibility("hidden"))) PyCausalLM : public CausalVLM {
@@ -79,13 +79,12 @@ class __attribute__((visibility("hidden"))) PyCausalLM : public CausalVLM {
                        const torch::Tensor& seleted_idxes,
                        torch::Tensor& out_hidden) override;
 
-  DFlash2CandidateOutput dflash2_candidates(
+  std::pair<torch::Tensor, torch::Tensor> dflash2_candidates(
       const torch::Tensor& hidden_states,
       const torch::Tensor& unary_logits,
-      const torch::Tensor& anchor_token_ids) override;
+      const torch::Tensor& anchor_token_ids);
 
-  torch::Tensor dspark_markov_bias(
-      const torch::Tensor& previous_token_ids) override;
+  torch::Tensor dspark_markov_bias(const torch::Tensor& previous_token_ids);
 
   void load_model(std::unique_ptr<ModelLoader> loader) override;
 

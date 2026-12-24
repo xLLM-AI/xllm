@@ -18,6 +18,7 @@ limitations under the License.
 #include <glog/logging.h>
 
 #include <algorithm>
+#include <exception>
 #include <memory>
 #include <numeric>
 #include <optional>
@@ -38,7 +39,6 @@ limitations under the License.
 #include "core/common/constants.h"
 #include "core/common/types.h"
 #include "core/framework/batch/decode_input_builder.h"
-#include "core/framework/config/model_config.h"
 #include "core/framework/model/aux_hidden_capture.h"
 #include "core/framework/model/seq_lens.h"
 #include "core/util/tensor_helper.h"
@@ -109,9 +109,6 @@ bool DFlashWorkerImpl::prepare_draft_metadata(ForwardInput& query_input) {
     return false;
   }
   meta.q_max_seq_len = num_decode_tokens_per_req;
-  if (!ModelConfig::is_python_model_impl(options_.model_impl())) {
-    return false;
-  }
   std::replace(params.parallel.dp_global_token_nums.begin(),
                params.parallel.dp_global_token_nums.end(),
                /*old_value=*/0,
@@ -175,16 +172,19 @@ DFlashWorkerImpl::~DFlashWorkerImpl() {
   drain_pending_execution();
 }
 
+void DFlashWorkerImpl::init_draft_state() {}
+
 bool DFlashWorkerImpl::init_model(const std::string& model_weights_path,
                                   int32_t random_seed,
                                   MasterStatus master_status) {
   const bool result = DraftModelSpecWorkerImpl::init_model(
       model_weights_path, random_seed, master_status);
-  if (draft_impl_->get_status() == WorkerImpl::Status::LOADED) {
+  if (result && draft_impl_->get_status() == WorkerImpl::Status::LOADED) {
     const auto& target_args = impl_->context_.get_model_args();
     target_is_hybrid_recurrent_ = has_linear_attention_layers(target_args);
     expected_context_hidden_size_ =
         AuxHiddenCapture::aux_hidden_dim(target_args);
+    init_draft_state();
   }
   return result;
 }
@@ -356,43 +356,34 @@ void DFlashWorkerImpl::prepare_decode_input(ForwardInput& input) const {
 std::optional<ForwardOutput> DFlashWorkerImpl::run_draft_and_verify(
     const ForwardInput& raw_input) {
   auto input = raw_input.clone();
+  prepare_decode_input(input);
   ForwardInput validate_input;
   ForwardInput draft_forward_input;
-  const auto [draft_token_ids, draft_logits] =
-      run_decode_draft(input, validate_input, draft_forward_input);
+  torch::Tensor draft_token_ids;
+  {
+    AUTO_COUNTER(speculative_execution_latency_seconds_draft);
+    auto query_input = make_draft_query_input(input);
+    prepare_query_inputs(query_input);
+    auto draft_output =
+        run_draft_forward(
+            query_input, draft_forward_input, prepare_stream_.get())
+            .value();
+    prepare_validate_inputs(input, validate_input);
+    auto& tokens = draft_output.sample_output.next_tokens;
+    maybe_broadcast_spec_tokens(tokens, input.sampling_params.sampling_mode());
+    draft_token_ids = tokens.view({-1, options_.num_speculative_tokens()});
+  }
   ForwardInput target_forward_input;
   auto target =
       run_target_forward(draft_token_ids, validate_input, target_forward_input);
   Timer validation_timer;
-  auto sample = xllm::rejection_sample(
-      input.sampling_params, draft_token_ids, draft_logits, target.logits);
+  auto sample = xllm::rejection_sample(input.sampling_params,
+                                       draft_token_ids,
+                                       /*draft_logits=*/{},
+                                       target.logits);
   COUNTER_ADD(speculative_execution_latency_seconds_validation,
               validation_timer.elapsed_seconds());
   return finalize_verify(input, std::move(target), std::move(sample));
-}
-
-std::pair<torch::Tensor, torch::Tensor> DFlashWorkerImpl::run_decode_draft(
-    ForwardInput& input,
-    ForwardInput& validate_input,
-    ForwardInput& draft_forward_input) {
-  prepare_decode_input(input);
-  Timer draft_timer;
-
-  auto query_input = make_draft_query_input(input);
-  prepare_query_inputs(query_input);
-
-  ForwardOutput draft_output =
-      run_draft_forward(query_input, draft_forward_input, prepare_stream_.get())
-          .value();
-  prepare_validate_inputs(input, validate_input);
-  maybe_broadcast_spec_tokens(draft_output.sample_output.next_tokens,
-                              input.sampling_params.sampling_mode());
-  COUNTER_ADD(speculative_execution_latency_seconds_draft,
-              draft_timer.elapsed_seconds());
-
-  return {draft_output.sample_output.next_tokens.view(
-              {-1, options_.num_speculative_tokens()}),
-          {}};
 }
 
 ForwardOutput DFlashWorkerImpl::run_target_forward(
@@ -616,52 +607,39 @@ void DFlashWorkerImpl::write_context_kv(
         << "Failed to wait for Host KV load completion before cache writes.";
   }
 
-#if defined(USE_NPU)
-  // PD PUSH: the draft context-KV scattered below is not covered by the target
-  // push, so wire the draft push here. Overwrite layer_synchronizer with a
-  // draft-sized one (one event per draft layer); the target's was already
-  // waited on before this runs, so the overwrite is safe. No-op when
-  // transfer_kv_infos is empty. NPU-only: the scatter's record_event loop is
-  // NPU-gated, so a non-NPU push would stall on events that never record.
-  KVTransferCompletion kv_transfers = [&]() {
-    if (options_.kv_push_enabled() && !input.transfer_kv_infos.empty()) {
-      std::shared_ptr<NPULayerSynchronizerImpl> layer_synchronizer =
-          std::make_shared<NPULayerSynchronizerImpl>(
-              draft_impl_->context_.get_model_args().n_layers());
-      input.input_params.parallel.layer_synchronizer = layer_synchronizer;
-      return KVTransferCompletion(kv_transfer_->push_kv_blocks_async(
-          input.transfer_kv_infos,
-          draft_impl_->context_.get_parallel_args(),
-          layer_synchronizer,
-          /*cache_namespace=*/CacheNamespace::SPEC_DRAFT));
+  auto write = [&] {
+    draft_impl_->write_context_kv(context_hidden,
+                                  positions_device,
+                                  new_cache_slots_device,
+                                  input.input_params);
+    if (wait_for_write) {
+      compute_stream_->synchronize();
     }
-    return KVTransferCompletion{};
-  }();
-#endif
-
-  CHECK(draft_impl_->write_context_kv(context_hidden,
-                                      positions_device,
-                                      new_cache_slots_device,
-                                      input.input_params))
-      << "DFlash context-KV scatter failed (layer_synchronizer record_event "
-         "returned false); PD-PUSH transfer would deadlock.";
-
-  // The context-KV scatter is the last device op of the step and is launched
-  // no-sync. Under schedule-overlap the scheduler dispatches the next step's
-  // host prep as soon as this step's host call returns, while this scatter may
-  // still be in flight. Sync so the next step's draft query reads a fully
-  // written context-KV cache instead of a partially scattered one.
-  if (wait_for_write) {
-    compute_stream_->synchronize();
-  }
+  };
 
 #if defined(USE_NPU)
-  // Wait for the draft KV push (if any) so the source draft cache is not
-  // overwritten by the next step while the transfer is still reading it
-  // (mirrors step_internal's wait_kv_push()). No-op when no push was issued.
-  kv_transfers.wait(
-      draft_impl_->context_.get_parallel_args().kv_transfer_groups(), device_);
+  if (options_.kv_push_enabled() && !input.transfer_kv_infos.empty()) {
+    const auto& context = draft_impl_->context_;
+    const auto& parallel = context.get_parallel_args();
+    auto synchronizer = std::make_shared<NPULayerSynchronizerImpl>(
+        context.get_model_args().n_layers());
+    input.input_params.parallel.layer_synchronizer = synchronizer;
+    KVTransferCompletion push(kv_transfer_->push_kv_blocks_async(
+        input.transfer_kv_infos,
+        parallel,
+        synchronizer,
+        draft_impl_->options().cache_namespace()));
+    try {
+      write();
+    } catch (const std::exception& error) {
+      synchronizer->abort();
+      LOG(FATAL) << "Draft context KV write failed during P/D PUSH: "
+                 << error.what();
+    }
+    return push.wait(parallel.kv_transfer_groups(), device_);
+  }
 #endif
+  write();
 }
 
 }  // namespace xllm
