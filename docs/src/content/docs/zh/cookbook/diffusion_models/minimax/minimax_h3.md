@@ -57,7 +57,7 @@ xllm serve \
   示例在 NPU 上使用 `fp16` autocast，要求 `--dit_minimax_h3_vae_decoder_partition=false`。
   音频解码使用 FP32。
 
-## 异步视频任务
+## 使用原始提示词生成视频
 
 如需直接传入提示词，安装 `pydantic>=2`，在上方命令中添加 `--dit_video_encoder_device=cpu`，
 由主节点加载 Qwen3-VL 编码器。也可将 `cpu` 换为独立设备。
@@ -67,7 +67,7 @@ curl http://127.0.0.1:8000/v1/videos -H 'Content-Type: application/json' \
   -d '{"prompt":"Three cats walk along a beach"}'
 ```
 
-`POST /v1/videos` 创建任务。`GET /v1/videos` 列出任务，
+`POST /v1/videos` 创建异步任务。`GET /v1/videos` 列出任务，
 `GET /v1/videos/{id}` 查询生命周期和进度，
 `GET /v1/videos/{id}/content?index=0&wait=true` 等待并下载结果。
 `DELETE /v1/videos/{id}` 请求取消或删除已结束的任务。运行中的任务在去噪第 0、1、3 步、每隔 4 至 8 步（取决于总步数和卡数）以及解码前检查取消状态。
@@ -76,7 +76,17 @@ curl http://127.0.0.1:8000/v1/videos -H 'Content-Type: application/json' \
 1,032,192 像素（`--dit_generation_image_area_max`）。生成 1344x768 的 15 秒视频时，
 为每个 worker 设置 `--output_shm_size=1100` MiB 或关闭共享内存。
 
-设置 `task=fl2va` 或 `ref2va`，并按序传入包含模态和 Base64 数据的 `media_sources`。
+如需直接获取单个 MP4，请使用 `POST /v1/videos/sync`。该接口接受相同的 JSON 或
+multipart 请求，包括媒体和 `cache_dit_params.static_step_mask`，也支持
+`--dit_video_encoder_device=shared`。省略 `num_outputs_per_prompt` 或将其设为 `1`；
+多输出请求返回 HTTP 400。成功时响应类型为 `video/mp4`，异步列表中不保留任务或结果。
+
+```bash
+curl --fail http://127.0.0.1:8000/v1/videos/sync -H 'Content-Type: application/json' \
+  -d '{"prompt":"Waves rolling onto a beach","num_outputs_per_prompt":1}' -o output.mp4
+```
+
+两个接口均可设置 `task=fl2va` 或 `ref2va`，并按序传入包含模态和 Base64 数据的 `media_sources`。
 FL2VA 接受一张或两张图像。单尾帧设置 `name=last_image`。Ref2VA 要求视觉输入，
 最多接受九张图、三个视频和三段独立音频，总数不超过十二项。视频参考可设置
 `use_audio=true` 复用同一文件的音轨。Ref2VA 也接受 multipart 文件上传，按序传入

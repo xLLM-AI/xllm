@@ -64,7 +64,7 @@ xllm serve \
   requires `--dit_minimax_h3_vae_decoder_partition=false`. Audio decoding stays
   in FP32.
 
-## Asynchronous video jobs
+## Raw prompt video generation
 
 Install `pydantic>=2` and add `--dit_video_encoder_device=cpu` to the command above
 to load Qwen3-VL on the leader. A dedicated device can replace `cpu`.
@@ -74,7 +74,7 @@ curl http://127.0.0.1:8000/v1/videos -H 'Content-Type: application/json' \
   -d '{"prompt":"Three cats walk along a beach"}'
 ```
 
-`POST /v1/videos` creates a job. `GET /v1/videos` lists jobs,
+`POST /v1/videos` creates an asynchronous job. `GET /v1/videos` lists jobs,
 `GET /v1/videos/{id}` returns its lifecycle and progress, and
 `GET /v1/videos/{id}/content?index=0&wait=true` waits for and downloads a result.
 `DELETE /v1/videos/{id}` requests cancellation or removes a finished job.
@@ -86,7 +86,18 @@ or earlier under pressure (64 jobs, 1 GiB of MP4s). Use the matching
 1,032,192 pixels per frame (`--dit_generation_image_area_max`). For 15 seconds
 at 1344x768, allow `--output_shm_size=1100` MiB per worker or disable SHM.
 
-Set `task` to `fl2va` or `ref2va` and pass ordered `media_sources` with
+To receive a single MP4 directly, use `POST /v1/videos/sync`. It accepts the
+same JSON or multipart input, including media and `cache_dit_params.static_step_mask`,
+and supports `--dit_video_encoder_device=shared`. Omit `num_outputs_per_prompt`
+or set it to `1`; multiple outputs return HTTP 400. The response is `video/mp4`
+on success. No job or downloadable result is retained in the asynchronous list.
+
+```bash
+curl --fail http://127.0.0.1:8000/v1/videos/sync -H 'Content-Type: application/json' \
+  -d '{"prompt":"Waves rolling onto a beach","num_outputs_per_prompt":1}' -o output.mp4
+```
+
+For either endpoint, set `task` to `fl2va` or `ref2va` and pass ordered `media_sources` with
 `modality` and Base64 data. FL2VA accepts one or two images. Set
 `name=last_image` for a tail-only keyframe. Ref2VA requires visual input and
 accepts up to nine images, three videos, and three standalone audio clips,

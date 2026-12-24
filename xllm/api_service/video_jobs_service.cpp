@@ -26,8 +26,11 @@ limitations under the License.
 #include <mutex>
 #include <nlohmann/json.hpp>
 #include <ranges>
+#include <unordered_map>
+#include <utility>
 
 #include "api_service/multipart_form_data.h"
+#include "api_service/openai_json.h"
 #include "api_service/request_id.h"
 #include "core/distributed_runtime/dit_master.h"
 #include "core/util/scope_guard.h"
@@ -39,6 +42,7 @@ namespace {
 namespace py = pybind11;
 using Json = nlohmann::json;
 using Clock = std::chrono::steady_clock;
+using api_service::VideoHttpResponse;
 constexpr size_t kMaxUpload = 128ULL << 20;
 
 void reply(brpc::Controller* ctrl, const Json& value, int code = 200) {
@@ -57,6 +61,7 @@ double milliseconds(Clock::time_point start) {
 }
 
 struct VideoJob final {
+  bool sync = false;
   std::vector<std::shared_ptr<DiTRequestControl>> controls;
   Clock::time_point received_at = Clock::now();
   Clock::time_point encoding_queued_at;
@@ -115,6 +120,9 @@ class VideoJobStore final {
   bthread::Mutex mutex;
   bthread::ConditionVariable changed;
   std::list<std::shared_ptr<VideoJob>> jobs;
+  std::unordered_map<std::shared_ptr<VideoJob>,
+                     std::unique_ptr<VideoHttpResponse>>
+      sync_requests;
   bool stopping = false;
   size_t result_bytes = 0;
   size_t input_bytes = 0;
@@ -137,6 +145,7 @@ class VideoJobStore final {
   }
 
   bool make_room(size_t additional_jobs, size_t additional_result_bytes) {
+    additional_jobs += sync_requests.size();
     // An oversized result must not evict everything and still fail.
     size_t pinned_result_bytes = 0;
     for (const auto& job : jobs) {
@@ -163,10 +172,49 @@ class VideoJobStore final {
            result_bytes + additional_result_bytes <= max_result_bytes_;
   }
 
+  // Shutdown and completion compete for ownership of the same RPC. Never
+  // copy a large MP4 or run the brpc completion closure under the store lock.
+  void finish_sync(const std::shared_ptr<VideoJob>& job,
+                   std::unique_lock<bthread::Mutex>& lock,
+                   const Status& status,
+                   const std::string* video = nullptr) {
+    auto pending = sync_requests.extract(job);
+    lock.unlock();
+    if (pending.empty()) {
+      return;
+    }
+    auto& response = *pending.mapped();
+    if (is_job_cancelled(*job) || status.code() == StatusCode::CANCELLED) {
+      return error(response.controller(), 503, "Video request cancelled");
+    }
+    if (!status.ok()) {
+      const int32_t code = status.code() == StatusCode::RESOURCE_EXHAUSTED
+                               ? 429
+                               : api_service::openai_http_status(status.code());
+      return error(response.controller(), code, status.message());
+    }
+    CHECK(video != nullptr);
+    response.write_video(*video);
+  }
+
   void finish_output(const std::shared_ptr<VideoJob>& job,
                      size_t index,
                      DiTRequestOutput output) {
-    std::lock_guard lock(mutex);
+    std::unique_lock lock(mutex);
+    Status status;
+    if (output.status && !output.status->ok()) {
+      status = *output.status;
+    } else if (output.outputs.size() != 1 ||
+               output.outputs.front().video.empty()) {
+      status = {StatusCode::UNKNOWN, "No video returned"};
+    }
+    if (job->sync) {
+      try_reserve_input_bytes(*job, /*total_bytes=*/0);
+      return finish_sync(job,
+                         lock,
+                         status,
+                         status.ok() ? &output.outputs.front().video : nullptr);
+    }
     auto& meta = job->metadata;
     const auto& control = *job->controls[index];
     if (index == 0 && control.worker_conditioning_ms > 0) {
@@ -180,11 +228,8 @@ class VideoJobStore final {
     std::string failure;
     if (is_job_cancelled(*job)) {
       candidate["status"] = "cancelled";
-    } else if (output.status && !output.status->ok()) {
-      failure = output.status->message();
-    } else if (output.outputs.size() != 1 ||
-               output.outputs.front().video.empty()) {
-      failure = "No video returned";
+    } else if (!status.ok()) {
+      failure = status.message();
     } else if (!make_room(/*additional_jobs=*/0,
                           output.outputs.front().video.size())) {
       failure = "Result storage full";
@@ -311,6 +356,10 @@ class __attribute__((visibility("hidden"))) VideoJobService::Impl {
           return error(ctrl, 400, reason);
         }
         job->pending_outputs = parsed_request->num_outputs_per_prompt;
+        if (const char* reason = VideoHttpResponse::validate_outputs(
+                ctrl->http_request(), job->pending_outputs)) {
+          return error(ctrl, 400, reason);
+        }
         job->videos.resize(job->pending_outputs);
         job->controls.reserve(job->pending_outputs);
         for (int32_t i = 0; i < job->pending_outputs; ++i) {
@@ -367,10 +416,29 @@ class __attribute__((visibility("hidden"))) VideoJobService::Impl {
                             /*additional_result_bytes=*/0)) {
         return error(ctrl, 429, "Video jobs full");
       }
-      store->jobs.push_back(job);
+      if (job->sync) {
+        // brpc also invokes this on normal completion. Only the control can
+        // outlive the RPC; never capture the controller or the service here.
+        ctrl->NotifyOnCancel(brpc::NewCallback(
+            +[](std::shared_ptr<DiTRequestControl> control) {
+              control->cancelled.store(true);
+            },
+            job->controls.front()));
+        ctrl->request_attachment().clear();
+        store->sync_requests.emplace(
+            job, std::make_unique<VideoHttpResponse>(ctrl, guard.release()));
+      } else {
+        store->jobs.push_back(job);
+        reply(ctrl, job->metadata);
+      }
       release_input.dismiss();
       rollback.dismiss();
-      reply(ctrl, job->metadata);
+    }
+    // Shutdown can detach a sync RPC before this task releases its
+    // reservations.
+    if (job->sync) {
+      pool.schedule([this, job] { submit(job); });
+      return;
     }
     pool.schedule([this, weak = std::weak_ptr(job)] {
       if (auto pending = weak.lock()) {
@@ -380,16 +448,22 @@ class __attribute__((visibility("hidden"))) VideoJobService::Impl {
   }
 
   // Called with the store locked, before ownership passes to DiTMaster.
-  void finish_unsubmitted(VideoJob& job, const Status& status) {
+  void finish_unsubmitted(const std::shared_ptr<VideoJob>& pending,
+                          const Status& status,
+                          std::unique_lock<bthread::Mutex>& lock) {
+    auto& job = *pending;
     for (int32_t i = 0; i < job.pending_outputs; ++i) {
       master->get_rate_limiter()->decrease_one_request();
+    }
+    store->try_reserve_input_bytes(job, /*total_bytes=*/0);
+    job.pending_outputs = 0;
+    if (job.sync) {
+      return store->finish_sync(pending, lock, status);
     }
     if (!is_job_cancelled(job)) {
       job.metadata["error"] = {{"message", status.message()}};
     }
     job.metadata["status"] = is_job_cancelled(job) ? "cancelled" : "failed";
-    store->try_reserve_input_bytes(job, /*total_bytes=*/0);
-    job.pending_outputs = 0;
     job.finished_at = Clock::now();
     job.metadata["end_to_end_ms"] = milliseconds(job.received_at);
     store->changed.notify_all();
@@ -398,14 +472,14 @@ class __attribute__((visibility("hidden"))) VideoJobService::Impl {
   void submit(const std::shared_ptr<VideoJob>& job) {
     std::unique_ptr<ParsedVideoRequest> parsed_request;
     {
-      std::lock_guard lock(store->mutex);
+      std::unique_lock lock(store->mutex);
       parsed_request = std::move(job->parsed_request);
       if (!parsed_request) {
         return;
       }
-      if (store->stopping) {
+      if (store->stopping || is_job_cancelled(*job)) {
         return finish_unsubmitted(
-            *job, {StatusCode::CANCELLED, "Video service stopping"});
+            job, {StatusCode::CANCELLED, "Video request cancelled"}, lock);
       }
       job->metadata["encoder_queue_ms"] = milliseconds(job->encoding_queued_at);
       job->metadata["status"] = "in_progress";
@@ -428,11 +502,12 @@ class __attribute__((visibility("hidden"))) VideoJobService::Impl {
           return true;
         });
     {
-      std::lock_guard lock(store->mutex);
+      std::unique_lock lock(store->mutex);
       if (input_budget_exceeded) {
         return finish_unsubmitted(
-            *job,
-            {StatusCode::RESOURCE_EXHAUSTED, "Video input budget exceeded"});
+            job,
+            {StatusCode::RESOURCE_EXHAUSTED, "Video input budget exceeded"},
+            lock);
       }
       if (prepared.input_params.encoder_inputs.size()) {
         job->metadata["preprocessing_ms"] = milliseconds(start);
@@ -441,11 +516,11 @@ class __attribute__((visibility("hidden"))) VideoJobService::Impl {
         job->metadata["conditioning_cache_hit"] = parsed_request->cache_hit;
       }
       if (!status.ok() || is_job_cancelled(*job)) {
-        return finish_unsubmitted(*job, status);
+        return finish_unsubmitted(job, status, lock);
       }
       if (store->stopping) {
         return finish_unsubmitted(
-            *job, {StatusCode::CANCELLED, "Video service stopping"});
+            job, {StatusCode::CANCELLED, "Video service stopping"}, lock);
       }
       size_t size = 0;
       const auto& inputs = prepared.input_params;
@@ -460,8 +535,9 @@ class __attribute__((visibility("hidden"))) VideoJobService::Impl {
       }
       if (!store->try_reserve_input_bytes(*job, size)) {
         return finish_unsubmitted(
-            *job,
-            {StatusCode::RESOURCE_EXHAUSTED, "Video input budget exceeded"});
+            job,
+            {StatusCode::RESOURCE_EXHAUSTED, "Video input budget exceeded"},
+            lock);
       }
       job->submitted_at = Clock::now();
       for (const auto& control : job->controls) {
@@ -493,8 +569,12 @@ VideoJobService::~VideoJobService() { prepare_for_shutdown(); }
 
 void VideoJobService::prepare_for_shutdown() {
   auto& store = *impl_->store;
-  std::lock_guard lock(store.mutex);
+  std::unique_lock lock(store.mutex);
   store.stopping = true;
+  auto requests = std::exchange(store.sync_requests, {});
+  for (const auto& job : std::views::keys(requests)) {
+    job->controls.front()->cancelled.store(true);
+  }
   for (const auto& job : store.jobs) {
     if (job->pending_outputs) {
       for (const auto& control : job->controls) {
@@ -503,6 +583,10 @@ void VideoJobService::prepare_for_shutdown() {
     }
   }
   store.changed.notify_all();
+  lock.unlock();
+  for (const auto& response : std::views::values(requests)) {
+    error(response->controller(), 503, "Video service stopping");
+  }
 }
 
 void VideoJobService::process(brpc::Controller* ctrl,
@@ -512,11 +596,13 @@ void VideoJobService::process(brpc::Controller* ctrl,
   const auto& uri = http.uri();
   const auto& path = uri.path();
   bool is_collection_path = path == "/v1/videos" || path == "/v1/videos/";
-  if (is_collection_path && http.method() == brpc::HTTP_METHOD_POST) {
+  const bool sync = VideoHttpResponse::is_sync(http);
+  if (sync || (is_collection_path && http.method() == brpc::HTTP_METHOD_POST)) {
     if (ctrl->request_attachment().size() > kMaxUpload) {
       return error(ctrl, 413, "Video input too large");
     }
     auto job = std::make_shared<VideoJob>();
+    job->sync = sync;
     auto& store = *impl_->store;
     std::lock_guard lock(store.mutex);
     if (store.stopping) {
@@ -567,7 +653,7 @@ void VideoJobService::process(brpc::Controller* ctrl,
       }
       auto pending_request = std::move(job->parsed_request);
       if (pending_request) {
-        impl_->finish_unsubmitted(*job, Status());
+        impl_->finish_unsubmitted(job, Status(), lock);
       } else {
         job->metadata["status"] = "cancelling";
         store.changed.notify_all();
@@ -622,7 +708,6 @@ void VideoJobService::process(brpc::Controller* ctrl,
     return error(ctrl, 409, "Video not available");
   }
   lock.unlock();
-  ctrl->http_response().set_content_type("video/mp4");
-  ctrl->response_attachment().append(job->videos[index]);
+  VideoHttpResponse(ctrl, guard.release()).write_video(job->videos[index]);
 }
 }  // namespace xllm
