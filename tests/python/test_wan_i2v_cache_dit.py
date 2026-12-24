@@ -245,15 +245,16 @@ def test_rainfusion_switch_on_cached_step_and_reset() -> None:
     assert calls == [(8, 32, 16)] * 7
 
 
+def _sdpa(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, *, bsnd: bool) -> torch.Tensor:
+    return torch.nn.functional.scaled_dot_product_attention(
+        query.transpose(1, 2), key.transpose(1, 2), value.transpose(1, 2)
+    ).transpose(1, 2)
+
+
 @pytest.mark.parametrize("guidance", [1.0, 3.5])
 @pytest.mark.parametrize("setting", [None, "1"])
 def test_wan21_condition_kv_lifetime(monkeypatch: pytest.MonkeyPatch, guidance: float, setting: str | None) -> None:
-    def sdpa(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, *, bsnd: bool) -> torch.Tensor:
-        return torch.nn.functional.scaled_dot_product_attention(
-            query.transpose(1, 2), key.transpose(1, 2), value.transpose(1, 2)
-        ).transpose(1, 2)
-
-    monkeypatch.setattr("xllm.python.dit.models.transformers.wan_i2v._attention", sdpa)
+    monkeypatch.setattr("xllm.python.dit.models.transformers.wan_i2v._attention", _sdpa)
     monkeypatch.setenv("XLLM_WAN21_REUSE_CONDITION_KV", "0")
     baseline, model = _make_pipeline(torch.device("cpu"))
     for block in model.blocks:
@@ -306,12 +307,16 @@ def test_wan21_condition_kv_lifetime(monkeypatch: pytest.MonkeyPatch, guidance: 
     refs = []
     predictions = []
     projections = []
+    block_inputs = []
+    block_outputs = []
     fault = None
 
     def count_projection(module: torch.nn.Module, args: tuple[Any, ...]) -> None:
         projections.append(module)
 
     for block in model.blocks:
+        block.register_forward_pre_hook(lambda module, args: block_inputs.append(module))
+        block.register_forward_hook(lambda module, args, output: block_outputs.append(module))
         block.attn2.to_k.register_forward_pre_hook(count_projection)
         block.attn2.to_v.register_forward_pre_hook(count_projection)
         block.attn2.add_k_proj.register_forward_pre_hook(count_projection)
@@ -326,11 +331,11 @@ def test_wan21_condition_kv_lifetime(monkeypatch: pytest.MonkeyPatch, guidance: 
             assert cache is None
         if cache is not None and len(predictions) == 1:
             for item in cache.values():
-                refs.extend(weakref.ref(tensor) for tensor in vars(item).values())
+                refs.extend(weakref.ref(tensor) for tensor in (item.text_key, item.text_value, *item.image_kv))
             if guidance > 1:
                 for index in range(len(model.blocks)):
                     pos, neg = cache["positive", index], cache["negative", index]
-                    assert pos.image_key is neg.image_key and pos.image_value is neg.image_value
+                    assert pos.image_kv is neg.image_kv
                     assert not torch.equal(pos.text_key, neg.text_key)
         if len(predictions) == 2 and fault is not None and fault.args == ("hook",):
             raise fault
@@ -341,13 +346,18 @@ def test_wan21_condition_kv_lifetime(monkeypatch: pytest.MonkeyPatch, guidance: 
         refs.clear()
         predictions.clear()
         projections.clear()
+        block_inputs.clear()
+        block_outputs.clear()
         video = pipeline.forward(batch)[0][0]
         assert len(refs) == expected and all(ref() is None for ref in refs)
         if not generation["enable_cache_dit"]:
             branches = 2 if guidance > 1 else 1
+            per_step = branches * generation["num_inference_steps"]
+            # CFG prepares the first block once and finishes it separately for each branch.
+            expected_blocks = list(model.blocks)[int(guidance > 1) :] * per_step
+            assert block_inputs == block_outputs == expected_blocks
             for block in model.blocks:
                 attn = block.attn2
-                per_step = branches * generation["num_inference_steps"]
                 assert (
                     projections.count(attn.to_k) == projections.count(attn.to_v) == (branches if expected else per_step)
                 )
@@ -397,6 +407,7 @@ def test_wan21_condition_kv_lifetime(monkeypatch: pytest.MonkeyPatch, guidance: 
 
 @pytest.mark.parametrize("cache", [False, True])
 def test_wan22_matches_diffusers_across_expert_switch(cache: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("xllm.python.dit.models.transformers.wan_i2v._attention", _sdpa)
     monkeypatch.setenv("XLLM_WAN21_REUSE_CONDITION_KV", "1")
     if cache:
         pytest.importorskip("cache_dit")
@@ -450,6 +461,8 @@ def test_wan22_matches_diffusers_across_expert_switch(cache: bool, monkeypatch: 
         model.blocks = torch.nn.ModuleList(
             WanI2VBlock(block, _reference_modulation, _reference_gated_residual) for block in model.blocks
         )
+        for block in model.blocks:
+            block.attn2.set_processor(_WanAttentionProcessor(model._sp))
         setattr(reference, name, model)
     pipeline._pipeline = reference
     pipeline._components["scheduler"] = scheduler
