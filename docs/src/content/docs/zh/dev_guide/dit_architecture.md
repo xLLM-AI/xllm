@@ -95,6 +95,7 @@ DiTAPIService → DiTRequestParams → DiTMaster → DiTScheduler
 | Pipeline 家族 / 源码 | 条件输入 | Transformer TP / SP | Laser / 稀疏 Attention | VAE 路径 |
 | --- | --- | --- | --- | --- |
 | [FLUX.1-dev、Fill 和 Control](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/python/dit/pipelines/flux.py) | CLIP 和 T5 或外部 embedding | 单卡 | 仅支持稠密注意力 | 图像 VAE |
+| [FLUX.3 Image Klein](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/python/dit/pipelines/flux3.py) | Qwen3-VL 文本解码器 | [Transformer](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/python/dit/models/transformers/flux3.py) 仅支持 TP | 仅支持稠密注意力 | 图像 VAE |
 | [FLUX.2-dev](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/python/dit/pipelines/flux2.py) | 外部提供的 Mistral 隐藏状态 | [Transformer](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/python/dit/models/transformers/flux2.py) 仅支持 TP | 仅支持稠密注意力 | 图像 VAE |
 | [FLUX.2 Klein 4B / 9B](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/python/dit/pipelines/flux2.py) | DiT 进程内的 Qwen3 | [Transformer](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/python/dit/models/transformers/flux2.py) 仅支持 TP | 仅支持稠密注意力 | 图像 VAE |
 | [Qwen-Image-Edit 和 Edit Plus](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/python/dit/pipelines/qwen_image_edit.py) | Qwen2.5-VL 或外部 embedding | Python [Transformer](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/python/dit/models/transformers/qwen_image.py) 支持 TP、SP | 仅支持稠密注意力 | 图像 VAE 支持分块，要求 `vae_size=1` |

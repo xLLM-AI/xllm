@@ -75,19 +75,54 @@ void require_eager_single_request(const char* pipeline) {
   CHECK_EQ(DiTConfig::get_instance().max_requests_per_batch(), 1);
 }
 
-void validate_flux2(const DiTModelContext& context) {
-  require_eager_single_request("Python FLUX.2");
+void validate_flux_tp(const DiTModelContext& context, const char* pipeline) {
+  require_eager_single_request(pipeline);
   const DiTConfig& config = DiTConfig::get_instance();
   const DiTParallelArgs& parallel = context.parallel;
   CHECK(!config.dit_laser_attention_enabled() &&
         !config.dit_sparse_attention_enabled())
-      << "Python FLUX.2 requires dense attention";
+      << pipeline << " requires dense attention";
   CHECK(parallel.world_size == parallel.sizes.tp && parallel.sizes.vae == 1 &&
         parallel.sizes.text_encoder_tp == 1 &&
         (parallel.sizes.tp == 1 || parallel.tp.get() != nullptr))
-      << "Python FLUX.2 supports tensor parallelism only";
+      << pipeline << " supports tensor parallelism only";
   CHECK(context.loader.get_quant_args("transformer").quant_method().empty())
-      << "Python FLUX.2 requires dense floating point weights";
+      << pipeline << " requires dense floating point weights";
+}
+
+void validate_flux2(const DiTModelContext& context) {
+  validate_flux_tp(context, "FLUX.2");
+}
+
+void validate_flux3(const DiTModelContext& context) {
+  validate_flux_tp(context, "FLUX.3");
+}
+
+const char* validate_flux3_request(const DiTRequestParams& params) {
+  const auto& generation = params.generation_params;
+  const auto& input = params.input_params;
+  if (params.request_kind != DiTRequestKind::kImage ||
+      generation.num_images_per_prompt != 1 || input.prompt.empty() ||
+      !input.prompt_2.empty() || input.media_sources.size() != 0 ||
+      !input.tensor_sources.entries().empty()) {
+    return "FLUX.3 requires one caption and one output image";
+  }
+  if (generation.max_sequence_length < 1 ||
+      generation.max_sequence_length > 8192) {
+    return "FLUX.3 requires max_sequence_length between 1 and 8192";
+  }
+  if (generation.num_inference_steps > 1000 ||
+      generation.height % kFluxLatentUnit != 0 ||
+      generation.width % kFluxLatentUnit != 0) {
+    return "FLUX.3 requires 16-aligned dimensions and at most 1000 "
+           "steps";
+  }
+  if (!std::isfinite(generation.guidance_scale) ||
+      generation.true_cfg_scale != 1.0f || !input.negative_prompt.empty() ||
+      !input.negative_prompt_2.empty()) {
+    return "FLUX.3 does not support true CFG or negative prompts";
+  }
+  return nullptr;
 }
 
 template <bool RequiresPromptEmbed>
@@ -680,6 +715,9 @@ const std::unordered_map<std::string, DiTModelPolicy>& policy_table() {
         .image_cache_blocks = flux_cache_blocks,
         .validate = validate_flux,
         .validate_request = validate_flux_fill_request}},
+      {"Flux3DistilledModularPipeline",
+       {.validate = validate_flux3,
+        .validate_request = validate_flux3_request}},
       {"FluxControlPipeline",
        {.cache_dit = true,
         .image_cache_blocks = flux_cache_blocks,

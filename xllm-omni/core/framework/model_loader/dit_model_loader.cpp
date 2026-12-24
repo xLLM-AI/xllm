@@ -395,6 +395,13 @@ DiTModelLoader::DiTModelLoader(const std::string& model_root_path) {
     if (!spec.is_array() || spec.size() < 2 || spec[1].is_null()) {
       continue;
     }
+    // FLUX.3 loads its tokenizer from text_encoder and takes a full caption
+    // without the external prompt upsampler.
+    if (model_type_ == "Flux3DistilledModularPipeline" &&
+        (name == "tokenizer" || name == "prompt_upsampler" ||
+         name == "prompt_upsampler_processor")) {
+      continue;
+    }
     CHECK(spec[1].is_string()) << "Invalid component type for " << name;
     const std::string& subfolder =
         model_type_ == "MiniMaxH3ImagePipeline"
