@@ -1,6 +1,7 @@
 include(cc_library)
 
 add_subdirectory(vlm/mposition)
+add_subdirectory(dit/acceleration)
 
 if(USE_NPU)
   include_directories(
@@ -32,6 +33,8 @@ cc_library(
     :parallel_state
     :model_context
     :dit_cache
+    :dit_acceleration
+    :dit_acceleration_parallel
     :model_loader
     :layers
     :sampler

@@ -70,6 +70,31 @@ DEFINE_string(dit_h3_task_type,
               "fl2va",
               "MiniMax-H3 task type: fl2va or ref2va.");
 
+DEFINE_bool(dit_acceleration_enabled,
+            false,
+            "Enable joint audio-video diffusion denoising acceleration for "
+            "MiniMax-H3 (spectral gate, damped secant extrapolation and "
+            "refresh-anchored integration correction).");
+
+DEFINE_double(dit_acceleration_spectral_threshold,
+              0.3,
+              "Relative weighted high-frequency spectral change threshold "
+              "that forces a DiT refresh step.");
+
+DEFINE_double(dit_acceleration_spectral_power,
+              3.0,
+              "Radial frequency weighting power used by the spectral gate.");
+
+DEFINE_int64(dit_acceleration_max_reuse_steps,
+             4,
+             "Maximum consecutive DiT cache reuse steps before a forced "
+             "refresh step.");
+
+DEFINE_string(dit_acceleration_step_log_path,
+              "",
+              "Optional JSONL file path that receives per-step diffusion "
+              "acceleration decision logs.");
+
 DEFINE_int64(dit_generation_image_area_max,
              0,
              "Maximum allowed image area (width * height) for image generation "
@@ -139,6 +164,11 @@ void DiTConfig::from_flags() {
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_debug_print);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_laser_attention_enabled);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_h3_task_type);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_acceleration_enabled);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_acceleration_spectral_threshold);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_acceleration_spectral_power);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_acceleration_max_reuse_steps);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_acceleration_step_log_path);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_generation_image_area_max);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_vae_image_size);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_enable_vae_tiling);
@@ -166,6 +196,11 @@ void DiTConfig::from_json(const JsonReader& json) {
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_debug_print);
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_laser_attention_enabled);
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_h3_task_type);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(dit_acceleration_enabled);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(dit_acceleration_spectral_threshold);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(dit_acceleration_spectral_power);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(dit_acceleration_max_reuse_steps);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(dit_acceleration_step_log_path);
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_generation_image_area_max);
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_vae_image_size);
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_enable_vae_tiling);
@@ -208,6 +243,16 @@ void DiTConfig::append_config_json(nlohmann::ordered_json& config_json) const {
       config_json, default_config, dit_laser_attention_enabled);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, dit_h3_task_type);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, dit_acceleration_enabled);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, dit_acceleration_spectral_threshold);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, dit_acceleration_spectral_power);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, dit_acceleration_max_reuse_steps);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, dit_acceleration_step_log_path);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, dit_generation_image_area_max);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(

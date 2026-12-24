@@ -391,6 +391,11 @@ engine 从正常回收的结果统计逐位置前缀接受概率
 | `dit_debug_print` | `bool` | `false` | 是否打印 DiT 模型 debug 信息。 |
 | `dit_generation_image_area_max` | `int64` | `0` | 图像生成请求允许的最大图像面积（宽 * 高）；`0` 表示不限制。 |
 | `dit_h3_task_type` | `string` | `"fl2va"` | MiniMax-H3 任务类型：`fl2va` 或 `ref2va`。 |
+| `dit_acceleration_enabled` | `bool` | `false` | 是否为 MiniMax-H3 启用音视频联合去噪加速策略（频谱门控、阻尼割线速度外推与刷新锚定积分修正）。 |
+| `dit_acceleration_spectral_threshold` | `double` | `0.3` | 加速频谱门控阈值：生成视频状态相对刷新参考的加权高频频谱变化超过该值时，该步强制刷新并执行 DiT。 |
+| `dit_acceleration_spectral_power` | `double` | `3.0` | 加速频谱门控的径向频率加权幂次。 |
+| `dit_acceleration_max_reuse_steps` | `int64` | `4` | 单段复用内连续缓存复用的最大步数，超过后强制刷新一步。 |
+| `dit_acceleration_step_log_path` | `string` | `""` | 可选的 JSONL 日志文件路径，逐步记录加速决策（分支、触发原因、门控值、各阶段耗时）。 |
 | `dit_enable_vae_tiling` | `bool` | `false` | 是否启用 VAE tiling，目前仅支持 `qwen-image-edit-plus`。 |
 | `dit_vae_image_size` | `int64` | `1048576` | Qwen-Image-Edit-Plus VAE 用于计算维度的 image size。 |
 | `dit_sparse_attention_enabled` | `bool` | `false` | 是否为 WAN 启用 block-wise sparse attention / RainFusion。 |

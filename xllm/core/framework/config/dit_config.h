@@ -55,6 +55,11 @@ class DiTConfig final {
          "dit_debug_print",
          "dit_laser_attention_enabled",
          "dit_h3_task_type",
+         "dit_acceleration_enabled",
+         "dit_acceleration_spectral_threshold",
+         "dit_acceleration_spectral_power",
+         "dit_acceleration_max_reuse_steps",
+         "dit_acceleration_step_log_path",
          "dit_generation_image_area_max",
          "dit_vae_image_size",
          "dit_enable_vae_tiling",
@@ -95,6 +100,16 @@ class DiTConfig final {
   PROPERTY(bool, dit_laser_attention_enabled) = false;
 
   PROPERTY(std::string, dit_h3_task_type) = "fl2va";
+
+  PROPERTY(bool, dit_acceleration_enabled) = false;
+
+  PROPERTY(double, dit_acceleration_spectral_threshold) = 0.3;
+
+  PROPERTY(double, dit_acceleration_spectral_power) = 3.0;
+
+  PROPERTY(int64_t, dit_acceleration_max_reuse_steps) = 4;
+
+  PROPERTY(std::string, dit_acceleration_step_log_path) = "";
 
   PROPERTY(int64_t, dit_generation_image_area_max) = 0;
 

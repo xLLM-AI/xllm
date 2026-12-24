@@ -410,6 +410,16 @@ DECLARE_bool(dit_laser_attention_enabled);
 
 DECLARE_string(dit_h3_task_type);
 
+DECLARE_bool(dit_acceleration_enabled);
+
+DECLARE_double(dit_acceleration_spectral_threshold);
+
+DECLARE_double(dit_acceleration_spectral_power);
+
+DECLARE_int64(dit_acceleration_max_reuse_steps);
+
+DECLARE_string(dit_acceleration_step_log_path);
+
 DECLARE_bool(use_audio_in_video);
 
 // --- kernel config ---

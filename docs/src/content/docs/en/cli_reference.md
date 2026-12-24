@@ -404,6 +404,11 @@ flag defaults to false and leaves fixed-width MTP unchanged when disabled.
 | `dit_debug_print` | `bool` | `false` | Whether to print debug information for DiT models. |
 | `dit_generation_image_area_max` | `int64` | `0` | Maximum allowed image area (`width * height`) for image generation requests. `0` means no limit. |
 | `dit_h3_task_type` | `string` | `"fl2va"` | MiniMax-H3 task type: `fl2va` or `ref2va`. |
+| `dit_acceleration_enabled` | `bool` | `false` | Whether to enable the joint audio-video diffusion denoising acceleration strategy for MiniMax-H3 (spectral gate, damped secant velocity extrapolation and refresh-anchored integration correction). |
+| `dit_acceleration_spectral_threshold` | `double` | `0.3` | Relative weighted high-frequency spectral change threshold for the acceleration gate. Above this value the step refreshes through the DiT. |
+| `dit_acceleration_spectral_power` | `double` | `3.0` | Radial frequency weighting power used by the acceleration spectral gate. |
+| `dit_acceleration_max_reuse_steps` | `int64` | `4` | Maximum number of consecutive cache reuse steps in one reuse segment before a forced refresh step. |
+| `dit_acceleration_step_log_path` | `string` | `""` | Optional JSONL file path that receives per-step acceleration decision logs (branch, trigger reason, gate value, timings). |
 | `dit_enable_vae_tiling` | `bool` | `false` | Whether to enable VAE tiling. Currently only supported for `qwen-image-edit-plus`. |
 | `dit_vae_image_size` | `int64` | `1048576` | Qwen-Image-Edit-Plus VAE image size used to calculate dimensions. |
 | `dit_sparse_attention_enabled` | `bool` | `false` | Whether to enable block-wise sparse attention / RainFusion for WAN. |
