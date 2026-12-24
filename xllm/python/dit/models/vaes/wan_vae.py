@@ -34,6 +34,11 @@ from xllm.python.dit.parallel import StateDictShard, load_component_weights
 # elements per channel onward, so keep the large activations sharded.
 _MIN_LOCAL_NORM_ELEMENTS = 64 * 1024
 
+# With a zero tail, the first stationary chunks of the standard I2V
+# encoder end at frame 24 for the prefix and frame 116 for the output.
+_I2V_PREFIX_CHUNKS = 7
+_I2V_ENCODING_CHUNKS = 30
+
 
 class WanVAEParallel:
     """Shard spatial convolutions along height around Wan's global attention."""
@@ -170,6 +175,58 @@ class WanVAE(AutoencoderKLWan):
 
     parallel: WanVAEParallel | None = None
 
+    def _can_reuse_zero_tail(self, x: torch.Tensor) -> bool:
+        return (
+            not self.training
+            and not torch.is_grad_enabled()
+            and self.config.patch_size is None
+            and not self.config.is_residual
+            and not self.config.attn_scales
+            and self.config.num_res_blocks == 2
+            and len(self.config.dim_mult) == 4
+            and tuple(self.config.temperal_downsample) == (False, True, True)
+            # Reduce contiguous planes before slicing to avoid copying the entire strided tail.
+            and not x.flatten(3).any(dim=-1)[:, :, 1:].any().item()
+        )
+
+    def _encode_image_condition(self, x: torch.Tensor) -> list[torch.Tensor]:
+        encoder = self.encoder
+        # Two residual pairs and the first temporal downsample look back
+        # 2 + 8 + 8 + 2 = 20 input frames. Chunk 6 ends at frames 22 and 24.
+        prefix = encoder.down_blocks[:6]
+        suffix = encoder.down_blocks[6:]
+        chunks = []
+        stationary = None
+        output_history = None
+        # Later stages add 16 + 4 + 32 + 32 + 8 frames for a total lookback of 112.
+        for index in range(_I2V_ENCODING_CHUNKS):
+            if stationary is None:
+                end = 1 + 4 * index
+                start = max(0, end - 4)
+                history = x[:, :, max(0, start - 2) : start] if start else None
+                states = encoder.conv_in(x[:, :, start:end], history)
+                cursor = [0]
+                for block in prefix:
+                    states = block(states, feat_cache=self._enc_feat_map, feat_idx=cursor)
+                suffix_start = cursor[0]
+                if index + 1 == _I2V_PREFIX_CHUNKS:
+                    stationary = states
+                    # No later chunk reads the prefix history. Keep the suffix slot indices intact.
+                    self._enc_feat_map[:suffix_start] = [None] * suffix_start
+            else:
+                states = stationary
+
+            # Only the prefix is stationary. Advance the remaining causal caches
+            # for every chunk, starting after the slots consumed by the prefix.
+            cursor = [suffix_start]
+            for block in suffix:
+                states = block(states, feat_cache=self._enc_feat_map, feat_idx=cursor)
+            states = encoder.mid_block(states, feat_cache=self._enc_feat_map, feat_idx=cursor)
+            states = encoder.nonlinearity(encoder.norm_out(states))
+            chunks.append(encoder.conv_out(states, output_history))
+            output_history = states if output_history is None else torch.cat((output_history[:, :, -1:], states), dim=2)
+        return chunks
+
     def _encode(self, x: torch.Tensor) -> torch.Tensor:
         _, _, frames, height, width = x.shape
         self.clear_cache()
@@ -180,6 +237,9 @@ class WanVAE(AutoencoderKLWan):
                 raise ValueError("Wan spatial encoding cannot be combined with Diffusers VAE tiling")
             return self.tiled_encode(x)
 
+        # Check the replicated input before splitting so all ranks run the same collectives.
+        chunks_needed = 1 + (frames - 1) // 4
+        reuse_tail = chunks_needed > _I2V_ENCODING_CHUNKS and self._can_reuse_zero_tail(x)
         if self.parallel is not None:
             latent_height, remainder = divmod(height, self.spatial_compression_ratio)
             if remainder:
@@ -190,12 +250,17 @@ class WanVAE(AutoencoderKLWan):
             self.parallel.set_height(latent_height)
             x = self.parallel.split(x)
 
-        chunks = []
-        for index in range(1 + (frames - 1) // 4):
-            self._enc_conv_idx = [0]
-            begin = 0 if index == 0 else 1 + 4 * (index - 1)
-            end = 1 + 4 * index
-            chunks.append(self.encoder(x[:, :, begin:end], feat_cache=self._enc_feat_map, feat_idx=self._enc_conv_idx))
+        if reuse_tail:
+            chunks = self._encode_image_condition(x)
+            chunks.extend([chunks[-1]] * (chunks_needed - len(chunks)))
+        else:
+            chunks = []
+            for index in range(chunks_needed):
+                self._enc_conv_idx = [0]
+                begin = 0 if index == 0 else 1 + 4 * (index - 1)
+                end = 1 + 4 * index
+                chunk = self.encoder(x[:, :, begin:end], feat_cache=self._enc_feat_map, feat_idx=self._enc_conv_idx)
+                chunks.append(chunk)
         encoded = self.quant_conv(torch.cat(chunks, dim=2))
         self.clear_cache()
         return encoded

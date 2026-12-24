@@ -29,7 +29,19 @@ from xllm.python.dit.models.transformers.wan_i2v import (
     _WanAttentionProcessor,
 )
 from xllm.python.dit.parallel import SequenceParallel
-from xllm.python.dit.pipelines.wan_i2v import WanI2VPipeline, _DenoisingStage
+from xllm.python.dit.pipelines.wan_i2v import WanI2VPipeline, _DenoisingStage, _to_rgb8
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("frames", [1, 16, 33])
+def test_rgb8_preserves_frame_order_and_truncation(dtype: torch.dtype, frames: int) -> None:
+    video = torch.linspace(-1.25, 1.25, 2 * 3 * frames * 5 * 7).reshape(2, 3, frames, 5, 7).to(dtype)
+    expected = ((video.float() * 0.5 + 0.5).clamp(0, 1) * 255).to(torch.uint8).transpose(1, 2)
+
+    result = _to_rgb8(video)
+
+    assert result.is_contiguous()
+    torch.testing.assert_close(result, expected, rtol=0, atol=0)
 
 
 def _identity(tensor: torch.Tensor) -> torch.Tensor:
@@ -246,6 +258,7 @@ def test_rainfusion_switch_on_cached_step_and_reset() -> None:
 
 
 def _sdpa(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, *, bsnd: bool) -> torch.Tensor:
+    assert bsnd
     return torch.nn.functional.scaled_dot_product_attention(
         query.transpose(1, 2), key.transpose(1, 2), value.transpose(1, 2)
     ).transpose(1, 2)

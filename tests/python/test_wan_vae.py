@@ -15,6 +15,8 @@
 """Check Wan VAE precision, spatial parallelism and NPU upsampling."""
 
 import os
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import timedelta
 from pathlib import Path
 
@@ -59,20 +61,71 @@ def test_pipeline_rejects_invalid_vae_precision() -> None:
         _make_pipeline("fp16")
 
 
-@torch.no_grad()
-def _compare_vae(rank: int, path: Path, decode_dtype: torch.dtype) -> None:
+@contextmanager
+def _spatial_group(rank: int, path: Path) -> Iterator[WanVAEParallel]:
     torch.set_num_threads(1)
     dist.init_process_group(
         "gloo", init_method=(path / "gloo").as_uri(), rank=rank, world_size=3, timeout=timedelta(seconds=45)
     )
+
+    def gather(x: torch.Tensor) -> torch.Tensor:
+        result = x.new_empty((dist.get_world_size(), *x.shape))
+        dist.all_gather_into_tensor(result.flatten(0, 1), x)
+        return result
+
     try:
+        yield WanVAEParallel(rank, dist.get_world_size(), gather)
+    finally:
+        dist.destroy_process_group()
 
-        def gather(x: torch.Tensor) -> torch.Tensor:
-            result = x.new_empty((dist.get_world_size(), *x.shape))
-            dist.all_gather_into_tensor(result.flatten(0, 1), x)
-            return result
 
-        group = WanVAEParallel(rank, dist.get_world_size(), gather)
+@torch.no_grad()
+def _compare_image_condition(path: Path, reference: AutoencoderKLWan, group: WanVAEParallel | None) -> None:
+    with safe_open(path / "diffusion_pytorch_model.safetensors", framework="pt") as weights:
+        vae = load_vae(str(path), [weights], torch.device("cpu"), group)
+
+    # Four latent rows split 2/1/1. Only the last rank owns the nonzero tail pixel.
+    video = torch.zeros(1, 3, 125, 32, 24)
+    video[:, :, 0].normal_(generator=torch.Generator().manual_seed(42))
+    local_height = (16, 8, 8)[group.rank] if group is not None else 32
+    tolerance = 1e-5 if group is not None else 0
+    input_heights = []
+    output_calls = []
+    vae.encoder.conv_in.register_forward_pre_hook(lambda module, args: input_heights.append(args[0].size(-2)))
+    vae.encoder.conv_out.register_forward_pre_hook(lambda module, args: output_calls.append(1))
+    cases = ((117, 0, 30, 30), (121, 0, 7, 30), (125, 0, 7, 30), (121, 1, 31, 31), (125, 1, 32, 32))
+    for frames, last_pixel, prefix_count, output_count in cases:
+        input_heights.clear()
+        output_calls.clear()
+        sample = video[:, :, :frames].clone()
+        sample[0, -1, -1, -1, -1] = last_pixel
+        expected = reference.encode(sample).latent_dist.parameters
+        actual = vae.encode(sample).latent_dist.parameters
+        torch.testing.assert_close(actual, expected, rtol=tolerance, atol=tolerance)
+        assert input_heights == [local_height] * prefix_count
+        assert len(output_calls) == output_count
+
+
+def _compare_spatial_image_condition(rank: int, path: Path) -> None:
+    with _spatial_group(rank, path) as group:
+        _compare_image_condition(path, AutoencoderKLWan.from_pretrained(path), group)
+
+
+@pytest.mark.parametrize("spatial", [False, True])
+def test_image_condition_reuses_only_the_zero_tail(tmp_path: Path, spatial: bool) -> None:
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(42)
+        reference = AutoencoderKLWan(base_dim=4, z_dim=2).eval()
+        reference.save_pretrained(tmp_path)
+    if spatial:
+        torch.multiprocessing.spawn(_compare_spatial_image_condition, args=(tmp_path,), nprocs=3)
+    else:
+        _compare_image_condition(tmp_path, reference, None)
+
+
+@torch.no_grad()
+def _compare_vae(rank: int, path: Path, decode_dtype: torch.dtype) -> None:
+    with _spatial_group(rank, path) as group:
         with safe_open(path / "diffusion_pytorch_model.safetensors", framework="pt") as weights:
             serial = load_vae(str(path), [weights], torch.device("cpu"), decode_dtype=decode_dtype)
             spatial = load_vae(str(path), [weights], torch.device("cpu"), group, decode_dtype=decode_dtype)
@@ -123,8 +176,6 @@ def _compare_vae(rank: int, path: Path, decode_dtype: torch.dtype) -> None:
 
         with pytest.raises(ValueError, match="global attention only in the middle blocks"):
             load_vae(str(path / "attention"), [], torch.device("cpu"), group)
-    finally:
-        dist.destroy_process_group()
 
 
 @pytest.mark.parametrize("decode_dtype", [torch.float32, torch.bfloat16])

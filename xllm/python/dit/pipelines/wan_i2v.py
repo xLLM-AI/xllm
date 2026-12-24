@@ -43,6 +43,22 @@ if TYPE_CHECKING:
     from xllm.python.dit.cache_dit.runtime import CacheDiTRuntime
 
 
+_RGB_CHUNK_FRAMES = 16
+
+
+def _to_rgb8(video: torch.Tensor) -> torch.Tensor:
+    """Convert decoded BCFHW samples to contiguous BFCHW bytes for the native encoder."""
+    batch, channels, frames, height, width = video.shape
+    rgb = video.new_empty((batch, frames, channels, height, width), dtype=torch.uint8)
+    # A full FP32 copy of a 241-frame 720p video would take another 2.48 GiB.
+    for start in range(0, frames, _RGB_CHUNK_FRAMES):
+        end = min(start + _RGB_CHUNK_FRAMES, frames)
+        chunk = video[:, :, start:end].float().mul_(0.5).add_(0.5).clamp_(0, 1).mul_(255).to(torch.uint8)
+        rgb[:, start:end].copy_(chunk.transpose(1, 2))
+        del chunk
+    return rgb
+
+
 class _DenoisingStage(NamedTuple):
     transformer: WanI2VTransformer
     steps: slice
@@ -272,9 +288,7 @@ class WanI2VPipeline:
         video = pipeline.vae.decode(latents * std + mean, return_dict=False)[0]
         if not self._is_driver:
             return [], []
-        video = video.float().mul_(0.5).add_(0.5).clamp_(0, 1).mul_(255).to(torch.uint8)
-        # The native video encoder consumes B,F,C,H,W RGB8 tensors.
-        return [video.permute(0, 2, 1, 3, 4).contiguous()], []
+        return [_to_rgb8(video)], []
 
     def _begin_cache_request(
         self, generation: Mapping[str, Any], stage: _DenoisingStage, do_cfg: bool
