@@ -246,6 +246,7 @@ def test_rainfusion_switch_on_cached_step_and_reset() -> None:
 
 
 def _sdpa(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, *, bsnd: bool) -> torch.Tensor:
+    assert bsnd
     return torch.nn.functional.scaled_dot_product_attention(
         query.transpose(1, 2), key.transpose(1, 2), value.transpose(1, 2)
     ).transpose(1, 2)

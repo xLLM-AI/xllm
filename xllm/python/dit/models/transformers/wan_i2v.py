@@ -217,10 +217,9 @@ class _WanAttentionProcessor:
             query = attn.norm_q(attn.to_q(hidden_states)).unflatten(-1, (attn.heads, -1))
             if projected_condition is None:
                 projected_condition = _ProjectedCondition.project(attn, encoder_hidden_states)
-            bsnd = self._quantized_qkv_enabled
-            output = _attention(query, projected_condition.text_key, projected_condition.text_value, bsnd=bsnd)
+            output = _attention(query, projected_condition.text_key, projected_condition.text_value, bsnd=True)
             if projected_condition.image_kv is not None:
-                output = output + _attention(query, *projected_condition.image_kv, bsnd=bsnd)
+                output = output + _attention(query, *projected_condition.image_kv, bsnd=True)
             return attn.to_out[1](attn.to_out[0](output.flatten(-2)))
 
         async_exchange = self._sp.async_exchange
