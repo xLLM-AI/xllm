@@ -105,7 +105,9 @@ MiniMax-H3 在昇腾上使用 `--model_impl=python`。
 [后端注册](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/npu_model_metadata.h)
 保留 checkpoint 中的模型类型，允许用户自定义 `--model_id`。
 [`PyDiTModel`](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/dit/py_dit_model.cpp)
-为 Python pipeline 提供媒体预处理和进程组通信操作。
+为 Python pipeline 提供进程组通信操作。
+[媒体处理阶段](https://github.com/xLLM-AI/xllm/blob/main/xllm/python/dit/stages/minimax_h3_media.py)
+负责预处理关键帧，并调用视频和音频 VAE 编码参考图像、视频和音频。
 
 每个请求提供一个视频的 H3 prompt embedding 和 token tags。
 `prepare_conditioning()` 在去噪前处理这些特征。

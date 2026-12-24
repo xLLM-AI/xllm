@@ -50,7 +50,6 @@ def test_shared_conditioning_retains_only_live_candidates() -> None:
         encoder_tp=(0, 1, _identity),
         conditioning_cache_mib=1,
         encoder_offload="always",
-        prepare_keyframe_image=lambda image, *_: image,
     )
 
     class Encoder(nn.Module):

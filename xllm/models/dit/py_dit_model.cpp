@@ -22,7 +22,6 @@ limitations under the License.
 
 #include <cstdint>
 #include <functional>
-#include <optional>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -35,11 +34,6 @@ limitations under the License.
 #include "core/util/pybind_helper.h"
 #include "models/dit/dit_model_policy.h"
 #include "models/py_model_helper.h"
-
-#if defined(USE_NPU)
-#include "models/dit/processors/minimax_h3_audio_processor.h"
-#include "models/dit/processors/minimax_h3_visual_processor.h"
-#endif
 
 namespace xllm {
 namespace py = pybind11;
@@ -193,63 +187,6 @@ PyDiTModel::PyDiTModel(const DiTModelContext& context)
           }
           return tensor;
         });
-#if defined(USE_NPU)
-    const bool ref2va = config.dit_h3_task_type() == "ref2va";
-    const ModelContext vae_context = context.get_model_context("vae");
-    const auto& patch_size =
-        context.get_model_args(ref2va ? "transformer_ref" : "transformer")
-            .video_patch_size();
-    CHECK_EQ(patch_size.size(), 3);
-    const int64_t spatial_ratio = dit::product_checked(
-        vae_context.get_model_args().spatial_downsample_factors());
-    MiniMaxH3VisualProcessor visual_processor(
-        vae_context, /*canvas_multiple=*/spatial_ratio * patch_size[1]);
-    if (!ref2va) {
-      pipeline_args["prepare_keyframe_image"] = py::cpp_function(
-          [processor = std::move(visual_processor)](torch::Tensor pixels,
-                                                    int64_t height,
-                                                    int64_t width,
-                                                    bool is_follower) mutable {
-            return processor->prepare_keyframe_image(
-                std::move(pixels), height, width, is_follower);
-          });
-    } else {
-      pipeline_args["prepare_reference_media"] =
-          py::cpp_function([processor = std::move(visual_processor)](
-                               torch::Tensor pixels,
-                               std::optional<double> source_fps,
-                               double target_fps,
-                               int64_t target_frames) mutable {
-            if (source_fps.has_value()) {
-              const auto [height, width] = processor->resolve_reference_canvas(
-                  pixels.size(2), pixels.size(3));
-              return processor->prepare_reference_video(std::move(pixels),
-                                                        *source_fps,
-                                                        target_fps,
-                                                        target_frames,
-                                                        height,
-                                                        width);
-            }
-            const auto [height, width] =
-                processor->resolve_reference_image_size(pixels.size(1),
-                                                        pixels.size(2));
-            return processor->prepare_reference_image(
-                std::move(pixels), height, width);
-          });
-      pipeline_args["prepare_reference_audio"] = py::cpp_function(
-          [processor = MiniMaxH3AudioProcessor(
-               context.get_model_context("audio_vae"), /*channel_count=*/2)](
-              const torch::Tensor& waveform,
-              int64_t target_frames,
-              double fps) {
-            torch::Tensor trimmed = processor->trim_reference_audio(
-                waveform, processor->max_reference_samples(target_frames, fps));
-            const int64_t latents =
-                processor->reference_audio_latents(trimmed.size(1));
-            return std::make_pair(std::move(trimmed), latents);
-          });
-    }
-#endif
   }
   if (minimax_h3 && config.dit_h3_task_type() == "ref2va") {
     if (config.dit_minimax_h3_vae_decoder_partition()) {

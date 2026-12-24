@@ -269,9 +269,6 @@ def _new_pipeline(
         sp_exchange=exchange,
         vae_gather=identity,
         task_type=task_type,
-        prepare_keyframe_image=identity,
-        prepare_reference_media=identity,
-        prepare_reference_audio=identity,
         w8a8_enabled=online,
         component_quantization=quantization,
     )
