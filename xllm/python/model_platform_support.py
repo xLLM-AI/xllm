@@ -20,6 +20,7 @@ MODEL_PLATFORM_SUPPORT: dict[str, dict[str, bool]] = {
     "qwen3_moe": {"cuda": False, "npu": True},
     "minimax_m3": {"cuda": False, "npu": True},
     "minimax_m3_dspark": {"cuda": False, "npu": True},
+    "qwen4": {"cuda": False, "npu": True},
     "qwen3_5": {"cuda": True, "npu": True},
     "qwen3_5_mtp": {"cuda": False, "npu": True},
     "qwen3_5_vl": {"cuda": False, "npu": True},

@@ -208,6 +208,16 @@ REGISTER_MODEL_ARGS(qwen3_5_moe_text, [&] {
                                 /*shared_expert_intermediate_size=*/512);
 });
 
+#if defined(USE_NPU)
+REGISTER_MODEL_ARGS(qwen4_moe_text, [&] {
+  LOAD_QWEN3_5_TEXT_TYPE_AND_DTYPE(/*default_model_type=*/"qwen4_moe_text");
+  LOAD_QWEN3_5_NEXT_COMPAT_ARGS(/*moe_intermediate_size=*/512,
+                                /*num_experts=*/256,
+                                /*num_experts_per_tok=*/8,
+                                /*shared_expert_intermediate_size=*/512);
+});
+#endif
+
 #undef LOAD_QWEN3_5_TEXT_TYPE_AND_DTYPE
 #undef LOAD_QWEN3_5_NEXT_COMPAT_ARGS
 #undef LOAD_QWEN3_5_ROPE_ARG

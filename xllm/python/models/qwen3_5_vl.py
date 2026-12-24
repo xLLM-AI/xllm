@@ -27,16 +27,22 @@ from xllm.python.models.qwen3_5 import Qwen3_5ForCausalLM
 from xllm.python.models.qwen3_vl import Qwen3VLVisionConfig, Qwen3VLVisionTransformer
 
 
-class Qwen3_5ForConditionalGeneration(Qwen3_5ForCausalLM):
-    def __init__(self, config: dict[str, Any], parallel_config: dict[str, Any], device: torch.device) -> None:
+class QwenVisionMixin:
+    cfg: Any
+    model: Any
+
+    @staticmethod
+    def _vision_config(config: dict[str, Any]) -> Qwen3VLVisionConfig:
         vision_config = dict(config)
         vision_config.setdefault("mm_deepstack_visual_indexes", [])
         vision_cfg = Qwen3VLVisionConfig.from_dict(vision_config)
         if vision_cfg.deepstack_visual_indexes:
-            raise ValueError("Qwen3.5 VLM does not support DeepStack visual indexes")
+            raise ValueError("Qwen VLM does not support DeepStack visual indexes")
         if vision_cfg.out_hidden_size != config["hidden_size"]:
             raise ValueError("vision output dimension must match the language model hidden size")
-        super().__init__(config, parallel_config, device)
+        return vision_cfg
+
+    def _init_vision(self, vision_cfg: Qwen3VLVisionConfig, config: dict[str, Any], device: torch.device) -> None:
         self.image_token_id = int(config.get("image_token_id", 248056))
         self.video_token_id = int(config.get("video_token_id", 248057))
         self.vision_model = Qwen3VLVisionTransformer(vision_cfg, device, ParallelLoadContext.from_config(self.cfg))
@@ -53,7 +59,7 @@ class Qwen3_5ForConditionalGeneration(Qwen3_5ForCausalLM):
     ) -> MultimodalEmbeddings:
         """Merge the current chunk's visual rows selected by the C++ MM gather."""
         modalities = [(image_embeds, self.image_token_id), (video_embeds, self.video_token_id)]
-        visual_rows = []
+        visual_rows: list[tuple[torch.Tensor, torch.Tensor]] = []
         for embeds, token_id in modalities:
             if embeds is None:
                 continue
@@ -71,6 +77,18 @@ class Qwen3_5ForConditionalGeneration(Qwen3_5ForCausalLM):
             inputs_embeds.index_copy_(0, indices, embeds.to(device=inputs_embeds.device, dtype=inputs_embeds.dtype))
         return MultimodalEmbeddings(inputs_embeds)
 
-    def load_weights(self, state_dicts: Sequence[StateDictLike]) -> None:
+    def _load_vision(self, state_dicts: Sequence[StateDictLike]) -> None:
         self.vision_model.load_weights(ScopedWeightLoader(state_dicts, src_prefixes=("model.visual.",)))
+
+
+class Qwen3_5ForConditionalGeneration(QwenVisionMixin, Qwen3_5ForCausalLM):
+    """Qwen3.5 text decoder with the shared Qwen image and video encoder."""
+
+    def __init__(self, config: dict[str, Any], parallel_config: dict[str, Any], device: torch.device) -> None:
+        vision_cfg = self._vision_config(config)
+        super().__init__(config, parallel_config, device)
+        self._init_vision(vision_cfg, config, device)
+
+    def load_weights(self, state_dicts: Sequence[StateDictLike]) -> None:
+        self._load_vision(state_dicts)
         super().load_weights(state_dicts)

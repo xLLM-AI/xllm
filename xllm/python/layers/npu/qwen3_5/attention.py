@@ -98,17 +98,17 @@ class NpuQwen3_5Attention(Qwen3_5Attention):
             self.k_norm.weight.add_(1.0)
         self._weights_reordered = True
 
-    def forward(
+    def _project_qkv(
         self,
         positions: torch.Tensor,
         hidden: torch.Tensor,
         mrope_cos_sin: torch.Tensor | None = None,
-    ) -> torch.Tensor:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
         flash_comm1 = get_flash_comm1_context()
         if flash_comm1 is not None:
             hidden = flash_comm1.gather(hidden)
         if not self.use_fused_qkv:
-            return super().forward(positions, hidden)
+            return super()._project_qkv(positions, hidden)
         if self._mrope_gather_pattern is None:
             raise RuntimeError("fused QKV mRoPE gather pattern is unavailable")
 
@@ -128,10 +128,21 @@ class NpuQwen3_5Attention(Qwen3_5Attention):
             self.head_dim,
         )
         num_tokens = qkvg.shape[0]
-        output = self.attn(
+        return (
             query.view(num_tokens, self.q_size),
             key.view(num_tokens, self.kv_size),
             value.view(num_tokens, self.kv_size),
+            gate.view(num_tokens, self.q_size),
         )
-        output = output * torch.sigmoid_(gate.view(num_tokens, self.q_size))
+
+    def forward(
+        self,
+        positions: torch.Tensor,
+        hidden: torch.Tensor,
+        mrope_cos_sin: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        query, key, value, gate = self._project_qkv(positions, hidden, mrope_cos_sin)
+        output = self.attn(query, key, value)
+        if gate is not None:
+            output = output * (torch.sigmoid_(gate) if self.use_fused_qkv else torch.sigmoid(gate))
         return self.o_proj(output)

@@ -99,6 +99,18 @@ def _register_builtin_models() -> None:
         "minimax_m3_dspark",
     )
     _register_model_path(
+        "xllm.python.models.qwen4",
+        "Qwen4MoeForCausalLM",
+        "Qwen4MoeForCausalLM",
+        "qwen4_moe_text",
+    )
+    _register_model_path(
+        "xllm.python.models.qwen4",
+        "Qwen4MoeForConditionalGeneration",
+        "Qwen4MoeForConditionalGeneration",
+        "qwen4_moe",
+    )
+    _register_model_path(
         "xllm.python.models.qwen3_5",
         "Qwen3_5ForCausalLM",
         "Qwen3_5ForCausalLM",
