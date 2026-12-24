@@ -16,6 +16,7 @@ limitations under the License.
 #include "core/kv_cache/storage/kv_cache_create_options.h"
 
 #include "core/kv_cache/layout/model_cache_layout.h"
+#include "core/kv_cache/layout/vmm_kv_layout.h"
 
 namespace xllm {
 
@@ -45,6 +46,14 @@ KVCacheCreateOptions::KVCacheCreateOptions(const ModelCacheLayout& layout)
   } else if (enable_indexer_cache_) {
     indexer_cache_enabled_layers_ = layout.indexer_layer_mask();
   }
+}
+
+CachePlacement KVCacheCreateOptions::placement(KVCacheTensorRole role) const {
+  if (enable_vmm_kvcache_) {
+    return VmmKVLayout::placement(role);
+  }
+  return static_layout_ ? CachePlacement::SHARED_SLAB
+                        : CachePlacement::RESIDENT;
 }
 
 torch::ScalarType KVCacheCreateOptions::kv_dtype() const {

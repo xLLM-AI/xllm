@@ -150,16 +150,15 @@ std::optional<VmmKVLayout> KVCapacityPlanner::prepare_virtual_memory(
       << "Virtual memory cannot use static shared KV cache slabs";
 
   VmmKVLayout layout(target);
-  int64_t state_bytes = target.linear_cache_size_in_bytes();
   const bool virtual_weights = LoadConfig::get_instance().enable_vmm_weights();
   if (draft != nullptr) {
     CHECK(!virtual_weights &&
           SpeculativeConfig::is_mtp_algorithm(options.speculative_algorithm()))
         << "Virtual KV cache requires co-located MTP without virtual weights";
     layout.append(VmmKVLayout(*draft));
-    state_bytes += draft->linear_cache_size_in_bytes();
   }
-  CHECK(!virtual_weights || state_bytes == 0)
+  const int64_t resident_bytes = layout.resident_bytes();
+  CHECK(!virtual_weights || resident_bytes == 0)
       << "Virtual weight memory does not support hybrid linear-state caches.";
 
   const size_t page_size = config.phy_page_granularity_size();
@@ -169,7 +168,7 @@ std::optional<VmmKVLayout> KVCapacityPlanner::prepare_virtual_memory(
         << "Virtual memory PD requires the main cache namespace only";
     CHECK(!config.vmm_elastic())
         << "Virtual memory PD requires a fixed pool (--vmm_elastic=false)";
-    CHECK_EQ(state_bytes, 0)
+    CHECK_EQ(resident_bytes, 0)
         << "Virtual memory PD supports only K/V/INDEX tensors";
     layout.validate_pd_page_size(page_size);
   }
@@ -178,12 +177,12 @@ std::optional<VmmKVLayout> KVCapacityPlanner::prepare_virtual_memory(
   const size_t pages_per_group = layout.physical_pages(page_size);
   const size_t blocks_per_group =
       layout.page_layout(page_size).blocks_per_page();
-  const size_t total_pages = prepare_pool(state_bytes);
+  const size_t total_pages = prepare_pool(resident_bytes);
   target
       .n_blocks(static_cast<int64_t>(total_pages / pages_per_group *
                                      blocks_per_group))
       .cache_size_in_bytes(static_cast<int64_t>(total_pages) * page_size +
-                           state_bytes);
+                           resident_bytes);
   return layout;
 }
 
@@ -206,13 +205,13 @@ KVCachePlan KVCapacityPlanner::plan(
       options_,
       plan.capacity,
       plan.draft_capacity ? &*plan.draft_capacity : nullptr,
-      [this](int64_t state_bytes) {
+      [this](int64_t resident_bytes) {
         auto& coordinator = DistributedVmmCoordinator::get_instance();
         coordinator.prepare_kv_cache_pool(
             options_,
             world_size_,
             worker_clients_.size(),
-            state_bytes,
+            resident_bytes,
             options_.encoder_cache_size_bytes(model_args_));
         return coordinator.get_num_total_phy_pages();
       });

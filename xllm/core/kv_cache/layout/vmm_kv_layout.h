@@ -15,12 +15,12 @@ limitations under the License.
 
 #pragma once
 
-#include <torch/types.h>
-
 #include <cstddef>
 #include <cstdint>
 #include <vector>
 
+#include "core/kv_cache/layout/cache_layout_types.h"
+#include "core/kv_cache/layout/kv_cache_tensor_role.h"
 #include "core/kv_cache/layout/vmm_kv_page_layout.h"
 
 namespace xllm {
@@ -33,7 +33,11 @@ class VmmKVLayout final {
  public:
   explicit VmmKVLayout(const KVCacheCapacity& capacity);
 
+  static CachePlacement placement(KVCacheTensorRole role);
+
   void append(VmmKVLayout layout);
+
+  int64_t resident_bytes() const { return resident_bytes_; }
 
   VmmKVPageLayout page_layout(size_t page_size) const;
   size_t physical_pages(size_t page_size) const;
@@ -41,6 +45,7 @@ class VmmKVLayout final {
   void validate_pd_page_size(size_t page_size) const;
 
  private:
+  int64_t resident_bytes_ = 0;
   std::vector<size_t> tensor_block_bytes_;
   std::vector<size_t> tensor_counts_;
 };

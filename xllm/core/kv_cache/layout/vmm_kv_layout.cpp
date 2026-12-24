@@ -18,14 +18,27 @@ limitations under the License.
 #include <glog/logging.h>
 
 #include "core/kv_cache/layout/kv_cache_capacity.h"
-#include "core/kv_cache/layout/kv_cache_shape.h"
 #include "core/kv_cache/layout/model_cache_layout.h"
 
 namespace xllm {
 
+CachePlacement VmmKVLayout::placement(KVCacheTensorRole role) {
+  switch (role) {
+    case KVCacheTensorRole::KEY:
+    case KVCacheTensorRole::VALUE:
+    case KVCacheTensorRole::INDEX:
+      return CachePlacement::VMM;
+    case KVCacheTensorRole::CONV:
+    case KVCacheTensorRole::SSM:
+      return CachePlacement::RESIDENT;
+    default:
+      LOG(FATAL) << "Unsupported virtual cache tensor: " << role.to_string();
+      return CachePlacement::RESIDENT;
+  }
+}
+
 VmmKVLayout::VmmKVLayout(const KVCacheCapacity& capacity) {
   const ModelCacheLayout& model_layout = *capacity.model_layout();
-  const torch::ScalarType dtype = model_layout.dtype();
   CHECK(!model_layout.is_grouped())
       << "Virtual memory does not support grouped KV cache";
   CHECK(!model_layout.enable_kpool_cache())
@@ -36,41 +49,46 @@ VmmKVLayout::VmmKVLayout(const KVCacheCapacity& capacity) {
       << "Virtual memory cannot use static shared KV cache slabs";
   CHECK(model_layout.full_kv_dtype() != CacheScalarType::FLOAT8_E4M3FN)
       << "Virtual memory does not support FP8 KV cache";
-  CHECK(capacity.scale_slot_size() == 0 &&
-        !capacity.enable_mla_kv_cache_quant())
+  CHECK(!model_layout.enable_kv_cache_quant() &&
+        !model_layout.enable_mla_kv_cache_quant())
       << "Virtual memory does not support quantized KV cache";
-  const KVCacheShape shape(capacity, model_layout);
-  CHECK(shape.has_value_cache_shape())
+  CHECK(model_layout.find_standard_row(KVCacheTensorRole::VALUE))
       << "Virtual memory requires separate key and value tensors";
-  CHECK(!capacity.enable_indexer_cache_quant() &&
-        !shape.has_index_cache_scale_shape())
+  CHECK(!model_layout.enable_indexer_cache_quant())
       << "Virtual memory does not support quantized indexer cache";
-  const size_t full_attention_layers = model_layout.full_layers().size();
-  const size_t indexer_count = model_layout.indexer_layers().size();
-  CHECK_GT(full_attention_layers, 0)
+  CHECK(!model_layout.full_layers().empty())
       << "Virtual memory requires at least one full-attention layer";
-  const size_t element_size = torch::elementSize(dtype);
-  tensor_block_bytes_.reserve(3);
-  tensor_counts_.reserve(3);
-  tensor_block_bytes_.emplace_back(VmmKVPageLayout::tensor_block_bytes(
-      shape.key_cache_shape(), element_size));
-  tensor_block_bytes_.emplace_back(VmmKVPageLayout::tensor_block_bytes(
-      shape.value_cache_shape(), element_size));
-  tensor_counts_.assign(2, full_attention_layers);
-  if (shape.has_index_cache_shape()) {
-    CHECK_EQ(dtype, torch::kBFloat16)
-        << "Virtual memory indexer cache requires BF16";
-    CHECK_EQ(shape.index_cache_shape().front(),
-             shape.key_cache_shape().front());
-    if (indexer_count > 0) {
-      tensor_block_bytes_.emplace_back(VmmKVPageLayout::tensor_block_bytes(
-          shape.index_cache_shape(), element_size));
-      tensor_counts_.emplace_back(indexer_count);
+  CHECK_GT(capacity.n_blocks(), 0);
+
+  const auto& rows = model_layout.allocation_rows();
+  tensor_block_bytes_.reserve(rows.size());
+  tensor_counts_.reserve(rows.size());
+  for (const auto& row : rows) {
+    if (row.role() == KVCacheTensorRole::INDEX) {
+      CHECK_EQ(row.dtype(), torch::kBFloat16)
+          << "Virtual memory indexer cache requires BF16";
+      CHECK_EQ(row.rows_per_unit(), 1)
+          << "Virtual memory does not support sharded indexer cache";
     }
+    // An unowned INDEX row must not change the common page alignment.
+    if (row.layers().empty()) {
+      continue;
+    }
+    if (placement(row.role()) == CachePlacement::RESIDENT) {
+      resident_bytes_ += row.bytes_per_unit_across_layers() *
+                         capacity.num_linear_state_blocks();
+      continue;
+    }
+    const int64_t bytes = row.bytes_per_unit();
+    CHECK_GT(bytes, 0) << "Virtual cache block must have positive size for "
+                       << row.role().to_string();
+    tensor_block_bytes_.emplace_back(static_cast<size_t>(bytes));
+    tensor_counts_.emplace_back(row.layers().size());
   }
 }
 
 void VmmKVLayout::append(VmmKVLayout layout) {
+  resident_bytes_ += layout.resident_bytes_;
   tensor_block_bytes_.reserve(tensor_block_bytes_.size() +
                               layout.tensor_block_bytes_.size());
   tensor_counts_.reserve(tensor_counts_.size() + layout.tensor_counts_.size());

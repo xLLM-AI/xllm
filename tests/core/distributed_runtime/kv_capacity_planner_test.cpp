@@ -131,6 +131,16 @@ TEST_F(KVCapacityPlannerTest, RejectsUnsupportedStorageFormatsBeforePool) {
   expect_rejection(capacity(), "NPU NZ");
 }
 
+TEST_F(KVCapacityPlannerTest, RejectsInvalidIndexerBlocksBeforePool) {
+  config_.vmm_elastic(false);
+  options_.enable_disagg_pd(true);
+  args_.index_n_heads(1).index_head_dim(0);
+  expect_rejection(capacity(), "positive size for index");
+  args_.index_head_dim(64);
+  estimate_.kv_split_size = 2;
+  expect_rejection(capacity(), "sharded indexer");
+}
+
 TEST_F(KVCapacityPlannerTest, RejectsIncompatiblePlacementBeforePool) {
   const auto target = capacity();
   options_.layerwise_split_size(2);
@@ -186,6 +196,40 @@ TEST_F(KVCapacityPlannerTest, ReservesHybridStateOnlyWithIndependentKVPool) {
   ASSERT_TRUE(layout);
   EXPECT_EQ(target.cache_size_in_bytes(), 16 * kPageSize + state);
   EXPECT_EQ(target.n_blocks(), 128);
+}
+
+TEST_F(KVCapacityPlannerTest, ReservesTargetAndDraftStateOutsideVirtualPages) {
+  args_.model_type("qwen3_5_text")
+      .n_layers(4)
+      .full_attention_interval(2)
+      .linear_num_key_heads(2)
+      .linear_num_value_heads(2)
+      .linear_key_head_dim(4)
+      .linear_value_head_dim(8)
+      .linear_conv_kernel_dim(3)
+      .mamba_ssm_dtype("float32");
+  estimate_.num_speculative_tokens = 2;
+  auto target = capacity();
+  args_.n_layers(2);
+  estimate_.num_speculative_tokens = 0;
+  estimate_.cache_namespace = CacheNamespace::SPEC_DRAFT;
+  const auto draft = capacity();
+
+  // The two target state layers each keep three FP32 checkpoints and four
+  // BF16 Conv steps. The single draft state layer keeps one and two.
+  const int64_t expected =
+      target.num_linear_state_blocks() * 2 * (3 * 256 + 4 * 64) +
+      draft.num_linear_state_blocks() * (256 + 2 * 64);
+  const auto layout = KVCapacityPlanner::prepare_virtual_memory(
+      options_, target, &draft, [expected](int64_t reserved) -> size_t {
+        EXPECT_EQ(reserved, expected);
+        return 7;
+      });
+  ASSERT_TRUE(layout);
+  EXPECT_EQ(layout->resident_bytes(), expected);
+  EXPECT_EQ(layout->physical_pages(kPageSize), 6u);
+  EXPECT_EQ(target.n_blocks(), 16);
+  EXPECT_EQ(target.cache_size_in_bytes(), 7 * kPageSize + expected);
 }
 
 TEST_F(KVCapacityPlannerTest, RequiresFixedMainCacheForTransfer) {

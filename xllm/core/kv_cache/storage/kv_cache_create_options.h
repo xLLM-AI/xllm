@@ -24,6 +24,7 @@ limitations under the License.
 #include <vector>
 
 #include "core/common/macros.h"
+#include "core/kv_cache/layout/cache_layout_types.h"
 #include "core/kv_cache/storage/kv_tensor_allocator.h"
 
 namespace xllm {
@@ -38,6 +39,8 @@ class KVCacheCreateOptions final {
   explicit KVCacheCreateOptions(const ModelCacheLayout& layout);
 
   PROPERTY(torch::Device, device) = torch::Device(torch::kCPU);
+  CachePlacement placement(KVCacheTensorRole role) const;
+
   // Legacy cache dtype; layout-bound construction resolves each tensor role.
   PROPERTY(torch::ScalarType, dtype) = torch::kBFloat16;
   torch::ScalarType kv_dtype() const;
