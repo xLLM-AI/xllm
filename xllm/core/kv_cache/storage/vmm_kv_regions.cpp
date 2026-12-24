@@ -22,7 +22,6 @@ limitations under the License.
 #include <limits>
 #include <memory>
 #include <numeric>
-#include <unordered_set>
 #include <utility>
 
 #include "core/framework/allocator/torch/mapped_virtual_memory_tensor_view.h"
@@ -77,94 +76,49 @@ std::optional<uint64_t> get_role_block_global_offset(
 
 }  // namespace
 
-std::vector<torch::Tensor> VmmKVRegions::create_k_tensors(
-    const std::vector<int64_t>& dims,
-    torch::ScalarType dtype,
-    int64_t num_layers,
-    const torch::Device& device,
-    size_t page_size,
-    const std::vector<bool>& layer_owned) {
-  k_block_bytes_ = VmmKVPageLayout::tensor_block_bytes(
-      dims, torch::scalarTypeToTypeMeta(dtype).itemsize());
-  return create_tensors(dims,
-                        dtype,
-                        num_layers,
-                        device,
-                        page_size,
-                        /*name=*/"K",
-                        k_regions_,
-                        layer_owned);
-}
-
-std::vector<torch::Tensor> VmmKVRegions::create_v_tensors(
-    const std::vector<int64_t>& dims,
-    torch::ScalarType dtype,
-    int64_t num_layers,
-    const torch::Device& device,
-    size_t page_size,
-    const std::vector<bool>& layer_owned) {
-  v_block_bytes_ = VmmKVPageLayout::tensor_block_bytes(
-      dims, torch::scalarTypeToTypeMeta(dtype).itemsize());
-  return create_tensors(dims,
-                        dtype,
-                        num_layers,
-                        device,
-                        page_size,
-                        /*name=*/"V",
-                        v_regions_,
-                        layer_owned);
-}
-
-std::vector<torch::Tensor> VmmKVRegions::create_index_tensors(
-    const std::vector<int64_t>& dims,
-    torch::ScalarType dtype,
-    int64_t num_layers,
-    const torch::Device& device,
-    size_t page_size,
-    const std::vector<bool>& layer_owned) {
-  CHECK_EQ(dtype, torch::kBFloat16)
-      << "Virtual memory INDEX cache supports only BF16 tensors";
-  index_block_bytes_ = VmmKVPageLayout::tensor_block_bytes(
-      dims, torch::scalarTypeToTypeMeta(dtype).itemsize());
-  return create_tensors(dims,
-                        dtype,
-                        num_layers,
-                        device,
-                        page_size,
-                        /*name=*/"INDEX",
-                        index_regions_,
-                        layer_owned);
+VmmKVRegions::TensorRegions& VmmKVRegions::tensor_regions(
+    KVCacheTensorRole role) {
+  switch (role) {
+    case KVCacheTensorRole::KEY:
+      return keys_;
+    case KVCacheTensorRole::VALUE:
+      return values_;
+    case KVCacheTensorRole::INDEX:
+      return indices_;
+    case KVCacheTensorRole::INDEX_SCALE:
+      return index_scales_;
+    default:
+      LOG(FATAL) << "Unsupported virtual cache storage: " << role.to_string();
+      return keys_;
+  }
 }
 
 std::vector<torch::Tensor> VmmKVRegions::create_tensors(
+    KVCacheTensorRole role,
     const std::vector<int64_t>& dims,
     torch::ScalarType dtype,
     int64_t num_layers,
     const torch::Device& device,
     size_t page_size,
-    const char* name,
-    std::vector<std::unique_ptr<MappedVirtualMemoryRegion>>& regions,
     const std::vector<bool>& layer_owned) {
+  auto& storage = tensor_regions(role);
+  auto& regions = storage.layers;
+  const char* name = role.to_string();
   CHECK(num_layers_ == 0 || num_layers_ == num_layers)
       << "Number of KV cache layers mismatch";
   CHECK(regions.empty()) << name << " tensors already created";
-  CHECK(!dims.empty()) << name << " tensor dims cannot be empty";
   CHECK_GT(num_layers, 0);
   CHECK(layer_owned.empty() ||
         layer_owned.size() == static_cast<size_t>(num_layers))
       << name << " cache ownership mask must match num_layers";
-  CHECK_GT(dims.front(), 0);
+
+  const size_t block_bytes =
+      VmmKVPageLayout::tensor_block_bytes(dims, torch::elementSize(dtype));
   CHECK(num_blocks_ == 0 || num_blocks_ == static_cast<size_t>(dims.front()))
       << "Number of KV cache blocks mismatch";
-
-  size_t size = torch::scalarTypeToTypeMeta(dtype).itemsize();
-  for (int64_t dim : dims) {
-    CHECK_GT(dim, 0);
-    CHECK_LE(size,
-             std::numeric_limits<size_t>::max() / static_cast<size_t>(dim));
-    size *= static_cast<size_t>(dim);
-  }
-
+  CHECK_LE(static_cast<size_t>(dims.front()),
+           std::numeric_limits<offset_t>::max() / block_bytes);
+  size_t size = static_cast<size_t>(dims.front()) * block_bytes;
   CHECK_GT(page_size, 0);
   CHECK_LE(size, std::numeric_limits<size_t>::max() - (page_size - 1));
   if (size % page_size != 0) {
@@ -189,34 +143,27 @@ std::vector<torch::Tensor> VmmKVRegions::create_tensors(
     tensors[i] = create_mapped_virtual_memory_tensor_view(
         *region, dtype, /*offset=*/0, dims);
     regions[i] = std::move(region);
+    ++storage.owners;
+  }
+  if (storage.owners != 0) {
+    storage.block_bytes = block_bytes;
   }
   return tensors;
 }
 
 size_t VmmKVRegions::mapping_block_bytes() const {
-  if (k_regions_.empty() || v_regions_.empty()) {
+  if (keys_.layers.empty() || values_.layers.empty() ||
+      index_scales_.block_bytes != 0 || mapping_unit_ == MappingUnit::BLOCK) {
     return 0;
   }
-  size_t common_bytes = 0;
-  const auto include_role = [&common_bytes](const auto& regions,
-                                            size_t block_bytes) {
-    if (std::any_of(regions.begin(), regions.end(), [](const auto& region) {
-          return region != nullptr;
-        })) {
-      common_bytes = std::gcd(common_bytes, block_bytes);
-    }
-  };
-  include_role(k_regions_, k_block_bytes_);
-  include_role(v_regions_, v_block_bytes_);
-  include_role(index_regions_, index_block_bytes_);
-  return common_bytes;
+  return std::gcd(std::gcd(keys_.block_bytes, values_.block_bytes),
+                  indices_.block_bytes);
 }
 
 bool VmmKVRegions::collect_page_targets(
     const std::vector<offset_t>& offsets,
     size_t common_block_bytes,
-    std::vector<std::pair<MappedVirtualMemoryRegion*, offset_t>>& targets)
-    const {
+    std::vector<PageTarget>& targets) const {
   const size_t model_block_bytes = mapping_block_bytes();
   if (model_block_bytes == 0 || common_block_bytes == 0 ||
       model_block_bytes % common_block_bytes != 0 ||
@@ -235,91 +182,151 @@ bool VmmKVRegions::collect_page_targets(
     }
   }
 
-  size_t pages_per_offset = 0;
-  const auto count_role_pages = [&pages_per_offset, common_block_bytes](
-                                    const auto& regions, size_t block_bytes) {
-    const size_t owned_layers = static_cast<size_t>(
-        std::count_if(regions.begin(), regions.end(), [](const auto& region) {
-          return region != nullptr;
-        }));
-    const size_t pages_per_tensor = block_bytes / common_block_bytes;
-    if (owned_layers == 0) {
-      return;
-    }
-    pages_per_offset += owned_layers * pages_per_tensor;
-  };
-  count_role_pages(k_regions_, k_block_bytes_);
-  count_role_pages(v_regions_, v_block_bytes_);
-  count_role_pages(index_regions_, index_block_bytes_);
+  // Complete logical pages have disjoint coverage. Keep the direct offset
+  // calculation for the worker's existing page and mapping-group protocol.
+  const size_t pages_per_offset =
+      keys_.owners * (keys_.block_bytes / common_block_bytes) +
+      values_.owners * (values_.block_bytes / common_block_bytes) +
+      indices_.owners * (indices_.block_bytes / common_block_bytes);
   targets.reserve(targets.size() + offsets.size() * pages_per_offset);
-
-  const auto append_role = [&offsets, &targets, this, common_block_bytes](
-                               const auto& regions, size_t block_bytes) {
-    const size_t pages_per_tensor = block_bytes / common_block_bytes;
-    for (const auto& region : regions) {
-      if (region == nullptr) {
-        continue;
-      }
-      const size_t page_span = pages_per_tensor * page_size_;
-      for (offset_t offset : offsets) {
-        if (static_cast<size_t>(offset) >
-            static_cast<size_t>(std::numeric_limits<offset_t>::max()) /
-                pages_per_tensor) {
-          LOG(ERROR) << "KV mapping offset exceeds supported range";
-          return false;
-        }
-        const size_t role_offset =
-            static_cast<size_t>(offset) * pages_per_tensor;
-        if (page_span > region->size() ||
-            role_offset > region->size() - page_span) {
-          LOG(ERROR) << "KV logical page exceeds its tensor region";
-          return false;
-        }
-        for (size_t page = 0; page < pages_per_tensor; ++page) {
-          targets.emplace_back(
-              region.get(),
-              static_cast<offset_t>(role_offset + page * page_size_));
-        }
-      }
+  for (const auto* storage : {&keys_, &values_, &indices_}) {
+    const size_t pages = storage->block_bytes / common_block_bytes;
+    if (pages == 0) {
+      continue;
     }
-    return true;
-  };
-  return append_role(k_regions_, k_block_bytes_) &&
-         append_role(v_regions_, v_block_bytes_) &&
-         append_role(index_regions_, index_block_bytes_);
-}
-
-bool VmmKVRegions::can_prepare_mapping(
-    const std::vector<offset_t>& offsets) const {
-  const std::unordered_set<offset_t> unique_offsets(offsets.begin(),
-                                                    offsets.end());
-  if (unique_offsets.size() != offsets.size()) {
-    return false;
-  }
-  std::vector<std::pair<MappedVirtualMemoryRegion*, offset_t>> targets;
-  if (!collect_page_targets(offsets, mapping_block_bytes(), targets)) {
-    return false;
-  }
-  return std::all_of(targets.begin(), targets.end(), [](const auto& target) {
-    return target.first->get_phy_page_id(target.second) < 0;
-  });
-}
-
-bool VmmKVRegions::map(const std::vector<offset_t>& offsets) {
-  std::vector<std::pair<MappedVirtualMemoryRegion*, offset_t>> targets;
-  return collect_page_targets(offsets, mapping_block_bytes(), targets) &&
-         MappedVirtualMemoryRegion::map_pages(targets);
-}
-
-bool VmmKVRegions::unmap(const std::vector<offset_t>& offsets) {
-  std::vector<std::pair<MappedVirtualMemoryRegion*, offset_t>> targets;
-  if (!collect_page_targets(offsets, mapping_block_bytes(), targets)) {
-    return false;
-  }
-  for (const auto& [region, offset] : targets) {
-    CHECK(region->unmap(offset));
+    for (offset_t offset : offsets) {
+      const size_t begin = static_cast<size_t>(offset) / page_size_ * pages;
+      append_pages(*storage, begin, begin + pages, targets);
+    }
   }
   return true;
+}
+
+void VmmKVRegions::append_pages(const TensorRegions& storage,
+                                size_t begin,
+                                size_t end,
+                                std::vector<PageTarget>& targets) const {
+  // Most growth touches at most one new page per owner. Delay allocation
+  // until the first transition so a shared-page hit needs no target buffer.
+  if (targets.empty()) {
+    targets.reserve(keys_.owners + values_.owners + indices_.owners +
+                    index_scales_.owners);
+  }
+  for (const auto& layer : storage.layers) {
+    if (!layer) {
+      continue;
+    }
+    for (size_t page = begin; page < end; ++page) {
+      targets.emplace_back(layer.get(),
+                           static_cast<offset_t>(page * page_size_));
+    }
+  }
+}
+
+bool VmmKVRegions::update_blocks(std::vector<int32_t> block_ids,
+                                 Operation operation) {
+  if (mapping_unit_ == MappingUnit::PAGE || keys_.owners == 0) {
+    return false;
+  }
+  if (block_ids.empty()) {
+    return true;
+  }
+  std::sort(block_ids.begin(), block_ids.end());
+  if (block_ids.front() < 0 ||
+      static_cast<size_t>(block_ids.back()) >= num_blocks_) {
+    return false;
+  }
+  const bool mapping = operation == Operation::MAP;
+  block_ids.erase(std::unique(block_ids.begin(), block_ids.end()),
+                  block_ids.end());
+  std::erase_if(block_ids, [&](int32_t block) {
+    return mapped_blocks_.contains(block) == mapping;
+  });
+  if (block_ids.empty()) {
+    return true;
+  }
+
+  std::vector<PageChange> changes;
+  changes.reserve(block_ids.size());
+  std::vector<PageTarget> targets;
+  for (auto* storage : {&keys_, &values_, &indices_, &index_scales_}) {
+    if (storage->owners != 0) {
+      collect_block_pages(*storage, block_ids, operation, changes, targets);
+    }
+  }
+
+  // The device batch rolls back on shortage. Publish no block or page
+  // references until every missing page has been mapped.
+  if (mapping) {
+    if (!targets.empty() && !MappedVirtualMemoryRegion::map_pages(targets)) {
+      return false;
+    }
+    mapping_unit_ = MappingUnit::BLOCK;
+    mapped_blocks_.insert(block_ids.begin(), block_ids.end());
+  } else {
+    for (const auto& [region, offset] : targets) {
+      CHECK(region->unmap(offset));
+    }
+    for (int32_t block : block_ids) {
+      mapped_blocks_.erase(block);
+    }
+  }
+  for (const auto& [storage, page, references] : changes) {
+    if (references == 0) {
+      storage->page_refs.erase(page);
+    } else {
+      storage->page_refs.insert_or_assign(page, references);
+    }
+  }
+  return true;
+}
+
+void VmmKVRegions::collect_block_pages(TensorRegions& storage,
+                                       const std::vector<int32_t>& block_ids,
+                                       Operation operation,
+                                       std::vector<PageChange>& changes,
+                                       std::vector<PageTarget>& targets) const {
+  // Sorted block IDs produce ordered byte intervals. Only the last page of
+  // one interval can also be covered by a later block.
+  const size_t first_change = changes.size();
+  const size_t bytes = storage.block_bytes;
+  for (size_t block : block_ids) {
+    const size_t begin = block * bytes / page_size_;
+    const size_t end = ((block + 1) * bytes - 1) / page_size_ + 1;
+    for (size_t page = begin; page < end; ++page) {
+      if (changes.size() > first_change && changes.back().page == page) {
+        ++changes.back().references;
+      } else {
+        changes.push_back({&storage, page, 1});
+      }
+    }
+  }
+
+  // Only transitions to or from zero need device work. Expand adjacent
+  // pages together across the owner layers.
+  size_t begin = 0;
+  size_t end = 0;
+  for (size_t i = first_change; i < changes.size(); ++i) {
+    auto& change = changes[i];
+    const auto it = storage.page_refs.find(change.page);
+    const size_t current = it == storage.page_refs.end() ? 0 : it->second;
+    change.references = operation == Operation::MAP
+                            ? current + change.references
+                            : current - change.references;
+    if (current != 0 && change.references != 0) {
+      continue;
+    }
+    if (change.page != end) {
+      if (begin != end) {
+        append_pages(storage, begin, end, targets);
+      }
+      begin = change.page;
+    }
+    end = change.page + 1;
+  }
+  if (begin != end) {
+    append_pages(storage, begin, end, targets);
+  }
 }
 
 std::optional<VmmKVBlockGlobalOffsets>
@@ -331,27 +338,36 @@ VmmKVRegions::get_global_offsets_for_block(int64_t layer_id,
                << ", block_id=" << block_id;
     return std::nullopt;
   }
-  if (k_regions_.empty() || v_regions_.empty()) {
+  if (index_scales_.block_bytes != 0 || (mapping_unit_ == MappingUnit::BLOCK &&
+                                         !mapped_blocks_.contains(block_id))) {
+    return std::nullopt;
+  }
+  if (keys_.layers.empty() || values_.layers.empty()) {
     LOG(ERROR) << "KV tensors not created";
     return std::nullopt;
   }
-  if (k_regions_[layer_id] == nullptr || v_regions_[layer_id] == nullptr) {
+  if (keys_.layers[layer_id] == nullptr ||
+      values_.layers[layer_id] == nullptr) {
     return std::nullopt;
   }
-  const auto k_offset = get_role_block_global_offset(
-      *k_regions_[layer_id], static_cast<size_t>(block_id), k_block_bytes_);
-  const auto v_offset = get_role_block_global_offset(
-      *v_regions_[layer_id], static_cast<size_t>(block_id), v_block_bytes_);
+  const auto k_offset =
+      get_role_block_global_offset(*keys_.layers[layer_id],
+                                   static_cast<size_t>(block_id),
+                                   keys_.block_bytes);
+  const auto v_offset =
+      get_role_block_global_offset(*values_.layers[layer_id],
+                                   static_cast<size_t>(block_id),
+                                   values_.block_bytes);
   if (!k_offset.has_value() || !v_offset.has_value()) {
     return std::nullopt;
   }
   VmmKVBlockGlobalOffsets offsets{
       k_offset.value(), v_offset.value(), std::nullopt};
-  if (!index_regions_.empty() && index_regions_[layer_id] != nullptr) {
+  if (!indices_.layers.empty() && indices_.layers[layer_id] != nullptr) {
     offsets.index_offset =
-        get_role_block_global_offset(*index_regions_[layer_id],
+        get_role_block_global_offset(*indices_.layers[layer_id],
                                      static_cast<size_t>(block_id),
-                                     index_block_bytes_);
+                                     indices_.block_bytes);
     if (!offsets.index_offset.has_value()) {
       return std::nullopt;
     }
@@ -369,15 +385,17 @@ std::pair<uint64_t, uint64_t> VmmKVRegions::get_global_offsets_for_block(
                << " (num_layers=" << num_layers_ << ")";
     return {kInvalidOffset, kInvalidOffset};
   }
-  if (k_regions_.empty() || v_regions_.empty()) {
+  if (index_scales_.block_bytes != 0 ||
+      (mapping_unit_ == MappingUnit::BLOCK &&
+       (block_size != keys_.block_bytes ||
+        !mapped_blocks_.contains(block_id)))) {
+    return {kInvalidOffset, kInvalidOffset};
+  }
+  if (keys_.layers.empty() || values_.layers.empty()) {
     LOG(ERROR) << "KV tensors not created";
     return {kInvalidOffset, kInvalidOffset};
   }
-  const bool has_index_regions = std::any_of(
-      index_regions_.begin(), index_regions_.end(), [](const auto& region) {
-        return region != nullptr;
-      });
-  if (k_block_bytes_ != v_block_bytes_ || has_index_regions) {
+  if (keys_.block_bytes != values_.block_bytes || indices_.block_bytes != 0) {
     LOG(ERROR) << "Virtual memory KV transfer requires equal key and value "
                   "block sizes without INDEX cache";
     return {kInvalidOffset, kInvalidOffset};
@@ -391,8 +409,8 @@ std::pair<uint64_t, uint64_t> VmmKVRegions::get_global_offsets_for_block(
     return {kInvalidOffset, kInvalidOffset};
   }
 
-  const auto& k_region = k_regions_[layer_id];
-  const auto& v_region = v_regions_[layer_id];
+  const auto& k_region = keys_.layers[layer_id];
+  const auto& v_region = values_.layers[layer_id];
   if (k_region == nullptr || v_region == nullptr) {
     return {kInvalidOffset, kInvalidOffset};
   }

@@ -113,6 +113,11 @@ if(USE_NPU)
     VmmKVRegistryTest.TensorAllocatorUsesItsInjectedRegistry
     VmmKVRegistryTest.TensorViewsReuseTheirPhysicalRow
     VmmIndexedKVCacheRegistryTest.IsolatesNamespacesAndPartitions
+    VmmKVRegistryTest.CrossPageBlocksKeepSharedPagesUntilLastRelease
+    VmmKVRegistryTest.SparseKeyOnlyBlocksLeaveGapsUnmapped
+    VmmKVRegistryTest.BlockMappingShortageDoesNotPublishReferences
+    VmmKVRegistryTest.TransferOnlyExposesLiveBlocksOnSharedPages
+    VmmCompressedKVCacheRegistryTest.DeepSeekV4ProMapsOnlyTouchedC4Pages
     VmmKVRegistryTest.TransferRejectsBlocksThatDoNotDivideOnePage
     VmmMLAKVCacheRegistryTest.LatentAndRopeBoundariesKeepIndependentMappings
     VmmMLAKVCacheRegistryTest.TransferOffsetsUseIndependentRoleBlockSizes

@@ -548,6 +548,167 @@ TEST_F(VmmMLAKVCacheRegistryTest, TransferOffsetsUseIndependentRoleBlockSizes) {
   expect_global_block_pattern(mapping, remapped->v_offset, values.front(), 202);
 }
 
+TEST_F(VmmKVRegistryTest, CrossPageBlocksKeepSharedPagesUntilLastRelease) {
+  const int64_t quarter = static_cast<int64_t>(page_size_ / 4);
+  const auto keys = registry_.create_k_tensors(
+      "model", {5, 3 * quarter}, torch::kUInt8, /*num_layers=*/1);
+  const auto values = registry_.create_v_tensors(
+      "model", {5, quarter}, torch::kUInt8, /*num_layers=*/1);
+  auto& pool = PhysicalPagePool::get_instance();
+  ASSERT_TRUE(registry_.map_blocks("model", {}, {}));
+  EXPECT_FALSE(registry_.map_blocks("model", {}, {1, -1}));
+  EXPECT_FALSE(registry_.map_blocks("model", {}, {1, 5}));
+  EXPECT_EQ(pool.num_available(), pool_pages());
+
+  // K[1] straddles pages 0 and 1. V[0..3] all reside in page 0.
+  ASSERT_TRUE(registry_.map_blocks("model", {}, {1, 1}));
+  EXPECT_EQ(pool.num_available(), pool_pages() - 3);
+  fill_block_pattern(keys[0], 1, 41);
+  ASSERT_TRUE(registry_.map_blocks("model", {}, {2, 0, 1, 2}));
+  EXPECT_EQ(pool.num_available(), 0);
+  fill_block_pattern(keys[0], 0, 33);
+  fill_block_pattern(keys[0], 2, 55);
+  fill_block_pattern(values[0], 2, 66);
+  expect_block_pattern(keys[0], 1, 41);
+  EXPECT_FALSE(registry_.get_global_offsets_for_block("model", 0, 1));
+  EXPECT_FALSE(registry_.unmap_blocks("model", {}, {2, 5}));
+  ASSERT_TRUE(registry_.unmap_blocks("model", {}, {1, 1}));
+  ASSERT_TRUE(registry_.unmap_blocks("model", {}, {1}));
+  EXPECT_EQ(pool.num_available(), 0);
+  expect_block_pattern(keys[0], 0, 33);
+  expect_block_pattern(keys[0], 2, 55);
+  ASSERT_TRUE(registry_.unmap_blocks("model", {}, {0}));
+  EXPECT_EQ(pool.num_available(), 1);
+  expect_block_pattern(values[0], 2, 66);
+  ASSERT_TRUE(registry_.unmap_blocks("model", {}, {2}));
+  EXPECT_EQ(pool.num_available(), pool_pages());
+}
+
+TEST_F(VmmKVRegistryTest, SparseKeyOnlyBlocksLeaveGapsUnmapped) {
+  const VmmKVPartition history{CacheNamespace::MAIN, 2};
+  const auto keys =
+      registry_.create_tensors("model",
+                               history,
+                               Role::KEY,
+                               {8, static_cast<int64_t>(page_size_)},
+                               torch::kUInt8,
+                               /*num_layers=*/1,
+                               /*layer_owned=*/{});
+  auto& pool = PhysicalPagePool::get_instance();
+  ASSERT_TRUE(registry_.map_blocks("model", history, {7, 2, 1}));
+  EXPECT_EQ(pool.num_available(), pool_pages() - 3);
+  fill_block_pattern(keys[0], 7, 17);
+  ASSERT_TRUE(registry_.map_blocks("model", history, {4}));
+  EXPECT_EQ(pool.num_available(), 0);
+  ASSERT_TRUE(registry_.unmap_blocks("model", history, {1, 2, 4}));
+  EXPECT_EQ(pool.num_available(), pool_pages() - 1);
+  expect_block_pattern(keys[0], 7, 17);
+  ASSERT_TRUE(registry_.unmap_blocks("model", history, {7}));
+  EXPECT_EQ(pool.num_available(), pool_pages());
+}
+
+TEST_F(VmmKVRegistryTest, BlockMappingShortageDoesNotPublishReferences) {
+  const int64_t page = static_cast<int64_t>(page_size_);
+  const auto keys = registry_.create_k_tensors(
+      "model", {3, page + page / 2}, torch::kUInt8, /*num_layers=*/1);
+  const auto values = registry_.create_v_tensors(
+      "model", {3, 1}, torch::kUInt8, /*num_layers=*/1);
+  auto& pool = PhysicalPagePool::get_instance();
+  ASSERT_TRUE(registry_.map_blocks("model", {}, {0}));
+  ASSERT_EQ(pool.num_available(), 1);
+  fill_block_pattern(keys[0], 0, 22);
+  fill_block_pattern(values[0], 0, 77);
+  EXPECT_FALSE(registry_.map_blocks("model", {}, {1, 2}));
+  EXPECT_EQ(pool.num_available(), 1);
+  expect_block_pattern(keys[0], 0, 22);
+  expect_block_pattern(values[0], 0, 77);
+  ASSERT_TRUE(registry_.unmap_blocks("model", {}, {0}));
+  EXPECT_EQ(pool.num_available(), pool_pages());
+  ASSERT_TRUE(registry_.map_blocks("model", {}, {2}));
+  fill_block_pattern(keys[0], 2, 99);
+  expect_block_pattern(keys[0], 2, 99);
+  ASSERT_TRUE(registry_.unmap_blocks("model", {}, {2}));
+  EXPECT_EQ(pool.num_available(), pool_pages());
+}
+
+TEST_F(VmmKVRegistryTest, TransferOnlyExposesLiveBlocksOnSharedPages) {
+  const int64_t width = static_cast<int64_t>(page_size_ / 4);
+  registry_.create_k_tensors("model", {4, width}, torch::kUInt8, 1);
+  registry_.create_v_tensors("model", {4, width}, torch::kUInt8, 1);
+  ASSERT_TRUE(registry_.map_blocks("model", {}, {0, 2}));
+  const auto before = registry_.get_global_offsets_for_block("model", 0, 2);
+  ASSERT_TRUE(before);
+  EXPECT_FALSE(registry_.get_global_offsets_for_block("model", 0, 1));
+  EXPECT_FALSE(registry_.can_prepare_mapping("model", {0}));
+  EXPECT_FALSE(registry_.unmap("model", {0}));
+  ASSERT_TRUE(registry_.unmap_blocks("model", {}, {0}));
+  EXPECT_FALSE(registry_.get_global_offsets_for_block("model", 0, 0));
+  EXPECT_EQ(registry_.get_global_offsets_for_block("model", 0, 0, width),
+            std::make_pair(UINT64_MAX, UINT64_MAX));
+  EXPECT_EQ(registry_.get_global_offsets_for_block("model", 0, 2, width),
+            std::make_pair(before->k_offset, before->v_offset));
+  ASSERT_TRUE(registry_.unmap_blocks("model", {}, {2}));
+  EXPECT_EQ(PhysicalPagePool::get_instance().num_available(), pool_pages());
+}
+
+class VmmCompressedKVCacheRegistryTest : public VmmKVRegistryTest {
+ protected:
+  size_t pool_pages() const override { return 150; }
+};
+
+TEST_F(VmmCompressedKVCacheRegistryTest, DeepSeekV4ProMapsOnlyTouchedC4Pages) {
+  ASSERT_EQ(page_size_, 2U * 1024 * 1024);
+  std::vector<int32_t> ratios(61, 128);
+  for (size_t layer = 2; layer < ratios.size(); layer += 2) {
+    ratios[layer] = 4;
+  }
+  ModelArgs args;
+  args.model_type("deepseek_v4")
+      .n_layers(61)
+      .head_dim(512)
+      .index_head_dim(128)
+      .sliding_window(128)
+      .compress_ratios(std::move(ratios));
+  CacheLayoutOptions options;
+  options.block_size = kBlockSize;
+  const ModelCacheLayout layout(args, options);
+  const auto& tables = layout.cache_tables();
+  const auto& slot = tables.slots().at(tables.history_slot(4));
+  const VmmKVPartition c4{CacheNamespace::MAIN, slot.partition_id.ordinal};
+  std::vector<CacheAllocationRow> rows;
+  rows.reserve(3);
+  for (const auto& row : layout.allocation_rows()) {
+    if (row.pool() == BlockType::C4) {
+      rows.push_back(row);
+    }
+  }
+  constexpr int64_t kBlocks = 129;
+  auto allocator = create_vmm_kv_tensor_allocator(
+      registry_, "pro", c4, layout.num_layers(), rows, kBlocks);
+  allocator->begin_layer(2);
+  auto scale = allocator->allocate(
+      Role::INDEX_SCALE, {kBlocks, kBlockSize, 1}, torch::kFloat16, device_);
+  // At 2 MiB per page the three tensors cover 16, 128 and 8192 blocks.
+  auto& pool = PhysicalPagePool::get_instance();
+  ASSERT_TRUE(registry_.map_blocks("pro", c4, {0}));
+  EXPECT_EQ(pool_pages() - pool.num_available(), 90);
+  ASSERT_TRUE(registry_.map_blocks("pro", c4, {1, 15}));
+  EXPECT_EQ(pool_pages() - pool.num_available(), 90);
+  ASSERT_TRUE(registry_.map_blocks("pro", c4, {16}));
+  EXPECT_EQ(pool_pages() - pool.num_available(), 120);
+  fill_block_pattern(scale, 16, 51);
+  ASSERT_TRUE(registry_.unmap_blocks("pro", c4, {0, 15, 1}));
+  EXPECT_EQ(pool_pages() - pool.num_available(), 90);
+  ASSERT_TRUE(registry_.map_blocks("pro", c4, {128}));
+  EXPECT_EQ(pool_pages() - pool.num_available(), 150);
+  fill_block_pattern(scale, 128, 99);
+  expect_block_pattern(scale, 16, 51);
+  ASSERT_TRUE(registry_.unmap_blocks("pro", c4, {16}));
+  expect_block_pattern(scale, 128, 99);
+  ASSERT_TRUE(registry_.unmap_blocks("pro", c4, {128}));
+  EXPECT_EQ(pool.num_available(), pool_pages());
+}
+
 TEST_F(VmmKVRegistryTest, TransferRejectsBlocksThatDoNotDivideOnePage) {
   registry_.create_k_tensors("large_block",
                              {1, static_cast<int64_t>(2 * page_size_)},
@@ -1138,12 +1299,14 @@ TEST_F(VmmKVRegistryTest,
   EXPECT_FALSE(registry_.bind_mapping_group("target", {"target", "target"}));
   EXPECT_FALSE(registry_.bind_mapping_group("target", {"target", "missing"}));
   ASSERT_TRUE(registry_.map("draft", {0}));
+  EXPECT_FALSE(registry_.unmap_blocks("draft", {}, {0}));
   EXPECT_FALSE(registry_.bind_mapping_group("target", {"target", "draft"}));
   ASSERT_TRUE(registry_.unmap("draft", {0}));
   EXPECT_FALSE(registry_.bind_mapping_group("target", {"target", "draft"}));
   registry_.erase("draft");
   create_model("draft", /*num_layers=*/1);
   ASSERT_TRUE(registry_.bind_mapping_group("target", {"target", "draft"}));
+  EXPECT_FALSE(registry_.map_blocks("target", {}, {0}));
   EXPECT_FALSE(registry_.bind_mapping_group("draft", {"target", "draft"}));
   EXPECT_FALSE(registry_.bind_mapping_group("target", {"target"}));
 }
