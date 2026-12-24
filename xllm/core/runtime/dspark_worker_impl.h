@@ -30,7 +30,7 @@ class DSparkWorkerImpl final : public DFlashWorkerImpl {
       const ForwardInput& input) override;
 
   std::pair<torch::Tensor, torch::Tensor> run_decode_draft(
-      const ForwardInput& input,
+      ForwardInput& input,
       ForwardInput& validate_input,
       ForwardInput& draft_forward_input) override;
 

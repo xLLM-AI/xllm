@@ -1833,6 +1833,14 @@ class DeepseekV41ForCausalLM(PyModelBase):
                 self._load_engram_ascend(loader, ck, pm, eng)
         loader.copy_in("model.norm.weight", loader.get_tensor(norm_key))
         self._load_lm_head(loader)
+        # Both target and DSpark use F.linear with a local [vocab, hidden] shard.
+        weight = self.lm_head.weight
+        if (
+            weight.dtype == torch.bfloat16
+            and weight.device.type == "npu"
+            and torch.npu.get_device_name(weight.device).startswith("Ascend910_93")
+        ):
+            weight.data = kernels.format_cast_nz(weight.detach())
 
     def _load_attention_extras(
         self,

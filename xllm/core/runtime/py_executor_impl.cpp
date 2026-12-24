@@ -326,7 +326,10 @@ std::shared_ptr<layer::AttentionMetadata> PyExecutorImpl::resolve_attn_metadata(
   std::shared_ptr<layer::AttentionMetadata> metadata = params.attn_metadata;
   if (!metadata) {
     const layer::AttentionMetadataBuildOptions build_options{
-        .materialize_fia_attn_mask_ = false};
+        .materialize_fia_attn_mask_ = false,
+        // NPU decode uses per-request KV lengths directly.
+        .skip_cu_seq_lens =
+            Platform::is_npu() && params.meta.batch_forward_type.is_decode()};
     metadata = std::make_shared<layer::AttentionMetadata>(
         layer::AttentionMetadataBuilder::build(params,
                                                enable_mla_,
