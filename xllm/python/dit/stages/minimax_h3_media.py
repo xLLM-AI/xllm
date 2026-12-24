@@ -30,12 +30,12 @@ from xllm.python.dit.models.vaes.minimax_h3_vae import AudioGeometry, MiniMaxH3A
 from xllm.python.dit.parallel import TensorParallel
 
 
-def _unbatch(tensor: torch.Tensor, rank: int, description: str) -> torch.Tensor:
-    if tensor.ndim == rank:
+def _unbatch(tensor: torch.Tensor, ndim: int, description: str) -> torch.Tensor:
+    if tensor.ndim == ndim:
         return tensor
-    if tensor.ndim == rank + 1 and tensor.size(0) == 1:
+    if tensor.ndim == ndim + 1 and tensor.size(0) == 1:
         return tensor[0]
-    raise ValueError(f"MiniMax-H3 {description} must have rank {rank} with an optional singleton batch")
+    raise ValueError(f"MiniMax-H3 {description} must have {ndim} dimensions with an optional singleton batch")
 
 
 def _rgb_image(tensor: torch.Tensor) -> torch.Tensor:
