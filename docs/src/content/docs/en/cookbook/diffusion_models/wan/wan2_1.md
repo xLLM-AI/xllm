@@ -134,6 +134,15 @@ retains xLLM's default of 1.0. Results use the existing MP4 encoding and
 Base64/binary response contract. This model does not generate audio.
 
 
+## Static cross-attention KV reuse
+
+Wan2.1 I2V reuses text and image keys and values across denoising steps by default
+(`XLLM_WAN21_REUSE_CONDITION_KV` unset or `1`). CFG branches share image KV but
+keep separate text KV. Retaining these tensors for every layer can increase peak
+device memory during denoising. To restore per-step projections, set
+`XLLM_WAN21_REUSE_CONDITION_KV=0` before starting or restarting the server.
+Cache-DiT requests and dual-transformer pipelines bypass this optimization.
+
 ## Cache-DiT
 
 Python Wan2.1 I2V supports Cache-DiT for both 480P and 720P. Install

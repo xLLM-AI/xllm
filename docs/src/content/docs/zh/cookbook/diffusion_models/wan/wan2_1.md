@@ -123,6 +123,13 @@ Laser 可与下文的 Cache-DiT 组合使用。保持 `--enable_graph=false` 和
 输出沿用原有 MP4 编码和 Base64/binary 返回协议；此模型不生成音频。
 
 
+## 静态交叉注意力 KV 复用
+
+Wan2.1 I2V 默认在同一请求的去噪步骤间复用文本和图像 KV（`XLLM_WAN21_REUSE_CONDITION_KV` 未设置或为 `1`）。
+CFG 正负分支共享图像 KV，分别保存文本 KV。保留各层 KV 可能提高去噪阶段的显存峰值。
+如需回退到每步重新投影，请在启动或重启服务前设置 `XLLM_WAN21_REUSE_CONDITION_KV=0`。
+启用 Cache-DiT 的请求和双专家管线不使用此优化。
+
 ## Cache-DiT
 
 Python Wan2.1 I2V 的 480P、720P 均支持 Cache-DiT。源码安装需要额外安装
