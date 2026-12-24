@@ -40,6 +40,7 @@ limitations under the License.
 #include <vector>
 
 #include "core/common/types.h"
+#include "core/framework/model/model_type.h"
 #include "core/framework/model_loader/hf_model_args.h"
 #include "core/framework/state_dict/safetensors/safetensors.h"
 #include "core/framework/tokenizer/fast_tokenizer.h"
@@ -604,8 +605,7 @@ std::optional<std::string> load_chat_template_file(const std::string& dir) {
 
 bool HFModelLoader::load_tokenizer_args() {
   std::string tokenizer_dir = model_weights_path_;
-  if ((args_.model_type() == "qwen4_moe" ||
-       args_.model_type() == "qwen4_moe_text") &&
+  if (is_qwen4_moe_family(args_.model_type()) &&
       !std::filesystem::exists(tokenizer_dir + "/tokenizer.json") &&
       std::filesystem::exists(tokenizer_dir +
                               "/tokenizer-compat/tokenizer.json")) {
