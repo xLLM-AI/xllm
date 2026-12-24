@@ -13,12 +13,14 @@
 # limitations under the License.
 
 import os
+import weakref
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 import torch
 from diffusers import AutoencoderKLWan, UniPCMultistepScheduler, WanImageToVideoPipeline, WanTransformer3DModel
+from transformers import CLIPImageProcessor, CLIPVisionConfig, CLIPVisionModelWithProjection
 
 from xllm.python.dit.models.transformers.wan_i2v import (
     WanI2VBlock,
@@ -243,8 +245,159 @@ def test_rainfusion_switch_on_cached_step_and_reset() -> None:
     assert calls == [(8, 32, 16)] * 7
 
 
+@pytest.mark.parametrize("guidance", [1.0, 3.5])
+@pytest.mark.parametrize("setting", [None, "1"])
+def test_wan21_condition_kv_lifetime(monkeypatch: pytest.MonkeyPatch, guidance: float, setting: str | None) -> None:
+    def sdpa(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, *, bsnd: bool) -> torch.Tensor:
+        return torch.nn.functional.scaled_dot_product_attention(
+            query.transpose(1, 2), key.transpose(1, 2), value.transpose(1, 2)
+        ).transpose(1, 2)
+
+    monkeypatch.setattr("xllm.python.dit.models.transformers.wan_i2v._attention", sdpa)
+    monkeypatch.setenv("XLLM_WAN21_REUSE_CONDITION_KV", "0")
+    baseline, model = _make_pipeline(torch.device("cpu"))
+    for block in model.blocks:
+        block.attn2.set_processor(_WanAttentionProcessor(model._sp))
+    scheduler = UniPCMultistepScheduler(use_flow_sigmas=True, flow_shift=3.0, prediction_type="flow_prediction")
+    baseline._pipeline = WanImageToVideoPipeline(
+        tokenizer=None,
+        text_encoder=None,
+        vae=AutoencoderKLWan(base_dim=4, num_res_blocks=1).eval(),
+        scheduler=scheduler,
+        transformer=model,
+        image_encoder=CLIPVisionModelWithProjection(
+            CLIPVisionConfig(
+                hidden_size=8,
+                intermediate_size=16,
+                num_attention_heads=2,
+                num_hidden_layers=2,
+                image_size=32,
+                patch_size=16,
+            )
+        ).eval(),
+        image_processor=CLIPImageProcessor(size={"shortest_edge": 32}, crop_size={"height": 32, "width": 32}),
+    )
+    baseline._components["scheduler"] = scheduler
+    if setting is None:
+        monkeypatch.delenv("XLLM_WAN21_REUSE_CONDITION_KV")
+    else:
+        monkeypatch.setenv("XLLM_WAN21_REUSE_CONDITION_KV", setting)
+    candidate = WanI2VPipeline("cpu", True, 0, 1, 0, 1, 0, 1, _identity, _identity, _identity, _exchange, _identity)
+    candidate._pipeline = baseline._pipeline
+    candidate._components["scheduler"] = scheduler
+    candidate.set_cache_reduce_mean(_identity)
+    generation = dict(
+        height=32,
+        width=32,
+        num_frames=5,
+        num_inference_steps=3,
+        guidance_scale=guidance,
+        seed=42,
+        flow_shift=3.0,
+        enable_cache_dit=False,
+    )
+    image = torch.randint(256, (1, 3, 32, 32), dtype=torch.uint8)
+    prompt, negative = torch.randn(2, 1, 512, 32)
+    batch = dict(
+        generation_params=generation,
+        media_sources=[("image", "image", image, {})],
+        tensor_sources=[("prompt_embed", prompt, {}), ("negative_prompt_embed", negative, {})],
+    )
+    refs = []
+    predictions = []
+    projections = []
+    fault = None
+
+    def count_projection(module: torch.nn.Module, args: tuple[Any, ...]) -> None:
+        projections.append(module)
+
+    for block in model.blocks:
+        block.attn2.to_k.register_forward_pre_hook(count_projection)
+        block.attn2.to_v.register_forward_pre_hook(count_projection)
+        block.attn2.add_k_proj.register_forward_pre_hook(count_projection)
+        block.attn2.add_v_proj.register_forward_pre_hook(count_projection)
+
+    def observe(
+        module: torch.nn.Module, args: tuple[Any, ...], kwargs: dict[str, Any], result: tuple[torch.Tensor]
+    ) -> None:
+        predictions.append(result[0].clone())
+        cache = kwargs["stage_conditions"]
+        if generation["enable_cache_dit"]:
+            assert cache is None
+        if cache is not None and len(predictions) == 1:
+            for item in cache.values():
+                refs.extend(weakref.ref(tensor) for tensor in vars(item).values())
+            if guidance > 1:
+                for index in range(len(model.blocks)):
+                    pos, neg = cache["positive", index], cache["negative", index]
+                    assert pos.image_key is neg.image_key and pos.image_value is neg.image_value
+                    assert not torch.equal(pos.text_key, neg.text_key)
+        if len(predictions) == 2 and fault is not None and fault.args == ("hook",):
+            raise fault
+
+    model.register_forward_hook(observe, with_kwargs=True)
+
+    def run(pipeline: WanI2VPipeline, expected: int) -> tuple[torch.Tensor, torch.Tensor]:
+        refs.clear()
+        predictions.clear()
+        projections.clear()
+        video = pipeline.forward(batch)[0][0]
+        assert len(refs) == expected and all(ref() is None for ref in refs)
+        if not generation["enable_cache_dit"]:
+            branches = 2 if guidance > 1 else 1
+            for block in model.blocks:
+                attn = block.attn2
+                per_step = branches * generation["num_inference_steps"]
+                assert (
+                    projections.count(attn.to_k) == projections.count(attn.to_v) == (branches if expected else per_step)
+                )
+                assert (
+                    projections.count(attn.add_k_proj)
+                    == projections.count(attn.add_v_proj)
+                    == (1 if expected else per_step)
+                )
+        return torch.stack(predictions), video
+
+    count = len(model.blocks) * 4 * (2 if guidance > 1 else 1)
+    torch.testing.assert_close(run(candidate, count), run(baseline, 0), atol=0, rtol=0)
+    step = UniPCMultistepScheduler.step
+
+    def schedule(*args: Any, **kwargs: Any) -> Any:
+        if fault is not None and fault.args == ("scheduler",):
+            raise fault
+        return step(*args, **kwargs)
+
+    monkeypatch.setattr(UniPCMultistepScheduler, "step", schedule)
+    for point in ("hook", "scheduler"):
+        fault = RuntimeError(point)
+        with pytest.raises(RuntimeError) as caught:
+            run(candidate, count)
+        assert caught.value is fault and fault.__traceback__ is not None
+        assert len(refs) == count and all(ref() is None for ref in refs)
+    fault = None
+    prompt.neg_()
+    image.bitwise_not_()
+    generation.update(
+        enable_cache_dit=True,
+        cache_dit_params=dict(
+            Fn_compute_blocks=1,
+            Bn_compute_blocks=0,
+            max_warmup_steps=0,
+            residual_diff_threshold=0.2,
+            max_continuous_cached_steps=3,
+            enable_taylorseer=False,
+            taylorseer_order=1,
+            static_step_mask="101",
+        ),
+    )
+    torch.testing.assert_close(run(candidate, 0), run(baseline, 0), atol=0, rtol=0)
+    generation["enable_cache_dit"] = False
+    torch.testing.assert_close(run(candidate, count), run(baseline, 0), atol=0, rtol=0)
+
+
 @pytest.mark.parametrize("cache", [False, True])
-def test_wan22_matches_diffusers_across_expert_switch(cache: bool) -> None:
+def test_wan22_matches_diffusers_across_expert_switch(cache: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("XLLM_WAN21_REUSE_CONDITION_KV", "1")
     if cache:
         pytest.importorskip("cache_dit")
     torch.manual_seed(31)

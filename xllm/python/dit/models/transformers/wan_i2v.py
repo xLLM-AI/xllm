@@ -126,6 +126,28 @@ def _attention(
     return F.pad(output, (0, 0, 0, 0, 0, padding)) if padding else output
 
 
+@dataclass(frozen=True)
+class _ProjectedCondition:
+    text_key: torch.Tensor
+    text_value: torch.Tensor
+    image_key: torch.Tensor
+    image_value: torch.Tensor
+
+    @classmethod
+    def project(
+        cls, attention: WanAttention, context: torch.Tensor, shared_image: "_ProjectedCondition | None" = None
+    ) -> "_ProjectedCondition":
+        image, text = context[:, :-512], context[:, -512:]
+        heads = (attention.heads, -1)
+        text_key = attention.norm_k(attention.to_k(text)).unflatten(-1, heads)
+        text_value = attention.to_v(text).unflatten(-1, heads)
+        if shared_image is not None:
+            return cls(text_key, text_value, shared_image.image_key, shared_image.image_value)
+        image_key = attention.norm_added_k(attention.add_k_proj(image)).unflatten(-1, heads)
+        image_value = attention.add_v_proj(image).unflatten(-1, heads)
+        return cls(text_key, text_value, image_key, image_value)
+
+
 class _WanAttentionProcessor:
     def __init__(
         self,
@@ -172,7 +194,17 @@ class _WanAttentionProcessor:
         encoder_hidden_states: torch.Tensor | None = None,
         attention_mask: torch.Tensor | None = None,
         rotary_emb: tuple[torch.Tensor, torch.Tensor] | None = None,
+        *,
+        projected_condition: _ProjectedCondition | None = None,
     ) -> torch.Tensor:
+        if projected_condition is not None:
+            query = attn.norm_q(attn.to_q(hidden_states)).unflatten(-1, (attn.heads, -1))
+            bsnd = self._quantized_qkv_enabled
+            output = _attention(query, projected_condition.text_key, projected_condition.text_value, bsnd=bsnd)
+            output = output + _attention(
+                query, projected_condition.image_key, projected_condition.image_value, bsnd=bsnd
+            )
+            return attn.to_out[1](attn.to_out[0](output.flatten(-2)))
         async_exchange = self._sp.async_exchange if encoder_hidden_states is None else None
         context = hidden_states if encoder_hidden_states is None else encoder_hidden_states
         image_states = None
@@ -287,6 +319,7 @@ class WanI2VBlock(torch.nn.Module):
         states: torch.Tensor,
         context: torch.Tensor,
         ffn_modulation: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+        projected_condition: _ProjectedCondition | None = None,
     ) -> torch.Tensor:
         shift, scale, gate = ffn_modulation
         normalized = states
@@ -295,7 +328,10 @@ class WanI2VBlock(torch.nn.Module):
         elif self._cross_attn_norm:
             normalized = self.norm2(states.float()).type_as(states)
         # Keep the BF16 cross-attention residual boundary before norm3.
-        states = states + self.attn2(normalized, context, None, None)
+        if projected_condition is None:
+            states = states + self.attn2(normalized, context, None, None)
+        else:
+            states = states + self.attn2(normalized, projected_condition=projected_condition)
         normalized = self._norm_modulation(states, scale, shift, self.norm3.eps)
         return self._gated_residual(states, self.ffn(normalized), gate)
 
@@ -342,6 +378,7 @@ class WanI2VTransformer(WanTransformer3DModel):
         rotary_emb: tuple[torch.Tensor, torch.Tensor] | None = None,
         negative_encoder_hidden_states: torch.Tensor | None = None,
         guidance_scale: float = 1.0,
+        stage_conditions: dict[tuple[str, int], _ProjectedCondition] | None = None,
     ) -> Transformer2DModelOutput | tuple[torch.Tensor]:
         rotary = self.prepare_rotary(hidden_states) if rotary_emb is None else rotary_emb
         states = self.patch_embedding(hidden_states)
@@ -369,7 +406,9 @@ class WanI2VTransformer(WanTransformer3DModel):
         timestep_proj = timestep_proj.unflatten(1, (6, -1))
 
         if negative_encoder_hidden_states is None:
-            output = self._run_blocks(states, context, temb, timestep_proj, rotary, grid, rainfusion)
+            output = self._run_blocks(
+                states, context, temb, timestep_proj, rotary, grid, rainfusion, stage_conditions=stage_conditions
+            )
         else:
             negative_text = self.condition_embedder.text_embedder(negative_encoder_hidden_states)
             negative_context = torch.cat((image, negative_text), dim=1) if image is not None else negative_text
@@ -387,6 +426,7 @@ class WanI2VTransformer(WanTransformer3DModel):
                 grid,
                 rainfusion,
                 shared_first_block=shared_first_block,
+                stage_conditions=stage_conditions,
             )
             unconditional = self._run_blocks(
                 block_inputs,
@@ -398,6 +438,7 @@ class WanI2VTransformer(WanTransformer3DModel):
                 rainfusion,
                 branch="negative",
                 shared_first_block=shared_first_block,
+                stage_conditions=stage_conditions,
             )
             output = unconditional + guidance_scale * (positive - unconditional)
         return Transformer2DModelOutput(sample=output) if return_dict else (output,)
@@ -413,6 +454,7 @@ class WanI2VTransformer(WanTransformer3DModel):
         rainfusion: WanSparseAttention | None,
         *,
         branch: str = "positive",
+        stage_conditions: dict[tuple[str, int], _ProjectedCondition] | None = None,
         shared_first_block: tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] | None = None,
     ) -> torch.Tensor:
         live_rows = prod(grid)
@@ -426,6 +468,20 @@ class WanI2VTransformer(WanTransformer3DModel):
                 rainfusion=rainfusion,
                 shared_first_block=shared_first_block,
             )
+        elif stage_conditions is not None:
+            for index, block in enumerate(self.blocks):
+                if index == 0 and shared_first_block is not None:
+                    states, modulation = shared_first_block
+                else:
+                    block.set_self_attention(live_rows, rainfusion)
+                    states, modulation = block.prepare_self_attention(states, timestep_proj, rotary)
+                key = (branch, index)
+                if key not in stage_conditions:
+                    # CFG shares the image tokens, but not the prompt.
+                    stage_conditions[key] = _ProjectedCondition.project(
+                        block.attn2, context, stage_conditions.get(("positive", index))
+                    )
+                states = block.finish(states, context, modulation, stage_conditions[key])
         else:
             start = 0
             if shared_first_block is not None:

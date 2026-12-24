@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
 from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, NamedTuple
 
@@ -90,6 +91,7 @@ class WanI2VPipeline:
         self._participates_in_decode = sp_rank * tp_size + tp_rank < vae_size
         self._vae_parallel = WanVAEParallel(vae_rank, vae_size, vae_gather) if vae_size > 1 else None
         self._dual_transformer = dual_transformer
+        self._reuse_condition_kv = not dual_transformer and os.getenv("XLLM_WAN21_REUSE_CONDITION_KV", "1") == "1"
         self._laser_attention_enabled = laser_attention_enabled
         self._rainfusion = WanRainFusionConfig.from_options(**rainfusion) if rainfusion is not None else None
         self._components: dict[str, Any] = {}
@@ -239,20 +241,27 @@ class WanI2VPipeline:
             if len(timesteps) == 0:
                 continue
             runtimes = self._begin_cache_request(generation, stage, do_cfg)
-            for step_idx, timestep in enumerate(timesteps, start=stage.steps.start):
-                model_input = torch.cat((latents.to(transformer_dtype), condition), dim=1)
-                noise = stage.transformer(
-                    hidden_states=model_input,
-                    timestep=timestep.expand(1),
-                    step_idx=step_idx,
-                    encoder_hidden_states=prompt_embed,
-                    encoder_hidden_states_image=image_embed,
-                    return_dict=False,
-                    rotary_emb=rotary_emb,
-                    negative_encoder_hidden_states=negative_embed if do_cfg else None,
-                    guidance_scale=stage.guidance_scale,
-                )[0]
-                latents = scheduler.step(noise, timestep, latents, return_dict=False)[0]
+            stage_conditions = {} if self._reuse_condition_kv and not generation["enable_cache_dit"] else None
+            try:
+                for step_idx, timestep in enumerate(timesteps, start=stage.steps.start):
+                    model_input = torch.cat((latents.to(transformer_dtype), condition), dim=1)
+                    noise = stage.transformer(
+                        hidden_states=model_input,
+                        timestep=timestep.expand(1),
+                        step_idx=step_idx,
+                        encoder_hidden_states=prompt_embed,
+                        encoder_hidden_states_image=image_embed,
+                        return_dict=False,
+                        rotary_emb=rotary_emb,
+                        negative_encoder_hidden_states=negative_embed if do_cfg else None,
+                        guidance_scale=stage.guidance_scale,
+                        stage_conditions=stage_conditions,
+                    )[0]
+                    latents = scheduler.step(noise, timestep, latents, return_dict=False)[0]
+            finally:
+                # A retained traceback can keep the transformer's arguments alive.
+                if stage_conditions is not None:
+                    stage_conditions.clear()
             for runtime in runtimes:
                 runtime.end_request()
 
