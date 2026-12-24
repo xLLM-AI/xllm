@@ -11,24 +11,16 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from math import prod
-from typing import Any
 
 import torch
 from diffusers import AutoencoderKLMiniMaxH3, AutoencoderKLMiniMaxH3Audio
 from diffusers.models.autoencoders.autoencoder_kl_minimax_h3 import MiniMaxH3VideoRotaryPosEmbed
 from torch import nn
 
-from xllm.python.dit.models.transformers.minimax_h3 import AUDIO_CHANNELS, ReferenceBlock
-from xllm.python.dit.models.vaes.minimax_h3_media import (
-    AudioGeometry,
-    prepare_reference_audio,
-    prepare_reference_image,
-    prepare_reference_video,
-)
 from xllm.python.dit.parallel import StateDictShard, TensorParallel, load_component_weights
 
 _VIDEO_TILE_BATCH_SIZE = 2
@@ -395,78 +387,10 @@ class MiniMaxH3AudioCodec(AutoencoderKLMiniMaxH3Audio):
 
 
 @dataclass(frozen=True)
-class _ReferenceData:
-    blocks: tuple[ReferenceBlock, ...]
-    video_latents: tuple[torch.Tensor, ...]
-    audio_rows: tuple[torch.Tensor, ...]
-
-
-def encode_reference_media(
-    media_sources: Sequence[tuple[str, str, torch.Tensor, Mapping[str, Any]]],
-    num_frames: int,
-    fps: float,
-    *,
-    canvas_multiple: int,
-    video_encoder: MiniMaxH3VideoDecoder,
-    audio_codec: MiniMaxH3AudioCodec | None,
-    audio_geometry: AudioGeometry,
-    tp: TensorParallel,
-    device: torch.device,
-) -> _ReferenceData:
-    blocks: list[ReferenceBlock] = []
-    video_latents: list[torch.Tensor] = []
-    audio_inputs: list[tuple[torch.Tensor, int]] = []
-    for index, (name, _modality, tensor, parameters) in enumerate(media_sources):
-        if name == "prompt_audio_in_video":
-            continue
-        if name == "image":
-            pixels = prepare_reference_image(tensor, canvas_multiple)
-            latent = video_encoder.encode_reference_condition(pixels.to(device, torch.uint8).unsqueeze(0).unsqueeze(2))
-            blocks.append(ReferenceBlock("image", *latent.shape[2:]))
-            video_latents.append(latent)
-            continue
-        if name == "prompt_video":
-            source_fps = float(parameters["prompt_video_fps"])
-            has_audio = index + 1 < len(media_sources) and media_sources[index + 1][0] == "prompt_audio_in_video"
-            audio_latents = 0
-            soundtrack = None
-            if has_audio:
-                soundtrack, audio_latents = prepare_reference_audio(
-                    media_sources[index + 1][2], num_frames, fps, audio_geometry
-                )
-            video_pixels = prepare_reference_video(
-                tensor,
-                source_fps,
-                fps,
-                num_frames,
-                canvas_multiple=canvas_multiple,
-                clip_length=video_encoder.config.clip_length,
-                latents_per_clip=video_encoder.tokens_chunk_size,
-            )
-            latent = video_encoder.encode_reference_condition(
-                video_pixels.permute(1, 0, 2, 3).to(device, torch.uint8).unsqueeze(0)
-            )
-            blocks.append(ReferenceBlock("video", *latent.shape[2:], audio_latents=audio_latents))
-            video_latents.append(latent)
-            if soundtrack is not None:
-                audio_inputs.append((soundtrack, AUDIO_CHANNELS * audio_latents))
-            continue
-        audio, audio_latents = prepare_reference_audio(tensor, num_frames, fps, audio_geometry)
-        blocks.append(ReferenceBlock("audio", audio_latents=audio_latents))
-        audio_inputs.append((audio, AUDIO_CHANNELS * audio_latents))
-
-    audio_rows = []
-    for waveform, row_count in audio_inputs:
-        if audio_codec is not None:
-            rows = audio_codec.encode_reference_rows(waveform.to(device, torch.float32).contiguous())
-        else:
-            rows = torch.empty((1, row_count, audio_geometry.latent_channels), dtype=torch.float32, device=device)
-        if tp.broadcast is not None:
-            rows = tp.broadcast(rows, 0)
-        elif tp.size > 1:
-            raise RuntimeError("MiniMax-H3 Ref2VA requires a TP broadcast callback")
-        audio_rows.append(rows)
-    return _ReferenceData(tuple(blocks), tuple(video_latents), tuple(audio_rows))
+class AudioGeometry:
+    sampling_rate: int
+    hop_length: int
+    latent_channels: int
 
 
 def load_audio_geometry(path: str) -> AudioGeometry:

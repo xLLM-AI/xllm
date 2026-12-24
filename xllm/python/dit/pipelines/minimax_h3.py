@@ -37,15 +37,14 @@ from xllm.python.dit.models.transformers.minimax_h3 import (
     fill_audio_rope_positions,
     video_rope_time_positions,
 )
-from xllm.python.dit.models.vaes.minimax_h3_media import prepare_keyframe_image
 from xllm.python.dit.models.vaes.minimax_h3_vae import (
     TileParallel,
-    encode_reference_media,
     load_audio_decoder,
     load_audio_geometry,
     load_video_decoder,
 )
 from xllm.python.dit.parallel import AsyncExchange, SequenceParallel, StateDictShard, TensorParallel, w8a8_tensor_names
+from xllm.python.dit.stages.minimax_h3_media import encode_reference_media, prepare_keyframe_image
 
 if TYPE_CHECKING:
     from xllm_kernel.ops.attention.rainfusion.backend import MinimaxH3RainfusionRequest

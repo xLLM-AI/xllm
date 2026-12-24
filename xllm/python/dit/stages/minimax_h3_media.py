@@ -13,24 +13,21 @@
 # limitations under the License.
 # ==============================================================================
 
-"""Prepare decoded MiniMax-H3 keyframes and references for the VAE encoders."""
+"""Prepare MiniMax-H3 keyframes and encode reference images, video and audio."""
 
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from math import floor
+from typing import Any
 
 import torch
 from diffusers.modular_pipelines.minimax_h3.modular_pipeline import resolve_canvas_size
 from PIL import Image
 from torch.nn import functional as F
 
-from xllm.python.dit.models.transformers.minimax_h3 import AUDIO_CHANNELS
-
-
-@dataclass(frozen=True)
-class AudioGeometry:
-    sampling_rate: int
-    hop_length: int
-    latent_channels: int
+from xllm.python.dit.models.transformers.minimax_h3 import AUDIO_CHANNELS, ReferenceBlock
+from xllm.python.dit.models.vaes.minimax_h3_vae import AudioGeometry, MiniMaxH3AudioCodec, MiniMaxH3VideoDecoder
+from xllm.python.dit.parallel import TensorParallel
 
 
 def _unbatch(tensor: torch.Tensor, rank: int, description: str) -> torch.Tensor:
@@ -84,7 +81,7 @@ def _resize_lanczos(frames: torch.Tensor, height: int, width: int) -> torch.Tens
     return output
 
 
-def prepare_reference_image(tensor: torch.Tensor, canvas_multiple: int) -> torch.Tensor:
+def _prepare_reference_image(tensor: torch.Tensor, canvas_multiple: int) -> torch.Tensor:
     image = _rgb_image(tensor).to("cpu", torch.uint8)
     height, width = image.shape[-2:]
     # Image references use a 2048-pixel short edge without the video area cap.
@@ -107,7 +104,7 @@ def _resample_frames(video: torch.Tensor, source_fps: float, fps: float, num_fra
     return video.index_select(0, indices)
 
 
-def prepare_reference_video(
+def _prepare_reference_video(
     tensor: torch.Tensor,
     source_fps: float,
     fps: float,
@@ -129,7 +126,7 @@ def prepare_reference_video(
     return _resize_lanczos(video[: clips * clip_length + latents_per_clip], height, width)
 
 
-def prepare_reference_audio(
+def _prepare_reference_audio(
     tensor: torch.Tensor, num_frames: int, fps: float, geometry: AudioGeometry
 ) -> tuple[torch.Tensor, int]:
     audio = _unbatch(tensor, 2, "reference audio")
@@ -139,3 +136,78 @@ def prepare_reference_audio(
     audio = audio[:, :max_samples].contiguous()
     latents = (audio.size(1) + geometry.hop_length - 1) // geometry.hop_length
     return audio, latents
+
+
+@dataclass(frozen=True)
+class _ReferenceData:
+    blocks: tuple[ReferenceBlock, ...]
+    video_latents: tuple[torch.Tensor, ...]
+    audio_rows: tuple[torch.Tensor, ...]
+
+
+def encode_reference_media(
+    media_sources: Sequence[tuple[str, str, torch.Tensor, Mapping[str, Any]]],
+    num_frames: int,
+    fps: float,
+    *,
+    canvas_multiple: int,
+    video_encoder: MiniMaxH3VideoDecoder,
+    audio_codec: MiniMaxH3AudioCodec | None,
+    audio_geometry: AudioGeometry,
+    tp: TensorParallel,
+    device: torch.device,
+) -> _ReferenceData:
+    blocks: list[ReferenceBlock] = []
+    video_latents: list[torch.Tensor] = []
+    audio_inputs: list[tuple[torch.Tensor, int]] = []
+    for index, (name, _modality, tensor, parameters) in enumerate(media_sources):
+        if name == "prompt_audio_in_video":
+            continue
+        if name == "image":
+            pixels = _prepare_reference_image(tensor, canvas_multiple)
+            latent = video_encoder.encode_reference_condition(pixels.to(device, torch.uint8).unsqueeze(0).unsqueeze(2))
+            blocks.append(ReferenceBlock("image", *latent.shape[2:]))
+            video_latents.append(latent)
+            continue
+        if name == "prompt_video":
+            source_fps = float(parameters["prompt_video_fps"])
+            has_audio = index + 1 < len(media_sources) and media_sources[index + 1][0] == "prompt_audio_in_video"
+            audio_latents = 0
+            soundtrack = None
+            if has_audio:
+                soundtrack, audio_latents = _prepare_reference_audio(
+                    media_sources[index + 1][2], num_frames, fps, audio_geometry
+                )
+            video_pixels = _prepare_reference_video(
+                tensor,
+                source_fps,
+                fps,
+                num_frames,
+                canvas_multiple=canvas_multiple,
+                clip_length=video_encoder.config.clip_length,
+                latents_per_clip=video_encoder.tokens_chunk_size,
+            )
+            latent = video_encoder.encode_reference_condition(
+                video_pixels.permute(1, 0, 2, 3).to(device, torch.uint8).unsqueeze(0)
+            )
+            blocks.append(ReferenceBlock("video", *latent.shape[2:], audio_latents=audio_latents))
+            video_latents.append(latent)
+            if soundtrack is not None:
+                audio_inputs.append((soundtrack, AUDIO_CHANNELS * audio_latents))
+            continue
+        audio, audio_latents = _prepare_reference_audio(tensor, num_frames, fps, audio_geometry)
+        blocks.append(ReferenceBlock("audio", audio_latents=audio_latents))
+        audio_inputs.append((audio, AUDIO_CHANNELS * audio_latents))
+
+    audio_rows = []
+    for waveform, row_count in audio_inputs:
+        if audio_codec is not None:
+            rows = audio_codec.encode_reference_rows(waveform.to(device, torch.float32).contiguous())
+        else:
+            rows = torch.empty((1, row_count, audio_geometry.latent_channels), dtype=torch.float32, device=device)
+        if tp.broadcast is not None:
+            rows = tp.broadcast(rows, 0)
+        elif tp.size > 1:
+            raise RuntimeError("MiniMax-H3 Ref2VA requires a TP broadcast callback")
+        audio_rows.append(rows)
+    return _ReferenceData(tuple(blocks), tuple(video_latents), tuple(audio_rows))
