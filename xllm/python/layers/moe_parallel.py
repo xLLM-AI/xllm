@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import Protocol
 
 import torch
 
@@ -24,6 +25,20 @@ from xllm.python.distributed.collectives import decode_tp_all_gather
 from xllm.python.model_executor.forward_context import get_forward_context, in_acl_graph
 
 _SHARED_EXPERT_STREAMS: dict[tuple[str, int | None], torch.npu.Stream] = {}
+
+
+class RoutedMoEConfig(Protocol):
+    dtype: torch.dtype
+    hidden_size: int
+    num_experts: int
+    num_experts_per_tok: int
+    norm_topk_prob: bool
+    moe_intermediate_size: int
+    dp_size: int
+    dp_rank: int
+    moe_tp_size: int
+    ep_size: int
+    ep_rank: int
 
 
 def shared_expert_stream(device: torch.device) -> torch.npu.Stream:

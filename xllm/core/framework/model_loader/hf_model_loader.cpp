@@ -604,28 +604,37 @@ std::optional<std::string> load_chat_template_file(const std::string& dir) {
 }  // namespace
 
 bool HFModelLoader::load_tokenizer_args() {
-  std::string tokenizer_dir = model_weights_path_;
-  if (is_qwen4_moe_family(args_.model_type()) &&
-      !std::filesystem::exists(tokenizer_dir + "/tokenizer.json") &&
-      std::filesystem::exists(tokenizer_dir +
-                              "/tokenizer-compat/tokenizer.json")) {
-    tokenizer_dir += "/tokenizer-compat";
+  const bool qwen4 = is_qwen4_moe_family(args_.model_type());
+  auto tokenizer_json_path = model_weights_path_ + "/tokenizer.json";
+  auto tokenizer_args_file_path =
+      model_weights_path_ + "/tokenizer_config.json";
+  std::optional<std::string> chat_template;
+  bool fast = std::filesystem::exists(tokenizer_json_path);
+  if (!fast && qwen4) {
+    const auto compat = model_weights_path_ + "/tokenizer-compat";
+    tokenizer_json_path = compat + "/tokenizer.json";
+    fast = std::filesystem::exists(tokenizer_json_path);
+    if (fast) {
+      const auto config = compat + "/tokenizer_config.json";
+      if (std::filesystem::exists(config)) {
+        tokenizer_args_file_path = config;
+      }
+      chat_template = load_chat_template_file(compat);
+    }
   }
-  JsonReader tokenizer_reader;
-  const std::string tokenizer_args_file_path =
-      tokenizer_dir + "/tokenizer_config.json";
-  const std::string tokenizer_json_path = tokenizer_dir + "/tokenizer.json";
-  if (std::filesystem::exists(tokenizer_json_path)) {
+  if (fast) {
     tokenizer_args_.tokenizer_type() = "fast";
     tokenizer_args_.vocab_file() = tokenizer_json_path;
   }
-
-  if (tokenizer_reader.parse(tokenizer_args_file_path)) {
-    // read chat template if exists
-    if (auto v = load_chat_template_file(tokenizer_dir)) {
-      tokenizer_args_.chat_template() = v.value();
-    } else if (auto v = tokenizer_reader.value<std::string>("chat_template")) {
-      tokenizer_args_.chat_template() = v.value();
+  JsonReader tokenizer_reader;
+  const bool has_config = tokenizer_reader.parse(tokenizer_args_file_path);
+  if (!chat_template && (has_config || qwen4)) {
+    chat_template = load_chat_template_file(model_weights_path_);
+  }
+  if (has_config) {
+    if (!chat_template) {
+      chat_template =
+          tokenizer_reader.value<std::string>(/*key=*/"chat_template");
     }
     if (auto v = tokenizer_reader.value<bool>("add_bos_token")) {
       tokenizer_args_.add_bos_token() = v.value();
@@ -654,6 +663,9 @@ bool HFModelLoader::load_tokenizer_args() {
     } else if (auto v = tokenizer_reader.value<std::string>("pad_token")) {
       tokenizer_args_.pad_token() = v.value();
     }
+  }
+  if (chat_template) {
+    tokenizer_args_.chat_template() = *chat_template;
   }
 
   auto tokenizer_args_loader =

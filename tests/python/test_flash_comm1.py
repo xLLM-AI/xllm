@@ -32,12 +32,21 @@ from scripts.logger import logger
 from tests.python.qwen3_5_test_utils import make_config
 from xllm.python import distributed
 from xllm.python.attention.backend import LayerCache
-from xllm.python.layers.flash_comm1 import FlashComm1Context, FlashComm1MetadataBuilder, get_flash_comm1_context
+from xllm.python.layers.flash_comm1 import (
+    FlashComm1Context,
+    FlashComm1MetadataBuilder,
+    get_flash_comm1_context,
+)
 from xllm.python.layers.linear import RowParallelLinear
-from xllm.python.layers.npu.flash_comm1 import FlashComm1GatedMLP, FlashComm1RowParallelLinear
+from xllm.python.layers.npu.flash_comm1 import (
+    FlashComm1GatedMLP,
+    FlashComm1RowParallelLinear,
+)
 from xllm.python.layers.npu.qwen3_5.gated_delta_net import NpuQwen3_5GatedDeltaNet
 from xllm.python.layers.npu.qwen3_5.gdn_metadata import GdnMetadata
-from xllm.python.layers.npu.qwen3_5.gdn_metadata_builder import Qwen3_5GdnMetadataBuilder
+from xllm.python.layers.npu.qwen3_5.gdn_metadata_builder import (
+    Qwen3_5GdnMetadataBuilder,
+)
 from xllm.python.model_executor.forward_context import ForwardContext, forward_context
 from xllm.python.model_executor.input_batch import InputBatch
 
@@ -330,7 +339,7 @@ def test_distributed_gdn_preserves_prefill_and_decode_state(
         layer_types=["linear_attention"],
     )
     torch.manual_seed(1297 + rank)
-    layer = NpuQwen3_5GatedDeltaNet(cfg, 0, torch.bfloat16, device)
+    layer = NpuQwen3_5GatedDeltaNet(cfg, 0, device)
     for parameter in layer.parameters():
         parameter.normal_(std=0.02)
     layer.norm_weight.fill_(1)

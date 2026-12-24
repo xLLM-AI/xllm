@@ -17,6 +17,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, fields
+from itertools import pairwise
 from math import gcd, lcm
 from typing import TYPE_CHECKING, Protocol, TypeGuard
 
@@ -27,6 +28,12 @@ if TYPE_CHECKING:
     from xllm.python.layers.kda import KdaForgetGate
     from xllm.python.model_executor.cp_utils import CpContext
     from xllm.python.model_executor.forward_context import AclGraphExecutionState
+
+
+def max_query_length(offsets: Sequence[int]) -> int:
+    if isinstance(offsets, range) and len(offsets) > 1:
+        return offsets.step
+    return max((b - a for a, b in pairwise(offsets)), default=0)
 
 
 def normalize_attention_lse(lse: torch.Tensor, output: torch.Tensor) -> torch.Tensor:

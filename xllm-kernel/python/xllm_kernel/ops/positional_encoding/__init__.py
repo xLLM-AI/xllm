@@ -8,8 +8,7 @@ from typing import TYPE_CHECKING
 from xllm_kernel.catalog import BackendModule, Operation
 from xllm_kernel.ops.positional_encoding._tilelang._mrope_geometry import (
     ALL_HEAD_CONFIGS,
-    _validate_mrope_section,
-    build_mrope_gather_pattern_merged,
+    build_split_qkv_rmsnorm_mrope_gather_pattern,
 )
 from xllm_kernel.platform import PlatformEnum
 from xllm_kernel.registry import OpContract
@@ -225,31 +224,13 @@ def has_split_qkv_rmsnorm_mrope_specialization(num_q_heads: int, num_kv_heads: i
     )
 
 
-def prepare_split_qkv_rmsnorm_mrope(num_q_heads: int, num_kv_heads: int, head_size: int) -> None:
-    """Prepare the head specialization before capturing a model graph."""
-    if not has_split_qkv_rmsnorm_mrope_specialization(num_q_heads, num_kv_heads, head_size):
-        raise ValueError("unsupported fused QKV mRoPE head configuration")
+def prepare_split_qkv_rmsnorm_mrope(num_q_heads: int, num_kv_heads: int) -> bool:
+    if not has_split_qkv_rmsnorm_mrope_specialization(num_q_heads, num_kv_heads, 256):
+        return False
     from xllm_kernel.ops.positional_encoding.tilelang import prepare_mrope
 
-    prepare_mrope(num_q_heads, num_kv_heads, head_size)
-
-
-def build_split_qkv_rmsnorm_mrope_gather_pattern(
-    rope_dim: int, mrope_section: list[int], is_interleaved: bool, device: torch.device
-) -> torch.Tensor:
-    """Build the persistent uint32 byte offsets for the packed cosine and sine tables."""
-    if rope_dim <= 0 or rope_dim % 2:
-        raise ValueError("rope_dim must be positive and even")
-    sections = tuple(mrope_section)
-    _validate_mrope_section(rope_dim=rope_dim, mrope_section=sections)
-    return build_mrope_gather_pattern_merged(
-        half_rope_dim=rope_dim // 2,
-        rope_dim=rope_dim,
-        mrope_section=sections,
-        is_interleaved=is_interleaved,
-        gather_pad_dim=((3 * rope_dim + 127) // 128) * 128,
-        device=device,
-    )
+    prepare_mrope(num_q_heads, num_kv_heads)
+    return True
 
 
 def split_qkv_rmsnorm_mrope(
@@ -259,13 +240,9 @@ def split_qkv_rmsnorm_mrope(
     cos_sin: torch.Tensor,
     gather_pattern: torch.Tensor,
     eps: float,
-    num_q_heads: int,
     num_kv_heads: int,
-    head_size: int,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Split Q|G|K|V and return the normalized and rotated Q/K, V and gate."""
-    if not has_split_qkv_rmsnorm_mrope_specialization(num_q_heads, num_kv_heads, head_size):
-        raise ValueError("unsupported fused QKV mRoPE head configuration")
     return SPLIT_QKV_RMSNORM_MROPE_OPERATION.get_prepared().function(
         qkvg,
         q_weight,
@@ -273,9 +250,7 @@ def split_qkv_rmsnorm_mrope(
         cos_sin,
         gather_pattern,
         eps,
-        num_q_heads,
         num_kv_heads,
-        head_size,
     )
 
 
@@ -298,11 +273,8 @@ def mrope(
     q: torch.Tensor,
     k: torch.Tensor,
     cos_sin_cache: torch.Tensor,
-    head_dim: int,
     *,
     mrope_section: list[int],
-    rotary_mode: str = "half",
-    cache_mode: str = "interleave",
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Apply multimodal RoPE with per-axis positions and section widths."""
     return _MROPE.get_prepared().function(
@@ -310,10 +282,7 @@ def mrope(
         q,
         k,
         cos_sin_cache,
-        head_dim,
         mrope_section=mrope_section,
-        rotary_mode=rotary_mode,
-        cache_mode=cache_mode,
     )
 
 

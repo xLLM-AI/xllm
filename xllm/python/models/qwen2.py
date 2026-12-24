@@ -100,8 +100,7 @@ class Qwen2Attention(nn.Module):
         tp = cfg.tp_size
         self.num_heads = num_heads
         self.num_kv_heads = num_kv_heads
-        # Unsharded kv head count (the fused loader derives the split from it).
-        self.n_kv_heads_full = cfg.n_kv_heads
+        self.cfg = cfg
         self.head_dim = cfg.head_dim
         self.q_size = num_heads * self.head_dim
         self.kv_size = num_kv_heads * self.head_dim
@@ -153,7 +152,7 @@ class Qwen2Attention(nn.Module):
 
     def load_weights(self, weights: ScopedWeightLoader, context: ParallelLoadContext) -> None:
         # HF Qwen2 has no per-head q/k RMSNorm.
-        load_gqa_fused_attention(self, weights, context, self.n_kv_heads_full, qk_norm=False)
+        load_gqa_fused_attention(self, weights, context)
         self.o_proj.process_weights_after_loading()
 
 

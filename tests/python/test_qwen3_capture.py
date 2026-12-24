@@ -40,13 +40,8 @@ class _ResidualLayer(nn.Module):
         self,
         hidden: torch.Tensor,
         residual: torch.Tensor | None,
-        positions: torch.Tensor,
-        cos_sin_cache: torch.Tensor,
-        cos: torch.Tensor | None,
-        sin: torch.Tensor | None,
-        mrope_section: list[int] | None,
+        *_: object,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        del positions, cos_sin_cache, cos, sin, mrope_section
         residual = hidden if residual is None else hidden + residual
         return torch.full_like(hidden, self.delta), residual
 
@@ -60,8 +55,13 @@ class _FinalNorm(nn.Module):
         return (hidden if residual is None else hidden + residual), residual
 
 
-def _config(*, layers_to_capture: tuple[int, ...]) -> Qwen3Config:
-    return Qwen3Config(
+def _model(monkeypatch: pytest.MonkeyPatch, layers_to_capture: tuple[int, ...]) -> Qwen3Model:
+    monkeypatch.setattr(
+        qwen3_module,
+        "get_forward_context",
+        lambda: SimpleNamespace(cp_context=None),
+    )
+    cfg = Qwen3Config(
         hidden_size=2,
         n_layers=3,
         n_heads=1,
@@ -73,15 +73,7 @@ def _config(*, layers_to_capture: tuple[int, ...]) -> Qwen3Config:
         layers_to_capture=layers_to_capture,
         dtype=torch.float32,
     )
-
-
-def _model(monkeypatch: pytest.MonkeyPatch, layers_to_capture: tuple[int, ...]) -> Qwen3Model:
-    monkeypatch.setattr(
-        qwen3_module,
-        "get_forward_context",
-        lambda: SimpleNamespace(cp_context=None),
-    )
-    model = Qwen3Model(_config(layers_to_capture=layers_to_capture), torch.device("cpu"))
+    model = Qwen3Model(cfg, torch.device("cpu"))
     model.embed_tokens = _Embedding()
     model.layers = nn.ModuleList([_ResidualLayer(1.0), _ResidualLayer(2.0), _ResidualLayer(3.0)])
     model.norm = _FinalNorm()
@@ -107,7 +99,6 @@ def test_qwen3_model_returns_tensor_when_capture_is_disabled(monkeypatch: pytest
 
     output = model(torch.tensor([1, 2]), torch.tensor([0, 1]))
 
-    assert isinstance(output, torch.Tensor)
     torch.testing.assert_close(output, torch.tensor([[7.0, 17.0], [8.0, 18.0]]))
 
 

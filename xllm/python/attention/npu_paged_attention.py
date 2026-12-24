@@ -21,7 +21,7 @@ Prefill uses FIA TND with causal mask; decode uses FIA TND with block_table.
 from __future__ import annotations
 
 import os
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from functools import partial
 from itertools import pairwise
@@ -37,7 +37,11 @@ from xllm_kernel.ops.attention.fia import (
     has_decode_task_rebind,
 )
 from xllm_kernel.ops.attention.fia.paged import PagedFIA
-from xllm_kernel.ops.kv_cache import has_shared_full_indices_out, reshape_paged_cache, shared_full_indices_out
+from xllm_kernel.ops.kv_cache import (
+    has_shared_full_indices_out,
+    reshape_paged_cache,
+    shared_full_indices_out,
+)
 
 from xllm.python import distributed
 from xllm.python.attention.backend import (
@@ -50,9 +54,14 @@ from xllm.python.attention.backend import (
     SharedKVCacheLayout,
     detect_shared_kv_cache_layout,
     has_rope_dim,
+    max_query_length,
     resolve_linear_state_io_indices,
 )
-from xllm.python.attention.mla_index_context import KPoolIndexContext, KPoolMlaIndexContext, is_compact_kpool_tail
+from xllm.python.attention.mla_index_context import (
+    KPoolIndexContext,
+    KPoolMlaIndexContext,
+    is_compact_kpool_tail,
+)
 from xllm.python.model_executor.cp_utils import cp_gather_kv
 from xllm.python.model_executor.forward_context import (
     borrow_acl_graph_tensor,
@@ -88,12 +97,6 @@ class _PreparedMlaAttention:
     q_cu_seq_lens_host_values: list[int]
     max_query_length: int
     kv_seq_lens_host_values: list[int]
-
-
-def _max_query_length(offsets: Sequence[int]) -> int:
-    if isinstance(offsets, range) and len(offsets) > 1:
-        return offsets.step
-    return max((b - a for a, b in pairwise(offsets)), default=0)
 
 
 def _cache_slots(metadata: AttentionMetadata | _PreparedMlaAttention) -> torch.Tensor:
@@ -373,7 +376,7 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
                 q_cu_seq_lens=metadata.q_cu_seq_lens,
                 kv_seq_lens=kv_tensor,
                 q_cu_seq_lens_host_values=list(q_offsets),
-                max_query_length=_max_query_length(q_offsets),
+                max_query_length=max_query_length(q_offsets),
                 kv_seq_lens_host_values=kv_seq_lens,
             )
         width = q_offsets[1]
@@ -548,7 +551,7 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
             query_width = metadata.max_query_length
         else:
             raw_offsets = metadata.q_cu_seq_lens_host_values
-            query_width = _max_query_length(raw_offsets if isinstance(raw_offsets, range) else offsets)
+            query_width = max_query_length(raw_offsets if isinstance(raw_offsets, range) else offsets)
         self._index_max_q = query_width
         if (
             dense
@@ -917,7 +920,7 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
                     max_q = self._index_max_q or 1
                     max_kv = self._index_max_kv or index_table.size(1) * self.page_size
                 else:
-                    max_q = _max_query_length(index_cp_context.q_cu_seqlens)
+                    max_q = max_query_length(index_cp_context.q_cu_seqlens)
                     max_kv = max(index_cp_context.segment_kv_seq_lens, default=0)
                 tiling = xllm_kernel.quant_lightning_indexer_metadata(
                     index_cache, q_cu_seq_lens, kv_seq_lens, max_q, max_kv, sparse_count

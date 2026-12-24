@@ -36,18 +36,15 @@ class Qwen3_5SparseMoEBlockBase(nn.Module, ABC):
     def __init__(
         self,
         cfg: Qwen3_5MoEConfig,
-        dtype: torch.dtype,
         device: torch.device,
     ) -> None:
         super().__init__()
-        self.fuse_reductions = (
-            cfg.dp_size == 1 and cfg.ep_size == 1 and cfg.tp_size == cfg.moe_tp_size and cfg.tp_size > 1
-        )
+        self.fuse_reductions = cfg.dp_size == cfg.ep_size == 1 and cfg.tp_size > 1
         self.shared_expert = GatedMLP(
             cfg.hidden_size,
             cfg.shared_expert_intermediate_size,
             cfg.tp_size,
-            dtype,
+            cfg.dtype,
             device,
             reduce_results=not self.fuse_reductions,
         )
@@ -55,7 +52,7 @@ class Qwen3_5SparseMoEBlockBase(nn.Module, ABC):
             cfg.hidden_size,
             1,
             bias=False,
-            dtype=dtype,
+            dtype=cfg.dtype,
             device=device,
         )
 

@@ -101,9 +101,9 @@ def swiglu_w4a8(value: torch.Tensor, limit: float) -> torch.Tensor:
     return SWIGLU_W4A8.get_prepared().function(value, limit)
 
 
-def fused_sigmoid_mul(input: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+def fused_sigmoid_mul(input: torch.Tensor, gate: torch.Tensor, scale: float = 1.0) -> torch.Tensor:
     """Multiply flattened input by per-element or per-head sigmoid gates."""
-    return FUSED_SIGMOID_MUL.get_prepared().function(input, gate)
+    return FUSED_SIGMOID_MUL.get_prepared().function(input, gate, scale)
 
 
 def dequant_swiglu_quant(

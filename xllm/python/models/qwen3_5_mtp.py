@@ -24,7 +24,12 @@ import torch.nn as nn
 from xllm.python.layers.flash_comm1 import get_flash_comm1_context
 from xllm.python.layers.qwen3_5.decoder_layer import get_qwen3_5_decoder_layer_class
 from xllm.python.model_executor.forward_context import record_layer_event
-from xllm.python.model_loader import ParallelLoadContext, ScopedWeightLoader, StateDictLike, load_causal_lm_weights
+from xllm.python.model_loader import (
+    ParallelLoadContext,
+    ScopedWeightLoader,
+    StateDictLike,
+    load_causal_lm_weights,
+)
 from xllm.python.models.qwen3_5 import Qwen3_5Config, Qwen3_5ForCausalLM, Qwen3_5Model
 
 
@@ -50,7 +55,7 @@ class Qwen3_5MtpModel(Qwen3_5Model):
         positions: torch.Tensor,
         input_embedding: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        mrope_cos_sin = self.rotary.build_mrope_cos_sin(positions) if self._use_fused_mrope else None
+        rotary = self.rotary(positions)
         embedding = self.embed_tokens(input_ids)
         carried = embedding if input_embedding is None else input_embedding
         if carried.shape != embedding.shape:
@@ -61,7 +66,7 @@ class Qwen3_5MtpModel(Qwen3_5Model):
             hidden = flash_comm1.shard(hidden)
         residual: torch.Tensor | None = None
         for layer_id, layer in enumerate(self.layers):
-            hidden, residual = layer(hidden, residual, positions, mrope_cos_sin)
+            hidden, residual = layer(hidden, residual, rotary)
             record_layer_event(layer_id)
         hidden, _ = self.norm(hidden, residual)
         return hidden if flash_comm1 is None else flash_comm1.gather(hidden)

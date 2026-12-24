@@ -52,6 +52,7 @@ bool resolve_attention_layer_types(ModelArgs& args) {
   const std::string& model_type = args.model_type();
   const bool qwen = is_qwen3_5_target_model_type(model_type) ||
                     is_qwen3_5_mtp_model_type(model_type) ||
+                    is_qwen4_moe_family(model_type) ||
                     model_type == "qwen3_next";
   if (layer_types.empty()) {
     if (qwen || args.full_attention_interval() > 1) {

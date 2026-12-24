@@ -27,8 +27,6 @@ if TYPE_CHECKING:
 
 
 class StreamNorm(nn.Module):
-    """Normalize each residual stream independently with its own Gemma scale."""
-
     def __init__(self, cfg: Qwen4Config, device: torch.device) -> None:
         super().__init__()
         self.eps = cfg.rms_norm_eps
@@ -65,13 +63,13 @@ class HyperConnection(nn.Module):
 
     def forward(self, streams: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         normalized = self.norm(streams)
-        projection = self.down(normalized.flatten(1)).float() / self.count
+        projection = self.down(normalized.flatten(1)).float().div_(self.count)
         low = F.silu(projection[:, : self.rank]).to(streams.dtype)
-        gates = self.up(low).view_as(streams).float().sigmoid()
-        mixed = (normalized.float() * gates).mean(1)
+        gates = self.up(low).view_as(streams).float().sigmoid_()
+        mixed = gates.mul_(normalized.float()).mean(1)
         return mixed.to(streams.dtype), projection[:, self.rank :]
 
     @staticmethod
     def inject(streams: torch.Tensor, output: torch.Tensor, logits: torch.Tensor) -> torch.Tensor:
-        weights = (2 * logits.sigmoid()).unsqueeze(-1)
+        weights = logits.sigmoid().mul_(2).unsqueeze(-1)
         return torch.addcmul(streams.float(), output.float().unsqueeze(1), weights).to(streams.dtype)
