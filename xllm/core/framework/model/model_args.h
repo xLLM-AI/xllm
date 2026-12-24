@@ -477,26 +477,11 @@ class ImageVideoArgs final {
   PROPERTY(int64_t, mm_pad_token_id) = 0;
 };
 
-// VAE architecture and codec-specific configuration.
-class VaeArgs final {
- public:
-  REFLECT_PROPERTIES(VaeArgs);
-
-  PROPERTY(std::vector<int64_t>, block_out_channels) = {};
-  PROPERTY(std::vector<int64_t>, spatial_downsample_factors) = {};
-  PROPERTY(std::vector<int64_t>, temporal_downsample_factors) = {};
-  PROPERTY(std::vector<int64_t>, encoder_rates) = {};
-  PROPERTY(int64_t, sampling_rate) = 32000;
-  PROPERTY(int64_t, clip_length) = 0;
-  PROPERTY(int64_t, token_drop) = 0;
-};
-
-// Diffusion transformer architecture and checkpoint-defined conditioning.
+// Diffusion transformer architecture.
 class DitArgs final {
  public:
   REFLECT_PROPERTIES(DitArgs);
 
-  PROPERTY(std::vector<int64_t>, video_patch_size) = { 1, 2, 2 };
   PROPERTY(float, norm_eps) = 1e-5f;
   PROPERTY(int64_t, text_dim) = 4096;
 };
@@ -886,19 +871,8 @@ struct ModelArgs {
   FORWARD_PROPERTY(bool, norm_output, speculative_args);
   FORWARD_PROPERTY(bool, fc_norm, speculative_args);
 
-  PROPERTY(VaeArgs, vae_args);
-
-  FORWARD_PROPERTY(std::vector<int64_t>, block_out_channels, vae_args);
-  FORWARD_PROPERTY(std::vector<int64_t>, spatial_downsample_factors, vae_args);
-  FORWARD_PROPERTY(std::vector<int64_t>, temporal_downsample_factors, vae_args);
-  FORWARD_PROPERTY(std::vector<int64_t>, encoder_rates, vae_args);
-  FORWARD_PROPERTY(int64_t, sampling_rate, vae_args);
-  FORWARD_PROPERTY(int64_t, clip_length, vae_args);
-  FORWARD_PROPERTY(int64_t, token_drop, vae_args);
-
   PROPERTY(DitArgs, dit_args);
 
-  FORWARD_PROPERTY(std::vector<int64_t>, video_patch_size, dit_args);
   FORWARD_PROPERTY(float, norm_eps, dit_args);
   FORWARD_PROPERTY(int64_t, text_dim, dit_args);
 };
@@ -1148,11 +1122,6 @@ inline std::ostream& operator<<(std::ostream& os, const ModelArgs& args) {
   os << ", query_num: " << args.query_num();
   os << ", in_channels: " << args.in_channels();
   os << ", out_channels: " << args.out_channels();
-  os << ", block_out_channels: [";
-  for (const auto& channel : args.block_out_channels()) {
-    os << channel << ", ";
-  }
-  os << "]";
   os << "]";
   return os;
 }
