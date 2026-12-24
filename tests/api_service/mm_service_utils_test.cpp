@@ -21,10 +21,49 @@ limitations under the License.
 #include <string>
 #include <vector>
 
+#include "api_service/video_jobs_service.h"
 #include "multimodal.pb.h"
 
 namespace xllm::mm_service_utils {
 namespace {
+
+TEST(VideoHttpResponseTest, OnlySyncPostRestrictsOutputCount) {
+  using api_service::VideoHttpResponse;
+  brpc::Controller ctrl;
+  auto& request = ctrl.http_request();
+  request.set_method(brpc::HTTP_METHOD_POST);
+  for (const char* path :
+       {"/v1/videos", "/v1/video/generation", "/v1/videos/video_123"}) {
+    request.uri().SetHttpURL(path);
+    EXPECT_FALSE(VideoHttpResponse::is_sync(request));
+    EXPECT_EQ(VideoHttpResponse::validate_outputs(request, 2), nullptr);
+  }
+  request.uri().SetHttpURL("/v1/videos/sync?foo=bar");
+  EXPECT_TRUE(VideoHttpResponse::is_sync(request));
+  EXPECT_EQ(VideoHttpResponse::validate_outputs(request, 1), nullptr);
+  EXPECT_NE(VideoHttpResponse::validate_outputs(request, 2), nullptr);
+  request.set_method(brpc::HTTP_METHOD_GET);
+  EXPECT_FALSE(VideoHttpResponse::is_sync(request));
+}
+
+TEST(VideoHttpResponseTest, DefersCompletionAndPreservesBinaryPayload) {
+  brpc::Controller ctrl;
+  int32_t calls = 0;
+  const std::string video(
+      "\0\0\0\x18"
+      "ftypmp42",
+      12);
+  {
+    api_service::VideoHttpResponse response(
+        &ctrl, brpc::NewCallback(+[](int32_t* count) { ++*count; }, &calls));
+    response.write_video(video);
+    EXPECT_EQ(calls, 0);
+  }
+  EXPECT_EQ(calls, 1);
+  EXPECT_EQ(ctrl.http_response().status_code(), 200);
+  EXPECT_EQ(ctrl.http_response().content_type(), "video/mp4");
+  EXPECT_EQ(ctrl.response_attachment().to_string(), video);
+}
 
 class FakeCall final {
  public:
