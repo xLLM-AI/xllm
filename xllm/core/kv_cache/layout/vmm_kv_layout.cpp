@@ -27,6 +27,7 @@ CachePlacement VmmKVLayout::placement(KVCacheTensorRole role) {
     case KVCacheTensorRole::KEY:
     case KVCacheTensorRole::VALUE:
     case KVCacheTensorRole::INDEX:
+    case KVCacheTensorRole::INDEX_SCALE:
       return CachePlacement::VMM;
     case KVCacheTensorRole::CONV:
     case KVCacheTensorRole::SSM:

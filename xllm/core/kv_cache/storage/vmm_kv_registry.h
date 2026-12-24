@@ -19,11 +19,11 @@ limitations under the License.
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -96,6 +96,15 @@ class VmmKVRegistry final {
   bool unmap(const std::string& model_id,
              const std::vector<offset_t>& offsets,
              std::optional<VmmKVPartition> partition = std::nullopt);
+  // Block IDs are partition-local. Repeated IDs do not acquire an extra
+  // reference. A partition uses either block IDs or logical page offsets.
+  bool map_blocks(const std::string& model_id,
+                  VmmKVPartition partition,
+                  std::vector<int32_t> block_ids);
+  bool unmap_blocks(const std::string& model_id,
+                    VmmKVPartition partition,
+                    std::vector<int32_t> block_ids);
+
   std::optional<int64_t> num_layers(
       const std::string& model_id,
       std::optional<VmmKVPartition> partition = std::nullopt) const;
@@ -121,10 +130,10 @@ class VmmKVRegistry final {
  private:
   struct PartitionRegions {
     VmmKVPartition partition;
-    VmmKVRegions regions;
+    std::unique_ptr<VmmKVRegions> regions;
   };
 
-  const VmmKVRegions* find_regions(
+  VmmKVRegions* find_regions(
       const std::string& model_id,
       std::optional<VmmKVPartition> partition = std::nullopt) const;
 
@@ -134,7 +143,6 @@ class VmmKVRegistry final {
       const std::vector<offset_t>& offsets,
       std::vector<std::pair<MappedVirtualMemoryRegion*, offset_t>>& targets)
       const;
-  void mark_mapping_started(const std::string& model_id);
 
   mutable std::mutex mutex_;
   bool initialized_ = false;
@@ -143,7 +151,6 @@ class VmmKVRegistry final {
   std::unordered_map<std::string, std::vector<PartitionRegions>> regions_;
   std::unordered_map<std::string, std::vector<std::string>> mapping_groups_;
   std::unordered_map<std::string, std::string> member_groups_;
-  std::unordered_set<std::string> mapping_started_;
 };
 
 }  // namespace xllm

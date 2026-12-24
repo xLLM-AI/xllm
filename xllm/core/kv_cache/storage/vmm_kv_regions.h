@@ -21,20 +21,21 @@ limitations under the License.
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
 #include "core/framework/allocator/virtual_memory/mapped_virtual_memory_region.h"
+#include "core/kv_cache/layout/kv_cache_tensor_role.h"
 #include "core/kv_cache/layout/vmm_kv_offsets.h"
 
 namespace xllm {
 
 class VmmKVRegistry;
 
-// Owns the layer-wise virtual memory regions of one model's KV cache.
-// The caller synchronizes access and supplies the device and page geometry.
-// Create every required tensor role before mapping any logical page, because
-// the roles jointly determine the logical page geometry.
+// Physical tensor storage for one partition. The registry serializes mapping
+// changes and keeps the owner-layer table fixed once mapping begins.
 class VmmKVRegions final {
  public:
   VmmKVRegions() = default;
@@ -45,35 +46,14 @@ class VmmKVRegions final {
   VmmKVRegions(VmmKVRegions&&) noexcept = default;
   VmmKVRegions& operator=(VmmKVRegions&&) noexcept = default;
 
-  std::vector<torch::Tensor> create_k_tensors(
+  std::vector<torch::Tensor> create_tensors(
+      KVCacheTensorRole role,
       const std::vector<int64_t>& dims,
       torch::ScalarType dtype,
       int64_t num_layers,
       const torch::Device& device,
       size_t page_size,
-      const std::vector<bool>& layer_owned = {});
-  std::vector<torch::Tensor> create_v_tensors(
-      const std::vector<int64_t>& dims,
-      torch::ScalarType dtype,
-      int64_t num_layers,
-      const torch::Device& device,
-      size_t page_size,
-      const std::vector<bool>& layer_owned = {});
-  // Shared-index layers retain their layer IDs as undefined tensor entries.
-  // An empty ownership mask allocates INDEX storage for every layer.
-  std::vector<torch::Tensor> create_index_tensors(
-      const std::vector<int64_t>& dims,
-      torch::ScalarType dtype,
-      int64_t num_layers,
-      const torch::Device& device,
-      size_t page_size,
-      const std::vector<bool>& layer_owned = {});
-
-  // Prepare may own only new mappings; abort must never remove another
-  // owner's pages. Validate the entire batch before changing residency.
-  bool can_prepare_mapping(const std::vector<offset_t>& offsets) const;
-  bool map(const std::vector<offset_t>& offsets);
-  bool unmap(const std::vector<offset_t>& offsets);
+      const std::vector<bool>& layer_owned);
 
   // Each role's block must fit one physical page and divide its page size.
   // Returns nullopt if any required role is invalid or unmapped.
@@ -92,29 +72,49 @@ class VmmKVRegions final {
  private:
   friend class VmmKVRegistry;
 
-  std::vector<torch::Tensor> create_tensors(
-      const std::vector<int64_t>& dims,
-      torch::ScalarType dtype,
-      int64_t num_layers,
-      const torch::Device& device,
-      size_t page_size,
-      const char* name,
-      std::vector<std::unique_ptr<MappedVirtualMemoryRegion>>& regions,
-      const std::vector<bool>& layer_owned = {});
+  enum class MappingUnit { NONE, PAGE, BLOCK };
+  enum class Operation { MAP, UNMAP };
 
-  bool collect_page_targets(
-      const std::vector<offset_t>& offsets,
-      size_t common_block_bytes,
-      std::vector<std::pair<MappedVirtualMemoryRegion*, offset_t>>& targets)
-      const;
+  using PageTarget = std::pair<MappedVirtualMemoryRegion*, offset_t>;
+  struct TensorRegions {
+    size_t block_bytes = 0;
+    std::vector<std::unique_ptr<MappedVirtualMemoryRegion>> layers;
+    size_t owners = 0;
+    // Every owner layer covers the same block IDs, so page references are
+    // counted once per tensor role, independently of the number of layers.
+    std::unordered_map<size_t, size_t> page_refs;
+  };
+
+  struct PageChange {
+    TensorRegions* storage;
+    size_t page;
+    size_t references;
+  };
+
+  void collect_block_pages(TensorRegions& storage,
+                           const std::vector<int32_t>& block_ids,
+                           Operation operation,
+                           std::vector<PageChange>& changes,
+                           std::vector<PageTarget>& targets) const;
+  void append_pages(const TensorRegions& storage,
+                    size_t begin,
+                    size_t end,
+                    std::vector<PageTarget>& targets) const;
+  bool mapping_started() const { return mapping_unit_ != MappingUnit::NONE; }
+  bool update_blocks(std::vector<int32_t> block_ids, Operation operation);
+  TensorRegions& tensor_regions(KVCacheTensorRole role);
+
+  bool collect_page_targets(const std::vector<offset_t>& offsets,
+                            size_t common_block_bytes,
+                            std::vector<PageTarget>& targets) const;
   size_t mapping_block_bytes() const;
 
-  std::vector<std::unique_ptr<MappedVirtualMemoryRegion>> k_regions_;
-  std::vector<std::unique_ptr<MappedVirtualMemoryRegion>> v_regions_;
-  std::vector<std::unique_ptr<MappedVirtualMemoryRegion>> index_regions_;
-  size_t k_block_bytes_ = 0;
-  size_t v_block_bytes_ = 0;
-  size_t index_block_bytes_ = 0;
+  TensorRegions keys_;
+  TensorRegions values_;
+  TensorRegions indices_;
+  TensorRegions index_scales_;
+  MappingUnit mapping_unit_ = MappingUnit::NONE;
+  std::unordered_set<int64_t> mapped_blocks_;
   size_t num_blocks_ = 0;
   size_t page_size_ = 0;
   int64_t num_layers_ = 0;

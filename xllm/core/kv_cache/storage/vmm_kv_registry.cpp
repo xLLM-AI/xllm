@@ -19,6 +19,7 @@ limitations under the License.
 
 #include <algorithm>
 #include <numeric>
+#include <unordered_set>
 
 namespace xllm {
 
@@ -46,30 +47,21 @@ std::vector<torch::Tensor> VmmKVRegistry::create_tensors(
   std::lock_guard<std::mutex> lock(mutex_);
   CHECK(initialized_) << "KV cache registry is not initialized";
   CHECK(!model_id.empty());
-  CHECK(!mapping_started_.contains(model_id) &&
-        !member_groups_.contains(model_id))
-      << "Cannot change virtual cache storage after binding or mapping";
   auto& partitions = regions_[model_id];
+  CHECK(!member_groups_.contains(model_id) &&
+        std::ranges::none_of(
+            partitions,
+            [](const auto& entry) { return entry.regions->mapping_started(); }))
+      << "Cannot change virtual cache storage after binding or mapping";
   const auto it =
       std::ranges::find(partitions, partition, &PartitionRegions::partition);
   auto& regions =
       it == partitions.end()
-          ? partitions.emplace_back(partition, VmmKVRegions{}).regions
+          ? partitions.emplace_back(partition, std::make_unique<VmmKVRegions>())
+                .regions
           : it->regions;
-  switch (role) {
-    case KVCacheTensorRole::KEY:
-      return regions.create_k_tensors(
-          dims, dtype, num_layers, device_, page_size_, layer_owned);
-    case KVCacheTensorRole::VALUE:
-      return regions.create_v_tensors(
-          dims, dtype, num_layers, device_, page_size_, layer_owned);
-    case KVCacheTensorRole::INDEX:
-      return regions.create_index_tensors(
-          dims, dtype, num_layers, device_, page_size_, layer_owned);
-    default:
-      LOG(FATAL) << "Unsupported virtual cache storage: " << role.to_string();
-      return {};
-  }
+  return regions->create_tensors(
+      role, dims, dtype, num_layers, device_, page_size_, layer_owned);
 }
 
 std::vector<torch::Tensor> VmmKVRegistry::create_k_tensors(
@@ -108,6 +100,8 @@ std::vector<torch::Tensor> VmmKVRegistry::create_index_tensors(
     torch::ScalarType dtype,
     int64_t num_layers,
     const std::vector<bool>& layer_owned) {
+  CHECK_EQ(dtype, torch::kBFloat16)
+      << "Virtual memory INDEX cache supports only BF16 tensors";
   return create_tensors(model_id,
                         {},
                         KVCacheTensorRole::INDEX,
@@ -117,7 +111,7 @@ std::vector<torch::Tensor> VmmKVRegistry::create_index_tensors(
                         layer_owned);
 }
 
-const VmmKVRegions* VmmKVRegistry::find_regions(
+VmmKVRegions* VmmKVRegistry::find_regions(
     const std::string& model_id,
     std::optional<VmmKVPartition> partition) const {
   const auto it = regions_.find(model_id);
@@ -126,11 +120,11 @@ const VmmKVRegions* VmmKVRegistry::find_regions(
   }
   const auto& partitions = it->second;
   if (!partition) {
-    return partitions.size() == 1 ? &partitions.front().regions : nullptr;
+    return partitions.size() == 1 ? partitions.front().regions.get() : nullptr;
   }
   const auto match =
       std::ranges::find(partitions, *partition, &PartitionRegions::partition);
-  return match == partitions.end() ? nullptr : &match->regions;
+  return match == partitions.end() ? nullptr : match->regions.get();
 }
 
 bool VmmKVRegistry::bind_mapping_group(const std::string& group_id,
@@ -155,8 +149,7 @@ bool VmmKVRegistry::bind_mapping_group(const std::string& group_id,
   for (const std::string& member_id : member_ids) {
     const auto* member = find_regions(member_id);
     if (!member || member->mapping_block_bytes() == 0 ||
-        mapping_started_.count(member_id) != 0 ||
-        member_groups_.count(member_id) != 0) {
+        member->mapping_started() || member_groups_.count(member_id) != 0) {
       LOG(ERROR) << "KV mapping group member is unavailable: " << member_id;
       return false;
     }
@@ -218,19 +211,6 @@ bool VmmKVRegistry::can_prepare_mapping(
   });
 }
 
-void VmmKVRegistry::mark_mapping_started(const std::string& model_id) {
-  if (mapping_started_.count(model_id) != 0) {
-    return;
-  }
-  const auto membership = member_groups_.find(model_id);
-  if (membership == member_groups_.end()) {
-    mapping_started_.emplace(model_id);
-    return;
-  }
-  const auto& members = mapping_groups_.at(membership->second);
-  mapping_started_.insert(members.begin(), members.end());
-}
-
 bool VmmKVRegistry::map(const std::string& model_id,
                         const std::vector<offset_t>& offsets,
                         std::optional<VmmKVPartition> partition) {
@@ -241,7 +221,15 @@ bool VmmKVRegistry::map(const std::string& model_id,
     return false;
   }
   if (!offsets.empty()) {
-    mark_mapping_started(model_id);
+    const auto membership = member_groups_.find(model_id);
+    if (membership == member_groups_.end()) {
+      find_regions(model_id, partition)->mapping_unit_ =
+          VmmKVRegions::MappingUnit::PAGE;
+    } else {
+      for (const auto& member : mapping_groups_.at(membership->second)) {
+        find_regions(member)->mapping_unit_ = VmmKVRegions::MappingUnit::PAGE;
+      }
+    }
   }
   return true;
 }
@@ -258,6 +246,27 @@ bool VmmKVRegistry::unmap(const std::string& model_id,
     CHECK(region->unmap(offset));
   }
   return true;
+}
+
+bool VmmKVRegistry::map_blocks(const std::string& model_id,
+                               VmmKVPartition partition,
+                               std::vector<int32_t> block_ids) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  auto* regions = find_regions(model_id, partition);
+  // Mapping groups use the existing atomic, common-page protocol.
+  return regions && !member_groups_.contains(model_id) &&
+         regions->update_blocks(std::move(block_ids),
+                                VmmKVRegions::Operation::MAP);
+}
+
+bool VmmKVRegistry::unmap_blocks(const std::string& model_id,
+                                 VmmKVPartition partition,
+                                 std::vector<int32_t> block_ids) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  auto* regions = find_regions(model_id, partition);
+  return regions && !member_groups_.contains(model_id) &&
+         regions->update_blocks(std::move(block_ids),
+                                VmmKVRegions::Operation::UNMAP);
 }
 
 std::optional<int64_t> VmmKVRegistry::num_layers(
@@ -304,14 +313,12 @@ void VmmKVRegistry::erase(const std::string& model_id) {
   std::lock_guard<std::mutex> lock(mutex_);
   const auto membership = member_groups_.find(model_id);
   if (membership == member_groups_.end()) {
-    mapping_started_.erase(model_id);
     regions_.erase(model_id);
     return;
   }
   const auto group = mapping_groups_.find(membership->second);
   for (const std::string& member_id : group->second) {
     member_groups_.erase(member_id);
-    mapping_started_.erase(member_id);
     regions_.erase(member_id);
   }
   mapping_groups_.erase(group);
@@ -321,7 +328,6 @@ void VmmKVRegistry::clear() {
   std::lock_guard<std::mutex> lock(mutex_);
   mapping_groups_.clear();
   member_groups_.clear();
-  mapping_started_.clear();
   regions_.clear();
   initialized_ = false;
   page_size_ = 0;
