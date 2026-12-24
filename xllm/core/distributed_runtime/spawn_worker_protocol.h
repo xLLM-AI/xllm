@@ -64,7 +64,9 @@ inline constexpr int32_t kEnableReturnMmFullEmbeddingsArgumentIndex =
     kEnableAttnDpWeightShardingArgumentIndex + 1;
 inline constexpr int32_t kKvCacheDtypeArgumentIndex =
     kEnableReturnMmFullEmbeddingsArgumentIndex + 1;
-inline constexpr int32_t kArgumentCount = kKvCacheDtypeArgumentIndex + 1;
+inline constexpr int32_t kDisableGraphWarmupArgumentIndex =
+    kKvCacheDtypeArgumentIndex + 1;
+inline constexpr int32_t kArgumentCount = kDisableGraphWarmupArgumentIndex + 1;
 
 inline std::optional<bool> parse_bool(std::string_view text) {
   if (text != "0" && text != "1") {

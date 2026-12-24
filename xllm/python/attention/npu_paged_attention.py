@@ -336,6 +336,12 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
             self._is_mla = True
         self._uses_sparse_mla = self._is_mla and indexed is not None
 
+    @property
+    def supports_device_kv_lengths(self) -> bool:
+        # MLA prepares its own metadata, so the Device-length decode branch
+        # below never runs for it and a captured length would go stale.
+        return not self._is_mla
+
     def prepare_metadata(
         self,
         metadata: AttentionMetadata,

@@ -18,6 +18,7 @@ limitations under the License.
 #include <pybind11/pybind11.h>
 #include <torch/types.h>
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -80,7 +81,7 @@ class __attribute__((visibility("hidden"))) PyExecutorImpl final
 
   pybind11::object py_executor_;
   bool requires_input_batch_metadata_ = false;
-  bool prepares_graph_input_ = false;
+  std::atomic<bool> prepares_graph_input_{false};
   // The prepare thread writes this for the batch the compute thread then runs.
   std::mutex prepared_metadata_mutex_;
   std::shared_ptr<layer::AttentionMetadata> prepared_attn_metadata_;

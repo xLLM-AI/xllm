@@ -18,7 +18,6 @@ limitations under the License.
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <unordered_map>
 #include <vector>
 
 #include "core/kv_cache/block/block.h"
@@ -28,8 +27,8 @@ namespace xllm {
 class StaticKVLayout;
 
 // Places Full K/V pairs and Conv/SSM objects in shared, retypable slabs.
-// Owns physical occupancy and request affinity, without logical block IDs or
-// active/cache-only state. The owning block pool serializes all access.
+// The owning block pool serializes access and tracks logical block IDs.
+// Placement hints are borrowed only for the duration of an allocation.
 class SharedSlabAllocator final {
  public:
   explicit SharedSlabAllocator(const StaticKVLayout& layout);
@@ -40,11 +39,9 @@ class SharedSlabAllocator final {
   // KV: one row. Linear: Conv/SSM pairs for each independently placed layer.
   std::vector<int32_t> allocate(size_t num_blocks,
                                 BlockType type,
-                                const void* placement_hint);
+                                SlabPlacement* placement = nullptr);
   // block_rows is a published mapping of rows_per_block(type) entries.
-  void release(BlockType type,
-               const int32_t* block_rows,
-               const void* placement_hint);
+  void release(BlockType type, const int32_t* block_rows);
   void write_block_rows(BlockType type,
                         const int32_t* object_rows,
                         int32_t* block_rows) const;
@@ -62,19 +59,7 @@ class SharedSlabAllocator final {
       const std::vector<const int32_t*>& block_rows) const;
 
  private:
-  friend class StaticKVBlockPoolTestPeer;
-
   enum class SlabType : uint8_t { KV = 0, CONV = 1, SSM = 2, FREE = 3 };
-
-  struct SlabAffinity {
-    uint32_t slab_id = 0;
-    uint64_t generation = 0;
-  };
-
-  struct RequestPlacement {
-    std::array<SlabAffinity, 3> recent_slabs;
-    size_t owned_blocks = 0;
-  };
 
   struct Slab {
     SlabType type = SlabType::FREE;
@@ -94,7 +79,7 @@ class SharedSlabAllocator final {
                      SlabType type,
                      size_t bank = 0) const;
   int32_t mirrored_row(int32_t row, SlabType type, size_t bank) const;
-  int32_t allocate_object(SlabType type, RequestPlacement* placement);
+  int32_t allocate_object(SlabType type, SlabPlacement* placement);
   void release_object(int32_t row, SlabType type);
   void remove_available_slab(uint32_t slab_id);
 
@@ -119,7 +104,6 @@ class SharedSlabAllocator final {
   std::vector<uint32_t> free_slabs_;
   std::array<std::vector<uint32_t>, 3> available_slabs_;
   std::array<size_t, 3> available_object_counts_{};
-  std::unordered_map<const void*, RequestPlacement> request_placements_;
 };
 
 }  // namespace xllm

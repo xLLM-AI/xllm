@@ -21,7 +21,7 @@ python tools/build_fast_tokenizer_json.py --tokenizer-dir "$MODEL_PATH/tokenizer
 ## 启动服务
 
 以下示例使用一张 64 GB 昇腾 910B2、BF16 权重、Diffusers 0.43.0 和
-Transformers 5.23.0。FLUX.1-dev 可将 `--model_impl` 改为 `native` 使用 libtorch 实现。
+Transformers 5.23.0。
 
 ```bash
 export ASCEND_RT_VISIBLE_DEVICES=0
@@ -37,7 +37,7 @@ xllm serve \
 ```
 
 Python 实现使用单卡 eager 模式和稠密注意力，每次请求生成一张图。
-暂不支持负向提示词、true CFG、Cache-DiT 和在线量化。
+暂不支持负向提示词、true CFG 和在线量化。
 
 ## 生成图片
 
@@ -111,3 +111,75 @@ response.raise_for_status()
 result = response.json()["output"]["results"][0]["image"]
 Path("filled.png").write_bytes(base64.b64decode(result))
 ```
+
+## 使用 FLUX.1 Canny 控制构图
+
+将 `MODEL_PATH` 改为完整的 `FLUX.1-Canny-dev` 目录，按上面的命令准备分词器并用 Python 后端重启服务。检查点中的 `_class_name` 应为 `FluxControlPipeline`。先在客户端生成黑底白线的 Canny 边缘图 `canny.png`。只需上传一张控制图。服务按位置读取，示例中的名称 `control_image` 可以省略。
+
+```python
+import base64
+from pathlib import Path
+
+import requests
+
+files = {"control_image": "canny.png"}
+sources = [
+    {
+        "type": "base64",
+        "modality": "image",
+        "name": name,
+        "base64": base64.b64encode(Path(path).read_bytes()).decode(),
+    }
+    for name, path in files.items()
+]
+response = requests.post(
+    "http://127.0.0.1:8000/v1/image/generation",
+    json={
+        "model": "flux-dev",
+        "input": {"prompt": "a blue ceramic teapot with gold trim", "media_sources": sources},
+        "parameters": {
+            "size": "1024*1024",
+            "num_inference_steps": 28,
+            "guidance_scale": 3.5,
+            "seed": 42,
+            "output_type": "base64",
+        },
+    },
+    timeout=180,
+)
+response.raise_for_status()
+result = response.json()["output"]["results"][0]["image"]
+Path("controlled.png").write_bytes(base64.b64decode(result))
+```
+
+## 使用 Cache-DiT 跳过部分去噪计算
+
+FLUX.1-dev、Fill 和 Canny 可在同一个请求内复用前面步骤的残差。
+即使种子相同，复用也可能改变图像。需要对照时，在同一请求的
+`parameters` 中设置 `"enable_cache_dit": false`，运行完整计算。
+
+在服务端安装 `cache-dit==1.5.1`，将上面的启动参数改为
+`--enable_cache_dit=true`，保持图模式和滚动加载关闭。服务会在启动时检查依赖。
+服务默认关闭缓存，此时请求不能自行开启。
+
+在请求的 `parameters` 中加入以下字段即可覆盖服务端配置。
+示例中每步都计算前 8 层，最多连续复用 2 步。
+
+```json
+{
+  "enable_cache_dit": true,
+  "cache_dit_params": {
+    "fn_compute_blocks": 8,
+    "bn_compute_blocks": 0,
+    "max_warmup_steps": 8,
+    "residual_diff_threshold": 0.12,
+    "max_continuous_cached_steps": 2
+  }
+}
+```
+
+未指定的字段沿用 `--cache_dit_config` 中的配置。不提供配置文件时，
+默认每步计算前 1 层和后 0 层，预热 4 步，残差阈值为 0.24，最多连续复用 3 步。
+前段层数至少为 1，前后两段之和不能超过双流层和单流层总数（FLUX.1-dev 为 19 + 38）。
+可选的 `static_step_mask` 每步对应一位，首位必须为 `1`。
+`1` 表示执行计算，`0` 表示复用残差。

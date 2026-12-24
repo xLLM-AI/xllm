@@ -19,15 +19,13 @@ limitations under the License.
 
 namespace xllm {
 
-std::vector<Block> BlockManager::allocate_prefetch_blocks(
-    size_t max_blocks,
-    const void* placement_hint) {
+std::vector<Block> BlockManager::allocate_prefetch_blocks(size_t max_blocks) {
   const size_t available =
       std::min(max_blocks, num_free_blocks() + num_blocks_in_prefix_cache());
-  auto blocks = allocate(available, placement_hint);
+  auto blocks = allocate(available);
   if (blocks.empty() && available > 0) {
     // Eviction may have freed only a subset of the requested pages.
-    return allocate(std::min(max_blocks, num_free_blocks()), placement_hint);
+    return allocate(std::min(max_blocks, num_free_blocks()));
   }
   return blocks;
 }

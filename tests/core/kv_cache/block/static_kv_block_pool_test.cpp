@@ -21,18 +21,9 @@ limitations under the License.
 #include <cstdint>
 #include <vector>
 
-#include "core/kv_cache/block/shared_slab_allocator.h"
 #include "core/kv_cache/layout/static_kv_layout.h"
 
 namespace xllm {
-
-class StaticKVBlockPoolTestPeer final {
- public:
-  static size_t num_request_placements(const StaticKVBlockPool& pool) {
-    std::lock_guard<std::mutex> lock(pool.mutex_);
-    return pool.slab_allocator_->request_placements_.size();
-  }
-};
 
 namespace {
 
@@ -69,8 +60,8 @@ TEST(StaticKVBlockPoolTest,
      LogicalExhaustionPreservesSharedOccupancyAndOtherBlockTypes) {
   const StaticKVLayout layout(make_spec());
   StaticKVBlockPool pool(/*logical_capacity=*/3, layout);
-  const int32_t request = 1;
-  const auto full = pool.allocate(/*num_blocks=*/2, BlockType::KV, &request);
+  SlabPlacement placement;
+  const auto full = pool.allocate(/*num_blocks=*/2, BlockType::KV, &placement);
   ASSERT_EQ(full.size(), 2u);
   std::vector<int32_t> original_rows;
   std::vector<uint64_t> original_epochs;
@@ -80,16 +71,16 @@ TEST(StaticKVBlockPoolTest,
   const size_t active_bytes = pool.num_used_slots();
   const size_t linear_capacity = pool.num_free_blocks(BlockType::LINEAR);
   EXPECT_EQ(pool.num_free_blocks(BlockType::KV), 0u);
-  EXPECT_TRUE(pool.allocate(/*num_blocks=*/1, BlockType::KV, &request).empty());
+  EXPECT_TRUE(
+      pool.allocate(/*num_blocks=*/1, BlockType::KV, &placement).empty());
   EXPECT_EQ(pool.num_free_slots(), free_bytes);
   EXPECT_EQ(pool.num_used_slots(), active_bytes);
   EXPECT_EQ(pool.num_free_blocks(BlockType::LINEAR), linear_capacity);
   const auto linear =
-      pool.allocate(/*num_blocks=*/1, BlockType::LINEAR, &request);
+      pool.allocate(/*num_blocks=*/1, BlockType::LINEAR, &placement);
   ASSERT_EQ(linear.size(), 1u);
   pool.release(full[1], BlockType::KV);
   pool.release(linear[0], BlockType::LINEAR);
-  EXPECT_EQ(StaticKVBlockPoolTestPeer::num_request_placements(pool), 1u);
   std::vector<int32_t> cached_rows;
   std::vector<uint64_t> cached_epochs;
   pool.append_full_block_rows(full[0], &cached_rows, &cached_epochs);
@@ -97,7 +88,6 @@ TEST(StaticKVBlockPoolTest,
   EXPECT_EQ(cached_epochs, original_epochs);
   EXPECT_EQ(pool.num_used_slots(), 0u);
   pool.release(full[0], BlockType::KV);
-  EXPECT_EQ(StaticKVBlockPoolTestPeer::num_request_placements(pool), 0u);
   EXPECT_EQ(pool.num_free_slots(), pool.num_total_slots());
 }
 
@@ -718,12 +708,12 @@ TEST(StaticKVBlockPoolTest, AccountsPayloadAboveFourGiBWithoutArenaMemory) {
 
 TEST(StaticKVBlockPoolTest, ResumedRequestsPreferTheirOwnNonfullSlabs) {
   const StaticKVLayout layout(
-      make_spec(/*num_slabs=*/10, /*checkpoint_stride=*/8));
+      make_spec(/*num_slabs=*/4, /*checkpoint_stride=*/8));
   StaticKVBlockPool pool(/*logical_capacity=*/64, layout);
-  const int32_t request_a = 1;
-  const int32_t request_b = 2;
-  auto first = pool.allocate(2, BlockType::KV, &request_a);
-  auto second = pool.allocate(8, BlockType::KV, &request_b);
+  SlabPlacement placement_a;
+  SlabPlacement placement_b;
+  auto first = pool.allocate(2, BlockType::KV, &placement_a);
+  auto second = pool.allocate(8, BlockType::KV, &placement_b);
   ASSERT_EQ(first.size(), 2);
   ASSERT_EQ(second.size(), 8);
   const size_t first_slab = full_block_slab(pool, layout, first.back());
@@ -732,53 +722,54 @@ TEST(StaticKVBlockPoolTest, ResumedRequestsPreferTheirOwnNonfullSlabs) {
   pool.release(first.front(), BlockType::KV);
   first.erase(first.begin());
 
-  // The newly opened global hole belongs to A, but B resumes its own slab.
-  const auto second_resume = pool.allocate(1, BlockType::KV, &request_b);
+  // An oversized batch fills B's slab and spills into A's only free row
+  // before failing. Retrying a smaller allocation must still prefer B.
+  const size_t remaining = pool.num_free_blocks(BlockType::KV);
+  EXPECT_TRUE(
+      pool.allocate(remaining + 1, BlockType::KV, &placement_b).empty());
+  EXPECT_EQ(pool.num_free_blocks(BlockType::KV), remaining);
+  const auto second_resume = pool.allocate(1, BlockType::KV, &placement_b);
   ASSERT_EQ(second_resume.size(), 1);
   EXPECT_EQ(full_block_slab(pool, layout, second_resume.front()), second_slab);
-  const auto first_resume = pool.allocate(1, BlockType::KV, &request_a);
+  const auto first_resume = pool.allocate(1, BlockType::KV, &placement_a);
   ASSERT_EQ(first_resume.size(), 1);
   EXPECT_EQ(full_block_slab(pool, layout, first_resume.front()), first_slab);
-  EXPECT_EQ(StaticKVBlockPoolTestPeer::num_request_placements(pool), 2);
   pool.release(first.front(), BlockType::KV);
-  EXPECT_EQ(StaticKVBlockPoolTestPeer::num_request_placements(pool), 2);
   pool.release(first_resume.front(), BlockType::KV);
-  EXPECT_EQ(StaticKVBlockPoolTestPeer::num_request_placements(pool), 1);
   for (const int32_t id : second) {
     pool.release(id, BlockType::KV);
   }
   pool.release(second_resume.front(), BlockType::KV);
-  EXPECT_EQ(StaticKVBlockPoolTestPeer::num_request_placements(pool), 0);
   EXPECT_EQ(pool.num_free_slots(), pool.num_total_slots());
 }
 
-TEST(StaticKVBlockPoolTest, RetypingInvalidatesPriorRequestSlabGeneration) {
+TEST(StaticKVBlockPoolTest, RetypingInvalidatesPriorSlabPlacement) {
   const StaticKVLayout layout(
       make_spec(/*num_slabs=*/7, /*checkpoint_stride=*/8));
   StaticKVBlockPool pool(/*logical_capacity=*/64, layout);
-  const int32_t request_a = 1;
-  const int32_t request_b = 2;
-  const auto first = pool.allocate(2, BlockType::KV, &request_a);
-  const auto state = pool.allocate(1, BlockType::LINEAR, &request_a);
+  SlabPlacement placement_a;
+  SlabPlacement placement_b;
+  const auto first = pool.allocate(2, BlockType::KV, &placement_a);
+  const auto state = pool.allocate(1, BlockType::LINEAR, &placement_a);
   ASSERT_EQ(first.size(), 2);
   ASSERT_EQ(state.size(), 1);
   const size_t old_slab = full_block_slab(pool, layout, first.front());
   for (const int32_t id : first) {
     pool.release(id, BlockType::KV);
   }
-  // A's live state keeps its request hint while its old KV slab changes
-  // from KV to SSM and back to KV under another request.
-  const auto other_state = pool.allocate(1, BlockType::LINEAR, &request_b);
+  // The preferred KV slab changes from KV to SSM and back while the
+  // recurrent state remains live.
+  const auto other_state = pool.allocate(1, BlockType::LINEAR, &placement_b);
   ASSERT_EQ(other_state.size(), 1);
   pool.release(other_state.front(), BlockType::LINEAR);
-  const auto other_full = pool.allocate(16, BlockType::KV, &request_b);
+  const auto other_full = pool.allocate(16, BlockType::KV, &placement_b);
   ASSERT_EQ(other_full.size(), 16);
   ASSERT_EQ(full_block_slab(pool, layout, other_full[0]), old_slab);
   const size_t global_slab = full_block_slab(pool, layout, other_full[8]);
   ASSERT_NE(global_slab, old_slab);
   pool.release(other_full[8], BlockType::KV);
   pool.release(other_full[0], BlockType::KV);
-  const auto resumed = pool.allocate(1, BlockType::KV, &request_a);
+  const auto resumed = pool.allocate(1, BlockType::KV, &placement_a);
   ASSERT_EQ(resumed.size(), 1);
   EXPECT_EQ(full_block_slab(pool, layout, resumed.front()), global_slab);
   for (size_t index = 0; index < other_full.size(); ++index) {
@@ -788,39 +779,34 @@ TEST(StaticKVBlockPoolTest, RetypingInvalidatesPriorRequestSlabGeneration) {
   }
   pool.release(resumed.front(), BlockType::KV);
   pool.release(state.front(), BlockType::LINEAR);
-  EXPECT_EQ(StaticKVBlockPoolTestPeer::num_request_placements(pool), 0);
   EXPECT_EQ(pool.num_free_slots(), pool.num_total_slots());
 }
 
-TEST(StaticKVBlockPoolTest, FailedRequestAllocationRollsBackHintOwnership) {
+TEST(StaticKVBlockPoolTest, FailedAllocationPreservesInactiveStateRows) {
   const StaticKVLayout layout(
       make_spec(/*num_slabs=*/5, /*checkpoint_stride=*/8));
   StaticKVBlockPool pool(/*logical_capacity=*/64, layout);
-  const int32_t request_a = 1;
-  const int32_t request_b = 2;
-  const auto state = pool.allocate(1, BlockType::LINEAR, &request_a);
+  SlabPlacement placement_a;
+  SlabPlacement placement_b;
+  const auto state = pool.allocate(1, BlockType::LINEAR, &placement_a);
   ASSERT_EQ(state.size(), 1);
   std::vector<int32_t> before;
   pool.append_linear_state_slots(state.front(), before);
   pool.mark_inactive(state.front(), BlockType::LINEAR);
   EXPECT_EQ(pool.num_used_slots(), 0);
-  EXPECT_EQ(StaticKVBlockPoolTestPeer::num_request_placements(pool), 1);
   const size_t free_bytes = pool.num_free_slots();
-  EXPECT_TRUE(pool.allocate(2, BlockType::LINEAR, &request_b).empty());
+  EXPECT_TRUE(pool.allocate(2, BlockType::LINEAR, &placement_b).empty());
   EXPECT_EQ(pool.num_free_slots(), free_bytes);
-  EXPECT_EQ(StaticKVBlockPoolTestPeer::num_request_placements(pool), 1);
   std::vector<int32_t> after;
   pool.append_linear_state_slots(state.front(), after);
   EXPECT_EQ(after, before);
   pool.release(state.front(), BlockType::LINEAR);
-  EXPECT_EQ(StaticKVBlockPoolTestPeer::num_request_placements(pool), 0);
   const size_t full_capacity = pool.num_free_blocks(BlockType::KV);
-  const auto full = pool.allocate(full_capacity, BlockType::KV, &request_b);
+  const auto full = pool.allocate(full_capacity, BlockType::KV, &placement_b);
   ASSERT_EQ(full.size(), full_capacity);
   for (const int32_t id : full) {
     pool.release(id, BlockType::KV);
   }
-  EXPECT_EQ(StaticKVBlockPoolTestPeer::num_request_placements(pool), 0);
   EXPECT_EQ(pool.num_free_slots(), pool.num_total_slots());
 }
 

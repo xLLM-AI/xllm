@@ -38,7 +38,7 @@ class ConcurrentBlockManagerImpl : public BlockManager {
 
   // Block-level primitives.
   std::vector<Block> allocate(size_t num_blocks,
-                              const void* placement_hint = nullptr) override;
+                              SlabPlacement* placement = nullptr) override;
   void deallocate(const Slice<Block>& blocks) override;
   void release(std::span<Block> blocks) override;
   void free(int32_t block_id) override;
@@ -68,16 +68,14 @@ class ConcurrentBlockManagerImpl : public BlockManager {
       const Slice<Block>& expired) override;
   std::optional<CacheGrowthReservation> reserve_recurrent_slot(
       const Slice<Block>& recyclable,
-      const void* placement_hint) override;
+      SlabPlacement* placement = nullptr) override;
   bool has_checkpoint(
       const XXH3Key& hash,
       const std::shared_ptr<PrefixCacheProducer>& consumer) const override;
   void cache_checkpoint(
       const Block& source,
       const std::shared_ptr<PrefixCacheProducer>& producer) override;
-  std::vector<Block> allocate_prefetch_blocks(
-      size_t max_blocks,
-      const void* placement_hint = nullptr) override;
+  std::vector<Block> allocate_prefetch_blocks(size_t max_blocks) override;
 
   size_t num_blocks_in_prefix_cache() const override;
   size_t evict_prefix_cache(size_t num_blocks) override;

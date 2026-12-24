@@ -21,10 +21,12 @@ from typing import Any
 _PIPELINES: dict[str, tuple[str, str]] = {
     "FluxPipeline": ("xllm.python.dit.pipelines.flux", "FluxT2IPipeline"),
     "FluxFillPipeline": ("xllm.python.dit.pipelines.flux", "FluxFillInpaintPipeline"),
+    "FluxControlPipeline": ("xllm.python.dit.pipelines.flux", "FluxControlT2IPipeline"),
     "MiniMaxH3ModularPipeline": ("xllm.python.dit.pipelines.minimax_h3", "MiniMaxH3Pipeline"),
     "QwenImageEditPipeline": ("xllm.python.dit.pipelines.qwen_image_edit", "QwenImageEditPipeline"),
     "QwenImageEditPlusPipeline": ("xllm.python.dit.pipelines.qwen_image_edit", "QwenImageEditPlusPipeline"),
     "WanImageToVideoPipeline": ("xllm.python.dit.pipelines.wan_i2v", "WanI2VPipeline"),
+    "Flux2Pipeline": ("xllm.python.dit.pipelines.flux2", "Flux2T2IPipeline"),
 }
 
 

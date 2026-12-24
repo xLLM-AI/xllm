@@ -19,6 +19,7 @@ limitations under the License.
 
 #include <algorithm>
 #include <limits>
+#include <unordered_map>
 
 #include "core/kv_cache/layout/static_kv_layout.h"
 
@@ -160,7 +161,7 @@ void SharedSlabAllocator::remove_available_slab(uint32_t slab_id) {
 }
 
 int32_t SharedSlabAllocator::allocate_object(SlabType type,
-                                             RequestPlacement* placement) {
+                                             SlabPlacement* placement) {
   const size_t index = static_cast<size_t>(type);
   if (available_slabs_[index].empty()) {
     if (free_slabs_.empty()) {
@@ -184,20 +185,18 @@ int32_t SharedSlabAllocator::allocate_object(SlabType type,
   }
   uint32_t slab_id = available_slabs_[index].back();
   if (placement != nullptr) {
-    const SlabAffinity& affinity = placement->recent_slabs[index];
-    const Slab& preferred = slabs_[affinity.slab_id];
-    if (preferred.type == type && preferred.generation == affinity.generation &&
-        !preferred.free_objects.empty()) {
+    auto& affinity = placement->recent_slabs[index];
+    if (affinity.slab_id < slabs_.size() &&
+        slabs_[affinity.slab_id].type == type &&
+        slabs_[affinity.slab_id].generation == affinity.generation &&
+        !slabs_[affinity.slab_id].free_objects.empty()) {
       slab_id = affinity.slab_id;
     } else if (slab_id == affinity.slab_id &&
                available_slabs_[index].size() > 1) {
-      // Do not immediately return to a slab whose generation invalidated this
-      // request's affinity. The global choice should make progress on another
-      // available slab when one exists; the stale slab remains eligible after
-      // the alternatives are exhausted.
+      // Prefer another available slab when retyping invalidated the hint.
       slab_id = available_slabs_[index][available_slabs_[index].size() - 2];
     }
-    placement->recent_slabs[index] = {slab_id, slabs_[slab_id].generation};
+    affinity = {slab_id, slabs_[slab_id].generation};
   }
   Slab& slab = slabs_[slab_id];
   const uint32_t object = slab.free_objects.back();
@@ -257,15 +256,13 @@ size_t SharedSlabAllocator::available_objects(SlabType type) const {
 
 std::vector<int32_t> SharedSlabAllocator::allocate(size_t num_blocks,
                                                    BlockType type,
-                                                   const void* placement_hint) {
+                                                   SlabPlacement* placement) {
   const size_t width = objects_per_block(type);
   CHECK_LE(num_blocks, std::numeric_limits<size_t>::max() / width);
-  RequestPlacement placement;
-  if (placement_hint != nullptr) {
-    const auto existing = request_placements_.find(placement_hint);
-    if (existing != request_placements_.end()) {
-      placement = existing->second;
-    }
+  // A failed batch must leave the last successful placement intact.
+  SlabPlacement staged;
+  if (placement != nullptr) {
+    staged = *placement;
   }
   std::vector<int32_t> rows;
   rows.reserve(num_blocks * width);
@@ -274,8 +271,8 @@ std::vector<int32_t> SharedSlabAllocator::allocate(size_t num_blocks,
         type == BlockType::KV
             ? SlabType::KV
             : (object % 2 == 0 ? SlabType::CONV : SlabType::SSM);
-    const int32_t row = allocate_object(
-        slab_type, placement_hint == nullptr ? nullptr : &placement);
+    const int32_t row =
+        allocate_object(slab_type, placement == nullptr ? nullptr : &staged);
     if (row < 0) {
       for (size_t allocated = 0; allocated < rows.size(); ++allocated) {
         const SlabType allocated_type =
@@ -288,17 +285,14 @@ std::vector<int32_t> SharedSlabAllocator::allocate(size_t num_blocks,
     }
     rows.emplace_back(row);
   }
-  if (placement_hint != nullptr && num_blocks > 0) {
-    placement.owned_blocks += num_blocks;
-    request_placements_.insert_or_assign(placement_hint, placement);
+  if (placement != nullptr) {
+    *placement = staged;
   }
   owned_bytes_ += num_blocks * bytes_per_block(type);
   return rows;
 }
 
-void SharedSlabAllocator::release(BlockType type,
-                                  const int32_t* block_rows,
-                                  const void* placement_hint) {
+void SharedSlabAllocator::release(BlockType type, const int32_t* block_rows) {
   const size_t objects = objects_per_block(type);
   for (size_t object = 0; object < objects; ++object) {
     const SlabType slab_type =
@@ -308,15 +302,6 @@ void SharedSlabAllocator::release(BlockType type,
     release_object(block_rows[object], slab_type);
   }
   owned_bytes_ -= bytes_per_block(type);
-  if (placement_hint == nullptr) {
-    return;
-  }
-  auto placement = request_placements_.find(placement_hint);
-  CHECK(placement != request_placements_.end());
-  CHECK_GT(placement->second.owned_blocks, 0u);
-  if (--placement->second.owned_blocks == 0) {
-    request_placements_.erase(placement);
-  }
 }
 
 void SharedSlabAllocator::write_block_rows(BlockType type,

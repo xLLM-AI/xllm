@@ -57,7 +57,7 @@ class VmmKVBlockManager final : public BlockManager {
 
   // Allocate num_blocks blocks
   std::vector<Block> allocate(size_t num_blocks,
-                              const void* placement_hint = nullptr) override;
+                              SlabPlacement* placement = nullptr) override;
 
   // Deallocate blocks
   void deallocate(const Slice<Block>& blocks) override;

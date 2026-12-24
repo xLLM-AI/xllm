@@ -69,8 +69,7 @@ void reserve_store_pages(const HostKVConnector::StoreReadOption& option,
       }
     }
     if (!missing.empty()) {
-      auto allocated =
-          leaf.allocate_prefetch_blocks(missing.size(), &option.sequence);
+      auto allocated = leaf.allocate_prefetch_blocks(missing.size());
       for (size_t i = 0; i < allocated.size(); ++i) {
         const auto& page = *missing[i];
         allocated[i].set_hash_value(page.hash_key);

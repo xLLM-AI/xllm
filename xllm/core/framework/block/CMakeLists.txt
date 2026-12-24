@@ -18,7 +18,6 @@ cc_library(
     :kv_cache_memory_interfaces
     :config
     :common
-    :request
     absl::span
     glog::glog
     Folly::folly

@@ -61,7 +61,6 @@ StaticKVBlockPool::StaticKVBlockPool(uint32_t logical_capacity,
     const size_t row_width = slab_allocator_->rows_per_block(type);
     CHECK_LE(logical_capacity_, std::numeric_limits<size_t>::max() / row_width);
     logical_states_[index].assign(logical_capacity_, 0);
-    placement_hints_[index].assign(logical_capacity_, /*value=*/nullptr);
     physical_rows_[index].assign(logical_capacity_ * row_width, 0);
     free_ids_[index].reserve(logical_capacity_ - 1);
     for (uint32_t id = logical_capacity_ - 1; id > 0; --id) {
@@ -80,12 +79,12 @@ size_t StaticKVBlockPool::block_type_index(BlockType type) const {
 std::vector<int32_t> StaticKVBlockPool::allocate_slab_blocks(
     size_t num_blocks,
     BlockType type,
-    const void* placement_hint) {
+    SlabPlacement* placement) {
   const size_t index = block_type_index(type);
   if (num_blocks > free_ids_[index].size()) {
     return {};
   }
-  const auto rows = slab_allocator_->allocate(num_blocks, type, placement_hint);
+  const auto rows = slab_allocator_->allocate(num_blocks, type, placement);
   if (rows.empty()) {
     return {};
   }
@@ -97,7 +96,6 @@ std::vector<int32_t> StaticKVBlockPool::allocate_slab_blocks(
     const int32_t id = free_ids_[index].back();
     free_ids_[index].pop_back();
     logical_states_[index][id] = 2;
-    placement_hints_[index][id] = placement_hint;
     auto& epochs = type == BlockType::KV ? full_block_lease_epochs_
                                          : linear_state_lease_epochs_;
     CHECK_LT(epochs[id], std::numeric_limits<uint64_t>::max());
@@ -130,10 +128,10 @@ size_t StaticKVBlockPool::slots_per_block(BlockType type) const {
 
 std::vector<int32_t> StaticKVBlockPool::allocate(size_t num_blocks,
                                                  BlockType type,
-                                                 const void* placement_hint) {
+                                                 SlabPlacement* placement) {
   std::lock_guard<std::mutex> lock(mutex_);
   if (uses_slabs()) {
-    return allocate_slab_blocks(num_blocks, type, placement_hint);
+    return allocate_slab_blocks(num_blocks, type, placement);
   }
   const size_t cost = slots_per_block(type);
   if (num_blocks > free_slots_.size() / cost) {
@@ -175,12 +173,9 @@ void StaticKVBlockPool::release(int32_t block_id, BlockType type) {
     num_used_slots_ -= logical_states_[index][block_id] == 2 ? cost : 0;
     const size_t width = slab_allocator_->rows_per_block(type);
     const size_t begin = static_cast<size_t>(block_id) * width;
-    slab_allocator_->release(type,
-                             physical_rows_[index].data() + begin,
-                             placement_hints_[index][block_id]);
+    slab_allocator_->release(type, physical_rows_[index].data() + begin);
     std::fill_n(physical_rows_[index].begin() + begin, width, 0);
     logical_states_[index][block_id] = 0;
-    placement_hints_[index][block_id] = nullptr;
     free_ids_[index].emplace_back(block_id);
     return;
   }

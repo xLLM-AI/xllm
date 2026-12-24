@@ -299,6 +299,7 @@ class Options {
 
   // enable CUDA graph/ACL graph for performance optimization
   PROPERTY(bool, enable_graph) = false;
+  PROPERTY(bool, disable_graph_warmup) = false;
 
   PROPERTY(bool, enable_torch_compile) = false;
   PROPERTY(bool, enable_dsa_multi_stream) = false;

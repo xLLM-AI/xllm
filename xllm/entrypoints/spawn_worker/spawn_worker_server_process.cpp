@@ -142,15 +142,18 @@ int main(int argc, char* argv[]) {
     return 1;
   }
 
+  const auto disable_graph_warmup =
+      protocol::parse_bool(argv[protocol::kDisableGraphWarmupArgumentIndex]);
   const auto enable_graph_double_buffer = protocol::parse_bool(
       argv[protocol::kEnableGraphDoubleBufferArgumentIndex]);
   const auto enable_graph_vmm_pool =
       protocol::parse_bool(argv[protocol::kEnableGraphVmmPoolArgumentIndex]);
   const auto enable_fia_decode =
       protocol::parse_bool(argv[protocol::kEnableFiaDecodeArgumentIndex]);
-  if (!enable_graph_double_buffer || !enable_graph_vmm_pool ||
-      !enable_fia_decode) {
-    LOG(ERROR) << "Spawn worker expects 0 or 1 for graph double buffer, graph "
+  if (!disable_graph_warmup || !enable_graph_double_buffer ||
+      !enable_graph_vmm_pool || !enable_fia_decode) {
+    LOG(ERROR) << "Spawn worker expects 0 or 1 for disable graph warmup, graph "
+                  "double buffer, graph "
                   "VMM pool and FIA decode.";
     return 1;
   }
@@ -287,6 +290,7 @@ int main(int argc, char* argv[]) {
       .enable_attn_dp_weight_sharding(*enable_attn_dp_weight_sharding)
       .enable_fia_decode(*enable_fia_decode)
       .enable_graph_vmm_pool(*enable_graph_vmm_pool)
+      .disable_graph_warmup(*disable_graph_warmup)
       .enable_graph_double_buffer(*enable_graph_double_buffer)
       .acl_graph_decode_batch_size_limit(*graph_decode_batch_size_limit)
       .enable_graph_mode_decode_no_padding(enable_graph_mode_decode_no_padding)

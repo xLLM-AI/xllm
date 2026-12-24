@@ -38,7 +38,7 @@ class BlockManagerImpl : public BlockManager {
   // Try to allocate blocks with num_blocks,
   // return {} if not enough blocks
   std::vector<Block> allocate(size_t num_blocks,
-                              const void* placement_hint = nullptr) override;
+                              SlabPlacement* placement = nullptr) override;
 
   void deallocate(const Slice<Block>& blocks) override;
   void release(std::span<Block> blocks) override;
@@ -113,7 +113,7 @@ class BlockManagerImpl : public BlockManager {
   // until commit, so an abandoned reservation preserves the old state.
   std::vector<Block> reserve_growth_blocks(
       size_t count,
-      const void* placement_hint,
+      SlabPlacement* placement,
       const Slice<Block>& recyclable,
       std::vector<size_t>* recycled_positions);
 

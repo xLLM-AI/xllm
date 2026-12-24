@@ -141,10 +141,10 @@ struct StagedGrowth {
   std::optional<RecurrentCheckpoint> checkpoint = std::nullopt;
 };
 
-std::optional<StagedGrowth> reserve_recurrent_growth(
-    BlockManager& leaf,
-    Sequence& sequence,
-    const KVCacheState& state) {
+std::optional<StagedGrowth> reserve_recurrent_growth(BlockManager& leaf,
+                                                     Sequence& sequence,
+                                                     const KVCacheState& state,
+                                                     SlabPlacement* placement) {
   const auto plan = plan_recurrent_growth(leaf, sequence, state);
   std::optional<RecurrentCheckpoint> checkpoint;
   bool cached = false;
@@ -166,7 +166,7 @@ std::optional<StagedGrowth> reserve_recurrent_growth(
   // Never recycle the live read source, even when its hash is already cached.
   const Slice<Block> slots = state.blocks(leaf.partition_id());
   const auto recyclable = slots.slice(0, slots.empty() ? 0 : slots.size() - 1);
-  auto output = leaf.reserve_recurrent_slot(recyclable, &sequence);
+  auto output = leaf.reserve_recurrent_slot(recyclable, placement);
   if (!output) {
     if (!plan.can_advance_with(/*allocated_slots=*/0)) {
       return std::nullopt;
@@ -801,6 +801,12 @@ bool CompositeBlockManager::allocate_sequence(Sequence* seq,
   // Reservations own newly acquired resources and recyclable aliases. No leaf
   // changes sequence blocks or publication cursors until all demands are met.
   std::map<CachePartitionId, StagedGrowth> staged;
+  // KV and recurrent allocations share one hint. Discard its changes if a
+  // later partition cannot reserve its blocks.
+  std::optional<SlabPlacement> placement;
+  if (shared_block_pool_ && shared_block_pool_->uses_slabs()) {
+    placement = kv_state.slab_placement();
+  }
 
   for (BlockManager* leaf : growth_order_) {
     const CachePartitionId& id = leaf->partition_id();
@@ -825,9 +831,10 @@ bool CompositeBlockManager::allocate_sequence(Sequence* seq,
     }
 
     const auto& pool = leaf->options().shared_block_pool();
+    SlabPlacement* hint = pool && placement ? &*placement : nullptr;
     const auto reserve = [&]() -> std::optional<StagedGrowth> {
       if (recurrent) {
-        return reserve_recurrent_growth(*leaf, *seq, kv_state);
+        return reserve_recurrent_growth(*leaf, *seq, kv_state, hint);
       }
       if (retention == CacheRetention::WINDOW) {
         auto live = leaf->reserve_window_blocks(
@@ -837,8 +844,7 @@ bool CompositeBlockManager::allocate_sequence(Sequence* seq,
         }
         return StagedGrowth{std::move(*live), window.skipped_blocks};
       }
-      const void* placement_hint = pool && pool->uses_slabs() ? seq : nullptr;
-      CacheGrowthReservation reservation(leaf->allocate(count, placement_hint));
+      CacheGrowthReservation reservation(leaf->allocate(count, hint));
       if (reservation.size() != count) {
         return std::nullopt;
       }
@@ -878,12 +884,14 @@ bool CompositeBlockManager::allocate_sequence(Sequence* seq,
     kv_state.add_blocks(id, std::move(reserved).take_blocks());
   }
   staged.clear();
+  if (placement) {
+    kv_state.set_slab_placement(*placement);
+  }
   if (cache_prefix) {
     publish_prefix(seq);
   }
   const size_t checkpoint = kv_state.num_cached_blocks(BlockType::LINEAR);
-  if (shared_block_pool_ && shared_block_pool_->uses_slabs() &&
-      checkpoint > previous_checkpoint) {
+  if (placement && checkpoint > previous_checkpoint) {
     record_shared_checkpoint(*seq, checkpoint);
   }
 

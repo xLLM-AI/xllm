@@ -39,6 +39,13 @@ inline bool operator<(const CachePartitionId& lhs,
          std::tie(rhs.model_id, rhs.ordinal);
 }
 
+enum class CacheRetention {
+  HISTORY,
+  WINDOW,
+  RECURRENT,
+  SEQUENCE,
+};
+
 enum class CacheComponentRole {
   KEY,
   VALUE,

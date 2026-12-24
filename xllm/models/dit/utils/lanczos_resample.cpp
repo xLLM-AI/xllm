@@ -9,9 +9,8 @@
  *   Copyright (c) 1995-2005 by Fredrik Lundh
  */
 
-#include "lanczos_resample.h"
+#include "models/dit/utils/lanczos_resample.h"
 
-#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <stdexcept>
@@ -184,65 +183,6 @@ void resample_vertical_8bpc(uint8_t* dst,
   }
 }
 
-void resample_horizontal_f32(float* dst,
-                             int32_t dst_w,
-                             int32_t dst_h,
-                             const float* src,
-                             int32_t src_w,
-                             int32_t /*src_h*/,
-                             int32_t channels,
-                             int32_t y_offset,
-                             int32_t ksize,
-                             const int32_t* bounds,
-                             const double* kk) {
-  for (int32_t yy = 0; yy < dst_h; yy++) {
-    for (int32_t xx = 0; xx < dst_w; xx++) {
-      int32_t xmin = bounds[xx * 2 + 0];
-      int32_t xmax = bounds[xx * 2 + 1];
-      const double* k = &kk[xx * ksize];
-
-      for (int32_t c = 0; c < channels; c++) {
-        double ss = 0.0;
-        for (int32_t x = 0; x < xmax; x++) {
-          ss += static_cast<double>(src[(yy + y_offset) * src_w * channels +
-                                        (x + xmin) * channels + c]) *
-                k[x];
-        }
-        dst[yy * dst_w * channels + xx * channels + c] = static_cast<float>(ss);
-      }
-    }
-  }
-}
-
-void resample_vertical_f32(float* dst,
-                           int32_t dst_w,
-                           int32_t dst_h,
-                           const float* src,
-                           int32_t src_w,
-                           int32_t /*src_h*/,
-                           int32_t channels,
-                           int32_t ksize,
-                           const int32_t* bounds,
-                           const double* kk) {
-  for (int32_t yy = 0; yy < dst_h; yy++) {
-    int32_t ymin = bounds[yy * 2 + 0];
-    int32_t ymax = bounds[yy * 2 + 1];
-    const double* k = &kk[yy * ksize];
-
-    for (int32_t xx = 0; xx < dst_w; xx++) {
-      for (int32_t c = 0; c < channels; c++) {
-        double ss = 0.0;
-        for (int32_t y = 0; y < ymax; y++) {
-          ss += static_cast<double>(
-                    src[(y + ymin) * src_w * channels + xx * channels + c]) *
-                k[y];
-        }
-        dst[yy * dst_w * channels + xx * channels + c] = static_cast<float>(ss);
-      }
-    }
-  }
-}
-
 }  // namespace
 
 void resize_8bpc(const uint8_t* src,
@@ -346,98 +286,6 @@ void resize_8bpc(const uint8_t* src,
     // No scaling needed, just copy.
     size_t total = static_cast<size_t>(src_w) * src_h * channels;
     std::memcpy(dst, src, total);
-  }
-}
-
-void resize_f32(const float* src,
-                int32_t src_w,
-                int32_t src_h,
-                int32_t channels,
-                int32_t dst_w,
-                int32_t dst_h,
-                float* dst) {
-  if (src_w <= 0 || src_h <= 0 || dst_w <= 0 || dst_h <= 0 || channels <= 0) {
-    throw std::invalid_argument(
-        "lanczos::resize_f32: invalid dimensions or channels");
-  }
-
-  // Pre-compute horizontal coefficients.
-  std::vector<int32_t> bounds_h;
-  std::vector<double> kk_h;
-  int32_t ksize_h = precompute_coeffs(
-      src_w, 0.0, static_cast<double>(src_w), dst_w, bounds_h, kk_h);
-
-  // Pre-compute vertical coefficients.
-  std::vector<int32_t> bounds_v;
-  std::vector<double> kk_v;
-  int32_t ksize_v = precompute_coeffs(
-      src_h, 0.0, static_cast<double>(src_h), dst_h, bounds_v, kk_v);
-
-  // First / last used row in the source image.
-  int32_t ybox_first = bounds_v[0];
-  int32_t ybox_last = bounds_v[static_cast<size_t>(dst_h) * 2 - 2] +
-                      bounds_v[static_cast<size_t>(dst_h) * 2 - 1];
-
-  bool need_h = (dst_w != src_w);
-  bool need_v = (dst_h != src_h);
-
-  if (need_h && need_v) {
-    int32_t temp_h = ybox_last - ybox_first;
-    std::vector<float> temp(static_cast<size_t>(dst_w) * temp_h * channels);
-
-    resample_horizontal_f32(temp.data(),
-                            dst_w,
-                            temp_h,
-                            src,
-                            src_w,
-                            src_h,
-                            channels,
-                            ybox_first,
-                            ksize_h,
-                            bounds_h.data(),
-                            kk_h.data());
-
-    for (int32_t i = 0; i < dst_h; i++) {
-      bounds_v[i * 2] -= ybox_first;
-    }
-
-    resample_vertical_f32(dst,
-                          dst_w,
-                          dst_h,
-                          temp.data(),
-                          dst_w,
-                          temp_h,
-                          channels,
-                          ksize_v,
-                          bounds_v.data(),
-                          kk_v.data());
-  } else if (need_h) {
-    resample_horizontal_f32(dst,
-                            dst_w,
-                            src_h,
-                            src,
-                            src_w,
-                            src_h,
-                            channels,
-                            0,
-                            ksize_h,
-                            bounds_h.data(),
-                            kk_h.data());
-  } else if (need_v) {
-    resample_vertical_f32(dst,
-                          src_w,
-                          dst_h,
-                          src,
-                          src_w,
-                          src_h,
-                          channels,
-                          ksize_v,
-                          bounds_v.data(),
-                          kk_v.data());
-  } else {
-    // No scaling needed, just copy.
-    size_t total = static_cast<size_t>(src_w) * src_h * channels;
-    std::memcpy(dst, src, total * sizeof(float));
   }
 }
 

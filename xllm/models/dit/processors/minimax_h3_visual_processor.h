@@ -34,12 +34,7 @@ class MiniMaxH3VisualProcessorImpl final : public torch::nn::Module {
  public:
   explicit MiniMaxH3VisualProcessorImpl(const ModelContext& context,
                                         int64_t canvas_multiple)
-      : image_processor_(
-            register_module("image_processor",
-                            VAEImageProcessor(context,
-                                              /*do_resize=*/true,
-                                              /*do_normalize=*/false))),
-        canvas_multiple_(canvas_multiple) {
+      : canvas_multiple_(canvas_multiple) {
     CHECK_GT(canvas_multiple_, 0);
     const ModelArgs& model_args = context.get_model_args();
     clip_length_ = model_args.clip_length();
@@ -108,8 +103,8 @@ class MiniMaxH3VisualProcessorImpl final : public torch::nn::Module {
     if (image.size(1) == target_height && image.size(2) == target_width) {
       return image;
     }
-    return to_uint8_pixels(image_processor_->resize(
-        image, target_height, target_width, "lanczos"));
+    return dit::resize_lanczos(image.unsqueeze(0), target_height, target_width)
+        .squeeze(0);
   }
 
   torch::Tensor prepare_reference_video(torch::Tensor video,
@@ -158,8 +153,7 @@ class MiniMaxH3VisualProcessorImpl final : public torch::nn::Module {
       return video.contiguous();
     }
 
-    return to_uint8_pixels(image_processor_->resize(
-        video, target_height, target_width, "lanczos"));
+    return dit::resize_lanczos(video, target_height, target_width);
   }
 
   torch::Tensor prepare_keyframe_image(torch::Tensor image,
@@ -173,9 +167,14 @@ class MiniMaxH3VisualProcessorImpl final : public torch::nn::Module {
       return image.to(torch::kUInt8).contiguous();
     }
     image = image.to(torch::kCPU, torch::kFloat32).unsqueeze(0);
+    namespace F = torch::nn::functional;
     if (!is_follower) {
       return to_uint8_pixels(
-          image_processor_->resize(image, height, width, "bilinear")
+          F::interpolate(image,
+                         F::InterpolateFuncOptions()
+                             .size(std::vector<int64_t>{height, width})
+                             .mode(torch::kBilinear)
+                             .align_corners(false))
               .squeeze(0));
     }
 
@@ -201,7 +200,6 @@ class MiniMaxH3VisualProcessorImpl final : public torch::nn::Module {
                       1.0;
     const auto coordinates = torch::meshgrid({y, x}, "ij");
     torch::Tensor grid = torch::stack({coordinates[1], coordinates[0]}, -1);
-    namespace F = torch::nn::functional;
     return to_uint8_pixels(F::grid_sample(image,
                                           grid.unsqueeze(0),
                                           F::GridSampleFuncOptions()
@@ -255,7 +253,6 @@ class MiniMaxH3VisualProcessorImpl final : public torch::nn::Module {
         static_cast<int64_t>(std::nearbyint(value / multiple)) * multiple);
   }
 
-  VAEImageProcessor image_processor_{nullptr};
   int64_t canvas_multiple_;
   int64_t clip_length_ = 0;
   int64_t latents_per_clip_ = 0;
