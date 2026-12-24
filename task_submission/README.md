@@ -6,8 +6,8 @@
 | --- | --- |
 | 目标仓库 | https://github.com/xLLM-AI/xllm （基于 v0.12.0，`a5576fc build: prepare xllm version 0.12.0.`） |
 | 提交分支 | `feat/diffusion-acceleration`（fork: `mailcode/xllm`） |
-| 算法代码提交 | `cbe31baeca0517aa514b78f9abd689b335cb8a1b`（核心实现与测试）、`a1614b4`（音频无效区间回退一致性修正） |
-| 自验材料提交 | `8341d32`（本目录 `task_submission/`） |
+| 算法代码提交 | `cbe31baeca0517aa514b78f9abd689b335cb8a1b`（核心实现与测试）、`a1614b4`（音频无效区间回退一致性修正）、`b92bb08`（SGVE 阶段语义对齐、真实刷新历史与 dtype 溢出防护） |
+| 自验材料提交 | `8341d32`（本目录 `task_submission/`）、`3b92927`（提交记录文档更新）、`b92bb08`（复审后文档与日志更新） |
 | 算法目录 | `xllm/models/dit/acceleration/` |
 | 接入位置 | `xllm/models/dit/pipelines/pipeline_minimax_h3.h` |
 | 单元测试 | `tests/models/dit/acceleration/diffusion_acceleration_test.cpp` |
