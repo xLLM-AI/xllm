@@ -61,6 +61,7 @@ std::optional<int32_t> minimax_h3_encoder_tp(const Options& options) {
   return std::gcd(options.nnodes(), std::gcd(heads, kv));
 }
 
+constexpr int32_t kWanSpatialCompressionRatio = 8;
 constexpr int64_t kFluxLatentChannels = 16;
 // An 8x VAE downsample times diffusers' 2x2 patch.
 constexpr int64_t kFluxLatentUnit = 16;
@@ -212,8 +213,8 @@ const char* validate_wan_i2v_request(const DiTRequestParams& params) {
     } else if (source.name == "latent") {
       if (tensor.dim() != 4 || tensor.size(0) != 16 ||
           tensor.size(1) != generation.num_frames / 4 + 1 ||
-          tensor.size(2) != generation.height / 8 ||
-          tensor.size(3) != generation.width / 8 ||
+          tensor.size(2) != generation.height / kWanSpatialCompressionRatio ||
+          tensor.size(3) != generation.width / kWanSpatialCompressionRatio ||
           !tensor.is_floating_point()) {
         return "Python Wan I2V latent must match [16, frames/4+1, height/8, "
                "width/8]";
@@ -581,6 +582,21 @@ DiTRequestPolicy resolve_dit_request_policy(const Options& options,
   // Every Python DiT pipeline serves one request at a time.
   DiTRequestPolicy request{.validator = policy->validate_request,
                            .required_batch_size = 1};
+  if (policy->wan_vae && options.vae_size() > 1) {
+    request.validator = [validate = policy->validate_request,
+                         vae_size = options.vae_size()](
+                            const DiTRequestParams& params) -> const char* {
+      if (const char* error = validate(params)) {
+        return error;
+      }
+      const int32_t latent_height =
+          params.generation_params.height / kWanSpatialCompressionRatio;
+      if (latent_height < vae_size) {
+        return "Python Wan I2V requires at least one latent row per VAE rank";
+      }
+      return nullptr;
+    };
+  }
   if (policy->minimax_h3) {
     const std::string& task = config.dit_h3_task_type();
     request.encoder_tp = minimax_h3_encoder_tp(options);

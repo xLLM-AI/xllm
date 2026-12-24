@@ -181,6 +181,43 @@ TEST(ModelRegistryTest, QwenImageEditValidatesPackedLatentsBeforeBatching) {
   EXPECT_NE(policy->validate_request(params), nullptr);
 }
 
+TEST(ModelRegistryTest, WanI2VRequiresOneLatentRowPerVaeRank) {
+  std::string pattern =
+      (std::filesystem::temp_directory_path() / "wan_XXXXXX").string();
+  char* const directory = ::mkdtemp(pattern.data());
+  ASSERT_NE(directory, nullptr);
+  const std::filesystem::path model_path(directory);
+  ScopeGuard cleanup([&] { std::filesystem::remove_all(model_path); });
+  std::ofstream(model_path / "model_index.json")
+      << R"({"_class_name":"WanImageToVideoPipeline"})";
+  Options options;
+  options.model_path(model_path.string())
+      .backend("dit")
+      .model_id("wan-i2v")
+      .sp_size(4);
+  const auto parallel =
+      resolve_dit_request_policy(options.vae_size(4), "python");
+  const auto single = resolve_dit_request_policy(options.vae_size(1), "python");
+  ASSERT_TRUE(parallel.validator);
+  ASSERT_TRUE(single.validator);
+
+  DiTRequestParams params;
+  params.request_kind = DiTRequestKind::kVideo;
+  params.input_params.prompt = "A sunrise";
+  params.generation_params.height = 16;
+  ASSERT_NE(single.validator(params), nullptr);
+  EXPECT_STREQ(parallel.validator(params), single.validator(params));
+  params.input_params.media_sources.add(
+      "image", "image", torch::zeros({3, 32, 32}, torch::kUInt8));
+  EXPECT_EQ(single.validator(params), nullptr);
+  EXPECT_STREQ(parallel.validator(params),
+               "Python Wan I2V requires at least one latent row per VAE rank");
+  params.generation_params.height = 32;
+  EXPECT_EQ(parallel.validator(params), nullptr);
+  params.generation_params.height = 48;  // Six rows can be split unevenly.
+  EXPECT_EQ(parallel.validator(params), nullptr);
+}
+
 TEST(ModelRegistryTest, PythonWanResolvesAliasAndTransformerDtype) {
   constexpr char kModelType[] = "WanImageToVideoPipeline";
   EXPECT_FALSE(ModelRegistry::has_dit_model_factory(kModelType));
