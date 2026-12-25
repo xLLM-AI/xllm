@@ -259,7 +259,6 @@ TEST(ExecutorTest, RoutingUsesIndependentInstanceGraphModes) {
       torch::tensor({11, 22, 33}, torch::kInt32).unsqueeze(/*dim=*/1);
   ModelParams params(/*is_multimodal=*/true);
   params.meta.batch_forward_type = BatchForwardType::DECODE;
-  params.meta.q_max_seq_len = 1;
   params.attention.host.q_cu_seq_lens = {0, 1, 2, 3};
   params.meta.num_sequences = 3;
   ModelArgs args;
@@ -308,7 +307,6 @@ TEST(ExecutorTest, RoutingUsesIndependentInstanceGraphModes) {
       ModelParams prefill_params(is_multimodal);
       prefill_params.meta.batch_forward_type = BatchForwardType::PREFILL;
       prefill_params.meta.num_sequences = 1;
-      prefill_params.meta.q_max_seq_len = 3;
       prefill_params.attention.host.q_cu_seq_lens = {0, 3};
       prefill_params.attention.host.kv_seq_lens = {3};
       const ModelOutput output =

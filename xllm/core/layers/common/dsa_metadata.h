@@ -61,10 +61,7 @@ struct DSACompressedAttentionMetadata {
 // all layers. Use DSAMetadataBuilder to build instances from ModelParams.
 struct DSAMetadata {
   // ===== Fields from Python AttentionMetadata base class =====
-  // seq_lens: kv sequence lengths (context_length)
-  torch::Tensor seq_lens;
   torch::Tensor q_seq_lens;
-  // attn_mask: attention mask
   // cos_table / sin_table: base RoPE cos/sin tables
   torch::Tensor cos_table;
   torch::Tensor sin_table;
@@ -105,9 +102,6 @@ struct DSAMetadata {
   // Same-group caches share the same underlying tensor (no copy).
   std::vector<std::vector<torch::Tensor>> block_tables;
   std::vector<std::vector<torch::Tensor>> slot_mappings;
-
-  int64_t max_query_len = 0;
-  int64_t max_seq_len = 0;
 
   // Sequence length metadata
   // actual_seq_lengths_kv: (batch_size,) — per-seq kv context length

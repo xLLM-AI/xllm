@@ -23,6 +23,7 @@ limitations under the License.
 #include <vector>
 
 #include "core/framework/parallel_state/parallel_state.h"
+#include "core/framework/speculative/draft_vocab_mapping.h"
 #include "core/framework/speculative/embedding_cache.h"
 #include "core/util/tensor_helper.h"
 #include "runtime/draft_model_spec_worker_impl.h"
@@ -123,6 +124,7 @@ class MTPWorkerImpl : public DraftModelSpecWorkerImpl {
 
   DraftExtendMode draft_extend_mode_ = DraftExtendMode::HOST;
 
+  DraftVocabMapping draft_vocab_map_;
   CachedDeviceIndices logits_indices_;
 
 #if defined(USE_NPU)

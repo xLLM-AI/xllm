@@ -76,7 +76,7 @@ from xllm.python.model_executor.forward_context import (
     record_layer_event,
 )
 from xllm.python.model_loader import QLinearWeightLoader, StateDictLike
-from xllm.python.models.aux_hidden_capture import AuxHiddenCapture
+from xllm.python.models.aux_hidden_capture import AuxHiddenCapture, parse_capture_layers
 from xllm.python.models.base import PyModelBase, pick_config_value
 from xllm.python.models.glm5_next_kpool import (
     append_causal_tail,
@@ -343,9 +343,7 @@ class Glm5NextConfig:
             expert_parallel_degree=degree,
             enable_mega_moe=bool(pick_config_value(d, "enable_mega_moe", default=False)),
             enable_fused_mc2=bool(pick_config_value(d, "enable_fused_mc2", default=False)),
-            layers_to_capture=tuple(
-                int(layer_id) for layer_id in pick_config_value(d, "layers_to_capture", default=[])
-            ),
+            layers_to_capture=parse_capture_layers(d.get("layers_to_capture"), n_layers),
             # mHC fields: ModelArgs may emit a 0 default (un-plumbed); treat 0
             # /None as unset and fall back to the real 300B defaults.
             hc_mult=(int(pick_config_value(d, "hc_mult", default=4)) or 4),

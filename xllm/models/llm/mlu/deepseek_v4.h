@@ -63,8 +63,6 @@ struct DeepseekV4GraphMetadataState : ModelGraphMetadataState {
     // C128 attention
     torch::Tensor c128_context_lens;
     torch::Tensor c128_block_table_for_attn;
-    // Sequence lengths
-    torch::Tensor seq_lens;
     // Positions
     torch::Tensor input_positions;
     torch::Tensor c4_pad_positions;

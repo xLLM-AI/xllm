@@ -70,7 +70,7 @@ from xllm.python.model_executor.forward_context import (
 from xllm.python.model_loader import StateDictLike, W8A8WeightLoader
 from xllm.python.model_loader.module_loaders import load_w8a8_dynamic_projection
 from xllm.python.model_loader.sharding import mla_head_split
-from xllm.python.models.aux_hidden_capture import AuxHiddenCapture
+from xllm.python.models.aux_hidden_capture import AuxHiddenCapture, parse_capture_layers
 from xllm.python.models.base import PyModelBase
 from xllm.python.models.base import pick_config_value as _pick
 from xllm.python.models.deepseek_v32 import (
@@ -304,11 +304,12 @@ class DeepseekV4Config:
 
         tp_size = int(parallel_config.get("tp_size", 1))
         tp_rank = int(parallel_config.get("tp_rank", 0))
+        n_layers = int(_pick(d, "num_hidden_layers", "n_layers", default=cls.n_layers))
         return dict(
             dtype=PyModelBase.resolve_dtype(d),
             model_type=_pick(d, "model_type", default=cls.model_type),
             hidden_size=int(_pick(d, "hidden_size", default=cls.hidden_size)),
-            n_layers=int(_pick(d, "num_hidden_layers", "n_layers", default=cls.n_layers)),
+            n_layers=n_layers,
             n_heads=int(_pick(d, "n_heads", "num_attention_heads", default=64)),
             head_dim=int(_pick(d, "head_dim", default=512)),
             vocab_size=int(_pick(d, "vocab_size", default=129280)),
@@ -352,7 +353,7 @@ class DeepseekV4Config:
             ep_rank=int(parallel_config.get("ep_rank", tp_rank)),
             dp_size=int(parallel_config.get("dp_size", 1)),
             dp_rank=int(parallel_config.get("dp_rank", 0)),
-            layers_to_capture=tuple(int(layer_id) for layer_id in _pick(d, "layers_to_capture", default=[])),
+            layers_to_capture=parse_capture_layers(d.get("layers_to_capture"), n_layers),
         )
 
     # -- aliases so DSV3.2-reused modules (MoE/MLP) read DSV4 config unchanged --

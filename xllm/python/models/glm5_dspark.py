@@ -32,6 +32,7 @@ from xllm.python.layers import (
     RotaryEmbedding,
     RowParallelLinear,
 )
+from xllm.python.layers.markov_head import MarkovHead
 from xllm.python.layers.rotary_embedding import apply_rotary_half, gather_half_rope_cos_sin
 from xllm.python.model_executor.forward_context import LayerSynchronizer, get_forward_context, record_layer_event
 from xllm.python.model_loader import (
@@ -41,7 +42,7 @@ from xllm.python.model_loader import (
     load_causal_lm_weights,
     mla_head_split,
 )
-from xllm.python.models.dspark import DSparkForCausalLMBase
+from xllm.python.models.base import PyModelBase
 from xllm.python.models.qwen3_dflash import DFlashContextProjection, load_draft_lm_head
 from xllm.python.models.qwen3_dspark import Qwen3DSparkConfig
 
@@ -74,16 +75,13 @@ class Glm5DSparkConfig(Qwen3DSparkConfig):
         cfg.qk_rope_head_dim = qk_rope_head_dim
         cfg.v_head_dim = int(values.get("v_head_dim", 256))
         cfg.rope_interleave = bool(values.get("rope_interleave", True))
-        return cfg
-
-    def validate(self) -> None:
-        super().validate()
-        if min(self.q_lora_rank, self.kv_lora_rank, self.qk_nope_head_dim, self.qk_rope_head_dim, self.v_head_dim) <= 0:
+        if min(cfg.q_lora_rank, cfg.kv_lora_rank, cfg.qk_nope_head_dim, cfg.qk_rope_head_dim, cfg.v_head_dim) <= 0:
             raise ValueError("MLA DSpark projection dimensions must be positive")
-        if self.qk_rope_head_dim % 2:
+        if cfg.qk_rope_head_dim % 2:
             raise ValueError("MLA DSpark RoPE dimension must be even")
-        if self.attention_bias:
+        if cfg.attention_bias:
             raise ValueError("MLA DSpark does not support attention bias")
+        return cfg
 
 
 def _apply_rope(value: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, *, interleaved: bool) -> torch.Tensor:
@@ -194,7 +192,7 @@ class Glm5DSparkModel(nn.Module):
         self.cfg = cfg
         dtype = cfg.dtype
         self.embed_tokens: HiddenParallelEmbedding | None = None
-        self.context_proj = DFlashContextProjection(cfg.hidden_size, cfg.tp_size, dtype, device)
+        self.context_proj = DFlashContextProjection(cfg, device)
         self.context_norm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, dtype=dtype, device=device)
         self.rotary = RotaryEmbedding(cfg.qk_rope_head_dim, cfg.max_position_embeddings, cfg.rope_theta, dtype, device)
         self.layers = nn.ModuleList(Glm5DSparkDecoderLayer(cfg, index, device) for index in range(cfg.n_layers))
@@ -241,7 +239,7 @@ class Glm5DSparkModel(nn.Module):
     def load_weights(self, weights: ScopedWeightLoader) -> None:
         context = ParallelLoadContext(self.cfg.tp_rank, self.cfg.tp_size)
         backbone = load_causal_lm_weights(self, None, weights, context, tie_word_embeddings=False, load_embedding=False)
-        self.context_proj.load_weight(backbone.get_tensor("context_proj.weight"), context.tp_rank)
+        self.context_proj.load_weight(backbone.get_tensor("context_proj.weight"))
         backbone.load_tensor(self.context_norm.weight, "context_norm.weight")
         if weights.has("embed_tokens.weight"):
             embedding = HiddenParallelEmbedding(
@@ -257,21 +255,15 @@ class Glm5DSparkModel(nn.Module):
             self.embed_tokens = embedding
 
 
-class Glm5DSparkForCausalLM(DSparkForCausalLMBase):
+class Glm5DSparkForCausalLM(PyModelBase):
     def __init__(self, config: dict[str, Any], parallel_config: dict[str, Any], device: torch.device) -> None:
         if int(parallel_config.get("kv_split_size", 1)) > 1 or int(parallel_config.get("cp_size", 1)) > 1:
             raise NotImplementedError(
                 "Python MLA DSpark requires unsharded KV caches; use kv_split_size=1 and cp_size=1"
             )
         cfg = Glm5DSparkConfig.from_dict(config, parallel_config)
-        cfg.validate()
-        super().__init__(
-            vocab_size=cfg.vocab_size,
-            draft_vocab_size=cfg.draft_vocab_size,
-            markov_rank=cfg.markov_rank,
-            dtype=cfg.dtype,
-            device=device,
-        )
+        super().__init__()
+        self.markov_head = MarkovHead(cfg, device)
         self.cfg = cfg
         self.model = Glm5DSparkModel(cfg, device)
         self.lm_head = None
@@ -280,8 +272,5 @@ class Glm5DSparkForCausalLM(DSparkForCausalLMBase):
         weights = ScopedWeightLoader(state_dicts, src_prefixes=("", "model."))
         model = cast("Glm5DSparkModel", self.model)
         model.load_weights(weights)
-        head = load_draft_lm_head(weights, self.cfg, model.norm.weight)
-        if head is not None:
-            self.lm_head = head
-        for name in ("markov_w1", "markov_w2"):
-            weights.load_tensor(getattr(self.markov_head, name).weight, f"markov_head.{name}.weight")
+        self.lm_head = load_draft_lm_head(weights, self.cfg, model.norm.weight.device)
+        self.markov_head.load_weights(weights.with_prefix("markov_head."))

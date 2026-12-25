@@ -24,6 +24,7 @@ limitations under the License.
 #include "core/common/metrics.h"
 #include "core/framework/encoder_cache/encoder_cache.h"
 #include "core/framework/model/causal_lm.h"
+#include "core/framework/model/seq_lens.h"
 #include "core/framework/multimodal/mm_visitor.h"
 #include "core/platform/platform.h"
 
@@ -73,7 +74,8 @@ ModelOutput BaseExecutorImpl::run(const torch::Tensor& tokens,
 
   const auto& batch = params.meta.batch_forward_type;
   const bool single_token_decode =
-      !has_media && batch.is_decode() && params.meta.q_max_seq_len <= 1;
+      !has_media && batch.is_decode() &&
+      !util::has_multi_token_query(params.attention.host.q_cu_seq_lens);
   const torch::Tensor model_positions =
       single_token_decode ? decode_positions(positions) : positions;
   if (graph_executor_ && (enable_decode_graph_ || batch.is_prefill())) {

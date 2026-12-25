@@ -45,18 +45,14 @@ class ExecutorImpl {
 
   virtual void set_dp_process_group(ProcessGroup* /*group*/) {}
 
+  virtual void bind_kv_caches(const std::vector<KVCache>& caches);
+
   virtual void clear_multimodal_cache() {}
 
   virtual ModelOutput run(const torch::Tensor& tokens,
                           const torch::Tensor& positions,
                           std::vector<KVCache>& kv_caches,
                           ModelParams& params) = 0;
-
-  virtual void write_context_kv(const torch::Tensor& target_hidden,
-                                const torch::Tensor& positions,
-                                const torch::Tensor& slots,
-                                const std::vector<KVCache>& kv_caches,
-                                const ModelParams& params);
 
   virtual void prepare_graph_input(const torch::Tensor& /*tokens*/,
                                    const torch::Tensor& /*positions*/,

@@ -15,7 +15,7 @@ limitations under the License.
 
 #pragma once
 
-#include <unordered_set>
+#include <unordered_map>
 
 #include "core/framework/speculative/suffix_decoding_cache.h"
 #include "runtime/speculative_worker_impl.h"
@@ -30,8 +30,6 @@ class SuffixWorkerImpl : public SpeculativeWorkerImpl {
   SuffixWorkerImpl(const ParallelArgs& parallel_args,
                    const torch::Device& device,
                    const runtime::Options& options);
-
-  ~SuffixWorkerImpl() override = default;
 
   // Suffix keeps a host-side token cache. Only the target owns model weights.
   bool sleep(MasterStatus master_status, uint64_t transition_id = 0) override {
@@ -53,6 +51,6 @@ class SuffixWorkerImpl : public SpeculativeWorkerImpl {
 
  private:
   SuffixDecodingCache suffix_cache_;
-  std::unordered_set<std::string> suffix_active_decode_req_ids_;
+  std::unordered_map<int32_t, std::string> active_decode_slots_;
 };
 }  // namespace xllm

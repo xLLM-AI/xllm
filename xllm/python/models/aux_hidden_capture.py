@@ -16,9 +16,19 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from typing import TYPE_CHECKING
 
 import torch
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterable
+
+
+def parse_capture_layers(layers: Iterable[int] | None, n_layers: int) -> tuple[int, ...]:
+    ids = tuple(map(int, layers)) if layers is not None else ()
+    if len(set(ids)) != len(ids) or any(not 0 <= layer < n_layers for layer in ids):
+        raise ValueError(f"layers_to_capture must contain distinct layer IDs in [0, {n_layers})")
+    return ids
 
 
 class AuxHiddenCapture:
@@ -29,18 +39,20 @@ class AuxHiddenCapture:
         layers_to_capture: tuple[int, ...],
         transform: Callable[[torch.Tensor], torch.Tensor] | None = None,
     ) -> None:
-        self._layers_to_capture = layers_to_capture
         self._capture_slots = {layer_id: slot_id for slot_id, layer_id in enumerate(layers_to_capture)}
         self._transform = transform
 
     @property
     def enabled(self) -> bool:
-        return bool(self._layers_to_capture)
+        return bool(self._capture_slots)
+
+    def output_width(self, hidden_size: int) -> int:
+        return hidden_size * len(self._capture_slots)
 
     def create_buffer(self, hidden: torch.Tensor) -> torch.Tensor | None:
         if not self.enabled:
             return None
-        return hidden.new_empty((*hidden.shape[:-1], hidden.shape[-1] * len(self._layers_to_capture)))
+        return hidden.new_empty((*hidden.shape[:-1], self.output_width(hidden.shape[-1])))
 
     def capture_layer(
         self,

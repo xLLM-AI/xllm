@@ -41,6 +41,7 @@ from xllm.python.model_executor.runners.decode_cuda_graph import DecodeCudaGraph
 from xllm.python.model_executor.runners.eager import EagerRunner
 from xllm.python.model_platform_support import is_deepseek_v4_model
 from xllm.python.platform import PlatformEnum, current_platform
+from xllm.python.sampling.sampler import SamplingBatch
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -49,14 +50,15 @@ if TYPE_CHECKING:
     from xllm.python.models.deepseek_v41 import DeepseekV41Attention
 
 
+ExecutionMode = Literal["auto", "no_graph", "context_parallel"]
+
+
 def _create_attention_backend(
     first_attention: Attention,
     device: torch.device,
     dtype: torch.dtype,
     config: dict[str, Any],
     parallel_config: dict[str, Any],
-    *,
-    num_decode_tokens_per_req: int = 1,
 ) -> AttentionBackend:
     model_type = config.get("model_type", "")
     is_npu = current_platform.is_npu()
@@ -69,6 +71,7 @@ def _create_attention_backend(
         n_layers = int(config.get("n_layers", config.get("num_hidden_layers", 0)))
         ratios = list(config.get("compress_ratios", []))
         private_swa_window = config.get("private_swa_window", False)
+        lookahead = int(config.get("num_speculative_tokens", 0))
         dsa_kwargs: dict[str, Any] = dict(
             history_ratios=config.get("cache_history_ratios"),
             sliding_window=first_attention.sliding_window,
@@ -97,7 +100,7 @@ def _create_attention_backend(
                 max_model_len=serving_len,
                 quant_mode=cast("DeepseekV41Attention", first_attention).quant_mode,
                 enable_graph=bool(config.get("enable_graph", False)),
-                private_swa_window=private_swa_window and num_decode_tokens_per_req > 1,
+                private_swa_window=private_swa_window and lookahead > 1,
                 dp_rank=int(parallel_config.get("dp_rank", 0)),
                 decoder_swa_start_layer=decoder_swa_start_layer(config, kv_sources),
             )
@@ -107,7 +110,7 @@ def _create_attention_backend(
             **dsa_kwargs,
             compress_ratios=ratios[:n_layers],
             block_size=int(config.get("block_size", 128)),
-            max_swa_kv_len=first_attention.sliding_window + num_decode_tokens_per_req if private_swa_window else None,
+            max_swa_kv_len=first_attention.sliding_window + lookahead if private_swa_window else None,
         )
     if is_npu:
         dcp_group = distributed.dcp_group(device)
@@ -204,12 +207,13 @@ def _create_attention_backend(
 
 
 class ModelExecutor:
+    sampler: Callable[..., Any]
+
     def __init__(
         self,
         model: nn.Module,
         config: dict[str, Any],
         parallel_config: dict[str, Any],
-        num_decode_tokens_per_req: int = 1,
     ) -> None:
         enable_graph = bool(config.get("enable_graph", False))
         enable_torch_compile = bool(config.get("enable_torch_compile", False))
@@ -219,6 +223,7 @@ class ModelExecutor:
             if config.get("kv_cache_dtype") == "fp8_e4m3":
                 raise ValueError("Native FP8 KV does not support torch.compile")
         self.model = model
+        self.config = config
         configure_runtime = getattr(model, "configure_runtime", None)
         if configure_runtime is not None:
             configure_runtime(config)
@@ -246,17 +251,16 @@ class ModelExecutor:
         max_seqs_per_batch = int(config["max_seqs_per_batch"])
         first_parameter = next(model.parameters())
         device = first_parameter.device
-        model_type = config.get("model_type")
         self.attention_backend = _create_attention_backend(
             first_attention,
             device,
             first_parameter.dtype,
             config,
             parallel_config,
-            num_decode_tokens_per_req=num_decode_tokens_per_req,
         )
 
         self.eager_runner = EagerRunner(execution_model, self.attention_backend, device)
+        model.sampling_groups = tuple(name for name in ("tp", "cp") if int(parallel_config.get(f"{name}_size", 1)) > 1)
         self.eager_runner.cp_size = cp_size
         self.eager_runner.cp_rank = cp_rank
         self.decode_graph_runner: DecodeCudaGraphRunner | DecodeAclGraphRunner | None = None
@@ -265,6 +269,8 @@ class ModelExecutor:
 
         dp_rank = int(parallel_config.get("dp_rank", 0))
         platform = current_platform.enum()
+        lookahead = int(config.get("num_speculative_tokens", 0))
+        query_width = int(config.get("query_width", lookahead + 1))
         if enable_torch_compile:
             from xllm.python.model_executor.runners.inductor import InductorRunner
 
@@ -278,7 +284,7 @@ class ModelExecutor:
                 int(config["max_position_embeddings"]),
                 dp_size,
                 dp_rank,
-                num_decode_tokens_per_req=num_decode_tokens_per_req,
+                query_width=query_width,
             )
         elif enable_graph and platform == PlatformEnum.NPU:
             from xllm.python.model_executor.runners.decode_acl_graph import (
@@ -289,24 +295,20 @@ class ModelExecutor:
             batch_size_limit = config.get("acl_graph_decode_batch_size_limit")
             if batch_size_limit is not None:
                 max_local_seqs = min(max_local_seqs, max(1, int(batch_size_limit)))
-            num_speculative_tokens = int(config.get("num_speculative_tokens", 0))
-            max_query_width = (
-                num_speculative_tokens + 1 if num_decode_tokens_per_req == 1 else num_decode_tokens_per_req
-            )
             self.decode_graph_runner = DecodeAclGraphRunner(
                 execution_model,
                 self.attention_backend,
                 device,
-                max_local_seqs * max_query_width,
+                max_local_seqs * (query_width if query_width > 1 else lookahead + 1),
                 int(config["max_position_embeddings"]),
                 dp_size,
                 dp_rank,
-                num_speculative_tokens=num_speculative_tokens,
+                num_speculative_tokens=lookahead,
                 enable_mega_moe_token_mask=bool(config.get("enable_mega_moe", False)),
                 enable_graph_mode_decode_no_padding=bool(config.get("enable_graph_mode_decode_no_padding", False)),
                 kv_capacity_mode=config.get("kv_capacity_mode"),
                 enable_double_buffer=bool(config.get("enable_graph_double_buffer", False)),
-                fixed_dp_graph_layout=dp_size > 1 and model_type == "deepseek_v41" and num_decode_tokens_per_req > 1,
+                fixed_dp_graph_layout=dp_size > 1 and config.get("fixed_dp_graph_layout", False),
             )
 
     def bind_kv_caches(self, kv_caches: Sequence[LayerCacheInput]) -> None:
@@ -331,25 +333,6 @@ class ModelExecutor:
             self.inductor_runner.bind_layer_caches(layer_caches)
         self.eager_runner.bind_layer_caches(layer_caches)
 
-    def write_context_kv(
-        self,
-        target_hidden: torch.Tensor,
-        positions: torch.Tensor,
-        slots: torch.Tensor,
-        layer_synchronizer: LayerSynchronizer | None,
-    ) -> bool:
-        runner = self.decode_graph_runner
-        if (
-            layer_synchronizer is None
-            and runner is not None
-            and not isinstance(runner, DecodeCudaGraphRunner)
-            and runner.replay_context_kv(target_hidden, positions, slots)
-        ):
-            return True
-        eager = self.eager_runner
-        write = cast("Callable[..., torch.Tensor | None]", eager.model.write_context_kv)
-        return write(target_hidden, positions, slots, eager.layer_caches, layer_synchronizer) is not None
-
     @property
     def prepares_graph_input(self) -> bool:
         return getattr(self.decode_graph_runner, "has_prepared_slots", False)
@@ -365,6 +348,50 @@ class ModelExecutor:
         cast("DecodeAclGraphRunner", self.decode_graph_runner).prepare_next_slot(input_ids, positions, metadata)
 
     @torch.inference_mode()
+    def write_context_kv(
+        self,
+        context: torch.Tensor,
+        positions: torch.Tensor,
+        slots: torch.Tensor,
+        layer_synchronizer: LayerSynchronizer | None = None,
+        *,
+        swa: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+        tail: Sequence[int] = (),
+    ) -> None:
+        if swa is not None:
+            blocks, offsets, lengths = swa
+            page_size = self.attention_backend.page_size
+            count = sum(tail) if tail else positions.numel()
+            if tail and not count:
+                return
+            partial = count != positions.numel()
+            sizes = torch.as_tensor(tail, device=positions.device, dtype=offsets.dtype) if partial else offsets.diff()
+            blocks = blocks.to(positions.device, non_blocking=True)
+            requests = torch.repeat_interleave(sizes, output_size=count)
+            indices = torch.arange(count, device=positions.device)
+            if partial:
+                indices += (offsets[1:] - sizes.cumsum(0))[requests]
+                context = context.index_select(0, indices)
+                positions = positions.index_select(0, indices)
+            logical = indices + (lengths - offsets[1:])[requests]
+            pages = (logical // page_size) % blocks.size(1)
+            block_ids = blocks[requests, pages]
+            torch._assert_async((block_ids >= 0).all(), "Invalid context KV block")
+            slots = (block_ids * page_size + logical % page_size).int()
+        if layer_synchronizer is None:
+            replay = getattr(self.decode_graph_runner, "replay_context_kv", None)
+            if replay is not None and replay(context, positions, slots):
+                return
+        runner = self.eager_runner
+        write = cast("Callable[..., torch.Tensor | None]", runner.model.write_context_kv)
+        if write(context, positions, slots, runner.layer_caches, layer_synchronizer) is None:
+            raise RuntimeError("Failed to record context KV completion")
+
+    @torch.inference_mode()
+    def sample(self, hidden: torch.Tensor, params: dict[str, Any], *args: Any) -> Any:
+        return self.sampler(SamplingBatch(self.model, hidden, params), *args)
+
+    @torch.inference_mode()
     def execute(
         self,
         input_ids: torch.Tensor,
@@ -377,7 +404,7 @@ class ModelExecutor:
         eplb_decode_token_mask: torch.Tensor | None = None,
         is_graph_warmup: bool = False,
         *,
-        execution_mode: Literal["auto", "no_graph", "context_parallel"] = "auto",
+        execution_mode: ExecutionMode = "auto",
         kv_load_synchronizer: KVLoadSynchronizer | None = None,
         kv_load_layers_per_event: int = 1,
         deepstack_input_embeds: tuple[torch.Tensor, ...] | None = None,

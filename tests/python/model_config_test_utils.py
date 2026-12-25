@@ -12,7 +12,21 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    import torch
+
+
+class StateDict:
+    def __init__(self, tensors: dict[str, "torch.Tensor"]) -> None:
+        self._tensors = tensors
+
+    def has(self, name: str) -> bool:
+        return name in self._tensors
+
+    def get_tensor(self, name: str) -> "torch.Tensor":
+        return self._tensors[name]
 
 
 def split_parallel_config(config: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -24,3 +38,17 @@ def split_parallel_config(config: dict[str, Any]) -> tuple[dict[str, Any], dict[
         or key in {"world_size", "kv_split_size", "expert_parallel_degree"}
     }
     return model_config, parallel_config
+
+
+def qwen3_draft_config(**overrides: object) -> dict[str, Any]:
+    return {
+        "hidden_size": 4,
+        "num_hidden_layers": 1,
+        "num_attention_heads": 1,
+        "intermediate_size": 8,
+        "rope_theta": 10000.0,
+        "max_position_embeddings": 16,
+        "vocab_size": 8,
+        "dtype": "float32",
+        **overrides,
+    }

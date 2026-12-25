@@ -90,21 +90,8 @@ class RotaryEmbedding(nn.Module):
             cos_half = cos_half.to(dtype)
             sin_half = sin_half.to(dtype)
 
-        device_type = torch.device(device).type if device else "cpu"
         cos_sin_cache = torch.cat([cos_half, sin_half], dim=-1)
         self.register_buffer("cos_sin_cache", cos_sin_cache.contiguous(), persistent=False)
-
-    def forward(self, positions: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Index into the cache and return per-token (cos, sin).
-
-        Returns cos/sin as ``[1, num_tokens, 1, head_dim]`` via index + view
-        (zero allocation on the hot path).
-        """
-        num_tokens = positions.size(0)
-        cos_half = self.cos_sin_cache[positions]
-        cos = cos_half.view(1, num_tokens, 1, self.head_dim)
-        sin = cos_half.view(1, num_tokens, 1, self.head_dim)
-        return cos, sin
 
 
 def gather_half_rope_cos_sin(cos_sin_cache: torch.Tensor, positions: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:

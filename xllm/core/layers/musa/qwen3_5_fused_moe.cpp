@@ -829,15 +829,14 @@ torch::Tensor Qwen3_5FusedMoEImpl::forward(const torch::Tensor& hidden_states,
   }
 
   const int64_t num_tokens = hidden_states.size(0);
-  // MIXED contains both prefill and decode rows. It must use the general
-  // compact route rather than a decode-only fixed-block specialization.
-  const bool is_decode = input_params.meta.batch_forward_type.is_decode() &&
-                         input_params.meta.q_max_seq_len <= 1;
-  const bool is_prefill = !is_decode;
+  const auto& offsets = input_params.attention.host.q_cu_seq_lens;
+  const bool is_decode =
+      input_params.meta.batch_forward_type.is_decode() && offsets.size() > 1 &&
+      offsets.back() == static_cast<int32_t>(offsets.size() - 1);
   int64_t chunk_tokens = kMaxChunkTokens;
-  if (is_prefill && use_contiguous_bf16_moe_) {
+  if (!is_decode && use_contiguous_bf16_moe_) {
     chunk_tokens = kMaxCompactBf16PrefillTokens;
-  } else if (is_prefill && use_contiguous_fp8_moe_) {
+  } else if (!is_decode && use_contiguous_fp8_moe_) {
     chunk_tokens = kMaxCompactPrefillTokens;
   }
   std::vector<torch::Tensor> routed_chunks;

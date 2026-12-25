@@ -28,6 +28,7 @@ limitations under the License.
 #include "core/framework/model/aux_hidden_capture.h"
 #include "core/framework/model/model_output.h"
 #include "core/framework/model/model_params.h"
+#include "core/framework/model/seq_lens.h"
 #include "core/framework/model_context/model_context.h"
 #include "core/framework/model_loader/model_loader.h"
 #include "core/framework/parallel_state/parallel_args.h"
@@ -130,7 +131,9 @@ class Qwen3HybridModelImplBase : public Qwen3HybridModelModule {
     const auto& batch_forward_type = input_params.meta.batch_forward_type;
     const bool is_prefill_side =
         batch_forward_type.no_decode() ||
-        (batch_forward_type.is_decode() && input_params.meta.q_max_seq_len > 1);
+        (batch_forward_type.is_decode() &&
+         util::has_multi_token_query(
+             input_params.attention.host.q_cu_seq_lens));
     FlashComm1Context fc1_ctx;
     // Sequence sharding changes the token-row layout. Per-layer auxiliary
     // capture must keep the full DP-local token set so every capture slot and
@@ -208,27 +211,21 @@ class Qwen3HybridModelImplBase : public Qwen3HybridModelModule {
  protected:
   torch::Tensor build_attention_mask(const ModelParams& input_params) {
 #if defined(USE_MLU)
-    // Hybrid kernels enforce causality without a dense mask.
-    if (input_params.graph.attn_mask.defined()) {
-      return input_params.graph.attn_mask;
-    }
-    return torch::Tensor();
+    return input_params.graph.attn_mask;
 #else
     if (input_params.graph.attn_mask.defined()) {
       return input_params.graph.attn_mask;
     }
-    max_seq_len_ = std::max(input_params.meta.kv_max_seq_len, max_seq_len_);
+    max_seq_len_ = std::max(
+        util::max_len(input_params.attention.host.kv_seq_lens), max_seq_len_);
     const bool use_append_mask =
         (input_params.meta.batch_forward_type.is_decode() &&
-         input_params.meta.q_max_seq_len > 1) ||
+         util::has_multi_token_query(
+             input_params.attention.host.q_cu_seq_lens)) ||
         input_params.meta.batch_forward_type.is_mixed() ||
         input_params.meta.batch_forward_type.is_chunked_prefill();
-    if (!use_append_mask) {
-      return dense_attn_mask_.get_attn_mask(max_seq_len_, dtype_, device_);
-    }
-
     const int32_t num_sequences = input_params.meta.num_sequences;
-    if (num_sequences <= 0) {
+    if (!use_append_mask || num_sequences <= 0) {
       return dense_attn_mask_.get_attn_mask(max_seq_len_, dtype_, device_);
     }
 

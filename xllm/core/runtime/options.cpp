@@ -38,6 +38,10 @@ Options Options::for_draft() const {
       .multimodal(/*value=*/false)
       .enable_schedule_overlap(/*value=*/false)
       .cache_namespace(CacheNamespace::SPEC_DRAFT);
+  if (SpeculativeConfig::is_block_diffusion_algorithm(
+          speculative_algorithm())) {
+    draft.enable_torch_compile(/*value=*/false);
+  }
   return draft;
 }
 
@@ -57,8 +61,7 @@ int64_t Options::encoder_cache_size_bytes(const ModelArgs& args) const {
 
 bool Options::uses_single_rank_draft() const {
   return is_draft_engine() && enable_mtp_draft_body_tp1() &&
-         (SpeculativeConfig::is_mtp_algorithm(speculative_algorithm()) ||
-          SpeculativeConfig::is_eagle3_algorithm(speculative_algorithm()));
+         SpeculativeConfig::is_eagle_family(speculative_algorithm());
 }
 
 void Options::validate_shared_python_kv_cache(const ModelArgs& args) const {

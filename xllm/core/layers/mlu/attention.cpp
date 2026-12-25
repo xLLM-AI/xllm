@@ -92,7 +92,7 @@ std::tuple<torch::Tensor, std::optional<torch::Tensor>> AttentionImpl::forward(
   const bool skip_process_cache =
       enable_mla &&
       (only_prefill || use_fused_mla_qkv_ ||
-       util::max_query_len(attn_metadata.q_cu_seq_lens_host_) > 1);
+       util::has_multi_token_query(attn_metadata.q_cu_seq_lens_host_));
   if (!skip_process_cache) {
     xllm::kernel::ReshapePagedCacheParams reshape_paged_cache_params;
     reshape_paged_cache_params.key = key.view({-1, num_kv_heads, head_size_});

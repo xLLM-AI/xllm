@@ -84,7 +84,7 @@ using packed::write_vector_tensor;
 template <typename T>
 constexpr size_t type_size = sizeof(T);
 
-constexpr uint16_t kTokenInputSchemaVersion = 24;
+constexpr uint16_t kTokenInputSchemaVersion = 25;
 
 PackedInputDomain packed_input_domain(const ForwardInput& input) {
   return input.uses_vlm_transport() ? PackedInputDomain::VLM
@@ -1378,7 +1378,6 @@ inline void deserialize_forward_input_payload(
   read_data(context, batch_forward_type);
   input_params.meta.batch_forward_type = BatchForwardType(batch_forward_type);
   read_data(context, input_params.meta.num_sequences);
-  read_data(context, input_params.meta.kv_max_seq_len);
   read_data(context, input_params.meta.batch_id);
   read_data(context, input_params.meta.requires_host_restore);
   uint64_t writeback_count;
@@ -1406,8 +1405,6 @@ inline void deserialize_forward_input_payload(
                          stream);
   CHECK(input_params.attention.device.q_cu_seq_lens.defined());
   CHECK_EQ(input_params.attention.host.q_cu_seq_lens.at(/*pos=*/0), 0);
-  input_params.meta.q_max_seq_len =
-      util::max_query_len(input_params.attention.host.q_cu_seq_lens);
   read_tensor_and_vector(context,
                          input_params.attention.device.kv_seq_lens,
                          input_params.attention.host.kv_seq_lens,
@@ -1716,7 +1713,6 @@ inline void serialize_forward_input_sections(
   const auto& input_params = input.input_params;
   write_data(context.descriptor, input_params.meta.batch_forward_type.value());
   write_data(context.descriptor, input_params.meta.num_sequences);
-  write_data(context.descriptor, input_params.meta.kv_max_seq_len);
   write_data(context.descriptor, input_params.meta.batch_id);
   write_data(context.descriptor, input_params.meta.requires_host_restore);
   write_data(context.descriptor,

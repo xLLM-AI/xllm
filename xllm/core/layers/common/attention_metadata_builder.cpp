@@ -20,7 +20,6 @@ limitations under the License.
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <numeric>
 #include <utility>
 #include <vector>
 
@@ -186,11 +185,16 @@ AttentionMetadata build_common_attention_metadata(
     attn_metadata.kv_cu_seq_lens =
         util::make_query_start_loc(params.attention.device.kv_seq_lens);
   }
-  attn_metadata.max_seq_len = params.meta.kv_max_seq_len;
-  attn_metadata.total_kv_len =
-      std::accumulate(params.attention.host.kv_seq_lens.begin(),
-                      params.attention.host.kv_seq_lens.end(),
-                      int64_t{0});
+#if defined(USE_MLU)
+  attn_metadata.max_seq_len = params.graph.history_capacity;
+#else
+  attn_metadata.max_seq_len = 0;
+#endif
+  for (const auto len : params.attention.host.kv_seq_lens) {
+    attn_metadata.max_seq_len =
+        std::max<int64_t>(attn_metadata.max_seq_len, len);
+    attn_metadata.total_kv_len += len;
+  }
   attn_metadata.kv_seq_lens_vec = params.attention.host.kv_seq_lens;
   attn_metadata.use_paged_prefill_ =
       forward_type.is_chunked_prefill() || forward_type.is_mixed();
@@ -235,7 +239,7 @@ AttentionMetadata build_common_attention_metadata(
   }
   if (build_options.materialize_fia_attn_mask_ &&
       (attn_metadata.is_prefill() || attn_metadata.is_chunked_prefill() ||
-       (util::max_query_len(attn_metadata.q_cu_seq_lens_host_) > 1 &&
+       (util::has_multi_token_query(attn_metadata.q_cu_seq_lens_host_) &&
         !attn_metadata.paged_attention_mask.defined()))) {
     constexpr int64_t kFiaSplitFuseMaskSize = 2048;
     torch::Device mask_device = torch::kCPU;

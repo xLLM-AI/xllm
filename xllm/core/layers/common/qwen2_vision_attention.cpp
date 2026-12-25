@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <algorithm>
 
+#include "core/framework/model/seq_lens.h"
 #include "framework/parallel_state/parallel_state.h"
 #if defined(USE_NPU)
 #include "kernels/npu/npu_ops_api.h"
@@ -72,9 +73,8 @@ Qwen2VisionAttentionImpl::Qwen2VisionAttentionImpl(
 std::vector<torch::Tensor> Qwen2VisionAttentionImpl::split_qkv(
     const torch::Tensor& qkv) {
   // [s, b, 3 * head * head_dim]
-  auto sizes = qkv.sizes();
   int64_t seq_len = qkv.size(0);
-  int64_t bs = qkv.sizes() == 3 ? qkv.size(1) : 1;
+  int64_t bs = qkv.dim() == 3 ? qkv.size(/*dim=*/1) : 1;
   torch::Tensor qkv_gathered =
       xllm::parallel_state::all_gather_interleaved(qkv, tp_group_);
 
@@ -101,20 +101,6 @@ std::vector<torch::Tensor> Qwen2VisionAttentionImpl::split_qkv(
   v = v.reshape(new_shape);
 
   return {q, k, v};
-}
-
-int32_t Qwen2VisionAttentionImpl::get_max_sequence_length(
-    const std::vector<int32_t>& cu_seq_len_vec) {
-  if (cu_seq_len_vec.size() < static_cast<size_t>(2)) {
-    return 0;
-  }
-  int32_t max_seq_len = 0;
-  for (size_t i = 1; i < cu_seq_len_vec.size(); ++i) {
-    CHECK_GE(cu_seq_len_vec[i], cu_seq_len_vec[i - 1]);
-    max_seq_len =
-        std::max(max_seq_len, cu_seq_len_vec[i] - cu_seq_len_vec[i - 1]);
-  }
-  return max_seq_len;
 }
 
 namespace {
@@ -161,40 +147,6 @@ void compute_qwen2_vision_attention_torch(
 }
 #endif  // defined(USE_CUDA) || defined(USE_DCU)
 
-#if defined(USE_NPU)
-void compute_qwen_vision_attention_fused(
-    const torch::Tensor& query,
-    const torch::Tensor& key,
-    const torch::Tensor& value,
-    torch::Tensor& output,
-    const std::vector<int32_t>& cu_seq_len_vec,
-    float scale) {
-  CHECK_GE(cu_seq_len_vec.size(), static_cast<size_t>(2));
-  CHECK_EQ(cu_seq_len_vec.front(), 0);
-
-  std::vector<int64_t> actual_seq_lengths;
-  actual_seq_lengths.reserve(cu_seq_len_vec.size() - 1);
-  for (size_t index = 1; index < cu_seq_len_vec.size(); ++index) {
-    CHECK_GE(cu_seq_len_vec[index], cu_seq_len_vec[index - 1]);
-    actual_seq_lengths.emplace_back(cu_seq_len_vec[index]);
-  }
-
-  auto attention_result =
-      xllm::kernel::npu::npu_fused_infer_attention(query,
-                                                   key,
-                                                   value,
-                                                   /*atten_mask=*/std::nullopt,
-                                                   /*block_table=*/std::nullopt,
-                                                   actual_seq_lengths,
-                                                   actual_seq_lengths,
-                                                   scale,
-                                                   /*is_decode=*/false,
-                                                   /*softmax_lse_flag=*/false,
-                                                   /*is_causal=*/false);
-  output.copy_(std::get<0>(attention_result).view_as(output));
-}
-#endif  // defined(USE_NPU)
-
 }  // namespace
 
 torch::Tensor Qwen2VisionAttentionImpl::forward(
@@ -203,6 +155,19 @@ torch::Tensor Qwen2VisionAttentionImpl::forward(
     torch::Tensor& m_sin_pos,
     torch::Tensor& cu_seq_len,
     std::vector<int32_t>& cu_seq_len_vec) {
+#if defined(USE_NPU)
+  CHECK_GE(cu_seq_len_vec.size(), 2u);
+  CHECK_EQ(cu_seq_len_vec.front(), 0);
+  CHECK(std::is_sorted(cu_seq_len_vec.begin(), cu_seq_len_vec.end()));
+  const std::vector<int64_t> ends(cu_seq_len_vec.begin() + 1,
+                                  cu_seq_len_vec.end());
+#else
+  int32_t max_seqlen = 0;
+  for (const auto length : util::q_seq_lens_view(cu_seq_len_vec)) {
+    CHECK_GE(length, 0);
+    max_seqlen = std::max(max_seqlen, length);
+  }
+#endif
   // 1. qkv projection
   auto qkv = qkv_proj_->forward(hidden_states);
   // 2. split qkv
@@ -218,7 +183,6 @@ torch::Tensor Qwen2VisionAttentionImpl::forward(
   int64_t S = q.size(1);
   int64_t head_dim = q.size(3);
   CHECK_EQ(head_dim, hidden_size_per_attention_head_) << "head_dim mismatch";
-  int32_t max_seqlen = get_max_sequence_length(cu_seq_len_vec);
 
   // 4. rope
   // Reshape q, k from [B, S, H, D] to [B*S, H, D] before applying RoPE so
@@ -263,9 +227,20 @@ torch::Tensor Qwen2VisionAttentionImpl::forward(
   // q and k are already [B*S, H, D] after the reshape above; just
   // flatten v to the same shape.
   v = v.view({B * S, v.size(2), v.size(3)});
+#if defined(USE_NPU)
+  auto output = std::get<0>(
+      xllm::kernel::npu::npu_fused_infer_attention(q,
+                                                   k,
+                                                   v,
+                                                   std::nullopt,
+                                                   std::nullopt,
+                                                   ends,
+                                                   ends,
+                                                   scale_,
+                                                   /*softmax_lse_flag=*/false,
+                                                   /*is_causal=*/false));
+#else
   torch::Tensor output = torch::zeros_like(q);
-
-  // 5. store k/v cache and do attention
 #if defined(USE_MLU)
   std::optional<torch::Tensor> output_lse = std::nullopt;
 
@@ -296,8 +271,7 @@ torch::Tensor Qwen2VisionAttentionImpl::forward(
   // AOT kernels in this project do not support head_dim=80, so we intentionally
   // do not call FlashInfer here and run attention entirely in PyTorch instead.
   compute_qwen2_vision_attention_torch(q, k, v, output, cu_seq_len_vec, scale_);
-#elif defined(USE_NPU)
-  compute_qwen_vision_attention_fused(q, k, v, output, cu_seq_len_vec, scale_);
+#endif
 #endif
 
   // context_layer = rearrange(output, "(b s) h d -> s b (h d)", b=batch_size)

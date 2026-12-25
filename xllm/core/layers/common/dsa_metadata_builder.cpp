@@ -300,8 +300,9 @@ AttentionMetadata DSAMetadataBuilder::build(
 
   const auto int_options =
       torch::dtype(/*dtype=*/torch::kInt32).device(/*device=*/torch::kCPU);
-  const auto kv_lens = torch::tensor(host_lens.kv_seq_lens, int_options);
-  dsa.seq_lens = kv_lens;
+  const auto& kv_lens = attn_metadata.kv_seq_lens_host.defined()
+                            ? attn_metadata.kv_seq_lens_host
+                            : torch::tensor(host_lens.kv_seq_lens, int_options);
   dsa.actual_seq_lengths_kv = kv_lens;
 
   const auto q_seq_lens = util::make_q_seq_lens(q_cu_seq_lens);
@@ -310,12 +311,6 @@ AttentionMetadata DSAMetadataBuilder::build(
   if (kv_lens.numel() > 0) {
     dsa.kv_cu_seq_lens = util::make_query_start_loc(kv_lens);
   }
-  dsa.max_query_len = util::max_len(q_seq_lens);
-  if (is_acl_graph) {
-    dsa.max_query_len = std::max<int64_t>(dsa.max_query_len, /*b=*/1);
-  }
-  dsa.max_seq_len = std::max<int64_t>(params.meta.kv_max_seq_len,
-                                      util::max_len(host_lens.kv_seq_lens));
   if (positions.defined()) {
     const int64_t num_tokens = positions.size(/*dim=*/0);
     std::vector<int64_t> c4_positions;
@@ -328,7 +323,7 @@ AttentionMetadata DSAMetadataBuilder::build(
     for (int32_t seq = 0; seq < batch_size; ++seq) {
       const int64_t kv_len = host_lens.kv_seq_lens[seq];
       const int64_t q_len =
-          std::clamp<int64_t>((q_seq_lens)[seq], /*lo=*/0, kv_len);
+          std::clamp<int64_t>(q_seq_lens[seq], /*lo=*/0, kv_len);
       const int64_t prev_ctx_len = kv_len - q_len;
       for (int64_t index = prev_ctx_len / 4; index < kv_len / 4; ++index) {
         c4_positions.push_back(index * 4);

@@ -98,7 +98,6 @@ inline void deepseek_v4_pack_dsa_metadata_to_device(
     bytes += tensor.nbytes();
   };
 
-  add(dsa.seq_lens);
   add(dsa.q_seq_lens);
   add(dsa.actual_seq_lengths_query);
   add(dsa.actual_seq_lengths_kv);
@@ -425,9 +424,6 @@ class DeepseekV4MetadataBuilder final {
     }
     params.meta.num_sequences = 1;
     params.meta.actual_num_sequences = 1;
-    params.meta.kv_max_seq_len =
-        std::max<int32_t>(params.meta.kv_max_seq_len, min_kv_len_);
-    params.meta.q_max_seq_len = 1;
     params.attention.host.kv_seq_lens = {min_kv_len_};
     params.attention.host.q_cu_seq_lens = {0, 1};
     params.attention.device.kv_seq_lens =
@@ -471,8 +467,6 @@ class DeepseekV4MetadataBuilder final {
 
   void fill_graph_bucket(ModelParams& params) const {
     const auto metadata_batch_size = params.meta.num_sequences;
-    params.meta.kv_max_seq_len =
-        std::max<int32_t>(params.meta.kv_max_seq_len, min_kv_len_);
     const auto group_count = group_infos_.size();
     if (params.multi_block_tables.size() == group_count &&
         std::all_of(params.multi_block_tables.begin(),
@@ -634,10 +628,7 @@ class DeepseekV4ModelImpl
     build_dsa_rope_metadata(dsa, input_rope_by_ratio);
     if (acl_graph_forward || !metadata_prepared) {
       layer::build_deepseek_v4_sparse_metadata(
-          dsa,
-          model_args_,
-          metadata_.local_heads_,
-          modified_input_params.meta.batch_forward_type.no_decode());
+          attn_metadata, model_args_, metadata_.local_heads_);
     }
 
     // Row count of the DP-local batch, before any token-axis sharding. FC1
@@ -664,10 +655,7 @@ class DeepseekV4ModelImpl
       cp_ctx.global_rope_by_ratio_.swap(input_rope_by_ratio);
       build_dsa_rope_metadata(dsa, input_rope_by_ratio);
       layer::build_deepseek_v4_sparse_metadata(
-          dsa,
-          model_args_,
-          metadata_.local_heads_,
-          modified_input_params.meta.batch_forward_type.no_decode());
+          attn_metadata, model_args_, metadata_.local_heads_);
       h = cp_ctx.shard_rows(h);
       positions = dsa.input_positions;
       // The MoE gate consumes global token IDs after the FFN gather.

@@ -772,7 +772,6 @@ class DeepseekV2DecoderLayerTest : public ::testing::Test {
     ModelParams& input_params = input_params_owner;
     input_params.meta.batch_forward_type = BatchForwardType::PREFILL;
     input_params.meta.num_sequences = batch_size;
-    input_params.meta.kv_max_seq_len = batch_size * seq_len;
     input_params.attention.device.q_cu_seq_lens = torch::arange(
         /*start=*/0,
         (batch_size) * (seq_len) + 1,
@@ -1370,7 +1369,6 @@ TEST_F(DeepseekV2DecoderLayerTest, ForwardMixedDpMoEReturnsLocalSlice) {
   ModelParams& input_params = input_params_owner;
   input_params.meta.batch_forward_type = BatchForwardType::PREFILL;
   input_params.meta.num_sequences = 2;
-  input_params.meta.kv_max_seq_len = 2;
   input_params.attention.device.q_cu_seq_lens = torch::tensor(
       /*tensor_data_container=*/{0, 1, 2},
       torch::TensorOptions().dtype(torch::kInt32).device(options_.device()));

@@ -22,6 +22,7 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "core/common/constants.h"
 #include "core/util/tensor_helper.h"
 
 namespace xllm {
@@ -40,6 +41,9 @@ void EmbeddingCache::write_prefill_target_context(
   flush_pending_context();
   const size_t num_ids = ids.size();
   for (size_t i = 0; i < num_ids; ++i) {
+    if (ids[i] == kPadSlotId && request_ids[i].empty()) {
+      continue;
+    }
     const int64_t token = next_tokens[i];
     CHECK_GE(token, 0) << "prefill target token should be valid";
     CHECK_LE(token, static_cast<int64_t>(std::numeric_limits<int32_t>::max()))

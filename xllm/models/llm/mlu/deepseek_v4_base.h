@@ -269,7 +269,6 @@ class DeepseekV4Base {
     }
 
     layer::DSAMetadata& dsa = *(attn_metadata.dsa_metadata);
-    dsa.seq_lens = maybe_to_device(dsa.seq_lens, runtime_device);
     dsa.input_positions = maybe_to_device(dsa.input_positions, runtime_device)
                               .to(torch::kInt32)
                               .contiguous();
@@ -379,7 +378,6 @@ class DeepseekV4Base {
   template <typename Persistent>
   void persist_dsa_metadata(layer::DSAMetadata& dsa, Persistent& persistent) {
     // Scalar metadata tensors
-    dsa.seq_lens = copy_to_persistent_tensor(dsa.seq_lens, persistent.seq_lens);
     dsa.input_positions = copy_to_persistent_tensor(dsa.input_positions,
                                                     persistent.input_positions);
     dsa.c4_pad_positions = copy_to_persistent_tensor(
@@ -490,7 +488,6 @@ class DeepseekV4Base {
     persistent.kv_seq_lens = torch::zeros({num_tokens}, int_options);
     persistent.q_cu_seq_lens = torch::zeros({num_tokens + 1}, int_options);
     persistent.kv_cu_seq_lens = torch::zeros({num_tokens + 1}, int_options);
-    persistent.seq_lens = torch::zeros({num_tokens}, int_options);
   }
 
   static bool tensor_aliases_storage(const torch::Tensor& lhs,

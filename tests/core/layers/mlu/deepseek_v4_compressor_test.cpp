@@ -328,7 +328,6 @@ class DeepseekV4CompressorTest : public ::testing::Test {
     dsa_metadata.kv_cu_seq_lens = attn_metadata.kv_cu_seq_lens;
     dsa_metadata.q_seq_lens = torch::tensor(q_seq_lens, int_options_);
     dsa_metadata.kv_seq_lens = attn_metadata.kv_seq_lens;
-    dsa_metadata.seq_lens = attn_metadata.kv_seq_lens;
 
     torch::Tensor hadamard;
     if (rotate) {

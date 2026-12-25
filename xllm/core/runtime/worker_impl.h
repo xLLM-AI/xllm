@@ -103,7 +103,6 @@ class WorkerImpl {
     return static_full_block_slots_ != nullptr;
   }
 
-  KVCacheCreateOptions shared_kv_cache_layout() const;
   virtual bool has_draft_cache() const { return false; }
   virtual std::shared_ptr<const ModelCacheLayout> resolve_cache_layout(
       const KVCacheShape& shape,
@@ -114,10 +113,10 @@ class WorkerImpl {
   // allocate kv cache. blocking call
   virtual bool allocate_kv_cache(const KVCacheAllocation& allocation);
   void allocate_kv_cache(const KVCacheAllocation& allocation,
-                         const KVCacheCreateOptions& layout,
-                         std::shared_ptr<KVTransfer> transfer = nullptr);
+                         std::shared_ptr<KVTransfer> transfer,
+                         const WorkerImpl* shared_owner = nullptr);
   CausalLM* get_causal_lm() const { return model_.get(); }
-  std::vector<KVCache>& kv_caches() { return kv_caches_; }
+  Executor& model_executor();
 
   virtual bool allocate_kv_cache_with_transfer(
       const KVCacheAllocation& allocation);
@@ -290,7 +289,7 @@ class WorkerImpl {
                                      const ModelOutput& model_output,
                                      const torch::Tensor& logits_indices,
                                      const torch::Tensor& lm_head_hidden,
-                                     const BatchInputMeta& meta) const;
+                                     const ModelParams& params) const;
 
   void initialize_eplb(const ModelContext& context);
 
@@ -352,17 +351,16 @@ class WorkerImpl {
       const KVCacheCreateOptions& kv_cache_create_options);
 
   virtual bool can_prepare_without_compute_stream_wait() const;
-  bool can_prepare_npu_graph_decode_input(const BatchInputMeta& meta) const;
-  bool can_skip_npu_graph_decode_sync(const BatchInputMeta& meta) const;
+  bool can_prepare_npu_graph_decode_input(const ModelParams& params) const;
+  bool can_skip_npu_graph_decode_sync(const ModelParams& params) const;
 
   void allocate_kv_cache_storage(const KVCacheAllocation& allocation,
-                                 bool use_huge_page_allocator = false,
-                                 const KVCacheCreateOptions* layout = nullptr);
+                                 bool use_huge_page_allocator,
+                                 const WorkerImpl* shared_owner = nullptr);
 
   void configure_shared_kv_allocation(const KVCacheShape& kv_cache_shape,
                                       KVCacheCreateOptions& create_options,
                                       bool use_huge_page_allocator);
-  void register_kv_transfer(const KVCacheShape& kv_cache_shape);
 
   // Virtual memory residency sleep path.
   virtual bool virtual_memory_sleep(MasterStatus master_status);

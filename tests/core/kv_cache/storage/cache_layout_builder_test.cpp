@@ -307,15 +307,7 @@ INSTANTIATE_TEST_SUITE_P(WithAndWithoutMla,
                          LinearCacheLayoutTest,
                          ::testing::Bool());
 
-TEST(KVShardLayoutTest, MapsTokensAndSlots) {
-  const int64_t dcp4_lengths[] = {128, 128, 1, 0};
-  for (int32_t rank = 0; rank < 4; ++rank) {
-    EXPECT_EQ(KVShardLayout(128, 4, rank).local_token_count(257),
-              dcp4_lengths[rank]);
-  }
-  EXPECT_EQ(KVShardLayout(128, 2, 0).local_token_count(300), 172);
-  EXPECT_EQ(KVShardLayout(128, 2, 1).local_token_count(300), 128);
-
+TEST(KVShardLayoutTest, MapsSlots) {
   const torch::Tensor slots =
       torch::tensor({-1, 0, 127, 128, 255, 256}, torch::kInt32);
   EXPECT_TRUE(torch::equal(

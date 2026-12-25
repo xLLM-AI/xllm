@@ -1724,9 +1724,9 @@ torch::Tensor quant_lightning_indexer_metadata(
       /*key_quant_mode=*/0,
       params.actual_seq_lengths_query,
       params.actual_seq_lengths_key,
-      params.actual_seq_lengths_key.size(/*dim=*/0),
-      params.max_seqlen_q,
-      params.max_seqlen_k,
+      /*batch_size=*/0,
+      /*max_seqlen_q=*/0,
+      /*max_seqlen_k=*/0,
       /*layout_query=*/"TND",
       /*layout_key=*/"PA_BSND",
       params.sparse_count,
@@ -1743,7 +1743,6 @@ torch::Tensor quant_lightning_indexer_metadata(
 torch::Tensor sparse_attn_sharedkv_metadata(
     SparseAttnSharedkvMetadataParams& params) {
 #if defined(USE_NPU)
-  const int64_t kv_sequence_count = params.seqused_kv.size(/*dim=*/0);
   return npu::sparse_attn_sharedkv_metadata(
       params.num_heads_q,
       params.num_heads_kv,
@@ -1752,10 +1751,10 @@ torch::Tensor sparse_attn_sharedkv_metadata(
       params.cu_seqlens_ori_kv,
       params.cu_seqlens_cmp_kv,
       params.seqused_q,
-      kv_sequence_count > 0 ? std::optional{params.seqused_kv} : std::nullopt,
-      std::max<int64_t>(kv_sequence_count, /*b=*/1),
-      params.max_seqlen_q,
-      params.max_seqlen_kv,
+      params.seqused_kv,
+      /*batch_size=*/0,
+      /*max_seqlen_q=*/0,
+      /*max_seqlen_kv=*/0,
       params.ori_topk,
       params.cmp_topk,
       params.cmp_ratio,

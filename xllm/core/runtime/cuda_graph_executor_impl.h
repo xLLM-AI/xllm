@@ -156,14 +156,6 @@ class CudaGraphPersistentParam {
   }
 
  private:
-  bool can_use_llm_decode_fast_path(const torch::Tensor& tokens,
-                                    const torch::Tensor& positions,
-                                    const ModelParams& params) const;
-  void update_llm_decode_metadata_fast_path(const torch::Tensor& tokens,
-                                            const torch::Tensor& positions,
-                                            const ModelParams& params,
-                                            uint32_t padded_num_tokens);
-
   const ModelArgs& args_;
   const torch::Device& device_;
   const runtime::Options& options_;

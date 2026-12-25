@@ -261,7 +261,7 @@ Qwen3GatedDeltaNetBaseImpl::project_padded_inputs(
     const torch::Tensor& hidden_states,
     const AttentionMetadata& attn_metadata) {
   if (attn_metadata.is_prefill() || attn_metadata.is_chunked_prefill() ||
-      util::max_query_len(attn_metadata.q_cu_seq_lens_host_) > 1) {
+      util::has_multi_token_query(attn_metadata.q_cu_seq_lens_host_)) {
     auto [qkvz_flat, ba_flat] = project_flat_inputs(hidden_states);
     return {reshape_qkvz_with_pad(attn_metadata, qkvz_flat),
             reshape_qkvz_with_pad(attn_metadata, ba_flat)};
@@ -313,7 +313,7 @@ torch::Tensor Qwen3GatedDeltaNetBaseImpl::forward(
       build_linear_state_base_indices(logical_state_indices, checkpoint_stride);
   const bool is_prefill =
       attn_metadata.is_prefill() || attn_metadata.is_chunked_prefill() ||
-      util::max_query_len(attn_metadata.q_cu_seq_lens_host_) > 1;
+      util::has_multi_token_query(attn_metadata.q_cu_seq_lens_host_);
 
   // ---- Causal Conv1d ----
   if (is_prefill) {
@@ -448,7 +448,7 @@ torch::Tensor Qwen3GatedDeltaNetBaseImpl::reshape_qkvz_unpad(
     const torch::Tensor& padded_qkvz) const {
   const bool has_padded_queries =
       attn_metadata.is_prefill() || attn_metadata.is_chunked_prefill() ||
-      util::max_query_len(attn_metadata.q_cu_seq_lens_host_) > 1;
+      util::has_multi_token_query(attn_metadata.q_cu_seq_lens_host_);
   if (!has_padded_queries) {
     return padded_qkvz;
   }

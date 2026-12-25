@@ -52,6 +52,7 @@ from xllm.python.model_loader import (
     StateDictLike,
     load_causal_lm_weights,
 )
+from xllm.python.models.aux_hidden_capture import AuxHiddenCapture
 from xllm.python.models.base import (
     MultimodalEmbeddings,
     PyModelBase,
@@ -594,40 +595,6 @@ class Qwen3VLVisionTransformer(nn.Module):
 
 
 # ---------------------------------------------------------------------------
-# mRoPE cos/sin cache (LLM)
-# ---------------------------------------------------------------------------
-
-
-def build_mrope_table(
-    head_dim: int,
-    max_position_embeddings: int,
-    rope_theta: float,
-    dtype: torch.dtype,
-    device: torch.device | str,
-) -> torch.Tensor:
-    """Build the ``[max_pos, head_dim]`` = ``[cos_half | sin_half]`` cache.
-
-    Consumed by ``torch_npu.npu_mrope`` (``cache_mode='default'``): the
-    time/height/width section combination and the rotation are done by
-    ``npu_mrope`` from ``positions [3, N]`` + ``mrope_section``, so — unlike a
-    hand-rolled apply — no Python-side section slicing is needed. Mirrors
-    Mirrors vllm-ascend's ``AscendMRotaryEmbedding`` usage. The caller passes
-    ``rotary_mode='half'`` (NeoX ``rotate_half``) and ``cache_mode='interleave'``
-    (interleaved cos/sin layout): ``mrope_interleaved`` governs how the T/H/W
-    frequencies are arranged, which ``npu_mrope`` applies via ``mrope_section``
-    + the interleaved cache; the Q/K rotation itself stays NeoX. Verified
-    bit-identical to HF ``apply_rotary_pos_emb`` by
-    ``tests/python/verify_qwen3_vl_mrope_vs_hf.py`` (maxdiff 0).
-    """
-    inv_freq = 1.0 / (rope_theta ** (torch.arange(0, head_dim, 2, dtype=torch.float32, device=device) / head_dim))
-    t = torch.arange(max_position_embeddings, dtype=torch.float32, device=device)
-    freqs = torch.outer(t, inv_freq)  # [max_pos, head_dim/2]
-    cos_half = freqs.cos().to(dtype)
-    sin_half = freqs.sin().to(dtype)
-    return torch.cat([cos_half, sin_half], dim=-1).contiguous()
-
-
-# ---------------------------------------------------------------------------
 # LLM with deepstack injection
 # ---------------------------------------------------------------------------
 
@@ -643,6 +610,7 @@ class Qwen3VLModel(nn.Module):
         super().__init__()
         dtype = cfg.dtype
         self.cfg = cfg
+        self.aux_hidden_capture = AuxHiddenCapture(cfg.layers_to_capture)
         tp = cfg.tp_size
         assert cfg.hidden_size % tp == 0
         self.embed_tokens = HiddenParallelEmbedding(
@@ -659,24 +627,6 @@ class Qwen3VLModel(nn.Module):
             dtype=dtype,
             device=device,
         )
-        self.head_dim = cfg.head_dim
-        # mRoPE: build the concat [cos|sin] table when configured. Layout is
-        # [max_pos, 2*head_dim] = [cos(freqs),cos(freqs) | sin(freqs),sin(freqs)],
-        # matching C++ get_concat_rotary_embedding(head_dim, ...)
-        # (rotary_embedding_util.cpp) so apply_sliced_mrope indexing is in-bounds.
-        self.mrope_section = list(getattr(cfg, "mrope_section", []) or [])
-        if self.mrope_section:
-            self.register_buffer(
-                "_mrope_cos_sin",
-                build_mrope_table(
-                    cfg.head_dim,
-                    cfg.max_position_embeddings,
-                    cfg.rope_theta,
-                    dtype,
-                    device,
-                ),
-                persistent=False,
-            )
         self.layers = cast(
             Sequence[Qwen3DecoderLayer],
             nn.ModuleList([Qwen3DecoderLayer(cfg, i, device) for i in range(cfg.n_layers)]),
@@ -690,33 +640,23 @@ class Qwen3VLModel(nn.Module):
         input_embedding: torch.Tensor | None = None,
         *,
         deepstack_input_embeds: tuple[torch.Tensor, ...] = (),
-    ) -> torch.Tensor:
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         hidden = self.embed_tokens(input_ids) if input_embedding is None else input_embedding
 
         positions = positions.to(torch.int64).contiguous()
-        cos, sin = None, None
-        mrope_sec: list[int] | None = None
-        cos_sin_cache = self.rotary.cos_sin_cache
-        # Prefill carries mRoPE positions [3, N] (time/height/width): the
-        # attention applies torch_npu.npu_mrope with the [cos_half|sin_half]
-        # table + mrope_section. Decode positions are collapsed to 1-D by
-        # PyExecutorImpl (mRoPE == standard RoPE then) -> fused qk_norm+rope.
-        if positions.dim() == 2 and self.mrope_section:
-            cos_sin_cache = self._mrope_cos_sin
-            mrope_sec = self.mrope_section
-        else:
-            cos, sin = self.rotary(positions)
 
+        aux = self.aux_hidden_capture.create_buffer(hidden)
         residual: torch.Tensor | None = None
         for i, layer in enumerate(self.layers):
-            hidden, residual = layer(hidden, residual, positions, cos_sin_cache, cos, sin, mrope_sec)
+            hidden, residual = layer(hidden, residual, positions, self.rotary.cos_sin_cache)
             # Deepstack injection: add deepstack embeds after the first
             # N layers.
             if i < len(deepstack_input_embeds):
                 hidden = hidden + deepstack_input_embeds[i]
+            self.aux_hidden_capture.capture_layer(i, hidden, residual, aux)
 
         hidden, _ = self.norm(hidden, residual)
-        return hidden
+        return self.aux_hidden_capture.finalize(hidden, aux)
 
 
 # ---------------------------------------------------------------------------
@@ -773,9 +713,6 @@ class Qwen3VLForConditionalGeneration(PyModelBase):
 
         vision_cfg = Qwen3VLVisionConfig.from_dict(config)
         text_cfg = Qwen3Config.from_dict(config, parallel_config)
-        # Qwen3-VL uses multimodal RoPE (mRoPE): positions arrive as [3, N]
-        # (time/height/width). Propagate mrope_section so the LLM can build the
-        # mRoPE cos/sin table for prefill.
         rope_scaling = config.get("text_config", {}).get("rope_scaling", {}) or {}
         mrope_section = config.get("rope_scaling_mrope_section") or rope_scaling.get("mrope_section") or []
         text_cfg.mrope_section = list(mrope_section)

@@ -32,6 +32,7 @@ limitations under the License.
 #include "core/common/logging.h"
 #include "core/framework/config/kernel_config.h"
 #include "core/framework/config/speculative_config.h"
+#include "core/framework/model/seq_lens.h"
 #include "core/runtime/decode_graph_bucket.h"
 #include "core/util/utils.h"
 
@@ -74,8 +75,8 @@ float get_dp_ep_all2all_buffer_factor(int64_t length) {
 int32_t get_mla_capture_kv_seq_len_bucket(const ModelParams& params,
                                           const runtime::Options& options) {
   const int32_t block_size = options.block_size();
-  int32_t capture_kv_len =
-      std::max<int32_t>(params.meta.kv_max_seq_len, block_size);
+  int32_t capture_kv_len = std::max<int32_t>(
+      util::max_len(params.attention.host.kv_seq_lens), block_size);
   if (!params.parallel.dp_global_kv_max_seq_lens.empty()) {
     capture_kv_len = std::max<int32_t>(
         capture_kv_len, util::max(params.parallel.dp_global_kv_max_seq_lens));
@@ -580,9 +581,10 @@ std::optional<ModelParams> GraphPersistentParam::update(
     bool update_paged_attention_plan) {
   CHECK_GT(padded_num_tokens, 0) << "padded_num_tokens must be > 0";
   const uint32_t actual_num_tokens = tokens.size(0);
-  const int32_t q_max_seq_len = std::max(params.meta.q_max_seq_len, /*b=*/1);
-  const bool use_fia_decode = uses_fia_decode(q_max_seq_len);
   const auto& q_cu_seq_lens_host = params.attention.host.q_cu_seq_lens;
+  const int32_t q_max_seq_len =
+      std::max(util::max_query_len(q_cu_seq_lens_host), /*b=*/1);
+  const bool use_fia_decode = uses_fia_decode(q_max_seq_len);
   const int64_t actual_seq_len_rows = std::ssize(q_cu_seq_lens_host) - 1;
   const int64_t actual_batch_size = params.meta.num_sequences > 0
                                         ? params.meta.num_sequences
@@ -767,9 +769,8 @@ std::optional<ModelParams> GraphPersistentParam::update(
     const auto& kv_seq_lens = params.attention.device.kv_seq_lens;
     const int64_t num_decode_tokens = kv_seq_lens.size(/*dim=*/0);
     const int64_t max_mask_kv_len = persistent_mask_.size(/*dim=*/1);
-    const int64_t mask_kv_len = params.meta.kv_max_seq_len > 0
-                                    ? params.meta.kv_max_seq_len
-                                    : max_mask_kv_len;
+    const int32_t max_kv_len = util::max_len(params.attention.host.kv_seq_lens);
+    const int64_t mask_kv_len = max_kv_len > 0 ? max_kv_len : max_mask_kv_len;
     CHECK_LE(num_decode_tokens, persistent_mask_.size(/*dim=*/0));
     CHECK_LE(mask_kv_len, max_mask_kv_len);
 

@@ -106,7 +106,6 @@ std::pair<int32_t, int32_t> resolve_token_with_position_offset(
 
 template <typename Params>
 void update_kv_lengths_and_slots(Params& params, DecodeBuildBuffers& buf) {
-  params.meta.kv_max_seq_len = util::max_len(buf.out_kv_seq_lens);
   params.attention.host.kv_seq_lens = std::move(buf.out_kv_seq_lens);
   params.attention.host.new_cache_slots = std::move(buf.out_new_cache_slots);
   if (!buf.out_shared_full_slot_mapping.empty()) {

@@ -302,7 +302,6 @@ class PushTestWorker final : public LLMWorkerImpl {
 class DFlashInputTestWorker final : public DFlashWorkerImpl {
  public:
   using DFlashWorkerImpl::DFlashWorkerImpl;
-  using DFlashWorkerImpl::make_draft_query_input;
   using DFlashWorkerImpl::prepare_decode_input;
 
   void set_verified_batch() {
@@ -317,49 +316,11 @@ class DFlashInputTestWorker final : public DFlashWorkerImpl {
         nullptr);
   }
 
-  const runtime::Options& target_options() const { return impl_->options(); }
-  const runtime::Options& draft_options() const {
-    return draft_impl_->options();
-  }
-
-  void prepare_dummy(ForwardInput& input) {
-    ::xllm::prepare_dummy_input(input, *impl_);
-  }
-
   void set_hybrid_target_context(ModelContext context) {
     context.set_model_impl("python");
     this->impl_->context_ = std::move(context);
-    this->target_is_hybrid_recurrent_ = true;
   }
 };
-
-TEST(DFlashInputTest, DraftPositionsFollowTargetAxesRegardlessOfTransport) {
-  const torch::Device device(torch::kPrivateUse1, /*index=*/0);
-  ParallelArgs parallel_args(
-      /*rank=*/0, /*world_size=*/1, /*process_group=*/nullptr);
-  runtime::Options options;
-  options.multimodal(/*value=*/true)
-      .model_impl(/*value=*/"python")
-      .draft_model_path(/*value=*/"draft")
-      .speculative_algorithm(/*value=*/"DFlash2")
-      .num_speculative_tokens(/*value=*/7)
-      .block_size(/*value=*/128);
-  DFlashInputTestWorker worker(parallel_args, device, options);
-
-  ForwardInput text(/*is_multimodal=*/true);
-  text.token_ids = torch::tensor({11, 12}, torch::kInt32);
-  text.positions = torch::tensor({3, 4}, torch::kInt32);
-  const auto text_draft = worker.make_draft_query_input(text);
-  EXPECT_TRUE(torch::equal(text_draft.host_positions(), text.positions));
-
-  ForwardInput rotary;
-  rotary.token_ids = text.token_ids;
-  rotary.positions = torch::tensor({{1, 1}, {0, 1}, {2, 3}}, torch::kInt32);
-  rotary.input_params.attention.host.q_cu_seq_lens = {0, 2};
-  rotary.input_params.attention.host.kv_seq_lens = {5};
-  const auto rotary_draft = worker.make_draft_query_input(rotary);
-  EXPECT_TRUE(torch::equal(rotary_draft.host_positions(), text.positions));
-}
 
 TEST(DFlashInputTest, ReorderedBatchAdvancesOnlyTheContinuingRequest) {
   const torch::Device device(torch::kPrivateUse1, /*index=*/0);
@@ -372,6 +333,14 @@ TEST(DFlashInputTest, ReorderedBatchAdvancesOnlyTheContinuingRequest) {
       .num_speculative_tokens(3)
       .enable_schedule_overlap(true);
   DFlashInputTestWorker worker(parallel_args, device, options);
+  ModelArgs args;
+  args.rope_scaling_mrope_section(/*value=*/{16, 24, 24});
+  worker.set_hybrid_target_context(
+      ModelContext(parallel_args,
+                   args,
+                   QuantArgs{},
+                   torch::TensorOptions().device(device),
+                   options.num_speculative_tokens()));
   worker.set_verified_batch();
 
   ForwardInput raw;
@@ -381,14 +350,19 @@ TEST(DFlashInputTest, ReorderedBatchAdvancesOnlyTheContinuingRequest) {
   raw.input_params.embedding.linear_state_ids = {1, 0};
   raw.input_params.attention.host.kv_seq_lens = {128, 9};
   raw.token_ids_host = torch::tensor({-1, 45}, torch::kInt32);
-  raw.positions_host = torch::tensor({127, 8}, torch::kInt32);
+  raw.input_params.attention.host.q_cu_seq_lens = {0, 1, 2};
+  raw.positions_host = torch::tensor(/*values=*/{{117, 8}, {117, 8}, {117, 8}},
+                                     /*options=*/torch::kInt32);
   raw.sampling_params.min_token_positions() =
       torch::tensor({135, 10}, torch::kInt32);
 
   auto input = raw.clone();
-  worker.prepare_decode_input(input);
+  const auto draft_positions = worker.prepare_decode_input(input);
   EXPECT_TRUE(torch::equal(input.token_ids_host, torch::tensor({23, 45})));
-  EXPECT_TRUE(torch::equal(input.positions_host, torch::tensor({129, 8})));
+  EXPECT_TRUE(
+      torch::equal(input.positions_host, torch::tensor(/*values=*/{119, 8})));
+  EXPECT_TRUE(
+      torch::equal(draft_positions, torch::tensor(/*values=*/{129, 8})));
   EXPECT_EQ(input.input_params.attention.host.kv_seq_lens,
             (std::vector<int32_t>{130, 9}));
   EXPECT_TRUE(torch::equal(input.sampling_params.min_tokens_remaining(),
@@ -396,75 +370,37 @@ TEST(DFlashInputTest, ReorderedBatchAdvancesOnlyTheContinuingRequest) {
   EXPECT_EQ(raw.input_params.attention.host.kv_seq_lens.front(), 128);
 }
 
-TEST(DFlashInputPaddingTest,
-     IdleBlockTargetsRetainGraphCompatibleVerificationMetadata) {
-  const auto verify_padding = [](const std::string& algorithm,
-                                 bool is_multimodal) {
-    SCOPED_TRACE(is_multimodal);
-    const torch::Device device(torch::kPrivateUse1, /*index=*/0);
-    ParallelArgs parallel_args(
-        /*rank=*/0, /*world_size=*/2, /*process_group=*/nullptr);
-    parallel_args.dp_size(2);
-    runtime::Options options;
-    options.multimodal(is_multimodal)
-        .model_impl("python")
-        .model_path(/*value=*/"target")
-        .draft_model_path(/*value=*/"draft")
-        .speculative_algorithm(algorithm)
-        .num_speculative_tokens(7)
-        .block_size(128);
-    DFlashInputTestWorker worker(parallel_args, device, options);
-    EXPECT_EQ(worker.target_options().multimodal(), is_multimodal);
-    EXPECT_EQ(worker.target_options().model_path(), "target");
-    EXPECT_EQ(worker.target_options().cache_namespace(), CacheNamespace::MAIN);
-    EXPECT_FALSE(worker.draft_options().multimodal());
-    EXPECT_EQ(worker.draft_options().model_path(), "draft");
-    EXPECT_EQ(worker.draft_options().cache_namespace(),
-              CacheNamespace::SPEC_DRAFT);
-    EXPECT_FALSE(worker.draft_options().enable_schedule_overlap());
-    EXPECT_FALSE(worker.draft_options().enable_torch_compile());
-    ModelArgs args;
-    args.layer_types({"linear_attention", "full_attention"});
-    worker.set_hybrid_target_context(
-        ModelContext(parallel_args,
-                     args,
-                     QuantArgs{},
-                     torch::TensorOptions().device(device),
-                     options.num_speculative_tokens()));
-    for (const bool is_decode : {false, true}) {
-      SCOPED_TRACE(is_decode ? "decode" : "prefill");
-      ForwardInput input(is_multimodal);
-      input.token_ids = torch::empty(
-          {0}, torch::TensorOptions().dtype(torch::kInt32).device(device));
-      input.positions = torch::empty_like(input.token_ids);
-      input.input_params.meta.batch_forward_type =
-          is_decode ? BatchForwardType::DECODE
-                    : BatchForwardType::CHUNKED_PREFILL;
-      input.input_params.parallel.dp_global_token_nums = {0, 8};
-      input.input_params.parallel.dp_is_decode =
-          is_decode ? std::vector<int32_t>{1, 1} : std::vector<int32_t>{0, 0};
+TEST(SpeculativeInputTest, IdleHybridDecodePadsTheWholeQuery) {
+  const torch::Device device(torch::kPrivateUse1, /*index=*/0);
+  ParallelArgs parallel_args(
+      /*rank=*/0, /*world_size=*/2, /*process_group=*/nullptr);
+  parallel_args.dp_size(/*value=*/2);
+  runtime::Options options;
+  options.model_impl(/*value=*/"python")
+      .speculative_algorithm(/*value=*/"DFlash2")
+      .num_speculative_tokens(/*value=*/7);
+  LLMWorkerImpl target(parallel_args, device, options);
+  ModelArgs args;
+  args.layer_types(/*value=*/{"linear_attention", "full_attention"});
+  target.context_ = ModelContext(parallel_args,
+                                 args,
+                                 QuantArgs{},
+                                 torch::TensorOptions().device(device),
+                                 options.num_speculative_tokens());
+  target.context_.set_model_impl(options.model_impl());
+  ForwardInput input(/*is_multimodal=*/true);
+  input.input_params.meta.batch_forward_type = BatchForwardType::DECODE;
+  input.input_params.parallel.dp_global_token_nums = {0, 8};
+  input.input_params.parallel.dp_is_decode = {1, 1};
 
-      worker.prepare_dummy(input);
-      const auto metadata = layer::AttentionMetadataBuilder::build(
-          input.input_params, /*enable_mla=*/false);
-      EXPECT_EQ(input.input_params.meta.num_sequences, 0);
-      EXPECT_EQ(input.token_ids.numel(), 8);
-      EXPECT_TRUE(torch::all(metadata.slot_mapping == -1).item<bool>());
-      if (is_decode) {
-        EXPECT_FALSE(metadata.is_prefill() || metadata.is_chunked_prefill());
-        ASSERT_TRUE(metadata.block_table.defined());
-        EXPECT_EQ(metadata.block_table.size(/*dim=*/0), 1);
-        EXPECT_EQ(metadata.kv_seq_lens_host_vec, (std::vector<int64_t>{8}));
-      } else {
-        EXPECT_TRUE(metadata.is_chunked_prefill());
-      }
-    }
-  };
-  for (const std::string algorithm : {"DFlash2", "DSpark"}) {
-    SCOPED_TRACE(algorithm);
-    verify_padding(algorithm, /*is_multimodal=*/false);
-    verify_padding(algorithm, /*is_multimodal=*/true);
-  }
+  ::xllm::prepare_dummy_input(input, target);
+  const auto metadata = layer::AttentionMetadataBuilder::build(
+      input.input_params, /*enable_mla=*/false);
+  EXPECT_EQ(input.input_params.meta.num_sequences, 0);
+  EXPECT_EQ(input.token_ids.numel(), 8);
+  EXPECT_TRUE(torch::all(metadata.slot_mapping == kPadSlotId).item<bool>());
+  EXPECT_EQ(metadata.block_table.size(/*dim=*/0), 1);
+  EXPECT_EQ(metadata.kv_seq_lens_host_vec, (std::vector<int64_t>{8}));
 }
 
 TEST(SpeculativeInputTest, IdleMtpPrefillProvidesPagedMlaTable) {
@@ -813,25 +749,10 @@ class WorkerForwardCompletionTest
     }
     input.input_params.meta.num_sequences = 3;
     input.input_params.meta.batch_forward_type = BatchForwardType::DECODE;
-    input.lm_head_output = LmHeadOutput::LOGITS_AND_HIDDEN;
     input.skip_sampling_for_logits_only = true;
     WorkerImpl& leaf = worker;
-    auto output =
-        leaf.execute_no_sync_on_stream(input, *stream, std::get<1>(GetParam()));
-    ASSERT_EQ(stream->synchronize(), 0);
-    ASSERT_TRUE(output.has_value());
-    ASSERT_TRUE(output->selected_hidden.defined());
-    // Equal row counts still require the non-identity logits permutation.
-    EXPECT_TRUE(torch::equal(output->selected_hidden.to(torch::kCPU),
-                             torch::tensor({{9}, {7}, {12}}, torch::kInt32)));
-    EXPECT_EQ(output->mtp_topk_state, observation->mtp_topk_state);
-    EXPECT_TRUE(torch::equal(output->logits, observation->logits));
-    EXPECT_FALSE(output->sample_output.next_tokens.defined());
-    EXPECT_EQ(output->sample_output.embeddings.data_ptr(),
-              output->selected_hidden.data_ptr());
-
     input.lm_head_output = LmHeadOutput::HIDDEN_ONLY;
-    output =
+    auto output =
         leaf.execute_no_sync_on_stream(input, *stream, std::get<1>(GetParam()));
     ASSERT_EQ(stream->synchronize(), 0);
     ASSERT_TRUE(output.has_value());

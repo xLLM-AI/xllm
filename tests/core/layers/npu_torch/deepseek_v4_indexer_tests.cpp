@@ -218,7 +218,6 @@ TEST(DeepseekV4IndexerTest, DsaSwaBlockTableUsesLogicalColumnsWithoutWrap) {
   params.attention.host.q_cu_seq_lens = {0, 1};
   params.attention.device.q_cu_seq_lens = torch::tensor(
       params.attention.host.q_cu_seq_lens, /*options=*/torch::kInt32);
-  params.meta.kv_max_seq_len = 1537;
   params.attention.device.new_cache_slots =
       torch::tensor({10 * 128}, torch::kInt32);
   params.multi_block_tables = {
@@ -257,7 +256,6 @@ TEST(DeepseekV4IndexerTest, DsaSwaUsesExplicitBlockParallelSlots) {
   ModelParams& params = params_owner;
   params.meta.batch_forward_type = BatchForwardType::CHUNKED_PREFILL;
   params.meta.num_sequences = 3;
-  params.meta.kv_max_seq_len = 8;
   params.attention.host.kv_seq_lens = {8, 8, 8};
   params.attention.host.q_cu_seq_lens = {0, 1, 2, 3};
   params.attention.device.q_cu_seq_lens = torch::tensor(
@@ -288,7 +286,6 @@ TEST(DeepseekV4IndexerTest, DsaDummyAttentionUsesPositionDevice) {
   ModelParams& params = params_owner;
   params.meta.batch_forward_type = BatchForwardType::DECODE;
   params.meta.num_sequences = 1;
-  params.meta.kv_max_seq_len = 0;
   params.attention.host.kv_seq_lens = {0};
   params.attention.host.q_cu_seq_lens = {0, 0};
 

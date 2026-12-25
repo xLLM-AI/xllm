@@ -257,14 +257,7 @@ std::shared_ptr<Request> LLMRequestFactory::build_request(
                         sp.source_xservice_addr);
     return nullptr;
   }
-  const uint32_t max_tokens =
-      sp.max_tokens == 0
-          ? static_cast<uint32_t>(remaining)
-          : std::min(sp.max_tokens, static_cast<uint32_t>(remaining));
-  const uint32_t effective_max_tokens =
-      sp.is_sample_request
-          ? std::max(max_tokens, static_cast<uint32_t>(sp.sample_slots.size()))
-          : max_tokens;
+  const uint32_t effective_max_tokens = sp.effective_max_tokens(remaining);
 
   // allocate enough capacity for prompt tokens, max tokens, and speculative
   // tokens, TODO: add image token size as well.

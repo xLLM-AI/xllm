@@ -54,25 +54,18 @@ DraftVocabMapping::DraftVocabMapping(
 
 void DraftVocabMapping::draft_id_to_target_id(
     torch::Tensor& draft_token_ids,
-    torch::Tensor* draft_logits,
-    torch::Tensor target_logits) const {
-  if (!draft_to_target_ids_.defined() || !draft_token_ids.defined() ||
-      draft_token_ids.numel() == 0) {
+    torch::Tensor& draft_logits) const {
+  if (!draft_to_target_ids_.defined()) {
     return;
   }
-  if (draft_logits != nullptr && draft_logits->defined()) {
-    if (!target_logits.defined()) {
-      target_logits =
-          torch::full({draft_logits->size(/*dim=*/0), target_vocab_size_},
-                      -std::numeric_limits<float>::infinity(),
-                      draft_logits->options());
-    }
+  if (draft_logits.defined()) {
+    auto target_logits =
+        torch::full({draft_logits.size(/*dim=*/0), target_vocab_size_},
+                    -std::numeric_limits<float>::infinity(),
+                    draft_logits.options());
     target_logits.scatter_(
-        /*dim=*/1,
-        draft_to_target_ids_.view({1, -1}).expand(
-            {draft_logits->size(/*dim=*/0), -1}),
-        *draft_logits);
-    *draft_logits = std::move(target_logits);
+        /*dim=*/1, draft_to_target_ids_.expand_as(draft_logits), draft_logits);
+    draft_logits = std::move(target_logits);
   }
   draft_token_ids = draft_to_target_ids_.index_select(
       /*dim=*/0, draft_token_ids.to(/*dtype=*/torch::kInt64));

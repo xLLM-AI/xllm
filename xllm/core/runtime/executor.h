@@ -39,17 +39,12 @@ class Executor final {
 
   void set_dp_process_group(ProcessGroup* group);
   void clear_multimodal_cache();
+  void bind_kv_caches(const std::vector<KVCache>& caches);
 
   ModelOutput forward(const torch::Tensor& tokens,
                       const torch::Tensor& positions,
                       std::vector<KVCache>& kv_caches,
                       ModelParams& params);
-
-  void write_context_kv(const torch::Tensor& target_hidden,
-                        const torch::Tensor& positions,
-                        const torch::Tensor& slots,
-                        const std::vector<KVCache>& kv_caches,
-                        const ModelParams& params);
 
   void prepare_graph_input(const torch::Tensor& tokens,
                            const torch::Tensor& positions,
@@ -60,6 +55,8 @@ class Executor final {
                                   const Stream& signal_stream);
 
  private:
+  friend class PyExecutorImpl;
+
   std::unique_ptr<ExecutorImpl> impl_;
 };
 

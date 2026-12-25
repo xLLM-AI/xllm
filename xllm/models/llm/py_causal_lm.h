@@ -59,13 +59,6 @@ class __attribute__((visibility("hidden"))) PyCausalLM : public CausalLM {
                        const torch::Tensor& seleted_idxes,
                        torch::Tensor& out_hidden) override;
 
-  std::pair<torch::Tensor, torch::Tensor> dflash2_candidates(
-      const torch::Tensor& hidden_states,
-      const torch::Tensor& unary_logits,
-      const torch::Tensor& anchor_token_ids);
-
-  torch::Tensor dspark_markov_bias(const torch::Tensor& previous_token_ids);
-
   void load_model(std::unique_ptr<ModelLoader> loader) override;
 
   bool supports_tensor_weight_storage() const override { return true; }

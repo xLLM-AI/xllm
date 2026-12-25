@@ -125,51 +125,12 @@ KVShardCausalSelectorMetadata build_kv_shard_causal_selector_metadata(
 
 std::shared_ptr<KVShardBatchMetadata> build_kv_shard_batch_metadata(
     const AttentionMetadata& attention_metadata,
-    const KVShardLayout& layout,
-    bool materialize_attention_lengths) {
+    const KVShardLayout& layout) {
   CHECK(attention_metadata.slot_mapping.defined())
       << "cache-shard batch metadata requires slot mapping";
   auto metadata = std::make_shared<KVShardBatchMetadata>();
   metadata->kv_split_size = layout.dcp_size();
   metadata->kv_split_rank = layout.dcp_rank();
-  if (materialize_attention_lengths &&
-      attention_metadata.q_cu_seq_lens_host_.size() > 1) {
-    const auto& global_lengths = attention_metadata.kv_seq_lens_vec;
-    const auto& q_cu_seq_lens = attention_metadata.q_cu_seq_lens_host_;
-    CHECK_EQ(q_cu_seq_lens.size(), global_lengths.size() + 1)
-        << "cache-shard query and KV lengths must describe the same batch";
-    metadata->query_end_offsets.assign(q_cu_seq_lens.begin() + 1,
-                                       q_cu_seq_lens.end());
-    const bool is_prefill = attention_metadata.is_prefill() ||
-                            attention_metadata.is_chunked_prefill();
-    metadata->local_kv_lengths.reserve(global_lengths.size());
-    if (is_prefill) {
-      metadata->local_context_lengths.reserve(global_lengths.size());
-    }
-    int64_t previous_query_end = 0;
-    for (size_t index = 0; index < global_lengths.size(); ++index) {
-      const int64_t query_end = metadata->query_end_offsets[index];
-      CHECK_GE(query_end, previous_query_end);
-      CHECK_GE(global_lengths[index], query_end - previous_query_end);
-      metadata->local_kv_lengths.emplace_back(
-          layout.local_token_count(global_lengths[index]));
-      if (is_prefill) {
-        const int64_t context_length =
-            global_lengths[index] - (query_end - previous_query_end);
-        metadata->has_context |= context_length > 0;
-        metadata->local_context_lengths.emplace_back(
-            layout.local_token_count(context_length));
-      }
-      previous_query_end = query_end;
-    }
-#if defined(USE_NPU)
-    if (attention_metadata.paged_attention_tiling_data.defined()) {
-      metadata->empty_shard_mask =
-          (attention_metadata.kv_seq_lens <= layout.first_token_index())
-              .view({-1, 1, 1});
-    }
-#endif
-  }
   metadata->local_slot_mapping =
       localize_kv_shard_slots(attention_metadata.slot_mapping, layout);
   return metadata;

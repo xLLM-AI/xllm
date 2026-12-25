@@ -25,18 +25,19 @@ import torch
 from xllm.python import distributed
 from xllm.python.attention.csa_attention import scatter_by_slot
 from xllm.python.layers.layernorm import RMSNorm
+from xllm.python.layers.markov_head import MarkovHead
 from xllm.python.layers.qlinear import QLinear
 from xllm.python.layers.rotary_embedding import expand_half_rope_cos_sin
 from xllm.python.model_executor.forward_context import LayerSynchronizer
 from xllm.python.model_loader import StateDictLike, W8A8WeightLoader
 from xllm.python.model_loader.module_loaders import load_w8a8_dynamic_projection
+from xllm.python.models.base import PyModelBase
 from xllm.python.models.deepseek_v4 import (
     DeepseekV4Config,
     DeepseekV4ForCausalLM,
     DeepseekV4Model,
     _require_checkpoint_key,
 )
-from xllm.python.models.dspark import DSparkForCausalLMBase
 
 if TYPE_CHECKING:
     from xllm.python.attention.backend import LayerCache
@@ -144,10 +145,7 @@ class DeepseekV4DSparkModel(DeepseekV4Model):
         return projected
 
 
-class DeepseekV4DSparkForCausalLM(
-    DeepseekV4ForCausalLM,
-    DSparkForCausalLMBase,
-):
+class DeepseekV4DSparkForCausalLM(DeepseekV4ForCausalLM):
     """DeepSeek-V4 DSpark draft calculator driven by the C++ worker."""
 
     _fill_missing_attention_offsets = True
@@ -155,14 +153,8 @@ class DeepseekV4DSparkForCausalLM(
     def __init__(self, config: dict[str, Any], parallel_config: dict[str, Any], device: torch.device) -> None:
         cfg = DeepseekV4DSparkConfig.from_dict(config, parallel_config)
         dtype = cfg.dtype
-        DSparkForCausalLMBase.__init__(
-            self,
-            vocab_size=cfg.vocab_size,
-            draft_vocab_size=cfg.draft_vocab_size,
-            markov_rank=cfg.markov_rank,
-            dtype=dtype,
-            device=device,
-        )
+        PyModelBase.__init__(self)
+        self.markov_head = MarkovHead(cfg, device)
         self.cfg = cfg
         self.model = DeepseekV4DSparkModel(cfg, device)
         self.lm_head = _DSparkQuantAwareLinear(

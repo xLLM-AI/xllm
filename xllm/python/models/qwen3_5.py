@@ -36,7 +36,7 @@ from xllm.python.model_loader import (
     gqa_head_split,
     load_causal_lm_weights,
 )
-from xllm.python.models.aux_hidden_capture import AuxHiddenCapture
+from xllm.python.models.aux_hidden_capture import AuxHiddenCapture, parse_capture_layers
 from xllm.python.models.base import PyModelBase, pick_config_value
 
 
@@ -178,9 +178,7 @@ class Qwen3_5Config:
             flashcomm1_min_prefill_tokens=int(pick_config_value(d, "flashcomm1_min_prefill_tokens", default=8192)),
             enable_mmrs_fusion=bool(pick_config_value(d, "enable_mmrs_fusion", default=False)),
             mmrs_comm_mode=str(pick_config_value(d, "mmrs_comm_mode", default="aiv")),
-            layers_to_capture=tuple(
-                int(layer_id) for layer_id in pick_config_value(d, "layers_to_capture", default=[])
-            ),
+            layers_to_capture=parse_capture_layers(d.get("layers_to_capture"), n_layers),
         )
 
     def validate(self) -> None:

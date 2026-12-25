@@ -15,6 +15,7 @@ limitations under the License.
 ==============================================================================*/
 
 #pragma once
+#include <algorithm>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -87,6 +88,13 @@ class RequestParams final {
   }
 
   bool verify_params(OutputCallback callback) const;
+
+  uint32_t effective_max_tokens(uint32_t remaining) const {
+    const auto limit = max_tokens ? std::min(max_tokens, remaining) : remaining;
+    return is_sample_request
+               ? std::max(limit, static_cast<uint32_t>(sample_slots.size()))
+               : limit;
+  }
 
   bool thinking_enabled(
       const std::optional<std::string>& reasoning_parser) const;

@@ -27,10 +27,7 @@ if torch.version.cuda is None:
 
 import xllm_kernel
 
-from tests.python.model_config_test_utils import split_parallel_config
-from tests.python.qwen3_5_test_utils import (
-    StateDict as _StateDict,
-)
+from tests.python.model_config_test_utils import StateDict, split_parallel_config
 from tests.python.qwen3_5_test_utils import (
     gemma_rms_norm as _gemma_rms_norm,
 )
@@ -145,7 +142,7 @@ def test_cuda_moe_loads_native_weight_order() -> None:
     layer = CudaQwen3_5DecoderLayer(cfg, 0, torch.device("cpu"), MagicMock())
     tensors = _moe_checkpoint(cfg)
     context = ParallelLoadContext(tp_rank=0, tp_size=2, moe_tp_rank=1, moe_tp_size=2)
-    layer.mlp.load_weights(ScopedWeightLoader([_StateDict(tensors)]), context)
+    layer.mlp.load_weights(ScopedWeightLoader([StateDict(tensors)]), context)
 
     gate, up = tensors["experts.gate_up_proj"].chunk(2, dim=1)
     expected_w13 = torch.cat((up.chunk(2, dim=1)[1], gate.chunk(2, dim=1)[1]), dim=1)
@@ -210,7 +207,7 @@ def test_gdn_load_slices_asymmetric_key_and_value_channels(
         "out_proj.weight": out_proj,
     }
     layer.load_weights(
-        ScopedWeightLoader([_StateDict(tensors)]),
+        ScopedWeightLoader([StateDict(tensors)]),
         ParallelLoadContext(tp_rank=tp_rank, tp_size=tp_size),
     )
 
@@ -357,7 +354,7 @@ def test_attention_biases_are_loaded() -> None:
         "lm_head.weight": torch.zeros(8, 8),
     }
 
-    model.load_weights([_StateDict(tensors)])
+    model.load_weights([StateDict(tensors)])
 
     expected_qkv_bias = torch.cat(
         (
@@ -414,7 +411,7 @@ def test_model_load_passes_the_complete_parallel_context() -> None:
         "lm_head.weight": torch.zeros(8, 8),
     }
 
-    model.load_weights([_StateDict(tensors)])
+    model.load_weights([StateDict(tensors)])
 
     context = layer_load.call_args.args[1]
     assert context == ParallelLoadContext(
@@ -560,7 +557,7 @@ def test_full_attention_load_replicates_kv_heads_by_rank(
     }
     context = ParallelLoadContext(tp_rank=tp_rank, tp_size=tp_size)
 
-    layer.load_weights(ScopedWeightLoader([_StateDict(tensors)]), context)
+    layer.load_weights(ScopedWeightLoader([StateDict(tensors)]), context)
 
     expected = torch.cat(
         (

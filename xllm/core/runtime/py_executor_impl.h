@@ -27,7 +27,6 @@ limitations under the License.
 #include "common/macros.h"
 #include "core/kv_cache/layout/kv_shard_layout.h"
 #include "core/kv_cache/storage/kv_cache.h"
-#include "executor_impl_factory.h"
 #include "framework/model/causal_lm.h"
 #include "framework/model/model_params.h"
 #include "runtime/executor_impl.h"
@@ -35,6 +34,9 @@ limitations under the License.
 
 namespace xllm {
 
+class Executor;
+class SamplingParameters;
+class SampleOutput;
 class PyCausalLM;
 class EncoderCache;
 
@@ -49,16 +51,24 @@ class __attribute__((visibility("hidden"))) PyExecutorImpl final
   ~PyExecutorImpl() override;
   void clear_multimodal_cache() override;
 
+  void bind_kv_caches(const std::vector<KVCache>& caches) override;
+
+  void write_context_kv(const ModelParams& params,
+                        const torch::Tensor& hidden,
+                        const torch::Tensor& positions,
+                        const torch::Tensor& accepted);
+
+  std::vector<torch::Tensor> sample(const torch::Tensor& hidden,
+                                    const SamplingParameters& params,
+                                    const torch::Tensor& query);
+  SampleOutput sample(const torch::Tensor& hidden,
+                      const SamplingParameters& params,
+                      const std::vector<torch::Tensor>& proposal = {});
+
   ModelOutput run(const torch::Tensor& tokens,
                   const torch::Tensor& positions,
                   std::vector<KVCache>& kv_caches,
                   ModelParams& params) override;
-
-  void write_context_kv(const torch::Tensor& target_hidden,
-                        const torch::Tensor& positions,
-                        const torch::Tensor& slots,
-                        const std::vector<KVCache>& kv_caches,
-                        const ModelParams& params) override;
 
   void prepare_graph_input(const torch::Tensor& tokens,
                            const torch::Tensor& positions,
@@ -66,8 +76,14 @@ class __attribute__((visibility("hidden"))) PyExecutorImpl final
                            ModelParams& params) override;
 
  private:
-  // Caller holds the GIL.
-  void bind_kv_caches(const std::vector<KVCache>& kv_caches);
+  friend class PySpeculativeDecodeRunner;
+
+  static pybind11::dict sampling_batch(const SamplingParameters& params);
+  static SampleOutput unpack_sample(const pybind11::tuple& result);
+  static PyExecutorImpl& from(Executor& executor);
+  void set_parallel_kwargs(pybind11::kwargs& kwargs,
+                           const ModelParams& params) const;
+
   // Builds this step's attention metadata, or takes the one the params carry.
   std::shared_ptr<layer::AttentionMetadata> resolve_attn_metadata(
       const ModelParams& params);
@@ -80,6 +96,7 @@ class __attribute__((visibility("hidden"))) PyExecutorImpl final
   bool enable_mla_ = false;
   bool layerwise_split_;
   bool context_parallel_;
+  const int32_t query_width_;
   std::optional<KVShardLayout> kv_shard_layout_;
 
   pybind11::object py_executor_;
@@ -90,9 +107,6 @@ class __attribute__((visibility("hidden"))) PyExecutorImpl final
   int64_t prepared_batch_id_ = -1;
   bool supports_layerwise_kv_load_ = false;
   std::unique_ptr<EncoderCache> encoder_cache_;
-  bool kv_bound_ = false;
 };
-
-REGISTER_EXECUTOR("python", PyExecutorImpl);
 
 }  // namespace xllm

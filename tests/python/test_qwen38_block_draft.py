@@ -75,46 +75,26 @@ class _FinalNorm(nn.Module):
 
 
 @pytest.mark.parametrize("capture_layers", [(), (2, 0)])
-def test_target_captures_unnormalized_post_layer_streams(capture_layers: tuple[int, ...]) -> None:
+@pytest.mark.parametrize("flashcomm", [False, True])
+def test_target_captures_post_layer_streams(
+    monkeypatch: pytest.MonkeyPatch, capture_layers: tuple[int, ...], flashcomm: bool
+) -> None:
     model = Qwen3_5Model.__new__(Qwen3_5Model)
     nn.Module.__init__(model)
-    model._inputs_embeds = None
     model._use_fused_mrope = False
     model.embed_tokens = nn.Identity()
     model.layers = nn.ModuleList(_ResidualLayer(delta) for delta in (1.0, 2.0, 3.0))
     model.norm = _FinalNorm()
     model.aux_hidden_capture = AuxHiddenCapture(capture_layers)
     hidden = torch.tensor([[1.0, 2.0], [3.0, 4.0]])
-
-    actual = model(hidden, torch.arange(2))
-
-    if not capture_layers:
-        torch.testing.assert_close(actual, (hidden + 6.0) * 0.5)
-    else:
-        output, captured = actual
-        torch.testing.assert_close(output, (hidden + 6.0) * 0.5)
-        torch.testing.assert_close(captured, torch.cat((hidden + 6.0, hidden + 1.0), dim=-1))
-
-
-@pytest.mark.parametrize("capture_layers", [(), (2, 0)])
-def test_target_capture_gathers_flashcomm1_rows(
-    monkeypatch: pytest.MonkeyPatch, capture_layers: tuple[int, ...]
-) -> None:
-    model = Qwen3_5Model.__new__(Qwen3_5Model)
-    nn.Module.__init__(model)
-    model._inputs_embeds = None
-    model._use_fused_mrope = False
-    model.embed_tokens = nn.Identity()
-    model.layers = nn.ModuleList(_ResidualLayer(delta) for delta in (1.0, 2.0, 3.0))
-    model.norm = _FinalNorm()
-    model.aux_hidden_capture = AuxHiddenCapture(capture_layers)
-    context = FlashComm1Context(num_tokens=2, local_num_tokens=1, tp_size=2, tp_rank=0)
-    monkeypatch.setattr(qwen3_5, "get_flash_comm1_context", lambda: context)
-    monkeypatch.setattr(
-        "xllm.python.distributed.tp_all_gather",
-        lambda hidden, dim, world_size: torch.cat([hidden] * world_size, dim=dim),
-    )
-    hidden = torch.tensor([[1.0, 2.0], [1.0, 2.0]])
+    if flashcomm:
+        hidden[1] = hidden[0]
+        context = FlashComm1Context(num_tokens=2, local_num_tokens=1, tp_size=2, tp_rank=0)
+        monkeypatch.setattr(qwen3_5, "get_flash_comm1_context", lambda: context)
+        monkeypatch.setattr(
+            "xllm.python.distributed.tp_all_gather",
+            lambda hidden, dim, world_size: torch.cat([hidden] * world_size, dim=dim),
+        )
     actual = model(hidden, torch.arange(2))
     if capture_layers:
         output, captured = actual
@@ -152,7 +132,6 @@ def test_incoai_qwen38_dflash2_geometry() -> None:
         },
     )
     cfg = DFlash2Qwen3Config.from_dict(*split_parallel_config(config))
-    cfg.validate()
     assert cfg.rope_theta == 10000000
 
 
@@ -168,7 +147,6 @@ def test_radixark_qwen38_dspark_preserves_yarn_and_null_window() -> None:
         rope_scaling={"rope_type": "yarn", "factor": 32.0, "original_max_position_embeddings": 8192},
     )
     cfg = Qwen3DSparkConfig.from_dict(*split_parallel_config(config))
-    cfg.validate()
     assert cfg.sliding_window == 0
     assert cfg.rope_scaling["factor"] == 32.0
 

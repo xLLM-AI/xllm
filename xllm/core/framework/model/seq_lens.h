@@ -43,6 +43,10 @@ inline int32_t max_len(const Slice<int32_t>& lens) {
   return lens.empty() ? 0 : *std::max_element(lens.begin(), lens.end());
 }
 
+inline int32_t graph_query_width(const std::vector<int32_t>& offsets) {
+  return offsets.size() > 1 ? std::max(offsets[1] - offsets[0], /*b=*/1) : 1;
+}
+
 template <typename T>
 auto q_seq_lens_view(const std::vector<T>& offsets) {
 #if defined(USE_MUSA)
@@ -50,9 +54,9 @@ auto q_seq_lens_view(const std::vector<T>& offsets) {
          boost::adaptors::transformed(
              [&offsets](size_t i) { return offsets[i] - offsets[i - 1]; });
 #else
-  return std::views::iota(size_t{0}, offsets.size() - 1) |
+  return std::views::iota(size_t{1}, std::max(size_t{1}, offsets.size())) |
          std::views::transform(
-             [&offsets](size_t i) { return offsets[i + 1] - offsets[i]; });
+             [&offsets](size_t i) { return offsets[i] - offsets[i - 1]; });
 #endif
 }
 
@@ -60,6 +64,12 @@ template <typename T>
 T max_query_len(const std::vector<T>& q_cu_seq_lens) {
   const auto lengths = q_seq_lens_view(q_cu_seq_lens);
   return lengths.empty() ? 0 : std::ranges::max(lengths);
+}
+
+template <typename T>
+bool has_multi_token_query(const std::vector<T>& offsets) {
+  return std::ranges::any_of(q_seq_lens_view(offsets),
+                             [](T length) { return length > 1; });
 }
 
 template <typename T>

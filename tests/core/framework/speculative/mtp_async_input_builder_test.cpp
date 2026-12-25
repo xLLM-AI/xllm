@@ -63,7 +63,8 @@ TEST_F(MtpAsyncInputBuilderTest, PybindViewOwnsGlobalDpKvMaxSequenceLengths) {
     ModelParams params;
     params.parallel.dp_global_token_nums = {0, 1};
     params.parallel.dp_global_kv_max_seq_lens = expected;
-    py_metadata = py::cast(PyAttentionMetadataView(metadata, params));
+    py_metadata =
+        py::cast(PyAttentionMetadataView(metadata, params, /*dummy_tokens=*/1));
     EXPECT_EQ(py_metadata.attr(/*key=*/"raw_dp_execution_token_counts")
                   .cast<std::vector<int32_t>>(),
               params.parallel.dp_global_token_nums);
@@ -87,17 +88,16 @@ TEST_F(MtpAsyncInputBuilderTest,
   params.embedding.linear_state_indices = torch::tensor({3, 7}, torch::kInt);
   params.embedding.linear_state_read_ids = {2, 6};
   metadata->has_initial_states = torch::ones({2}, torch::kBool);
-  params.meta.num_speculative_tokens = 2;
   params.parallel.dp_global_token_nums = {2, 0};
 
-  py::object py_metadata = py::cast(PyAttentionMetadataView(metadata, params));
+  py::object py_metadata =
+      py::cast(PyAttentionMetadataView(metadata, params, /*dummy_tokens=*/3));
   EXPECT_TRUE(torch::equal(
       py_metadata.attr("linear_state_indices").cast<torch::Tensor>(),
       torch::tensor({3, 7}, torch::kInt)));
   EXPECT_TRUE(torch::equal(
       py_metadata.attr("linear_state_read_indices").cast<torch::Tensor>(),
       torch::tensor({2, 6}, torch::kInt)));
-  // An idle rank executes a full verification block without committing tokens.
   EXPECT_EQ(py_metadata.attr("raw_dp_execution_token_counts")
                 .cast<std::vector<int32_t>>(),
             (std::vector<int32_t>{2, 0}));
@@ -120,7 +120,8 @@ TEST_F(MtpAsyncInputBuilderTest, PybindViewsPreserveGraphMetadataStorage) {
   sparse->block_table = table;
   sparse->kv_seq_lens = lengths;
   sparse->slot_mapping = slots;
-  py::object sparse_view = py::cast(PyAttentionMetadataView(sparse, params));
+  py::object sparse_view =
+      py::cast(PyAttentionMetadataView(sparse, params, /*dummy_tokens=*/1));
   const torch::Tensor view_table =
       sparse_view.attr("block_table").cast<torch::Tensor>();
   const torch::Tensor view_lengths =

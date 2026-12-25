@@ -17,8 +17,6 @@ limitations under the License.
 
 #include <glog/logging.h>
 
-#include <algorithm>
-
 namespace xllm {
 
 KVShardLayout::KVShardLayout(int32_t physical_block_size,
@@ -31,41 +29,6 @@ KVShardLayout::KVShardLayout(int32_t physical_block_size,
   CHECK_GT(dcp_size_, 0) << "dcp_size must be positive";
   CHECK_GE(dcp_rank_, 0) << "dcp_rank must be non-negative";
   CHECK_LT(dcp_rank_, dcp_size_) << "dcp_rank must be smaller than dcp_size";
-}
-
-int32_t KVShardLayout::owner_of(int64_t global_slot) const {
-  CHECK_GE(global_slot, 0) << "global_slot must be non-negative";
-  const int64_t logical_offset = global_slot % logical_block_size();
-  return static_cast<int32_t>(logical_offset / physical_block_size_);
-}
-
-bool KVShardLayout::owns(int64_t global_slot) const {
-  return global_slot >= 0 && owner_of(global_slot) == dcp_rank_;
-}
-
-int64_t KVShardLayout::localize(int64_t global_slot) const {
-  if (!owns(global_slot)) {
-    return kInvalidSlot;
-  }
-  const int64_t logical_block_id = global_slot / logical_block_size();
-  const int64_t local_offset = global_slot % physical_block_size_;
-  return logical_block_id * physical_block_size_ + local_offset;
-}
-
-int64_t KVShardLayout::globalize(int64_t local_slot) const {
-  CHECK_GE(local_slot, 0) << "local_slot must be non-negative";
-  const int64_t local_block_id = local_slot / physical_block_size_;
-  const int64_t local_offset = local_slot % physical_block_size_;
-  return (local_block_id * dcp_size_ + dcp_rank_) * physical_block_size_ +
-         local_offset;
-}
-
-int64_t KVShardLayout::local_token_count(int64_t global_token_count) const {
-  return global_token_count / logical_block_size() * physical_block_size_ +
-         std::clamp(
-             global_token_count % logical_block_size() - first_token_index(),
-             int64_t{0},
-             static_cast<int64_t>(physical_block_size_));
 }
 
 }  // namespace xllm

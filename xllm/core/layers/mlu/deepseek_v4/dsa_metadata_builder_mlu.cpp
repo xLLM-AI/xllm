@@ -563,7 +563,6 @@ void DSAMetadataBuilderMlu::build_seq_lengths(
   dsa_metadata.q_seq_lens = q_lens;
   dsa_metadata.kv_seq_lens = kv_lens;
   dsa_metadata.index_c4_seq_lens = index_c4_lens;
-  dsa_metadata.seq_lens = kv_lens;
 
   util::fill_query_start_loc(
       dsa_metadata.query_start_offsets,

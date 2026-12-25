@@ -24,6 +24,7 @@ limitations under the License.
 #include <type_traits>
 
 #include "core/framework/model/model_output.h"
+#include "core/framework/model/seq_lens.h"
 #include "core/layers/qwen3_moe_decoder_layer.h"
 #include "models/llm/llm_model_base.h"
 #endif
@@ -130,7 +131,7 @@ class Qwen3MoeModelImpl : public LlmModelImplBase<layer::Qwen3MoeDecoderLayer> {
     auto& attn_metadata = *(modified_input_params.attn_metadata);
     if (positions.dim() == 2 && !mrope_section_.empty() &&
         (attn_metadata.is_prefill() || attn_metadata.is_chunked_prefill() ||
-         util::max_query_len(attn_metadata.q_cu_seq_lens_host_) > 1)) {
+         util::has_multi_token_query(attn_metadata.q_cu_seq_lens_host_))) {
       std::tie(attn_metadata.mrope_cos, attn_metadata.mrope_sin) =
           apply_mrope(positions);
     }
