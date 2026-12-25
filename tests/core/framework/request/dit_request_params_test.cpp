@@ -80,6 +80,17 @@ TEST(DiTRequestParamsTest, RejectsNegativeImageCountBeforeBatching) {
   EXPECT_TRUE(VerifyFailsWithInvalidArgument(params));
 }
 
+TEST(DiTRequestParamsTest, RejectsNonpositiveVideoCountsBeforeBatching) {
+  proto::VideoGenerationRequest request = MakeVideoRequest();
+  for (const int32_t count : {0, -1, std::numeric_limits<int32_t>::min()}) {
+    SCOPED_TRACE(count);
+    request.mutable_parameters()->set_num_videos_per_prompt(count);
+    const DiTRequestParams params(
+        request, /*x_rid=*/"rid", /*x_rtime=*/"rtime");
+    EXPECT_TRUE(VerifyFailsWithInvalidArgument(params));
+  }
+}
+
 TEST(DiTRequestParamsTest, LegacyImagesMapToOrderedUnknownSources) {
   proto::ImageGenerationRequest request = MakeImageRequest();
   request.mutable_input()->add_images(kTinyPngBase64);
@@ -495,6 +506,7 @@ TEST(DiTRequestParamsVerifyTest, MiniMaxH3ValidVideoRequestPasses) {
   request.mutable_parameters()->set_size("1280*720");
   DiTRequestParams params(request, "rid", "rtime");
 
+  EXPECT_EQ(params.generation_params.num_videos_per_prompt, 1u);
   EXPECT_TRUE(params.verify_params(
       [](DiTRequestOutput /*unused*/) -> bool { return true; }));
 }
@@ -569,6 +581,7 @@ TEST(DiTRequestParamsVerifyTest, NonMiniMaxVideoRequestSkipsH3Validation) {
   DiTRequestParams params(request, "rid", "rtime");
 
   // WanI2V does not opt into the MiniMax-H3 boundary rules.
+  EXPECT_EQ(params.generation_params.num_videos_per_prompt, 2u);
   EXPECT_TRUE(params.verify_params(
       [](DiTRequestOutput /*unused*/) -> bool { return true; }));
 }
