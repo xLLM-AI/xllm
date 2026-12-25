@@ -203,6 +203,9 @@ StoppingChecker make_pd_stopping_checker(const proto::DisaggRequest& req) {
   stop_sequences.reserve(req.stop_sequences_size());
   stop_strings.reserve(req.stop_sequences_size());
   for (const auto& stop_sequence : req.stop_sequences()) {
+    if (stop_sequence.seq_tokens().empty()) {
+      continue;
+    }
     stop_sequences.emplace_back(stop_sequence.seq_tokens().begin(),
                                 stop_sequence.seq_tokens().end());
     stop_strings.emplace_back(stop_sequence.stop_string());

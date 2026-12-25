@@ -208,7 +208,7 @@ std::optional<StoppingChecker> LLMRequestFactory::build_stopping_checker(
     stop_sequences.reserve(stops.size());
     for (const auto& s : stops) {
       std::vector<int32_t> tmp_tokens;
-      if (!tokenizer_->encode(s, &tmp_tokens)) {
+      if (!tokenizer_->encode(s, &tmp_tokens) || tmp_tokens.empty()) {
         CALLBACK_WITH_ERROR(StatusCode::INVALID_ARGUMENT,
                             "Failed to encode stop sequence",
                             sp.service_request_id,
