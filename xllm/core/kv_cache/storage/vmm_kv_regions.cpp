@@ -206,12 +206,6 @@ void VmmKVRegions::append_pages(const TensorRegions& storage,
                                 size_t begin,
                                 size_t end,
                                 std::vector<PageTarget>& targets) const {
-  // Most growth touches at most one new page per owner. Delay allocation
-  // until the first transition so a shared-page hit needs no target buffer.
-  if (targets.empty()) {
-    targets.reserve(keys_.owners + values_.owners + indices_.owners +
-                    index_scales_.owners);
-  }
   for (const auto& layer : storage.layers) {
     if (!layer) {
       continue;
@@ -223,11 +217,13 @@ void VmmKVRegions::append_pages(const TensorRegions& storage,
   }
 }
 
-bool VmmKVRegions::update_blocks(std::vector<int32_t> block_ids,
-                                 Operation operation) {
+bool VmmKVRegions::prepare_blocks(BlockChanges& changes,
+                                  Operation operation,
+                                  bool require_change) {
   if (mapping_unit_ == MappingUnit::PAGE || keys_.owners == 0) {
     return false;
   }
+  auto& block_ids = changes.block_ids;
   if (block_ids.empty()) {
     return true;
   }
@@ -239,75 +235,74 @@ bool VmmKVRegions::update_blocks(std::vector<int32_t> block_ids,
   const bool mapping = operation == Operation::MAP;
   block_ids.erase(std::unique(block_ids.begin(), block_ids.end()),
                   block_ids.end());
-  std::erase_if(block_ids, [&](int32_t block) {
+  const size_t skipped = std::erase_if(block_ids, [&](int32_t block) {
     return mapped_blocks_.contains(block) == mapping;
   });
+  if (require_change && skipped != 0) {
+    return false;
+  }
   if (block_ids.empty()) {
     return true;
   }
 
-  std::vector<PageChange> changes;
-  changes.reserve(block_ids.size());
-  std::vector<PageTarget> targets;
-  for (auto* storage : {&keys_, &values_, &indices_, &index_scales_}) {
+  const auto tensors = {&keys_, &values_, &indices_, &index_scales_};
+  changes.pages.reserve(block_ids.size());
+  changes.ranges.reserve(tensors.size());
+  for (auto* storage : tensors) {
     if (storage->owners != 0) {
-      collect_block_pages(*storage, block_ids, operation, changes, targets);
+      collect_block_pages(*storage, changes, operation);
     }
   }
+  return true;
+}
 
-  // The device batch rolls back on shortage. Publish no block or page
-  // references until every missing page has been mapped.
-  if (mapping) {
-    if (!targets.empty() && !MappedVirtualMemoryRegion::map_pages(targets)) {
-      return false;
-    }
+void VmmKVRegions::commit_blocks(const BlockChanges& changes,
+                                 Operation operation) {
+  const auto& block_ids = changes.block_ids;
+  if (block_ids.empty()) {
+    return;
+  }
+  if (operation == Operation::MAP) {
     mapping_unit_ = MappingUnit::BLOCK;
     mapped_blocks_.insert(block_ids.begin(), block_ids.end());
   } else {
-    for (const auto& [region, offset] : targets) {
-      CHECK(region->unmap(offset));
-    }
     for (int32_t block : block_ids) {
       mapped_blocks_.erase(block);
     }
   }
-  for (const auto& [storage, page, references] : changes) {
+  for (const auto& [storage, page, references] : changes.pages) {
     if (references == 0) {
       storage->page_refs.erase(page);
     } else {
       storage->page_refs.insert_or_assign(page, references);
     }
   }
-  return true;
 }
 
 void VmmKVRegions::collect_block_pages(TensorRegions& storage,
-                                       const std::vector<int32_t>& block_ids,
-                                       Operation operation,
-                                       std::vector<PageChange>& changes,
-                                       std::vector<PageTarget>& targets) const {
+                                       BlockChanges& changes,
+                                       Operation operation) const {
   // Sorted block IDs produce ordered byte intervals. Only the last page of
   // one interval can also be covered by a later block.
-  const size_t first_change = changes.size();
+  auto& pages = changes.pages;
+  const size_t first_change = pages.size();
   const size_t bytes = storage.block_bytes;
-  for (size_t block : block_ids) {
+  for (size_t block : changes.block_ids) {
     const size_t begin = block * bytes / page_size_;
     const size_t end = ((block + 1) * bytes - 1) / page_size_ + 1;
     for (size_t page = begin; page < end; ++page) {
-      if (changes.size() > first_change && changes.back().page == page) {
-        ++changes.back().references;
+      if (pages.size() > first_change && pages.back().page == page) {
+        ++pages.back().references;
       } else {
-        changes.push_back({&storage, page, 1});
+        pages.emplace_back(&storage, page, /*references=*/1);
       }
     }
   }
 
-  // Only transitions to or from zero need device work. Expand adjacent
-  // pages together across the owner layers.
-  size_t begin = 0;
-  size_t end = 0;
-  for (size_t i = first_change; i < changes.size(); ++i) {
-    auto& change = changes[i];
+  // Only transitions to or from zero need device work.
+  auto& ranges = changes.ranges;
+  for (size_t i = first_change; i < pages.size(); ++i) {
+    auto& change = pages[i];
     const auto it = storage.page_refs.find(change.page);
     const size_t current = it == storage.page_refs.end() ? 0 : it->second;
     change.references = operation == Operation::MAP
@@ -316,16 +311,12 @@ void VmmKVRegions::collect_block_pages(TensorRegions& storage,
     if (current != 0 && change.references != 0) {
       continue;
     }
-    if (change.page != end) {
-      if (begin != end) {
-        append_pages(storage, begin, end, targets);
-      }
-      begin = change.page;
+    if (!ranges.empty() && ranges.back().storage == &storage &&
+        ranges.back().end == change.page) {
+      ++ranges.back().end;
+    } else {
+      ranges.emplace_back(&storage, change.page, change.page + 1);
     }
-    end = change.page + 1;
-  }
-  if (begin != end) {
-    append_pages(storage, begin, end, targets);
   }
 }
 

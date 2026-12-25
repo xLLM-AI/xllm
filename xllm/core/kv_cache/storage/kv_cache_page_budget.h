@@ -19,6 +19,8 @@ limitations under the License.
 #include <cstdint>
 #include <string>
 
+#include "core/kv_cache/storage/kv_cache_mapping_plan.h"
+
 namespace xllm {
 
 // Reserves physical KV page capacity shared with weights and other models.
@@ -28,6 +30,14 @@ namespace xllm {
 class KVCachePageBudget {
  public:
   virtual ~KVCachePageBudget() = default;
+
+  // Reserve the whole KV plan before mapping the first group. Weight pages
+  // are added separately by the residency coordinator only on resume.
+  virtual bool try_reserve_kv_mapping_budget(
+      const std::string& model_id,
+      const KVCacheMappingPlan& plan) = 0;
+  virtual void release_kv_mapping_budget(const std::string& model_id,
+                                         const KVCacheMappingPlan& plan) = 0;
 
   virtual bool try_reserve_pages(const std::string& model_id,
                                  int32_t dp_rank,

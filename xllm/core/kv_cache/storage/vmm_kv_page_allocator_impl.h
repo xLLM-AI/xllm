@@ -26,6 +26,7 @@ limitations under the License.
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "core/kv_cache/storage/kv_cache_page_budget.h"
@@ -33,14 +34,6 @@ limitations under the License.
 #include "core/kv_cache/storage/vmm_kv_page_allocator.h"
 
 namespace xllm {
-
-// A stable snapshot of the virtual pages retained across a model transition.
-// The residency coordinator reserves/releases the combined KV and weight
-// capacity before invoking the mapping helpers below.
-struct KVCacheMappingPlan {
-  size_t physical_pages_per_virtual_page = 0;
-  std::vector<std::vector<int64_t>> dp_group_page_ids;
-};
 
 // Owns KV page queues and preallocation policy. Physical page capacity and
 // mapping execution are separate, borrowed capabilities. Both must outlive the
@@ -85,9 +78,16 @@ class VmmKVPageAllocatorImpl final : public VmmKVPageAllocator {
       const std::vector<int64_t>& virtual_page_ids) override;
   void trim_kv_cache(const std::string& model_id, int32_t dp_rank) override;
 
+  // The outer vector is indexed by DP rank. Existing blocks are retained
+  // without a second charge. Only a confirmed release makes IDs reusable.
+  bool reserve_blocks(const std::string& model_id,
+                      std::vector<VmmKVBlocks> dp_blocks);
+  bool release_blocks(const std::string& model_id,
+                      std::vector<VmmKVBlocks> dp_blocks);
+
   // begin_* freezes allocation, recycling and preallocation until finish_*.
   // Suspend also drains every reserved or executing mapping batch before
-  // returning its snapshot. A null plan means no transition is required.
+  // returning its snapshot. A null plan means no transition was started.
   std::optional<KVCacheMappingPlan> begin_suspend(const std::string& model_id);
   void finish_suspend(const std::string& model_id);
   std::optional<KVCacheMappingPlan> begin_resume(const std::string& model_id);
@@ -135,7 +135,35 @@ class VmmKVPageAllocatorImpl final : public VmmKVPageAllocator {
     void recycle_free_virt_pages(const std::vector<int64_t>& virtual_page_ids);
   };
 
-  enum class ModelTransition : uint8_t { IDLE, SUSPENDING, RESUMING };
+  enum class ModelTransition : uint8_t {
+    IDLE,
+    SUSPENDING,
+    RESUMING,
+    UPDATING_BLOCKS
+  };
+
+  enum class BlockOperation { RESERVE, RELEASE };
+
+  // Logical ownership and worker charges are committed together. The registry
+  // owns the tensor page references, so only the live IDs are duplicated here.
+  class BlockMappings final {
+   public:
+    bool empty() const { return partitions_.empty(); }
+    VmmKVBlockMapping snapshot() const;
+    void set_page_counts(std::vector<size_t> counts) {
+      pages_per_worker_ = std::move(counts);
+    }
+    void filter(VmmKVBlocks& blocks, BlockOperation operation) const;
+    void apply(const VmmKVBlockMapping& change, BlockOperation operation);
+
+   private:
+    struct PartitionBlocks {
+      VmmKVPartition partition;
+      std::unordered_set<int32_t> ids;
+    };
+    std::vector<PartitionBlocks> partitions_;
+    std::vector<size_t> pages_per_worker_;
+  };
 
   enum class MappingSource : uint8_t {
     ALLOCATION,
@@ -157,6 +185,7 @@ class VmmKVPageAllocatorImpl final : public VmmKVPageAllocator {
     size_t transition_waiters = 0;
     size_t pending_map_ops = 0;
     std::vector<DpGroupPages> dp_group_pages;
+    std::vector<BlockMappings> dp_group_blocks;
   };
 
   struct PreallocationBatch {
@@ -170,6 +199,16 @@ class VmmKVPageAllocatorImpl final : public VmmKVPageAllocator {
   void wait_for_model_transition(ModelState& state,
                                  std::unique_lock<std::mutex>& lock);
   KVCacheMappingPlan snapshot_pages(const ModelState& state) const;
+  bool update_blocks(const std::string& model_id,
+                     std::vector<VmmKVBlocks> dp_blocks,
+                     BlockOperation operation);
+  bool count_missing_pages(const std::string& model_id,
+                           KVCacheMappingPlan& plan);
+  bool reserve_and_map_blocks(const std::string& model_id,
+                              KVCacheMappingPlan& plan);
+  void unmap_block_groups(const std::string& model_id,
+                          const KVCacheMappingPlan& plan,
+                          size_t count);
   void validate_dp_rank(int32_t dp_rank) const;
   bool map_virtual_pages(const std::string& model_id,
                          int32_t dp_rank,

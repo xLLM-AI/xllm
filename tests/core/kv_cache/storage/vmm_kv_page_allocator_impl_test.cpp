@@ -70,6 +70,56 @@ class FakeKVCachePageResources final : public KVCachePageBudget,
   FakeKVCachePageResources(size_t total_pages, int32_t dp_size)
       : total_pages_(total_pages), free_pages_(dp_size, total_pages) {}
 
+  bool try_reserve_kv_mapping_budget(const std::string&,
+                                     const KVCacheMappingPlan& plan) override {
+    std::lock_guard<std::mutex> lock(mtx_);
+    for (size_t rank = 0; rank < plan.dp_group_blocks.size(); ++rank) {
+      const auto& demand = plan.dp_group_blocks[rank].pages_per_worker;
+      if (!demand.empty() && free_pages_[rank] < demand.front()) {
+        return false;
+      }
+    }
+    for (size_t rank = 0; rank < plan.dp_group_blocks.size(); ++rank) {
+      const auto& demand = plan.dp_group_blocks[rank].pages_per_worker;
+      if (!demand.empty()) {
+        free_pages_[rank] -= demand.front();
+      }
+    }
+    return true;
+  }
+
+  void release_kv_mapping_budget(const std::string& model_id,
+                                 const KVCacheMappingPlan& plan) override {
+    for (size_t rank = 0; rank < plan.dp_group_blocks.size(); ++rank) {
+      const auto& demand = plan.dp_group_blocks[rank].pages_per_worker;
+      if (!demand.empty()) {
+        release_pages(model_id, rank, demand.front());
+      }
+    }
+  }
+
+  std::optional<std::vector<size_t>> count_missing_pages(
+      const std::string&,
+      int32_t,
+      const VmmKVBlocks&) override {
+    return std::vector<size_t>{3};
+  }
+
+  bool map_blocks(const std::string& model_id,
+                  int32_t dp_rank,
+                  const VmmKVBlockMapping&) override {
+    return map_pages(model_id, dp_rank, {});
+  }
+
+  std::optional<std::vector<size_t>> unmap_blocks(const std::string& model_id,
+                                                  int32_t dp_rank,
+                                                  const VmmKVBlocks&) override {
+    if (!unmap_pages(model_id, dp_rank, {})) {
+      return std::nullopt;
+    }
+    return std::vector<size_t>{3};
+  }
+
   bool try_reserve_pages(const std::string& /*model_id*/,
                          int32_t dp_rank,
                          size_t physical_pages) override {
@@ -243,6 +293,63 @@ bool wait_until_unavailable(const VmmKVPageAllocatorImpl& allocator,
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
   }
   return false;
+}
+
+TEST(VmmKVPageAllocatorImplTest,
+     SuspendDrainsFailedPartitionGrowthBeforeTakingSnapshot) {
+  FakeKVCachePageResources backend(/*total_pages=*/8, /*dp_size=*/3);
+  VmmKVPageAllocatorImpl allocator(backend, backend);
+  allocator.init(/*total_pages=*/8,
+                 /*page_size=*/64,
+                 /*dp_size=*/3,
+                 /*enable_prealloc=*/false);
+  ASSERT_TRUE(allocator.register_model("model", /*num_layers=*/1));
+  const VmmKVBlocks existing{{{}, {0}}};
+  ASSERT_TRUE(allocator.reserve_blocks("model", {existing}));
+  backend.fail_map_call(/*call=*/4);
+  backend.block_maps();
+  auto growth = std::async(std::launch::async, [&] {
+    const VmmKVBlocks blocks{{{}, {0, 1}}, {{CacheNamespace::MAIN, 1}, {2}}};
+    return allocator.reserve_blocks("model", {blocks, blocks, blocks});
+  });
+  EXPECT_TRUE(backend.wait_until_map_started());
+  EXPECT_EQ(backend.available_pages("model", /*dp_rank=*/0), 2u);
+  EXPECT_EQ(backend.available_pages("model", /*dp_rank=*/2), 5u);
+  auto suspend = std::async(std::launch::async,
+                            [&] { return allocator.begin_suspend("model"); });
+  backend.release_maps();
+  EXPECT_FALSE(growth.get());
+  const auto plan = suspend.get();
+  ASSERT_TRUE(plan);
+  EXPECT_EQ(backend.unmap_dp_ranks(), std::vector<int32_t>({1, 0}));
+  EXPECT_EQ(backend.available_pages("model", /*dp_rank=*/0), 5u);
+  EXPECT_EQ(backend.available_pages("model", /*dp_rank=*/1), 8u);
+  EXPECT_EQ(backend.available_pages("model", /*dp_rank=*/2), 8u);
+  ASSERT_EQ(plan->dp_group_blocks.size(), 3u);
+  EXPECT_EQ(plan->dp_group_blocks[0].blocks, existing);
+  EXPECT_TRUE(plan->dp_group_blocks[1].blocks.empty());
+  EXPECT_TRUE(plan->dp_group_blocks[2].blocks.empty());
+  allocator.unmap_pages("model", *plan);
+  backend.release_kv_mapping_budget("model", *plan);
+  allocator.finish_suspend("model");
+  EXPECT_EQ(backend.available_pages("model", /*dp_rank=*/0), 8u);
+}
+
+TEST(VmmKVPageAllocatorImplDeathTest,
+     UnconfirmedBlockRollbackCannotReleaseBudget) {
+  FakeKVCachePageResources backend(/*total_pages=*/8, /*dp_size=*/2);
+  VmmKVPageAllocatorImpl allocator(backend, backend);
+  allocator.init(/*total_pages=*/8,
+                 /*page_size=*/64,
+                 /*dp_size=*/2,
+                 /*enable_prealloc=*/false);
+  ASSERT_TRUE(allocator.register_model("model", /*num_layers=*/1));
+  const VmmKVBlocks blocks{{{}, {1}}};
+  backend.fail_map_call(/*call=*/2);
+  backend.fail_unmap_call(/*call=*/1);
+  backend.forbid_budget_release();
+  EXPECT_DEATH(allocator.reserve_blocks("model", {blocks, blocks}),
+               "mapping state is uncertain");
 }
 
 TEST(VmmKVPageAllocatorImplTest,
@@ -602,13 +709,12 @@ TEST(VmmKVPageAllocatorImplTest,
     ASSERT_TRUE(backend.try_reserve_pages("model", dp_rank, 4));
   }
 
-  // The first three maps allocated the original pages; fail the second
-  // resume group and require the first group to be unmapped again.
-  backend.fail_map_call(5);
+  // Fail the last group on resume after the original three allocations.
+  backend.fail_map_call(6);
   EXPECT_FALSE(allocator.map_pages("model", *resume_plan));
-  EXPECT_EQ(backend.map_dp_ranks(), std::vector<int32_t>({0, 1, 2, 0, 1}));
-  EXPECT_EQ(backend.unmap_dp_ranks(), std::vector<int32_t>({0, 1, 2, 0}));
-  EXPECT_EQ(backend.unmapped_offsets(), std::vector<int64_t>({0, 0, 0, 0}));
+  EXPECT_EQ(backend.map_dp_ranks(), std::vector<int32_t>({0, 1, 2, 0, 1, 2}));
+  EXPECT_EQ(backend.unmap_dp_ranks(), std::vector<int32_t>({0, 1, 2, 1, 0}));
+  EXPECT_EQ(backend.unmapped_offsets(), std::vector<int64_t>({0, 0, 0, 0, 0}));
   for (int32_t dp_rank = 0; dp_rank < 3; ++dp_rank) {
     EXPECT_EQ(backend.available_pages("model", dp_rank), 4);
     backend.release_pages("model", dp_rank, 4);

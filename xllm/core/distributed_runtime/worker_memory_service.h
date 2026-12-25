@@ -55,6 +55,19 @@ class WorkerMemoryService final : public proto::ModelMemoryDist {
                             proto::Status* response,
                             ::google::protobuf::Closure* done) override;
 
+  void CountMissingPages(::google::protobuf::RpcController* controller,
+                         const proto::KvBlocksRequest* request,
+                         proto::KvPageCount* response,
+                         ::google::protobuf::Closure* done) override;
+  void PrepareKvBlocks(::google::protobuf::RpcController* controller,
+                       const proto::PrepareKvBlocksRequest* request,
+                       proto::Status* response,
+                       ::google::protobuf::Closure* done) override;
+  void UnmapKvBlocks(::google::protobuf::RpcController* controller,
+                     const proto::KvBlocksRequest* request,
+                     proto::KvPageCount* response,
+                     ::google::protobuf::Closure* done) override;
+
   // KV tensor operations (partial mapping by offsets)
   void PrepareKvMapping(::google::protobuf::RpcController* controller,
                         const proto::PrepareKvMappingRequest* request,

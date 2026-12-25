@@ -16,8 +16,11 @@ limitations under the License.
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
+
+#include "core/kv_cache/storage/kv_cache_mapping_plan.h"
 
 namespace xllm {
 
@@ -27,6 +30,25 @@ namespace xllm {
 class KVCachePageMapper {
  public:
   virtual ~KVCachePageMapper() = default;
+
+  // Block transactions contain only newly acquired IDs. A zero page count
+  // still requires a mapping to acquire references to shared pages. Offset-only
+  // backends reject block requests before any capacity is reserved.
+  virtual std::optional<std::vector<size_t>>
+  count_missing_pages(const std::string&, int32_t, const VmmKVBlocks&) {
+    return std::nullopt;
+  }
+  virtual bool map_blocks(const std::string&,
+                          int32_t,
+                          const VmmKVBlockMapping&) {
+    return false;
+  }
+  // Report pages actually freed on each worker, including shared-page tails.
+  virtual std::optional<std::vector<size_t>> unmap_blocks(const std::string&,
+                                                          int32_t,
+                                                          const VmmKVBlocks&) {
+    return std::nullopt;
+  }
 
   // Success confirms every target is mapped. Failure confirms any new mappings
   // were rolled back on every participating worker before returning false.

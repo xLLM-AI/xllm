@@ -91,17 +91,31 @@ class VmmKVRegions final {
     size_t references;
   };
 
+  // Expand a range across its owner layers only after the budget is reserved.
+  struct PageRange {
+    const TensorRegions* storage;
+    size_t begin;
+    size_t end;
+  };
+
+  struct BlockChanges {
+    std::vector<int32_t> block_ids;
+    std::vector<PageChange> pages;
+    std::vector<PageRange> ranges;
+  };
+
+  bool prepare_blocks(BlockChanges& changes,
+                      Operation operation,
+                      bool require_change);
+  void commit_blocks(const BlockChanges& changes, Operation operation);
   void collect_block_pages(TensorRegions& storage,
-                           const std::vector<int32_t>& block_ids,
-                           Operation operation,
-                           std::vector<PageChange>& changes,
-                           std::vector<PageTarget>& targets) const;
+                           BlockChanges& changes,
+                           Operation operation) const;
   void append_pages(const TensorRegions& storage,
                     size_t begin,
                     size_t end,
                     std::vector<PageTarget>& targets) const;
   bool mapping_started() const { return mapping_unit_ != MappingUnit::NONE; }
-  bool update_blocks(std::vector<int32_t> block_ids, Operation operation);
   TensorRegions& tensor_regions(KVCacheTensorRole role);
 
   bool collect_page_targets(const std::vector<offset_t>& offsets,

@@ -232,8 +232,8 @@ bool MappedVirtualMemoryRegion::map_pages(
                    << " batch_index=" << i << " batch_size=" << missing.size();
       // No page ownership has been published to a region yet. Undo only this
       // batch's new aliases; preexisting mappings remain untouched.
-      for (size_t mapped = 0; mapped < i; ++mapped) {
-        auto [mapped_region, mapped_offset] = missing[mapped];
+      for (size_t mapped = i; mapped > 0; --mapped) {
+        auto [mapped_region, mapped_offset] = missing[mapped - 1];
         VirPtr mapped_address =
             add_vir_ptr_offset(mapped_region->vaddr_, mapped_offset);
         vmm::unmap(mapped_address,

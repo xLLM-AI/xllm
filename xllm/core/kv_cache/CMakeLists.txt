@@ -5,6 +5,7 @@ cc_library(
   NAME
     kv_cache_memory_interfaces
   HDRS
+    storage/kv_cache_mapping_plan.h
     storage/vmm_kv_page_allocator.h
     storage/kv_cache_page_budget.h
     storage/kv_cache_page_mapper.h

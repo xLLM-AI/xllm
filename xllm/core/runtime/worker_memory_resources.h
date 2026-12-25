@@ -26,10 +26,12 @@ limitations under the License.
 #include <string>
 #include <unordered_map>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "core/common/types.h"
 #include "core/framework/model_loader/weight/weight_virtual_memory_manager.h"
+#include "core/kv_cache/storage/kv_cache_mapping_plan.h"
 #include "core/kv_cache/storage/vmm_kv_registry.h"
 
 namespace xllm {
@@ -68,7 +70,15 @@ class WorkerMemoryResources final {
   void set_execution_memory_reserve(size_t bytes);
   size_t trim_idle_physical_pages(size_t keep_pages = 0);
 
+  std::optional<size_t> count_missing_pages(const std::string& model_id,
+                                            VmmKVBlocks blocks) const;
+  std::optional<size_t> unmap_kv_blocks(const std::string& model_id,
+                                        const VmmKVBlocks& blocks);
   // Prepare owns real mappings until the entire worker group commits.
+  bool prepare_kv_blocks(uint64_t transaction_id,
+                         const std::string& model_id,
+                         VmmKVBlocks blocks,
+                         size_t expected_pages);
   bool prepare_kv_mapping(uint64_t transaction_id,
                           const std::string& model_id,
                           const std::vector<offset_t>& offsets);
@@ -134,9 +144,13 @@ class WorkerMemoryResources final {
   struct KvMappingTransaction {
     uint64_t id = 0;
     std::string model_id;
-    std::vector<offset_t> offsets;
+    std::variant<std::vector<offset_t>, VmmKVBlocks> targets;
+    size_t expected_pages = 0;
     bool committed = false;
   };
+  bool prepare_kv_transaction(KvMappingTransaction transaction);
+  void retire_kv_mapping();
+
   struct WeightMappingTransaction {
     uint64_t id = 0;
     std::string model_id;
