@@ -526,8 +526,9 @@ DiTRequestParams::DiTRequestParams(const proto::VideoGenerationRequest& request,
     const auto& params = request.parameters();
     fill_generation_params(generation_params, params);
     if (params.has_num_videos_per_prompt()) {
+      const int32_t count = params.num_videos_per_prompt();
       generation_params.num_videos_per_prompt =
-          static_cast<uint32_t>(params.num_videos_per_prompt());
+          count > 0 ? static_cast<uint32_t>(count) : 0;
     }
     if (params.has_num_frames()) {
       generation_params.num_frames = params.num_frames();
