@@ -59,6 +59,7 @@ void KVCacheState::bind_partition(const CachePartitionId& id,
         }
       };
       rekey(composite_blocks_);
+      rekey(released_prefix_);
       rekey(block_sizes_);
       rekey(num_owned_shared_blocks_);
       rekey(num_cached_blocks_);
@@ -105,6 +106,10 @@ void KVCacheState::truncate_blocks(const CachePartitionId& id,
             it->second.end(),
             std::back_inserter(suffix));
   it->second.resize(logical_end);
+  if (auto prefix = released_prefix_.find(id);
+      prefix != released_prefix_.end()) {
+    prefix->second = std::min(prefix->second, logical_end);
+  }
   Block::release(std::move(suffix));
   num_owned_shared_blocks_[id] = std::min(shared_blocks_num(id), logical_end);
   const auto retention = retentions_.find(id);
@@ -123,10 +128,15 @@ void KVCacheState::release_blocks_before(const CachePartitionId& id,
   CHECK(it != composite_blocks_.end());
   CHECK_LE(logical_end, it->second.size());
   std::vector<Block> released;
-  released.reserve(logical_end);
-  std::move(it->second.begin(),
+  auto& begin = released_prefix_[id];
+  if (logical_end <= begin) {
+    return;
+  }
+  released.reserve(logical_end - begin);
+  std::move(it->second.begin() + begin,
             it->second.begin() + logical_end,
             std::back_inserter(released));
+  begin = logical_end;
   Block::release(std::move(released));
 }
 
@@ -146,6 +156,7 @@ Slice<Block> KVCacheState::blocks(const CachePartitionId& id) const {
 }
 
 std::vector<Block>* KVCacheState::mutable_blocks(const CachePartitionId& id) {
+  released_prefix_.erase(id);
   return &composite_blocks_[id];
 }
 
@@ -265,6 +276,7 @@ void KVCacheState::set_shared_blocks_num(const CachePartitionId& id,
 
 void KVCacheState::erase_blocks(const CachePartitionId& id) {
   restore_tokens_.erase(id);
+  released_prefix_.erase(id);
   composite_blocks_.erase(id);
   block_sizes_.erase(id);
   num_owned_shared_blocks_.erase(id);
@@ -281,6 +293,7 @@ std::vector<Block> KVCacheState::take_blocks(const CachePartitionId& id) {
     return {};
   }
   std::vector<Block> blocks = std::move(it->second);
+  released_prefix_.erase(id);
   composite_blocks_.erase(it);
   block_sizes_.erase(id);
   num_owned_shared_blocks_.erase(id);
@@ -335,6 +348,7 @@ void KVCacheState::add_shared_blocks(std::vector<Block>&& shared_blocks,
 
   const auto& id = writable_partition_id(/*type=*/BlockType::KV);
   remember_block_size(id, shared_blocks);
+  released_prefix_.erase(id);
   auto& blocks = composite_blocks_[id];
   auto& shared = num_owned_shared_blocks_[id];
   const size_t num_shared_blocks = prefix_tokens / block_size;
@@ -380,6 +394,7 @@ void KVCacheState::mount_composite_shared(const CachePartitionId& id,
                     << id.model_id << ":" << id.ordinal;
   const size_t count = shared_blocks.size();
   remember_restore_point(id, shared_blocks, count);
+  released_prefix_.erase(id);
   bs = std::move(shared_blocks);
   num_owned_shared_blocks_[id] = static_cast<uint32_t>(count);
   // The probe vector length is the actual matched logical reach for this
@@ -397,6 +412,7 @@ void KVCacheState::replace_composite_blocks(const CachePartitionId& id,
   CHECK_LE(cache_publish_cursor, blocks.size());
   remember_block_size(id, blocks);
   remember_restore_point(id, blocks, num_shared_blocks);
+  released_prefix_.erase(id);
   composite_blocks_[id] = std::move(blocks);
   num_owned_shared_blocks_[id] = static_cast<uint32_t>(num_shared_blocks);
   num_cached_blocks_[id] = cache_publish_cursor;
@@ -524,6 +540,7 @@ void KVCacheState::reset() {
     Block::release(std::move(blocks));
   }
   composite_blocks_.clear();
+  released_prefix_.clear();
   block_sizes_.clear();
   exact_shared_tokens_.reset();
   swa_replay_start_.reset();
@@ -538,6 +555,26 @@ std::vector<Block>* KVCacheState::mutable_blocks(BlockType type) {
 size_t KVCacheState::num_blocks(BlockType type) const {
   return num_blocks(partition_id(type));
 }
+void KVCacheState::append_pinned_blocks(
+    std::vector<Block>& pinned,
+    std::optional<BlockType> excluded_type) const {
+  const CachePartitionId* excluded_partition =
+      excluded_type ? &partition_id(*excluded_type) : nullptr;
+  for (const auto& [id, blocks] : composite_blocks_) {
+    if (excluded_partition != nullptr && id == *excluded_partition) {
+      continue;
+    }
+    const auto prefix = released_prefix_.find(id);
+    const size_t first = prefix == released_prefix_.end() ? 0 : prefix->second;
+    for (size_t i = first; i < blocks.size(); ++i) {
+      const auto& block = blocks[i];
+      if (block.is_valid()) {
+        pinned.emplace_back(block, /*pin_block=*/true);
+      }
+    }
+  }
+}
+
 void KVCacheState::add_blocks(BlockType type,
                               const std::vector<Block>& blocks) {
   add_blocks(writable_partition_id(type), blocks);

@@ -698,14 +698,17 @@ void SchedulerPolicy::allocate_shared_blocks_for(Sequence* seq,
 
 bool SchedulerPolicy::has_pending_block_release(
     const SchedulerState& state) const {
-  return state.has_pending_vmm_batch ||
+  return state.has_pending_kv_batch_ ||
          state.kv_cache_manager->has_pending_async_block_release();
 }
 
 void SchedulerPolicy::schedule_decode_restore(SchedulerState& state,
                                               ScheduleBudget& budget) {
   if (budget.kv_allocation_deferred || state.decode_restore_waiting.empty() ||
-      budget_exhausted(budget) || has_pending_block_release(state)) {
+      budget_exhausted(budget) ||
+      (state.has_pending_kv_batch_ &&
+       state.kv_cache_manager->uses_virtual_memory()) ||
+      state.kv_cache_manager->has_pending_async_block_release()) {
     return;
   }
 
@@ -895,6 +898,7 @@ void SchedulerPolicy::schedule_decode_from_queue(
     // pages released by a sequence. Let that owner finish before preempting
     // another request.
     if (has_pending_block_release(state)) {
+      budget.preemption_deferred_ = true;
       return;
     }
 
