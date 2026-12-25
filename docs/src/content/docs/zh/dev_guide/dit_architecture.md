@@ -109,7 +109,14 @@ MiniMax-H3 在昇腾上使用 `--model_impl=python`。
 [媒体处理阶段](https://github.com/xLLM-AI/xllm/blob/main/xllm/python/dit/stages/minimax_h3_media.py)
 负责预处理关键帧，并调用视频和音频 VAE 编码参考图像、视频和音频。
 
-每个请求提供一个视频的 H3 prompt embedding 和 token tags。
+对于 `/v1/videos` 和 `/v1/videos/sync`，API 服务层的
+[`VideoRequestAdapter`](https://github.com/xLLM-AI/xllm/blob/main/xllm/api_service/video_request_adapter.cpp)
+将 JSON 或 multipart 输入交给 Python
+[`VideoRequestProcessor`](https://github.com/xLLM-AI/xllm/blob/main/xllm/python/dit/video_request.py)
+解析，并在入队前按模型策略校验请求。入队后，`DiTRequestParams` 解码媒体，
+适配器将 prompt embedding 或供 worker 共享编码器使用的输入写入请求。
+
+每个视频使用一组 H3 prompt embedding 和 token tags。
 `prepare_conditioning()` 在去噪前处理这些特征。
 输入格式、并行配置和常驻权重下的可选 Cache-DiT 见
 [H3 使用指南](/zh/cookbook/diffusion_models/minimax/minimax_h3/)。

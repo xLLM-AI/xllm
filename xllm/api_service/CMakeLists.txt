@@ -60,6 +60,7 @@ cc_library(
     image_generation_service_impl.h
     video_generation_service_impl.h
     video_jobs_service.h
+    video_request_adapter.h
     rerank_service_impl.h
     qwen3_rerank_service_impl.h
     non_stream_call.h
@@ -94,6 +95,7 @@ cc_library(
     image_generation_service_impl.cpp
     video_generation_service_impl.cpp
     video_jobs_service.cpp
+    video_request_adapter.cpp
     models_service_impl.cpp
     rerank_service_impl.cpp
     multipart_form_data.cpp
