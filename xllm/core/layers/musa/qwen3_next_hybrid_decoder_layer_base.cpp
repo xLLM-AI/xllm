@@ -143,7 +143,7 @@ torch::Tensor Qwen3HybridDecoderLayerImplBase::forward(
 
   // MLP forward
   if (moe_mlp_) {
-    x = moe_mlp_->forward(x, input_params);
+    x = moe_mlp_->forward(x, attn_metadata.single_token_decode);
   } else {
     x = mlp_(x);
   }

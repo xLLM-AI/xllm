@@ -23,7 +23,6 @@ limitations under the License.
 #include <vector>
 
 #include "core/framework/config/speculative_config.h"
-#include "core/framework/speculative/draft_vocab_mapping.h"
 #include "core/framework/speculative/embedding_cache.h"
 #include "runtime/speculative_worker_impl.h"
 
@@ -80,11 +79,7 @@ class DraftModelSpecWorkerImpl : public SpeculativeWorkerImpl {
 
   void prepare_hierarchy_kv_transfers();
   void finalize_hierarchy_kv_transfers();
-
-  ForwardOutput run_target_prefill(
-      const ForwardInput& input,
-      ForwardInput& processed_input,
-      ForwardCompletion completion = ForwardCompletion::CALLER_RETAINS_INPUT);
+  virtual void finish_kv_cache_allocation(int64_t blocks);
 
   Slice<int64_t> prepare_target_prefill_output(ForwardOutput& output);
 
@@ -95,17 +90,13 @@ class DraftModelSpecWorkerImpl : public SpeculativeWorkerImpl {
       const std::vector<EmbeddingCache::DecodeState>& last_states) const;
 
   // Caller holds the compute stream after waiting for the validate metadata.
-  void prepare_verify_token_ids(ForwardInput& validate_input,
-                                const torch::Tensor& draft_token_ids);
+  void set_target_tokens(ForwardInput& target_input,
+                         const torch::Tensor& draft_token_ids);
 
   std::optional<ForwardOutput> run_draft_forward(
       const ForwardInput& input,
       ForwardInput& draft_forward_input,
       Stream* prepare_stream = nullptr);
-
-  ForwardOutput run_target_forward(const ForwardInput& validate_input,
-                                   ForwardInput& target_forward_input,
-                                   Stream* prepare_stream = nullptr);
 
   void broadcast_spec_tokens(torch::Tensor& tokens) const;
   void maybe_broadcast_spec_tokens(torch::Tensor& tokens,
@@ -120,13 +111,10 @@ class DraftModelSpecWorkerImpl : public SpeculativeWorkerImpl {
 #endif
   std::unique_ptr<EmbeddingCache> embedding_cache_;
 
-  DraftVocabMapping draft_vocab_;
-
  private:
   void allocate_draft_kv_cache(const KVCacheAllocation& allocation,
                                const std::shared_ptr<KVTransfer>& transfer);
   void prepare_shared_pd_kv_transfer();
-  void finish_kv_cache_allocation(int64_t blocks);
   bool allocate_pools(const KVCacheAllocation& allocation, bool with_transfer);
   bool use_orthogonal_cp_consensus() const;
 };

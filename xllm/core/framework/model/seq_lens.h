@@ -50,9 +50,9 @@ auto q_seq_lens_view(const std::vector<T>& offsets) {
          boost::adaptors::transformed(
              [&offsets](size_t i) { return offsets[i] - offsets[i - 1]; });
 #else
-  return std::views::iota(size_t{0}, offsets.size() - 1) |
+  return std::views::iota(size_t{1}, std::max(size_t{1}, offsets.size())) |
          std::views::transform(
-             [&offsets](size_t i) { return offsets[i + 1] - offsets[i]; });
+             [&offsets](size_t i) { return offsets[i] - offsets[i - 1]; });
 #endif
 }
 

@@ -222,8 +222,7 @@ inline DeepseekV4CpContext::DeepseekV4CpContext(ProcessGroup* group,
   dsa.q_seq_lens = async_h2d_tensor(local_q, device);
   dsa.actual_seq_lengths_query = async_h2d_tensor(host.q_cu_seq_lens, device);
   params.attention.device.q_cu_seq_lens = dsa.actual_seq_lengths_query;
-  params.meta.q_max_seq_len = util::max_len(local_q);
-  dsa.max_query_len = params.meta.q_max_seq_len;
+  dsa.max_query_len = util::max_len(local_q);
 
   host.kv_seq_lens = std::move(local_kv);
   dsa.actual_seq_lengths_kv = async_h2d_tensor(host.kv_seq_lens, device);

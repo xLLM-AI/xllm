@@ -31,8 +31,6 @@ class DraftVocabMapping final {
                     const torch::Device& device);
   DraftVocabMapping() = default;
 
-  int64_t target_vocab_size() const { return target_vocab_size_; }
-
   void draft_id_to_target_id(torch::Tensor& draft_token_ids,
                              torch::Tensor* draft_logits = nullptr,
                              torch::Tensor target_logits = {}) const;

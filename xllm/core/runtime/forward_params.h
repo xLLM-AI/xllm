@@ -151,7 +151,7 @@ class WorkerType {
 
 // The selected hidden rows follow logits_indices even when projection is
 // deferred.
-enum class LmHeadOutput : uint8_t { LOGITS, LOGITS_AND_HIDDEN, HIDDEN_ONLY };
+enum class LmHeadOutput : uint8_t { LOGITS, HIDDEN_ONLY };
 
 // Inputs for forward execution
 class ForwardInput final {

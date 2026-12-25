@@ -24,12 +24,14 @@ PyCausalLM no longer calls model.forward() directly.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
 import torch
 import torch.nn as nn
+
+from xllm.python import distributed
 
 if TYPE_CHECKING:
     from xllm.python.model_loader import StateDictLike
@@ -84,6 +86,13 @@ class PyModelBase(nn.Module):
     lm_head: nn.Module | None
     hidden_rotation: torch.Tensor | None = None
     _lm_head_rotation: torch.Tensor | None = None
+    sampling_groups: tuple[str, ...] = ()
+
+    def sync_sample(self, tokens: torch.Tensor, params: dict[str, Any]) -> torch.Tensor:
+        if "random" in params or "cp" in self.sampling_groups:
+            for group in self.sampling_groups:
+                distributed.broadcast_(tokens, 0, group)
+        return tokens
 
     @staticmethod
     def resolve_dtype(config: Mapping[str, object]) -> torch.dtype:
@@ -98,13 +107,21 @@ class PyModelBase(nn.Module):
     def compute_logits(self, hidden: torch.Tensor, selected_idxes: torch.Tensor | None) -> torch.Tensor:
         if selected_idxes is not None and selected_idxes.numel() > 0:
             hidden = hidden.index_select(0, selected_idxes)
-        head = cast("nn.Module", self.lm_head)
+        return self.project_logits(hidden, cast("nn.Module", self.lm_head))
+
+    def greedy_logits(self, hidden: torch.Tensor) -> tuple[torch.Tensor, int]:
+        head = self.lm_head
+        if not hasattr(head, "project_shard"):
+            return self.compute_logits(hidden, None), 1
+        return self.project_logits(hidden, head.project_shard), head.tp_size
+
+    def project_logits(self, hidden: torch.Tensor, project: Callable[[torch.Tensor], torch.Tensor]) -> torch.Tensor:
         rotation = self._lm_head_rotation
         if rotation is None:
-            return cast("torch.Tensor", head(hidden))
-        head_dtype = cast("torch.Tensor", head.weight).dtype
+            return project(hidden)
+        head_dtype = cast("torch.Tensor", cast("nn.Module", self.lm_head).weight).dtype
         rotated = (hidden.to(rotation.dtype) @ rotation).to(head_dtype)
-        logits = cast("torch.Tensor", head(rotated))
+        logits = project(rotated)
         return logits.to(hidden.dtype)
 
     # -- weight loading -------------------------------------------------------

@@ -222,7 +222,6 @@ class MluGraphExecutorTest : public ::testing::Test {
     ModelParams input_params;
     input_params.meta.batch_forward_type = BatchForwardType::DECODE;
     input_params.meta.num_sequences = batch_size;
-    input_params.meta.q_max_seq_len = query_width;
     input_params.meta.kv_max_seq_len = query_width;
     input_params.parallel.dp_global_token_nums = {1};
     input_params.parallel.dp_is_decode = {1};

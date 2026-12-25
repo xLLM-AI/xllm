@@ -297,8 +297,6 @@ void ForwardInputBuilder::process_sequences_multithreaded() {
     }
     append(state_.sample_sequence_ids, state.sample_sequence_ids);
     append(state_.sample_prior_output_rows, state.sample_prior_output_rows);
-    state_.max_seq_len = std::max(state_.max_seq_len, state.max_seq_len);
-    state_.q_max_seq_len = std::max(state_.q_max_seq_len, state.q_max_seq_len);
     append(state_.seq_lens, state.seq_lens);
     for (size_t i = 1; i < state.q_cu_seq_lens_.size(); ++i) {
       state_.q_cu_seq_lens_.emplace_back(token_offset +
@@ -365,8 +363,6 @@ void ForwardInputBuilder::process_single_sequence(int32_t seq_index,
            n_kv_cache_tokens + q_seq_len);
   const uint32_t seq_len = n_kv_cache_tokens + q_seq_len;
 
-  state.max_seq_len = std::max(state.max_seq_len, seq_len);
-  state.q_max_seq_len = std::max(state.q_max_seq_len, q_seq_len);
   state.kv_cache_tokens_nums.emplace_back(n_kv_cache_tokens);
   if (options_.build_execution_batch) {
     state.is_prefilling.emplace_back(
@@ -728,8 +724,7 @@ ForwardInput ForwardInputBuilder::build_forward_input() {
   auto& input_params = forward_input.input_params;
   input_params.meta.batch_forward_type = state_.batch_forward_type;
   input_params.meta.num_sequences = sequence_count;
-  input_params.meta.kv_max_seq_len = state_.max_seq_len;
-  input_params.meta.q_max_seq_len = state_.q_max_seq_len;
+  input_params.meta.kv_max_seq_len = util::max_len(state_.seq_lens);
   input_params.meta.is_graph_warmup = std::all_of(
       sequences_.begin(), sequences_.end(), [](const Sequence* sequence) {
         return sequence->is_graph_warmup();

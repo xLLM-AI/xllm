@@ -2209,8 +2209,6 @@ inline void deserialize_forward_input_payload(
                          stream);
   CHECK(input_params.attention.device.q_cu_seq_lens.defined());
   CHECK_EQ(input_params.attention.host.q_cu_seq_lens.at(/*pos=*/0), 0);
-  input_params.meta.q_max_seq_len =
-      util::max_query_len(input_params.attention.host.q_cu_seq_lens);
   read_tensor_and_vector(context,
                          input_params.attention.device.kv_seq_lens,
                          input_params.attention.host.kv_seq_lens,

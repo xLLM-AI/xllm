@@ -280,7 +280,6 @@ class NpuLinearStateLifecycleTest
     input.token_ids = torch::ones({rows}, torch::kInt32);
     input.positions = torch::zeros_like(input.token_ids);
     input.input_params.meta.num_sequences = rows;
-    input.input_params.meta.q_max_seq_len = 1;
     input.input_params.meta.batch_forward_type = forward_type;
     util::fill_query_start_loc(input.input_params.attention.host.q_cu_seq_lens,
                                std::vector<int32_t>(rows, /*value=*/1));

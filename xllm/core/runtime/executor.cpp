@@ -20,6 +20,7 @@ limitations under the License.
 #include "core/framework/config/model_config.h"
 #include "core/framework/model/causal_vlm.h"
 #include "core/runtime/executor_impl_factory.h"
+#include "core/runtime/forward_params.h"
 #include "platform/platform.h"
 
 namespace xllm {
@@ -58,22 +59,25 @@ ModelOutput Executor::forward(const torch::Tensor& tokens,
   return impl_->run(tokens, positions, kv_caches, params);
 }
 
-void ExecutorImpl::write_context_kv(const torch::Tensor& /*target_hidden*/,
-                                    const torch::Tensor& /*positions*/,
-                                    const torch::Tensor& /*slots*/,
-                                    const std::vector<KVCache>& /*kv_caches*/,
-                                    const ModelParams& /*params*/) {
-  TORCH_CHECK_NOT_IMPLEMENTED(
-      /*cond=*/false,
-      /*msg=*/"Executor does not support context KV writes");
+SampleOutput Executor::forward(const ForwardInput& target,
+                               std::vector<KVCache>& target_cache,
+                               const ForwardInput* draft) {
+  return impl_->run(target.token_ids,
+                    target.positions,
+                    target_cache,
+                    target.input_params,
+                    target.sampling_params,
+                    draft);
 }
 
-void Executor::write_context_kv(const torch::Tensor& target_hidden,
-                                const torch::Tensor& positions,
-                                const torch::Tensor& slots,
-                                const std::vector<KVCache>& kv_caches,
-                                const ModelParams& params) {
-  impl_->write_context_kv(target_hidden, positions, slots, kv_caches, params);
+SampleOutput ExecutorImpl::run(const torch::Tensor&,
+                               const torch::Tensor&,
+                               std::vector<KVCache>&,
+                               ModelParams&,
+                               const SamplingParameters&,
+                               const ForwardInput*) {
+  TORCH_CHECK_NOT_IMPLEMENTED(/*cond=*/false,
+                              /*msg=*/"Executor does not support sampling");
 }
 
 void Executor::prepare_graph_input(const torch::Tensor& tokens,

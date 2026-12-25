@@ -221,7 +221,6 @@ Params MakeDecodeParams(const torch::Device& device,
   p.meta.batch_forward_type = BatchForwardType::DECODE;
   p.meta.num_sequences = num_tokens;
   p.meta.kv_max_seq_len = kv_len;
-  p.meta.q_max_seq_len = 1;
   p.enable_graph = false;
 
   auto iopt = torch::TensorOptions().dtype(torch::kInt32).device(device);
@@ -274,7 +273,6 @@ ModelParams MakePrefillParams(const torch::Device& device, int32_t num_tokens) {
   p.meta.batch_forward_type = BatchForwardType::PREFILL;
   p.meta.num_sequences = 1;
   p.meta.kv_max_seq_len = num_tokens;
-  p.meta.q_max_seq_len = num_tokens;
   p.enable_graph = false;
 
   auto iopt = torch::TensorOptions().dtype(torch::kInt32).device(device);

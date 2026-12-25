@@ -282,10 +282,7 @@ class TestMTPWorker final : public MTPWorkerImpl {
 
 class TestDFlashWorker final : public DFlashWorkerImpl {
  public:
-  TestDFlashWorker(const ParallelArgs& parallel_args,
-                   const torch::Device& device,
-                   const runtime::Options& options)
-      : DFlashWorkerImpl(parallel_args, device, options) {}
+  using DFlashWorkerImpl::DFlashWorkerImpl;
 
   void replace_transfer_workers(std::unique_ptr<LLMWorkerImpl> target,
                                 std::unique_ptr<LLMWorkerImpl> draft) {

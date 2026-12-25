@@ -222,7 +222,7 @@ std::optional<ForwardOutput> DecoderWorkerImpl::step_internal(
                                     model_output,
                                     lm_head_input_indices,
                                     selected_hidden,
-                                    input.input_params.meta);
+                                    input.input_params);
     }
     if (input.lm_head_output != LmHeadOutput::LOGITS) {
       output.selected_hidden = std::move(selected_hidden);
@@ -232,7 +232,7 @@ std::optional<ForwardOutput> DecoderWorkerImpl::step_internal(
   MULTI_MODEL_STEP_UNLOCK();
   if (!completion.has_value() &&
       (!return_model_output ||
-       !can_skip_npu_graph_decode_sync(input.input_params.meta))) {
+       !can_skip_npu_graph_decode_sync(input.input_params))) {
     const int32_t ret = device_.synchronize_default_stream();
     CHECK_EQ(ret, 0) << "synchronize_default_stream failed";
   }

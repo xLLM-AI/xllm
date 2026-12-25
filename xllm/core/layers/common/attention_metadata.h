@@ -181,6 +181,7 @@ class AttentionMetadata {
   std::shared_ptr<DSAMetadata> dsa_metadata;
 
 #if defined(USE_MUSA)
+  bool single_token_decode = false;
   Fa3AttentionMetadata fa3_metadata;
 #endif
 

@@ -178,6 +178,8 @@ AttentionMetadata build_common_attention_metadata(
   attn_metadata.use_ragged_kv_ = forward_type.is_prefill();
   attn_metadata.is_causal = params.attention.host.is_causal;
 #if defined(USE_MUSA)
+  attn_metadata.single_token_decode =
+      forward_type.is_decode() && util::max_query_len(q_cu_seq_lens_host) <= 1;
   if (params.attn_metadata != nullptr) {
     attn_metadata.fa3_metadata = params.attn_metadata->fa3_metadata;
   }

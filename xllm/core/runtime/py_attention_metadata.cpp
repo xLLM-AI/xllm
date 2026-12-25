@@ -142,7 +142,8 @@ void register_attention_metadata_views(py::module_& module) {
 
 PyAttentionMetadataView::PyAttentionMetadataView(
     std::shared_ptr<layer::AttentionMetadata> metadata,
-    ModelParams& params)
+    ModelParams& params,
+    int32_t dummy_tokens)
     : metadata_(std::move(metadata)),
       batch_id_(static_cast<int64_t>(params.meta.batch_id)) {
   auto& kv_lengths = metadata_->kv_seq_lens_vec;
@@ -193,7 +194,7 @@ PyAttentionMetadataView::PyAttentionMetadataView(
   std::replace(dp_execution_token_counts_.begin(),
                dp_execution_token_counts_.end(),
                /*old_value=*/0,
-               params.meta.num_speculative_tokens + 1);
+               dummy_tokens);
   dp_sequence_counts_ = params.parallel.dp_global_sequence_nums;
   if (params.enable_graph && raw_dp_execution_token_counts_.empty()) {
     // Prepared ordinary decode has one token per actual sequence, before

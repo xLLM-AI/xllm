@@ -37,7 +37,6 @@ void fill_dsv4_empty_dp_params(ModelParams& params,
   params.attn_metadata = nullptr;
   params.meta.num_sequences = 1;
   params.meta.actual_num_sequences = 1;
-  params.meta.q_max_seq_len = 1;
   params.meta.kv_max_seq_len =
       std::max<int32_t>(params.meta.kv_max_seq_len, kv_len);
   params.meta.batch_forward_type =

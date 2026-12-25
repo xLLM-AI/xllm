@@ -1532,37 +1532,6 @@ class DeepseekV41ForCausalLM(PyModelBase):
             embeddings.index_copy_(0, indices, image_embeds.to(embeddings.dtype))
         return MultimodalEmbeddings(embeddings)
 
-    def greedy_target_tokens(
-        self,
-        hidden: torch.Tensor,
-        stop_ids: torch.Tensor | None,
-        remaining: torch.Tensor | None,
-        width: int,
-    ) -> torch.Tensor:
-        from xllm.python.distributed import tp_all_gather
-
-        logits = self.lm_head.project_shard(hidden)
-        shard_width = logits.size(-1)
-        if stop_ids is not None:
-            # Mask the stop IDs on their owning shard, including the bonus column.
-            local_ids = stop_ids - self.cfg.tp_rank * shard_width
-            owned = (local_ids >= 0) & (local_ids < shard_width)
-            columns = torch.arange(width, device=logits.device, dtype=remaining.dtype)
-            blocked = (remaining.reshape(-1, 1, 1) > columns.view(1, width, 1)) & owned.unsqueeze(1)
-            ids = local_ids.clamp(0, shard_width - 1).unsqueeze(1).expand_as(blocked)
-            penalties = torch.zeros_like(blocked, dtype=logits.dtype).masked_fill_(blocked, -torch.inf)
-            logits.view(-1, width, shard_width).scatter_add_(-1, ids, penalties)
-
-        if self.cfg.tp_size == 1:
-            return logits.argmax(dim=-1)
-        scores, tokens = logits.max(dim=-1)
-        global_ids = tokens + self.cfg.tp_rank * shard_width
-        # Both scores and vocabulary IDs are represented exactly in float32.
-        candidates = torch.stack((scores.float(), global_ids.float()), dim=-1)
-        candidates = tp_all_gather(candidates, dim=-1, world_size=self.cfg.tp_size).unflatten(-1, (-1, 2))
-        choices = candidates[..., 0].argmax(dim=-1, keepdim=True)
-        return candidates[..., 1].gather(-1, choices).squeeze(-1).long()
-
     def load_weights(self, state_dicts: Sequence[StateDictLike]) -> None:
         if self.quant_mode == V41_QUANT_ASCEND:
             self._load_weights_ascend(state_dicts)

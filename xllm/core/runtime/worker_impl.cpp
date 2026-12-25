@@ -209,6 +209,8 @@ WorkerImpl::WorkerImpl(const ParallelArgs& parallel_args,
 #endif
 }
 
+Executor& WorkerImpl::model_executor() { return *model_executor_; }
+
 WorkerImpl::~WorkerImpl() {
   drain_pending_execution();
   if (hierarchy_kv_transfer_ != nullptr) {
@@ -518,10 +520,12 @@ void WorkerImpl::process_group_test() {
 }
 
 bool WorkerImpl::can_prepare_npu_graph_decode_input(
-    const BatchInputMeta& meta) const {
+    const ModelParams& params) const {
+  const auto& meta = params.meta;
   return can_prepare_without_compute_stream_wait() &&
          (meta.batch_forward_type.is_mixed() ||
-          (meta.batch_forward_type.is_decode() && meta.q_max_seq_len <= 1));
+          (meta.batch_forward_type.is_decode() &&
+           util::max_query_len(params.attention.host.q_cu_seq_lens) <= 1));
 }
 
 bool WorkerImpl::can_prepare_without_compute_stream_wait() const {
@@ -533,15 +537,11 @@ bool WorkerImpl::can_prepare_without_compute_stream_wait() const {
 }
 
 bool WorkerImpl::can_skip_npu_graph_decode_sync(
-    const BatchInputMeta& meta) const {
-#if defined(USE_NPU)
-  return meta.batch_forward_type.is_decode() &&
-         can_prepare_npu_graph_decode_input(meta) &&
-         options_.kv_cache_transfer_mode() != "PUSH";
-#else
-  (void)meta;
-  return false;
-#endif
+    const ModelParams& params) const {
+  return params.meta.batch_forward_type.is_decode() &&
+         can_prepare_without_compute_stream_wait() &&
+         options_.kv_cache_transfer_mode() != "PUSH" &&
+         util::max_query_len(params.attention.host.q_cu_seq_lens) <= 1;
 }
 
 folly::SemiFuture<std::tuple<int64_t, int64_t>>
@@ -741,11 +741,13 @@ DpEpPaddingData WorkerImpl::build_dp_ep_padding_data(
 
 void WorkerImpl::prepare_dp_ep_padding(ModelParams& params) const {
   const auto& meta = params.meta;
-  params.parallel.dp_ep_padding_data = build_dp_ep_padding_data(
-      params.parallel.dp_global_token_nums,
-      params.parallel.raw_dp_global_token_nums,
+  auto& parallel = params.parallel;
+  parallel.dp_ep_padding_data = build_dp_ep_padding_data(
+      parallel.dp_global_token_nums,
+      parallel.raw_dp_global_token_nums,
       meta.batch_forward_type.no_decode() ||
-          (meta.batch_forward_type.is_decode() && meta.q_max_seq_len > 1));
+          (meta.batch_forward_type.is_decode() &&
+           util::max_query_len(params.attention.host.q_cu_seq_lens) > 1));
 }
 
 #endif
@@ -913,7 +915,6 @@ void WorkerImpl::prepare_work_before_execute(const ForwardInput& input,
       processed_input.sampling_params.logits_indices(), device_);
 
   auto& params = processed_input.input_params;
-  params.meta.num_speculative_tokens = options_.num_speculative_tokens();
   prepare_model_input(processed_input);
   if (expert_load_data_.defined()) {
     params.expert.expert_load_data = expert_load_data_;
@@ -943,7 +944,8 @@ void WorkerImpl::prepare_work_before_execute(const ForwardInput& input,
     const auto& meta = params.meta;
     if (context_.get_model_args().enable_mla() &&
         (meta.batch_forward_type.is_chunked_prefill() ||
-         (meta.batch_forward_type.is_decode() && meta.q_max_seq_len > 1))) {
+         (meta.batch_forward_type.is_decode() &&
+          util::max_query_len(params.attention.host.q_cu_seq_lens) > 1))) {
       prepare_mla_prefixcache_inputs(params);
     }
 
@@ -961,7 +963,7 @@ void WorkerImpl::prepare_work_before_execute(const ForwardInput& input,
       }
     }
 #if defined(USE_NPU)
-    if (can_prepare_npu_graph_decode_input(params.meta)) {
+    if (can_prepare_npu_graph_decode_input(params)) {
       model_executor_->prepare_graph_input(processed_input.token_ids,
                                            processed_input.positions,
                                            kv_caches_,
@@ -1331,7 +1333,11 @@ bool WorkerImpl::init_model_impl(const std::string& model_weights_path,
     apply_block_diffusion_target_config(args,
                                         options_.draft_model_path().value());
   }
-  if (embedding_mode && !args.layers_to_capture().empty()) {
+  if ((embedding_mode && !args.layers_to_capture().empty()) ||
+      (options_.num_speculative_tokens() > 0 &&
+       (SpeculativeConfig::is_mtp_algorithm(options_.speculative_algorithm()) ||
+        SpeculativeConfig::is_eagle3_algorithm(
+            options_.speculative_algorithm())))) {
     options_.enable_graph_aux_hidden_states(/*value=*/true);
   }
   // create model context
@@ -1447,8 +1453,7 @@ torch::Tensor WorkerImpl::compute_logits(
         hidden_states.index_select(/*dim=*/0, indices.to(torch::kLong));
     return {};
   }
-  if (lm_head_output == LmHeadOutput::LOGITS_AND_HIDDEN ||
-      reuse_lm_head_hidden) {
+  if (reuse_lm_head_hidden) {
     torch::Tensor logits =
         model_->logits(hidden_states, indices, selected_hidden);
     if (!selected_hidden.defined()) {
@@ -1467,10 +1472,12 @@ void WorkerImpl::set_hidden_states_for_drafter(
     const ModelOutput& model_output,
     const torch::Tensor& logits_indices,
     const torch::Tensor& lm_head_hidden,
-    const BatchInputMeta& meta) const {
+    const ModelParams& params) const {
+  const auto& meta = params.meta;
   const bool is_target_prefill_or_verify =
       !options_.is_draft_engine() &&
-      (!meta.batch_forward_type.is_decode() || meta.q_max_seq_len > 1);
+      (!meta.batch_forward_type.is_decode() ||
+       util::max_query_len(params.attention.host.q_cu_seq_lens) > 1);
   const bool has_aux = model_output.aux_hidden_states.defined();
   if (is_target_prefill_or_verify &&
       SpeculativeConfig::requires_aux_hidden_capture(

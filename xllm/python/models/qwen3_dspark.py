@@ -22,8 +22,9 @@ from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import torch
 
+from xllm.python.layers.markov_head import MarkovHead
 from xllm.python.model_loader import ScopedWeightLoader, StateDictLike
-from xllm.python.models.dspark import DSparkForCausalLMBase
+from xllm.python.models.base import PyModelBase
 from xllm.python.models.qwen3_dflash import (
     DFlashQwen3Config,
     DFlashQwen3Model,
@@ -52,17 +53,12 @@ class Qwen3DSparkConfig(DFlashQwen3Config):
             raise ValueError("Qwen3 DSpark requires markov_rank > 0")
 
 
-class Qwen3DSparkForCausalLM(DSparkForCausalLMBase):
+class Qwen3DSparkForCausalLM(PyModelBase):
     def __init__(self, config: dict[str, Any], parallel_config: dict[str, Any], device: torch.device) -> None:
         cfg = Qwen3DSparkConfig.from_dict(config, parallel_config)
         cfg.validate()
-        super().__init__(
-            vocab_size=cfg.vocab_size,
-            draft_vocab_size=cfg.draft_vocab_size,
-            markov_rank=cfg.markov_rank,
-            dtype=cfg.dtype,
-            device=device,
-        )
+        super().__init__()
+        self.markov_head = MarkovHead(cfg, device)
         self.cfg = cfg
         self.model = DFlashQwen3Model(cfg, device)
         self.lm_head = None

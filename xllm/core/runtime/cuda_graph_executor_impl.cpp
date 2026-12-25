@@ -32,6 +32,7 @@ limitations under the License.
 #include "core/common/global_flags.h"
 #include "core/common/metrics.h"
 #include "core/common/types.h"
+#include "core/framework/model/seq_lens.h"
 #include "core/layers/common/attention_metadata.h"
 #include "core/layers/common/attention_metadata_builder.h"
 #include "core/layers/cuda/flashinfer_planinfo.h"
@@ -177,68 +178,6 @@ CudaGraphPersistentParam::CudaGraphPersistentParam(
   // aux_hidden_states will be lazily initialized when needed
 }
 
-bool CudaGraphPersistentParam::can_use_llm_decode_fast_path(
-    const torch::Tensor& tokens,
-    const torch::Tensor& positions,
-    const ModelParams& params) const {
-  if (!params.meta.batch_forward_type.is_decode() ||
-      params.embedding.input_embedding.defined()) {
-    return false;
-  }
-  return is_cuda_contiguous_int32_tensor(tokens) &&
-         is_cuda_contiguous_int32_tensor(positions) &&
-         is_cuda_contiguous_int32_tensor(
-             params.attention.device.new_cache_slots) &&
-         is_cuda_contiguous_int32_tensor(params.attention.device.kv_seq_lens) &&
-         is_cuda_contiguous_int32_tensor(
-             params.attention.device.paged_kv_indptr) &&
-         is_cuda_contiguous_int32_tensor(
-             params.attention.device.paged_kv_indices) &&
-         is_cuda_contiguous_int32_tensor(
-             params.attention.device.paged_kv_last_page_len);
-}
-
-void CudaGraphPersistentParam::update_llm_decode_metadata_fast_path(
-    const torch::Tensor& tokens,
-    const torch::Tensor& positions,
-    const ModelParams& params,
-    uint32_t padded_num_tokens) {
-  const int64_t actual_num_tokens = tokens.size(/*dim=*/0);
-  const int64_t actual_batch_size = params.meta.num_sequences;
-  const int64_t actual_indices_size =
-      params.attention.device.paged_kv_indices.size(0);
-  xllm::kernel::cuda::LlmDecodeMetadataUpdateParams update_params{
-      .src_tokens = tokens.data_ptr<int32_t>(),
-      .src_positions = positions.data_ptr<int32_t>(),
-      .src_new_cache_slots =
-          params.attention.device.new_cache_slots.data_ptr<int32_t>(),
-      .src_kv_seq_lens =
-          params.attention.device.kv_seq_lens.data_ptr<int32_t>(),
-      .src_paged_kv_indptr =
-          params.attention.device.paged_kv_indptr.data_ptr<int32_t>(),
-      .src_paged_kv_indices =
-          params.attention.device.paged_kv_indices.data_ptr<int32_t>(),
-      .src_paged_kv_last_page_len =
-          params.attention.device.paged_kv_last_page_len.data_ptr<int32_t>(),
-      .dst_tokens = persistent_tokens_.data_ptr<int32_t>(),
-      .dst_positions = persistent_positions_.data_ptr<int32_t>(),
-      .dst_new_cache_slots = persistent_new_cache_slots_.data_ptr<int32_t>(),
-      .dst_kv_seq_lens = kv_seq_lens_.data_ptr<int32_t>(),
-      .dst_paged_kv_indptr = persistent_paged_kv_indptr_.data_ptr<int32_t>(),
-      .dst_paged_kv_indices = persistent_paged_kv_indices_.data_ptr<int32_t>(),
-      .dst_paged_kv_last_page_len =
-          persistent_paged_kv_last_page_len_.data_ptr<int32_t>(),
-      .actual_num_tokens = actual_num_tokens,
-      .padded_num_tokens = static_cast<int64_t>(padded_num_tokens),
-      .actual_batch_size = actual_batch_size,
-      .padded_num_requests_ =
-          padded_num_tokens / std::max(params.meta.q_max_seq_len, /*b=*/1),
-      .actual_indices_size = actual_indices_size,
-  };
-  const cudaStream_t stream = c10::cuda::getCurrentCUDAStream(device_.index());
-  xllm::kernel::cuda::update_llm_decode_metadata(update_params, stream);
-}
-
 void CudaGraphPersistentParam::set_aux_hidden_states(
     const torch::Tensor& value) {
   if (!value.defined()) {
@@ -305,18 +244,57 @@ std::shared_ptr<layer::AttentionMetadata> CudaGraphPersistentParam::update(
         device_metadata.paged_kv_indices.defined() &&
         device_metadata.paged_kv_last_page_len.defined())
       << "Paged KV metadata is required for CUDA graph input.";
-  const bool use_llm_decode_fast_path =
-      can_use_llm_decode_fast_path(tokens, positions, params);
   auto attn_metadata = build_graph_attention_metadata(params, args_);
   const uint32_t actual_num_tokens = tokens.size(/*dim=*/0);
   const bool is_decode = params.meta.batch_forward_type.is_decode();
-  const int32_t query_width = std::max(params.meta.q_max_seq_len, /*b=*/1);
   const int64_t metadata_batch =
-      is_decode ? padded_num_tokens / query_width : actual_batch_size;
+      is_decode
+          ? padded_num_tokens /
+                std::max(
+                    util::max_query_len(params.attention.host.q_cu_seq_lens),
+                    /*b=*/1)
+          : actual_batch_size;
 
+  const bool use_llm_decode_fast_path =
+      is_decode && !params.embedding.input_embedding.defined() &&
+      is_cuda_contiguous_int32_tensor(tokens) &&
+      is_cuda_contiguous_int32_tensor(positions) &&
+      is_cuda_contiguous_int32_tensor(device_metadata.new_cache_slots) &&
+      is_cuda_contiguous_int32_tensor(device_metadata.kv_seq_lens) &&
+      is_cuda_contiguous_int32_tensor(device_metadata.paged_kv_indptr) &&
+      is_cuda_contiguous_int32_tensor(device_metadata.paged_kv_indices) &&
+      is_cuda_contiguous_int32_tensor(device_metadata.paged_kv_last_page_len);
   if (use_llm_decode_fast_path) {
-    update_llm_decode_metadata_fast_path(
-        tokens, positions, params, padded_num_tokens);
+    xllm::kernel::cuda::LlmDecodeMetadataUpdateParams update_params{
+        .src_tokens = tokens.data_ptr<int32_t>(),
+        .src_positions = positions.data_ptr<int32_t>(),
+        .src_new_cache_slots =
+            device_metadata.new_cache_slots.data_ptr<int32_t>(),
+        .src_kv_seq_lens = device_metadata.kv_seq_lens.data_ptr<int32_t>(),
+        .src_paged_kv_indptr =
+            device_metadata.paged_kv_indptr.data_ptr<int32_t>(),
+        .src_paged_kv_indices =
+            device_metadata.paged_kv_indices.data_ptr<int32_t>(),
+        .src_paged_kv_last_page_len =
+            device_metadata.paged_kv_last_page_len.data_ptr<int32_t>(),
+        .dst_tokens = persistent_tokens_.data_ptr<int32_t>(),
+        .dst_positions = persistent_positions_.data_ptr<int32_t>(),
+        .dst_new_cache_slots = persistent_new_cache_slots_.data_ptr<int32_t>(),
+        .dst_kv_seq_lens = kv_seq_lens_.data_ptr<int32_t>(),
+        .dst_paged_kv_indptr = persistent_paged_kv_indptr_.data_ptr<int32_t>(),
+        .dst_paged_kv_indices =
+            persistent_paged_kv_indices_.data_ptr<int32_t>(),
+        .dst_paged_kv_last_page_len =
+            persistent_paged_kv_last_page_len_.data_ptr<int32_t>(),
+        .actual_num_tokens = actual_num_tokens,
+        .padded_num_tokens = static_cast<int64_t>(padded_num_tokens),
+        .actual_batch_size = actual_batch_size,
+        .padded_num_requests_ = metadata_batch,
+        .actual_indices_size = device_metadata.paged_kv_indices.size(/*dim=*/0),
+    };
+    const cudaStream_t stream =
+        c10::cuda::getCurrentCUDAStream(device_.index());
+    xllm::kernel::cuda::update_llm_decode_metadata(update_params, stream);
   } else {
     stage_graph_tokens(tokens,
                        positions,
@@ -1031,10 +1009,14 @@ ModelOutput CudaGraphExecutorImpl::run(const torch::Tensor& tokens,
                                        std::vector<KVCache>& kv_caches,
                                        ModelParams& params) {
   const bool is_prefill = params.meta.batch_forward_type.is_prefill();
-  const uint32_t query_width = std::max(params.meta.q_max_seq_len, /*b=*/1);
+  const uint32_t query_width =
+      params.meta.batch_forward_type.is_decode()
+          ? std::max(util::max_query_len(params.attention.host.q_cu_seq_lens),
+                     /*b=*/1)
+          : 0;
   const uint32_t n_tokens = tokens.size(/*dim=*/0);
-  const bool is_decode = params.meta.batch_forward_type.is_decode() &&
-                         n_tokens == params.meta.num_sequences * query_width;
+  const bool is_decode =
+      query_width > 0 && n_tokens == params.meta.num_sequences * query_width;
   const bool enable_no_padding =
       !is_prefill && options_.enable_graph_mode_decode_no_padding();
   const uint32_t bucket_num_tokens =

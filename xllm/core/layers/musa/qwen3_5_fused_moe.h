@@ -22,7 +22,6 @@ limitations under the License.
 #include <vector>
 
 #include "framework/model/model_args.h"
-#include "framework/model/model_params.h"
 #include "framework/parallel_state/parallel_args.h"
 #include "framework/quantization/quant_args.h"
 #include "framework/state_dict/state_dict.h"
@@ -46,8 +45,7 @@ class Qwen3_5FusedMoEImpl final : public torch::nn::Module {
                       const ParallelArgs& parallel_args,
                       const torch::TensorOptions& options);
 
-  torch::Tensor forward(const torch::Tensor& hidden_states,
-                        const ModelParams& input_params);
+  torch::Tensor forward(const torch::Tensor& hidden_states, bool is_decode);
 
   void load_state_dict(const StateDict& state_dict);
   void verify_loaded_weights() const;

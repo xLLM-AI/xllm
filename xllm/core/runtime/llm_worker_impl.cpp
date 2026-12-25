@@ -93,12 +93,4 @@ void LLMWorkerImpl::prepare_decode_graph_tasks(
 }
 #endif
 
-void LLMWorkerImpl::write_context_kv(const torch::Tensor& target_hidden,
-                                     const torch::Tensor& positions,
-                                     const torch::Tensor& slots,
-                                     const ModelParams& params) {
-  model_executor_->write_context_kv(
-      target_hidden, positions, slots, kv_caches_, params);
-}
-
 }  // namespace xllm

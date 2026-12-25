@@ -28,6 +28,7 @@ limitations under the License.
 #include <utility>
 
 #include "core/framework/config/speculative_config.h"
+#include "core/framework/model/seq_lens.h"
 #ifdef TORCH_HIGHER_THAN_PTA6
 #include <torch_npu/csrc/framework/OpCommand.h>
 #else
@@ -122,11 +123,12 @@ std::optional<StaticGraphTaskSignature> static_decode_task_signature(
     const ModelParams& params,
     uint32_t bucket_num_tokens,
     const runtime::Options& options) {
-  const int32_t q_len = params.meta.q_max_seq_len;
-  if (options.enable_fia_decode() || q_len <= 1 ||
+  if (options.enable_fia_decode() || bucket_num_tokens <= 1 ||
       !params.graph.input_tokens_override.defined() ||
       params.meta.num_sequences != 1 ||
-      std::cmp_not_equal(bucket_num_tokens, q_len)) {
+      std::cmp_not_equal(
+          bucket_num_tokens,
+          util::max_query_len(params.attention.host.q_cu_seq_lens))) {
     return std::nullopt;
   }
   return make_static_graph_task_signature(params);
@@ -173,10 +175,14 @@ uint64_t decode_graph_key(uint32_t bucket_num_tokens, uint32_t query_width) {
 bool uses_bound_paged_decode_inputs(CausalLM& model,
                                     const ModelParams& params,
                                     uint32_t num_tokens) {
-  const int32_t query_width = params.meta.q_max_seq_len;
-  return model.is_hybrid_linear_attention() && query_width > 1 &&
-         params.graph.input_tokens_override.defined() &&
-         params.graph.input_tokens_override.numel() == num_tokens &&
+  if (!model.is_hybrid_linear_attention() ||
+      !params.graph.input_tokens_override.defined() ||
+      params.graph.input_tokens_override.numel() != num_tokens) {
+    return false;
+  }
+  const int32_t query_width =
+      util::max_query_len(params.attention.host.q_cu_seq_lens);
+  return query_width > 1 &&
          std::cmp_equal(
              num_tokens,
              static_cast<int64_t>(params.meta.num_sequences) * query_width);
@@ -255,15 +261,6 @@ void hash_graph_key_value(uint64_t& hash, uint64_t value) {
   }
 }
 
-uint64_t get_mla_graph_key(uint32_t bucket_num_tokens,
-                           int32_t capture_kv_seq_len_bucket) {
-  constexpr uint64_t kFnvOffsetBasis = 1469598103934665603ull;
-  uint64_t hash = kFnvOffsetBasis;
-  hash_graph_key_value(hash, bucket_num_tokens);
-  hash_graph_key_value(hash, static_cast<uint64_t>(capture_kv_seq_len_bucket));
-
-  return kMlaGraphKeyMask | (hash & kMlaGraphKeyPayloadMask);
-}
 }  // namespace
 
 void AclGraph::capture(CausalLM* model,
@@ -278,8 +275,8 @@ void AclGraph::capture(CausalLM* model,
   CHECK_GE(bucket_num_tokens, actual_num_tokens);
   num_tokens_ = bucket_num_tokens;
   const auto& options = persistent_param_.options();
-  const bool use_fia_decode =
-      persistent_param_.uses_fia_decode(params.meta.q_max_seq_len);
+  const bool use_fia_decode = persistent_param_.uses_fia_decode(
+      util::max_query_len(params.attention.host.q_cu_seq_lens));
   const auto static_graph_task_signature =
       use_fia_decode
           ? std::nullopt
@@ -840,21 +837,29 @@ AclGraphExecutorImpl::AclGraphExecutorImpl(CausalLM* model,
   }
 }
 
-bool AclGraphExecutorImpl::supports_graph_input(
-    const ModelParams& params) const {
+std::optional<AclGraphExecutorImpl::DecodeLayout>
+AclGraphExecutorImpl::decode_layout(const ModelParams& params) const {
   if (!params.meta.batch_forward_type.is_decode() || args_.n_layers() == 1) {
-    return false;
+    return std::nullopt;
   }
-  if (params.meta.q_max_seq_len <= 1) {
-    return true;
-  }
-  if (options_.cp_size() > 1 || !params.attention.host.is_causal) {
-    return false;
-  }
-
   const auto& host = params.attention.host;
-  return host.q_cu_seq_lens.size() == host.kv_seq_lens.size() + 1 &&
-         util::uniform_q_len(host.q_cu_seq_lens).has_value();
+  const auto width = util::uniform_q_len(host.q_cu_seq_lens);
+  if (!width && util::max_query_len(host.q_cu_seq_lens) > 1) {
+    return std::nullopt;
+  }
+  if (width.value_or(1) == 1) {
+    DecodeLayout layout;
+    if (model_->supports_mla_graph_kv_bucketing()) {
+      layout.mla_kv_bucket_ =
+          get_mla_capture_kv_seq_len_bucket(params, options_);
+    }
+    return layout;
+  }
+  if (options_.cp_size() > 1 || !host.is_causal ||
+      host.q_cu_seq_lens.size() != host.kv_seq_lens.size() + 1) {
+    return std::nullopt;
+  }
+  return DecodeLayout{static_cast<uint32_t>(*width), std::nullopt};
 }
 
 ModelOutput AclGraphExecutorImpl::run(const torch::Tensor& tokens,
@@ -864,7 +869,8 @@ ModelOutput AclGraphExecutorImpl::run(const torch::Tensor& tokens,
   auto run_eager = [&]() {
     return forward_eager(model_, tokens, positions, kv_caches, params);
   };
-  if (!supports_graph_input(params)) {
+  const auto layout = decode_layout(params);
+  if (!layout) {
     VLOG(kGraphExecutorLogVerboseLevel)
         << "ACL graph does not support this input layout";
     COUNTER_INC(num_model_execution_total_eager);
@@ -936,7 +942,7 @@ ModelOutput AclGraphExecutorImpl::run(const torch::Tensor& tokens,
   const uint32_t n_tokens = tokens.size(/*dim=*/0);
   const uint32_t max_local_num_tokens =
       dp_token_nums.size() > 1 ? util::max(dp_token_nums) : n_tokens;
-  const uint32_t query_width = std::max(params.meta.q_max_seq_len, /*b=*/1);
+  const uint32_t query_width = layout->query_width_;
   const uint32_t local_batch_size = n_tokens / query_width;
   const uint32_t max_local_batch_size = max_local_num_tokens / query_width;
 
@@ -974,7 +980,7 @@ ModelOutput AclGraphExecutorImpl::run(const torch::Tensor& tokens,
     return run_eager();
   }
 
-  uint64_t graph_key = get_graph_key(bucket_num_tokens, params);
+  uint64_t graph_key = layout->graph_key(bucket_num_tokens);
   int32_t slot_idx = 0;
   {
     std::lock_guard<std::mutex> lock(graph_slots_mutex_);
@@ -1153,8 +1159,11 @@ void AclGraphExecutorImpl::prepare_graph_input(const torch::Tensor& tokens,
                                                std::vector<KVCache>& kv_caches,
                                                ModelParams& params) {
   if (graph_slot_count_ <= 1 || model_->requires_graph_forward_metadata() ||
-      model_->is_hybrid_linear_attention() || !supports_graph_input(params) ||
-      !is_qwen3_5_dp_graph_step_supported(args_, options_, params)) {
+      model_->is_hybrid_linear_attention()) {
+    return;
+  }
+  const auto layout = decode_layout(params);
+  if (!layout || !is_qwen3_5_dp_graph_step_supported(args_, options_, params)) {
     return;
   }
   if (params.parallel.dp_global_token_nums.size() > 1) {
@@ -1177,12 +1186,12 @@ void AclGraphExecutorImpl::prepare_graph_input(const torch::Tensor& tokens,
   if (graph_num_tokens == 0) {
     return;
   }
-  const uint32_t query_width = std::max(params.meta.q_max_seq_len, /*b=*/1);
+  const uint32_t query_width = layout->query_width_;
   const uint32_t bucket_num_tokens = runtime::get_decode_graph_token_bucket(
       graph_num_tokens,
       graph_num_tokens / query_width,
       options_.enable_graph_mode_decode_no_padding());
-  const uint64_t graph_key = get_graph_key(bucket_num_tokens, params);
+  const uint64_t graph_key = layout->graph_key(bucket_num_tokens);
 
   std::shared_ptr<AclGraph> graph;
   {
@@ -1253,15 +1262,17 @@ std::optional<uint64_t> AclGraphExecutorImpl::find_paged_decode_plan_class(
   return it->second;
 }
 
-uint64_t AclGraphExecutorImpl::get_graph_key(uint32_t bucket_num_tokens,
-                                             const ModelParams& params) const {
-  const uint32_t query_width = std::max(params.meta.q_max_seq_len, /*b=*/1);
-  if (query_width == 1 && model_->supports_mla_graph_kv_bucketing()) {
-    const int32_t capture_kv_seq_len_bucket =
-        get_mla_capture_kv_seq_len_bucket(params, options_);
-    return get_mla_graph_key(bucket_num_tokens, capture_kv_seq_len_bucket);
+uint64_t AclGraphExecutorImpl::DecodeLayout::graph_key(
+    uint32_t bucket_num_tokens) const {
+  if (!mla_kv_bucket_) {
+    return decode_graph_key(bucket_num_tokens, query_width_);
   }
-  return decode_graph_key(bucket_num_tokens, query_width);
+  constexpr uint64_t kFnvOffsetBasis = 1469598103934665603ull;
+  uint64_t hash = kFnvOffsetBasis;
+  hash_graph_key_value(hash, bucket_num_tokens);
+  hash_graph_key_value(hash, static_cast<uint64_t>(*mla_kv_bucket_));
+
+  return kMlaGraphKeyMask | (hash & kMlaGraphKeyPayloadMask);
 }
 
 }  // namespace xllm::npu

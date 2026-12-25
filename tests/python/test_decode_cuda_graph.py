@@ -67,10 +67,10 @@ def test_qwen3_cuda_graph_preserves_outputs_across_replays(
                 {
                     "max_seqs_per_batch": 4,
                     **config,
+                    "num_speculative_tokens": query_width - 1,
                     "enable_graph": enable_graph,
                 }
             ),
-            num_decode_tokens_per_req=query_width,
         )
         executor.bind_kv_caches(
             [

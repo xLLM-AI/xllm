@@ -32,6 +32,7 @@ limitations under the License.
 #include "core/common/global_flags.h"
 #include "core/framework/config/kernel_config.h"
 #include "core/framework/config/speculative_config.h"
+#include "core/framework/model/seq_lens.h"
 #include "core/runtime/decode_graph_bucket.h"
 #include "core/util/utils.h"
 
@@ -582,9 +583,10 @@ std::optional<ModelParams> GraphPersistentParam::update(
     bool update_paged_attention_plan) {
   CHECK_GT(padded_num_tokens, 0) << "padded_num_tokens must be > 0";
   const uint32_t actual_num_tokens = tokens.size(0);
-  const int32_t q_max_seq_len = std::max(params.meta.q_max_seq_len, /*b=*/1);
-  const bool use_fia_decode = uses_fia_decode(q_max_seq_len);
   const auto& q_cu_seq_lens_host = params.attention.host.q_cu_seq_lens;
+  const int32_t q_max_seq_len =
+      std::max(util::max_query_len(q_cu_seq_lens_host), /*b=*/1);
+  const bool use_fia_decode = uses_fia_decode(q_max_seq_len);
   const int64_t actual_seq_len_rows = std::ssize(q_cu_seq_lens_host) - 1;
   const int64_t actual_batch_size = params.meta.num_sequences > 0
                                         ? params.meta.num_sequences

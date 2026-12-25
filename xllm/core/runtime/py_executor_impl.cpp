@@ -23,23 +23,29 @@ limitations under the License.
 #include <algorithm>
 #include <memory>
 #include <optional>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
 #include "common/metrics.h"
 #include "core/framework/config/execution_config.h"
+#include "core/framework/config/model_config.h"
 #include "core/framework/config/speculative_config.h"
 #include "core/framework/encoder_cache/encoder_cache.h"
 #include "core/framework/model/mtp_topk_state.h"
+#include "core/framework/model/seq_lens.h"
 #include "core/framework/multimodal/mm_batch_data.h"
 #include "core/framework/multimodal/mm_data.h"
 #include "core/framework/multimodal/mm_visitor.h"
 #include "core/framework/multimodal/multimodal_utils.h"
+#include "core/framework/sampling/sampler.h"
 #include "core/layers/common/attention_metadata.h"
 #include "core/layers/common/attention_metadata_builder.h"
 #include "core/layers/common/dp_utils.h"
 #include "core/platform/platform.h"
 #include "core/runtime/acl_graph_bucket_policy.h"
+#include "core/runtime/executor.h"
+#include "core/runtime/forward_params.h"
 #include "core/runtime/py_attention_metadata.h"
 #include "core/util/pybind_helper.h"
 #include "models/llm/py_causal_lm.h"
@@ -197,7 +203,11 @@ PyExecutorImpl::PyExecutorImpl(CausalLM* model,
     : py_causal_lm_(dynamic_cast<PyCausalLM*>(model)),
       device_(device),
       enable_mla_(args.enable_mla()),
-      layerwise_split_(options.layerwise_split_size() > 1) {
+      layerwise_split_(options.layerwise_split_size() > 1),
+      dummy_tokens_(SpeculativeConfig::num_decode_tokens_per_req(
+          options.num_speculative_tokens(),
+          options.speculative_algorithm(),
+          options.is_draft_engine())) {
   CHECK(py_causal_lm_ != nullptr) << "PyExecutorImpl requires PyCausalLM";
   const int64_t encoder_cache_bytes = options.encoder_cache_size_bytes(args);
   if (encoder_cache_bytes > 0) {
@@ -232,6 +242,10 @@ PyExecutorImpl::PyExecutorImpl(CausalLM* model,
   executor_config["acl_graph_decode_batch_size_limit"] =
       options.acl_graph_decode_batch_size_limit();
   executor_config["num_speculative_tokens"] = options.num_speculative_tokens();
+  executor_config["speculative_algorithm"] = options.speculative_algorithm();
+  executor_config["is_draft_engine"] = options.is_draft_engine();
+  executor_config["enable_probabilistic_draft"] =
+      options.enable_probabilistic_draft();
   // Ordinary capacity graphs must capture all tiers before the first replay.
   if (options.task_type() == "generate" &&
       (!options.disable_graph_warmup() ||
@@ -254,13 +268,7 @@ PyExecutorImpl::PyExecutorImpl(CausalLM* model,
   executor_config["mm_encoder_graph_capture_shapes"] =
       options.mm_encoder_graph_capture_shapes();
   py_executor_ = executor_module.attr("ModelExecutor")(
-      py_causal_lm_->python_model(),
-      executor_config,
-      parallel_config,
-      SpeculativeConfig::num_decode_tokens_per_req(
-          options.num_speculative_tokens(),
-          options.speculative_algorithm(),
-          options.is_draft_engine()));
+      py_causal_lm_->python_model(), executor_config, parallel_config);
   prepares_graph_input_ =
       py_executor_.attr("prepares_graph_input").cast<bool>();
   supports_layerwise_kv_load_ =
@@ -328,11 +336,127 @@ std::shared_ptr<layer::AttentionMetadata> PyExecutorImpl::claim_attn_metadata(
   return resolve_attn_metadata(params);
 }
 
+namespace {
+
+py::dict sampling_batch(const SamplingParameters& p) {
+  py::dict batch;
+  auto add = [&](const char* key, const torch::Tensor& value) {
+    if (value.defined()) {
+      batch[key] = value;
+    }
+  };
+#define ADD_TENSOR(field) add(#field, p.field())
+  ADD_TENSOR(min_token_ids);
+  ADD_TENSOR(min_tokens_remaining);
+  ADD_TENSOR(min_token_positions);
+  ADD_TENSOR(bad_words);
+  ADD_TENSOR(bad_word_suffix);
+  ADD_TENSOR(filter_bitmask);
+  ADD_TENSOR(logits_bias);
+  if (p.unique_token_ids().defined()) {
+    ADD_TENSOR(prefix_tokens);
+    ADD_TENSOR(frequency_penalties);
+    ADD_TENSOR(presence_penalties);
+    ADD_TENSOR(repetition_penalties);
+    batch["unique_token_ids"] = p.unique_token_ids();
+    ADD_TENSOR(unique_token_counts);
+    ADD_TENSOR(unique_token_ids_lens);
+  }
+  if (!p.is_all_greedy()) {
+    ADD_TENSOR(temperatures);
+    ADD_TENSOR(min_p);
+    ADD_TENSOR(top_k);
+    ADD_TENSOR(top_p);
+    if (p.sampling_mode() != SamplingMode::GREEDY) {
+      batch["random"] = true;
+      ADD_TENSOR(do_sample);
+      ADD_TENSOR(seeds);
+      ADD_TENSOR(seed_offsets);
+    }
+    if (p.logprobs()) {
+      if (ModelConfig::get_instance().enable_qwen3_reranker()) {
+        batch["rerank_token_ids"] = py::make_tuple(kNoTokenId, kYesTokenId);
+      } else {
+        batch["max_top_logprobs"] = p.max_top_logprobs();
+      }
+    }
+  }
+#undef ADD_TENSOR
+  return batch;
+}
+
+SampleOutput unpack_sample(const py::tuple& result) {
+  SampleOutput sample;
+  sample.next_tokens = tensor_from_python(result[0]);
+  sample.logprobs = tensor_from_python(result[1]);
+  sample.top_logprobs = tensor_from_python(result[2]);
+  sample.top_tokens = tensor_from_python(result[3]);
+  sample.selected_embeddings = tensor_from_python(result[4]);
+  return sample;
+}
+
+}  // namespace
+
+PyExecutorImpl& Executor::python() {
+  auto* executor = dynamic_cast<PyExecutorImpl*>(impl_.get());
+  CHECK(executor) << "Expected a Python model executor";
+  return *executor;
+}
+
+void PyExecutorImpl::set_draft(PyExecutorImpl& draft) {
+  py::gil_scoped_acquire gil;
+  py_executor_.attr(/*key=*/"set_draft")(draft.py_executor_);
+  draft_ = &draft;
+}
+
+std::vector<torch::Tensor> PyExecutorImpl::draft_forward(
+    const torch::Tensor& query,
+    const torch::Tensor& hidden,
+    const SamplingParameters& params) {
+  py::gil_scoped_acquire gil;
+  return py_executor_.attr(/*key=*/"runner")
+      .attr(/*key=*/"draft_forward")(query, hidden, sampling_batch(params))
+      .cast<std::vector<torch::Tensor>>();
+}
+
+SampleOutput PyExecutorImpl::target_forward(
+    const torch::Tensor& hidden,
+    const SamplingParameters& params,
+    const std::vector<torch::Tensor>& proposal) {
+  py::gil_scoped_acquire gil;
+  return unpack_sample(py_executor_.attr(/*key=*/"runner")
+                           .attr(/*key=*/"target_forward")(
+                               hidden, sampling_batch(params), proposal));
+}
+
+SampleOutput PyExecutorImpl::run(const torch::Tensor& tokens,
+                                 const torch::Tensor& positions,
+                                 std::vector<KVCache>& kv_caches,
+                                 ModelParams& params,
+                                 const SamplingParameters& sampling,
+                                 const ForwardInput* draft) {
+  torch::NoGradGuard no_grad;
+  return execute<SampleOutput>(
+      tokens, positions, kv_caches, params, &sampling, draft);
+}
+
 ModelOutput PyExecutorImpl::run(const torch::Tensor& tokens,
                                 const torch::Tensor& positions,
                                 std::vector<KVCache>& kv_caches,
                                 ModelParams& params) {
   torch::NoGradGuard no_grad;
+  return execute<ModelOutput>(tokens, positions, kv_caches, params);
+}
+
+template <typename Output>
+Output PyExecutorImpl::execute(const torch::Tensor& tokens,
+                               const torch::Tensor& positions,
+                               std::vector<KVCache>& kv_caches,
+                               ModelParams& params,
+                               const SamplingParameters* sampling,
+                               const ForwardInput* draft) {
+  auto draft_metadata =
+      draft ? draft_->claim_attn_metadata(draft->input_params) : nullptr;
   PyCausalLM::set_active_instance(py_causal_lm_);
 
   const std::shared_ptr<layer::AttentionMetadata> attn_metadata =
@@ -354,11 +478,10 @@ ModelOutput PyExecutorImpl::run(const torch::Tensor& tokens,
     }
   }
   py::gil_scoped_acquire gil;
-
   bind_kv_caches(kv_caches);
 
   py::object py_metadata =
-      py::cast(PyAttentionMetadataView(attn_metadata, params));
+      py::cast(PyAttentionMetadataView(attn_metadata, params, dummy_tokens_));
   COUNTER_INC(num_model_execution_total_eager);
 
   py::object input_embedding =
@@ -506,6 +629,20 @@ ModelOutput PyExecutorImpl::run(const torch::Tensor& tokens,
              !layer::all_dp_ranks_are_decode(params)) {
     graph_kwargs["mixed_dp"] = true;
   }
+  if constexpr (std::is_same_v<Output, SampleOutput>) {
+    graph_kwargs["sampling"] = sampling_batch(*sampling);
+    if (draft) {
+      auto& query = draft->input_params;
+      graph_kwargs["draft"] =
+          py::make_tuple(draft->token_ids,
+                         draft->positions,
+                         PyAttentionMetadataView(
+                             draft_metadata, query, draft_->dummy_tokens_));
+      COUNTER_INC(num_model_execution_total_eager);
+    } else if (sampling->num_sample_seqs()) {
+      graph_kwargs["indices"] = optional_tensor(sampling->logits_indices());
+    }
+  }
   py::object hidden_obj =
       py_executor_.attr("execute")(execution_tokens,
                                    positions_arg,
@@ -517,45 +654,76 @@ ModelOutput PyExecutorImpl::run(const torch::Tensor& tokens,
                                    eplb_decode_token_mask,
                                    params.meta.is_graph_warmup,
                                    **graph_kwargs);
-  if (py::isinstance<py::tuple>(hidden_obj)) {
-    py::tuple output = hidden_obj.cast<py::tuple>();
-    CHECK(output.size() == 2 || output.size() == 3)
-        << "Python model tuple output must be (hidden_states, "
-           "aux_hidden_states) or (hidden_states, aux_hidden_states, "
-           "mtp_topk_indices)";
-    ModelOutput model_output(output[0].cast<torch::Tensor>());
-    if (!output[1].is_none()) {
-      model_output.aux_hidden_states = output[1].cast<torch::Tensor>();
+  if constexpr (std::is_same_v<Output, SampleOutput>) {
+    auto result = hidden_obj.cast<py::tuple>();
+    COUNTER_ADD(execution_latency_seconds_model, result[4].cast<double>());
+    COUNTER_ADD(speculative_execution_latency_seconds_draft,
+                result[1].cast<double>());
+    COUNTER_ADD(speculative_execution_latency_seconds_target,
+                result[2].cast<double>());
+    COUNTER_ADD(speculative_execution_latency_seconds_validation,
+                result[3].cast<double>());
+    return unpack_sample(result[0].cast<py::tuple>());
+  } else {
+    if (py::isinstance<py::tuple>(hidden_obj)) {
+      py::tuple output = hidden_obj.cast<py::tuple>();
+      CHECK(output.size() == 2 || output.size() == 3)
+          << "Python model tuple output must be (hidden_states, "
+             "aux_hidden_states) or (hidden_states, aux_hidden_states, "
+             "mtp_topk_indices)";
+      ModelOutput model_output(output[0].cast<torch::Tensor>());
+      if (!output[1].is_none()) {
+        model_output.aux_hidden_states = output[1].cast<torch::Tensor>();
+      }
+      if (output.size() == 3 && !output[2].is_none()) {
+        model_output.mtp_topk_state =
+            MtpTopkState::from_tensor(output[2].cast<torch::Tensor>());
+      }
+      return model_output;
     }
-    if (output.size() == 3 && !output[2].is_none()) {
-      model_output.mtp_topk_state =
-          MtpTopkState::from_tensor(output[2].cast<torch::Tensor>());
-    }
-    return model_output;
+    return ModelOutput(hidden_obj.cast<torch::Tensor>());
   }
-  return ModelOutput(hidden_obj.cast<torch::Tensor>());
 }
 
-void PyExecutorImpl::write_context_kv(const torch::Tensor& target_hidden,
-                                      const torch::Tensor& positions,
-                                      const torch::Tensor& slots,
-                                      const std::vector<KVCache>& kv_caches,
-                                      const ModelParams& params) {
-  torch::NoGradGuard no_grad;
+void PyExecutorImpl::bind_draft_cache(const std::vector<KVCache>& caches) {
   py::gil_scoped_acquire gil;
+  PyCausalLM::set_active_instance(draft_->py_causal_lm_);
+  draft_->bind_kv_caches(caches);
   PyCausalLM::set_active_instance(py_causal_lm_);
-  bind_kv_caches(kv_caches);
-  const auto result = py_executor_.attr(/*key=*/"write_context_kv")(
-      target_hidden,
-      positions,
-      slots,
-      py_layer_synchronizer(params),
-      params.meta.batch_forward_type.is_decode());
-  if (!result.cast<bool>()) {
-    PyErr_SetString(PyExc_RuntimeError,
-                    /*string=*/"Failed to record draft context KV completion");
-    throw py::error_already_set();
+}
+
+void PyExecutorImpl::draft_extend(const ForwardInput& input,
+                                  const torch::Tensor& hidden,
+                                  const torch::Tensor& positions,
+                                  const torch::Tensor& accepted) {
+  py::gil_scoped_acquire gil;
+  auto& params = input.input_params;
+  const auto& attention = params.attention.device;
+  py::kwargs kwargs;
+  if (!accepted.defined() && !params.multi_block_tables.empty()) {
+    kwargs["swa"] = py::make_tuple(params.multi_block_tables.front(),
+                                   attention.q_cu_seq_lens,
+                                   attention.kv_seq_lens);
+    const auto& starts = params.meta.swa_replay.decoder_starts;
+    if (!starts.empty()) {
+      const auto& host = params.attention.host;
+      const auto lengths = util::q_seq_lens_view(host.q_cu_seq_lens);
+      CHECK_EQ(starts.size(), lengths.size());
+      std::vector<int32_t> tail(starts.size());
+      for (size_t i = 0; i < starts.size(); ++i) {
+        tail[i] =
+            std::clamp(host.kv_seq_lens[i] - starts[i], /*lo=*/0, lengths[i]);
+      }
+      kwargs["tail"] = tail;
+    }
   }
+  py_executor_.attr(/*key=*/"runner")
+      .attr(/*key=*/"draft_extend")(hidden,
+                                    positions,
+                                    attention.new_cache_slots,
+                                    optional_tensor(accepted),
+                                    py_layer_synchronizer(params),
+                                    **kwargs);
 }
 
 void PyExecutorImpl::prepare_graph_input(const torch::Tensor& tokens,
@@ -583,7 +751,7 @@ void PyExecutorImpl::prepare_graph_input(const torch::Tensor& tokens,
   py_executor_.attr("prepare_graph_input")(
       tokens,
       decode_positions(positions),
-      py::cast(PyAttentionMetadataView(attn_metadata, params)));
+      py::cast(PyAttentionMetadataView(attn_metadata, params, dummy_tokens_)));
 }
 
 }  // namespace xllm

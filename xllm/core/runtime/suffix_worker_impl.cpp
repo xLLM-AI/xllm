@@ -33,11 +33,7 @@ SuffixWorkerImpl::SuffixWorkerImpl(const ParallelArgs& parallel_args,
                                    const torch::Device& device,
                                    const runtime::Options& options,
                                    WorkerType worker_type)
-    : SpeculativeWorkerImpl(parallel_args,
-                            device,
-                            options,
-                            options,
-                            worker_type),
+    : SpeculativeWorkerImpl(parallel_args, device, options, worker_type),
       suffix_cache_(options_.speculative_suffix_cache_max_depth(),
                     options_.speculative_suffix_max_cached_requests()) {}
 
@@ -207,6 +203,8 @@ std::optional<ForwardOutput> SuffixWorkerImpl::step_decode(
     CHECK(compute_stream_->wait_event(input.runtime.metadata_ready_event))
         << "failed to wait Suffix input metadata ready event";
     prepare_validate_inputs(input, validate_input, draft_tokens_flat);
+    validate_input.sampling_params.logits_indices() =
+        arange_indices(validate_input.token_ids.numel(), device_);
     validate_input.runtime.metadata_ready_event =
         compute_stream_->record_event_or_sync();
   }

@@ -330,7 +330,6 @@ void build_decode_metadata(ModelParams& input_params, DecodeBuildBuffers& buf) {
   auto& q_cu_seq_lens = input_params.attention.host.q_cu_seq_lens;
   q_cu_seq_lens = std::move(buf.out_q_cu_seq_lens_);
   meta.num_sequences = static_cast<int32_t>(q_cu_seq_lens.size()) - 1;
-  meta.q_max_seq_len = util::max_query_len(q_cu_seq_lens);
   update_kv_lengths_and_slots(input_params, buf);
   if (!buf.out_multi_block_tables.empty()) {
     auto& tables = input_params.multi_block_tables;

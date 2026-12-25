@@ -32,6 +32,9 @@ limitations under the License.
 namespace xllm {
 
 class ProcessGroup;
+class ForwardInput;
+class SampleOutput;
+class SamplingParameters;
 
 struct DecodeGraphTaskSignal {
   int64_t linear_state_id = 0;
@@ -52,11 +55,12 @@ class ExecutorImpl {
                           std::vector<KVCache>& kv_caches,
                           ModelParams& params) = 0;
 
-  virtual void write_context_kv(const torch::Tensor& target_hidden,
-                                const torch::Tensor& positions,
-                                const torch::Tensor& slots,
-                                const std::vector<KVCache>& kv_caches,
-                                const ModelParams& params);
+  virtual SampleOutput run(const torch::Tensor& tokens,
+                           const torch::Tensor& positions,
+                           std::vector<KVCache>& kv_caches,
+                           ModelParams& params,
+                           const SamplingParameters& sampling,
+                           const ForwardInput* draft);
 
   virtual void prepare_graph_input(const torch::Tensor& /*tokens*/,
                                    const torch::Tensor& /*positions*/,

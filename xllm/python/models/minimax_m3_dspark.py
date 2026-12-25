@@ -37,6 +37,7 @@ from xllm.python.layers import (
     RowParallelLinear,
 )
 from xllm.python.layers.layernorm import GemmaRMSNorm
+from xllm.python.layers.markov_head import MarkovHead
 from xllm.python.layers.rotary_embedding import gather_half_rope_cos_sin
 from xllm.python.model_executor.forward_context import record_layer_event
 from xllm.python.model_loader import (
@@ -47,7 +48,7 @@ from xllm.python.model_loader import (
     load_causal_lm_weights,
     load_gqa_fused_attention,
 )
-from xllm.python.models.dspark import DSparkForCausalLMBase
+from xllm.python.models.base import PyModelBase
 from xllm.python.models.qwen3_dflash import DFlashContextProjection
 from xllm.python.models.qwen3_dspark import Qwen3DSparkConfig
 
@@ -271,17 +272,12 @@ class MiniMaxM3DSparkModel(nn.Module):
         return projected
 
 
-class MiniMaxM3DSparkForCausalLM(DSparkForCausalLMBase):
+class MiniMaxM3DSparkForCausalLM(PyModelBase):
     def __init__(self, config: dict[str, Any], parallel_config: dict[str, Any], device: torch.device) -> None:
         cfg = MiniMaxM3DSparkConfig.from_dict(config, parallel_config)
         cfg.validate()
-        super().__init__(
-            vocab_size=cfg.vocab_size,
-            draft_vocab_size=cfg.draft_vocab_size,
-            markov_rank=cfg.markov_rank,
-            dtype=cfg.dtype,
-            device=device,
-        )
+        super().__init__()
+        self.markov_head = MarkovHead(cfg, device)
         self.cfg = cfg
         self.model = MiniMaxM3DSparkModel(cfg, device)
         self.lm_head = None

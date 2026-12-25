@@ -72,8 +72,6 @@ cc_library(
     suffix_worker_impl.h
     eagle3_worker_impl.h
     dflash_worker_impl.h
-    dflash2_worker_impl.h
-    dspark_worker_impl.h
     worker_rendezvous.h
   SRCS
     executor.cpp
@@ -114,8 +112,6 @@ cc_library(
     suffix_worker_impl.cpp
     eagle3_worker_impl.cpp
     dflash_worker_impl.cpp
-    dflash2_worker_impl.cpp
-    dspark_worker_impl.cpp
   DEPS
     :content_hash
     :decode_graph_bucket

@@ -843,7 +843,6 @@ def test_context_kv_eager_fallback_keeps_cache_and_synchronizer(
     expected_success = not layer_synchronized
     model.model.context_projection_weight = hidden
     model.model.write_context_kv = MagicMock(return_value=hidden if expected_success else None)
-    model.model.write_decode_context_kv = MagicMock(return_value=hidden if expected_success else None)
     with patch("xllm.python.model_executor.executor._create_attention_backend", return_value=StubAttentionBackend()):
         executor = ModelExecutor(model, *split_parallel_config({**config, "max_seqs_per_batch": 2}))
     cache = torch.empty(2, 4, 2, 64)
@@ -858,5 +857,5 @@ def test_context_kv_eager_fallback_keeps_cache_and_synchronizer(
         replay.assert_not_called()
         assert executor.write_context_kv(hidden, slots, slots, synchronizer, is_decode=True) is expected_success
     assert replay.call_count == int(not layer_synchronized)
-    model.model.write_context_kv.assert_called_once_with(hidden, slots, slots, caches, synchronizer)
-    model.model.write_decode_context_kv.assert_called_once_with(hidden, slots, slots, caches, synchronizer)
+    assert model.model.write_context_kv.call_count == 2
+    model.model.write_context_kv.assert_called_with(hidden, slots, slots, caches, synchronizer)

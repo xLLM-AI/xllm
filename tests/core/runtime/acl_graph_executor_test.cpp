@@ -998,7 +998,6 @@ TEST_P(HybridSpecVerifyPaddingTest, MetadataCoversBucketPadding) {
   ModelParams& params = params_owner;
   params.meta.batch_forward_type = BatchForwardType::DECODE;
   params.meta.num_sequences = kNumSequences;
-  params.meta.q_max_seq_len = kSpecWidth;
   util::fill_query_start_loc(params.attention.host.q_cu_seq_lens,
                              std::vector<int32_t>(kNumSequences, kSpecWidth));
   params.attention.host.kv_seq_lens.assign(kNumSequences, 8);
@@ -1154,7 +1153,6 @@ TEST(AclGraphPersistentParamTest, SpecVerifyGraphUpdateSupportsRuntimeBatch) {
   ModelParams& params = params_owner;
   params.meta.batch_forward_type = BatchForwardType::DECODE;
   params.meta.num_sequences = kBatchSize;
-  params.meta.q_max_seq_len = kSpecWidth;
   params.attention.host.kv_seq_lens = {20, 30};
   params.attention.host.new_cache_slots = {31, 32, 33, 34, 41, 42, 43, 44};
   params.attention.host.block_tables =

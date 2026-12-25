@@ -18,6 +18,7 @@ limitations under the License.
 #include <glog/logging.h>
 #include <torch/torch.h>
 
+#include "core/framework/model/seq_lens.h"
 #include "core/framework/multimodal/mm_visitor.h"
 #include "platform/device.h"
 #include "platform/platform.h"
@@ -64,7 +65,7 @@ ModelOutput VlmExecutorImpl::run(const torch::Tensor& tokens,
   if (params.has_multimodal_input()) {
     prepare_multimodal_embeddings(tokens, params);
   } else if (params.meta.batch_forward_type.is_decode() &&
-             params.meta.q_max_seq_len <= 1) {
+             util::max_query_len(params.attention.host.q_cu_seq_lens) <= 1) {
     // Decode uses identical mRoPE rows and lets the graph embed persistent
     // tokens.
     const torch::Tensor decode_positions =

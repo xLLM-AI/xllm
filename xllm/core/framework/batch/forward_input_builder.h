@@ -72,8 +72,6 @@ class ForwardInputBuilder final {
 
     // Sequence metadata
     BatchForwardType batch_forward_type;
-    uint32_t max_seq_len = 0;
-    uint32_t q_max_seq_len = 0;
     // Tracking token counts in KV cache for linear-attention state setup.
     std::vector<int32_t> kv_cache_tokens_nums;
     std::vector<uint8_t> is_prefilling;

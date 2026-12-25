@@ -37,7 +37,8 @@ void register_attention_metadata_views(pybind11::module_& module);
 class PyAttentionMetadataView final {
  public:
   PyAttentionMetadataView(std::shared_ptr<layer::AttentionMetadata> metadata,
-                          ModelParams& params);
+                          ModelParams& params,
+                          int32_t dummy_tokens);
 
   int64_t batch_id() const;
   const torch::Tensor& slot_mapping() const;

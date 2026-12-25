@@ -300,7 +300,8 @@ void MusaGraphPersistentParam::update_llm_decode_metadata_fast_path(
     const ModelParams& params,
     uint32_t padded_num_tokens) {
   const int64_t actual_num_tokens = tokens.size(/*dim=*/0);
-  const int32_t query_width = std::max(params.meta.q_max_seq_len, /*b=*/1);
+  const int32_t query_width = std::max(
+      util::max_query_len(params.attention.host.q_cu_seq_lens), /*b=*/1);
   const int64_t actual_batch_size = params.meta.actual_num_sequences > 0
                                         ? params.meta.actual_num_sequences
                                         : actual_num_tokens / query_width;
@@ -468,7 +469,8 @@ std::shared_ptr<layer::AttentionMetadata> MusaGraphPersistentParam::update(
 
   const uint32_t actual_num_tokens = tokens.size(0);
   const bool is_decode = params.meta.batch_forward_type.is_decode();
-  const int32_t query_width = std::max(params.meta.q_max_seq_len, /*b=*/1);
+  const int32_t query_width = std::max(
+      util::max_query_len(params.attention.host.q_cu_seq_lens), /*b=*/1);
   const int64_t actual_batch_size =
       params.meta.actual_num_sequences > 0 ? params.meta.actual_num_sequences
       : is_decode                          ? actual_num_tokens / query_width
@@ -1343,7 +1345,6 @@ ModelOutput MusaGraphExecutorImpl::run(const torch::Tensor& tokens,
     return result;
   }
 
-  const uint32_t query_width = std::max(params.meta.q_max_seq_len, /*b=*/1);
   if (params.meta.batch_forward_type.is_chunked_prefill() ||
       params.meta.batch_forward_type.is_mixed()) {
     COUNTER_INC(num_model_execution_total_eager);
@@ -1358,11 +1359,12 @@ ModelOutput MusaGraphExecutorImpl::run(const torch::Tensor& tokens,
     COUNTER_INC(num_model_execution_total_eager);
     return model_->forward(tokens, positions, kv_caches, params);
   }
+  const auto& offsets = params.attention.host.q_cu_seq_lens;
+  const auto uniform = util::uniform_q_len(offsets);
+  const uint32_t query_width =
+      uniform ? *uniform : std::max(util::max_query_len(offsets), /*b=*/1);
   if (is_decode && query_width > 1) {
-    const auto& q_cu_seq_lens = params.attention.host.q_cu_seq_lens;
-    CHECK(
-        util::uniform_q_len(params.attention.host.q_cu_seq_lens).has_value() &&
-        n_tokens == (q_cu_seq_lens.size() - 1) * query_width)
+    CHECK(uniform && n_tokens == (offsets.size() - 1) * query_width)
         << "MUSA decode requires uniform query widths";
   }
   const uint32_t bucket_num_tokens =

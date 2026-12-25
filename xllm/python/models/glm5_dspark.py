@@ -32,6 +32,7 @@ from xllm.python.layers import (
     RotaryEmbedding,
     RowParallelLinear,
 )
+from xllm.python.layers.markov_head import MarkovHead
 from xllm.python.layers.rotary_embedding import apply_rotary_half, gather_half_rope_cos_sin
 from xllm.python.model_executor.forward_context import LayerSynchronizer, get_forward_context, record_layer_event
 from xllm.python.model_loader import (
@@ -41,7 +42,7 @@ from xllm.python.model_loader import (
     load_causal_lm_weights,
     mla_head_split,
 )
-from xllm.python.models.dspark import DSparkForCausalLMBase
+from xllm.python.models.base import PyModelBase
 from xllm.python.models.qwen3_dflash import DFlashContextProjection, load_draft_lm_head
 from xllm.python.models.qwen3_dspark import Qwen3DSparkConfig
 
@@ -257,7 +258,7 @@ class Glm5DSparkModel(nn.Module):
             self.embed_tokens = embedding
 
 
-class Glm5DSparkForCausalLM(DSparkForCausalLMBase):
+class Glm5DSparkForCausalLM(PyModelBase):
     def __init__(self, config: dict[str, Any], parallel_config: dict[str, Any], device: torch.device) -> None:
         if int(parallel_config.get("kv_split_size", 1)) > 1 or int(parallel_config.get("cp_size", 1)) > 1:
             raise NotImplementedError(
@@ -265,13 +266,8 @@ class Glm5DSparkForCausalLM(DSparkForCausalLMBase):
             )
         cfg = Glm5DSparkConfig.from_dict(config, parallel_config)
         cfg.validate()
-        super().__init__(
-            vocab_size=cfg.vocab_size,
-            draft_vocab_size=cfg.draft_vocab_size,
-            markov_rank=cfg.markov_rank,
-            dtype=cfg.dtype,
-            device=device,
-        )
+        super().__init__()
+        self.markov_head = MarkovHead(cfg, device)
         self.cfg = cfg
         self.model = Glm5DSparkModel(cfg, device)
         self.lm_head = None
