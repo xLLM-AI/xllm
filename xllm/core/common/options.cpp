@@ -49,11 +49,14 @@ void Options::resolve_prefill_options() {
                                      /*enable_fair_budget=*/false);
   max_tokens_per_chunk_for_prefill(
       static_cast<int32_t>(prefill_policy.chunk_tokens()));
-  // Suffix proposes tokens only during generation. A shared launch config
-  // must not replace the pooling worker with a speculative decoder.
-  if ((task_type() == "embed" || task_type() == "mm_embed") &&
-      SpeculativeConfig::is_suffix_algorithm(speculative_algorithm())) {
-    num_speculative_tokens(0);
+  if (task_type() == "embed" || task_type() == "mm_embed") {
+    if (SpeculativeConfig::is_suffix_algorithm(speculative_algorithm())) {
+      num_speculative_tokens(0);
+    }
+    if (num_speculative_tokens() == 0 && enable_schedule_overlap()) {
+      LOG(WARNING) << "Disable schedule overlap for embedding tasks.";
+      enable_schedule_overlap(false);
+    }
   }
   if (task_type() == "mm_embed") {
     enable_chunked_prefill(false);

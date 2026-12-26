@@ -61,9 +61,7 @@ limitations under the License.
 namespace xllm {
 
 LLMMaster::LLMMaster(const Options& options)
-    : Master(options,
-             options.num_speculative_tokens() > 0 ? EngineType::SSM
-                                                  : EngineType::LLM),
+    : Master(options, EngineType::LLM),
       master_status_(options.master_status()) {
 #if defined(USE_NPU)
   resolve_npu_kernel_backend(&options_, /*model_component=*/"causal_lm");
@@ -74,17 +72,9 @@ LLMMaster::LLMMaster(const Options& options)
   const std::string& model_type = model_args_.model_type();
   options_.validate(model_type);
   options_.enable_mla(model_args_.enable_mla());
-  const bool speculative_enabled = engine_type() == EngineType::SSM;
   const std::optional<std::string> cp_error =
       validate_context_parallel_config(options_, engine_type(), model_type);
   CHECK(!cp_error.has_value()) << cp_error.value();
-
-  if (!speculative_enabled &&
-      (options_.task_type() == "embed" || options_.task_type() == "mm_embed")) {
-    options_.enable_schedule_overlap(false);
-    LOG(WARNING) << "Force to disable schedule overlap for embedding model, "
-                    "avoiding performance degradation.";
-  }
 
   runtime::Options engine_options = create_runtime_options(options_, devices_);
 

@@ -136,15 +136,13 @@ std::optional<std::string> join_message_texts(
 }  // namespace
 
 VLMMaster::VLMMaster(const Options& options)
-    : Master(options,
-             options.num_speculative_tokens() > 0 ? EngineType::VLMSSM
-                                                  : EngineType::VLM),
+    : Master(options, EngineType::VLM),
       master_status_(options.master_status()) {
   const std::string model_type =
       get_model_type(options_.model_path(), options_.backend());
-#if defined(USE_NPU)
   const bool multimodal = xllm::supports_multimodal(
       model_type, model_load_mode(options_.backend()));
+#if defined(USE_NPU)
   resolve_npu_kernel_backend(&options_,
                              multimodal ? "causal_vlm" : "causal_lm");
 #endif
@@ -153,32 +151,28 @@ VLMMaster::VLMMaster(const Options& options)
   const bool is_python_model = options_.uses_python_model();
   CHECK(!options_.enable_disagg_pd() ||
         options_.kv_cache_transfer_mode() == "PUSH" ||
-        (is_python_model && options_.kv_cache_transfer_mode() == "PULL"))
-      << "Disaggregated VLM PULL requires a Python model implementation.";
-  const bool speculative_enabled = engine_type() == EngineType::VLMSSM;
+        ((!multimodal || is_python_model) &&
+         options_.kv_cache_transfer_mode() == "PULL"))
+      << "Disaggregated PULL for multimodal models requires a Python model.";
   const std::optional<std::string> cp_error =
       validate_context_parallel_config(options_, engine_type(), model_type);
   CHECK(!cp_error.has_value()) << cp_error.value();
-
-  if (is_python_model && !speculative_enabled &&
-      (options_.task_type() == "embed" || options_.task_type() == "mm_embed")) {
-    options_.enable_schedule_overlap(false);
-    LOG(WARNING) << "Disable schedule overlap for embedding tasks.";
-  }
 
   runtime::Options engine_options = create_runtime_options(options_, devices_);
   engine_options.max_encoder_cache_size(options_.max_encoder_cache_size())
       .max_processor_cache_items(options_.max_processor_cache_items());
 
   if (engine_options.draft_model_path()) {
-    CHECK(
-        !options_.enable_disagg_pd() ||
-        (Platform::is_npu() && is_python_model &&
-         SpeculativeConfig::is_mtp_algorithm(options_.speculative_algorithm())))
-        << "Disaggregated speculative VLM requires Python NPU MTP.";
-    CHECK(!options_.enable_service_routing() || options_.enable_disagg_pd() ||
-          is_python_model)
-        << "Co-located speculative VLM routing requires a Python model.";
+    if (multimodal) {
+      CHECK(!options_.enable_disagg_pd() ||
+            (Platform::is_npu() && is_python_model &&
+             SpeculativeConfig::is_mtp_algorithm(
+                 options_.speculative_algorithm())))
+          << "Disaggregated speculative VLM requires Python NPU MTP.";
+      CHECK(!options_.enable_service_routing() || options_.enable_disagg_pd() ||
+            is_python_model)
+          << "Co-located speculative VLM routing requires a Python model.";
+    }
     speculative_engine_ = std::make_unique<SpeculativeEngine>(
         std::make_unique<VLMEngine>(engine_options));
     draft_model_residency_coordinator_ =
@@ -837,7 +831,8 @@ void VLMMaster::run() {
 
   if (!is_sleeping() && !requires_wakeup() &&
       !options_.enable_offline_inference() && !options_.enable_disagg_pd() &&
-      !options_.disable_graph_warmup() && model_args_.image_token_id() != 0) {
+      !options_.disable_graph_warmup() && options_.task_type() == "generate" &&
+      supports_multimodal() && model_args_.image_token_id() != 0) {
     warmup_multimodal();
   }
 }

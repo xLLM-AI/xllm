@@ -90,6 +90,21 @@ TEST_P(RuntimeOptionsCreatorTest, SuffixUsesTargetOnlyAndPreservesCacheLimits) {
   EXPECT_FALSE(actual.draft_model_path().has_value());
 }
 
+TEST_P(RuntimeOptionsCreatorTest, SuffixEmbeddingUsesNonOverlappingPooling) {
+  for (const auto* task : {"embed", "mm_embed"}) {
+    options_.task_type(task)
+        .enable_schedule_overlap(/*value=*/true)
+        .speculative_algorithm(/*value=*/"Suffix")
+        .num_speculative_tokens(/*value=*/3);
+    options_.resolve_prefill_options();
+
+    const runtime::Options actual = create_runtime_options(options_, {});
+
+    EXPECT_EQ(actual.num_speculative_tokens(), 0) << task;
+    EXPECT_FALSE(actual.enable_schedule_overlap()) << task;
+  }
+}
+
 TEST_P(RuntimeOptionsCreatorTest,
        DisabledSpeculationDoesNotLoadConfiguredDraft) {
   options_.num_speculative_tokens(/*value=*/0)

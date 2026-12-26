@@ -59,7 +59,7 @@ class Master {
  private:
   static void handle_shutdown_signal(int signum);
   static std::atomic<bool> idle_running_;
-  const EngineType engine_type_;
+  EngineType engine_type_;
   std::thread idle_thread_;
 };
 

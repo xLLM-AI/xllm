@@ -180,6 +180,16 @@ def test_generation_checkpoint_still_requires_untied_output_head(config: dict[st
         model.load_weights([state])
 
 
+def test_context_parallel_ranks_replicate_the_tp_output_shard(config: dict[str, object]) -> None:
+    parallel = {"tp_size": 2, "cp_size": 2, "cp_rank": 1, "world_size": 4}
+    model = Qwen3ForCausalLM(config, parallel, torch.device("cpu"))
+    assert model.lm_head is not None
+    assert model.lm_head.weight.shape == (4, 4)
+
+    with pytest.raises(ValueError, match="world_size"):
+        Qwen3ForCausalLM(config, parallel | {"world_size": 2}, torch.device("cpu"))
+
+
 def test_generation_still_requires_vocab_divisible_by_tp(config: dict[str, object]) -> None:
     with pytest.raises(AssertionError):
         Qwen3ForCausalLM(*split_parallel_config(config | {"vocab_size": 9, "tp_size": 2}), torch.device("cpu"))

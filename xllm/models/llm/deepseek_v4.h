@@ -537,8 +537,7 @@ class DeepseekV4ModelImpl
                                         /*requires_grad=*/false);
 
     for (int32_t i = 0; i < model_args.n_layers(); ++i) {
-      auto layer = layer::DeepseekV4DecoderLayer(context, i);
-      layers_.push_back(layer);
+      add_decoder_layer(layer::DeepseekV4DecoderLayer(context, i));
     }
   }
 

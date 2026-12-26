@@ -21,10 +21,10 @@ limitations under the License.
 
 #include <memory>
 #include <optional>
+#include <utility>
 
 #include "common/metrics.h"
 #include "core/framework/config/load_config.h"
-#include "core/framework/config/model_config.h"
 #include "core/kv_cache/storage/kv_cache.h"
 #include "framework/model/model_params.h"
 #include "models/model_registry.h"
@@ -42,9 +42,7 @@ bool EmbedVLMWorkerImpl::init_model(ModelContext& context) {
   CHECK(model_ == nullptr) << "Model is already initialized.";
 
   context.set_encoder_embedding_mode(false);
-  model_ = ModelConfig::is_python_model_impl(context.get_model_impl())
-               ? create_decoder_model(context)
-               : create_vlm_model(context);
+  model_ = create_decoder_model(context);
   CHECK(model_ != nullptr) << "Failed to create model.";
   model_executor_ = std::make_unique<Executor>(model_.get(), context, options_);
 
@@ -99,7 +97,9 @@ std::optional<ForwardOutput> EmbedVLMWorkerImpl::step(
       sample_output.embeddings =
           model_->pooler(hidden_states, sampling_params.logits_indices());
     }
-    output.sample_output = sample_output;
+    output.sample_output = std::move(sample_output);
+    output.logprobs = sampling_params.logprobs();
+    output.max_top_logprobs = sampling_params.max_top_logprobs();
   }
   ret = device_.synchronize_default_stream();
   return output;

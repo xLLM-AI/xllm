@@ -120,6 +120,7 @@ bool VLMEngine::init_model(MasterStatus master_status,
   CHECK(tokenizer_ != nullptr);
 
   args_ = model_loader->model_args();
+  args_.encoder_embedding_mode(options_.task_type() == "mm_embed");
   tokenizer_args_ = model_loader->tokenizer_args();
 
   dtype_ = util::parse_dtype(args_.dtype(), options_.devices()[0]);
