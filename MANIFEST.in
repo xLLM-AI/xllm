@@ -6,7 +6,8 @@ include LICENSE THIRDPARTYNOTICES.md
 include .gitmodules
 recursive-include src *.*
 recursive-include xllm *.py
-recursive-include xllm-omni *.py *.cpp *.h CMakeLists.txt
+recursive-include xllm/proto *.proto CMakeLists.txt
+recursive-include xllm-omni *.py *.cpp *.h *.proto CMakeLists.txt
 prune xllm-omni/build
 prune xllm-omni/dist
 recursive-include xllm-kernel *.py *.toml *.md *.cpp *.h

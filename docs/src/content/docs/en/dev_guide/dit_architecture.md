@@ -26,8 +26,10 @@ summarizes the paths implemented for each model family.
 
 The NPU wheel builds `xllm-kernel`, then `xllm`, then `xllm-omni`.
 [`setup.py`](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/setup.py) packages `libxllm_omni.so` beside the server and
-installs `python/dit` as `xllm.python.dit`. The module uses the host's native
-SDK and shares its registries, flags and protobuf descriptors.
+installs `python/dit` as `xllm.python.dit`. The server, Python bindings, spawned workers and
+Omni link the same `libxllm_core.so`. The runtime owns the process's registries,
+flags and protobuf descriptors. The [Omni schemas](https://github.com/xLLM-AI/xllm/tree/main/xllm-omni/proto)
+are compiled with the shared API and worker services.
 
 | Boundary | Responsibility |
 | --- | --- |

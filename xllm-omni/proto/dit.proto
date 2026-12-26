@@ -19,6 +19,7 @@ package xllm.proto;
 option cc_enable_arenas = true;
 
 import "cache_dit.proto";
+import "model_execution.proto";
 import "tensor.proto";
 
 message NamedTensor {
@@ -102,4 +103,21 @@ message DiTGenerationParams {
   CacheDiTParams cache_dit_params = 32;
   bool use_exact_duration = 33;
   uint64 control_id = 34;
+}
+
+message DITForwardRequest {
+  PackedForwardInput packed_input = 1;
+}
+
+message DITForwardResponse {
+  DiTForwardOutput dit_forward_output = 1;
+}
+
+message DiTCheckpoint {
+  uint64 control_id = 1;
+  int32 progress = 2;
+}
+
+message DiTDecision {
+  bool cancelled = 1;
 }

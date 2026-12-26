@@ -30,7 +30,8 @@ python setup.py install --device npu
 The build first prepares `xllm-kernel`, then builds the xLLM server and its
 [native SDK](../docs/src/content/docs/en/dev_guide/native_extensions.md).
 The final step invokes [setup.py](setup.py) here. The xLLM wheel includes
-`xllm/libxllm_omni.so` and `xllm/python/dit/`. Existing imports such as
+`xllm/libxllm_core.so`, `xllm/libxllm_omni.so` and `xllm/python/dit/`.
+Existing imports such as
 `xllm.python.dit.registry` work in the checkout and in the wheel.
 
 ## Build only the backend
@@ -44,7 +45,7 @@ python setup.py bdist_wheel
 ```
 
 By default the build locates the SDK in the installed `xllm` package.
-`XLLM_NATIVE_ROOT` can point to another SDK prefix containing `include/` and
+`XLLM_NATIVE_ROOT` can point to another SDK prefix containing `libxllm_core.so`, `include/` and
 `lib/cmake/XLLMNative/`. When `VCPKG_ROOT` is set, the build reuses the
 dependency tree from the corresponding host build in this checkout. For another
 build tree, pass the CMake toolchain and dependency paths through `CMAKE_ARGS`.
@@ -65,24 +66,32 @@ setuptools to package the Python modules.
 | [core/distributed_runtime](core/distributed_runtime) | Master, engine, worker RPC and checkpoint services |
 | [core/transport](core/transport) | DiT payload encoding and selection of shared memory or RPC |
 | [core/runtime](core/runtime) | Device execution and the Python pipeline bridge |
+| [proto](proto) | Diffusion, Cache-DiT, image and video request schemas |
 | [python/dit](python/dit) | Python pipelines, models, Cache-DiT and offline weight conversion |
 | [tests](tests) | Native and Python backend tests |
 
 Each directory maintains its own `CMakeLists.txt`. Parent directories use
 `add_subdirectory()` to include their children. C++ directories use
-`target_sources()` to contribute to the `xllm_omni_objects` object library.
-The backend and tests share the compiled objects. Linking the objects directly
-also keeps the entry point that the server looks up by name at runtime.
+`cc_library(TYPE OBJECT ...)` for their implementation files. The backend
+and tests link those objects directly, including the entry point that the
+server looks up by name at runtime. The header-only model context uses an
+interface target.
 Python packages list their modules alongside the source files.
 
 Backend C++ types and functions live in `xllm_omni`. References to host
 interfaces and messages use `xllm::` and `xllm::proto::`. The C entry points
 `xllm_native_library_build_info` and `xllm_server_backend` keep their exported names.
 
-The host owns the public protobuf contracts, device primitives, generic packed
-buffer utilities and worker connections. The backend imports host symbols at
-load time to share registries and protobuf descriptors. Device kernels remain
-in `xllm-kernel`.
+Use `#include "xllm/..."` for host headers and `#include "xllm-omni/..."`
+for backend headers. The public worker and API services import the diffusion
+schemas from [proto](proto). The host generates both schema sets together
+and installs their C++ headers under `include/xllm/proto/`.
+
+The server, Python bindings, spawned workers and backend all link
+`libxllm_core.so`. It owns each process's configuration, registries, protobuf
+descriptors and distributed runtime. The standalone backend links the
+installed `XLLM::core` target and ships only the Omni module and Python code.
+Device kernels remain in `xllm-kernel`.
 
 ## Verification
 

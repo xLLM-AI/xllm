@@ -25,7 +25,8 @@ limitations under the License.
 
 NPU wheel 按 `xllm-kernel → xllm → xllm-omni` 的顺序构建。
 [`setup.py`](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/setup.py) 把 `libxllm_omni.so` 放在服务可执行文件旁边，将 `python/dit` 安装为 `xllm.python.dit`。
-模块使用主程序的原生扩展 SDK，共享进程内的注册表、命令行参数和 protobuf 描述符。
+服务端、Python 扩展、独立启动的 worker 和 Omni 都链接 `libxllm_core.so`，每个进程共享一份注册表、命令行参数和 protobuf 描述符。
+[Omni 协议文件](https://github.com/xLLM-AI/xllm/tree/main/xllm-omni/proto) 与公共 API 和 worker 服务的协议一起编译。
 
 | 环节 | 职责 |
 | --- | --- |
