@@ -2577,11 +2577,11 @@ TEST(BatchTest, ForwardOutputShmRoundTripPreservesJsonObjectErrors) {
   ForwardOutput forward_output;
   forward_output.sample_output.next_tokens = next_tokens;
   forward_output.json_object_errors = errors;
-  ASSERT_TRUE(
-      writer_manager.llm_output_write(forward_output, speculative_token_stats));
+  ASSERT_TRUE(writer_manager.decoder_output_write(forward_output,
+                                                  speculative_token_stats));
 
   RawForwardOutput round_trip;
-  ASSERT_TRUE(reader_manager.llm_output_read(round_trip));
+  ASSERT_TRUE(reader_manager.decoder_output_read(round_trip));
 
   ASSERT_EQ(round_trip.outputs.size(), 2u);
   EXPECT_EQ(

@@ -20,59 +20,35 @@ limitations under the License.
 #include <memory>
 #include <optional>
 #include <utility>
-#include <variant>
 #include <vector>
 
-#include "core/distributed_runtime/llm_master.h"
 #include "core/distributed_runtime/vlm_master.h"
 
 namespace xllm {
 
-// Keeps the selected model alive through asynchronous API callbacks. Each
-// concrete master retains its own admission and execution path.
+// Keeps the selected decoder alive through asynchronous API callbacks.
 class GenerationMaster final {
- private:
-  using Masters =
-      std::variant<std::shared_ptr<LLMMaster>, std::shared_ptr<VLMMaster>>;
-  explicit GenerationMaster(Masters master) : master_(std::move(master)) {}
-
-  template <typename Function>
-  decltype(auto) visit(Function&& function) const {
-    return std::visit(std::forward<Function>(function), master_);
-  }
-
  public:
   static std::optional<GenerationMaster> from(std::shared_ptr<Master> master) {
-    if (auto llm = std::dynamic_pointer_cast<LLMMaster>(master)) {
-      return GenerationMaster(std::move(llm));
-    }
-    if (auto vlm = std::dynamic_pointer_cast<VLMMaster>(master)) {
-      return GenerationMaster(std::move(vlm));
+    if (auto decoder =
+            std::dynamic_pointer_cast<VLMMaster>(std::move(master))) {
+      return GenerationMaster(std::move(decoder));
     }
     return std::nullopt;
   }
 
-  std::shared_ptr<Master> handle() const {
-    return visit(
-        [](const auto& master) -> std::shared_ptr<Master> { return master; });
-  }
+  std::shared_ptr<Master> handle() const { return master_; }
 
-  const Options& options() const {
-    return visit(
-        [](const auto& master) -> const Options& { return master->options(); });
-  }
+  const Options& options() const { return master_->options(); }
 
-  const ModelArgs* model_args() const {
-    return visit([](const auto& master) { return master->model_args(); });
-  }
+  const ModelArgs* model_args() const { return master_->model_args(); }
 
   bool uses_multimodal_processor() const {
-    return multimodal_chat_master() != nullptr;
+    return master_->supports_multimodal();
   }
 
   std::shared_ptr<VLMMaster> multimodal_chat_master() const {
-    const auto* vlm = std::get_if<std::shared_ptr<VLMMaster>>(&master_);
-    return vlm && (*vlm)->supports_multimodal() ? *vlm : nullptr;
+    return uses_multimodal_processor() ? master_ : nullptr;
   }
 
   bool supports_text_embeddings() const {
@@ -85,21 +61,11 @@ class GenerationMaster final {
     return uses_multimodal_processor() && model_args()->image_token_id() != 0;
   }
 
-  const Tokenizer& tokenizer() const {
-    return visit([](const auto& master) -> const Tokenizer& {
-      return master->tokenizer();
-    });
-  }
+  const Tokenizer& tokenizer() const { return master_->tokenizer(); }
 
-  const ChatTemplate& chat_template() const {
-    return visit([](const auto& master) -> const ChatTemplate& {
-      return master->chat_template();
-    });
-  }
+  const ChatTemplate& chat_template() const { return master_->chat_template(); }
 
-  RateLimiter* get_rate_limiter() const {
-    return visit([](const auto& master) { return master->get_rate_limiter(); });
-  }
+  RateLimiter* get_rate_limiter() const { return master_->get_rate_limiter(); }
 
   template <typename Input>
   void handle_request(Input input,
@@ -107,41 +73,36 @@ class GenerationMaster final {
                       RequestParams params,
                       std::optional<Call*> call,
                       OutputCallback callback) const {
-    visit([&](const auto& master) {
-      master->handle_request(std::move(input),
-                             std::move(tokens),
-                             std::move(params),
-                             call,
-                             std::move(callback));
-    });
+    master_->handle_request(std::move(input),
+                            std::move(tokens),
+                            std::move(params),
+                            call,
+                            std::move(callback));
   }
 
   void handle_batch_request(std::vector<std::string> prompts,
                             std::vector<RequestParams> params,
                             BatchOutputCallback callback) const {
-    visit([&](const auto& master) {
-      master->handle_batch_request(
-          std::move(prompts), std::move(params), std::move(callback));
-    });
+    master_->handle_batch_request(
+        std::move(prompts), std::move(params), std::move(callback));
   }
 
   void count_chat_tokens(std::vector<Message> messages,
                          RequestParams params,
                          std::function<void(Status, int32_t)> callback) const {
-    visit([&](const auto& master) {
-      master->count_chat_tokens(
-          std::move(messages), std::move(params), std::move(callback));
-    });
+    master_->count_chat_tokens(
+        std::move(messages), std::move(params), std::move(callback));
   }
 
   bool handle_rpc_response(const RequestOutput& output) const {
-    return visit([&](const auto& master) {
-      return master->handle_rpc_response(output);
-    });
+    return master_->handle_rpc_response(output);
   }
 
  private:
-  Masters master_;
+  explicit GenerationMaster(std::shared_ptr<VLMMaster> master)
+      : master_(std::move(master)) {}
+
+  std::shared_ptr<VLMMaster> master_;
 };
 
 }  // namespace xllm

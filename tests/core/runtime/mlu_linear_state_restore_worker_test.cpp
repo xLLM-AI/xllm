@@ -28,8 +28,8 @@ limitations under the License.
 #include "framework/model_context/model_context.h"
 #include "framework/parallel_state/parallel_args.h"
 #include "framework/quantization/quant_args.h"
-#include "runtime/llm_worker_impl.h"
 #include "runtime/options.h"
+#include "runtime/vlm_worker_impl.h"
 #include "runtime/worker_impl.h"
 
 namespace xllm {
@@ -123,13 +123,13 @@ void expect_slot_equals(const LinearCacheTensors& actual,
       expected.ssm.narrow(/*dim=*/0, slot * ssm_stride, ssm_stride)));
 }
 
-class OverlapLinearStateRestoreWorker final : public LLMWorkerImpl {
+class OverlapLinearStateRestoreWorker final : public VLMWorkerImpl {
  public:
   OverlapLinearStateRestoreWorker(const ParallelArgs& parallel_args,
                                   const torch::Device& device,
                                   const runtime::Options& options,
                                   const ModelArgs& model_args)
-      : LLMWorkerImpl(parallel_args, device, options) {
+      : VLMWorkerImpl(parallel_args, device, options) {
     dtype_ = torch::kBFloat16;
     context_ =
         ModelContext(parallel_args,

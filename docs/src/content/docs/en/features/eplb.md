@@ -36,7 +36,7 @@ The logical expert count must therefore be divisible by `ep_size`. `redundant_ex
 
 | Component | Responsibility |
 |---|---|
-| `LLMEngine` | Collects load and prepare tokens from every worker and places `EplbInfo` commands in the next forward input. |
+| `VLMEngine` | Collects load and prepare tokens from every worker and places `EplbInfo` commands in the next forward input. |
 | `EplbManager` | Owns the update timer, active placement, per-layer prepare/activate state machine, timeout handling, and commit. |
 | `EplbAggregator` | Decodes physical-slot counters into per-round deltas, preserves physical load, and aggregates logical-expert load. |
 | `IEplbPolicy` | Produces a candidate placement and per-layer update mask from logical load, physical load, and the active placement. |
@@ -57,7 +57,7 @@ The control plane uses `EplbInfo` with the following fields:
 A complete rebalance uses the following sequence:
 
 1. Each worker records the token count for every local physical expert slot during MoE forward. Counts are prefix encoded along the slot dimension, and `EplbAggregator` restores the per-slot values with a difference operation.
-2. `LLMEngine` collects load from every worker. The placement that was active when a sample was submitted is queued with that sample, so an old sample cannot later be interpreted with a newly activated placement.
+2. `VLMEngine` collects load from every worker. The placement that was active when a sample was submitted is queued with that sample, so an old sample cannot later be interpreted with a newly activated placement.
 3. The first valid load sample starts the `eplb_update_interval` timer. When it expires and no other rebalance is in progress, the manager asks the selected policy to recompute a candidate for every layer.
 4. Each candidate is evaluated against the current measured physical peak. The manager publishes only layers whose placement changes and whose improvement reaches `eplb_min_peak_load_improvement`, one layer at a time with `prepare_layer_id`, `prepare_token`, and the new `expert_ids`.
 5. The worker's `EplbExecutor` background thread computes the logical-to-physical map, changed slots, and the EP-wide P2P migration plan. A worker atomically reports the matching token only after prepare succeeds. A failed prepare is never reported as ready.

@@ -53,28 +53,28 @@ Worker::Worker(const ParallelArgs& parallel_args,
         ExtensionRegistry::get_instance().has_implementation(extension_impl))
       << "Unknown extension implementation: " << extension_impl;
   if (options.num_speculative_tokens() > 0) {
+    CHECK(worker_type.is_generation())
+        << "Unsupported speculative target: " << worker_type.to_string();
     const std::string& algorithm = options.speculative_algorithm();
     LOG(INFO) << "Speculative decode is enabled, algorithm: " << algorithm;
     if (SpeculativeConfig::is_eagle3_algorithm(algorithm)) {
-      impl_ = new Eagle3WorkerImpl(parallel_args, device, options, worker_type);
+      impl_ = new Eagle3WorkerImpl(parallel_args, device, options);
     } else if (SpeculativeConfig::is_dflash_algorithm(algorithm)) {
-      impl_ = new DFlashWorkerImpl(parallel_args, device, options, worker_type);
+      impl_ = new DFlashWorkerImpl(parallel_args, device, options);
     } else if (SpeculativeConfig::is_dflash2_algorithm(algorithm)) {
-      impl_ =
-          new DFlash2WorkerImpl(parallel_args, device, options, worker_type);
+      impl_ = new DFlash2WorkerImpl(parallel_args, device, options);
     } else if (SpeculativeConfig::is_dspark_algorithm(algorithm)) {
-      impl_ = new DSparkWorkerImpl(parallel_args, device, options, worker_type);
+      impl_ = new DSparkWorkerImpl(parallel_args, device, options);
     } else if (SpeculativeConfig::is_suffix_algorithm(algorithm)) {
-      impl_ = new SuffixWorkerImpl(parallel_args, device, options, worker_type);
+      impl_ = new SuffixWorkerImpl(parallel_args, device, options);
     } else if (SpeculativeConfig::is_mtp_algorithm(algorithm)) {
-      impl_ = new MTPWorkerImpl(parallel_args, device, options, worker_type);
+      impl_ = new MTPWorkerImpl(parallel_args, device, options);
     } else {
       LOG(FATAL) << "Unsupported speculative decoding algorithm: " << algorithm;
     }
-  } else if (worker_type == WorkerType::LLM || worker_type == WorkerType::VLM) {
+  } else if (worker_type.is_generation()) {
     impl_ = new VLMWorkerImpl(parallel_args, device, options);
-  } else if (worker_type == WorkerType::ELM ||
-             worker_type == WorkerType::EVLM) {
+  } else if (worker_type.is_embedding()) {
     impl_ = new EmbedVLMWorkerImpl(parallel_args, device, options);
   } else if (worker_type == WorkerType::MMEVLM) {
     impl_ = new MMEmbedVLMWorkerImpl(parallel_args, device, options);

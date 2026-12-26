@@ -32,7 +32,6 @@ limitations under the License.
 #include "core/framework/model/aux_hidden_capture.h"
 #include "core/framework/parallel_state/parallel_args.h"
 #include "core/platform/platform.h"
-#include "core/runtime/llm_worker_impl.h"
 #include "core/runtime/options.h"
 #include "core/runtime/vlm_worker_impl.h"
 #include "core/util/scope_guard.h"
@@ -92,13 +91,10 @@ class EplbLoadTestModel final : public CausalLM {
   bool supports_eplb_;
 };
 
-template <typename Worker>
-class EplbInitWorkerBase final : public Worker {
+class EplbInitWorker final : public VLMWorkerImpl {
  public:
-  using Worker::Worker;
-  static constexpr const char* kModelType =
-      std::is_same_v<Worker, VLMWorkerImpl> ? "vlm_eplb_worker_load_test"
-                                            : "eplb_worker_load_test";
+  using VLMWorkerImpl::VLMWorkerImpl;
+  static constexpr const char* kModelType = "eplb_worker_load_test";
 
   bool initialize_model() {
     static const bool registered = ModelRegistry::register_causallm_factory(
@@ -151,8 +147,6 @@ class EplbInitWorkerBase final : public Worker {
     return static_cast<EplbLoadTestModel&>(*this->model_);
   }
 };
-
-using EplbInitWorker = EplbInitWorkerBase<LLMWorkerImpl>;
 
 class EplbWorkerOptionsTest : public ::testing::Test {
  protected:
@@ -376,40 +370,43 @@ TEST_F(EplbWorkerOptionsTest, ModelImplementationFollowsTargetAndDraftOptions) {
   }
 }
 
-template <typename Worker>
-class EplbWorkerInitializationTest : public EplbWorkerOptionsTest {};
-using EplbWorkers = testing::Types<LLMWorkerImpl, VLMWorkerImpl>;
-TYPED_TEST_SUITE(EplbWorkerInitializationTest, EplbWorkers);
+class EplbWorkerInitializationTest
+    : public EplbWorkerOptionsTest,
+      public ::testing::WithParamInterface<bool> {};
 
-TYPED_TEST(EplbWorkerInitializationTest,
-           RejectsPythonTargetWithoutExpertMigration) {
+INSTANTIATE_TEST_SUITE_P(LoadingModes,
+                         EplbWorkerInitializationTest,
+                         ::testing::Bool());
+
+TEST_P(EplbWorkerInitializationTest,
+       RejectsPythonTargetWithoutExpertMigration) {
   if (Platform::device_count() < 1) {
     GTEST_SKIP() << "An accelerator is required for worker initialization.";
   }
   GTEST_FLAG_SET(death_test_style, "threadsafe");
-  using Worker = EplbInitWorkerBase<TypeParam>;
-  ASSERT_TRUE(ModelRegistry::register_causallm_factory(
-      Worker::kModelType, "python", [](const ModelContext& context) {
+  static const bool registered = ModelRegistry::register_causallm_factory(
+      EplbInitWorker::kModelType, "python", [](const ModelContext& context) {
         return std::make_unique<EplbLoadTestModel>(context,
                                                    /*supports_eplb=*/false);
-      }));
+      });
+  ASSERT_TRUE(registered);
 
   const torch::Device device(Platform::type_torch(), /*index=*/0);
   const ParallelArgs parallel_args(/*rank=*/0,
                                    /*world_size=*/1,
                                    /*process_group=*/nullptr);
   runtime::Options options;
-  options.backend(std::is_same_v<TypeParam, LLMWorkerImpl> ? "llm" : "vlm")
+  options.backend(GetParam() ? "vlm" : "llm")
       .model_impl("python")
       .eplb_worker_config(EplbWorkerConfig{.enabled = true});
-  Worker worker(parallel_args, device, options);
+  EplbInitWorker worker(parallel_args, device, options);
   auto context = worker.make_context();
   EXPECT_DEATH(worker.init_model(context),
                "does not support EPLB expert weight migration");
 }
 
-TYPED_TEST(EplbWorkerInitializationTest,
-           LoadsFollowInjectedConfigAndExecutorBelongsToTarget) {
+TEST_P(EplbWorkerInitializationTest,
+       LoadsFollowInjectedConfigAndExecutorBelongsToTarget) {
   if (Platform::device_count() < 1) {
     GTEST_SKIP() << "An accelerator is required for worker initialization.";
   }
@@ -428,14 +425,14 @@ TYPED_TEST(EplbWorkerInitializationTest,
     config.redundant_experts_num = 3;
     config.use_decode_only_load = true;
     runtime::Options target_options;
-    target_options.backend("llm")
+    target_options.backend(GetParam() ? "vlm" : "llm")
         .enable_graph(false)
         .num_speculative_tokens(4)
         .eplb_worker_config(config);
     runtime::Options draft_options = target_options;
-    draft_options.is_draft_engine(true);
-    EplbInitWorkerBase<TypeParam> target(parallel_args, device, target_options);
-    EplbInitWorkerBase<TypeParam> draft(parallel_args, device, draft_options);
+    draft_options.backend("llm").is_draft_engine(true);
+    EplbInitWorker target(parallel_args, device, target_options);
+    EplbInitWorker draft(parallel_args, device, draft_options);
     target_options.eplb_worker_config(EplbWorkerConfig{});
     draft_options.eplb_worker_config(EplbWorkerConfig{});
 
@@ -457,15 +454,13 @@ TYPED_TEST(EplbWorkerInitializationTest,
     EXPECT_EQ(draft.expert_load_data().device(), device);
     EXPECT_NE(target.expert_load_data().data_ptr(),
               draft.expert_load_data().data_ptr());
-    EXPECT_EQ(
-        target.expert_load_data().count_nonzero().template item<int64_t>(), 0);
-    EXPECT_EQ(draft.expert_load_data().count_nonzero().template item<int64_t>(),
-              0);
+    EXPECT_EQ(target.expert_load_data().count_nonzero().item<int64_t>(), 0);
+    EXPECT_EQ(draft.expert_load_data().count_nonzero().item<int64_t>(), 0);
   }
 }
 
-TYPED_TEST(EplbWorkerInitializationTest,
-           NonDriverReportsLoadsAndPreparationInBothSyncModes) {
+TEST_P(EplbWorkerInitializationTest,
+       NonDriverReportsLoadsAndPreparationInBothSyncModes) {
   if (Platform::device_count() < 1) {
     GTEST_SKIP() << "An accelerator is required for worker execution.";
   }
@@ -477,16 +472,16 @@ TYPED_TEST(EplbWorkerInitializationTest,
   for (bool overlap : {false, true}) {
     SCOPED_TRACE(overlap);
     runtime::Options options;
-    options.backend(std::is_same_v<TypeParam, LLMWorkerImpl> ? "llm" : "vlm")
+    options.backend(GetParam() ? "vlm" : "llm")
         .enable_graph(false)
         .enable_schedule_overlap(overlap)
         .eplb_worker_config(EplbWorkerConfig{.enabled = true});
-    EplbInitWorkerBase<TypeParam> worker(parallel_args, device, options);
+    EplbInitWorker worker(parallel_args, device, options);
     ASSERT_TRUE(worker.initialize_model());
     worker.disable_result_driver();
     Device execution_device(device);
     auto stream = execution_device.get_stream_from_pool();
-    Input input(/*is_multimodal=*/std::is_same_v<TypeParam, VLMWorkerImpl>);
+    Input input(/*is_multimodal=*/GetParam());
     input.token_ids = torch::tensor({1}, torch::kInt32);
     input.positions = torch::zeros_like(input.token_ids);
     input.input_params.meta.num_sequences = 1;
@@ -530,12 +525,11 @@ TYPED_TEST(EplbWorkerInitializationTest,
     EXPECT_EQ(worker.model().transfers, 1);
     EXPECT_EQ(worker.model().updates_at_forward, 0);
     EXPECT_EQ(worker.model().updates.load(), 1);
-    input = Input(/*is_multimodal=*/std::is_same_v<TypeParam, VLMWorkerImpl>);
+    input = Input(/*is_multimodal=*/GetParam());
     output = execute();
     ASSERT_TRUE(output.has_value());
     ASSERT_TRUE(output->expert_load_data.defined());
-    EXPECT_EQ(output->expert_load_data.count_nonzero().template item<int64_t>(),
-              0);
+    EXPECT_EQ(output->expert_load_data.count_nonzero().item<int64_t>(), 0);
     EXPECT_EQ(output->prepared_token, -1);
     if (overlap) {
       EXPECT_NE(output->ready_event, nullptr);

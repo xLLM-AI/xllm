@@ -22,7 +22,6 @@ limitations under the License.
 #include "core/layers/cuda/flashinfer_workspace.h"
 #endif
 #include "core/util/env_var.h"
-#include "models/model_registry.h"
 
 namespace xllm {
 
@@ -72,7 +71,7 @@ bool VLMWorkerImpl::init_model(ModelContext& context) {
 #endif
 
   context.set_encoder_embedding_mode(false);
-  return init_decoder(context, create_decoder_model);
+  return init_decoder(context);
 }
 
 bool VLMWorkerImpl::virtual_memory_sleep(MasterStatus master_status) {

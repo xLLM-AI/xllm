@@ -13,11 +13,11 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-// Hop 2 of the request path: LLMMaster::handle_request -> LLMRequestFactory.
+// Hop 2 of the request path: VLMMaster::handle_request -> VLMRequestFactory.
 //
-// LLMMaster::handle_request schedules a closure onto the "LLMMaster.request"
+// VLMMaster::handle_request schedules a closure onto the "VLMMaster.request"
 // thread pool; that closure runs RequestParams::verify_params and then
-// LLMRequestFactory::create (tokenize, build sampling / scheduler params and
+// VLMRequestFactory::create (tokenize, build sampling / scheduler params and
 // the StoppingChecker, construct RequestState + Request + the first Sequence)
 // before handing the Request to the scheduler. These benchmarks time exactly
 // that work, with a deterministic char->id tokenizer and a constant chat
@@ -27,7 +27,7 @@ limitations under the License.
 //   * BM_Master_ThreadPoolHandoff        - schedule a closure on a 4-thread
 //                                          ThreadPool and wait for it to run:
 //                                          the pure hand-off latency of the
-//                                          LLMMaster.request pool.
+//                                          VLMMaster.request pool.
 //   * BM_RequestFactory_CreateFromPrompt - verify_params + create() from text
 //                                          (tokenize + Request build), swept
 //                                          over prompt length.
@@ -39,8 +39,8 @@ limitations under the License.
 //                                          number of messages.
 //
 // Build & run (example):
-//   python setup.py test --test-name llm_request_factory_benchmark
-//   ./llm_request_factory_benchmark --benchmark_min_time=0.2s
+//   python setup.py test --test-name text_request_factory_benchmark
+//   ./text_request_factory_benchmark --benchmark_min_time=0.2s
 
 #include <benchmark/benchmark.h>
 
@@ -58,12 +58,15 @@ limitations under the License.
 #include "core/common/rate_limiter.h"
 #include "core/framework/chat_template/chat_template.h"
 #include "core/framework/model/model_args.h"
-#include "core/framework/request/llm_request_factory.h"
 #include "core/framework/request/request.h"
 #include "core/framework/request/request_output.h"
 #include "core/framework/request/request_params.h"
+#include "core/framework/request/vlm_request_factory.h"
 #include "core/framework/tokenizer/tokenizer.h"
+#include "core/framework/tokenizer/tokenizer_args.h"
 #include "core/util/threadpool.h"
+#include "processors/multimodal_processor_pipeline.h"
+#include "processors/text_prompt_processor.h"
 
 namespace xllm {
 namespace {
@@ -79,7 +82,7 @@ inline BENCHMARK_ALWAYS_INLINE void do_not_optimize(T value) {
 
 constexpr int32_t kVocabSize = 32000;
 constexpr int32_t kMaxPositionEmbeddings = 1 << 20;
-// Matches the default size of the LLMMaster.request pool (Options::
+// Matches the default size of the VLMMaster.request pool (Options::
 // num_request_handling_threads).
 constexpr size_t kMasterRequestThreads = 4;
 
@@ -130,8 +133,8 @@ OutputCallback noop_callback() {
   return [](RequestOutput /*output*/) { return true; };
 }
 
-// Owns everything LLMRequestFactory borrows by pointer, in the same shape
-// LLMMaster wires it up.
+// Owns everything VLMRequestFactory borrows by pointer, in the same shape
+// VLMMaster wires it up.
 class FactoryFixture final {
  public:
   FactoryFixture() {
@@ -139,26 +142,29 @@ class FactoryFixture final {
         .max_position_embeddings(kMaxPositionEmbeddings)
         .eos_token_id(2);
     options_.enable_service_routing(false).num_speculative_tokens(0);
-    factory_ = std::make_unique<LLMRequestFactory>(
-        &tokenizer_,
+    processor_ = std::make_unique<MultimodalProcessor<TextPromptProcessor>>(
+        model_args_, tokenizer_, TokenizerArgs{});
+    factory_ = std::make_unique<VLMRequestFactory>(
+        processor_.get(),
         &chat_template_,
+        tokenizer_.get(),
         &model_args_,
         &options_,
         &rate_limiter_,
-        /*task_type=*/"generate",
         [](const std::vector<RequestOutput>&) { return std::vector<bool>{}; });
   }
 
-  LLMRequestFactory& factory() { return *factory_; }
+  VLMRequestFactory& factory() { return *factory_; }
   RateLimiter& rate_limiter() { return rate_limiter_; }
 
  private:
-  FakeTokenizer tokenizer_;
+  std::shared_ptr<FakeTokenizer> tokenizer_ = std::make_shared<FakeTokenizer>();
+  std::unique_ptr<MultimodalProcessorBase> processor_;
   FakeChatTemplate chat_template_;
   ModelArgs model_args_;
   Options options_;
   RateLimiter rate_limiter_{/*max_concurrent_requests=*/0};
-  std::unique_ptr<LLMRequestFactory> factory_;
+  std::unique_ptr<VLMRequestFactory> factory_;
 };
 
 RequestParams make_request_params() {
@@ -213,6 +219,7 @@ void BM_RequestFactory_CreateFromPrompt(benchmark::State& state) {
     std::shared_ptr<Request> request =
         fixture.factory().create(prompt,
                                  /*prompt_tokens=*/std::nullopt,
+                                 MMData{},
                                  params,
                                  /*call=*/std::nullopt,
                                  callback);
@@ -236,6 +243,7 @@ void BM_RequestFactory_CreateFromTokens(benchmark::State& state) {
     std::shared_ptr<Request> request =
         fixture.factory().create(/*prompt=*/"",
                                  prompt_tokens,
+                                 MMData{},
                                  params,
                                  /*call=*/std::nullopt,
                                  callback);
@@ -259,6 +267,7 @@ void BM_RequestFactory_CreateFromMessages(benchmark::State& state) {
         fixture.factory().create(messages,
                                  /*prompt_tokens=*/std::nullopt,
                                  params,
+                                 MMInput{},
                                  /*call=*/std::nullopt,
                                  callback);
     do_not_optimize(request.get());

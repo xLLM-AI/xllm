@@ -59,26 +59,27 @@ cc_test(
 
 cc_test(
   NAME
-    llm_request_factory_test
+    text_request_factory_test
   CPU_ONLY
   SRCS
-    llm_request_factory_test.cpp
+    text_request_factory_test.cpp
   DEPS
     :common
     :config
+    :processors
     :request
     $<$<BOOL:${USE_MLU}>:torch_mlu>
     $<$<BOOL:${USE_NPU}>:torch_npu>
     GTest::gtest_main
 )
-target_link_libraries(llm_request_factory_test
+target_link_libraries(text_request_factory_test
                       PUBLIC
                       Python::Python
                       $<$<BOOL:${USE_NPU}>:ascendcl>
                       $<$<BOOL:${USE_NPU}>:hccl>
                       $<$<BOOL:${USE_NPU}>:c_sec>
                       $<$<BOOL:${USE_NPU}>:nnopbase>)
-target_link_options(llm_request_factory_test
+target_link_options(text_request_factory_test
                     PRIVATE
                     $<$<BOOL:${USE_MLU}>:-Wl,--no-as-needed>)
 

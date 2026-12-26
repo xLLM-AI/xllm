@@ -29,7 +29,7 @@ WorkerTransport::WorkerTransport(const std::string& worker_address,
                                  int32_t dp_local_tp_size,
                                  const runtime::Options& options) {
   CHECK_GT(dp_local_tp_size, 0);
-  auto rpc = std::make_unique<RpcChannel>();
+  auto rpc = std::make_unique<RpcChannel>(options.backend() == "vlm");
   CHECK(rpc->init_brpc(worker_address))
       << "Failed to initialize worker transport";
   if (options.enable_shm() &&
@@ -115,18 +115,11 @@ bool WorkerTransport::pull_kv_blocks(
   return channel_->pull_kv_blocks(src_cluster_id, src_addr, mappings);
 }
 
-void WorkerTransport::execute_llm_model_async(
+void WorkerTransport::execute_decoder_model_async(
     const ForwardInput& input,
     folly::Promise<std::optional<RawForwardOutput>>& promise,
     ForwardInputEncoding* encoding) {
-  channel_->execute_llm_model_async(input, promise, encoding);
-}
-
-void WorkerTransport::execute_vlm_model_async(
-    const ForwardInput& input,
-    folly::Promise<std::optional<RawForwardOutput>>& promise,
-    ForwardInputEncoding* encoding) {
-  channel_->execute_vlm_model_async(input, promise, encoding);
+  channel_->execute_decoder_model_async(input, promise, encoding);
 }
 
 bool WorkerTransport::process_group_test() {
@@ -162,14 +155,9 @@ void WorkerTransport::prefetch_from_storage(
   channel_->prefetch_from_storage(request, result, worker_index);
 }
 
-bool WorkerTransport::get_last_llm_step_result_async(
+bool WorkerTransport::get_last_step_result_async(
     folly::Promise<std::optional<RawForwardOutput>>& promise) {
-  return channel_->get_last_llm_step_result_async(promise);
-}
-
-bool WorkerTransport::get_last_vlm_step_result_async(
-    folly::Promise<std::optional<RawForwardOutput>>& promise) {
-  return channel_->get_last_vlm_step_result_async(promise);
+  return channel_->get_last_step_result_async(promise);
 }
 
 bool WorkerTransport::check_health() { return channel_->check_health(); }

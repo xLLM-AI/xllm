@@ -228,11 +228,7 @@ int main(int argc, char* argv[]) {
   const bool enable_mtp_draft_body_tp1 =
       atoi(argv[protocol::kEnableMtpDraftBodyTp1ArgumentIndex]) > 0;
   xllm::runtime::Options runner_options;
-  const char* backend = "vlm";
-  if (worker_type == xllm::WorkerType::LLM ||
-      worker_type == xllm::WorkerType::ELM) {
-    backend = "llm";
-  }
+  const char* backend = worker_type.backend();
   const xllm::PrefillPolicy prefill_policy(max_tokens_per_batch,
                                            *prefill_chunk,
                                            *chunked_prefill,

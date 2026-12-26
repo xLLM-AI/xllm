@@ -174,7 +174,6 @@ DraftModelSpecWorkerImpl::DraftModelSpecWorkerImpl(
     const ParallelArgs& parallel_args,
     const torch::Device& device,
     const runtime::Options& options,
-    WorkerType worker_type,
     ParallelArgs draft_parallel_args,
     const runtime::Options& draft_opts)
     : SpeculativeWorkerImpl(
@@ -188,8 +187,7 @@ DraftModelSpecWorkerImpl::DraftModelSpecWorkerImpl(
                 .enable_graph_aux_hidden_states(
                     /*enable_graph_aux_hidden_states=*/true);
             return target_opts;
-          }(),
-          worker_type),
+          }()),
       draft_impl_([&] {
         draft_parallel_args.layerwise_split_size(/*value=*/1);
         auto& mapping = draft_parallel_args.mapping_data();
@@ -208,7 +206,6 @@ DraftModelSpecWorkerImpl::DraftModelSpecWorkerImpl(
 #endif
         };
         return DecoderWorkerImpl::create_for_speculation(
-            worker_type,
             draft_parallel_args,
             device,
             draft_opts,

@@ -54,7 +54,7 @@ ShmChannel::ShmChannel(int32_t dp_group,
             << " and size: " << options.output_shm_size();
 }
 
-void ShmChannel::execute_llm_model_async(
+void ShmChannel::execute_decoder_model_async(
     const ForwardInput& input,
     folly::Promise<std::optional<RawForwardOutput>>& promise,
     ForwardInputEncoding* encoding) {
@@ -65,11 +65,12 @@ void ShmChannel::execute_llm_model_async(
             : SharedMemoryTransport::can_write_input(input, input_shm_size_);
     if (!input_fits) {
       enable_shm_ = false;
-      LOG(ERROR) << "LLM shared-memory input write failed, fallback to brpc";
+      LOG(ERROR)
+          << "Decoder shared-memory input write failed, fallback to brpc";
     } else {
       RawForwardOutput output;
-      if (!output_shm_manager_->llm_output_read(output)) {
-        LOG(ERROR) << "LLM shared-memory output read failed";
+      if (!output_shm_manager_->decoder_output_read(output)) {
+        LOG(ERROR) << "Decoder shared-memory output read failed";
         // The model has already executed. Retrying with BRPC would execute it
         // twice and advance worker state again.
         promise.setValue(std::nullopt);
@@ -79,35 +80,7 @@ void ShmChannel::execute_llm_model_async(
       return;
     }
   }
-  rpc_->execute_llm_model_async(input, promise, encoding);
-}
-
-void ShmChannel::execute_vlm_model_async(
-    const ForwardInput& input,
-    folly::Promise<std::optional<RawForwardOutput>>& promise,
-    ForwardInputEncoding* encoding) {
-  if (enable_shm_) {
-    const bool input_fits =
-        input_shm_manager_
-            ? input_shm_manager_->input_write(input)
-            : SharedMemoryTransport::can_write_input(input, input_shm_size_);
-    if (!input_fits) {
-      enable_shm_ = false;
-      LOG(ERROR) << "VLM shared-memory input write failed, fallback to brpc";
-    } else {
-      RawForwardOutput output;
-      if (!output_shm_manager_->vlm_output_read(output)) {
-        LOG(ERROR) << "VLM shared-memory output read failed";
-        // The model has already executed. Retrying with BRPC would execute it
-        // twice and advance worker state again.
-        promise.setValue(std::nullopt);
-        return;
-      }
-      promise.setValue(std::move(output));
-      return;
-    }
-  }
-  rpc_->execute_vlm_model_async(input, promise, encoding);
+  rpc_->execute_decoder_model_async(input, promise, encoding);
 }
 
 ShmChannel::~ShmChannel() = default;
@@ -202,14 +175,9 @@ void ShmChannel::prefetch_from_storage(const StoragePrefetchRequest& request,
   rpc_->prefetch_from_storage(request, result, worker_index);
 }
 
-bool ShmChannel::get_last_llm_step_result_async(
+bool ShmChannel::get_last_step_result_async(
     folly::Promise<std::optional<RawForwardOutput>>& promise) {
-  return rpc_->get_last_llm_step_result_async(promise);
-}
-
-bool ShmChannel::get_last_vlm_step_result_async(
-    folly::Promise<std::optional<RawForwardOutput>>& promise) {
-  return rpc_->get_last_vlm_step_result_async(promise);
+  return rpc_->get_last_step_result_async(promise);
 }
 
 bool ShmChannel::check_health() { return rpc_->check_health(); }

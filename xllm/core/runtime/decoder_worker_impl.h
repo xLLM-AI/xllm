@@ -28,7 +28,6 @@ class DecoderWorkerImpl : public WorkerImpl {
   using WorkerImpl::WorkerImpl;
 
   static std::unique_ptr<DecoderWorkerImpl> create_for_speculation(
-      WorkerType target_type,
       const ParallelArgs& parallel_args,
       const torch::Device& device,
       const runtime::Options& options,
@@ -55,9 +54,7 @@ class DecoderWorkerImpl : public WorkerImpl {
       const std::function<void()>& prepare_sampling = {}) override;
 
  protected:
-  bool init_decoder(
-      ModelContext& context,
-      std::unique_ptr<CausalLM> (*create_model)(const ModelContext&));
+  bool init_decoder(ModelContext& context);
 
   std::optional<ForwardOutput> step_for_schedule_overlap(
       const ForwardInput& input,

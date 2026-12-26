@@ -46,27 +46,12 @@ namespace xllm {
 namespace {
 
 WorkerType resolve_worker_type(const runtime::Options& options) {
-  const auto& task = options.task_type();
-  if (options.backend() == "llm") {
-    if (task == "generate") {
-      return WorkerType::LLM;
-    }
-    if (task == "embed") {
-      return WorkerType::ELM;
-    }
-  } else if (options.backend() == "vlm") {
-    if (task == "generate") {
-      return WorkerType::VLM;
-    }
-    if (task == "embed") {
-      return WorkerType::EVLM;
-    }
-    if (task == "mm_embed") {
-      return WorkerType::MMEVLM;
-    }
-  }
-  LOG(FATAL) << "Unsupported task " << task << " for backend "
-             << options.backend();
+  const WorkerType type =
+      WorkerType::from_task(options.backend(), options.task_type());
+  CHECK(type != WorkerType::INVALID)
+      << "Unsupported task " << options.task_type() << " for backend "
+      << options.backend();
+  return type;
 }
 
 }  // namespace

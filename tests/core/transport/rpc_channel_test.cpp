@@ -228,11 +228,14 @@ class ModelRoutingService final : public proto::DistributeWorker {
     controller->SetFailed("result unavailable");
   }
 
+  std::atomic<bool> vlm_result_requested{false};
+
   void GetLastVLMStepResult(google::protobuf::RpcController* controller,
                             const proto::Empty* /*request*/,
                             proto::VLMForwardResponse* /*response*/,
                             google::protobuf::Closure* done) override {
     brpc::ClosureGuard guard(done);
+    vlm_result_requested.store(true);
     controller->SetFailed("result unavailable");
   }
 
@@ -367,7 +370,7 @@ TEST_F(RpcChannelTest, RoutesLLMInputToItsOwnRpc) {
   ForwardInput input;
   folly::Promise<std::optional<RawForwardOutput>> promise;
   auto future = promise.getSemiFuture();
-  channel_.execute_llm_model_async(input, promise);
+  channel_.execute_decoder_model_async(input, promise);
   const auto output = std::move(future).get();
   ASSERT_TRUE(output.has_value());
   ASSERT_EQ(output->outputs.size(), 1);
@@ -437,7 +440,7 @@ TEST_F(RpcChannelTest, RoutesVLMInputToItsOwnRpc) {
   ForwardInput input(/*is_multimodal=*/true);
   folly::Promise<std::optional<RawForwardOutput>> promise;
   auto future = promise.getSemiFuture();
-  channel_.execute_vlm_model_async(input, promise);
+  channel_.execute_decoder_model_async(input, promise);
   const auto output = std::move(future).get();
   ASSERT_TRUE(output.has_value());
   ASSERT_EQ(output->outputs.size(), 1);
@@ -448,7 +451,7 @@ TEST_F(RpcChannelTest, RoutesVLMInputToItsOwnRpc) {
 TEST_F(RpcChannelTest, CompletesPromiseWhenLastLLMResultRpcFails) {
   folly::Promise<std::optional<RawForwardOutput>> promise;
   auto future = promise.getSemiFuture();
-  EXPECT_FALSE(channel_.get_last_llm_step_result_async(promise));
+  EXPECT_FALSE(channel_.get_last_step_result_async(promise));
   ASSERT_TRUE(future.isReady());
   EXPECT_FALSE(std::move(future).get().has_value());
 }
@@ -456,7 +459,11 @@ TEST_F(RpcChannelTest, CompletesPromiseWhenLastLLMResultRpcFails) {
 TEST_F(RpcChannelTest, CompletesPromiseWhenLastVLMResultRpcFails) {
   folly::Promise<std::optional<RawForwardOutput>> promise;
   auto future = promise.getSemiFuture();
-  EXPECT_FALSE(channel_.get_last_vlm_step_result_async(promise));
+  RpcChannel vlm(/*use_vlm_transport=*/true);
+  ASSERT_TRUE(
+      vlm.init_brpc(butil::endpoint2str(server_.listen_address()).c_str()));
+  EXPECT_FALSE(vlm.get_last_step_result_async(promise));
+  EXPECT_TRUE(service_.vlm_result_requested.load());
   ASSERT_TRUE(future.isReady());
   EXPECT_FALSE(std::move(future).get().has_value());
 }

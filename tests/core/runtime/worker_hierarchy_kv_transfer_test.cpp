@@ -27,8 +27,8 @@ limitations under the License.
 #include "core/kv_cache/layout/kv_cache_shape.h"
 #include "core/platform/device.h"
 #include "core/platform/platform.h"
-#include "core/runtime/llm_worker_impl.h"
 #include "core/runtime/options.h"
+#include "core/runtime/vlm_worker_impl.h"
 #include "core/runtime/worker_cache_layout_creator.h"
 #include "core/util/scope_guard.h"
 
@@ -143,13 +143,13 @@ TEST(WorkerCacheLayoutTest, LayerwiseSplitOnlyAppliesToTheTarget) {
   EXPECT_TRUE(draft->layer_mask_for_rank(parallel_args.rank()).empty());
 }
 
-class TestHierarchyWorker final : public LLMWorkerImpl {
+class TestHierarchyWorker final : public VLMWorkerImpl {
  public:
   TestHierarchyWorker(const ParallelArgs& parallel_args,
                       const torch::Device& device,
                       const runtime::Options& options,
                       const ModelArgs& model_args)
-      : LLMWorkerImpl(parallel_args, device, options) {
+      : VLMWorkerImpl(parallel_args, device, options) {
     dtype_ = torch::kFloat32;
     context_ =
         ModelContext(parallel_args,

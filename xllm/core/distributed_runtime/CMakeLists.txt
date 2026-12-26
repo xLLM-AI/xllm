@@ -35,7 +35,6 @@ cc_library(
   HDRS
     engine.h
     decoder_engine.h
-    llm_engine.h
     vlm_engine.h
     speculative_engine.h
     distributed_worker_manager.h
@@ -52,7 +51,6 @@ cc_library(
     worker_step_dispatch.h
   SRCS
     decoder_engine.cpp
-    llm_engine.cpp
     vlm_engine.cpp
     speculative_engine.cpp
     distributed_worker_manager.cpp
@@ -132,13 +130,11 @@ cc_library(
   NAME 
     master
   HDRS
-    llm_master.h
     master.h
     master_manager.h
     master_factory.h
     vlm_master.h
   SRCS
-    llm_master.cpp
     master.cpp
     master_manager.cpp
     master_factory.cpp

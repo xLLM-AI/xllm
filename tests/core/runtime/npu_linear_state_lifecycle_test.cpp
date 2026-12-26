@@ -35,8 +35,8 @@ limitations under the License.
 #include "kv_cache/storage/kv_cache.h"
 #include "platform/device.h"
 #include "platform/platform.h"
-#include "runtime/llm_worker_impl.h"
 #include "runtime/options.h"
+#include "runtime/vlm_worker_impl.h"
 
 namespace xllm {
 namespace {
@@ -134,14 +134,14 @@ void expect_bitwise_equal(const StateSnapshot& actual,
   }
 }
 
-class LifecycleWorker final : public LLMWorkerImpl {
+class LifecycleWorker final : public VLMWorkerImpl {
  public:
   LifecycleWorker(const ParallelArgs& parallel_args,
                   const torch::Device& device,
                   const runtime::Options& options,
                   int64_t stride,
                   bool reads_distinct_state)
-      : LLMWorkerImpl(parallel_args, device, options), stride_(stride) {
+      : VLMWorkerImpl(parallel_args, device, options), stride_(stride) {
     dtype_ = torch::kBFloat16;
     ModelArgs model_args;
     model_args.model_type(reads_distinct_state ? "qwen3_5"

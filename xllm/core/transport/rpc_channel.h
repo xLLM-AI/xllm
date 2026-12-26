@@ -37,7 +37,8 @@ class ForwardInputEncoding;
 
 class RpcChannel final : public CommChannel {
  public:
-  RpcChannel() = default;
+  explicit RpcChannel(bool use_vlm_transport = false)
+      : use_vlm_transport_(use_vlm_transport) {}
   ~RpcChannel() override = default;
 
   bool init_brpc(const std::string& server_address);
@@ -78,12 +79,7 @@ class RpcChannel final : public CommChannel {
                       const std::string& src_addr,
                       const std::vector<KVTransferMapping>& mappings) override;
 
-  void execute_llm_model_async(
-      const ForwardInput& input,
-      folly::Promise<std::optional<RawForwardOutput>>& promise,
-      ForwardInputEncoding* encoding = nullptr) override;
-
-  void execute_vlm_model_async(
+  void execute_decoder_model_async(
       const ForwardInput& input,
       folly::Promise<std::optional<RawForwardOutput>>& promise,
       ForwardInputEncoding* encoding = nullptr) override;
@@ -108,10 +104,7 @@ class RpcChannel final : public CommChannel {
                              std::shared_ptr<PrefetchResult> result,
                              size_t worker_index) override;
 
-  bool get_last_llm_step_result_async(
-      folly::Promise<std::optional<RawForwardOutput>>& promise) override;
-
-  bool get_last_vlm_step_result_async(
+  bool get_last_step_result_async(
       folly::Promise<std::optional<RawForwardOutput>>& promise) override;
 
   // Check if the connection to worker is healthy
@@ -129,17 +122,7 @@ class RpcChannel final : public CommChannel {
   bool send_kv_cache_request(const KVCacheAllocation& allocation,
                              bool with_transfer);
 
-  bool execute_llm_model_with_brpc(
-      const ForwardInput& input,
-      folly::Promise<std::optional<RawForwardOutput>>& promise,
-      ForwardInputEncoding* encoding = nullptr);
-
-  bool execute_vlm_model_with_brpc(
-      const ForwardInput& input,
-      folly::Promise<std::optional<RawForwardOutput>>& promise,
-      ForwardInputEncoding* encoding = nullptr);
-
- private:
+  const bool use_vlm_transport_;
   std::optional<uint32_t> cache_allocation_version_;
   bool supports_draft_cache_allocation_ = false;
   brpc::Channel channel_;
@@ -154,24 +137,6 @@ class InitModelClosure : public google::protobuf::Closure {
   proto::Status response;
   brpc::Controller cntl;
   folly::Promise<bool> promise;
-};
-
-class ExecuteLLMModelClosure final : public google::protobuf::Closure {
- public:
-  void Run() override;
-
-  proto::LLMForwardResponse pb_output;
-  brpc::Controller cntl;
-  folly::Promise<std::optional<RawForwardOutput>> promise;
-};
-
-class ExecuteVLMModelClosure final : public google::protobuf::Closure {
- public:
-  void Run() override;
-
-  proto::VLMForwardResponse pb_output;
-  brpc::Controller cntl;
-  folly::Promise<std::optional<RawForwardOutput>> promise;
 };
 
 class TransferBlocksClosure : public google::protobuf::Closure {

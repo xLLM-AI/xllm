@@ -584,11 +584,8 @@ void WorkerService::poll_decoder_shm(
     ForwardOutput cpu_output;
     std::vector<SpeculativeTokenStats> speculative_token_stats;
     step_decoder_model(input, cpu_output, speculative_token_stats);
-    const bool write_ok = use_vlm_transport
-                              ? output_shm_manager->vlm_output_write(
-                                    cpu_output, speculative_token_stats)
-                              : output_shm_manager->llm_output_write(
-                                    cpu_output, speculative_token_stats);
+    const bool write_ok = output_shm_manager->decoder_output_write(
+        cpu_output, speculative_token_stats);
     CHECK(write_ok) << "Decoder worker output shared memory write failed";
     COUNTER_ADD(worker_service_latency_seconds, timer.elapsed_seconds());
   }

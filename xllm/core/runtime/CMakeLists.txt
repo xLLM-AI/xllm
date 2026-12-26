@@ -57,9 +57,7 @@ cc_library(
     worker_impl.h
     worker_residency_state.h
     decoder_worker_impl.h
-    llm_worker_impl.h
     vlm_worker_impl.h
-    embed_worker_impl.h
     embed_vlm_worker_impl.h
     mm_embed_vlm_worker_impl.h
     worker_client.h
@@ -96,9 +94,7 @@ cc_library(
     worker_impl.cpp
     worker_rendezvous.cpp
     decoder_worker_impl.cpp
-    llm_worker_impl.cpp
     vlm_worker_impl.cpp
-    embed_worker_impl.cpp
     embed_vlm_worker_impl.cpp
     mm_embed_vlm_worker_impl.cpp
     worker_client.cpp

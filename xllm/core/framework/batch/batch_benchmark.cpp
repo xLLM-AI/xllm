@@ -15,7 +15,7 @@ limitations under the License.
 
 // Hop 4 of the request path: Batch -> ForwardInput -> worker -> output.
 //
-// Once the scheduler has built a Batch, LLMEngine::step turns it into a
+// Once the scheduler has built a Batch, VLMEngine::step turns it into a
 // ForwardInput (ForwardInputBuilder), serialises that for the remote worker
 // (packed proto), the worker unpacks it before the H2D copy, and after the
 // model + sampler have run the worker serialises the sampled tokens back
@@ -102,8 +102,7 @@ constexpr int32_t kBlockSize = 128;
 constexpr uint32_t kNumBlocks = 16384;
 constexpr uint32_t kMaxSeqsPerBatch = 1024;
 constexpr size_t kDecodePromptTokens = 512;
-// LLMEngine sizes its "LLMEngine.forward_input" pool with 16 threads; the
-// builder only fans out to it above 65536 query tokens.
+// Match the thread pool that ForwardInputFactory uses to build decoder inputs.
 constexpr size_t kForwardInputThreads = 16;
 
 // Token ids that do not repeat for ~4M requests (ids are never fed to a model
@@ -524,7 +523,12 @@ int main(int argc, char** argv) {
   // statics are destroyed after main returns. Leave Python alive so their
   // pybind11 decrefs remain valid, while releasing torch_npu's runtime state.
   PyEval_RestoreThread(saved_thread_state);
-  const int shutdown_ret = PyRun_SimpleString("torch_npu._npu_shutdown()\n");
+  const int shutdown_ret = PyRun_SimpleString(
+      "_shutdown = getattr(torch_npu, '_npu_shutdown', None)\n"
+      "if _shutdown is None:\n"
+      "    from torch_npu._init.core.runtime_lifecycle import "
+      "_npu_shutdown as _shutdown\n"
+      "_shutdown()\n");
   if (shutdown_ret != 0) {
     return 1;
   }

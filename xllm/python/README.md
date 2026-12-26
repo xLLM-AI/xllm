@@ -235,7 +235,7 @@ This mode uses public Python APIs such as `xllm.LLM` to call the C++ engine:
 from xllm import LLM
   -> load xllm_export -> import the Python API wrapper
 LLM(...)
-  -> construct Options -> call C++ LLMMaster / VLMMaster -> create model workers
+  -> construct Options -> call C++ VLMMaster -> create model workers
 ```
 
 During API initialization, `_load_public_api()` loads the extension before

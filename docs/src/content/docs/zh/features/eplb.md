@@ -36,7 +36,7 @@ global_physical_experts = logical_experts + ep_size * redundant_experts_num
 
 | 组件 | 主要职责 |
 |---|---|
-| `LLMEngine` | 从所有 worker 收集负载与 prepare token，把 `EplbInfo` 命令写入下一次 forward 输入。 |
+| `VLMEngine` | 从所有 worker 收集负载与 prepare token，把 `EplbInfo` 命令写入下一次 forward 输入。 |
 | `EplbManager` | 管理更新定时器、活动分布、逐层 prepare/activate 状态机、超时和提交。 |
 | `EplbAggregator` | 把各 rank 的物理槽位计数还原为本轮增量，同时保留物理负载并聚合逻辑专家负载。 |
 | `IEplbPolicy` | 根据逻辑负载、物理负载和当前分布生成候选布局及逐层更新掩码。 |
@@ -57,7 +57,7 @@ global_physical_experts = logical_experts + ep_size * redundant_experts_num
 一次完整的 rebalance 按以下顺序执行：
 
 1. 每个 worker 在 MoE forward 中记录各层本地物理专家槽位的 token 数。计数按槽位前缀和编码，`EplbAggregator` 再通过差分恢复每个槽位的实际负载。
-2. `LLMEngine` 收集所有 worker 的负载，并把采样时生效的专家分布与负载一起入队。这样即使随后发生激活，旧样本也不会被错误解释为新布局的负载。
+2. `VLMEngine` 收集所有 worker 的负载，并把采样时生效的专家分布与负载一起入队。这样即使随后发生激活，旧样本也不会被错误解释为新布局的负载。
 3. 第一份有效负载到达后启动 `eplb_update_interval` 定时器。定时器到期且没有其他 rebalance 正在进行时，manager 要求策略为每个层重新计算候选布局。
 4. 每个候选都用当前实测物理负载计算最慢 rank 改善率。只有布局发生变化且改善率达到 `eplb_min_peak_load_improvement` 的层才会发布，并逐层发送 `prepare_layer_id`、`prepare_token` 和新的 `expert_ids`。
 5. worker 的 `EplbExecutor` 在后台线程计算逻辑到物理映射、变化槽位和 EP-wide P2P 迁移计划。prepare 成功后，worker 原子地上报对应 token；失败不会伪装成 ready。

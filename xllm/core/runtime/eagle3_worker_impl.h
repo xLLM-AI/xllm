@@ -23,8 +23,7 @@ class Eagle3WorkerImpl final : public MTPWorkerImpl {
  public:
   Eagle3WorkerImpl(const ParallelArgs& parallel_args,
                    const torch::Device& device,
-                   const runtime::Options& options,
-                   WorkerType worker_type);
+                   const runtime::Options& options);
 
   // EAGLE-3 draft input_embedding is num_aux_layers * target_hidden_size
   int64_t get_embedding_placeholder_size() const override;

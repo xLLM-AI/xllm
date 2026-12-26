@@ -85,6 +85,7 @@ inline torch::Tensor normalize_positions_for_device(
 
 }  // namespace detail
 
+// Keep the spawned worker protocol names stable across loading modes.
 class WorkerType {
  public:
   enum Value : int8_t {
@@ -117,6 +118,34 @@ class WorkerType {
   }
 
   WorkerType() = delete;
+
+  static WorkerType from_task(const std::string& backend,
+                              const std::string& task) {
+    const bool vlm = backend == "vlm";
+    if (!vlm && backend != "llm") {
+      return INVALID;
+    }
+    if (task == "generate") {
+      return vlm ? VLM : LLM;
+    }
+    if (task == "embed") {
+      return vlm ? EVLM : ELM;
+    }
+    return vlm && task == "mm_embed" ? MMEVLM : INVALID;
+  }
+
+  constexpr bool is_generation() const {
+    return value_ == LLM || value_ == VLM;
+  }
+  constexpr bool is_embedding() const {
+    return value_ == ELM || value_ == EVLM;
+  }
+  constexpr const char* backend() const {
+    if (value_ == DIT) {
+      return "dit";
+    }
+    return value_ == LLM || value_ == ELM ? "llm" : "vlm";
+  }
 
   constexpr operator Value() const { return value_; }
   explicit operator bool() = delete;

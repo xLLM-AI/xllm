@@ -35,11 +35,11 @@ limitations under the License.
 #include "core/platform/device.h"
 #include "core/platform/platform.h"
 #include "core/runtime/dflash_worker_impl.h"
-#include "core/runtime/llm_worker_impl.h"
 #include "core/runtime/mtp_worker_impl.h"
 #include "core/runtime/options.h"
 #include "core/runtime/speculative_worker_impl.h"
 #include "core/runtime/suffix_worker_impl.h"
+#include "core/runtime/vlm_worker_impl.h"
 #include "core/runtime/worker_cache_layout_creator.h"
 #include "core/util/slice.h"
 
@@ -124,13 +124,13 @@ class CacheAllocationModel final : public CausalLM {
   const torch::TensorOptions options_;
 };
 
-class HierarchyTransferTestWorker : public LLMWorkerImpl {
+class HierarchyTransferTestWorker : public VLMWorkerImpl {
  public:
   HierarchyTransferTestWorker(const ParallelArgs& parallel_args,
                               const torch::Device& device,
                               const runtime::Options& options,
                               const ModelArgs& model_args)
-      : LLMWorkerImpl(parallel_args, device, options) {
+      : VLMWorkerImpl(parallel_args, device, options) {
     dtype_ = torch::kFloat32;
     model_ = std::make_unique<CacheAllocationModel>(
         torch::TensorOptions().dtype(dtype_).device(device));
@@ -249,10 +249,10 @@ class TestMTPWorker final : public MTPWorkerImpl {
   TestMTPWorker(const ParallelArgs& parallel_args,
                 const torch::Device& device,
                 const runtime::Options& options)
-      : MTPWorkerImpl(parallel_args, device, options, WorkerType::LLM) {}
+      : MTPWorkerImpl(parallel_args, device, options) {}
 
-  void replace_transfer_workers(std::unique_ptr<LLMWorkerImpl> target,
-                                std::unique_ptr<LLMWorkerImpl> draft) {
+  void replace_transfer_workers(std::unique_ptr<VLMWorkerImpl> target,
+                                std::unique_ptr<VLMWorkerImpl> draft) {
     impl_ = std::move(target);
     draft_impl_ = std::move(draft);
   }
@@ -290,8 +290,8 @@ class TestDFlashWorker final : public DFlashWorkerImpl {
                    const runtime::Options& options)
       : DFlashWorkerImpl(parallel_args, device, options) {}
 
-  void replace_transfer_workers(std::unique_ptr<LLMWorkerImpl> target,
-                                std::unique_ptr<LLMWorkerImpl> draft) {
+  void replace_transfer_workers(std::unique_ptr<VLMWorkerImpl> target,
+                                std::unique_ptr<VLMWorkerImpl> draft) {
     impl_ = std::move(target);
     draft_impl_ = std::move(draft);
   }

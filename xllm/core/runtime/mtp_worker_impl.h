@@ -36,8 +36,7 @@ class MTPWorkerImpl : public DraftModelSpecWorkerImpl {
  public:
   MTPWorkerImpl(const ParallelArgs& parallel_args,
                 const torch::Device& device,
-                const runtime::Options& options,
-                WorkerType worker_type);
+                const runtime::Options& options);
 
   ~MTPWorkerImpl() override;
 
@@ -47,8 +46,7 @@ class MTPWorkerImpl : public DraftModelSpecWorkerImpl {
   MTPWorkerImpl(const ParallelArgs& parallel_args,
                 const torch::Device& device,
                 const runtime::Options& options,
-                const runtime::Options& draft_options,
-                WorkerType worker_type);
+                const runtime::Options& draft_options);
 
  public:
   bool init_model(const std::string& model_weights_path,

@@ -31,18 +31,20 @@ limitations under the License.
 #include "core/runtime/executor.h"
 #include "core/runtime/vlm_worker_impl.h"
 #include "core/util/timer.h"
+#include "models/model_registry.h"
 
 namespace xllm {
 namespace {
 
 class SpeculativeModelWorkerImpl final : public VLMWorkerImpl {
  public:
-  template <typename... Args>
-  explicit SpeculativeModelWorkerImpl(
-      std::function<void(ForwardInput&)> prepare_input,
-      const ModelContext* target_context,
-      Args&&... args)
-      : VLMWorkerImpl(std::forward<Args>(args)...),
+  SpeculativeModelWorkerImpl(std::function<void(ForwardInput&)> prepare_input,
+                             const ModelContext* target_context,
+                             const ParallelArgs& parallel_args,
+                             const torch::Device& device,
+                             const runtime::Options& options,
+                             bool defer_input_release)
+      : VLMWorkerImpl(parallel_args, device, options, defer_input_release),
         prepare_input_(std::move(prepare_input)),
         target_context_(target_context) {}
 
@@ -107,15 +109,12 @@ SampleOutput sample_decoder_tokens(torch::Tensor& logits,
 }  // namespace
 
 std::unique_ptr<DecoderWorkerImpl> DecoderWorkerImpl::create_for_speculation(
-    WorkerType target_type,
     const ParallelArgs& parallel_args,
     const torch::Device& device,
     const runtime::Options& options,
     bool defer_input_release,
     std::function<void(ForwardInput&)> prepare_input,
     const ModelContext* target_context) {
-  CHECK(target_type == WorkerType::VLM || target_type == WorkerType::LLM)
-      << "Unsupported speculative target: " << target_type.to_string();
   return std::make_unique<SpeculativeModelWorkerImpl>(std::move(prepare_input),
                                                       target_context,
                                                       parallel_args,
@@ -142,11 +141,9 @@ void DecoderWorkerImpl::write_context_kv(const torch::Tensor& target_hidden,
       target_hidden, positions, slots, kv_caches_, params);
 }
 
-bool DecoderWorkerImpl::init_decoder(
-    ModelContext& context,
-    std::unique_ptr<CausalLM> (*create_model)(const ModelContext&)) {
+bool DecoderWorkerImpl::init_decoder(ModelContext& context) {
   CHECK(model_ == nullptr) << "Model is already initialized.";
-  model_ = create_model(context);
+  model_ = create_decoder_model(context);
   CHECK(model_ != nullptr) << "Failed to create model.";
   // Only the target consumes expert migration commands.
   if (options_.eplb_worker_config().enabled && !options_.is_draft_engine()) {

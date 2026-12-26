@@ -13,8 +13,6 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "framework/request/llm_request_factory.h"
-
 #include <gtest/gtest.h>
 
 #include <chrono>
@@ -36,12 +34,16 @@ limitations under the License.
 #include "core/common/types.h"
 #include "core/framework/config/disagg_pd_config.h"
 #include "core/framework/config/model_config.h"
+#include "core/framework/tokenizer/tokenizer_args.h"
 #include "core/util/scope_guard.h"
 #include "framework/chat_template/chat_template.h"
 #include "framework/config/service_config.h"
 #include "framework/model/model_args.h"
 #include "framework/request/request_output.h"
 #include "framework/request/request_params.h"
+#include "framework/request/vlm_request_factory.h"
+#include "processors/multimodal_processor_pipeline.h"
+#include "processors/text_prompt_processor.h"
 #include "tests/core/framework/request/request_factory_test_utils.h"
 
 namespace xllm {
@@ -247,7 +249,7 @@ class FakeChatTemplate final : public ChatTemplate {
   mutable std::vector<ChatTemplateCall> calls_;
 };
 
-class LLMRequestFactoryTest : public ::testing::Test {
+class TextRequestFactoryTest : public ::testing::Test {
  protected:
   void SetUp() override {
     previous_json_object_output_ =
@@ -262,25 +264,29 @@ class LLMRequestFactoryTest : public ::testing::Test {
         previous_json_object_output_);
   }
 
-  std::unique_ptr<LLMRequestFactory> make_factory(
+  std::unique_ptr<VLMRequestFactory> make_factory(
       int32_t vocab_size = 1000,
       int32_t max_position = 2048,
       std::string task = "generate") {
-    tokenizer_ = std::make_unique<StopSequenceTokenizer>(vocab_size);
+    tokenizer_ = std::make_shared<StopSequenceTokenizer>(vocab_size);
     chat_template_ = std::make_unique<FakeChatTemplate>();
     model_args_.vocab_size(vocab_size)
         .max_position_embeddings(max_position)
         .eos_token_id(-1);
     // enable_chunked_prefill defaults true; keep it so the prompt length limit
     // is exactly max_position_embeddings.
-    options_.enable_service_routing(false);
-    return std::make_unique<LLMRequestFactory>(
-        tokenizer_.get(),
+    options_.backend("llm")
+        .task_type(std::move(task))
+        .enable_service_routing(false);
+    processor_ = std::make_unique<MultimodalProcessor<TextPromptProcessor>>(
+        model_args_, tokenizer_, TokenizerArgs{});
+    return std::make_unique<VLMRequestFactory>(
+        processor_.get(),
         chat_template_.get(),
+        tokenizer_.get(),
         &model_args_,
         &options_,
         &rate_limiter_,
-        std::move(task),
         [](const std::vector<RequestOutput>&) { return std::vector<bool>{}; });
   }
 
@@ -290,7 +296,8 @@ class LLMRequestFactoryTest : public ::testing::Test {
     }
   }
 
-  std::unique_ptr<StopSequenceTokenizer> tokenizer_;
+  std::shared_ptr<StopSequenceTokenizer> tokenizer_;
+  std::unique_ptr<MultimodalProcessorBase> processor_;
   std::unique_ptr<FakeChatTemplate> chat_template_;
   ModelArgs model_args_;
   Options options_;
@@ -298,11 +305,11 @@ class LLMRequestFactoryTest : public ::testing::Test {
   bool previous_json_object_output_ = true;
 };
 
-class LLMRequestFirstTokenTest
-    : public LLMRequestFactoryTest,
+class TextRequestFirstTokenTest
+    : public TextRequestFactoryTest,
       public ::testing::WithParamInterface<std::tuple<bool, bool>> {};
 
-TEST_P(LLMRequestFirstTokenTest,
+TEST_P(TextRequestFirstTokenTest,
        RetainsInstancePolicyForExistingAndExpandedSequences) {
   const auto [retain_first_token, overlap] = GetParam();
   DisaggPDConfig& config = DisaggPDConfig::get_instance();
@@ -320,6 +327,7 @@ TEST_P(LLMRequestFirstTokenTest,
   params.top_logprobs = 2;
   auto request = factory->create(/*prompt=*/"hello",
                                  /*prompt_tokens=*/std::nullopt,
+                                 MMData{},
                                  params,
                                  /*call=*/std::nullopt,
                                  make_capture_callback(&capture));
@@ -368,17 +376,18 @@ TEST_P(LLMRequestFirstTokenTest,
 }
 
 INSTANTIATE_TEST_SUITE_P(RetentionAndOverlap,
-                         LLMRequestFirstTokenTest,
+                         TextRequestFirstTokenTest,
                          ::testing::Combine(::testing::Bool(),
                                             ::testing::Bool()));
 
-TEST_F(LLMRequestFactoryTest, RejectsEmptyPromptAndReleasesRateLimitSlot) {
+TEST_F(TextRequestFactoryTest, RejectsEmptyPromptAndReleasesRateLimitSlot) {
   auto factory = make_factory();
   CallbackCapture capture;
   RequestParams sp;
 
   auto request = factory->create(/*prompt=*/"",
                                  /*prompt_tokens=*/std::nullopt,
+                                 MMData{},
                                  sp,
                                  /*call=*/std::nullopt,
                                  make_capture_callback(&capture));
@@ -392,7 +401,7 @@ TEST_F(LLMRequestFactoryTest, RejectsEmptyPromptAndReleasesRateLimitSlot) {
   EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
 }
 
-TEST_F(LLMRequestFactoryTest,
+TEST_F(TextRequestFactoryTest,
        ServerTtftIncludesPreprocessingAndRecordsFirstTokenOnce) {
   auto factory = make_factory();
   CallbackCapture capture;
@@ -401,6 +410,7 @@ TEST_F(LLMRequestFactoryTest,
   const std::chrono::steady_clock::time_point arrival_time{};
   auto request = factory->create(/*prompt=*/"hello",
                                  /*prompt_tokens=*/std::nullopt,
+                                 MMData{},
                                  params,
                                  /*call=*/std::nullopt,
                                  make_capture_callback(&capture),
@@ -432,7 +442,7 @@ TEST_F(LLMRequestFactoryTest,
             sample_count + 1);
 }
 
-TEST_F(LLMRequestFactoryTest,
+TEST_F(TextRequestFactoryTest,
        ChatPreservesAdmissionTimeBeforeTemplateRendering) {
   auto factory = make_factory();
   CallbackCapture capture;
@@ -442,8 +452,10 @@ TEST_F(LLMRequestFactoryTest,
       std::vector<Message>{Message("user", std::string("hello"))},
       /*prompt_tokens=*/std::nullopt,
       params,
+      MMInput{},
       /*call=*/std::nullopt,
       make_capture_callback(&capture),
+      /*use_prompt_as_is=*/false,
       arrival_time);
   ASSERT_NE(request, nullptr);
   const std::optional<double> elapsed =
@@ -452,11 +464,13 @@ TEST_F(LLMRequestFactoryTest,
   EXPECT_DOUBLE_EQ(*elapsed, 7.0);
 }
 
-TEST_F(LLMRequestFactoryTest, ServerTtftRequiresAdmissionAndUncancelledOutput) {
+TEST_F(TextRequestFactoryTest,
+       ServerTtftRequiresAdmissionAndUncancelledOutput) {
   auto factory = make_factory();
   CallbackCapture capture;
   auto request = factory->create(/*prompt=*/"hello",
                                  /*prompt_tokens=*/std::nullopt,
+                                 MMData{},
                                  RequestParams{},
                                  /*call=*/std::nullopt,
                                  make_capture_callback(&capture));
@@ -476,14 +490,17 @@ TEST_F(LLMRequestFactoryTest, ServerTtftRequiresAdmissionAndUncancelledOutput) {
             sample_count);
 }
 
-TEST_F(LLMRequestFactoryTest, PromptBatchPreservesSharedAdmissionTime) {
+TEST_F(TextRequestFactoryTest, PromptBatchPreservesSharedAdmissionTime) {
   auto factory = make_factory();
   const std::vector<std::string> prompts = {"hello", "world"};
   acquire_batch_slots(prompts.size());
   BatchCallbackCapture capture(prompts.size());
   const std::chrono::steady_clock::time_point arrival_time{};
-  auto requests = factory->create_batch(
-      prompts, {RequestParams{}}, capture.callback(), arrival_time);
+  auto requests = factory->create_batch(prompts,
+                                        std::vector<MMData>(prompts.size()),
+                                        {RequestParams{}},
+                                        capture.callback(),
+                                        arrival_time);
   ASSERT_EQ(requests.size(), prompts.size());
   for (const auto& request : requests) {
     ASSERT_NE(request, nullptr);
@@ -494,7 +511,7 @@ TEST_F(LLMRequestFactoryTest, PromptBatchPreservesSharedAdmissionTime) {
   }
 }
 
-TEST_F(LLMRequestFactoryTest, ChatBatchPreservesSharedAdmissionTime) {
+TEST_F(TextRequestFactoryTest, ChatBatchPreservesSharedAdmissionTime) {
   auto factory = make_factory();
   const std::vector<std::vector<Message>> conversations = {
       {Message("user", std::string("hello"))},
@@ -514,13 +531,14 @@ TEST_F(LLMRequestFactoryTest, ChatBatchPreservesSharedAdmissionTime) {
   }
 }
 
-TEST_F(LLMRequestFactoryTest, FailsWhenPromptEncodingFails) {
+TEST_F(TextRequestFactoryTest, FailsWhenPromptEncodingFails) {
   auto factory = make_factory();
   CallbackCapture capture;
   RequestParams sp;
 
   auto request = factory->create(/*prompt=*/"please FAIL here",
                                  /*prompt_tokens=*/std::nullopt,
+                                 MMData{},
                                  sp,
                                  /*call=*/std::nullopt,
                                  make_capture_callback(&capture));
@@ -532,13 +550,14 @@ TEST_F(LLMRequestFactoryTest, FailsWhenPromptEncodingFails) {
   EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
 }
 
-TEST_F(LLMRequestFactoryTest, RejectsPromptTokensOutOfVocabulary) {
+TEST_F(TextRequestFactoryTest, RejectsPromptTokensOutOfVocabulary) {
   auto factory = make_factory(/*vocab_size=*/100);
   CallbackCapture capture;
   RequestParams sp;
 
   auto request = factory->create(/*prompt=*/"",
                                  /*prompt_tokens=*/std::vector<int>{5, 200},
+                                 MMData{},
                                  sp,
                                  /*call=*/std::nullopt,
                                  make_capture_callback(&capture));
@@ -551,7 +570,7 @@ TEST_F(LLMRequestFactoryTest, RejectsPromptTokensOutOfVocabulary) {
   EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
 }
 
-TEST_F(LLMRequestFactoryTest, RejectsPromptLongerThanContext) {
+TEST_F(TextRequestFactoryTest, RejectsPromptLongerThanContext) {
   auto factory = make_factory(/*vocab_size=*/1000, /*max_position=*/8);
   CallbackCapture capture;
   RequestParams sp;
@@ -559,6 +578,7 @@ TEST_F(LLMRequestFactoryTest, RejectsPromptLongerThanContext) {
   auto request = factory->create(
       /*prompt=*/"",
       /*prompt_tokens=*/std::vector<int>{1, 2, 3, 4, 5, 6, 7, 8},
+      MMData{},
       sp,
       /*call=*/std::nullopt,
       make_capture_callback(&capture));
@@ -569,7 +589,7 @@ TEST_F(LLMRequestFactoryTest, RejectsPromptLongerThanContext) {
   EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
 }
 
-TEST_F(LLMRequestFactoryTest, FailsWhenStopSequenceEncodingFails) {
+TEST_F(TextRequestFactoryTest, FailsWhenStopSequenceEncodingFails) {
   auto factory = make_factory();
   CallbackCapture capture;
   RequestParams sp;
@@ -577,6 +597,7 @@ TEST_F(LLMRequestFactoryTest, FailsWhenStopSequenceEncodingFails) {
 
   auto request = factory->create(/*prompt=*/"hello world",
                                  /*prompt_tokens=*/std::nullopt,
+                                 MMData{},
                                  sp,
                                  /*call=*/std::nullopt,
                                  make_capture_callback(&capture));
@@ -587,7 +608,7 @@ TEST_F(LLMRequestFactoryTest, FailsWhenStopSequenceEncodingFails) {
   EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
 }
 
-TEST_F(LLMRequestFactoryTest, ContextErrorRetainsServiceCallbackOwnership) {
+TEST_F(TextRequestFactoryTest, ContextErrorRetainsServiceCallbackOwnership) {
   auto factory = make_factory(/*vocab_size=*/1000, /*max_position=*/8);
   RequestParams params;
   params.service_request_id = "attempt-context";
@@ -597,6 +618,7 @@ TEST_F(LLMRequestFactoryTest, ContextErrorRetainsServiceCallbackOwnership) {
   auto request = factory->create(
       /*prompt=*/"",
       /*prompt_tokens=*/std::vector<int>{1, 2},
+      MMData{},
       params,
       /*call=*/std::nullopt,
       [&called, &params](RequestOutput output) {
@@ -615,7 +637,7 @@ TEST_F(LLMRequestFactoryTest, ContextErrorRetainsServiceCallbackOwnership) {
   EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
 }
 
-TEST_F(LLMRequestFactoryTest, OverlapAcceptsBadWords) {
+TEST_F(TextRequestFactoryTest, OverlapAcceptsBadWords) {
   options_.enable_schedule_overlap(true);
   auto factory = make_factory();
   CallbackCapture capture;
@@ -623,6 +645,7 @@ TEST_F(LLMRequestFactoryTest, OverlapAcceptsBadWords) {
   params.bad_words = {"bad"};
   auto request = factory->create("hello",
                                  std::nullopt,
+                                 MMData{},
                                  params,
                                  std::nullopt,
                                  make_capture_callback(&capture));
@@ -631,7 +654,7 @@ TEST_F(LLMRequestFactoryTest, OverlapAcceptsBadWords) {
   EXPECT_FALSE(request->state().sampling_param.bad_words_token_ids.empty());
 }
 
-TEST_F(LLMRequestFactoryTest,
+TEST_F(TextRequestFactoryTest,
        CreatesRequestForValidPromptAndKeepsRateLimitSlot) {
   auto factory = make_factory();
   CallbackCapture capture;
@@ -641,6 +664,7 @@ TEST_F(LLMRequestFactoryTest,
 
   auto request = factory->create(/*prompt=*/"hello world",
                                  /*prompt_tokens=*/std::nullopt,
+                                 MMData{},
                                  sp,
                                  /*call=*/std::nullopt,
                                  make_capture_callback(&capture));
@@ -662,7 +686,7 @@ TEST_F(LLMRequestFactoryTest,
   EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
 }
 
-TEST_F(LLMRequestFactoryTest, ModelStopTokenCanEndGenerationPrompt) {
+TEST_F(TextRequestFactoryTest, ModelStopTokenCanEndGenerationPrompt) {
   auto factory = make_factory();
   model_args_.stop_token_ids() = {kNonStopToken};
   CallbackCapture capture;
@@ -670,6 +694,7 @@ TEST_F(LLMRequestFactoryTest, ModelStopTokenCanEndGenerationPrompt) {
   auto request = factory->create(
       /*prompt=*/"",
       /*prompt_tokens=*/std::vector<int32_t>{1, kNonStopToken},
+      MMData{},
       sp,
       /*call=*/std::nullopt,
       make_capture_callback(&capture));
@@ -682,7 +707,7 @@ TEST_F(LLMRequestFactoryTest, ModelStopTokenCanEndGenerationPrompt) {
             FinishReason::STOP);
 }
 
-TEST_F(LLMRequestFactoryTest, FactoryAddsStopSequenceVariants) {
+TEST_F(TextRequestFactoryTest, FactoryAddsStopSequenceVariants) {
   options_.enable_schedule_overlap(true);
   auto factory = make_factory();
   CallbackCapture capture;
@@ -691,6 +716,7 @@ TEST_F(LLMRequestFactoryTest, FactoryAddsStopSequenceVariants) {
 
   auto request = factory->create(/*prompt=*/".\n",
                                  /*prompt_tokens=*/std::nullopt,
+                                 MMData{},
                                  sp,
                                  /*call=*/std::nullopt,
                                  make_capture_callback(&capture));
@@ -730,7 +756,7 @@ TEST_F(LLMRequestFactoryTest, FactoryAddsStopSequenceVariants) {
   check_generated_token(kNonStopToken, FinishReason::NONE);
 }
 
-TEST_F(LLMRequestFactoryTest, MtpCreatesJsonObjectChatRequest) {
+TEST_F(TextRequestFactoryTest, MtpCreatesJsonObjectChatRequest) {
   options_.num_speculative_tokens(3)
       .draft_model_path(std::string("/fake/draft"))
       .speculative_algorithm("MTP");
@@ -744,6 +770,7 @@ TEST_F(LLMRequestFactoryTest, MtpCreatesJsonObjectChatRequest) {
   auto request = factory->create(messages,
                                  /*prompt_tokens=*/std::nullopt,
                                  sp,
+                                 MMInput{},
                                  /*call=*/std::nullopt,
                                  make_capture_callback(&capture));
 
@@ -754,7 +781,7 @@ TEST_F(LLMRequestFactoryTest, MtpCreatesJsonObjectChatRequest) {
   EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 1);
 }
 
-TEST_F(LLMRequestFactoryTest, JsonReasoningUsesInstanceAndRequestSettings) {
+TEST_F(TextRequestFactoryTest, JsonReasoningUsesInstanceAndRequestSettings) {
   auto& config = ModelConfig::get_instance();
   const std::string previous_parser = config.reasoning_parser();
   ScopeGuard restore([&] { config.reasoning_parser(previous_parser); });
@@ -811,6 +838,7 @@ TEST_F(LLMRequestFactoryTest, JsonReasoningUsesInstanceAndRequestSettings) {
 
       auto request = factory->create("hello",
                                      /*prompt_tokens=*/std::nullopt,
+                                     MMData{},
                                      params,
                                      /*call=*/std::nullopt,
                                      make_capture_callback(&capture),
@@ -843,7 +871,7 @@ TEST_F(LLMRequestFactoryTest, JsonReasoningUsesInstanceAndRequestSettings) {
   EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
 }
 
-TEST_F(LLMRequestFactoryTest, MtpMinimumLengthIsIndependentOfOverlap) {
+TEST_F(TextRequestFactoryTest, MtpMinimumLengthIsIndependentOfOverlap) {
   for (const bool overlap : {false, true}) {
     SCOPED_TRACE(overlap);
     options_.enable_schedule_overlap(overlap)
@@ -856,6 +884,7 @@ TEST_F(LLMRequestFactoryTest, MtpMinimumLengthIsIndependentOfOverlap) {
     params.min_tokens = 2048;
     auto request = factory->create("hello",
                                    std::nullopt,
+                                   MMData{},
                                    params,
                                    std::nullopt,
                                    make_capture_callback(&capture));
@@ -867,7 +896,7 @@ TEST_F(LLMRequestFactoryTest, MtpMinimumLengthIsIndependentOfOverlap) {
 }
 
 class LLMSpeculativeSamplingTest
-    : public LLMRequestFactoryTest,
+    : public TextRequestFactoryTest,
       public ::testing::WithParamInterface<std::tuple<std::string, bool>> {};
 
 TEST_P(LLMSpeculativeSamplingTest, PreservesTargetSamplingControls) {
@@ -894,6 +923,7 @@ TEST_P(LLMSpeculativeSamplingTest, PreservesTargetSamplingControls) {
   params.top_logprobs = 5;
   auto request = factory->create("hello",
                                  std::nullopt,
+                                 MMData{},
                                  params,
                                  std::nullopt,
                                  make_capture_callback(&capture));
@@ -918,7 +948,7 @@ INSTANTIATE_TEST_SUITE_P(SpeculativeDecoding,
                                                               "Suffix"),
                                             ::testing::Bool()));
 
-TEST_F(LLMRequestFactoryTest,
+TEST_F(TextRequestFactoryTest,
        InstanceJsonObjectOptionEnablesGrammarValidation) {
   ServiceConfig::get_instance().enable_json_object_output(false);
   options_.enable_json_object_output(true);
@@ -931,6 +961,7 @@ TEST_F(LLMRequestFactoryTest,
   auto request = factory->create(
       /*prompt=*/"hello world",
       /*prompt_tokens=*/std::nullopt,
+      MMData{},
       sp,
       /*call=*/std::nullopt,
       make_capture_callback(&capture),
@@ -945,7 +976,7 @@ TEST_F(LLMRequestFactoryTest,
   EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
 }
 
-TEST_F(LLMRequestFactoryTest,
+TEST_F(TextRequestFactoryTest,
        InstanceJsonObjectOptionDisablesGrammarValidation) {
   ServiceConfig::get_instance().enable_json_object_output(true);
   options_.enable_json_object_output(false);
@@ -957,6 +988,7 @@ TEST_F(LLMRequestFactoryTest,
 
   auto request = factory->create("hello world",
                                  /*prompt_tokens=*/std::nullopt,
+                                 MMData{},
                                  sp,
                                  /*call=*/std::nullopt,
                                  make_capture_callback(&capture),
@@ -972,7 +1004,7 @@ TEST_F(LLMRequestFactoryTest,
 // verify_params only knows the model-agnostic 2000 cap; the factory knows the
 // vocabulary. A top-k above it would throw inside the sampler and, since the
 // batch uses max(top_logprobs), take every request in the batch down with it.
-TEST_F(LLMRequestFactoryTest, RejectsTopLogprobsAboveVocabulary) {
+TEST_F(TextRequestFactoryTest, RejectsTopLogprobsAboveVocabulary) {
   auto factory = make_factory(/*vocab_size=*/1000);
   CallbackCapture capture;
   RequestParams sp;
@@ -984,6 +1016,7 @@ TEST_F(LLMRequestFactoryTest, RejectsTopLogprobsAboveVocabulary) {
 
   auto request = factory->create(/*prompt=*/"hello world",
                                  /*prompt_tokens=*/std::nullopt,
+                                 MMData{},
                                  sp,
                                  /*call=*/std::nullopt,
                                  make_capture_callback(&capture));
@@ -996,7 +1029,7 @@ TEST_F(LLMRequestFactoryTest, RejectsTopLogprobsAboveVocabulary) {
   EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
 }
 
-TEST_F(LLMRequestFactoryTest, RetainsHttpResponseOptionsForDecodeDispatch) {
+TEST_F(TextRequestFactoryTest, RetainsHttpResponseOptionsForDecodeDispatch) {
   options_.enable_disagg_pd(true);
   auto factory = make_factory();
   CallbackCapture capture;
@@ -1013,6 +1046,7 @@ TEST_F(LLMRequestFactoryTest, RetainsHttpResponseOptionsForDecodeDispatch) {
   sp.response_stream_options.set_continuous_usage_stats(true);
   auto request = factory->create(/*prompt=*/"hello",
                                  /*prompt_tokens=*/std::nullopt,
+                                 MMData{},
                                  sp,
                                  /*call=*/std::nullopt,
                                  make_capture_callback(&capture));
@@ -1034,7 +1068,8 @@ TEST_F(LLMRequestFactoryTest, RetainsHttpResponseOptionsForDecodeDispatch) {
   EXPECT_FALSE(capture.called);
 }
 
-TEST_F(LLMRequestFactoryTest, RetainsCompletionResponseShapeForDecodeDispatch) {
+TEST_F(TextRequestFactoryTest,
+       RetainsCompletionResponseShapeForDecodeDispatch) {
   options_.enable_disagg_pd(true);
   auto factory = make_factory();
   CallbackCapture capture;
@@ -1046,6 +1081,7 @@ TEST_F(LLMRequestFactoryTest, RetainsCompletionResponseShapeForDecodeDispatch) {
   params.echo = true;
   auto request = factory->create(/*prompt=*/"hello",
                                  /*prompt_tokens=*/std::nullopt,
+                                 MMData{},
                                  params,
                                  /*call=*/std::nullopt,
                                  make_capture_callback(&capture));
@@ -1057,7 +1093,7 @@ TEST_F(LLMRequestFactoryTest, RetainsCompletionResponseShapeForDecodeDispatch) {
   EXPECT_FALSE(capture.called);
 }
 
-TEST_F(LLMRequestFactoryTest, MessageOverloadFailsWhenTemplateRejects) {
+TEST_F(TextRequestFactoryTest, MessageOverloadFailsWhenTemplateRejects) {
   auto factory = make_factory();
   chat_template_->set_succeed(false);
   CallbackCapture capture;
@@ -1068,6 +1104,7 @@ TEST_F(LLMRequestFactoryTest, MessageOverloadFailsWhenTemplateRejects) {
   auto request = factory->create(messages,
                                  /*prompt_tokens=*/std::nullopt,
                                  sp,
+                                 MMInput{},
                                  /*call=*/std::nullopt,
                                  make_capture_callback(&capture));
 
@@ -1079,7 +1116,7 @@ TEST_F(LLMRequestFactoryTest, MessageOverloadFailsWhenTemplateRejects) {
   EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
 }
 
-TEST_F(LLMRequestFactoryTest, MessageOverloadCreatesRequestOnSuccess) {
+TEST_F(TextRequestFactoryTest, MessageOverloadCreatesRequestOnSuccess) {
   auto factory = make_factory();
   CallbackCapture capture;
   RequestParams sp;
@@ -1091,6 +1128,7 @@ TEST_F(LLMRequestFactoryTest, MessageOverloadCreatesRequestOnSuccess) {
   auto request = factory->create(messages,
                                  /*prompt_tokens=*/std::nullopt,
                                  sp,
+                                 MMInput{},
                                  /*call=*/std::nullopt,
                                  make_capture_callback(&capture));
 
@@ -1099,7 +1137,7 @@ TEST_F(LLMRequestFactoryTest, MessageOverloadCreatesRequestOnSuccess) {
   EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 1);
 }
 
-TEST_F(LLMRequestFactoryTest, BatchGroupsPromptsBySpecialTokenPolicy) {
+TEST_F(TextRequestFactoryTest, BatchGroupsPromptsBySpecialTokenPolicy) {
   auto factory = make_factory();
   constexpr int32_t kSpecialToken = 999;
   tokenizer_->set_special_token_id(kSpecialToken);
@@ -1112,7 +1150,8 @@ TEST_F(LLMRequestFactoryTest, BatchGroupsPromptsBySpecialTokenPolicy) {
   params[3].add_special_tokens = true;
   BatchCallbackCapture capture(prompts.size());
 
-  auto requests = factory->create_batch(prompts, params, capture.callback());
+  auto requests = factory->create_batch(
+      prompts, std::vector<MMData>(prompts.size()), params, capture.callback());
 
   ASSERT_EQ(requests.size(), prompts.size());
   const std::vector<std::vector<int32_t>> expected_tokens = {
@@ -1141,7 +1180,7 @@ TEST_F(LLMRequestFactoryTest, BatchGroupsPromptsBySpecialTokenPolicy) {
   EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
 }
 
-TEST_F(LLMRequestFactoryTest, SingletonBatchUsesSingleEncodeWithSharedParams) {
+TEST_F(TextRequestFactoryTest, SingletonBatchUsesSingleEncodeWithSharedParams) {
   auto factory = make_factory();
   tokenizer_->set_special_token_id(/*token_id=*/999);
   RequestParams params;
@@ -1149,8 +1188,10 @@ TEST_F(LLMRequestFactoryTest, SingletonBatchUsesSingleEncodeWithSharedParams) {
   params.temperature = 0.5;
   BatchCallbackCapture capture(/*size=*/1);
 
-  auto requests = factory->create_batch(
-      std::vector<std::string>{"a"}, {params}, capture.callback());
+  auto requests = factory->create_batch(std::vector<std::string>{"a"},
+                                        std::vector<MMData>(1),
+                                        {params},
+                                        capture.callback());
 
   ASSERT_EQ(requests.size(), 1U);
   ASSERT_NE(requests.front(), nullptr);
@@ -1167,7 +1208,7 @@ TEST_F(LLMRequestFactoryTest, SingletonBatchUsesSingleEncodeWithSharedParams) {
   EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
 }
 
-TEST_F(LLMRequestFactoryTest, BatchAppliesSharedParamsToEveryPrompt) {
+TEST_F(TextRequestFactoryTest, BatchAppliesSharedParamsToEveryPrompt) {
   auto factory = make_factory();
   const std::vector<std::string> prompts = {"a", "b", "c"};
   acquire_batch_slots(prompts.size());
@@ -1177,7 +1218,10 @@ TEST_F(LLMRequestFactoryTest, BatchAppliesSharedParamsToEveryPrompt) {
   params.add_special_tokens = false;
   BatchCallbackCapture capture(prompts.size());
 
-  auto requests = factory->create_batch(prompts, {params}, capture.callback());
+  auto requests = factory->create_batch(prompts,
+                                        std::vector<MMData>(prompts.size()),
+                                        {params},
+                                        capture.callback());
 
   ASSERT_EQ(requests.size(), prompts.size());
   for (size_t i = 0; i < requests.size(); ++i) {
@@ -1194,7 +1238,7 @@ TEST_F(LLMRequestFactoryTest, BatchAppliesSharedParamsToEveryPrompt) {
   EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
 }
 
-TEST_F(LLMRequestFactoryTest,
+TEST_F(TextRequestFactoryTest,
        BatchEncodingRetainsPrefixAndContinuesAfterEachFailedInput) {
   auto factory = make_factory();
   const std::vector<std::string> prompts = {
@@ -1207,7 +1251,8 @@ TEST_F(LLMRequestFactoryTest,
   }
   BatchCallbackCapture capture(prompts.size());
 
-  auto requests = factory->create_batch(prompts, params, capture.callback());
+  auto requests = factory->create_batch(
+      prompts, std::vector<MMData>(prompts.size()), params, capture.callback());
 
   ASSERT_EQ(requests.size(), prompts.size());
   for (const size_t i : {0U, 2U, 3U, 5U}) {
@@ -1243,7 +1288,7 @@ TEST_F(LLMRequestFactoryTest,
   EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
 }
 
-TEST_F(LLMRequestFactoryTest,
+TEST_F(TextRequestFactoryTest,
        BatchEncodingHandlesFirstConsecutiveAndLastFailuresWithoutRetry) {
   auto factory = make_factory();
   const std::vector<std::string> prompts = {
@@ -1251,8 +1296,10 @@ TEST_F(LLMRequestFactoryTest,
   acquire_batch_slots(prompts.size());
   BatchCallbackCapture capture(prompts.size());
 
-  auto requests =
-      factory->create_batch(prompts, {RequestParams{}}, capture.callback());
+  auto requests = factory->create_batch(prompts,
+                                        std::vector<MMData>(prompts.size()),
+                                        {RequestParams{}},
+                                        capture.callback());
 
   ASSERT_EQ(requests.size(), prompts.size());
   ASSERT_NE(requests[2], nullptr);
@@ -1276,7 +1323,7 @@ TEST_F(LLMRequestFactoryTest,
   EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
 }
 
-TEST_F(LLMRequestFactoryTest, BatchPreservesValidationErrorPrecedence) {
+TEST_F(TextRequestFactoryTest, BatchPreservesValidationErrorPrecedence) {
   options_.enable_disagg_pd(true);
   auto factory = make_factory(/*vocab_size=*/1000, /*max_position=*/8);
   const std::vector<std::string> prompts = {"", "", "12345678", "ok"};
@@ -1286,7 +1333,8 @@ TEST_F(LLMRequestFactoryTest, BatchPreservesValidationErrorPrecedence) {
 
   BatchCallbackCapture capture(prompts.size());
 
-  auto requests = factory->create_batch(prompts, params, capture.callback());
+  auto requests = factory->create_batch(
+      prompts, std::vector<MMData>(prompts.size()), params, capture.callback());
 
   ASSERT_EQ(requests.size(), prompts.size());
   const std::vector<std::string> expected_errors = {
@@ -1310,7 +1358,7 @@ TEST_F(LLMRequestFactoryTest, BatchPreservesValidationErrorPrecedence) {
   EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
 }
 
-TEST_F(LLMRequestFactoryTest, ChatBatchRejectsRenderingFailureIndependently) {
+TEST_F(TextRequestFactoryTest, ChatBatchRejectsRenderingFailureIndependently) {
   auto factory = make_factory();
   const std::vector<std::vector<Message>> conversations = {
       {Message("user", std::string("left"))},
@@ -1378,7 +1426,7 @@ TEST_F(LLMRequestFactoryTest, ChatBatchRejectsRenderingFailureIndependently) {
   EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
 }
 
-TEST_F(LLMRequestFactoryTest,
+TEST_F(TextRequestFactoryTest,
        ChatBatchRetainsGenerationModesForJsonConstraints) {
   auto factory = make_factory();
   const std::vector<std::vector<Message>> conversations = {
@@ -1431,7 +1479,7 @@ TEST_F(LLMRequestFactoryTest,
   EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
 }
 
-TEST_F(LLMRequestFactoryTest, EmptyBatchesDoNotEncodeOrChangeRateLimitSlots) {
+TEST_F(TextRequestFactoryTest, EmptyBatchesDoNotEncodeOrChangeRateLimitSlots) {
   auto factory = make_factory();
   rate_limiter_.decrease_one_request();
   bool callback_called = false;
@@ -1442,7 +1490,10 @@ TEST_F(LLMRequestFactoryTest, EmptyBatchesDoNotEncodeOrChangeRateLimitSlots) {
   };
 
   EXPECT_TRUE(
-      factory->create_batch(std::vector<std::string>{}, {}, callback).empty());
+      factory
+          ->create_batch(
+              std::vector<std::string>{}, std::vector<MMData>(0), {}, callback)
+          .empty());
   EXPECT_TRUE(factory
                   ->create_batch(std::vector<std::vector<Message>>{},
                                  {RequestParams{}},

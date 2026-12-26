@@ -206,7 +206,7 @@ pytest 在收集测试模块前自动加载 `tests/python/conftest.py`。它先�
 from xllm import LLM
   -> 加载 xllm_export -> 导入 Python API 包装层
 LLM(...)
-  -> 构造 Options -> 调用 C++ LLMMaster / VLMMaster -> 创建模型 worker
+  -> 构造 Options -> 调用 C++ VLMMaster -> 创建模型 worker
 ```
 
 在 API 初始化阶段，`_load_public_api()` 先加载扩展，再导入 Python API 包装层。

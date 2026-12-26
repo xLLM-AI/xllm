@@ -376,11 +376,7 @@ std::vector<RawForwardOutput> VLMEngine::collect_step_outputs(
               eplb_controller_->requires_all_worker_results()
           ? 1
           : dp_local_size_;
-  const auto get_result = options_.backend() == "vlm"
-                              ? &WorkerClient::get_last_vlm_step_result_async
-                              : &WorkerClient::get_last_llm_step_result_async;
-  auto last_step_results =
-      collect_worker_step_results(worker_clients_, stride, get_result);
+  auto last_step_results = collect_worker_step_results(worker_clients_, stride);
 
   if (eplb_controller_ != nullptr) {
     eplb_controller_->on_step_completed(last_step_results, is_graph_warmup);

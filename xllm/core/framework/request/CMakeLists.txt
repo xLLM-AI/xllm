@@ -9,7 +9,6 @@ cc_library(
     incremental_decoder.h
     request_base.h
     request.h
-    llm_request_factory.h
     vlm_request_factory.h
     request_output.h
     usage.h
@@ -27,7 +26,6 @@ cc_library(
     incremental_decoder.cpp
     request.cpp
     request_base.cpp
-    llm_request_factory.cpp
     vlm_request_factory.cpp
     request_output.cpp
     request_params.cpp
@@ -81,28 +79,29 @@ target_link_options(request_state_benchmark
                     PRIVATE
                     $<$<BOOL:${USE_MLU}>:-Wl,--no-as-needed>)
 
-# Request-path hop 2: LLMMaster thread-pool hand-off + LLMRequestFactory.
+# Request-path hop 2: VLMMaster thread-pool hand-off + VLMRequestFactory.
 cc_binary(
   NAME
-    llm_request_factory_benchmark
+    text_request_factory_benchmark
   SRCS
-    llm_request_factory_benchmark.cpp
+    text_request_factory_benchmark.cpp
   DEPS
     :common
     :config
+    :processors
     :request
     torch
     benchmark::benchmark
     benchmark::benchmark_main
 )
-target_link_libraries(llm_request_factory_benchmark
+target_link_libraries(text_request_factory_benchmark
                       PUBLIC
                       Python::Python
                       $<$<BOOL:${USE_NPU}>:ascendcl>
                       $<$<BOOL:${USE_NPU}>:hccl>
                       $<$<BOOL:${USE_NPU}>:c_sec>
                       $<$<BOOL:${USE_NPU}>:nnopbase>)
-target_link_options(llm_request_factory_benchmark
+target_link_options(text_request_factory_benchmark
                     PRIVATE
                     $<$<BOOL:${USE_MLU}>:-Wl,--no-as-needed>)
 
