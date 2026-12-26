@@ -6,7 +6,6 @@ torchrun --standalone --nproc-per-node=2 -m pytest xllm-kernel/test/npu/test_col
 """
 
 import os
-from collections.abc import Iterator
 
 import pytest
 import torch
@@ -23,16 +22,6 @@ pytestmark = pytest.mark.skipif(
     os.environ.get("LOCAL_WORLD_SIZE") != "2" or os.environ.get("WORLD_SIZE") != "2",
     reason="requires two local NPU ranks launched with torchrun",
 )
-
-
-@pytest.fixture(scope="module")
-def hccl_group() -> Iterator[dist.ProcessGroup]:
-    device = torch.device("npu", torch.npu.current_device())
-    dist.init_process_group("hccl", device_id=device)
-    try:
-        yield dist.group.WORLD
-    finally:
-        dist.destroy_process_group()
 
 
 @pytest.mark.parametrize("capture", [False, True], ids=["eager", "aclgraph"])
