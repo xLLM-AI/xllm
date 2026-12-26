@@ -31,6 +31,8 @@ limitations under the License.
 
 namespace xllm {
 
+torch::Tensor expand_video_grid_to_frames(const torch::Tensor& video_grid_thw);
+
 class MPositionGenerator {
  public:
   virtual ~MPositionGenerator() = default;
