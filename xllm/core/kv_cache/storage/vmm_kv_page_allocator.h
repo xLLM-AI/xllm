@@ -22,6 +22,8 @@ limitations under the License.
 #include <string>
 #include <vector>
 
+#include "core/kv_cache/storage/kv_cache_mapping_plan.h"
+
 namespace xllm {
 
 // Resident reserves are already paid for. Keep the remaining physical budget
@@ -31,9 +33,13 @@ struct VmmKVPageCapacity {
   size_t reserved_virtual_pages = 0;
   size_t available_physical_pages = 0;
   size_t physical_pages_per_virtual_page;
+  size_t mapped_history_pages = 0;
 };
 
 inline size_t available_virtual_pages(const VmmKVPageCapacity& capacity) {
+  if (capacity.unmapped_virtual_pages == 0) {
+    return capacity.reserved_virtual_pages;
+  }
   return capacity.reserved_virtual_pages +
          std::min(capacity.unmapped_virtual_pages,
                   capacity.available_physical_pages /
@@ -75,6 +81,15 @@ class VmmKVPageAllocator {
       int32_t dp_rank,
       const std::vector<int64_t>& virtual_page_ids) = 0;
   virtual void trim_kv_cache(const std::string& model_id, int32_t dp_rank) = 0;
+
+  // Partitioned histories share a physical budget but have independent block
+  // IDs. Offset-only allocators cannot back such a transaction.
+  virtual bool reserve_blocks(const std::string&, std::vector<VmmKVBlocks>) {
+    return false;
+  }
+  virtual bool release_blocks(const std::string&, std::vector<VmmKVBlocks>) {
+    return false;
+  }
 
   // A scheduling hint only. reserve_kv_cache_pages performs the reservation.
   virtual VmmKVPageCapacity page_capacity(const std::string& model_id,

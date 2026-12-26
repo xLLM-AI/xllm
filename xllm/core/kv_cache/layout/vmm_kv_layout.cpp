@@ -17,8 +17,12 @@ limitations under the License.
 
 #include <glog/logging.h>
 
+#include <algorithm>
+#include <numeric>
+
 #include "core/kv_cache/layout/kv_cache_capacity.h"
 #include "core/kv_cache/layout/model_cache_layout.h"
+#include "core/util/utils.h"
 
 namespace xllm {
 
@@ -31,6 +35,11 @@ CachePlacement VmmKVLayout::placement(KVCacheTensorRole role) {
       return CachePlacement::VMM;
     case KVCacheTensorRole::CONV:
     case KVCacheTensorRole::SSM:
+    case KVCacheTensorRole::WINDOW:
+    case KVCacheTensorRole::KV_STATE:
+    case KVCacheTensorRole::SCORE_STATE:
+    case KVCacheTensorRole::INDEX_KV_STATE:
+    case KVCacheTensorRole::INDEX_SCORE_STATE:
       return CachePlacement::RESIDENT;
     default:
       LOG(FATAL) << "Unsupported virtual cache tensor: " << role.to_string();
@@ -40,8 +49,6 @@ CachePlacement VmmKVLayout::placement(KVCacheTensorRole role) {
 
 VmmKVLayout::VmmKVLayout(const KVCacheCapacity& capacity) {
   const ModelCacheLayout& model_layout = *capacity.model_layout();
-  CHECK(!model_layout.is_grouped())
-      << "Virtual memory does not support grouped KV cache";
   CHECK(!model_layout.enable_kpool_cache())
       << "Virtual memory does not support KPool cache";
   CHECK(!model_layout.use_npu_nz_layout())
@@ -53,19 +60,36 @@ VmmKVLayout::VmmKVLayout(const KVCacheCapacity& capacity) {
   CHECK(!model_layout.enable_kv_cache_quant() &&
         !model_layout.enable_mla_kv_cache_quant())
       << "Virtual memory does not support quantized KV cache";
-  CHECK(model_layout.find_standard_row(KVCacheTensorRole::VALUE))
-      << "Virtual memory requires separate key and value tensors";
-  CHECK(!model_layout.enable_indexer_cache_quant())
-      << "Virtual memory does not support quantized indexer cache";
   CHECK(!model_layout.full_layers().empty())
       << "Virtual memory requires at least one full-attention layer";
   CHECK_GT(capacity.n_blocks(), 0);
 
   const auto& rows = model_layout.allocation_rows();
-  tensor_block_bytes_.reserve(rows.size());
-  tensor_counts_.reserve(rows.size());
+  const bool grouped = model_layout.is_grouped();
+  const auto history = model_layout.cache_tables().history();
+  if (grouped) {
+    CHECK(!model_layout.grouped_kv_reuse())
+        << "Virtual memory does not support DeepSeek V4.1 history";
+    CHECK_EQ(model_layout.dtype(), torch::kBFloat16)
+        << "Virtual DeepSeek V4 history requires BF16 keys";
+    CHECK_EQ(model_layout.kv_split_size(), 1)
+        << "Virtual DeepSeek V4 history does not support KV split";
+    CHECK(!history.empty())
+        << "Virtual DeepSeek V4 requires compressed history";
+    blocks_per_unit_ =
+        static_cast<size_t>(model_layout.prefix_checkpoint_ratio());
+    history_.reserve(rows.size());
+  } else {
+    CHECK(model_layout.find_standard_row(KVCacheTensorRole::VALUE))
+        << "Virtual memory requires separate key and value tensors";
+    CHECK(!model_layout.enable_indexer_cache_quant())
+        << "Virtual memory does not support quantized indexer cache";
+    tensor_block_bytes_.reserve(rows.size());
+    tensor_counts_.reserve(rows.size());
+  }
+
   for (const auto& row : rows) {
-    if (row.role() == KVCacheTensorRole::INDEX) {
+    if (!grouped && row.role() == KVCacheTensorRole::INDEX) {
       CHECK_EQ(row.dtype(), torch::kBFloat16)
           << "Virtual memory indexer cache requires BF16";
       CHECK_EQ(row.rows_per_unit(), 1)
@@ -76,13 +100,24 @@ VmmKVLayout::VmmKVLayout(const KVCacheCapacity& capacity) {
       continue;
     }
     if (placement(row.role()) == CachePlacement::RESIDENT) {
-      resident_bytes_ += row.bytes_per_unit_across_layers() *
-                         capacity.num_linear_state_blocks();
+      const int64_t count = row.pool() == BlockType::SWA
+                                ? capacity.swa_count()
+                                : capacity.num_linear_state_blocks();
+      resident_bytes_ += row.bytes_per_unit_across_layers() * count;
       continue;
     }
     const int64_t bytes = row.bytes_per_unit();
     CHECK_GT(bytes, 0) << "Virtual cache block must have positive size for "
                        << row.role().to_string();
+    if (grouped) {
+      const auto slot =
+          std::ranges::find(history, row.pool(), &CacheTableSlot::pool);
+      history_.push_back({slot->partition_id.ordinal,
+                          static_cast<size_t>(bytes),
+                          row.layers().size(),
+                          blocks_per_unit_ / slot->compression_ratio});
+      continue;
+    }
     tensor_block_bytes_.emplace_back(static_cast<size_t>(bytes));
     tensor_counts_.emplace_back(row.layers().size());
   }
@@ -102,6 +137,8 @@ void VmmKVLayout::append(VmmKVLayout layout) {
 }
 
 VmmKVPageLayout VmmKVLayout::page_layout(size_t page_size) const {
+  CHECK(history_.empty())
+      << "Compressed histories require per-tensor block mappings";
   return VmmKVPageLayout(tensor_block_bytes_, page_size);
 }
 
@@ -111,8 +148,52 @@ size_t VmmKVLayout::physical_pages(size_t page_size) const {
 
 size_t VmmKVLayout::block_capacity(size_t physical_page_budget,
                                    size_t page_size) const {
-  return page_layout(page_size).block_capacity(physical_page_budget,
-                                               tensor_counts_);
+  if (history_.empty()) {
+    return page_layout(page_size).block_capacity(physical_page_budget,
+                                                 tensor_counts_);
+  }
+
+  // Each owning layer has a separate allocation per tensor. KEY, INDEX and
+  // INDEX_SCALE cannot share their partially occupied final pages.
+  size_t bytes_per_unit = 0;
+  for (const auto& tensor : history_) {
+    bytes_per_unit +=
+        tensor.block_bytes * tensor.blocks_per_unit * tensor.layers;
+  }
+  size_t lower = 0;
+  size_t upper = physical_page_budget * page_size / bytes_per_unit;
+  while (lower < upper) {
+    const size_t units = std::midpoint(upper, lower);
+    size_t pages = 0;
+    for (const auto& tensor : history_) {
+      pages += tensor.pages(units * tensor.blocks_per_unit, page_size);
+    }
+    if (pages <= physical_page_budget) {
+      lower = units;
+    } else {
+      upper = units - 1;
+    }
+  }
+  // Block zero is padding in every partition. The coarsest history must
+  // retain at least one usable block in addition to padding.
+  return lower > 1 ? lower * blocks_per_unit_ : 0;
+}
+
+size_t VmmKVLayout::HistoryTensor::pages(size_t blocks,
+                                         size_t page_size) const {
+  return util::ceil_div(block_bytes * blocks, page_size) * layers;
+}
+
+size_t VmmKVLayout::history_pages(uint32_t ordinal,
+                                  size_t live_blocks,
+                                  size_t page_size) const {
+  size_t pages = 0;
+  for (const auto& tensor : history_) {
+    if (tensor.ordinal == ordinal) {
+      pages += tensor.pages(live_blocks + 1, page_size);
+    }
+  }
+  return pages;
 }
 
 void VmmKVLayout::validate_pd_page_size(size_t page_size) const {

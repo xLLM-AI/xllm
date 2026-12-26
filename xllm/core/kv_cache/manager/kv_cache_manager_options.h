@@ -30,6 +30,7 @@ namespace xllm {
 class CacheTableLayout;
 class KVCacheEventJournal;
 class StaticKVLayout;
+class VmmKVLayout;
 
 // Construction settings shared by local and Host-backed cache coordination.
 class KVCacheManagerOptions final {
@@ -64,6 +65,7 @@ class KVCacheManagerOptions final {
   PROPERTY(uint32_t, shared_linear_state_slots) = 1;
   PROPERTY(std::shared_ptr<const StaticKVLayout>, shared_layout);
   PROPERTY(size_t, virtual_block_bytes) = 0;
+  PROPERTY(std::shared_ptr<const VmmKVLayout>, virtual_history_layout);
   PROPERTY(std::string, model_id);  // Model ID for multi-model support
   // Base SWA/cache-state block rows retained per sequence.
   PROPERTY(uint32_t, swa_blocks_per_seq) = 0;

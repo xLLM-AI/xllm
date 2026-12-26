@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <vector>
 
@@ -74,12 +75,23 @@ struct SharedCacheCapacity {
   size_t used_units;
 };
 
+class VmmKVLayout;
+
+// Compressed histories have independent page boundaries. Their combined
+// capacity includes pages already mapped for this rank plus unclaimed pages.
+struct CacheHistoryPageBudget {
+  std::shared_ptr<const VmmKVLayout> layout;
+  size_t page_size;
+  size_t total_pages;
+};
+
 // Values are sampled under the resources' existing synchronization; this is
 // neither an atomic observation across partitions nor an allocation guarantee.
 struct CacheCapacitySnapshot {
   int32_t dp_rank;
   std::vector<CachePartitionCapacity> partitions;
   std::optional<SharedCacheCapacity> shared_pool;
+  std::optional<CacheHistoryPageBudget> history_pages;
 };
 
 }  // namespace xllm

@@ -29,6 +29,7 @@ limitations under the License.
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/load_config.h"
 #include "core/framework/config/speculative_config.h"
+#include "core/kv_cache/layout/model_cache_layout.h"
 #include "core/kv_cache/layout/vmm_kv_layout.h"
 #include "core/platform/platform.h"
 #include "core/runtime/options.h"
@@ -151,7 +152,25 @@ std::optional<VmmKVLayout> KVCapacityPlanner::prepare_virtual_memory(
 
   VmmKVLayout layout(target);
   const bool virtual_weights = LoadConfig::get_instance().enable_vmm_weights();
+  const bool grouped = target.model_layout()->is_grouped();
+  const bool pd = options.enable_disagg_pd() ||
+                  options.instance_role() != InstanceRole::DEFAULT;
+  if (grouped) {
+    CHECK(!pd && options.nnodes() == 1 && options.devices().size() == 1 &&
+          options.dp_size() == 1 && options.host_blocks_factor() <= 1.0 &&
+          !options.enable_kvcache_store() && config.kv_events_config().empty())
+        << "Virtual DeepSeek V4 history requires local device-only inference "
+           "on one NPU";
+    CHECK(!draft && options.cache_namespace() == CacheNamespace::MAIN &&
+          options.num_speculative_tokens() == 0)
+        << "Virtual DeepSeek V4 history does not support speculative decoding";
+    CHECK(!options.enable_prefix_cache() ||
+          target.model_layout()->cache_tables().history().size() == 2)
+        << "DeepSeek V4 prefix caching requires both C4 and C128";
+  }
   if (draft != nullptr) {
+    CHECK(!draft->model_layout()->is_grouped())
+        << "Virtual memory does not support a grouped draft cache";
     CHECK(!virtual_weights &&
           SpeculativeConfig::is_mtp_algorithm(options.speculative_algorithm()))
         << "Virtual KV cache requires co-located MTP without virtual weights";
@@ -159,11 +178,11 @@ std::optional<VmmKVLayout> KVCapacityPlanner::prepare_virtual_memory(
   }
   const int64_t resident_bytes = layout.resident_bytes();
   CHECK(!virtual_weights || resident_bytes == 0)
-      << "Virtual weight memory does not support hybrid linear-state caches.";
+      << "Virtual weight memory does not support resident window or hybrid "
+         "linear-state caches.";
 
   const size_t page_size = config.phy_page_granularity_size();
-  if (options.enable_disagg_pd() ||
-      options.instance_role() != InstanceRole::DEFAULT) {
+  if (pd) {
     CHECK(draft == nullptr && options.cache_namespace() == CacheNamespace::MAIN)
         << "Virtual memory PD requires the main cache namespace only";
     CHECK(!config.vmm_elastic())
@@ -173,16 +192,29 @@ std::optional<VmmKVLayout> KVCapacityPlanner::prepare_virtual_memory(
     layout.validate_pd_page_size(page_size);
   }
 
-  // Page alignment depends on the combined target and draft tensor widths.
-  const size_t pages_per_group = layout.physical_pages(page_size);
-  const size_t blocks_per_group =
-      layout.page_layout(page_size).blocks_per_page();
+  // Validate the common page alignment after appending any draft tensors,
+  // before initializing the worker pools. Compressed histories have no
+  // shared logical page boundary.
+  if (!grouped) {
+    layout.page_layout(page_size);
+  }
   const size_t total_pages = prepare_pool(resident_bytes);
-  target
-      .n_blocks(static_cast<int64_t>(total_pages / pages_per_group *
-                                     blocks_per_group))
-      .cache_size_in_bytes(static_cast<int64_t>(total_pages) * page_size +
-                           resident_bytes);
+  const int64_t blocks =
+      static_cast<int64_t>(layout.block_capacity(total_pages, page_size));
+  if (grouped) {
+    CHECK_GT(blocks, 0)
+        << "DeepSeek V4 page budget cannot cover history and padding";
+    for (const auto& slot : target.model_layout()->cache_tables().history()) {
+      const int64_t count = blocks / slot.compression_ratio;
+      if (slot.pool == BlockType::C4) {
+        target.c4_count(count);
+      } else {
+        target.c128_count(count);
+      }
+    }
+  }
+  target.n_blocks(blocks).cache_size_in_bytes(
+      static_cast<int64_t>(total_pages) * page_size + resident_bytes);
   return layout;
 }
 

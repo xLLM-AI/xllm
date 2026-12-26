@@ -113,12 +113,9 @@ bool VmmKVPageAllocatorImpl::is_initialized() const {
   return initialized_;
 }
 
-bool VmmKVPageAllocatorImpl::register_model(
+VmmKVPageAllocatorImpl::ModelState* VmmKVPageAllocatorImpl::add_model_locked(
     const std::string& model_id,
-    int64_t num_layers,
-    size_t physical_pages_per_virtual_page,
-    size_t max_virtual_pages) {
-  std::lock_guard<std::mutex> lock(mtx_);
+    int64_t num_layers) {
   CHECK(initialized_) << "VmmKVPageAllocatorImpl not initialized";
   CHECK(!shutting_down_) << "VmmKVPageAllocatorImpl is shutting down";
   CHECK_GT(num_layers, 0);
@@ -127,10 +124,33 @@ bool VmmKVPageAllocatorImpl::register_model(
   auto [it, inserted] = model_states_.try_emplace(model_id);
   if (!inserted) {
     LOG(WARNING) << "Model " << model_id << " already registered";
-    return false;
+    return nullptr;
   }
   ModelState& state = it->second;
   state.num_layers = num_layers;
+  state.dp_group_pages.resize(dp_size_);
+  state.dp_group_blocks.resize(dp_size_);
+  return &state;
+}
+
+bool VmmKVPageAllocatorImpl::register_partitioned_model(
+    const std::string& model_id,
+    int64_t num_layers) {
+  std::lock_guard<std::mutex> lock(mtx_);
+  return add_model_locked(model_id, num_layers) != nullptr;
+}
+
+bool VmmKVPageAllocatorImpl::register_model(
+    const std::string& model_id,
+    int64_t num_layers,
+    size_t physical_pages_per_virtual_page,
+    size_t max_virtual_pages) {
+  std::lock_guard<std::mutex> lock(mtx_);
+  auto* model = add_model_locked(model_id, num_layers);
+  if (!model) {
+    return false;
+  }
+  ModelState& state = *model;
   const size_t symmetric_pages = 2 * static_cast<size_t>(num_layers);
   state.phy_pages_per_virt_page = physical_pages_per_virtual_page == 0
                                       ? symmetric_pages
@@ -157,8 +177,6 @@ bool VmmKVPageAllocatorImpl::register_model(
                                  state.phy_pages_per_virt_page);
   CHECK_LE(state.num_total_virt_pages,
            static_cast<size_t>(std::numeric_limits<int64_t>::max()));
-  state.dp_group_pages.resize(dp_size_);
-  state.dp_group_blocks.resize(dp_size_);
   for (auto& pages : state.dp_group_pages) {
     pages.num_free_virt_pages = state.num_total_virt_pages;
   }
@@ -222,6 +240,9 @@ void VmmKVPageAllocatorImpl::start_prealloc_thread(
   ModelState& state = get_model_state(model_id);
   CHECK(!state.unregistering)
       << "Cannot preallocate for unregistering model " << model_id;
+  if (state.num_total_virt_pages == 0) {
+    return;
+  }
   state.ready_for_preallocation = true;
   if (!enable_prealloc_) {
     return;
@@ -747,12 +768,14 @@ VmmKVPageCapacity VmmKVPageAllocatorImpl::page_capacity(
     return {.physical_pages_per_virtual_page = state.phy_pages_per_virt_page};
   }
   const auto& pages = state.dp_group_pages[dp_rank];
-  return {.unmapped_virtual_pages =
-              pages.num_unmapped_virt_pages(state.num_total_virt_pages),
-          .reserved_virtual_pages = pages.reserved_virt_page_list.size(),
-          .available_physical_pages =
-              page_budget_.available_pages(model_id, dp_rank),
-          .physical_pages_per_virtual_page = state.phy_pages_per_virt_page};
+  return {
+      .unmapped_virtual_pages =
+          pages.num_unmapped_virt_pages(state.num_total_virt_pages),
+      .reserved_virtual_pages = pages.reserved_virt_page_list.size(),
+      .available_physical_pages =
+          page_budget_.available_pages(model_id, dp_rank),
+      .physical_pages_per_virtual_page = state.phy_pages_per_virt_page,
+      .mapped_history_pages = state.dp_group_blocks[dp_rank].mapped_pages()};
 }
 
 size_t VmmKVPageAllocatorImpl::get_num_free_virt_pages(
