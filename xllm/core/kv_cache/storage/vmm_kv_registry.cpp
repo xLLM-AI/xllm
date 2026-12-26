@@ -22,6 +22,17 @@ limitations under the License.
 #include <unordered_set>
 
 namespace xllm {
+namespace {
+
+VmmKVBlocks partition_blocks(VmmKVPartition partition,
+                             std::vector<int32_t> block_ids) {
+  VmmKVBlocks blocks;
+  blocks.reserve(1);
+  blocks.emplace_back(partition, std::move(block_ids));
+  return blocks;
+}
+
+}  // namespace
 
 void VmmKVRegistry::init(const torch::Device& device, size_t page_size) {
   CHECK_GT(page_size, 0);
@@ -251,22 +262,126 @@ bool VmmKVRegistry::unmap(const std::string& model_id,
 bool VmmKVRegistry::map_blocks(const std::string& model_id,
                                VmmKVPartition partition,
                                std::vector<int32_t> block_ids) {
-  std::lock_guard<std::mutex> lock(mutex_);
-  auto* regions = find_regions(model_id, partition);
-  // Mapping groups use the existing atomic, common-page protocol.
-  return regions && !member_groups_.contains(model_id) &&
-         regions->update_blocks(std::move(block_ids),
-                                VmmKVRegions::Operation::MAP);
+  return update_blocks(model_id,
+                       partition_blocks(partition, std::move(block_ids)),
+                       Operation::MAP,
+                       /*require_change=*/false)
+      .has_value();
 }
 
 bool VmmKVRegistry::unmap_blocks(const std::string& model_id,
                                  VmmKVPartition partition,
                                  std::vector<int32_t> block_ids) {
+  return update_blocks(model_id,
+                       partition_blocks(partition, std::move(block_ids)),
+                       Operation::UNMAP,
+                       /*require_change=*/false)
+      .has_value();
+}
+
+std::optional<size_t> VmmKVRegistry::count_missing_pages(
+    const std::string& model_id,
+    VmmKVBlocks blocks) const {
   std::lock_guard<std::mutex> lock(mutex_);
-  auto* regions = find_regions(model_id, partition);
-  return regions && !member_groups_.contains(model_id) &&
-         regions->update_blocks(std::move(block_ids),
-                                VmmKVRegions::Operation::UNMAP);
+  const auto batch = prepare_block_batch(
+      model_id, std::move(blocks), Operation::MAP, /*require_change=*/true);
+  if (!batch) {
+    return std::nullopt;
+  }
+  return batch->physical_pages;
+}
+
+bool VmmKVRegistry::map_block_batch(const std::string& model_id,
+                                    VmmKVBlocks blocks,
+                                    size_t expected_pages) {
+  return update_blocks(model_id,
+                       std::move(blocks),
+                       Operation::MAP,
+                       /*require_change=*/true,
+                       expected_pages)
+      .has_value();
+}
+
+std::optional<size_t> VmmKVRegistry::unmap_block_batch(
+    const std::string& model_id,
+    VmmKVBlocks blocks) {
+  return update_blocks(
+      model_id, std::move(blocks), Operation::UNMAP, /*require_change=*/true);
+}
+
+std::optional<VmmKVRegistry::BlockBatch> VmmKVRegistry::prepare_block_batch(
+    const std::string& model_id,
+    VmmKVBlocks blocks,
+    Operation operation,
+    bool require_change) const {
+  // Mapping groups use the existing atomic, common-page protocol.
+  if (blocks.empty() || member_groups_.contains(model_id)) {
+    return std::nullopt;
+  }
+  BlockBatch batch;
+  batch.partitions.reserve(blocks.size());
+  for (auto& [partition, ids] : blocks) {
+    auto* regions = find_regions(model_id, partition);
+    if (!regions) {
+      return std::nullopt;
+    }
+    // Plan each partition once. Separate entries can touch the same page
+    // even when the block IDs are disjoint.
+    const auto it =
+        std::ranges::find(batch.partitions, regions, &PartitionUpdate::regions);
+    if (it == batch.partitions.end()) {
+      auto& update = batch.partitions.emplace_back();
+      update.regions = regions;
+      update.changes.block_ids = std::move(ids);
+    } else {
+      auto& merged = it->changes.block_ids;
+      merged.insert(merged.end(), ids.begin(), ids.end());
+    }
+  }
+  for (auto& [regions, changes] : batch.partitions) {
+    if (!regions->prepare_blocks(changes, operation, require_change)) {
+      return std::nullopt;
+    }
+    for (const auto& [storage, begin, end] : changes.ranges) {
+      batch.physical_pages += (end - begin) * storage->owners;
+    }
+  }
+  return batch;
+}
+
+std::optional<size_t> VmmKVRegistry::update_blocks(
+    const std::string& model_id,
+    VmmKVBlocks blocks,
+    Operation operation,
+    bool require_change,
+    std::optional<size_t> expected_pages) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  const auto batch = prepare_block_batch(
+      model_id, std::move(blocks), operation, require_change);
+  if (!batch || (expected_pages && *expected_pages != batch->physical_pages)) {
+    return std::nullopt;
+  }
+  std::vector<VmmKVRegions::PageTarget> targets;
+  targets.reserve(batch->physical_pages);
+  for (const auto& [regions, changes] : batch->partitions) {
+    for (const auto& [storage, begin, end] : changes.ranges) {
+      regions->append_pages(*storage, begin, end, targets);
+    }
+  }
+  if (operation == Operation::MAP) {
+    if (!targets.empty() && !MappedVirtualMemoryRegion::map_pages(targets)) {
+      return std::nullopt;
+    }
+  } else {
+    for (auto it = targets.rbegin(); it != targets.rend(); ++it) {
+      CHECK(it->first->unmap(it->second));
+    }
+  }
+  // A new block can share an existing page and still needs its reference.
+  for (const auto& [regions, changes] : batch->partitions) {
+    regions->commit_blocks(changes, operation);
+  }
+  return targets.size();
 }
 
 std::optional<int64_t> VmmKVRegistry::num_layers(

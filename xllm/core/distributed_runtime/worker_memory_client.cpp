@@ -19,6 +19,7 @@ limitations under the License.
 #include <glog/logging.h>
 
 #include <chrono>
+#include <limits>
 #include <stdexcept>
 #include <thread>
 #include <utility>
@@ -35,6 +36,20 @@ int32_t get_transaction_timeout_ms() {
       ServiceConfig::get_instance().rpc_channel_timeout_ms();
   // Ownership transactions need a deadline even when other RPCs are unbounded.
   return timeout_ms > 0 ? timeout_ms : kDefaultTransactionTimeoutMs;
+}
+
+void encode_kv_blocks(const std::string& model_id,
+                      const VmmKVBlocks& blocks,
+                      proto::KvBlocksRequest& request) {
+  request.set_model_id(model_id);
+  request.mutable_partitions()->Reserve(static_cast<int32_t>(blocks.size()));
+  for (const auto& [partition, ids] : blocks) {
+    auto* entry = request.add_partitions();
+    entry->set_cache_namespace(
+        static_cast<uint32_t>(partition.cache_namespace));
+    entry->set_ordinal(partition.ordinal);
+    entry->mutable_block_ids()->Assign(ids.begin(), ids.end());
+  }
 }
 
 }  // namespace
@@ -152,6 +167,79 @@ folly::SemiFuture<bool> WorkerMemoryClient::init_physical_page_pool_async(
     }
     promise.setValue(resp.ok());
   });
+  return future;
+}
+
+folly::SemiFuture<std::optional<size_t>>
+WorkerMemoryClient::count_missing_pages_async(const std::string& model_id,
+                                              const VmmKVBlocks& blocks) {
+  return kv_page_count_async(
+      model_id, blocks, &proto::ModelMemoryDist_Stub::CountMissingPages);
+}
+
+folly::SemiFuture<std::optional<size_t>>
+WorkerMemoryClient::unmap_kv_blocks_async(const std::string& model_id,
+                                          const VmmKVBlocks& blocks) {
+  return kv_page_count_async(
+      model_id, blocks, &proto::ModelMemoryDist_Stub::UnmapKvBlocks);
+}
+
+folly::SemiFuture<std::optional<size_t>>
+WorkerMemoryClient::kv_page_count_async(const std::string& model_id,
+                                        const VmmKVBlocks& blocks,
+                                        KvPageCountRpc rpc) {
+  proto::KvBlocksRequest req;
+  encode_kv_blocks(model_id, blocks, req);
+  folly::Promise<std::optional<size_t>> promise;
+  auto future = promise.getSemiFuture();
+  threadpool_.schedule([this,
+                        rpc,
+                        req = std::move(req),
+                        promise = std::move(promise)]() mutable {
+    proto::KvPageCount resp;
+    brpc::Controller cntl;
+    cntl.set_timeout_ms(transaction_timeout_ms_);
+    // Unmap has no transaction ID. A retry cannot distinguish an old block
+    // from a new mapping at the same address.
+    if (rpc == &proto::ModelMemoryDist_Stub::UnmapKvBlocks) {
+      cntl.set_max_retry(0);
+    }
+    (stub_.get()->*rpc)(&cntl, &req, &resp, nullptr);
+    if (cntl.Failed()) {
+      LOG(ERROR) << "KV block page count RPC failed: " << cntl.ErrorText();
+    }
+    std::optional<size_t> pages;
+    if (!cntl.Failed() && resp.has_pages() &&
+        resp.pages() <= std::numeric_limits<size_t>::max()) {
+      pages = static_cast<size_t>(resp.pages());
+    }
+    promise.setValue(pages);
+  });
+  return future;
+}
+
+folly::SemiFuture<bool> WorkerMemoryClient::prepare_kv_blocks_async(
+    uint64_t transaction_id,
+    const std::string& model_id,
+    const VmmKVBlocks& blocks,
+    size_t expected_pages) {
+  proto::PrepareKvBlocksRequest req;
+  req.set_transaction_id(transaction_id);
+  req.set_expected_pages(expected_pages);
+  encode_kv_blocks(model_id, blocks, *req.mutable_blocks());
+  folly::Promise<bool> promise;
+  auto future = promise.getSemiFuture();
+  threadpool_.schedule(
+      [this, req = std::move(req), promise = std::move(promise)]() mutable {
+        proto::Status resp;
+        brpc::Controller cntl;
+        cntl.set_timeout_ms(transaction_timeout_ms_);
+        stub_->PrepareKvBlocks(&cntl, &req, &resp, nullptr);
+        if (cntl.Failed()) {
+          LOG(ERROR) << "PrepareKvBlocks failed: " << cntl.ErrorText();
+        }
+        promise.setValue(!cntl.Failed() && resp.ok());
+      });
   return future;
 }
 

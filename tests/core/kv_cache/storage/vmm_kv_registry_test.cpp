@@ -179,6 +179,25 @@ class VmmKVRegistryTest : public ::testing::Test {
     registry_.create_v_tensors(model_id, dims, torch::kUInt8, num_layers);
   }
 
+  torch::Tensor create_shared_page_partition(VmmKVPartition partition) {
+    const std::vector<int64_t> shape{4, static_cast<int64_t>(page_size_ / 2)};
+    auto keys = registry_.create_tensors("model",
+                                         partition,
+                                         Role::KEY,
+                                         shape,
+                                         torch::kUInt8,
+                                         /*num_layers=*/1,
+                                         /*layer_owned=*/{});
+    registry_.create_tensors("model",
+                             partition,
+                             Role::VALUE,
+                             shape,
+                             torch::kUInt8,
+                             /*num_layers=*/1,
+                             /*layer_owned=*/{});
+    return keys.front();
+  }
+
   virtual size_t pool_pages() const { return kPoolPages; }
 
   const torch::Device device_{"npu:0"};
@@ -649,6 +668,95 @@ TEST_F(VmmKVRegistryTest, TransferOnlyExposesLiveBlocksOnSharedPages) {
             std::make_pair(before->k_offset, before->v_offset));
   ASSERT_TRUE(registry_.unmap_blocks("model", {}, {2}));
   EXPECT_EQ(PhysicalPagePool::get_instance().num_available(), pool_pages());
+}
+
+TEST_F(VmmKVRegistryTest, BatchCountsSharedPagesOnceAcrossRepeatedPartitions) {
+  const VmmKVPartition main{CacheNamespace::MAIN, 0};
+  const VmmKVPartition draft{CacheNamespace::SPEC_DRAFT, 0};
+  const auto main_keys = create_shared_page_partition(main);
+  const auto draft_keys = create_shared_page_partition(draft);
+  auto& pool = PhysicalPagePool::get_instance();
+  const VmmKVBlocks blocks{{main, {1, 1}}, {draft, {0}}, {main, {0, 1}}};
+  EXPECT_EQ(registry_.count_missing_pages("model", blocks), 4U);
+  EXPECT_EQ(pool.num_available(), pool_pages());
+  ASSERT_TRUE(registry_.map_block_batch("model", blocks, /*expected_pages=*/4));
+  ASSERT_EQ(pool.num_available(), 0);
+  fill_block_pattern(main_keys, /*block_id=*/1, /*pattern=*/39);
+  fill_block_pattern(draft_keys, /*block_id=*/0, /*pattern=*/81);
+
+  // Both draft pages already exist. Block 1 still acquires its own reference.
+  const VmmKVBlocks shared{{draft, {1}}};
+  EXPECT_EQ(registry_.count_missing_pages("model", shared), 0U);
+  ASSERT_TRUE(registry_.map_block_batch("model", shared, /*expected_pages=*/0));
+  EXPECT_TRUE(registry_.get_global_offsets_for_block("model", 0, 1, draft));
+  EXPECT_EQ(registry_.unmap_block_batch("model", {{main, {0}}, {draft, {1}}}),
+            0U);
+  EXPECT_FALSE(registry_.get_global_offsets_for_block("model", 0, 1, draft));
+  ASSERT_FALSE(
+      registry_.unmap_block_batch("model", {{main, {1}}, {draft, {1}}}));
+  ASSERT_TRUE(registry_.get_global_offsets_for_block("model", 0, 1, main));
+  expect_block_pattern(main_keys, /*block_id=*/1, /*pattern=*/39);
+  expect_block_pattern(draft_keys, /*block_id=*/0, /*pattern=*/81);
+  EXPECT_EQ(
+      registry_.unmap_block_batch("model", {{main, {1}}, {draft, {0, 0}}}), 4U);
+  EXPECT_EQ(pool.num_available(), pool_pages());
+}
+
+TEST_F(VmmKVRegistryTest, BatchRejectsInvalidOrStaleEntriesBeforeMapping) {
+  const VmmKVPartition first{CacheNamespace::MAIN, 0};
+  const VmmKVPartition second{CacheNamespace::MAIN, 1};
+  create_shared_page_partition(first);
+  create_shared_page_partition(second);
+  const VmmKVBlocks request{{first, {0}}, {second, {1}}};
+  EXPECT_EQ(registry_.count_missing_pages("model", request), 4U);
+  ASSERT_TRUE(registry_.map_blocks("model", second, {0}));
+  EXPECT_FALSE(
+      registry_.map_block_batch("model", request, /*expected_pages=*/4));
+  const VmmKVBlocks invalid{{first, {0}}, {second, {4}}};
+  EXPECT_FALSE(registry_.count_missing_pages("model", invalid));
+  EXPECT_FALSE(
+      registry_.map_block_batch("model", invalid, /*expected_pages=*/2));
+  const VmmKVBlocks overlap{{first, {0}}, {second, {0, 1}}};
+  EXPECT_FALSE(registry_.count_missing_pages("model", overlap));
+  EXPECT_FALSE(
+      registry_.map_block_batch("model", overlap, /*expected_pages=*/2));
+  EXPECT_EQ(PhysicalPagePool::get_instance().num_available(), 2U);
+  EXPECT_EQ(registry_.count_missing_pages("model", request), 2U);
+  ASSERT_TRUE(
+      registry_.map_block_batch("model", request, /*expected_pages=*/2));
+  EXPECT_EQ(registry_.unmap_block_batch("model", request), 2U);
+  EXPECT_TRUE(registry_.get_global_offsets_for_block("model", 0, 0, second));
+}
+
+TEST_F(VmmKVRegistryTest, BatchShortagePreservesExistingMappingsAndReferences) {
+  const VmmKVPartition first{CacheNamespace::MAIN, 0};
+  const VmmKVPartition second{CacheNamespace::MAIN, 1};
+  const auto keys = create_shared_page_partition(first);
+  create_shared_page_partition(second);
+  ASSERT_TRUE(registry_.map_blocks("model", first, {0}));
+  const auto before =
+      registry_.get_global_offsets_for_block("model", 0, 0, first);
+  ASSERT_TRUE(before);
+  fill_block_pattern(keys, /*block_id=*/0, /*pattern=*/57);
+  auto& pool = PhysicalPagePool::get_instance();
+  ASSERT_EQ(pool.num_available(), 2U);
+
+  // The first partition fits on its own. The second needs two more pages.
+  const VmmKVBlocks blocks{{first, {1, 2}}, {second, {0}}};
+  EXPECT_EQ(registry_.count_missing_pages("model", blocks), 4U);
+  EXPECT_FALSE(
+      registry_.map_block_batch("model", blocks, /*expected_pages=*/4));
+  EXPECT_EQ(pool.num_available(), 2U);
+  EXPECT_EQ(registry_.count_missing_pages("model", blocks), 4U);
+  EXPECT_FALSE(registry_.get_global_offsets_for_block("model", 0, 1, first));
+  const auto after =
+      registry_.get_global_offsets_for_block("model", 0, 0, first);
+  ASSERT_TRUE(after);
+  EXPECT_EQ(before->k_offset, after->k_offset);
+  EXPECT_EQ(before->v_offset, after->v_offset);
+  expect_block_pattern(keys, /*block_id=*/0, /*pattern=*/57);
+  ASSERT_TRUE(registry_.unmap_blocks("model", first, {0}));
+  EXPECT_EQ(pool.num_available(), pool_pages());
 }
 
 class VmmCompressedKVCacheRegistryTest : public VmmKVRegistryTest {

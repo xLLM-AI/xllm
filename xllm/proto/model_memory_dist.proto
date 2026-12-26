@@ -69,6 +69,28 @@ message PrepareKvMappingRequest {
   repeated uint64 offsets = 3;
 }
 
+message KvPartitionBlocks {
+  uint32 cache_namespace = 1;
+  uint32 ordinal = 2;
+  repeated int32 block_ids = 3;
+}
+
+message KvBlocksRequest {
+  string model_id = 1;
+  repeated KvPartitionBlocks partitions = 2;
+}
+
+message KvPageCount {
+  // Absent on failure. A successful shared-page operation can touch zero pages.
+  optional uint64 pages = 1;
+}
+
+message PrepareKvBlocksRequest {
+  uint64 transaction_id = 1;
+  KvBlocksRequest blocks = 2;
+  uint64 expected_pages = 3;
+}
+
 message KvMappingTransactionRequest {
   uint64 transaction_id = 1;
 }
@@ -135,4 +157,10 @@ service ModelMemoryDist {
   // Get virtual-memory KV block byte offsets in the shared physical-page pool
   // mapping for PD disaggregation, grouped by layer.
   rpc GetVirtualKVCacheOffsets (GetVirtualKVCacheOffsetsRequest) returns (GetVirtualKVCacheOffsetsResponse);
+
+  // Separate methods prevent older workers from treating a partition batch
+  // as a successful empty offset request. Commit and abort use the same IDs.
+  rpc CountMissingPages (KvBlocksRequest) returns (KvPageCount);
+  rpc PrepareKvBlocks (PrepareKvBlocksRequest) returns (Status);
+  rpc UnmapKvBlocks (KvBlocksRequest) returns (KvPageCount);
 }

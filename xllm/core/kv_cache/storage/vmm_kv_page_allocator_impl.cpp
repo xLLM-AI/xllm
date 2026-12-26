@@ -158,6 +158,7 @@ bool VmmKVPageAllocatorImpl::register_model(
   CHECK_LE(state.num_total_virt_pages,
            static_cast<size_t>(std::numeric_limits<int64_t>::max()));
   state.dp_group_pages.resize(dp_size_);
+  state.dp_group_blocks.resize(dp_size_);
   for (auto& pages : state.dp_group_pages) {
     pages.num_free_virt_pages = state.num_total_virt_pages;
   }
@@ -172,7 +173,10 @@ bool VmmKVPageAllocatorImpl::unregister_model(const std::string& model_id) {
   }
   ModelState& state = it->second;
   const auto has_allocated_pages = [&state] {
-    return std::any_of(state.dp_group_pages.begin(),
+    return std::ranges::any_of(
+               state.dp_group_blocks,
+               [](const auto& group) { return !group.empty(); }) ||
+           std::any_of(state.dp_group_pages.begin(),
                        state.dp_group_pages.end(),
                        [](const DpGroupPages& pages) {
                          return !pages.allocated_virt_page_list.empty();
@@ -378,6 +382,174 @@ void VmmKVPageAllocatorImpl::trim_kv_cache(const std::string& model_id,
   cond_.notify_all();
 }
 
+VmmKVBlockMapping VmmKVPageAllocatorImpl::BlockMappings::snapshot() const {
+  VmmKVBlocks blocks;
+  blocks.reserve(partitions_.size());
+  for (const auto& [partition, ids] : partitions_) {
+    blocks.push_back({partition, {ids.begin(), ids.end()}});
+  }
+  return {std::move(blocks), pages_per_worker_};
+}
+
+void VmmKVPageAllocatorImpl::BlockMappings::filter(
+    VmmKVBlocks& blocks,
+    BlockOperation operation) const {
+  for (auto& [partition, ids] : blocks) {
+    const auto live =
+        std::ranges::find(partitions_, partition, &PartitionBlocks::partition);
+    std::erase_if(ids, [&](int32_t id) {
+      const bool mapped = live != partitions_.end() && live->ids.contains(id);
+      return operation == BlockOperation::RESERVE ? mapped : !mapped;
+    });
+  }
+  std::erase_if(blocks,
+                [](const auto& entry) { return entry.block_ids.empty(); });
+}
+
+void VmmKVPageAllocatorImpl::BlockMappings::apply(
+    const VmmKVBlockMapping& change,
+    BlockOperation operation) {
+  if (change.blocks.empty()) {
+    return;
+  }
+  for (const auto& [partition, ids] : change.blocks) {
+    auto live =
+        std::ranges::find(partitions_, partition, &PartitionBlocks::partition);
+    if (operation == BlockOperation::RESERVE) {
+      auto& target = live == partitions_.end()
+                         ? partitions_.emplace_back(partition).ids
+                         : live->ids;
+      target.insert(ids.begin(), ids.end());
+    } else {
+      for (int32_t id : ids) {
+        live->ids.erase(id);
+      }
+    }
+  }
+  std::erase_if(partitions_,
+                [](const auto& entry) { return entry.ids.empty(); });
+  if (change.pages_per_worker.empty()) {
+    // Suspended releases change only logical IDs. Remaining neighbors can
+    // still cover the same pages, so obtain fresh counts on the next resume.
+    pages_per_worker_.clear();
+    return;
+  }
+  if (pages_per_worker_.empty()) {
+    pages_per_worker_.resize(change.pages_per_worker.size());
+  }
+  for (size_t i = 0; i < change.pages_per_worker.size(); ++i) {
+    if (operation == BlockOperation::RESERVE) {
+      pages_per_worker_[i] += change.pages_per_worker[i];
+    } else {
+      CHECK_GE(pages_per_worker_[i], change.pages_per_worker[i]);
+      pages_per_worker_[i] -= change.pages_per_worker[i];
+    }
+  }
+}
+
+bool VmmKVPageAllocatorImpl::reserve_blocks(
+    const std::string& model_id,
+    std::vector<VmmKVBlocks> dp_blocks) {
+  return update_blocks(model_id, std::move(dp_blocks), BlockOperation::RESERVE);
+}
+
+bool VmmKVPageAllocatorImpl::release_blocks(
+    const std::string& model_id,
+    std::vector<VmmKVBlocks> dp_blocks) {
+  return update_blocks(model_id, std::move(dp_blocks), BlockOperation::RELEASE);
+}
+
+bool VmmKVPageAllocatorImpl::update_blocks(const std::string& model_id,
+                                           std::vector<VmmKVBlocks> dp_blocks,
+                                           BlockOperation operation) {
+  std::unique_lock<std::mutex> lock(mtx_);
+  ModelState& state = get_model_state(model_id);
+  wait_for_model_transition(state, lock);
+  if ((state.suspended && operation == BlockOperation::RESERVE) ||
+      dp_blocks.size() > state.dp_group_blocks.size()) {
+    return false;
+  }
+  KVCacheMappingPlan plan;
+  plan.dp_group_blocks.resize(dp_blocks.size());
+  for (size_t rank = 0; rank < dp_blocks.size(); ++rank) {
+    state.dp_group_blocks[rank].filter(dp_blocks[rank], operation);
+    plan.dp_group_blocks[rank].blocks = std::move(dp_blocks[rank]);
+  }
+  if (std::ranges::all_of(plan.dp_group_blocks, [](const auto& group) {
+        return group.blocks.empty();
+      })) {
+    return true;
+  }
+  if (state.suspended) {
+    for (size_t rank = 0; rank < plan.dp_group_blocks.size(); ++rank) {
+      state.dp_group_blocks[rank].apply(plan.dp_group_blocks[rank], operation);
+    }
+    return true;
+  }
+  // Freeze this model's block ownership from the first worker quote until
+  // every mapping or rollback is acknowledged. Other models can still grow.
+  state.transition = ModelTransition::UPDATING_BLOCKS;
+  ++state.pending_map_ops;
+  lock.unlock();
+  bool success = true;
+  if (operation == BlockOperation::RESERVE) {
+    success = reserve_and_map_blocks(model_id, plan);
+  } else {
+    for (size_t rank = 0; rank < plan.dp_group_blocks.size(); ++rank) {
+      auto& group = plan.dp_group_blocks[rank];
+      if (!group.blocks.empty()) {
+        auto released = page_mapper_.unmap_blocks(model_id, rank, group.blocks);
+        CHECK(released)
+            << "Failed to unmap KV blocks; mapping state is uncertain";
+        group.pages_per_worker = std::move(*released);
+      }
+    }
+  }
+  lock.lock();
+  if (success) {
+    for (size_t rank = 0; rank < plan.dp_group_blocks.size(); ++rank) {
+      state.dp_group_blocks[rank].apply(plan.dp_group_blocks[rank], operation);
+    }
+  }
+  if (operation == BlockOperation::RELEASE) {
+    page_budget_.release_kv_mapping_budget(model_id, plan);
+  }
+  --state.pending_map_ops;
+  state.transition = ModelTransition::IDLE;
+  cond_.notify_all();
+  return success;
+}
+
+bool VmmKVPageAllocatorImpl::count_missing_pages(const std::string& model_id,
+                                                 KVCacheMappingPlan& plan) {
+  for (size_t rank = 0; rank < plan.dp_group_blocks.size(); ++rank) {
+    auto& group = plan.dp_group_blocks[rank];
+    if (group.blocks.empty() || !group.pages_per_worker.empty()) {
+      continue;
+    }
+    auto missing =
+        page_mapper_.count_missing_pages(model_id, rank, group.blocks);
+    if (!missing) {
+      return false;
+    }
+    group.pages_per_worker = std::move(*missing);
+  }
+  return true;
+}
+
+bool VmmKVPageAllocatorImpl::reserve_and_map_blocks(const std::string& model_id,
+                                                    KVCacheMappingPlan& plan) {
+  if (!count_missing_pages(model_id, plan) ||
+      !page_budget_.try_reserve_kv_mapping_budget(model_id, plan)) {
+    return false;
+  }
+  if (!map_pages(model_id, plan)) {
+    page_budget_.release_kv_mapping_budget(model_id, plan);
+    return false;
+  }
+  return true;
+}
+
 std::optional<KVCacheMappingPlan> VmmKVPageAllocatorImpl::begin_suspend(
     const std::string& model_id) {
   std::unique_lock<std::mutex> lock(mtx_);
@@ -411,7 +583,26 @@ std::optional<KVCacheMappingPlan> VmmKVPageAllocatorImpl::begin_resume(
     return std::nullopt;
   }
   state.transition = ModelTransition::RESUMING;
-  return snapshot_pages(state);
+  auto plan = snapshot_pages(state);
+  if (std::ranges::any_of(plan.dp_group_blocks, [](const auto& group) {
+        return !group.blocks.empty() && group.pages_per_worker.empty();
+      })) {
+    ++state.pending_map_ops;
+    lock.unlock();
+    const bool counted = count_missing_pages(model_id, plan);
+    lock.lock();
+    --state.pending_map_ops;
+    cond_.notify_all();
+    if (!counted) {
+      state.transition = ModelTransition::IDLE;
+      return std::nullopt;
+    }
+    for (size_t rank = 0; rank < plan.dp_group_blocks.size(); ++rank) {
+      state.dp_group_blocks[rank].set_page_counts(
+          plan.dp_group_blocks[rank].pages_per_worker);
+    }
+  }
+  return plan;
 }
 
 void VmmKVPageAllocatorImpl::finish_resume(const std::string& model_id,
@@ -438,30 +629,58 @@ bool VmmKVPageAllocatorImpl::is_suspended(const std::string& model_id) const {
 
 bool VmmKVPageAllocatorImpl::map_pages(const std::string& model_id,
                                        const KVCacheMappingPlan& plan) {
-  CHECK_EQ(plan.dp_group_page_ids.size(), static_cast<size_t>(dp_size_));
-  for (int32_t dp_rank = 0; dp_rank < dp_size_; ++dp_rank) {
-    if (map_virtual_pages(model_id,
-                          dp_rank,
-                          plan.dp_group_page_ids[dp_rank],
-                          MappingSource::MAPPING_PLAN)) {
-      continue;
+  size_t page_rank = 0;
+  for (; page_rank < plan.dp_group_page_ids.size(); ++page_rank) {
+    if (!map_virtual_pages(model_id,
+                           page_rank,
+                           plan.dp_group_page_ids[page_rank],
+                           MappingSource::MAPPING_PLAN)) {
+      break;
     }
-    // This group rolled itself back. Revert earlier groups before the caller
-    // restores the combined lifecycle reservation.
-    for (int32_t mapped_rank = 0; mapped_rank < dp_rank; ++mapped_rank) {
-      unmap_virtual_pages(
-          model_id, mapped_rank, plan.dp_group_page_ids[mapped_rank]);
-    }
-    return false;
   }
-  return true;
+  if (page_rank == plan.dp_group_page_ids.size()) {
+    size_t block_rank = 0;
+    for (; block_rank < plan.dp_group_blocks.size(); ++block_rank) {
+      const auto& group = plan.dp_group_blocks[block_rank];
+      if (!group.blocks.empty() &&
+          !page_mapper_.map_blocks(model_id, block_rank, group)) {
+        break;
+      }
+    }
+    if (block_rank == plan.dp_group_blocks.size()) {
+      return true;
+    }
+    unmap_block_groups(model_id, plan, block_rank);
+  }
+
+  // The failing group has already rolled itself back. Undo earlier groups
+  // before allowing the caller to return any part of the reservation.
+  while (page_rank > 0) {
+    --page_rank;
+    unmap_virtual_pages(model_id, page_rank, plan.dp_group_page_ids[page_rank]);
+  }
+  return false;
+}
+
+void VmmKVPageAllocatorImpl::unmap_block_groups(const std::string& model_id,
+                                                const KVCacheMappingPlan& plan,
+                                                size_t count) {
+  while (count > 0) {
+    const auto& group = plan.dp_group_blocks[--count];
+    if (!group.blocks.empty()) {
+      const auto released =
+          page_mapper_.unmap_blocks(model_id, count, group.blocks);
+      CHECK(released && *released == group.pages_per_worker)
+          << "Failed to unmap KV blocks; mapping state is uncertain";
+    }
+  }
 }
 
 void VmmKVPageAllocatorImpl::unmap_pages(const std::string& model_id,
                                          const KVCacheMappingPlan& plan) {
-  CHECK_EQ(plan.dp_group_page_ids.size(), static_cast<size_t>(dp_size_));
-  for (int32_t dp_rank = 0; dp_rank < dp_size_; ++dp_rank) {
-    unmap_virtual_pages(model_id, dp_rank, plan.dp_group_page_ids[dp_rank]);
+  unmap_block_groups(model_id, plan, plan.dp_group_blocks.size());
+  for (size_t rank = 0; rank < plan.dp_group_page_ids.size(); ++rank) {
+    unmap_virtual_pages(model_id, rank, plan.dp_group_page_ids[rank]);
   }
 }
 
@@ -586,6 +805,13 @@ KVCacheMappingPlan VmmKVPageAllocatorImpl::snapshot_pages(
   plan.dp_group_page_ids.resize(dp_size_);
   for (int32_t dp_rank = 0; dp_rank < dp_size_; ++dp_rank) {
     const auto& pages = state.dp_group_pages[dp_rank];
+    const auto& group = state.dp_group_blocks[dp_rank];
+    if (!group.empty()) {
+      if (plan.dp_group_blocks.empty()) {
+        plan.dp_group_blocks.resize(dp_size_);
+      }
+      plan.dp_group_blocks[dp_rank] = group.snapshot();
+    }
     auto& page_ids = plan.dp_group_page_ids[dp_rank];
     page_ids.reserve(pages.reserved_virt_page_list.size() +
                      pages.allocated_virt_page_list.size());

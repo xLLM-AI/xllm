@@ -21,12 +21,35 @@ limitations under the License.
 
 #include <limits>
 #include <optional>
+#include <utility>
 #include <vector>
 
 #include "core/platform/device.h"
 #include "core/runtime/worker_memory_resources.h"
 
 namespace xllm {
+namespace {
+
+std::optional<VmmKVBlocks> decode_kv_blocks(
+    const proto::KvBlocksRequest& request) {
+  VmmKVBlocks blocks;
+  blocks.reserve(request.partitions_size());
+  for (const auto& entry : request.partitions()) {
+    const uint32_t cache_namespace = entry.cache_namespace();
+    if (cache_namespace != static_cast<uint32_t>(CacheNamespace::MAIN) &&
+        cache_namespace != static_cast<uint32_t>(CacheNamespace::SPEC_DRAFT)) {
+      return std::nullopt;
+    }
+    auto& decoded = blocks.emplace_back();
+    decoded.partition = {static_cast<CacheNamespace>(cache_namespace),
+                         entry.ordinal()};
+    decoded.block_ids.assign(entry.block_ids().begin(),
+                             entry.block_ids().end());
+  }
+  return blocks;
+}
+
+}  // namespace
 
 WorkerMemoryService::WorkerMemoryService(int32_t global_rank,
                                          int32_t world_size,
@@ -119,6 +142,67 @@ void WorkerMemoryService::InitPhysicalPagePool(
               << global_rank_;
 
     response->set_ok(true);
+  });
+}
+
+void WorkerMemoryService::CountMissingPages(
+    ::google::protobuf::RpcController* /*controller*/,
+    const proto::KvBlocksRequest* request,
+    proto::KvPageCount* response,
+    ::google::protobuf::Closure* done) {
+  threadpool_.schedule([request, response, done]() {
+    brpc::ClosureGuard done_guard(done);
+    auto blocks = decode_kv_blocks(*request);
+    if (!blocks) {
+      return;
+    }
+    const auto pages =
+        WorkerMemoryResources::get_instance().count_missing_pages(
+            request->model_id(), std::move(*blocks));
+    if (pages) {
+      response->set_pages(*pages);
+    }
+  });
+}
+
+void WorkerMemoryService::PrepareKvBlocks(
+    ::google::protobuf::RpcController* /*controller*/,
+    const proto::PrepareKvBlocksRequest* request,
+    proto::Status* response,
+    ::google::protobuf::Closure* done) {
+  threadpool_.schedule([request, response, done]() {
+    brpc::ClosureGuard done_guard(done);
+    if (!request->has_blocks() ||
+        request->expected_pages() > std::numeric_limits<size_t>::max()) {
+      response->set_ok(false);
+      return;
+    }
+    auto blocks = decode_kv_blocks(request->blocks());
+    response->set_ok(blocks &&
+                     WorkerMemoryResources::get_instance().prepare_kv_blocks(
+                         request->transaction_id(),
+                         request->blocks().model_id(),
+                         std::move(*blocks),
+                         static_cast<size_t>(request->expected_pages())));
+  });
+}
+
+void WorkerMemoryService::UnmapKvBlocks(
+    ::google::protobuf::RpcController* /*controller*/,
+    const proto::KvBlocksRequest* request,
+    proto::KvPageCount* response,
+    ::google::protobuf::Closure* done) {
+  threadpool_.schedule([request, response, done]() {
+    brpc::ClosureGuard done_guard(done);
+    const auto blocks = decode_kv_blocks(*request);
+    if (!blocks) {
+      return;
+    }
+    const auto pages = WorkerMemoryResources::get_instance().unmap_kv_blocks(
+        request->model_id(), *blocks);
+    if (pages) {
+      response->set_pages(*pages);
+    }
   });
 }
 

@@ -22,6 +22,7 @@ limitations under the License.
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -29,6 +30,7 @@ limitations under the License.
 #include "core/common/macros.h"
 #include "core/common/types.h"
 #include "core/framework/allocator/virtual_memory/mapped_virtual_memory_region.h"  // For offset_t type definition
+#include "core/kv_cache/storage/kv_cache_mapping_plan.h"
 #include "core/util/threadpool.h"
 #include "model_memory_dist.pb.h"
 
@@ -71,6 +73,16 @@ class WorkerMemoryClient final {
       bool lazy,
       size_t growth_memory_reserve_bytes);
 
+  folly::SemiFuture<std::optional<size_t>> count_missing_pages_async(
+      const std::string& model_id,
+      const VmmKVBlocks& blocks);
+  folly::SemiFuture<bool> prepare_kv_blocks_async(uint64_t transaction_id,
+                                                  const std::string& model_id,
+                                                  const VmmKVBlocks& blocks,
+                                                  size_t expected_pages);
+  folly::SemiFuture<std::optional<size_t>> unmap_kv_blocks_async(
+      const std::string& model_id,
+      const VmmKVBlocks& blocks);
   folly::SemiFuture<bool> prepare_kv_mapping_async(
       uint64_t transaction_id,
       const std::string& model_id,
@@ -107,6 +119,12 @@ class WorkerMemoryClient final {
 
  private:
   DISALLOW_COPY_AND_ASSIGN(WorkerMemoryClient);
+  using KvPageCountRpc =
+      decltype(&proto::ModelMemoryDist_Stub::CountMissingPages);
+  folly::SemiFuture<std::optional<size_t>> kv_page_count_async(
+      const std::string& model_id,
+      const VmmKVBlocks& blocks,
+      KvPageCountRpc rpc);
   using TransactionRpc =
       decltype(&proto::ModelMemoryDist_Stub::CommitKvMapping);
   folly::SemiFuture<bool> finish_transaction_async(uint64_t transaction_id,

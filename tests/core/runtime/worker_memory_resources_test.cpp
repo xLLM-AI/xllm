@@ -95,6 +95,52 @@ class WorkerMemoryResourcesTest : public ::testing::Test {
   std::vector<page_id_t> blocking_page_ids_;
 };
 
+TEST_F(WorkerMemoryResourcesTest, BlockAbortPreservesLiveAndReusedPages) {
+  auto& resources = WorkerMemoryResources::get_instance();
+  auto& registry = resources.kv_cache_memory();
+  auto& pool = PhysicalPagePool::get_instance();
+  const VmmKVPartition target{};
+  const VmmKVPartition draft{CacheNamespace::SPEC_DRAFT, 0};
+  for (const auto partition : {target, draft}) {
+    registry.create_tensors(kModelId,
+                            partition,
+                            KVCacheTensorRole::KEY,
+                            {4, static_cast<int64_t>(pool.page_size() / 2)},
+                            torch::kUInt8,
+                            1,
+                            {});
+  }
+  const VmmKVBlocks base{{target, {0}}};
+  ASSERT_TRUE(resources.prepare_kv_blocks(
+      /*transaction_id=*/1, kModelId, base, /*expected_pages=*/1));
+  ASSERT_TRUE(resources.commit_kv_mapping(/*transaction_id=*/1));
+  const VmmKVBlocks shared{{target, {1}}};
+  EXPECT_EQ(resources.count_missing_pages(kModelId, shared), 0u);
+  ASSERT_TRUE(resources.prepare_kv_blocks(
+      /*transaction_id=*/2, kModelId, shared, /*expected_pages=*/0));
+  ASSERT_TRUE(resources.abort_kv_mapping(/*transaction_id=*/2));
+  EXPECT_EQ(resources.count_missing_pages(kModelId, shared), 0u);
+  EXPECT_EQ(pool.num_available(), kPoolPages - 1);
+
+  const VmmKVBlocks batch{{target, {1, 2}}, {draft, {2}}};
+  ASSERT_EQ(resources.count_missing_pages(kModelId, batch), 2u);
+  ASSERT_TRUE(resources.prepare_kv_blocks(
+      /*transaction_id=*/3, kModelId, batch, /*expected_pages=*/2));
+  EXPECT_TRUE(resources.prepare_kv_blocks(
+      /*transaction_id=*/3, kModelId, batch, /*expected_pages=*/2));
+  EXPECT_FALSE(resources.prepare_kv_blocks(
+      /*transaction_id=*/3, kModelId, batch, /*expected_pages=*/1));
+  ASSERT_TRUE(resources.commit_kv_mapping(/*transaction_id=*/3));
+  // A normally released draft ID may have been reused before a late abort.
+  ASSERT_EQ(resources.unmap_kv_blocks(kModelId, {{draft, {2}}}), 1u);
+  ASSERT_TRUE(registry.map_blocks(kModelId, draft, {2}));
+  ASSERT_TRUE(resources.abort_kv_mapping(/*transaction_id=*/3));
+  EXPECT_EQ(pool.num_available(), kPoolPages - 2);
+  EXPECT_EQ(resources.unmap_kv_blocks(kModelId, {{draft, {2}}, {target, {0}}}),
+            2u);
+  EXPECT_EQ(pool.num_available(), kPoolPages);
+}
+
 TEST_F(WorkerMemoryResourcesTest, KvShortageLeavesEveryLayerUnmapped) {
   auto& pool = PhysicalPagePool::get_instance();
   auto& allocator = WorkerMemoryResources::get_instance();

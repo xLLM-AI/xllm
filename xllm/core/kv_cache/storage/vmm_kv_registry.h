@@ -27,22 +27,11 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
-#include "core/kv_cache/layout/cache_layout_types.h"
 #include "core/kv_cache/layout/kv_cache_tensor_role.h"
+#include "core/kv_cache/storage/kv_cache_mapping_plan.h"
 #include "core/kv_cache/storage/vmm_kv_regions.h"
 
 namespace xllm {
-
-// Local to a registry model ID. Target and draft may use the same ordinals.
-struct VmmKVPartition {
-  CacheNamespace cache_namespace = CacheNamespace::MAIN;
-  uint32_t ordinal = 0;
-};
-
-inline bool operator==(const VmmKVPartition& lhs, const VmmKVPartition& rhs) {
-  return lhs.cache_namespace == rhs.cache_namespace &&
-         lhs.ordinal == rhs.ordinal;
-}
 
 // Owns and synchronizes worker-local model KV mappings. The runtime supplies
 // device/page geometry and must stop all tensor users before erasing mappings.
@@ -105,6 +94,18 @@ class VmmKVRegistry final {
                     VmmKVPartition partition,
                     std::vector<int32_t> block_ids);
 
+  // A batch must own every block it adds so rollback cannot release an older
+  // mapping. Repeated IDs within the batch still represent one block.
+  std::optional<size_t> count_missing_pages(const std::string& model_id,
+                                            VmmKVBlocks blocks) const;
+  bool map_block_batch(const std::string& model_id,
+                       VmmKVBlocks blocks,
+                       size_t expected_pages);
+  // Reject stale releases before changing any partition. Only the last
+  // reference to a shared page returns physical capacity.
+  std::optional<size_t> unmap_block_batch(const std::string& model_id,
+                                          VmmKVBlocks blocks);
+
   std::optional<int64_t> num_layers(
       const std::string& model_id,
       std::optional<VmmKVPartition> partition = std::nullopt) const;
@@ -132,6 +133,27 @@ class VmmKVRegistry final {
     VmmKVPartition partition;
     std::unique_ptr<VmmKVRegions> regions;
   };
+
+  using Operation = VmmKVRegions::Operation;
+  struct PartitionUpdate {
+    VmmKVRegions* regions;
+    VmmKVRegions::BlockChanges changes;
+  };
+  struct BlockBatch {
+    std::vector<PartitionUpdate> partitions;
+    size_t physical_pages = 0;
+  };
+
+  std::optional<BlockBatch> prepare_block_batch(const std::string& model_id,
+                                                VmmKVBlocks blocks,
+                                                Operation operation,
+                                                bool require_change) const;
+  std::optional<size_t> update_blocks(
+      const std::string& model_id,
+      VmmKVBlocks blocks,
+      Operation operation,
+      bool require_change,
+      std::optional<size_t> expected_pages = std::nullopt);
 
   VmmKVRegions* find_regions(
       const std::string& model_id,

@@ -34,6 +34,7 @@ limitations under the License.
 #include "core/distributed_runtime/worker_memory_client.h"
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/service_config.h"
+#include "core/kv_cache/storage/kv_cache_mapping_plan.h"
 #include "core/kv_cache/storage/vmm_kv_page_allocator_impl.h"
 #include "core/runtime/worker_memory_resources.h"
 
@@ -289,6 +290,51 @@ class TransactionTestService final : public proto::ModelMemoryDist {
     response->set_ok(true);
   }
 
+  void set_missing_pages(size_t pages) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    missing_pages_ = pages;
+  }
+
+  int32_t block_prepare_calls() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return block_prepare_calls_;
+  }
+
+  void CountMissingPages(google::protobuf::RpcController* /*controller*/,
+                         const proto::KvBlocksRequest* request,
+                         proto::KvPageCount* response,
+                         google::protobuf::Closure* done) override {
+    brpc::ClosureGuard done_guard(done);
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (request->partitions_size() == 2) {
+      response->set_pages(missing_pages_);
+    }
+  }
+
+  void PrepareKvBlocks(google::protobuf::RpcController* /*controller*/,
+                       const proto::PrepareKvBlocksRequest* request,
+                       proto::Status* response,
+                       google::protobuf::Closure* done) override {
+    brpc::ClosureGuard done_guard(done);
+    std::lock_guard<std::mutex> lock(mutex_);
+    ++block_prepare_calls_;
+    mapped_ = request->blocks().partitions_size() == 2 &&
+              request->expected_pages() == missing_pages_;
+    response->set_ok(mapped_);
+  }
+
+  void UnmapKvBlocks(google::protobuf::RpcController* /*controller*/,
+                     const proto::KvBlocksRequest* /*request*/,
+                     proto::KvPageCount* response,
+                     google::protobuf::Closure* done) override {
+    brpc::ClosureGuard done_guard(done);
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (mapped_) {
+      mapped_ = false;
+      response->set_pages(missing_pages_);
+    }
+  }
+
   void PrepareKvMapping(google::protobuf::RpcController* controller,
                         const proto::PrepareKvMappingRequest* /*request*/,
                         proto::Status* response,
@@ -398,6 +444,8 @@ class TransactionTestService final : public proto::ModelMemoryDist {
   const int64_t available_memory_;
   const int64_t total_memory_;
   mutable std::mutex mutex_;
+  size_t missing_pages_ = 0;
+  int32_t block_prepare_calls_ = 0;
   bool mapped_ = false;
   bool weights_ = false;
   int32_t abort_calls_ = 0;
@@ -787,6 +835,146 @@ TEST(DistributedVmmCoordinatorTest,
   EXPECT_EQ(successes.load(), 1);
   EXPECT_EQ(coordinator->get_worker_free_page_counts(),
             std::vector<size_t>({4, 4}));
+}
+
+std::shared_ptr<DistributedVmmCoordinator> create_block_coordinator(
+    const TransactionTestServer& first,
+    const TransactionTestServer& second,
+    int32_t dp_size) {
+  auto coordinator = DistributedVmmCoordinatorTestPeer::create();
+  DistributedVmmCoordinatorTestPeer::connect(
+      *coordinator, {first.address(), second.address()});
+  coordinator->init_page_budget(/*total_pages=*/8,
+                                dp_size,
+                                /*worker_count=*/2,
+                                /*page_size=*/4096,
+                                /*enable_prealloc=*/false);
+  DistributedVmmCoordinatorTestPeer::refresh_worker_capacity_snapshot(
+      *coordinator);
+  return coordinator;
+}
+
+TEST_F(ElasticPoolInitializationTest,
+       PartitionGrowthChecksEachWorkerBeforeMappingAnyBlocks) {
+  TransactionTestServer first(MappingFailure::NONE, /*allocatable_pages=*/2);
+  TransactionTestServer second(MappingFailure::NONE, /*allocatable_pages=*/4);
+  first.service().set_missing_pages(2);
+  second.service().set_missing_pages(5);
+  ASSERT_EQ(first.start(), 0);
+  ASSERT_EQ(second.start(), 0);
+  auto coordinator = create_block_coordinator(first, second, /*dp_size=*/1);
+  auto& allocator = coordinator->vmm_kv_page_allocator();
+  ASSERT_TRUE(allocator.register_model("model", /*num_layers=*/1));
+  const VmmKVBlocks blocks{{{CacheNamespace::MAIN, 0}, {1, 2}},
+                           {{CacheNamespace::SPEC_DRAFT, 0}, {1}}};
+  const auto before = coordinator->get_worker_free_page_counts();
+
+  EXPECT_FALSE(allocator.reserve_blocks("model", {blocks}));
+  EXPECT_EQ(first.service().block_prepare_calls(), 0);
+  EXPECT_EQ(second.service().block_prepare_calls(), 0);
+  EXPECT_EQ(coordinator->get_worker_free_page_counts(), before);
+  EXPECT_EQ(coordinator->available_pages("model", /*dp_rank=*/0), 2);
+
+  // Both workers now fit exactly, despite having different physical demand.
+  second.service().set_allocatable_pages(5);
+  DistributedVmmCoordinatorTestPeer::refresh_worker_capacity_snapshot(
+      *coordinator);
+  ASSERT_TRUE(allocator.reserve_blocks("model", {blocks}));
+  ASSERT_TRUE(allocator.reserve_blocks("model", {blocks}));
+  EXPECT_EQ(first.service().block_prepare_calls(), 1);
+  EXPECT_EQ(second.service().block_prepare_calls(), 1);
+  EXPECT_EQ(coordinator->get_worker_free_page_counts(),
+            std::vector<size_t>({6, 3}));
+  EXPECT_TRUE(allocator.release_blocks("model", {blocks}));
+  EXPECT_EQ(coordinator->get_worker_free_page_counts(), before);
+}
+
+TEST(DistributedVmmCoordinatorTest, LastDpFailureRollsBackPartitionGrowth) {
+  TransactionTestServer first;
+  TransactionTestServer second(MappingFailure::COMMIT);
+  first.service().set_missing_pages(3);
+  second.service().set_missing_pages(2);
+  ASSERT_EQ(first.start(), 0);
+  ASSERT_EQ(second.start(), 0);
+  auto coordinator = create_block_coordinator(first, second, /*dp_size=*/2);
+  auto& allocator = coordinator->vmm_kv_page_allocator();
+  ASSERT_TRUE(allocator.register_model("model", /*num_layers=*/1));
+  const VmmKVBlocks blocks{{{CacheNamespace::MAIN, 0}, {1}},
+                           {{CacheNamespace::MAIN, 1}, {1}}};
+  const auto before = coordinator->get_worker_free_page_counts();
+
+  EXPECT_FALSE(allocator.reserve_blocks("model", {blocks, blocks}));
+  EXPECT_EQ(first.service().block_prepare_calls(), 1);
+  EXPECT_EQ(first.service().abort_calls(), 0);
+  EXPECT_GT(second.service().abort_calls(), 0);
+  EXPECT_FALSE(first.service().has_mappings());
+  EXPECT_FALSE(second.service().has_mappings());
+  EXPECT_EQ(coordinator->get_worker_free_page_counts(), before);
+  EXPECT_TRUE(allocator.unregister_model("model"));
+}
+
+TEST_F(ElasticPoolInitializationTest,
+       ResumeReusesPerWorkerBlockCountsAndRollsBackJointBudget) {
+  TransactionTestServer first;
+  TransactionTestServer second;
+  first.service().set_missing_pages(2);
+  second.service().set_missing_pages(3);
+  ASSERT_EQ(first.start(), 0);
+  ASSERT_EQ(second.start(), 0);
+  auto coordinator = create_block_coordinator(first, second, /*dp_size=*/1);
+  auto& allocator = coordinator->vmm_kv_page_allocator();
+  ASSERT_TRUE(allocator.register_model("model", /*num_layers=*/1));
+  const VmmKVBlocks blocks{{{CacheNamespace::MAIN, 0}, {1, 2}},
+                           {{CacheNamespace::MAIN, 1}, {1}}};
+  const auto before = coordinator->get_worker_free_page_counts();
+  ASSERT_TRUE(allocator.reserve_blocks("model", {blocks}));
+  const auto suspend = allocator.begin_suspend("model");
+  ASSERT_TRUE(suspend.has_value());
+  allocator.unmap_pages("model", *suspend);
+  coordinator->release_kv_mapping_budget("model", *suspend);
+  allocator.finish_suspend("model");
+  EXPECT_EQ(coordinator->get_worker_free_page_counts(), before);
+
+  coordinator->set_weight_page_count("model", /*num_pages=*/3);
+  second.service().set_allocatable_pages(5);
+  DistributedVmmCoordinatorTestPeer::refresh_worker_capacity_snapshot(
+      *coordinator);
+  const auto resume = allocator.begin_resume("model");
+  ASSERT_TRUE(resume.has_value());
+  EXPECT_FALSE(coordinator->try_reserve_model_memory("model", *resume));
+  EXPECT_EQ(coordinator->get_worker_free_page_counts(), before);
+
+  second.service().set_allocatable_pages(6);
+  DistributedVmmCoordinatorTestPeer::refresh_worker_capacity_snapshot(
+      *coordinator);
+  ASSERT_TRUE(coordinator->try_reserve_model_memory("model", *resume));
+  EXPECT_EQ(coordinator->get_worker_free_page_counts(),
+            std::vector<size_t>({3, 2}));
+
+  // The second worker can no longer map the snapshot within its reservation.
+  second.service().set_missing_pages(4);
+  EXPECT_FALSE(allocator.map_pages("model", *resume));
+  EXPECT_FALSE(first.service().has_mappings());
+  EXPECT_FALSE(second.service().has_mappings());
+  EXPECT_EQ(coordinator->get_worker_free_page_counts(),
+            std::vector<size_t>({3, 2}));
+  coordinator->release_model_memory_budget("model", *resume);
+  allocator.finish_resume("model", /*success=*/false);
+  EXPECT_TRUE(allocator.is_suspended("model"));
+  EXPECT_EQ(coordinator->get_worker_free_page_counts(), before);
+  // Dropping a block after failed resume must not release the budget twice.
+  // Worker 0 still needs both shared pages, worker 1 now needs one less.
+  ASSERT_TRUE(allocator.release_blocks("model", {VmmKVBlocks{{{}, {2}}}}));
+  second.service().set_missing_pages(2);
+  const auto retry = allocator.begin_resume("model");
+  ASSERT_TRUE(retry);
+  ASSERT_EQ(retry->dp_group_blocks.size(), 1u);
+  EXPECT_EQ(retry->dp_group_blocks[0].pages_per_worker,
+            std::vector<size_t>({2, 2}));
+  allocator.finish_resume("model", /*success=*/false);
+  ASSERT_TRUE(allocator.release_blocks("model", {blocks}));
+  EXPECT_TRUE(allocator.unregister_model("model"));
+  EXPECT_EQ(coordinator->get_worker_free_page_counts(), before);
 }
 
 TEST(DistributedVmmCoordinatorTest,

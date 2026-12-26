@@ -20,6 +20,7 @@ limitations under the License.
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -37,7 +38,6 @@ namespace xllm {
 class WorkerMemoryClient;
 class WorkerMemoryServer;
 class VmmKVPageAllocatorImpl;
-struct KVCacheMappingPlan;
 namespace runtime {
 class Options;
 }
@@ -92,8 +92,10 @@ class DistributedVmmCoordinator final : public KVCachePageBudget,
   // Release a failed resume's whole reservation after all mappings roll back.
   void release_model_memory_budget(const std::string& model_id,
                                    const KVCacheMappingPlan& plan);
+  bool try_reserve_kv_mapping_budget(const std::string& model_id,
+                                     const KVCacheMappingPlan& plan) override;
   void release_kv_mapping_budget(const std::string& model_id,
-                                 const KVCacheMappingPlan& plan);
+                                 const KVCacheMappingPlan& plan) override;
   std::vector<size_t> get_worker_free_page_counts() const;
   size_t get_free_pages_for_model(const std::string& model_id) const;
 
@@ -105,6 +107,17 @@ class DistributedVmmCoordinator final : public KVCachePageBudget,
                      size_t physical_pages) override;
   size_t available_pages(const std::string& model_id,
                          int32_t dp_rank) const override;
+  std::optional<std::vector<size_t>> count_missing_pages(
+      const std::string& model_id,
+      int32_t dp_rank,
+      const VmmKVBlocks& blocks) override;
+  bool map_blocks(const std::string& model_id,
+                  int32_t dp_rank,
+                  const VmmKVBlockMapping& mapping) override;
+  std::optional<std::vector<size_t>> unmap_blocks(
+      const std::string& model_id,
+      int32_t dp_rank,
+      const VmmKVBlocks& blocks) override;
   bool map_pages(const std::string& model_id,
                  int32_t dp_rank,
                  const std::vector<int64_t>& offsets) override;
@@ -139,9 +152,16 @@ class DistributedVmmCoordinator final : public KVCachePageBudget,
   DistributedVmmCoordinator& operator=(const DistributedVmmCoordinator&) =
       delete;
 
+  enum class BlockOperation { COUNT_MISSING, UNMAP };
+  std::optional<std::vector<size_t>> worker_block_page_counts(
+      const std::string& model_id,
+      int32_t dp_rank,
+      const VmmKVBlocks& blocks,
+      BlockOperation operation);
   bool broadcast_map_to_kv_tensors(const std::string& model_id,
                                    int32_t dp_rank,
-                                   const std::vector<int64_t>& offsets);
+                                   const std::vector<int64_t>& offsets,
+                                   const VmmKVBlockMapping* mapping = nullptr);
   bool broadcast_unmap_from_kv_tensors(const std::string& model_id,
                                        int32_t dp_rank,
                                        const std::vector<int64_t>& offsets);
@@ -164,6 +184,10 @@ class DistributedVmmCoordinator final : public KVCachePageBudget,
   size_t available_pages_locked(int32_t first_worker,
                                 int32_t last_worker) const;
   int32_t model_worker_count_locked(const std::string& model_id) const;
+  bool reserve_worker_pages_locked(const std::vector<size_t>& demand);
+  std::vector<size_t> kv_page_demand_locked(
+      const std::string& model_id,
+      const KVCacheMappingPlan& plan) const;
   std::vector<size_t> model_memory_demand_locked(
       const std::string& model_id,
       const KVCacheMappingPlan& plan) const;

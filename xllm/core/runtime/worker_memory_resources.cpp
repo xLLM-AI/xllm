@@ -28,6 +28,29 @@ limitations under the License.
 #include "core/platform/vmm_api.h"
 
 namespace xllm {
+namespace {
+
+// A delayed abort must never remove an ID reused after a normal release.
+template <typename Id>
+void erase_released_ids(std::vector<Id>& owned,
+                        const std::vector<Id>& released) {
+  const std::unordered_set<Id> ids(released.begin(), released.end());
+  std::erase_if(owned, [&ids](Id id) { return ids.contains(id); });
+}
+
+void erase_released_blocks(VmmKVBlocks& owned, const VmmKVBlocks& released) {
+  for (auto& [partition, ids] : owned) {
+    for (const auto& entry : released) {
+      if (partition == entry.partition) {
+        erase_released_ids(ids, entry.block_ids);
+      }
+    }
+  }
+  std::erase_if(owned,
+                [](const auto& entry) { return entry.block_ids.empty(); });
+}
+
+}  // namespace
 
 WorkerMemoryResources::WorkerMemoryResources()
     : weight_memory_(PhysicalPagePool::get_instance(),
@@ -165,40 +188,71 @@ size_t WorkerMemoryResources::trim_idle_physical_pages(size_t keep_pages) {
   return PhysicalPagePool::get_instance().trim_idle(keep_pages);
 }
 
+std::optional<size_t> WorkerMemoryResources::count_missing_pages(
+    const std::string& model_id,
+    VmmKVBlocks blocks) const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return kv_cache_memory_.count_missing_pages(model_id, std::move(blocks));
+}
+
+bool WorkerMemoryResources::prepare_kv_blocks(uint64_t transaction_id,
+                                              const std::string& model_id,
+                                              VmmKVBlocks blocks,
+                                              size_t expected_pages) {
+  return prepare_kv_transaction(
+      {transaction_id, model_id, std::move(blocks), expected_pages});
+}
+
 bool WorkerMemoryResources::prepare_kv_mapping(
     uint64_t transaction_id,
     const std::string& model_id,
     const std::vector<offset_t>& offsets) {
+  return prepare_kv_transaction({transaction_id, model_id, offsets});
+}
+
+void WorkerMemoryResources::retire_kv_mapping() {
+  retired_mapping_transaction_id_ = mapping_transaction_->id;
+  mapping_transaction_.reset();
+}
+
+bool WorkerMemoryResources::prepare_kv_transaction(
+    KvMappingTransaction transaction) {
   std::lock_guard<std::mutex> lock(mutex_);
-  if (transaction_id == 0) {
+  if (transaction.id <= retired_mapping_transaction_id_) {
     return false;
   }
   if (mapping_transaction_.has_value()) {
     const KvMappingTransaction& current = *mapping_transaction_;
-    if (transaction_id == current.id) {
-      return current.model_id == model_id && current.offsets == offsets;
+    if (transaction.id == current.id) {
+      return current.model_id == transaction.model_id &&
+             current.expected_pages == transaction.expected_pages &&
+             current.targets == transaction.targets;
     }
-    if (transaction_id < current.id || !current.committed) {
+    if (transaction.id < current.id || !current.committed) {
       return false;
     }
     // A newer prepare transfers the old committed mappings to allocator
     // ownership. Only one transaction's undo metadata remains resident.
-    retired_mapping_transaction_id_ =
-        std::max(retired_mapping_transaction_id_, current.id);
-    mapping_transaction_.reset();
-  }
-  if (transaction_id <= retired_mapping_transaction_id_) {
-    return false;
+    retire_kv_mapping();
   }
   // Existing mappings are rejected before mutation. Abort must never remove
   // pages belonging to another allocation; a failed local map is atomic.
-  if (!kv_cache_memory_.can_prepare_mapping(model_id, offsets) ||
-      !kv_cache_memory_.map(model_id, offsets)) {
-    retired_mapping_transaction_id_ = transaction_id;
+  const auto* blocks = std::get_if<VmmKVBlocks>(&transaction.targets);
+  const std::string& model_id = transaction.model_id;
+  bool mapped;
+  if (blocks) {
+    mapped = kv_cache_memory_.map_block_batch(
+        model_id, *blocks, transaction.expected_pages);
+  } else {
+    const auto& offsets = std::get<std::vector<offset_t>>(transaction.targets);
+    mapped = kv_cache_memory_.can_prepare_mapping(model_id, offsets) &&
+             kv_cache_memory_.map(model_id, offsets);
+  }
+  if (!mapped) {
+    retired_mapping_transaction_id_ = transaction.id;
     return false;
   }
-  mapping_transaction_ =
-      KvMappingTransaction{transaction_id, model_id, offsets, false};
+  mapping_transaction_ = std::move(transaction);
   return true;
 }
 
@@ -221,8 +275,15 @@ bool WorkerMemoryResources::abort_kv_mapping(uint64_t transaction_id) {
   }
   if (mapping_transaction_.has_value() &&
       mapping_transaction_->id == transaction_id) {
-    if (!kv_cache_memory_.unmap(mapping_transaction_->model_id,
-                                mapping_transaction_->offsets)) {
+    const auto& targets = mapping_transaction_->targets;
+    const std::string& model_id = mapping_transaction_->model_id;
+    const auto* blocks = std::get_if<VmmKVBlocks>(&targets);
+    const bool unmapped =
+        blocks
+            ? kv_cache_memory_.unmap_block_batch(model_id, *blocks).has_value()
+            : kv_cache_memory_.unmap(model_id,
+                                     std::get<std::vector<offset_t>>(targets));
+    if (!unmapped) {
       return false;
     }
     mapping_transaction_.reset();
@@ -283,6 +344,29 @@ bool WorkerMemoryResources::map_to_kv_tensors(
   return kv_cache_memory_.map(model_id, offsets);
 }
 
+std::optional<size_t> WorkerMemoryResources::unmap_kv_blocks(
+    const std::string& model_id,
+    const VmmKVBlocks& blocks) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  const auto pages = kv_cache_memory_.unmap_block_batch(model_id, blocks);
+  if (!pages) {
+    return std::nullopt;
+  }
+  if (mapping_transaction_ && mapping_transaction_->model_id == model_id) {
+    if (auto* owned =
+            std::get_if<VmmKVBlocks>(&mapping_transaction_->targets)) {
+      erase_released_blocks(*owned, blocks);
+      if (owned->empty()) {
+        retire_kv_mapping();
+      }
+    }
+  }
+  if (*pages > 0 && KVCacheConfig::get_instance().vmm_elastic()) {
+    PhysicalPagePool::get_instance().trim_idle(/*keep_pages=*/0);
+  }
+  return pages;
+}
+
 bool WorkerMemoryResources::unmap_from_kv_tensors(
     const std::string& model_id,
     const std::vector<offset_t>& offsets) {
@@ -290,20 +374,12 @@ bool WorkerMemoryResources::unmap_from_kv_tensors(
   const bool success = kv_cache_memory_.unmap(model_id, offsets);
   if (success && mapping_transaction_.has_value() &&
       mapping_transaction_->model_id == model_id) {
-    // Normal lifecycle release ends transaction ownership of these offsets.
-    // A delayed abort must not unmap pages subsequently reused at the same VA.
-    const std::unordered_set<offset_t> released(offsets.begin(), offsets.end());
-    auto& owned = mapping_transaction_->offsets;
-    owned.erase(std::remove_if(owned.begin(),
-                               owned.end(),
-                               [&released](offset_t offset) {
-                                 return released.find(offset) != released.end();
-                               }),
-                owned.end());
-    if (owned.empty()) {
-      retired_mapping_transaction_id_ =
-          std::max(retired_mapping_transaction_id_, mapping_transaction_->id);
-      mapping_transaction_.reset();
+    if (auto* owned = std::get_if<std::vector<offset_t>>(
+            &mapping_transaction_->targets)) {
+      erase_released_ids(*owned, offsets);
+      if (owned->empty()) {
+        retire_kv_mapping();
+      }
     }
   }
   if (success && KVCacheConfig::get_instance().vmm_elastic()) {

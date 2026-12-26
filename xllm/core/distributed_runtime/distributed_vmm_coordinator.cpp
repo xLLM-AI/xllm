@@ -69,7 +69,7 @@ bool run_worker_memory_transaction(
   };
 
   for (int32_t worker = first_worker; worker < last_worker; ++worker) {
-    futures.emplace_back(prepare(*clients[worker]));
+    futures.emplace_back(prepare(*clients[worker], worker - first_worker));
   }
   if (all_succeeded()) {
     futures.clear();
@@ -83,8 +83,8 @@ bool run_worker_memory_transaction(
 
   // A failed RPC can have taken effect even when its reply was lost.
   futures.clear();
-  for (int32_t worker = first_worker; worker < last_worker; ++worker) {
-    futures.emplace_back((clients[worker].get()->*abort)(transaction_id));
+  for (int32_t worker = last_worker; worker > first_worker; --worker) {
+    futures.emplace_back((clients[worker - 1].get()->*abort)(transaction_id));
   }
   CHECK(all_succeeded()) << "Distributed " << operation
                          << " rollback was not acknowledged by every worker; "
@@ -465,17 +465,101 @@ DistributedVmmCoordinator::parallel_strategy_locked(
              : it->second;
 }
 
+std::optional<std::vector<size_t>>
+DistributedVmmCoordinator::count_missing_pages(const std::string& model_id,
+                                               int32_t dp_rank,
+                                               const VmmKVBlocks& blocks) {
+  return worker_block_page_counts(
+      model_id, dp_rank, blocks, BlockOperation::COUNT_MISSING);
+}
+
+std::optional<std::vector<size_t>> DistributedVmmCoordinator::unmap_blocks(
+    const std::string& model_id,
+    int32_t dp_rank,
+    const VmmKVBlocks& blocks) {
+  return worker_block_page_counts(
+      model_id, dp_rank, blocks, BlockOperation::UNMAP);
+}
+
+std::optional<std::vector<size_t>>
+DistributedVmmCoordinator::worker_block_page_counts(const std::string& model_id,
+                                                    int32_t dp_rank,
+                                                    const VmmKVBlocks& blocks,
+                                                    BlockOperation operation) {
+  std::lock_guard<std::mutex> transaction_lock(mapping_transaction_mutex_);
+  const auto [dp_size, tp_size] = get_model_parallel_strategy(model_id);
+  if (dp_rank < 0 || dp_rank >= dp_size) {
+    return std::nullopt;
+  }
+  const bool unmap = operation == BlockOperation::UNMAP;
+  if (world_size_ <= 1) {
+    if (tp_size != 1 || dp_rank != 0) {
+      return std::nullopt;
+    }
+    auto& resources = WorkerMemoryResources::get_instance();
+    const auto pages = unmap ? resources.unmap_kv_blocks(model_id, blocks)
+                             : resources.count_missing_pages(model_id, blocks);
+    if (!pages) {
+      return std::nullopt;
+    }
+    return std::vector<size_t>{*pages};
+  }
+
+  const int32_t first = dp_rank * tp_size;
+  if (first + tp_size > static_cast<int32_t>(clients_.size())) {
+    return std::nullopt;
+  }
+  std::vector<folly::SemiFuture<std::optional<size_t>>> futures;
+  futures.reserve(tp_size);
+  for (int32_t worker = first; worker < first + tp_size; ++worker) {
+    auto& client = *clients_[worker];
+    futures.emplace_back(
+        unmap ? client.unmap_kv_blocks_async(model_id, blocks)
+              : client.count_missing_pages_async(model_id, blocks));
+  }
+  std::vector<size_t> counts;
+  counts.reserve(tp_size);
+  const auto results = folly::collectAll(futures).get();
+  for (const auto& result : results) {
+    if (!result.hasValue() || !result.value()) {
+      return std::nullopt;
+    }
+    counts.push_back(*result.value());
+  }
+  return counts;
+}
+
+bool DistributedVmmCoordinator::map_blocks(const std::string& model_id,
+                                           int32_t dp_rank,
+                                           const VmmKVBlockMapping& mapping) {
+  return broadcast_map_to_kv_tensors(model_id, dp_rank, {}, &mapping);
+}
+
 bool DistributedVmmCoordinator::broadcast_map_to_kv_tensors(
     const std::string& model_id,
     int32_t dp_rank,
-    const std::vector<int64_t>& offsets) {
+    const std::vector<int64_t>& offsets,
+    const VmmKVBlockMapping* mapping) {
   std::lock_guard<std::mutex> transaction_lock(mapping_transaction_mutex_);
   CHECK_NE(next_mapping_transaction_id_, std::numeric_limits<uint64_t>::max());
   const uint64_t transaction_id = next_mapping_transaction_id_++;
+  const auto [model_dp_size, model_tp_size] =
+      get_model_parallel_strategy(model_id);
+  if (dp_rank < 0 || dp_rank >= model_dp_size ||
+      (mapping && mapping->pages_per_worker.size() !=
+                      static_cast<size_t>(model_tp_size))) {
+    return false;
+  }
   if (world_size_ <= 1) {
     auto& resources = WorkerMemoryResources::get_instance();
-    if (resources.prepare_kv_mapping(transaction_id, model_id, offsets) &&
-        resources.commit_kv_mapping(transaction_id)) {
+    const bool prepared =
+        mapping
+            ? resources.prepare_kv_blocks(transaction_id,
+                                          model_id,
+                                          mapping->blocks,
+                                          mapping->pages_per_worker.front())
+            : resources.prepare_kv_mapping(transaction_id, model_id, offsets);
+    if (prepared && resources.commit_kv_mapping(transaction_id)) {
       return true;
     }
     CHECK(resources.abort_kv_mapping(transaction_id))
@@ -484,11 +568,6 @@ bool DistributedVmmCoordinator::broadcast_map_to_kv_tensors(
     return false;
   }
 
-  const auto [model_dp_size, model_tp_size] =
-      get_model_parallel_strategy(model_id);
-  if (dp_rank < 0 || dp_rank >= model_dp_size) {
-    return false;
-  }
   const int32_t start_rank = dp_rank * model_tp_size;
   const int32_t end_rank = start_rank + model_tp_size;
   if (end_rank > static_cast<int32_t>(clients_.size())) {
@@ -499,7 +578,14 @@ bool DistributedVmmCoordinator::broadcast_map_to_kv_tensors(
           start_rank,
           end_rank,
           transaction_id,
-          [&](WorkerMemoryClient& client) {
+          [&](WorkerMemoryClient& client, int32_t tp_rank) {
+            if (mapping) {
+              return client.prepare_kv_blocks_async(
+                  transaction_id,
+                  model_id,
+                  mapping->blocks,
+                  mapping->pages_per_worker[tp_rank]);
+            }
             return client.prepare_kv_mapping_async(
                 transaction_id, model_id, offsets);
           },
@@ -584,7 +670,7 @@ bool DistributedVmmCoordinator::broadcast_alloc_weight_pages(
       /*first_worker=*/0,
       model_world_size,
       transaction_id,
-      [&](WorkerMemoryClient& client) {
+      [&](WorkerMemoryClient& client, int32_t /*tp_rank*/) {
         return client.prepare_weight_pages_async(
             transaction_id, model_id, num_pages);
       },
@@ -1046,8 +1132,13 @@ bool DistributedVmmCoordinator::try_reserve_model_memory(
     const KVCacheMappingPlan& plan) {
   std::lock_guard<std::mutex> lock(mutex_);
   CHECK(budget_initialized_);
-  const bool reserved =
-      page_budget_.try_reserve(model_memory_demand_locked(model_id, plan));
+  const auto demand = model_memory_demand_locked(model_id, plan);
+  // Legacy logical-page wakeup uses the stable arena capacity. A partition
+  // plan must also fit the current worker growth limits, including weights.
+  if (!plan.dp_group_blocks.empty()) {
+    return reserve_worker_pages_locked(demand);
+  }
+  const bool reserved = page_budget_.try_reserve(demand);
   update_memory_usage_locked();
   return reserved;
 }
@@ -1060,7 +1151,7 @@ void DistributedVmmCoordinator::release_model_memory_budget(
   update_memory_usage_locked();
 }
 
-std::vector<size_t> DistributedVmmCoordinator::model_memory_demand_locked(
+std::vector<size_t> DistributedVmmCoordinator::kv_page_demand_locked(
     const std::string& model_id,
     const KVCacheMappingPlan& plan) const {
   std::vector<size_t> demand(page_budget_.worker_count(), 0);
@@ -1081,6 +1172,25 @@ std::vector<size_t> DistributedVmmCoordinator::model_memory_demand_locked(
       demand[worker] += pages;
     }
   }
+  for (size_t rank = 0; rank < plan.dp_group_blocks.size(); ++rank) {
+    const auto& group = plan.dp_group_blocks[rank];
+    if (group.blocks.empty()) {
+      continue;
+    }
+    const auto [first, last] =
+        dp_worker_range_locked(model_id, static_cast<int32_t>(rank));
+    CHECK_EQ(group.pages_per_worker.size(), static_cast<size_t>(last - first));
+    for (int32_t worker = first; worker < last; ++worker) {
+      demand[worker] += group.pages_per_worker[worker - first];
+    }
+  }
+  return demand;
+}
+
+std::vector<size_t> DistributedVmmCoordinator::model_memory_demand_locked(
+    const std::string& model_id,
+    const KVCacheMappingPlan& plan) const {
+  auto demand = kv_page_demand_locked(model_id, plan);
   const auto weight = weight_page_counts_.find(model_id);
   const size_t weight_pages =
       weight == weight_page_counts_.end() ? 0 : weight->second;
@@ -1092,21 +1202,40 @@ std::vector<size_t> DistributedVmmCoordinator::model_memory_demand_locked(
   return demand;
 }
 
+bool DistributedVmmCoordinator::try_reserve_kv_mapping_budget(
+    const std::string& model_id,
+    const KVCacheMappingPlan& plan) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return reserve_worker_pages_locked(kv_page_demand_locked(model_id, plan));
+}
+
+bool DistributedVmmCoordinator::reserve_worker_pages_locked(
+    const std::vector<size_t>& demand) {
+  const bool elastic = KVCacheConfig::get_instance().vmm_elastic();
+  if (elastic) {
+    for (size_t i = 0; i < demand.size(); ++i) {
+      if (demand[i] > worker_allocatable_pages_[i]) {
+        return false;
+      }
+    }
+  }
+  if (!page_budget_.try_reserve(demand)) {
+    return false;
+  }
+  if (elastic) {
+    for (size_t i = 0; i < demand.size(); ++i) {
+      worker_allocatable_pages_[i] -= demand[i];
+    }
+  }
+  update_memory_usage_locked();
+  return true;
+}
+
 void DistributedVmmCoordinator::release_kv_mapping_budget(
     const std::string& model_id,
     const KVCacheMappingPlan& plan) {
   std::lock_guard<std::mutex> lock(mutex_);
-  for (size_t rank = 0; rank < plan.dp_group_page_ids.size(); ++rank) {
-    const auto& ids = plan.dp_group_page_ids[rank];
-    if (ids.empty()) {
-      continue;
-    }
-    const auto [first, last] =
-        dp_worker_range_locked(model_id, static_cast<int32_t>(rank));
-    CHECK_LT(first, last);
-    page_budget_.release(
-        first, last, ids.size() * plan.physical_pages_per_virtual_page);
-  }
+  page_budget_.release(kv_page_demand_locked(model_id, plan));
   update_memory_usage_locked();
 }
 
