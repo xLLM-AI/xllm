@@ -15,17 +15,17 @@ limitations under the License.
 
 #include "chat_template/model_type.h"
 
-#include "common/json_reader.h"
+#include "core/util/json_reader.h"
 
 namespace xllm_service {
 
 std::optional<std::string> load_model_type(
     const std::string& model_weights_path) {
-  JsonReader reader;
+  xllm::JsonReader reader;
   if (!reader.parse(model_weights_path + "/config.json")) {
     return std::nullopt;
   }
-  return reader.value<std::string>("model_type");
+  return reader.scalar<std::string>("model_type");
 }
 
 }  // namespace xllm_service

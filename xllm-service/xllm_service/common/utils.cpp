@@ -64,24 +64,6 @@ bool is_port_available(int port) {
   return true;
 }
 
-bool get_bool_env(const std::string& key, bool defaultValue) {
-  const char* val = std::getenv(key.c_str());
-  if (val == nullptr) {
-    return defaultValue;
-  }
-  std::string strVal(val);
-  return (strVal == "1" || strVal == "true" || strVal == "TRUE" ||
-          strVal == "True");
-}
-
-std::optional<std::string> get_optional_string_env(const std::string& key) {
-  const char* val = std::getenv(key.c_str());
-  if (val == nullptr) {
-    return std::nullopt;
-  }
-  return std::string(val);
-}
-
 std::string get_local_ip() {
   using namespace boost::asio;
   io_service io;
@@ -100,26 +82,6 @@ std::string get_local_ip() {
 
   LOG(FATAL) << "Failed to get the local IP address";
   return "";
-}
-
-std::string normalize_etcd_namespace(const std::string& etcd_namespace) {
-  if (etcd_namespace.empty()) {
-    return "";
-  }
-
-  size_t start = 0;
-  size_t end = etcd_namespace.size();
-  while (start < end && etcd_namespace[start] == '/') {
-    ++start;
-  }
-  while (end > start && etcd_namespace[end - 1] == '/') {
-    --end;
-  }
-
-  if (start >= end) {
-    return "";
-  }
-  return "/" + etcd_namespace.substr(start, end - start) + "/";
 }
 
 std::string build_etcd_key_with_namespace(
