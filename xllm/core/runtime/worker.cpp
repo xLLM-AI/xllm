@@ -49,8 +49,7 @@ limitations under the License.
 namespace xllm {
 Worker::Worker(const ParallelArgs& parallel_args,
                const torch::Device& device,
-               const runtime::Options& options,
-               WorkerType worker_type) {
+               const runtime::Options& options) {
   const std::string& extension_impl = options.extension_impl();
   CHECK(extension_impl.empty() ||
         ExtensionRegistry::get_instance().has_implementation(extension_impl))
@@ -59,35 +58,42 @@ Worker::Worker(const ParallelArgs& parallel_args,
     const std::string& algorithm = options.speculative_algorithm();
     LOG(INFO) << "Speculative decode is enabled, algorithm: " << algorithm;
     if (SpeculativeConfig::is_eagle3_algorithm(algorithm)) {
-      impl_ = new Eagle3WorkerImpl(parallel_args, device, options, worker_type);
+      impl_ =
+          std::make_unique<Eagle3WorkerImpl>(parallel_args, device, options);
     } else if (SpeculativeConfig::is_dflash_algorithm(algorithm)) {
-      impl_ = new DFlashWorkerImpl(parallel_args, device, options, worker_type);
+      impl_ =
+          std::make_unique<DFlashWorkerImpl>(parallel_args, device, options);
     } else if (SpeculativeConfig::is_dflash2_algorithm(algorithm)) {
       impl_ =
-          new DFlash2WorkerImpl(parallel_args, device, options, worker_type);
+          std::make_unique<DFlash2WorkerImpl>(parallel_args, device, options);
     } else if (SpeculativeConfig::is_dspark_algorithm(algorithm)) {
-      impl_ = new DSparkWorkerImpl(parallel_args, device, options, worker_type);
+      impl_ =
+          std::make_unique<DSparkWorkerImpl>(parallel_args, device, options);
     } else if (SpeculativeConfig::is_suffix_algorithm(algorithm)) {
-      impl_ = new SuffixWorkerImpl(parallel_args, device, options, worker_type);
+      impl_ =
+          std::make_unique<SuffixWorkerImpl>(parallel_args, device, options);
     } else if (SpeculativeConfig::is_mtp_algorithm(algorithm)) {
-      impl_ = new MTPWorkerImpl(parallel_args, device, options, worker_type);
+      impl_ = std::make_unique<MTPWorkerImpl>(parallel_args, device, options);
     } else {
       LOG(FATAL) << "Unsupported speculative decoding algorithm: " << algorithm;
     }
-  } else if (worker_type == WorkerType::LLM) {
-    impl_ = new LLMWorkerImpl(parallel_args, device, options);
+    return;
+  }
+  const WorkerType worker_type(options);
+  if (worker_type == WorkerType::LLM) {
+    impl_ = std::make_unique<LLMWorkerImpl>(parallel_args, device, options);
   } else if (worker_type == WorkerType::VLM) {
-    impl_ = new VLMWorkerImpl(parallel_args, device, options);
+    impl_ = std::make_unique<VLMWorkerImpl>(parallel_args, device, options);
   } else if (worker_type == WorkerType::ELM) {
-    impl_ = new EmbedWorkerImpl(parallel_args, device, options);
+    impl_ = std::make_unique<EmbedWorkerImpl>(parallel_args, device, options);
   } else if (worker_type == WorkerType::EVLM) {
-    impl_ = new EmbedVLMWorkerImpl(parallel_args, device, options);
+    impl_ =
+        std::make_unique<EmbedVLMWorkerImpl>(parallel_args, device, options);
   } else if (worker_type == WorkerType::MMEVLM) {
-    impl_ = new MMEmbedVLMWorkerImpl(parallel_args, device, options);
-  } else if (worker_type == WorkerType::DIT) {
-    impl_ = new DiTWorkerImpl(parallel_args, device, options);
+    impl_ =
+        std::make_unique<MMEmbedVLMWorkerImpl>(parallel_args, device, options);
   } else {
-    LOG(ERROR) << "Unknown worker type, please check logic";
+    impl_ = std::make_unique<DiTWorkerImpl>(parallel_args, device, options);
   }
 }
 
@@ -100,27 +106,10 @@ Worker::~Worker() {
     promise.setValue(folly::unit);
   });
   std::move(future).get();
-  if (impl_ != nullptr) {
-    impl_->drain_pending_execution();
-  }
-  delete impl_;
+  impl_->drain_pending_execution();
 }
 
-void Worker::begin_shutdown() {
-  if (impl_ != nullptr) {
-    impl_->begin_shutdown();
-  }
-}
-
-bool Worker::init_model(const std::string& model_weights_path,
-                        int32_t random_seed,
-                        MasterStatus master_status) {
-  return impl_->init_model(model_weights_path, random_seed, master_status);
-}
-
-bool Worker::allocate_kv_cache(const KVCacheAllocation& allocation) {
-  return impl_->allocate_kv_cache(allocation);
-}
+void Worker::begin_shutdown() { impl_->begin_shutdown(); }
 
 void Worker::get_store_key_layout(proto::StoreKeyLayout* layout) {
   impl_->get_hierarchy_kv_transfer()->get_store_key_layout(layout);
@@ -152,10 +141,6 @@ bool Worker::unlink_p2p(const std::string& remote_addr) {
   return impl_->unlink_p2p(remote_addr);
 }
 
-std::tuple<int64_t, int64_t> Worker::estimate_kv_cache_capacity() {
-  return impl_->estimate_kv_cache_capacity();
-}
-
 folly::SemiFuture<std::optional<ForwardOutput>> Worker::step_async(
     const ForwardInput& inputs) {
   return impl_->step_async(inputs);
@@ -166,7 +151,7 @@ folly::SemiFuture<std::optional<ForwardOutput>> Worker::step_async(
   return impl_->step_async(inputs);
 }
 
-const bool Worker::is_driver() { return impl_->is_driver(); }
+bool Worker::is_driver() const { return impl_->is_driver(); }
 
 folly::SemiFuture<std::tuple<int64_t, int64_t>>
 Worker::estimate_kv_cache_capacity_async() {
@@ -174,10 +159,9 @@ Worker::estimate_kv_cache_capacity_async() {
 }
 
 folly::SemiFuture<folly::Unit> Worker::process_group_test_async() {
-  return impl_->process_group_test_async();
+  return impl_->warmup_process_group_async();
 }
 
-// initialize model, cache manager. async call
 folly::SemiFuture<bool> Worker::init_model_async(
     const std::string& model_weights_path,
     int32_t random_seed,
@@ -226,14 +210,8 @@ StoreKeyHits Worker::prefetch_kv_blocks(
 
 const torch::Device& Worker::device() const { return impl_->device(); }
 
-folly::SemiFuture<std::optional<ForwardOutput>>
-Worker::get_last_step_result_async() {
-  folly::Promise<std::optional<ForwardOutput>> promise;
-  auto future = promise.getSemiFuture();
-  threadpool_.schedule([this, promise = std::move(promise)]() mutable {
-    promise.setValue(impl_->get_last_step_result());
-  });
-  return future;
+ForwardOutput Worker::get_last_step_result() {
+  return impl_->get_last_step_result();
 }
 
 bool Worker::sleep(MasterStatus master_status, uint64_t transition_id) {

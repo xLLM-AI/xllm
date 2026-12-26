@@ -86,9 +86,6 @@ class ExpertBufferShm {
   // Verifies and recovers shared memory state
   void verify_and_recover();
 
-  // Rebuild the per-layer name -> slot cache from tensor_metas_ after attach.
-  void rebuild_name_to_slot();
-
   int32_t rebuild_layer_index(int32_t layer_id);
 
   // Calculates base offset for a layer's data region
@@ -100,19 +97,12 @@ class ExpertBufferShm {
   TensorMeta* tensor_metas_ = nullptr;        // Array of all layers' metadata
   char* data_base_ = nullptr;                 // Base pointer to data region
 
-  // Per-layer tensor-name -> slot index lookup, rebuilt from tensor_metas_
-  // when the segment is attached and mutated in lock-step with add_tensor.
-  // Replaces the previous O(MAX_TENSORS_PER_LAYER) linear scan in add/get
-  // with an amortized O(1) hash lookup. This map lives in the attaching
-  // process only — the shared segment still stores metadata in the same
-  // slot-array layout, so on-disk compatibility is unchanged.
   std::vector<std::unordered_map<std::string, int32_t>> name_to_slot_;
 
   const std::string shm_name_;
-  const int32_t expert_id_;               // Expert identifier
-  const int32_t max_layers_;              // Maximum supported layers
-  const int64_t data_region_size_;        // Total bytes in the data region
-  const int64_t layer_data_region_size_;  // Bytes allocated per layer
+  const int32_t expert_id_;
+  const int32_t max_layers_;
+  const size_t layer_data_region_size_;
 };
 
 }  // namespace xllm

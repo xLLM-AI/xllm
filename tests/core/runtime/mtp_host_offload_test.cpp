@@ -80,6 +80,7 @@ KVCacheShape make_dsv4_cache_shape(const ModelArgs& model_args,
 runtime::Options make_runtime_options(double host_blocks_factor) {
   runtime::Options options;
   options.model_id("test_target")
+      .backend(/*value=*/"llm")
       .block_size(kBlockSize)
       .num_speculative_tokens(1)
       .host_blocks_factor(host_blocks_factor)
@@ -246,7 +247,7 @@ class TestMTPWorker final : public MTPWorkerImpl {
   TestMTPWorker(const ParallelArgs& parallel_args,
                 const torch::Device& device,
                 const runtime::Options& options)
-      : MTPWorkerImpl(parallel_args, device, options, WorkerType::LLM) {}
+      : MTPWorkerImpl(parallel_args, device, options) {}
 
   void replace_transfer_workers(std::unique_ptr<LLMWorkerImpl> target,
                                 std::unique_ptr<LLMWorkerImpl> draft) {

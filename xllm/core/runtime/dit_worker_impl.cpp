@@ -124,14 +124,11 @@ std::optional<ForwardOutput> DiTWorkerImpl::step(
   torch::DeviceGuard device_guard(device_);
   Timer timer;
   // Shared encoders transfer their inputs only on a group-wide cache miss.
-  DiTForwardInput input_on_device =
-      inputs.model_params.stage == DiTModelParams::Stage::ENCODE
-          ? inputs
-          : inputs.to(device_);
+  const bool encoding =
+      inputs.model_params.stage == DiTModelParams::Stage::ENCODE;
+  DiTForwardInput input_on_device = encoding ? inputs : inputs.to(device_);
   const uint64_t id = input_on_device.model_params.generation_params.control_id;
   if (id) {
-    const bool encoding =
-        inputs.model_params.stage == DiTModelParams::Stage::ENCODE;
     ProcessGroup* group = nullptr;
     if (encoding) {
       const auto& config = DiTConfig::get_instance();
@@ -239,34 +236,8 @@ folly::SemiFuture<std::optional<ForwardOutput>> DiTWorkerImpl::step_async(
   return future;
 }
 
-void DiTWorkerImpl::process_group_test() {
-  // create random tensors
-  const auto options = torch::dtype(torch::kHalf).device(device_);
-  torch::Tensor tensor = torch::randn({10, 10}, options);
-  // There would be conflicts when using the DiT process group, as it doesn't
-  // contain a HCCL/NCCL process_group, but uses HCCL communication functions
-  // directly. In the new framework of DiT, this will be solved.
-  // Temporarily, we won't call communication functions.
-  // The following communication functions are temporarily disabled.
-
-  // call allreduce
-  // parallel_state::reduce(tensor,
-  // context_.get_parallel_args().process_group_);
-  // call allgather
-  // parallel_state::gather(tensor,
-  // context_.get_parallel_args().process_group_);
+folly::SemiFuture<folly::Unit> DiTWorkerImpl::warmup_process_group_async() {
+  return folly::makeSemiFuture();
 }
-
-folly::SemiFuture<folly::Unit> DiTWorkerImpl::process_group_test_async() {
-  folly::Promise<folly::Unit> promise;
-  auto future = promise.getSemiFuture();
-  threadpool_.schedule([this, promise = std::move(promise)]() mutable {
-    this->process_group_test();
-    promise.setValue();
-  });
-  return future;
-}
-
-// prepare input for execution
 
 }  // namespace xllm

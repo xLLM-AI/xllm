@@ -148,13 +148,11 @@ bool DFlashWorkerImpl::prepare_draft_metadata(ForwardInput& query_input) {
 
 DFlashWorkerImpl::DFlashWorkerImpl(const ParallelArgs& parallel_args,
                                    const torch::Device& device,
-                                   const runtime::Options& options,
-                                   WorkerType worker_type)
+                                   const runtime::Options& options)
     : DraftModelSpecWorkerImpl(
           parallel_args,
           device,
           options,
-          worker_type,
           parallel_args,
           [&options] {
             runtime::Options draft_opts = options;

@@ -15,7 +15,6 @@ limitations under the License.
 
 #pragma once
 
-#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -97,11 +96,8 @@ class DistributedWorkerManager final {
       std::vector<std::shared_ptr<WorkerClient>> worker_clients);
 
   void start_worker_servers(const runtime::Options& options);
-  void connect_worker_clients(const runtime::Options& options,
-                              const std::string& master_node_addr);
+  void connect_worker_clients(const runtime::Options& options);
   void ensure_link_threadpool();
-  void wait_for_worker_servers() const;
-  void start_health_checks();
 
   std::string collective_server_name_;
   std::shared_ptr<CollectiveService> collective_service_;
@@ -111,8 +107,6 @@ class DistributedWorkerManager final {
   std::unique_ptr<ThreadPool> link_threadpool_;
   bool shares_fabric_host_storage_ = false;
   bool runtime_resources_started_ = false;
-  // Worker threads borrow these flags; keep them alive until servers stop.
-  std::vector<std::atomic<bool>> worker_ready_;
   std::vector<std::unique_ptr<WorkerServer>> worker_servers_;
 };
 

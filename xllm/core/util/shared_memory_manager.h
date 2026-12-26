@@ -23,15 +23,15 @@ limitations under the License.
 
 namespace xllm {
 
-class SharedMemoryManager {
+class SharedMemoryManager final {
  public:
-  explicit SharedMemoryManager(const std::string& name,
-                               size_t size,
-                               bool& is_creator);
-  virtual ~SharedMemoryManager();
+  SharedMemoryManager(const std::string& name, size_t size);
+  ~SharedMemoryManager();
+  SharedMemoryManager(const SharedMemoryManager&) = delete;
+  SharedMemoryManager& operator=(const SharedMemoryManager&) = delete;
   void* base_address() const { return payload_addr_; }
   int64_t size() const { return size_; }
-  std::string name() const { return shm_name_; }
+  bool is_creator() const { return is_creator_; }
 
  private:
   std::string shm_name_;
@@ -42,9 +42,6 @@ class SharedMemoryManager {
   void* payload_addr_ = MAP_FAILED;
   int64_t size_ = 0;
   int64_t mapping_size_ = 0;
-  int64_t current_offset_ = 0;
-
-  static void cleanup_handler(int sig);
 };
 
 }  // namespace xllm

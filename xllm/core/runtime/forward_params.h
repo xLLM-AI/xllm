@@ -53,6 +53,10 @@ namespace proto {
 class PackedForwardInput;
 }  // namespace proto
 
+namespace runtime {
+class Options;
+}  // namespace runtime
+
 class ForwardInput;
 
 constexpr int32_t kUnknownPackedSampleCount = -1;
@@ -90,15 +94,15 @@ class WorkerType {
  public:
   enum Value : int8_t {
     INVALID = 0,
-    LLM,         // LLM
-    VLM,         // VLM
-    DIT,         // DIT
+    LLM,
+    VLM,
+    DIT,
     ELM,         // Embedding LM
     EVLM,        // Embedding VLM
     MMEVLM = 7,  // Encoder Embedding VLM
   };
 
-  constexpr WorkerType(Value v) : value_(v) {}
+  explicit WorkerType(const runtime::Options& options);
   WorkerType(const std::string& str) {
     if (str == "LLM") {
       value_ = LLM;
@@ -117,15 +121,8 @@ class WorkerType {
     }
   }
 
-  WorkerType() = delete;
-
   constexpr operator Value() const { return value_; }
   explicit operator bool() = delete;
-
-  bool operator==(WorkerType rhs) const { return value_ == rhs.value_; }
-  bool operator!=(WorkerType rhs) const { return value_ != rhs.value_; }
-  bool operator==(Value rhs) const { return value_ == rhs; }
-  bool operator!=(Value rhs) const { return value_ != rhs; }
 
   constexpr const char* to_string() const {
     if (this->value_ == LLM) {

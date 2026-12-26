@@ -26,27 +26,37 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "core/framework/parallel_state/parallel_topology.h"
 #include "core/runtime/forward_params.h"
 
 namespace xllm {
 namespace {
 
 TEST(WorkerStepTopologyTest, GroupsWorkersByDpRank) {
-  EXPECT_EQ(get_workers_per_dp_rank(/*worker_count=*/6, /*dp_size=*/2), 3u);
-  EXPECT_EQ(get_workers_per_dp_rank(/*worker_count=*/2, /*dp_size=*/2), 1u);
+  EXPECT_EQ(parallel_state::get_workers_per_dp_rank(/*worker_count=*/6,
+                                                    /*dp_size=*/2),
+            3u);
+  EXPECT_EQ(parallel_state::get_workers_per_dp_rank(/*worker_count=*/2,
+                                                    /*dp_size=*/2),
+            1u);
 }
 
 TEST(WorkerStepTopologyTest, AllowsEnginesWithoutWorkers) {
-  EXPECT_EQ(get_workers_per_dp_rank(/*worker_count=*/0, /*dp_size=*/2), 0u);
+  EXPECT_EQ(parallel_state::get_workers_per_dp_rank(/*worker_count=*/0,
+                                                    /*dp_size=*/2),
+            0u);
 }
 
 TEST(WorkerStepTopologyDeathTest, RejectsInvalidDpTopology) {
   GTEST_FLAG_SET(death_test_style, "threadsafe");
-  EXPECT_DEATH(get_workers_per_dp_rank(/*worker_count=*/6, /*dp_size=*/0),
+  EXPECT_DEATH(parallel_state::get_workers_per_dp_rank(/*worker_count=*/6,
+                                                       /*dp_size=*/0),
                "Check failed");
-  EXPECT_DEATH(get_workers_per_dp_rank(/*worker_count=*/3, /*dp_size=*/2),
+  EXPECT_DEATH(parallel_state::get_workers_per_dp_rank(/*worker_count=*/3,
+                                                       /*dp_size=*/2),
                "Check failed");
-  EXPECT_DEATH(get_workers_per_dp_rank(/*worker_count=*/1, /*dp_size=*/2),
+  EXPECT_DEATH(parallel_state::get_workers_per_dp_rank(/*worker_count=*/1,
+                                                       /*dp_size=*/2),
                "Check failed");
 }
 

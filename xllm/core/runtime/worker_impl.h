@@ -186,8 +186,6 @@ class WorkerImpl {
       ForwardCompletion completion,
       const std::function<void()>& prepare_sampling = {});
 
-  virtual void process_group_test();
-
   // Warmup waits for execution allocations; serving keeps stream overlap.
   void observe_execution_memory(bool is_warmup);
 
@@ -262,7 +260,7 @@ class WorkerImpl {
   virtual folly::SemiFuture<std::optional<ForwardOutput>> step_async(
       const DiTForwardInput& inputs);
 
-  virtual folly::SemiFuture<folly::Unit> process_group_test_async();
+  virtual folly::SemiFuture<folly::Unit> warmup_process_group_async();
 
   const torch::Device& device() const { return device_.unwrap(); }
 
@@ -378,6 +376,8 @@ class WorkerImpl {
 #endif
 
  private:
+  void warmup_process_group();
+
   friend class ScheduleOverlap;
 
   bool init_model_impl(const std::string& model_weights_path,

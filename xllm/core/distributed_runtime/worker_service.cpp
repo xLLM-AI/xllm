@@ -27,6 +27,7 @@ limitations under the License.
 #include <optional>
 #include <string>
 #include <tuple>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -41,7 +42,6 @@ limitations under the License.
 #include "core/kv_cache/transfer/kv_store_backend.h"
 #include "core/kv_cache/transfer/kv_transport_codec.h"
 #include "core/kv_cache/transfer/prefetch_result.h"
-#include "core/util/tensor_helper.h"
 #include "runtime/dit_forward_params.h"
 #include "runtime/forward_params.h"
 #include "util/timer.h"
@@ -49,60 +49,19 @@ limitations under the License.
 namespace xllm {
 namespace {
 
-std::vector<SpeculativeTokenStats> record_speculative_metrics(
-    const ForwardOutput& output,
-    const torch::Tensor& verify_tokens_host) {
-  if (output.is_graph_warmup || !output.verify_json_object_mask_) {
-    return {};
-  }
-  return record_spec_metrics(verify_tokens_host,
-                             *output.verify_json_object_mask_);
-}
-
-template <typename Input>
-int32_t get_decode_sequence_count(const Input& input) {
-  const int64_t num_seqs = input.sampling_params.num_sample_seqs();
-  if (num_seqs > 0) {
-    return static_cast<int32_t>(num_seqs);
-  }
-  if (input.input_host_sample_count != kUnknownPackedSampleCount) {
-    return input.input_host_sample_count;
-  }
-  if (!input.runtime.input_host_buffer_has_layout) {
-    return 0;
-  }
-  Input unpacked_input;
-  const bool unpacked =
-      detail::unpack_from_input_host_buffer(input, unpacked_input);
-  return unpacked ? static_cast<int32_t>(
-                        unpacked_input.sampling_params.num_sample_seqs())
-                  : 0;
-}
-
-template <typename Input>
-void stabilize_host_views(Input& input) {
-  input.token_ids_host = materialize_cpu_tensor(input.token_ids_host);
-  input.positions_host = materialize_cpu_tensor(input.positions_host);
-  input.input_params.attention.host.block_tables =
-      materialize_cpu_tensor(input.input_params.attention.host.block_tables);
-}
-
 class WorkerPrefetchSession final
     : public brpc::StreamInputHandler,
       public std::enable_shared_from_this<WorkerPrefetchSession> {
  public:
-  WorkerPrefetchSession(Worker* worker,
-                        ThreadPool* threadpool,
+  WorkerPrefetchSession(Worker& worker,
+                        ThreadPool& threadpool,
                         StoragePrefetchRequest request,
                         size_t batch_size)
       : worker_(worker),
         threadpool_(threadpool),
         request_(std::move(request)),
-        batch_size_(batch_size) {
-    CHECK(worker_ != nullptr);
-    gated_hits_.resize(batch_size_);
-    non_gated_hits_.resize(batch_size_);
-  }
+        gated_hits_(batch_size),
+        non_gated_hits_(batch_size) {}
 
   void retain() {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -151,7 +110,7 @@ class WorkerPrefetchSession final
         close = true;
       } else if (control == PrefetchControl::CONTINUE &&
                  last_batch_gate_complete_ &&
-                 batch_index_ + 1 < request_.batch_count(batch_size_)) {
+                 batch_index_ + 1 < request_.batch_count(gated_hits_.size())) {
         ++batch_index_;
         state_ = State::RUNNING_BATCH;
         run_next = true;
@@ -201,8 +160,7 @@ class WorkerPrefetchSession final
   };
 
   void schedule_batch() {
-    std::shared_ptr<WorkerPrefetchSession> self = shared_from_this();
-    threadpool_->schedule([self = std::move(self)]() { self->run_batch(); });
+    threadpool_.schedule([self = shared_from_this()] { self->run_batch(); });
   }
 
   void run_batch() {
@@ -215,9 +173,10 @@ class WorkerPrefetchSession final
       batch_index = batch_index_;
     }
 
-    const size_t unit_begin = batch_index * batch_size_;
+    const size_t batch_size = gated_hits_.size();
+    const size_t unit_begin = batch_index * batch_size;
     const size_t unit_count =
-        request_.batch_unit_count(batch_index, batch_size_);
+        request_.batch_unit_count(batch_index, batch_size);
     const size_t transfer_begin =
         unit_begin == 0 ? 0 : request_.units[unit_begin - 1].end;
     const size_t transfer_end = request_.units[unit_begin + unit_count - 1].end;
@@ -227,7 +186,7 @@ class WorkerPrefetchSession final
     // A whole batch can already be pinned locally between two missing pages.
     const auto transfer_hits = batch_slice.empty()
                                    ? StoreKeyHits(std::vector<uint8_t>{})
-                                   : worker_->prefetch_kv_blocks(batch_slice);
+                                   : worker_.prefetch_kv_blocks(batch_slice);
     bool gate_complete = false;
     butil::IOBuf result;
     if (!transfer_hits.hasValue()) {
@@ -291,10 +250,9 @@ class WorkerPrefetchSession final
     brpc::StreamClose(id);
   }
 
-  Worker* worker_ = nullptr;
-  ThreadPool* threadpool_ = nullptr;
+  Worker& worker_;
+  ThreadPool& threadpool_;
   StoragePrefetchRequest request_;
-  size_t batch_size_ = 0;
   std::vector<uint8_t> gated_hits_;
   std::vector<uint8_t> non_gated_hits_;
   std::mutex mutex_;
@@ -310,24 +268,7 @@ class WorkerPrefetchSession final
 
 WorkerService::WorkerService(runtime::Options options,
                              const torch::Device& device)
-    : options_(options), initialized_(false), device_(device) {
-  device_.set_device();
-  device_.init_device_context();
-  stream_ = device_.get_stream_from_pool();
-  threadpool_ = std::make_unique<ThreadPool>(
-      /*num_threads=*/4,
-      /*init_func=*/[this]() mutable { device_.set_device(); },
-      /*cpu_binding=*/false,
-      /*pool_name=*/"WorkerService.request");
-}
-
-WorkerService::WorkerService(runtime::Options options,
-                             const torch::Device& device,
-                             std::unique_ptr<Worker> worker)
-    : options_(options),
-      initialized_(true),
-      device_(device),
-      worker_(std::move(worker)) {
+    : options_(std::move(options)), device_(device) {
   device_.set_device();
   device_.init_device_context();
   stream_ = device_.get_stream_from_pool();
@@ -340,8 +281,8 @@ WorkerService::WorkerService(runtime::Options options,
 
 WorkerService::~WorkerService() {
   begin_shutdown();
-  if (polling_thread_ && polling_thread_->joinable()) {
-    polling_thread_->join();
+  if (polling_thread_.joinable()) {
+    polling_thread_.join();
   }
 }
 
@@ -366,19 +307,12 @@ void WorkerService::set_worker(std::unique_ptr<Worker> worker) {
 void WorkerService::create_polling_shm_thread(
     std::unique_ptr<SharedMemoryTransport> input_shm_manager,
     std::unique_ptr<SharedMemoryTransport> output_shm_manager) {
-  CHECK(!polling_thread_) << "SHM polling thread has already been created.";
+  const bool is_dit = options_.backend() == "dit";
   input_shm_manager_ = std::move(input_shm_manager);
-  if (options_.backend() == "llm") {
-    polling_thread_ = std::make_unique<std::thread>(
-        &WorkerService::poll_llm_shm, this, std::move(output_shm_manager));
-  } else if (options_.backend() == "vlm") {
-    polling_thread_ = std::make_unique<std::thread>(
-        &WorkerService::poll_vlm_shm, this, std::move(output_shm_manager));
-  } else {
-    CHECK_EQ(options_.backend(), "dit") << "Unsupported worker backend";
-    polling_thread_ = std::make_unique<std::thread>(
-        &WorkerService::poll_dit_shm, this, std::move(output_shm_manager));
-  }
+  polling_thread_ = std::thread(
+      is_dit ? &WorkerService::poll_dit_shm : &WorkerService::poll_shm,
+      this,
+      std::move(output_shm_manager));
 }
 
 void WorkerService::Hello(::google::protobuf::RpcController* controller,
@@ -386,44 +320,32 @@ void WorkerService::Hello(::google::protobuf::RpcController* controller,
                           proto::Status* response,
                           ::google::protobuf::Closure* done) {
   brpc::ClosureGuard done_guard(done);
-  auto ctrl = reinterpret_cast<brpc::Controller*>(controller);
   if (!initialized_) {
-    ctrl->SetFailed("Server is not initialized");
+    controller->SetFailed(/*reason=*/"Server is not initialized");
   } else {
     response->set_cache_allocation_version(KVCacheAllocationCodec::kVersion);
     response->set_supports_draft_cache_allocation(true);
     response->set_ok(true);
   }
-  return;
 }
 
 void WorkerService::InitModel(::google::protobuf::RpcController* controller,
                               const proto::InitModelRequest* request,
                               proto::Status* response,
                               ::google::protobuf::Closure* done) {
-  threadpool_->schedule([this, controller, request, response, done]() mutable {
+  threadpool_->schedule([this, request, response, done]() {
     brpc::ClosureGuard done_guard(done);
-    auto model_weights_path = request->model_weights_path();
-    auto random_seed = request->random_seed();
-    auto init_future =
-        worker_->init_model_async(model_weights_path,
-                                  random_seed,
+    auto future =
+        worker_->init_model_async(request->model_weights_path(),
+                                  request->random_seed(),
                                   MasterStatus(request->master_status()));
-    bool status = std::move(init_future).get();
-    if (!status) {
-      response->set_ok(false);
-      return;
-    }
-
-    response->set_ok(true);
+    response->set_ok(std::move(future).get());
   });
-  return;
 }
 
-void WorkerService::collect_llm_output(
+std::vector<SpeculativeTokenStats> WorkerService::collect_output(
     const ForwardOutput& output,
-    ForwardOutput& cpu_output,
-    std::vector<SpeculativeTokenStats>& stats) {
+    ForwardOutput& cpu_output) {
   cpu_output.prepared_token = output.prepared_token;
   cpu_output.json_object_errors = output.json_object_errors;
   const auto& sample = output.sample_output;
@@ -436,16 +358,14 @@ void WorkerService::collect_llm_output(
                 torch::dtype(torch::kFloat32).device(torch::kCPU),
                 /*non_blocking=*/true);
     auto& mm_embeddings = cpu_output.sample_output.mm_embeddings;
-    mm_embeddings.clear();
     mm_embeddings.reserve(sample.mm_embeddings.size());
     for (const auto& sequence : sample.mm_embeddings) {
-      std::vector<torch::Tensor> cpu_sequence;
+      auto& cpu_sequence = mm_embeddings.emplace_back();
       cpu_sequence.reserve(sequence.size());
       for (const torch::Tensor& embedding : sequence) {
         cpu_sequence.emplace_back(
             safe_to(embedding, torch::kCPU, /*non_blocking=*/true));
       }
-      mm_embeddings.emplace_back(std::move(cpu_sequence));
     }
     cpu_output.sample_output.next_tokens =
         safe_to(output.next_tokens_host.defined() ? output.next_tokens_host
@@ -462,63 +382,58 @@ void WorkerService::collect_llm_output(
           safe_to(sample.top_logprobs, torch::kCPU, /*non_blocking=*/true);
     }
   };
-  const bool use_default_stream = !options_.enable_schedule_overlap();
+  const bool use_default_stream =
+      !options_.enable_schedule_overlap() && options_.backend() == "llm";
   if (use_default_stream) {
     copy_output_to_host();
     device_.synchronize_default_stream();
   } else {
     c10::StreamGuard stream_guard = stream_->set_stream_guard();
-    if (output.ready_event != nullptr) {
-      CHECK(stream_->wait_event(output.ready_event))
-          << "wait LLM output ready event failed";
-    }
+    CHECK(stream_->wait_event(output.ready_event))
+        << "wait " << options_.backend() << " output ready event failed";
     copy_output_to_host();
     stream_->synchronize();
   }
-  stats =
-      record_speculative_metrics(output, cpu_output.sample_output.next_tokens);
+  if (output.is_graph_warmup || !output.verify_json_object_mask_) {
+    return {};
+  }
+  return record_spec_metrics(cpu_output.sample_output.next_tokens,
+                             *output.verify_json_object_mask_);
 }
 
-void WorkerService::step_llm_model(
-    ForwardInput& input,
-    ForwardOutput& cpu_output,
-    std::vector<SpeculativeTokenStats>& speculative_token_stats) {
-  speculative_token_stats.clear();
-  const bool worker_rebuilds_host_views =
-      input.runtime.input_host_buffer_has_layout &&
-      input.runtime.input_host_buffer.defined() &&
-      input.runtime.input_host_buffer.device().is_cpu() &&
-      input.runtime.input_host_buffer.is_contiguous() &&
-      input.runtime.input_host_buffer.numel() > 0 &&
-      !input.runtime.device_tensors_ready;
-  if (options_.enable_schedule_overlap() && !worker_rebuilds_host_views) {
-    // Packed preparation rebuilds views from its retained owner. Device-ready
-    // inputs reuse their existing views, which can still borrow shared memory.
-    stabilize_host_views(input);
-  }
+std::vector<SpeculativeTokenStats> WorkerService::step_model(
+    const ForwardInput& input,
+    ForwardOutput& cpu_output) {
   auto future = worker_->step_async(input);
   if (!options_.enable_schedule_overlap()) {
     auto output = std::move(future).get();
-    if (!output.has_value()) {
-      return;
-    }
-    collect_llm_output(*output, cpu_output, speculative_token_stats);
-    return;
+    return output ? collect_output(*output, cpu_output)
+                  : std::vector<SpeculativeTokenStats>{};
   }
   const auto int_options = torch::TensorOptions().device(torch::kCPU);
   if (worker_->is_driver()) {
-    const int32_t sequence_count = get_decode_sequence_count(input);
+    int32_t sequence_count;
+    if (input.input_host_sample_count != kUnknownPackedSampleCount) {
+      sequence_count = input.input_host_sample_count;
+    } else {
+      ForwardInput unpacked;
+      sequence_count = detail::unpack_from_input_host_buffer(input, unpacked)
+                           ? unpacked.input_host_sample_count
+                           : 0;
+    }
     cpu_output.sample_output.next_tokens = torch::arange(
         -1, -(sequence_count + 1), -1, int_options.dtype(torch::kInt32));
     std::move(future).deferValue([](auto&&) {});
   }
   cpu_output.expert_load_data =
       torch::zeros({1, 1}, int_options.dtype(torch::kInt64));
+  return {};
 }
 
-void WorkerService::poll_llm_shm(
+void WorkerService::poll_shm(
     std::unique_ptr<SharedMemoryTransport> output_shm_manager) {
   device_.set_device();
+  const bool is_multimodal = options_.backend() == "vlm";
   // Graph updates must stay on the ordered worker stream.
   const InputDeviceMaterializationPolicy policy =
       options_.enable_schedule_overlap() && options_.enable_graph()
@@ -526,19 +441,112 @@ void WorkerService::poll_llm_shm(
           : InputDeviceMaterializationPolicy::MATERIALIZE_ON_READ;
   while (true) {
     ForwardInput input;
-    if (!input_shm_manager_->input_read(input, device_, policy) ||
-        input.uses_vlm_transport()) {
+    if (!input_shm_manager_->read_token_input(input, device_, policy) ||
+        input.uses_vlm_transport() != is_multimodal) {
       break;
     }
     Timer timer;
     ForwardOutput cpu_output;
-    std::vector<SpeculativeTokenStats> speculative_token_stats;
-    step_llm_model(input, cpu_output, speculative_token_stats);
-    const bool write_ok = output_shm_manager->llm_output_write(
-        cpu_output, speculative_token_stats);
-    CHECK(write_ok) << "llm worker output shared memory write failed";
+    const auto speculative_token_stats = step_model(input, cpu_output);
+    CHECK(output_shm_manager->output_write(cpu_output, speculative_token_stats))
+        << options_.backend() << " worker output shared memory write failed";
     COUNTER_ADD(worker_service_latency_seconds, timer.elapsed_seconds());
   }
+}
+
+template <typename Request, typename Response>
+void WorkerService::handle_model_rpc(
+    google::protobuf::RpcController* controller,
+    const Request* request,
+    Response* response,
+    google::protobuf::Closure* done) {
+  constexpr bool dit = std::is_same_v<Response, proto::DITForwardResponse>;
+  constexpr bool vlm = std::is_same_v<Response, proto::VLMForwardResponse>;
+  constexpr bool last_step = std::is_same_v<Request, proto::Empty>;
+  brpc::ClosureGuard guard(done);
+  if (!initialized_) {
+    controller->SetFailed(/*reason=*/"Worker is not initialized");
+    return;
+  }
+  constexpr auto backend = dit ? "dit" : vlm ? "vlm" : "llm";
+  const bool matching_backend = options_.backend() == backend;
+  if constexpr (last_step) {
+    if (!matching_backend || !options_.enable_schedule_overlap()) {
+      controller->SetFailed(
+          /*reason=*/
+          "Worker last-step results require the matching overlap backend");
+      return;
+    }
+  } else {
+    if (!matching_backend) {
+      controller->SetFailed(
+          dit ? "DIT RPC does not match the configured backend"
+              : "Token RPC does not match the configured backend");
+      return;
+    }
+    if (!request->has_packed_input()) {
+      controller->SetFailed(dit ? "DIT requires a packed input payload"
+                                : "Token RPC requires a packed input payload");
+      return;
+    }
+  }
+  threadpool_->schedule(
+      [this, controller, request, response, done = guard.release()] {
+        brpc::ClosureGuard done_guard(done);
+        Timer timer;
+        ForwardOutput cpu_output;
+        if constexpr (dit) {
+          DiTForwardInput input;
+          if (!input.from_packed_proto(request->packed_input())) {
+            controller->SetFailed(
+                /*reason=*/"Invalid DIT input domain, schema, or layout");
+            return;
+          }
+          step_dit_model(input, cpu_output);
+          if (!encode_dit_output(cpu_output, response)) {
+            controller->SetFailed(
+                /*reason=*/"Failed to serialize DIT model output");
+            return;
+          }
+        } else {
+          auto& rpc = *static_cast<brpc::Controller*>(controller);
+          std::vector<SpeculativeTokenStats> stats;
+          if constexpr (last_step) {
+            stats = collect_output(worker_->get_last_step_result(), cpu_output);
+          } else {
+            ForwardInput input;
+            const auto& attachment = rpc.request_attachment();
+            const auto& packed = request->packed_input();
+            const bool decoded =
+                attachment.empty()
+                    ? input.from_packed_proto(packed)
+                    : input.from_packed_attachment(packed, attachment);
+            if (!decoded || input.uses_vlm_transport() != vlm) {
+              controller->SetFailed(
+                  /*reason=*/"Invalid token input domain, schema, or layout");
+              return;
+            }
+            stats = step_model(input, cpu_output);
+          }
+          auto* attachment = &rpc.response_attachment();
+          bool encoded;
+          if constexpr (vlm) {
+            encoded =
+                encode_vlm_output(cpu_output, stats, response, attachment);
+          } else {
+            encoded =
+                encode_llm_output(cpu_output, stats, response, attachment);
+          }
+          if (!encoded) {
+            controller->SetFailed(
+                /*reason=*/"Failed to serialize worker token output");
+            return;
+          }
+        }
+        if constexpr (!last_step) {
+          COUNTER_ADD(worker_service_latency_seconds, timer.elapsed_seconds());
+        }
+      });
 }
 
 void WorkerService::ExecuteLLMModel(
@@ -546,191 +554,15 @@ void WorkerService::ExecuteLLMModel(
     const proto::LLMForwardRequest* request,
     proto::LLMForwardResponse* response,
     ::google::protobuf::Closure* done) {
-  threadpool_->schedule([this, controller, request, response, done]() mutable {
-    brpc::ClosureGuard done_guard(done);
-    if (!initialized_) {
-      controller->SetFailed("Worker is not initialized");
-      return;
-    }
-    if (options_.backend() != "llm") {
-      controller->SetFailed("LLM RPC does not match the configured backend");
-      return;
-    }
-    Timer timer;
-    if (!request->has_packed_input()) {
-      controller->SetFailed("LLM requires a packed input payload");
-      return;
-    }
-    ForwardInput input;
-    // The native reader checks schema, layout, and domain before preparation.
-    const auto& attachment =
-        static_cast<brpc::Controller*>(controller)->request_attachment();
-    const bool decoded =
-        attachment.empty()
-            ? input.from_packed_proto(request->packed_input())
-            : input.from_packed_attachment(request->packed_input(), attachment);
-    if (!decoded || input.uses_vlm_transport()) {
-      controller->SetFailed("Invalid LLM input domain, schema, or layout");
-      return;
-    }
-    ForwardOutput cpu_output;
-    std::vector<SpeculativeTokenStats> speculative_token_stats;
-    step_llm_model(input, cpu_output, speculative_token_stats);
-    if (!encode_llm_output(cpu_output,
-                           speculative_token_stats,
-                           response,
-                           &static_cast<brpc::Controller*>(controller)
-                                ->response_attachment())) {
-      controller->SetFailed("Failed to serialize LLM model output");
-      return;
-    }
-    COUNTER_ADD(worker_service_latency_seconds, timer.elapsed_seconds());
-  });
+  handle_model_rpc(controller, request, response, done);
 }
 
 void WorkerService::GetLastLLMStepResult(
     ::google::protobuf::RpcController* controller,
-    const proto::Empty* /*request*/,
+    const proto::Empty* request,
     proto::LLMForwardResponse* response,
     ::google::protobuf::Closure* done) {
-  threadpool_->schedule([this, controller, response, done]() mutable {
-    brpc::ClosureGuard done_guard(done);
-    if (!initialized_) {
-      controller->SetFailed("Worker is not initialized");
-      return;
-    }
-    if (options_.backend() != "llm" || !options_.enable_schedule_overlap()) {
-      controller->SetFailed(
-          "LLM last-step results require the matching overlap backend");
-      return;
-    }
-    auto output = std::move(worker_->get_last_step_result_async()).get();
-    ForwardOutput cpu_output;
-    std::vector<SpeculativeTokenStats> speculative_token_stats;
-    if (output.has_value()) {
-      collect_llm_output(*output, cpu_output, speculative_token_stats);
-    }
-    // Embedding-only results are valid completed outputs.
-    if (!encode_llm_output(cpu_output,
-                           speculative_token_stats,
-                           response,
-                           &static_cast<brpc::Controller*>(controller)
-                                ->response_attachment())) {
-      controller->SetFailed("Failed to serialize LLM last-step output");
-    }
-  });
-}
-
-void WorkerService::collect_vlm_output(
-    const ForwardOutput& output,
-    ForwardOutput& cpu_output,
-    std::vector<SpeculativeTokenStats>& stats) {
-  cpu_output.prepared_token = output.prepared_token;
-  cpu_output.json_object_errors = output.json_object_errors;
-  const auto& sample = output.sample_output;
-  auto copy_output_to_host = [&]() {
-    // Every D2H, including expert data, runs under the selected output stream.
-    cpu_output.expert_load_data =
-        safe_to(output.expert_load_data, torch::kCPU, /*non_blocking=*/true);
-    cpu_output.sample_output.embeddings =
-        safe_to(sample.embeddings,
-                torch::dtype(torch::kFloat32).device(torch::kCPU),
-                /*non_blocking=*/true);
-    auto& mm_embeddings = cpu_output.sample_output.mm_embeddings;
-    mm_embeddings.clear();
-    mm_embeddings.reserve(sample.mm_embeddings.size());
-    for (const auto& sequence : sample.mm_embeddings) {
-      std::vector<torch::Tensor> cpu_sequence;
-      cpu_sequence.reserve(sequence.size());
-      for (const torch::Tensor& embedding : sequence) {
-        cpu_sequence.emplace_back(
-            safe_to(embedding, torch::kCPU, /*non_blocking=*/true));
-      }
-      mm_embeddings.emplace_back(std::move(cpu_sequence));
-    }
-    cpu_output.sample_output.next_tokens =
-        safe_to(output.next_tokens_host.defined() ? output.next_tokens_host
-                                                  : sample.next_tokens,
-                torch::kCPU,
-                /*non_blocking=*/true);
-    if (cpu_output.sample_output.next_tokens.defined()) {
-      cpu_output.sample_output.logprobs =
-          safe_to(sample.logprobs, torch::kCPU, /*non_blocking=*/true);
-
-      cpu_output.sample_output.top_tokens =
-          safe_to(sample.top_tokens, torch::kCPU, /*non_blocking=*/true);
-      cpu_output.sample_output.top_logprobs =
-          safe_to(sample.top_logprobs, torch::kCPU, /*non_blocking=*/true);
-    }
-  };
-  c10::StreamGuard stream_guard = stream_->set_stream_guard();
-  if (output.ready_event != nullptr) {
-    CHECK(stream_->wait_event(output.ready_event))
-        << "wait VLM output ready event failed";
-  }
-  copy_output_to_host();
-  stream_->synchronize();
-  stats =
-      record_speculative_metrics(output, cpu_output.sample_output.next_tokens);
-}
-
-void WorkerService::step_vlm_model(
-    ForwardInput& input,
-    ForwardOutput& cpu_output,
-    std::vector<SpeculativeTokenStats>& speculative_token_stats) {
-  speculative_token_stats.clear();
-  const bool worker_rebuilds_host_views =
-      input.runtime.input_host_buffer_has_layout &&
-      input.runtime.input_host_buffer.defined() &&
-      input.runtime.input_host_buffer.device().is_cpu() &&
-      input.runtime.input_host_buffer.is_contiguous() &&
-      input.runtime.input_host_buffer.numel() > 0 &&
-      !input.runtime.device_tensors_ready;
-  if (options_.enable_schedule_overlap() && !worker_rebuilds_host_views) {
-    // Device-ready inputs can still borrow host views from shared memory.
-    stabilize_host_views(input);
-  }
-  auto future = worker_->step_async(input);
-  if (!options_.enable_schedule_overlap()) {
-    auto output = std::move(future).get();
-    if (output.has_value()) {
-      collect_vlm_output(*output, cpu_output, speculative_token_stats);
-    }
-    return;
-  }
-  const auto int_options = torch::TensorOptions().device(torch::kCPU);
-  if (worker_->is_driver()) {
-    const int32_t sequence_count = get_decode_sequence_count(input);
-    cpu_output.sample_output.next_tokens = torch::arange(
-        -1, -(sequence_count + 1), -1, int_options.dtype(torch::kInt32));
-    std::move(future).deferValue([](auto&&) {});
-  }
-  cpu_output.expert_load_data =
-      torch::zeros({1, 1}, int_options.dtype(torch::kInt64));
-}
-
-void WorkerService::poll_vlm_shm(
-    std::unique_ptr<SharedMemoryTransport> output_shm_manager) {
-  device_.set_device();
-  const InputDeviceMaterializationPolicy policy =
-      options_.enable_schedule_overlap() && options_.enable_graph()
-          ? InputDeviceMaterializationPolicy::DEFER_TO_WORKER_PREPARE
-          : InputDeviceMaterializationPolicy::MATERIALIZE_ON_READ;
-  while (true) {
-    ForwardInput input(/*is_multimodal=*/true);
-    if (!input_shm_manager_->input_read(input, device_, policy) ||
-        !input.uses_vlm_transport()) {
-      break;
-    }
-    Timer timer;
-    ForwardOutput cpu_output;
-    std::vector<SpeculativeTokenStats> speculative_token_stats;
-    step_vlm_model(input, cpu_output, speculative_token_stats);
-    const bool write_ok = output_shm_manager->vlm_output_write(
-        cpu_output, speculative_token_stats);
-    CHECK(write_ok) << "vlm worker output shared memory write failed";
-    COUNTER_ADD(worker_service_latency_seconds, timer.elapsed_seconds());
-  }
+  handle_model_rpc(controller, request, response, done);
 }
 
 void WorkerService::ExecuteVLMModel(
@@ -738,79 +570,15 @@ void WorkerService::ExecuteVLMModel(
     const proto::VLMForwardRequest* request,
     proto::VLMForwardResponse* response,
     ::google::protobuf::Closure* done) {
-  threadpool_->schedule([this, controller, request, response, done]() mutable {
-    brpc::ClosureGuard done_guard(done);
-    if (!initialized_) {
-      controller->SetFailed("Worker is not initialized");
-      return;
-    }
-    if (options_.backend() != "vlm") {
-      controller->SetFailed("VLM RPC does not match the configured backend");
-      return;
-    }
-    Timer timer;
-    if (!request->has_packed_input()) {
-      controller->SetFailed("VLM requires a packed input payload");
-      return;
-    }
-    ForwardInput input(/*is_multimodal=*/true);
-    // The native reader checks schema, layout, and domain before preparation.
-    const auto& attachment =
-        static_cast<brpc::Controller*>(controller)->request_attachment();
-    const bool decoded =
-        attachment.empty()
-            ? input.from_packed_proto(request->packed_input())
-            : input.from_packed_attachment(request->packed_input(), attachment);
-    if (!decoded || !input.uses_vlm_transport()) {
-      controller->SetFailed("Invalid VLM input domain, schema, or layout");
-      return;
-    }
-    ForwardOutput cpu_output;
-    std::vector<SpeculativeTokenStats> speculative_token_stats;
-    step_vlm_model(input, cpu_output, speculative_token_stats);
-    if (!encode_vlm_output(cpu_output,
-                           speculative_token_stats,
-                           response,
-                           &static_cast<brpc::Controller*>(controller)
-                                ->response_attachment())) {
-      controller->SetFailed("Failed to serialize VLM model output");
-      return;
-    }
-    COUNTER_ADD(worker_service_latency_seconds, timer.elapsed_seconds());
-  });
+  handle_model_rpc(controller, request, response, done);
 }
 
 void WorkerService::GetLastVLMStepResult(
     ::google::protobuf::RpcController* controller,
-    const proto::Empty* /*request*/,
+    const proto::Empty* request,
     proto::VLMForwardResponse* response,
     ::google::protobuf::Closure* done) {
-  threadpool_->schedule([this, controller, response, done]() mutable {
-    brpc::ClosureGuard done_guard(done);
-    if (!initialized_) {
-      controller->SetFailed("Worker is not initialized");
-      return;
-    }
-    if (options_.backend() != "vlm" || !options_.enable_schedule_overlap()) {
-      controller->SetFailed(
-          "VLM last-step results require the matching overlap backend");
-      return;
-    }
-    auto output = std::move(worker_->get_last_step_result_async()).get();
-    ForwardOutput cpu_output;
-    std::vector<SpeculativeTokenStats> speculative_token_stats;
-    if (output.has_value()) {
-      collect_vlm_output(*output, cpu_output, speculative_token_stats);
-    }
-    // Embedding-only results are valid completed outputs.
-    if (!encode_vlm_output(cpu_output,
-                           speculative_token_stats,
-                           response,
-                           &static_cast<brpc::Controller*>(controller)
-                                ->response_attachment())) {
-      controller->SetFailed("Failed to serialize VLM last-step output");
-    }
-  });
+  handle_model_rpc(controller, request, response, done);
 }
 
 void WorkerService::step_dit_model(const DiTForwardInput& input,
@@ -821,10 +589,8 @@ void WorkerService::step_dit_model(const DiTForwardInput& input,
   }
   const auto& output = result->dit_forward_output;
   c10::StreamGuard stream_guard = stream_->set_stream_guard();
-  if (result->ready_event != nullptr) {
-    CHECK(stream_->wait_event(result->ready_event))
-        << "wait DiT output ready event failed";
-  }
+  CHECK(stream_->wait_event(result->ready_event))
+      << "wait DiT output ready event failed";
   auto& tensors = cpu_output.dit_forward_output.tensors;
   tensors.reserve(output.tensors.size());
   for (const torch::Tensor& tensor : output.tensors) {
@@ -863,35 +629,7 @@ void WorkerService::ExecuteDITModel(
     const proto::DITForwardRequest* request,
     proto::DITForwardResponse* response,
     ::google::protobuf::Closure* done) {
-  threadpool_->schedule([this, controller, request, response, done]() mutable {
-    brpc::ClosureGuard done_guard(done);
-    if (!initialized_) {
-      controller->SetFailed("Worker is not initialized");
-      return;
-    }
-    if (options_.backend() != "dit") {
-      controller->SetFailed("DIT RPC does not match the configured backend");
-      return;
-    }
-    Timer timer;
-    if (!request->has_packed_input()) {
-      controller->SetFailed("DIT requires a packed input payload");
-      return;
-    }
-    DiTForwardInput input;
-    // The native reader checks schema, layout, and domain before preparation.
-    if (!input.from_packed_proto(request->packed_input())) {
-      controller->SetFailed("Invalid DIT input domain, schema, or layout");
-      return;
-    }
-    ForwardOutput cpu_output;
-    step_dit_model(input, cpu_output);
-    if (!encode_dit_output(cpu_output, response)) {
-      controller->SetFailed("Failed to serialize DIT model output");
-      return;
-    }
-    COUNTER_ADD(worker_service_latency_seconds, timer.elapsed_seconds());
-  });
+  handle_model_rpc(controller, request, response, done);
 }
 
 void WorkerService::ProcessGroupTest(
@@ -899,13 +637,12 @@ void WorkerService::ProcessGroupTest(
     const proto::Empty* request,
     proto::Status* response,
     ::google::protobuf::Closure* done) {
-  threadpool_->schedule([this, controller, request, response, done]() mutable {
+  threadpool_->schedule([this, response, done]() {
     brpc::ClosureGuard done_guard(done);
     auto future = worker_->process_group_test_async();
     std::move(future).get();
     response->set_ok(true);
   });
-  return;
 }
 
 void WorkerService::ProfileDeviceMemory(
@@ -913,14 +650,13 @@ void WorkerService::ProfileDeviceMemory(
     const proto::Empty* request,
     proto::DeviceMemory* response,
     ::google::protobuf::Closure* done) {
-  threadpool_->schedule([this, controller, request, response, done]() mutable {
+  threadpool_->schedule([this, response, done]() {
     brpc::ClosureGuard done_guard(done);
     auto future = worker_->estimate_kv_cache_capacity_async();
     std::tuple<int64_t, int64_t> result = std::move(future).get();
     response->set_available_memory(std::get<0>(result));
     response->set_total_memory(std::get<1>(result));
   });
-  return;
 }
 
 void WorkerService::AllocateKVCache(
@@ -1036,7 +772,7 @@ void WorkerService::GetCacheInfo(::google::protobuf::RpcController* controller,
                                  const proto::Empty* req,
                                  proto::CacheInfo* resp,
                                  ::google::protobuf::Closure* done) {
-  threadpool_->schedule([this, controller, req, resp, done]() mutable {
+  threadpool_->schedule([this, resp, done]() {
     brpc::ClosureGuard done_guard(done);
     uint64_t cluster_id;
     std::string addr;
@@ -1046,14 +782,13 @@ void WorkerService::GetCacheInfo(::google::protobuf::RpcController* controller,
     resp->set_addr(addr);
     resp->set_listen_port(listen_port);
   });
-  return;
 }
 
 void WorkerService::PullKVCache(::google::protobuf::RpcController* controller,
                                 const proto::PullKVCacheRequest* req,
                                 proto::Status* resp,
                                 ::google::protobuf::Closure* done) {
-  threadpool_->schedule([this, controller, req, resp, done]() mutable {
+  threadpool_->schedule([this, req, resp, done]() {
     brpc::ClosureGuard done_guard(done);
     std::vector<KVTransferMapping> mappings;
     mappings.reserve(req->mappings_size());
@@ -1068,10 +803,8 @@ void WorkerService::PullKVCache(::google::protobuf::RpcController* controller,
     }
     auto future =
         worker_->pull_kv_blocks_async(req->cluster_id(), req->addr(), mappings);
-    bool status = std::move(future).get();
-    resp->set_ok(status);
+    resp->set_ok(std::move(future).get());
   });
-  return;
 }
 
 void WorkerService::TransferBlocks(
@@ -1133,14 +866,14 @@ void WorkerService::PrefetchFromStorage(
   brpc::Controller* cntl = static_cast<brpc::Controller*>(controller);
 
   StoragePrefetchRequest request;
-  if (!request.from_proto(*req) || req->batch_size() == 0) {
+  if (!initialized_ || req->batch_size() == 0 || !request.from_proto(*req)) {
     resp->set_ok(false);
     LOG(ERROR) << "Invalid Store prefetch request.";
     return;
   }
 
   auto session = std::make_shared<WorkerPrefetchSession>(
-      worker_.get(), &store_threadpool_, std::move(request), req->batch_size());
+      *worker_, store_threadpool_, std::move(request), req->batch_size());
 
   brpc::StreamId stream_id;
   brpc::StreamOptions stream_options;
@@ -1161,90 +894,83 @@ void WorkerService::PrefetchFromStorage(
   session->start(stream_id);
 }
 
+template <typename Operation>
+void WorkerService::schedule_status(proto::Status* resp,
+                                    google::protobuf::Closure* done,
+                                    Operation operation) {
+  threadpool_->schedule([resp, done, operation = std::move(operation)]() {
+    brpc::ClosureGuard done_guard(done);
+    resp->set_ok(operation());
+  });
+}
+
+void WorkerService::handle_cluster_link(const proto::ClusterInfo* req,
+                                        proto::Status* resp,
+                                        google::protobuf::Closure* done,
+                                        bool link) {
+  schedule_status(resp, done, [this, req, link]() {
+    const std::vector<uint64_t> cluster_ids(req->cluster_ids().begin(),
+                                            req->cluster_ids().end());
+    const std::vector<std::string> addrs(req->addrs().begin(),
+                                         req->addrs().end());
+    const std::vector<uint16_t> ports(req->ports().begin(), req->ports().end());
+    return link ? worker_->link_cluster(cluster_ids, addrs, ports)
+                : worker_->unlink_cluster(cluster_ids, addrs, ports);
+  });
+}
+
 void WorkerService::LinkCluster(::google::protobuf::RpcController* controller,
                                 const proto::ClusterInfo* req,
                                 proto::Status* resp,
                                 ::google::protobuf::Closure* done) {
-  threadpool_->schedule([this, controller, req, resp, done]() mutable {
-    brpc::ClosureGuard done_guard(done);
-    std::vector<uint64_t> cluster_ids(req->cluster_ids().begin(),
-                                      req->cluster_ids().end());
-    std::vector<std::string> addrs(req->addrs().begin(), req->addrs().end());
-    std::vector<uint16_t> ports(req->ports().begin(), req->ports().end());
-
-    bool status = worker_->link_cluster(cluster_ids, addrs, ports);
-    resp->set_ok(status);
-  });
-  return;
+  handle_cluster_link(req, resp, done, /*link=*/true);
 }
 
 void WorkerService::UnlinkCluster(::google::protobuf::RpcController* controller,
                                   const proto::ClusterInfo* req,
                                   proto::Status* resp,
                                   ::google::protobuf::Closure* done) {
-  threadpool_->schedule([this, controller, req, resp, done]() mutable {
-    brpc::ClosureGuard done_guard(done);
-    std::vector<uint64_t> cluster_ids(req->cluster_ids().begin(),
-                                      req->cluster_ids().end());
-    std::vector<std::string> addrs(req->addrs().begin(), req->addrs().end());
-    std::vector<uint16_t> ports(req->ports().begin(), req->ports().end());
-
-    bool status = worker_->unlink_cluster(cluster_ids, addrs, ports);
-    resp->set_ok(status);
-  });
-  return;
+  handle_cluster_link(req, resp, done, /*link=*/false);
 }
 
 void WorkerService::LinkP2P(::google::protobuf::RpcController* controller,
                             const proto::P2PLinkWorkerRequest* req,
                             proto::Status* resp,
                             ::google::protobuf::Closure* done) {
-  threadpool_->schedule([this, controller, req, resp, done]() mutable {
-    brpc::ClosureGuard done_guard(done);
-    bool status = worker_->link_p2p(req->remote_addr());
-    resp->set_ok(status);
+  schedule_status(resp, done, [this, req]() {
+    return worker_->link_p2p(req->remote_addr());
   });
-  return;
 }
 
 void WorkerService::UnlinkP2P(::google::protobuf::RpcController* controller,
                               const proto::P2PLinkWorkerRequest* req,
                               proto::Status* resp,
                               ::google::protobuf::Closure* done) {
-  threadpool_->schedule([this, controller, req, resp, done]() mutable {
-    brpc::ClosureGuard done_guard(done);
-    bool status = worker_->unlink_p2p(req->remote_addr());
-    resp->set_ok(status);
+  schedule_status(resp, done, [this, req]() {
+    return worker_->unlink_p2p(req->remote_addr());
   });
-  return;
 }
 
 void WorkerService::Sleep(::google::protobuf::RpcController* controller,
                           const proto::SleepRequest* req,
                           proto::Status* resp,
                           ::google::protobuf::Closure* done) {
-  threadpool_->schedule([this, controller, req, resp, done]() mutable {
-    brpc::ClosureGuard done_guard(done);
-    bool status = worker_->sleep(MasterStatus(req->master_status()),
-                                 req->transition_id());
-    resp->set_ok(status);
+  schedule_status(resp, done, [this, req]() {
+    return worker_->sleep(MasterStatus(req->master_status()),
+                          req->transition_id());
   });
-
-  return;
 }
 
 void WorkerService::Wakeup(::google::protobuf::RpcController* controller,
                            const proto::WakeupRequest* req,
                            proto::Status* resp,
                            ::google::protobuf::Closure* done) {
-  threadpool_->schedule([this, controller, req, resp, done]() mutable {
-    brpc::ClosureGuard done_guard(done);
+  schedule_status(resp, done, [this, req]() {
     WakeupOptions options;
     options.master_status = MasterStatus(req->master_status());
     options.transition_id = req->transition_id();
     options.remote_addrs.assign(req->remote_addrs().begin(),
                                 req->remote_addrs().end());
-    // Unmarshal weight segments
     for (const auto& seg_list : req->src_weight_segments()) {
       std::vector<WeightSegment> segments;
       segments.reserve(seg_list.segments_size());
@@ -1253,37 +979,22 @@ void WorkerService::Wakeup(::google::protobuf::RpcController* controller,
       }
       options.src_weight_segments.push_back(std::move(segments));
     }
-    bool status = worker_->wakeup(options);
-    resp->set_ok(status);
+    return worker_->wakeup(options);
   });
-
-  return;
 }
 
 void WorkerService::StartProfile(::google::protobuf::RpcController* controller,
                                  const proto::Empty* req,
                                  proto::Status* resp,
                                  ::google::protobuf::Closure* done) {
-  threadpool_->schedule([this, controller, req, resp, done]() mutable {
-    brpc::ClosureGuard done_guard(done);
-    bool status = worker_->start_profile();
-    resp->set_ok(status);
-  });
-
-  return;
+  schedule_status(resp, done, [this]() { return worker_->start_profile(); });
 }
 
 void WorkerService::StopProfile(::google::protobuf::RpcController* controller,
                                 const proto::Empty* req,
                                 proto::Status* resp,
                                 ::google::protobuf::Closure* done) {
-  threadpool_->schedule([this, controller, req, resp, done]() mutable {
-    brpc::ClosureGuard done_guard(done);
-    bool status = worker_->stop_profile();
-    resp->set_ok(status);
-  });
-
-  return;
+  schedule_status(resp, done, [this]() { return worker_->stop_profile(); });
 }
 
 }  // namespace xllm

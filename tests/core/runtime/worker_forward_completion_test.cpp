@@ -283,7 +283,7 @@ TEST(DFlashInputTest, DraftPositionsFollowTargetAxesRegardlessOfTransport) {
       .speculative_algorithm(/*value=*/"DFlash2")
       .num_speculative_tokens(/*value=*/7)
       .block_size(/*value=*/128);
-  DFlashInputTestWorker worker(parallel_args, device, options, WorkerType::VLM);
+  DFlashInputTestWorker worker(parallel_args, device, options);
 
   ForwardInput text(/*is_multimodal=*/true);
   text.token_ids = torch::tensor({11, 12}, torch::kInt32);
@@ -351,11 +351,7 @@ TEST(DFlashInputPaddingTest,
         .speculative_algorithm(algorithm)
         .num_speculative_tokens(7)
         .block_size(128);
-    DFlashInputTestWorker worker(
-        parallel_args,
-        device,
-        options,
-        is_multimodal ? WorkerType::VLM : WorkerType::LLM);
+    DFlashInputTestWorker worker(parallel_args, device, options);
     ModelArgs args;
     args.layer_types({"linear_attention", "full_attention"});
     worker.set_hybrid_target_context(

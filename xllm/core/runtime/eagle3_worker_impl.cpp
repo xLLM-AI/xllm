@@ -24,22 +24,16 @@ namespace xllm {
 
 Eagle3WorkerImpl::Eagle3WorkerImpl(const ParallelArgs& parallel_args,
                                    const torch::Device& device,
-                                   const runtime::Options& options,
-                                   WorkerType worker_type)
-    : MTPWorkerImpl(
-          parallel_args,
-          device,
-          options,
-          [&options] {
-            auto draft_opts = MTPWorkerImpl::draft_options(options);
-            draft_opts.enable_graph(/*enable_graph=*/false)
-                .enable_graph_mode_decode_no_padding(
-                    /*enable_graph_mode_decode_no_padding=*/false)
-                .enable_prefill_piecewise_graph(
-                    /*enable_prefill_piecewise_graph=*/false);
-            return draft_opts;
-          }(),
-          worker_type) {}
+                                   const runtime::Options& options)
+    : MTPWorkerImpl(parallel_args, device, options, [&options] {
+        auto draft_opts = MTPWorkerImpl::draft_options(options);
+        draft_opts.enable_graph(/*enable_graph=*/false)
+            .enable_graph_mode_decode_no_padding(
+                /*enable_graph_mode_decode_no_padding=*/false)
+            .enable_prefill_piecewise_graph(
+                /*enable_prefill_piecewise_graph=*/false);
+        return draft_opts;
+      }()) {}
 
 int64_t Eagle3WorkerImpl::get_embedding_placeholder_size() const {
   const auto& args = context_.get_model_args();

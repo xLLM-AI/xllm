@@ -20,103 +20,74 @@ limitations under the License.
 #include <glog/logging.h>
 #include <torch/torch.h>
 
-#include <chrono>
 #include <memory>
 #include <optional>
+#include <type_traits>
 #include <utility>
 
-#include "core/framework/config/service_config.h"
+#include "core/transport/rpc_channel.h"
 #include "runtime/forward_params.h"
 
 namespace xllm {
 
 RemoteWorker::RemoteWorker(int32_t global_rank,
                            const std::string& server_address,
-                           const torch::Device& d,
-                           std::unique_ptr<WorkerTransport> transport)
-    : global_rank_(global_rank), device_(d), transport_(std::move(transport)) {
-  CHECK(wait_for_server_ready(server_address))
-      << "Failed to wait for remote worker server ready: " << server_address
-      << ", global_rank: " << global_rank_;
-}
-
-bool RemoteWorker::wait_for_server_ready(const std::string& server_address) {
-  // Retry until server initialize ready
-  int try_count = 0;
-  const int sleep_time_second = 3;
-  while (try_count <
-         ::xllm::ServiceConfig::get_instance().max_reconnect_count()) {
-    if (transport_->hello()) {
-      LOG(INFO) << "RemoteWorker Hello connected, server_address: "
-                << server_address << ", global_rank_: " << global_rank_;
-      break;
-    } else {
-      std::this_thread::sleep_for(std::chrono::seconds(sleep_time_second));
-    }
-
-    try_count++;
-  }
-
-  if (try_count >=
-      ::xllm::ServiceConfig::get_instance().max_reconnect_count()) {
-    LOG(ERROR) << "RemoteWorker Hello method failed, global_rank_ is "
-               << global_rank_;
-    return false;
-  }
-
-  return true;
-}
+                           const runtime::Options& options)
+    : transport_(server_address, global_rank, options) {}
 
 void RemoteWorker::get_store_key_layout(proto::StoreKeyLayout* layout) {
-  transport_->get_store_key_layout(layout);
+  transport_.rpc().get_store_key_layout(layout);
 }
 
 void RemoteWorker::get_cache_info(uint64_t& cluster_id,
                                   std::string& addr,
                                   uint16_t& port) {
-  transport_->get_cache_info(cluster_id, addr, port);
+  transport_.rpc().get_cache_info(cluster_id, addr, port);
 }
 
 bool RemoteWorker::link_cluster(const std::vector<uint64_t>& cluster_ids,
                                 const std::vector<std::string>& addrs,
                                 const std::vector<uint16_t>& ports) {
-  return transport_->link_cluster(cluster_ids, addrs, ports);
+  return transport_.rpc().set_cluster_link(
+      cluster_ids, addrs, ports, /*link=*/true);
 }
 
 bool RemoteWorker::unlink_cluster(const std::vector<uint64_t>& cluster_ids,
                                   const std::vector<std::string>& addrs,
                                   const std::vector<uint16_t>& ports) {
-  return transport_->unlink_cluster(cluster_ids, addrs, ports);
+  return transport_.rpc().set_cluster_link(
+      cluster_ids, addrs, ports, /*link=*/false);
 }
 
 bool RemoteWorker::link_p2p(const std::string& remote_addr) {
-  return transport_->link_p2p(remote_addr);
+  return transport_.rpc().set_p2p_link(remote_addr, /*link=*/true);
 }
 
 bool RemoteWorker::unlink_p2p(const std::string& remote_addr) {
-  return transport_->unlink_p2p(remote_addr);
+  return transport_.rpc().set_p2p_link(remote_addr, /*link=*/false);
 }
 
 bool RemoteWorker::pull_kv_blocks(
     const uint64_t src_cluster_id,
     const std::string& src_addr,
     const std::vector<KVTransferMapping>& mappings) {
-  return transport_->pull_kv_blocks(src_cluster_id, src_addr, mappings);
+  return transport_.rpc().pull_kv_blocks(src_cluster_id, src_addr, mappings);
+}
+
+template <typename Operation>
+auto RemoteWorker::schedule_rpc(Operation operation) {
+  folly::Promise<std::invoke_result_t<Operation>> promise;
+  auto future = promise.getSemiFuture();
+  threadpool_.schedule(
+      [operation = std::move(operation),
+       promise = std::move(promise)]() mutable { promise.setWith(operation); });
+  return future;
 }
 
 folly::SemiFuture<std::tuple<int64_t, int64_t>>
 RemoteWorker::estimate_kv_cache_capacity_async() {
-  folly::Promise<std::tuple<int64_t, int64_t>> promise;
-  auto future = promise.getSemiFuture();
-  threadpool_.schedule([this, promise = std::move(promise)]() mutable {
-    int64_t available_memory = 0;
-    int64_t total_memory = 0;
-
-    transport_->estimate_kv_cache_capacity(available_memory, total_memory);
-    std::tuple<int64_t, int64_t> result(available_memory, total_memory);
-    promise.setValue(result);
-  });
-  return future;
+  return schedule_rpc(
+      [this] { return transport_.rpc().estimate_kv_cache_capacity(); });
 }
 
 folly::SemiFuture<std::optional<RawForwardOutput>>
@@ -129,11 +100,7 @@ RemoteWorker::step_remote_async(
                         input = input.clone(),
                         encoding = std::move(encoding),
                         promise = std::move(promise)]() mutable {
-    if (input.uses_vlm_transport()) {
-      transport_->execute_vlm_model_async(input, promise, encoding.get());
-    } else {
-      transport_->execute_llm_model_async(input, promise, encoding.get());
-    }
+    transport_.execute_model_async(input, promise, encoding.get());
   });
   return future;
 }
@@ -144,19 +111,16 @@ RemoteWorker::step_remote_async(const DiTForwardInput& input) {
   auto future = promise.getSemiFuture();
   threadpool_.schedule(
       [this, input = input, promise = std::move(promise)]() mutable {
-        transport_->execute_dit_model_async(input, promise);
+        transport_.execute_model_async(input, promise);
       });
   return future;
 }
 
 folly::SemiFuture<folly::Unit> RemoteWorker::process_group_test_async() {
-  folly::Promise<folly::Unit> promise;
-  auto future = promise.getSemiFuture();
-  threadpool_.schedule([this, promise = std::move(promise)]() mutable {
-    transport_->process_group_test();
-    promise.setValue();
+  return schedule_rpc([this] {
+    transport_.rpc().warmup_process_group();
+    return folly::unit;
   });
-  return future;
 }
 
 folly::SemiFuture<bool> RemoteWorker::init_model_async(
@@ -170,8 +134,7 @@ folly::SemiFuture<bool> RemoteWorker::init_model_async(
                         random_seed,
                         promise = std::move(promise),
                         master_status]() mutable {
-    // call InitModel with callback
-    transport_->init_model_async(
+    transport_.rpc().init_model_async(
         model_weights_path, random_seed, promise, master_status);
   });
   return future;
@@ -179,34 +142,18 @@ folly::SemiFuture<bool> RemoteWorker::init_model_async(
 
 folly::SemiFuture<bool> RemoteWorker::allocate_kv_cache_async(
     const KVCacheAllocation& allocation) {
-  folly::Promise<bool> promise;
-  auto future = promise.getSemiFuture();
-  threadpool_.schedule(
-      [this, allocation, promise = std::move(promise)]() mutable {
-        if (!transport_->allocate_kv_cache(allocation)) {
-          LOG(ERROR) << "allocate_kv_cache_async failed";
-          promise.setValue(false);
-        } else {
-          promise.setValue(true);
-        }
-      });
-  return future;
+  return schedule_rpc([this, allocation] {
+    return transport_.rpc().allocate_kv_cache(allocation,
+                                              /*with_transfer=*/false);
+  });
 }
 
 folly::SemiFuture<bool> RemoteWorker::allocate_kv_cache_with_transfer_async(
     const KVCacheAllocation& allocation) {
-  folly::Promise<bool> promise;
-  auto future = promise.getSemiFuture();
-  threadpool_.schedule(
-      [this, allocation, promise = std::move(promise)]() mutable {
-        if (!transport_->allocate_kv_cache_with_transfer(allocation)) {
-          LOG(ERROR) << "AllocateKVCacheWithTransfer failed";
-          promise.setValue(false);
-        } else {
-          promise.setValue(true);
-        }
-      });
-  return future;
+  return schedule_rpc([this, allocation] {
+    return transport_.rpc().allocate_kv_cache(allocation,
+                                              /*with_transfer=*/true);
+  });
 }
 
 folly::SemiFuture<uint32_t> RemoteWorker::transfer_kv_blocks(
@@ -218,11 +165,10 @@ folly::SemiFuture<uint32_t> RemoteWorker::transfer_kv_blocks(
               block_transfer_info.front().transfer_type == TransferType::H2G
           ? store_threadpool_
           : copy_threadpool_;
-  executor.schedule([this,
-                     block_transfer_info = block_transfer_info,
-                     promise = std::move(promise)]() mutable {
-    transport_->transfer_kv_blocks(block_transfer_info, promise);
-  });
+  executor.schedule(
+      [this, block_transfer_info, promise = std::move(promise)]() mutable {
+        transport_.rpc().transfer_kv_blocks(block_transfer_info, promise);
+      });
   return future;
 }
 
@@ -232,7 +178,7 @@ folly::SemiFuture<bool> RemoteWorker::wait_for_host_writeback(
   auto future = promise.getSemiFuture();
   copy_threadpool_.schedule(
       [this, batch_id, promise = std::move(promise)]() mutable {
-        promise.setValue(transport_->wait_for_kv_blocks_transfer(
+        promise.setValue(transport_.rpc().wait_for_kv_blocks_transfer(
             batch_id, /*writeback=*/true));
       });
   return future;
@@ -246,13 +192,13 @@ HostRestoreReceipt RemoteWorker::transfer_kv_blocks(
   folly::Promise<uint32_t> promise;
   auto future = promise.getSemiFuture();
   threadpool_.schedule([this,
-                        batch_id = batch_id,
-                        block_transfer_info = block_transfer_info,
+                        batch_id,
+                        block_transfer_info,
                         accepted = std::move(accepted),
                         promise = std::move(promise)]() mutable {
     // Registration must finish before this queue can submit the matching
     // forward. Device completion waits independently to preserve overlap.
-    transport_->transfer_kv_blocks(batch_id, block_transfer_info);
+    transport_.rpc().transfer_kv_blocks(batch_id, block_transfer_info);
     accepted.setValue(folly::unit);
     const uint32_t block_count =
         static_cast<uint32_t>(block_transfer_info.size());
@@ -260,7 +206,7 @@ HostRestoreReceipt RemoteWorker::transfer_kv_blocks(
                                batch_id,
                                block_count,
                                promise = std::move(promise)]() mutable {
-      CHECK(transport_->wait_for_kv_blocks_transfer(batch_id))
+      CHECK(transport_.rpc().wait_for_kv_blocks_transfer(batch_id))
           << "Host KV restore completion could not be confirmed for batch_id="
           << batch_id;
       promise.setValue(block_count);
@@ -275,97 +221,46 @@ void RemoteWorker::prefetch_from_storage(
     size_t worker_index) {
   store_threadpool_.schedule(
       [this, request, result = std::move(result), worker_index]() mutable {
-        transport_->prefetch_from_storage(
+        transport_.rpc().prefetch_from_storage(
             *request, std::move(result), worker_index);
       });
 }
 
-const torch::Device& RemoteWorker::device() const {
-  NOT_IMPLEMENTED();
-  return device_;
-}
-
 folly::SemiFuture<std::optional<RawForwardOutput>>
 RemoteWorker::get_last_llm_step_result_async() {
-  folly::Promise<std::optional<RawForwardOutput>> promise;
-  auto future = promise.getSemiFuture();
-  threadpool_.schedule([this, promise = std::move(promise)]() mutable {
-    transport_->get_last_llm_step_result_async(promise);
-  });
-  return future;
+  return schedule_rpc(
+      [this] { return transport_.rpc().get_last_llm_step_result(); });
 }
 
 folly::SemiFuture<std::optional<RawForwardOutput>>
 RemoteWorker::get_last_vlm_step_result_async() {
-  folly::Promise<std::optional<RawForwardOutput>> promise;
-  auto future = promise.getSemiFuture();
-  threadpool_.schedule([this, promise = std::move(promise)]() mutable {
-    transport_->get_last_vlm_step_result_async(promise);
-  });
-  return future;
+  return schedule_rpc(
+      [this] { return transport_.rpc().get_last_vlm_step_result(); });
 }
 
-bool RemoteWorker::check_health() { return transport_->check_health(); }
+bool RemoteWorker::check_health() { return transport_.rpc().check_health(); }
 
 folly::SemiFuture<bool> RemoteWorker::sleep_async(MasterStatus master_status,
                                                   uint64_t transition_id) {
-  folly::Promise<bool> promise;
-  auto future = promise.getSemiFuture();
-  threadpool_.schedule([this,
-                        promise = std::move(promise),
-                        master_status,
-                        transition_id]() mutable {
-    if (!transport_->sleep(master_status, transition_id)) {
-      LOG(ERROR) << "Sleep failed";
-      promise.setValue(false);
-    } else {
-      promise.setValue(true);
-    }
+  return schedule_rpc([this, master_status, transition_id] {
+    return transport_.rpc().sleep(master_status, transition_id);
   });
-  return future;
 }
 
 folly::SemiFuture<bool> RemoteWorker::wakeup_async(
     const WakeupOptions& options) {
-  folly::Promise<bool> promise;
-  auto future = promise.getSemiFuture();
-  threadpool_.schedule([this, options, promise = std::move(promise)]() mutable {
-    if (!transport_->wakeup(options)) {
-      LOG(ERROR) << "Wakeup failed";
-      promise.setValue(false);
-    } else {
-      promise.setValue(true);
-    }
-  });
-  return future;
+  return schedule_rpc(
+      [this, options] { return transport_.rpc().wakeup(options); });
 }
 
 folly::SemiFuture<bool> RemoteWorker::start_profile_async() {
-  folly::Promise<bool> promise;
-  auto future = promise.getSemiFuture();
-  threadpool_.schedule([this, promise = std::move(promise)]() mutable {
-    if (!transport_->start_profile()) {
-      LOG(ERROR) << "StartProfile failed";
-      promise.setValue(false);
-    } else {
-      promise.setValue(true);
-    }
-  });
-  return future;
+  return schedule_rpc(
+      [this] { return transport_.rpc().set_profile(/*is_start=*/true); });
 }
 
 folly::SemiFuture<bool> RemoteWorker::stop_profile_async() {
-  folly::Promise<bool> promise;
-  auto future = promise.getSemiFuture();
-  threadpool_.schedule([this, promise = std::move(promise)]() mutable {
-    if (!transport_->stop_profile()) {
-      LOG(ERROR) << "StopProfile failed";
-      promise.setValue(false);
-    } else {
-      promise.setValue(true);
-    }
-  });
-  return future;
+  return schedule_rpc(
+      [this] { return transport_.rpc().set_profile(/*is_start=*/false); });
 }
 
 }  // namespace xllm

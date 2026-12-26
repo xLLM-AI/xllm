@@ -21,6 +21,7 @@ limitations under the License.
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 #include "common/global_flags.h"
 #include "core/distributed_runtime/kv_cache_allocation_codec.h"
@@ -31,18 +32,49 @@ limitations under the License.
 
 namespace xllm {
 
-bool RpcChannel::init_brpc(const std::string& server_address) {
-  options_.connection_type = "pooled";
-  options_.timeout_ms = -1;
-  options_.connect_timeout_ms = -1;
-  options_.max_retry = 3;
+namespace {
+class InitModelClosure final : public google::protobuf::Closure {
+ public:
+  void Run() override;
 
-  if (channel_.Init(server_address.c_str(), "", &options_) != 0) {
+  proto::Status response_;
+  brpc::Controller controller_;
+  folly::Promise<bool> promise_;
+};
+
+class ExecuteDITModelClosure final : public google::protobuf::Closure {
+ public:
+  void Run() override;
+
+  proto::DITForwardResponse response_;
+  brpc::Controller controller_;
+  folly::Promise<std::optional<RawForwardOutput>> promise_;
+};
+
+class TransferBlocksClosure final : public google::protobuf::Closure {
+ public:
+  void Run() override;
+
+  proto::TransferStatus response_;
+  brpc::Controller controller_;
+  folly::Promise<uint32_t> promise_;
+};
+}  // namespace
+
+bool RpcChannel::init_brpc(const std::string& server_address) {
+  brpc::ChannelOptions options;
+  options.connection_type = "pooled";
+  options.timeout_ms = -1;
+  options.connect_timeout_ms = -1;
+  options.max_retry = 3;
+
+  if (channel_.Init(server_address.c_str(), /*load_balancer=*/"", &options) !=
+      0) {
     LOG(ERROR) << "Failed to initialize brpc Channel";
     return false;
   }
 
-  stub_.reset(new proto::DistributeWorker_Stub(&channel_));
+  stub_ = std::make_unique<proto::DistributeWorker_Stub>(&channel_);
   return true;
 }
 
@@ -53,7 +85,6 @@ bool RpcChannel::hello() {
   proto::Status resp;
   brpc::Controller cntl;
 
-  cntl.Reset();
   stub_->Hello(&cntl, &req, &resp, nullptr);
   if (cntl.Failed() || !resp.ok()) {
     LOG(ERROR) << "Hello request failed: " << cntl.ErrorText();
@@ -83,17 +114,8 @@ bool RpcChannel::check_health() {
   return resp.ok();
 }
 
-bool RpcChannel::allocate_kv_cache(const KVCacheAllocation& allocation) {
-  return send_kv_cache_request(allocation, /*with_transfer=*/false);
-}
-
-bool RpcChannel::allocate_kv_cache_with_transfer(
-    const KVCacheAllocation& allocation) {
-  return send_kv_cache_request(allocation, /*with_transfer=*/true);
-}
-
-bool RpcChannel::send_kv_cache_request(const KVCacheAllocation& allocation,
-                                       bool with_transfer) {
+bool RpcChannel::allocate_kv_cache(const KVCacheAllocation& allocation,
+                                   bool with_transfer) {
   if (allocation.layout &&
       cache_allocation_version_ != KVCacheAllocationCodec::kVersion) {
     LOG(ERROR) << "Worker does not support KV cache allocation v"
@@ -135,7 +157,7 @@ void RpcChannel::get_store_key_layout(proto::StoreKeyLayout* layout) {
   CHECK(!cntl.Failed()) << cntl.ErrorText();
 }
 
-bool RpcChannel::get_cache_info(uint64_t& cluster_id,
+void RpcChannel::get_cache_info(uint64_t& cluster_id,
                                 std::string& addr,
                                 uint16_t& port) {
   proto::Empty req;
@@ -145,96 +167,56 @@ bool RpcChannel::get_cache_info(uint64_t& cluster_id,
   stub_->GetCacheInfo(&cntl, &req, &resp, nullptr);
   if (cntl.Failed()) {
     LOG(ERROR) << "GetCacheInfo failed: " << cntl.ErrorText();
-    return false;
+    return;
   }
 
   cluster_id = resp.cluster_id();
   addr = resp.addr();
   port = static_cast<uint16_t>(resp.listen_port());
-  return true;
 }
 
-bool RpcChannel::link_cluster(const std::vector<uint64_t>& cluster_ids,
-                              const std::vector<std::string>& addrs,
-                              const std::vector<uint16_t>& ports) {
-  proto::ClusterInfo cluster_info;
-  cluster_info.mutable_cluster_ids()->Reserve(cluster_ids.size());
-  cluster_info.mutable_addrs()->Reserve(addrs.size());
-  cluster_info.mutable_ports()->Reserve(ports.size());
-
-  for (size_t i = 0; i < cluster_ids.size(); ++i) {
-    cluster_info.add_cluster_ids(cluster_ids[i]);
-    cluster_info.add_addrs(addrs[i]);
-    cluster_info.add_ports(ports[i]);
-  }
-
-  proto::Status s;
+bool RpcChannel::set_cluster_link(const std::vector<uint64_t>& cluster_ids,
+                                  const std::vector<std::string>& addrs,
+                                  const std::vector<uint16_t>& ports,
+                                  bool link) {
+  proto::ClusterInfo request;
+  request.mutable_cluster_ids()->Add(cluster_ids.begin(), cluster_ids.end());
+  request.mutable_addrs()->Add(addrs.begin(), addrs.end());
+  request.mutable_ports()->Add(ports.begin(), ports.end());
+  proto::Status response;
   brpc::Controller cntl;
-  stub_->LinkCluster(&cntl, &cluster_info, &s, nullptr);
-
-  if (cntl.Failed() || !s.ok()) {
-    LOG(ERROR) << "LinkCluster failed: " << cntl.ErrorText();
+  if (link) {
+    stub_->LinkCluster(&cntl, &request, &response, /*done=*/nullptr);
+  } else {
+    stub_->UnlinkCluster(&cntl, &request, &response, /*done=*/nullptr);
+  }
+  if (cntl.Failed() || !response.ok()) {
+    LOG(ERROR) << (link ? "LinkCluster" : "UnlinkCluster")
+               << " failed: " << cntl.ErrorText();
     return false;
   }
   return true;
 }
 
-bool RpcChannel::unlink_cluster(const std::vector<uint64_t>& cluster_ids,
-                                const std::vector<std::string>& addrs,
-                                const std::vector<uint16_t>& ports) {
-  proto::ClusterInfo cluster_info;
-  cluster_info.mutable_cluster_ids()->Reserve(cluster_ids.size());
-  cluster_info.mutable_addrs()->Reserve(addrs.size());
-  cluster_info.mutable_ports()->Reserve(ports.size());
-
-  for (size_t i = 0; i < cluster_ids.size(); ++i) {
-    cluster_info.add_cluster_ids(cluster_ids[i]);
-    cluster_info.add_addrs(addrs[i]);
-    cluster_info.add_ports(ports[i]);
-  }
-
-  proto::Status s;
+bool RpcChannel::set_p2p_link(const std::string& remote_addr, bool link) {
+  proto::P2PLinkWorkerRequest request;
+  request.set_remote_addr(remote_addr);
+  proto::Status response;
   brpc::Controller cntl;
-  stub_->UnlinkCluster(&cntl, &cluster_info, &s, nullptr);
-
-  if (cntl.Failed() || !s.ok()) {
-    LOG(ERROR) << "UnlinkCluster failed: " << cntl.ErrorText();
+  if (link) {
+    stub_->LinkP2P(&cntl, &request, &response, /*done=*/nullptr);
+  } else {
+    stub_->UnlinkP2P(&cntl, &request, &response, /*done=*/nullptr);
+  }
+  if (cntl.Failed() || !response.ok()) {
+    LOG(ERROR) << (link ? "LinkP2P" : "UnlinkP2P")
+               << " failed: " << cntl.ErrorText();
     return false;
   }
   return true;
 }
 
-bool RpcChannel::link_p2p(const std::string& remote_addr) {
-  proto::P2PLinkWorkerRequest req;
-  req.set_remote_addr(remote_addr);
-
-  proto::Status s;
-  brpc::Controller cntl;
-  stub_->LinkP2P(&cntl, &req, &s, nullptr);
-
-  if (cntl.Failed() || !s.ok()) {
-    LOG(ERROR) << "LinkP2P failed: " << cntl.ErrorText();
-    return false;
-  }
-  return true;
-}
-
-bool RpcChannel::unlink_p2p(const std::string& remote_addr) {
-  proto::P2PLinkWorkerRequest req;
-  req.set_remote_addr(remote_addr);
-
-  proto::Status s;
-  brpc::Controller cntl;
-  stub_->UnlinkP2P(&cntl, &req, &s, nullptr);
-
-  if (cntl.Failed() || !s.ok()) {
-    LOG(ERROR) << "UnlinkP2P failed: " << cntl.ErrorText();
-    return false;
-  }
-  return true;
-}
-
-bool RpcChannel::init_model_async(const std::string& model_weights_path,
+void RpcChannel::init_model_async(const std::string& model_weights_path,
                                   int32_t random_seed,
                                   folly::Promise<bool>& promise,
                                   MasterStatus master_status) {
@@ -244,14 +226,11 @@ bool RpcChannel::init_model_async(const std::string& model_weights_path,
   request.set_random_seed(random_seed);
   request.set_master_status(master_status.to_proto());
   auto done = new InitModelClosure();
-  done->promise = std::move(promise);
-  stub_->InitModel(&done->cntl, &request, &done->response, done);
-
-  return true;
+  done->promise_ = std::move(promise);
+  stub_->InitModel(&done->controller_, &request, &done->response_, done);
 }
 
-bool RpcChannel::estimate_kv_cache_capacity(int64_t& available_memory,
-                                            int64_t& total_memory) {
+std::tuple<int64_t, int64_t> RpcChannel::estimate_kv_cache_capacity() {
   proto::Empty req;
   proto::DeviceMemory mem;
   brpc::Controller cntl;
@@ -259,12 +238,9 @@ bool RpcChannel::estimate_kv_cache_capacity(int64_t& available_memory,
   stub_->ProfileDeviceMemory(&cntl, &req, &mem, nullptr);
   if (cntl.Failed()) {
     LOG(ERROR) << "estimate_kv_cache_capacity failed: " << cntl.ErrorText();
-    return false;
+    return {};
   }
-
-  available_memory = mem.available_memory();
-  total_memory = mem.total_memory();
-  return true;
+  return {mem.available_memory(), mem.total_memory()};
 }
 
 bool RpcChannel::pull_kv_blocks(
@@ -290,24 +266,15 @@ bool RpcChannel::pull_kv_blocks(
   return !cntl.Failed() && s.ok();
 }
 
-void RpcChannel::execute_llm_model_async(
-    const ForwardInput& input,
-    folly::Promise<std::optional<RawForwardOutput>>& promise,
-    ForwardInputEncoding* encoding) {
-  execute_llm_model_with_brpc(input, promise, encoding);
-}
-
-bool RpcChannel::process_group_test() {
+void RpcChannel::warmup_process_group() {
   proto::Empty req;
   proto::Status s;
   brpc::Controller cntl;
 
   stub_->ProcessGroupTest(&cntl, &req, &s, nullptr);
   if (cntl.Failed() || !s.ok()) {
-    LOG(ERROR) << "process_group_test failed: " << cntl.ErrorText();
-    return false;
+    LOG(ERROR) << "Process group warmup failed: " << cntl.ErrorText();
   }
-  return true;
 }
 
 void RpcChannel::transfer_kv_blocks(
@@ -322,9 +289,9 @@ void RpcChannel::transfer_kv_blocks(
   }
 
   auto done = new TransferBlocksClosure();
-  done->promise = std::move(promise);
+  done->promise_ = std::move(promise);
   stub_->TransferBlocks(
-      &done->cntl, &pb_block_transfer_info, &done->response, done);
+      &done->controller_, &pb_block_transfer_info, &done->response_, done);
 }
 
 void RpcChannel::transfer_kv_blocks(
@@ -351,7 +318,8 @@ bool RpcChannel::wait_for_kv_blocks_transfer(uint64_t batch_id,
   request.set_writeback(writeback);
   proto::Status response;
   brpc::Controller controller;
-  stub_->WaitForKVBlocksTransfer(&controller, &request, &response, nullptr);
+  stub_->WaitForKVBlocksTransfer(
+      &controller, &request, &response, /*done=*/nullptr);
   if (controller.Failed() || !response.ok()) {
     LOG(ERROR) << "Host KV completion RPC failed for batch_id=" << batch_id
                << ": " << controller.ErrorText();
@@ -382,11 +350,8 @@ bool RpcChannel::wakeup(const WakeupOptions& options) {
 
   req.set_master_status(options.master_status.to_proto());
   req.set_transition_id(options.transition_id);
-  if (!options.remote_addrs.empty()) {
-    req.mutable_remote_addrs()->Assign(options.remote_addrs.begin(),
-                                       options.remote_addrs.end());
-  }
-  // Marshal weight segments (new multi-segment format)
+  req.mutable_remote_addrs()->Assign(options.remote_addrs.begin(),
+                                     options.remote_addrs.end());
   for (const auto& segments : options.src_weight_segments) {
     auto* seg_list = req.add_src_weight_segments();
     for (const auto& seg : segments) {
@@ -403,27 +368,18 @@ bool RpcChannel::wakeup(const WakeupOptions& options) {
   return true;
 }
 
-bool RpcChannel::start_profile() {
-  proto::Empty req;
-  proto::Status s;
+bool RpcChannel::set_profile(bool is_start) {
+  proto::Empty request;
+  proto::Status response;
   brpc::Controller cntl;
-
-  stub_->StartProfile(&cntl, &req, &s, nullptr);
-  if (cntl.Failed() || !s.ok()) {
-    LOG(ERROR) << "StartProfile failed: " << cntl.ErrorText();
-    return false;
+  if (is_start) {
+    stub_->StartProfile(&cntl, &request, &response, /*done=*/nullptr);
+  } else {
+    stub_->StopProfile(&cntl, &request, &response, /*done=*/nullptr);
   }
-  return true;
-}
-
-bool RpcChannel::stop_profile() {
-  proto::Empty req;
-  proto::Status s;
-  brpc::Controller cntl;
-
-  stub_->StopProfile(&cntl, &req, &s, nullptr);
-  if (cntl.Failed() || !s.ok()) {
-    LOG(ERROR) << "StopProfile failed: " << cntl.ErrorText();
+  if (cntl.Failed() || !response.ok()) {
+    LOG(ERROR) << (is_start ? "StartProfile" : "StopProfile")
+               << " failed: " << cntl.ErrorText();
     return false;
   }
   return true;
@@ -577,199 +533,151 @@ void RpcChannel::prefetch_from_storage(const StoragePrefetchRequest& request,
   }
 }
 
-bool RpcChannel::get_last_llm_step_result_async(
-    folly::Promise<std::optional<RawForwardOutput>>& promise) {
+namespace {
+template <typename Response>
+std::optional<RawForwardOutput> decode_token_rpc(brpc::Controller& controller,
+                                                 const Response& response) {
+  if (controller.Failed()) {
+    const auto* method = controller.method();
+    LOG(ERROR) << (method ? method->name() : "Token RPC") << " failed for "
+               << controller.remote_side() << ": " << controller.ErrorText();
+    return std::nullopt;
+  }
+  RawForwardOutput output;
+  const BinaryPayload attachment(controller.response_attachment());
+  bool decoded;
+  if constexpr (std::is_same_v<Response, proto::VLMForwardResponse>) {
+    decoded = decode_vlm_output(response, output, &attachment);
+  } else {
+    decoded = decode_llm_output(response, output, &attachment);
+  }
+  if (!decoded) {
+    LOG(ERROR) << "Failed to decode worker token output";
+    return std::nullopt;
+  }
+  return output;
+}
+
+template <typename Response>
+class TokenModelClosure final : public google::protobuf::Closure {
+ public:
+  void Run() override {
+    std::unique_ptr<TokenModelClosure> self(this);
+    promise_.setValue(decode_token_rpc(controller_, response_));
+  }
+
+  Response response_;
+  brpc::Controller controller_;
+  folly::Promise<std::optional<RawForwardOutput>> promise_;
+};
+}  // namespace
+
+std::optional<RawForwardOutput> RpcChannel::get_last_llm_step_result() {
   proto::Empty request;
   proto::LLMForwardResponse response;
   brpc::Controller controller;
-  stub_->GetLastLLMStepResult(&controller, &request, &response, nullptr);
-  if (controller.Failed()) {
-    LOG(ERROR) << "Get last LLM step result failed: " << controller.ErrorText();
-    promise.setValue(std::optional<RawForwardOutput>{});
-    return false;
-  }
-  RawForwardOutput output;
-  const BinaryPayload attachment(controller.response_attachment());
-  if (!decode_llm_output(response, output, &attachment)) {
-    LOG(ERROR) << "Failed to decode last LLM step result";
-    promise.setValue(std::optional<RawForwardOutput>{});
-    return false;
-  }
-  promise.setValue(std::move(output));
-  return true;
+  stub_->GetLastLLMStepResult(
+      &controller, &request, &response, /*done=*/nullptr);
+  return decode_token_rpc(controller, response);
 }
 
-bool RpcChannel::get_last_vlm_step_result_async(
-    folly::Promise<std::optional<RawForwardOutput>>& promise) {
+std::optional<RawForwardOutput> RpcChannel::get_last_vlm_step_result() {
   proto::Empty request;
   proto::VLMForwardResponse response;
   brpc::Controller controller;
-  stub_->GetLastVLMStepResult(&controller, &request, &response, nullptr);
-  if (controller.Failed()) {
-    LOG(ERROR) << "Get last VLM step result failed: " << controller.ErrorText();
-    promise.setValue(std::optional<RawForwardOutput>{});
-    return false;
-  }
-  RawForwardOutput output;
-  const BinaryPayload attachment(controller.response_attachment());
-  if (!decode_vlm_output(response, output, &attachment)) {
-    LOG(ERROR) << "Failed to decode last VLM step result";
-    promise.setValue(std::optional<RawForwardOutput>{});
-    return false;
-  }
-  promise.setValue(std::move(output));
-  return true;
+  stub_->GetLastVLMStepResult(
+      &controller, &request, &response, /*done=*/nullptr);
+  return decode_token_rpc(controller, response);
 }
 
-bool RpcChannel::execute_llm_model_with_brpc(
+void RpcChannel::execute_model_async(
     const ForwardInput& input,
     folly::Promise<std::optional<RawForwardOutput>>& promise,
     ForwardInputEncoding* encoding) {
-  proto::LLMForwardRequest request;
-  auto done = std::make_unique<ExecuteLLMModelClosure>();
-  const bool encoded =
-      encoding ? encoding->encode(input,
-                                  request.mutable_packed_input(),
-                                  done->cntl.request_attachment())
-               : input.to_packed_attachment(request.mutable_packed_input(),
-                                            done->cntl.request_attachment());
-  if (!encoded) {
-    LOG(ERROR) << "Failed to pack ForwardInput for remote execution";
-    promise.setValue(std::optional<RawForwardOutput>{});
-    return false;
+  auto execute = [&](auto request) {
+    constexpr bool vlm =
+        std::is_same_v<decltype(request), proto::VLMForwardRequest>;
+    using Response = std::conditional_t<vlm,
+                                        proto::VLMForwardResponse,
+                                        proto::LLMForwardResponse>;
+    auto done = std::make_unique<TokenModelClosure<Response>>();
+    auto* packed = request.mutable_packed_input();
+    auto& attachment = done->controller_.request_attachment();
+    const bool encoded = encoding
+                             ? encoding->encode(input, packed, attachment)
+                             : input.to_packed_attachment(packed, attachment);
+    if (!encoded) {
+      LOG(ERROR) << "Failed to pack ForwardInput for remote execution";
+      promise.setValue(std::nullopt);
+      return;
+    }
+    done->promise_ = std::move(promise);
+    auto* closure = done.release();
+    if constexpr (vlm) {
+      stub_->ExecuteVLMModel(
+          &closure->controller_, &request, &closure->response_, closure);
+    } else {
+      stub_->ExecuteLLMModel(
+          &closure->controller_, &request, &closure->response_, closure);
+    }
+  };
+  if (input.uses_vlm_transport()) {
+    execute(proto::VLMForwardRequest{});
+  } else {
+    execute(proto::LLMForwardRequest{});
   }
-  done->promise = std::move(promise);
-  auto* closure = done.release();
-  stub_->ExecuteLLMModel(
-      &closure->cntl, &request, &closure->pb_output, closure);
-  return true;
-}
-
-void ExecuteLLMModelClosure::Run() {
-  std::unique_ptr<ExecuteLLMModelClosure> self_guard(this);
-  if (cntl.Failed()) {
-    LOG(ERROR) << "ExecuteLLMModel failed: " << cntl.ErrorText();
-    promise.setValue(std::optional<RawForwardOutput>{});
-    return;
-  }
-  RawForwardOutput output;
-  const BinaryPayload attachment(cntl.response_attachment());
-  if (!decode_llm_output(pb_output, output, &attachment)) {
-    LOG(ERROR) << "Failed to decode LLM model output";
-    promise.setValue(std::optional<RawForwardOutput>{});
-    return;
-  }
-  promise.setValue(std::move(output));
 }
 
 void RpcChannel::execute_dit_model_async(
-    const DiTForwardInput& input,
-    folly::Promise<std::optional<RawForwardOutput>>& promise) {
-  execute_dit_model_with_brpc(input, promise);
-}
-
-bool RpcChannel::execute_dit_model_with_brpc(
     const DiTForwardInput& input,
     folly::Promise<std::optional<RawForwardOutput>>& promise) {
   proto::DITForwardRequest request;
   if (!input.to_packed_proto(request.mutable_packed_input())) {
     LOG(ERROR) << "Failed to pack DiTForwardInput for remote execution";
     promise.setValue(std::optional<RawForwardOutput>{});
-    return false;
+    return;
   }
   auto* done = new ExecuteDITModelClosure();
-  done->promise = std::move(promise);
-  stub_->ExecuteDITModel(&done->cntl, &request, &done->pb_output, done);
-  return true;
+  done->promise_ = std::move(promise);
+  stub_->ExecuteDITModel(&done->controller_, &request, &done->response_, done);
 }
 
 void ExecuteDITModelClosure::Run() {
   std::unique_ptr<ExecuteDITModelClosure> self_guard(this);
-  if (cntl.Failed()) {
-    LOG(ERROR) << "ExecuteDITModel failed: " << cntl.ErrorText();
-    promise.setValue(std::optional<RawForwardOutput>{});
+  if (controller_.Failed()) {
+    LOG(ERROR) << "ExecuteDITModel failed: " << controller_.ErrorText();
+    promise_.setValue(std::optional<RawForwardOutput>{});
     return;
   }
   RawForwardOutput output;
-  if (!decode_dit_output(pb_output, output)) {
+  if (!decode_dit_output(response_, output)) {
     LOG(ERROR) << "Failed to decode DIT model output";
-    promise.setValue(std::optional<RawForwardOutput>{});
+    promise_.setValue(std::optional<RawForwardOutput>{});
     return;
   }
-  promise.setValue(std::move(output));
-}
-
-void RpcChannel::execute_vlm_model_async(
-    const ForwardInput& input,
-    folly::Promise<std::optional<RawForwardOutput>>& promise,
-    ForwardInputEncoding* encoding) {
-  execute_vlm_model_with_brpc(input, promise, encoding);
-}
-
-bool RpcChannel::execute_vlm_model_with_brpc(
-    const ForwardInput& input,
-    folly::Promise<std::optional<RawForwardOutput>>& promise,
-    ForwardInputEncoding* encoding) {
-  proto::VLMForwardRequest request;
-  auto done = std::make_unique<ExecuteVLMModelClosure>();
-  const bool encoded =
-      encoding ? encoding->encode(input,
-                                  request.mutable_packed_input(),
-                                  done->cntl.request_attachment())
-               : input.to_packed_attachment(request.mutable_packed_input(),
-                                            done->cntl.request_attachment());
-  if (!encoded) {
-    LOG(ERROR) << "Failed to pack ForwardInput for remote execution";
-    promise.setValue(std::optional<RawForwardOutput>{});
-    return false;
-  }
-  done->promise = std::move(promise);
-  auto* closure = done.release();
-  stub_->ExecuteVLMModel(
-      &closure->cntl, &request, &closure->pb_output, closure);
-  return true;
-}
-
-void ExecuteVLMModelClosure::Run() {
-  std::unique_ptr<ExecuteVLMModelClosure> self_guard(this);
-  if (cntl.Failed()) {
-    LOG(ERROR) << "ExecuteVLMModel failed: " << cntl.ErrorText();
-    promise.setValue(std::optional<RawForwardOutput>{});
-    return;
-  }
-  RawForwardOutput output;
-  const BinaryPayload attachment(cntl.response_attachment());
-  if (!decode_vlm_output(pb_output, output, &attachment)) {
-    LOG(ERROR) << "Failed to decode VLM model output";
-    promise.setValue(std::optional<RawForwardOutput>{});
-    return;
-  }
-  promise.setValue(std::move(output));
+  promise_.setValue(std::move(output));
 }
 
 void InitModelClosure::Run() {
   std::unique_ptr<InitModelClosure> self_guard(this);
 
-  bool success = !cntl.Failed() && response.ok();
+  bool success = !controller_.Failed() && response_.ok();
   if (!success) {
-    LOG(ERROR) << "Init_model_async failed, " << cntl.ErrorText();
+    LOG(ERROR) << "Init_model_async failed, " << controller_.ErrorText();
   } else {
     LOG(INFO) << "Init_model_async succeed.";
   }
-  promise.setValue(success);
-
-  return;
+  promise_.setValue(success);
 }
 
 void TransferBlocksClosure::Run() {
   std::unique_ptr<TransferBlocksClosure> self_guard(this);
 
-  if (cntl.Failed()) {
-    promise.setException(std::runtime_error(cntl.ErrorText()));
+  if (controller_.Failed()) {
+    promise_.setException(std::runtime_error(controller_.ErrorText()));
   } else {
-    promise.setValue(response.success_cnt());
+    promise_.setValue(response_.success_cnt());
   }
-  return;
 }
 
 }  // namespace xllm

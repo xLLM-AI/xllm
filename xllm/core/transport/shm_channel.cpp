@@ -17,239 +17,76 @@ limitations under the License.
 
 #include <glog/logging.h>
 
+#include <type_traits>
 #include <utility>
 
-#include "core/transport/rpc_channel.h"
-#include "runtime/forward_params.h"
-#include "util/net.h"
+#include "core/framework/parallel_state/parallel_topology.h"
+#include "core/runtime/options.h"
 
 namespace xllm {
 
-ShmChannel::ShmChannel(int32_t dp_group,
-                       int32_t rank,
-                       bool is_driver,
-                       const runtime::Options& options,
-                       std::unique_ptr<RpcChannel> rpc)
-    : rpc_(std::move(rpc)),
-      enable_shm_(options.enable_shm()),
-      input_shm_size_(options.input_shm_size()) {
-  bool is_creator;
+ShmChannel::ShmChannel(int32_t rank, const runtime::Options& options)
+    : input_shm_size_(options.input_shm_size()) {
+  const auto group_size = parallel_state::get_workers_per_dp_rank(
+      options.world_size(), options.dp_size());
 
-  std::string name_prefix =
-      "xllm_" + net::extract_port(options.master_node_addr().value_or(""));
-  if (is_driver) {
-    auto name = SharedMemoryTransport::create_unique_name(
-        name_prefix, dp_group, ForwardType::RAW_INPUT, rank);
+  const auto& master_addr = options.master_node_addr().value();
+  if (rank % group_size == 0) {
     input_shm_manager_ = std::make_unique<SharedMemoryTransport>(
-        name, options.input_shm_size(), is_creator, ForwardType::RAW_INPUT);
-    LOG(INFO) << "Create input shared memory manager with name: " << name
-              << " and size: " << options.input_shm_size();
+        SharedMemoryTransport::input_name(master_addr, rank / group_size),
+        input_shm_size_);
   }
-
-  auto name = SharedMemoryTransport::create_unique_name(
-      name_prefix, dp_group, ForwardType::RAW_OUTPUT, rank);
   output_shm_manager_ = std::make_unique<SharedMemoryTransport>(
-      name, options.output_shm_size(), is_creator, ForwardType::RAW_OUTPUT);
-  LOG(INFO) << "Create output shared memory manager with name: " << name
-            << " and size: " << options.output_shm_size();
+      SharedMemoryTransport::output_name(master_addr, rank),
+      options.output_shm_size());
 }
 
-void ShmChannel::execute_llm_model_async(
-    const ForwardInput& input,
-    folly::Promise<std::optional<RawForwardOutput>>& promise,
-    ForwardInputEncoding* encoding) {
-  if (enable_shm_) {
-    const bool input_fits =
-        input_shm_manager_
-            ? input_shm_manager_->input_write(input)
-            : SharedMemoryTransport::can_write_input(input, input_shm_size_);
-    if (!input_fits) {
-      enable_shm_ = false;
-      LOG(ERROR) << "LLM shared-memory input write failed, fallback to brpc";
-    } else {
-      RawForwardOutput output;
-      if (!output_shm_manager_->llm_output_read(output)) {
-        LOG(ERROR) << "LLM shared-memory output read failed";
-        // The model has already executed. Retrying with BRPC would execute it
-        // twice and advance worker state again.
-        promise.setValue(std::nullopt);
-        return;
-      }
-      promise.setValue(std::move(output));
-      return;
+template <typename Input>
+  requires(std::is_same_v<Input, ForwardInput> ||
+           std::is_same_v<Input, DiTForwardInput>)
+bool ShmChannel::try_execute(
+    const Input& input,
+    folly::Promise<std::optional<RawForwardOutput>>& promise) {
+  if (!enabled_) {
+    return false;
+  }
+  constexpr bool is_dit = std::is_same_v<Input, DiTForwardInput>;
+  if constexpr (is_dit) {
+    if (input.model_params.stage != DiTModelParams::Stage::GENERATE) {
+      return false;
     }
   }
-  rpc_->execute_llm_model_async(input, promise, encoding);
-}
-
-void ShmChannel::execute_dit_model_async(
-    const DiTForwardInput& input,
-    folly::Promise<std::optional<RawForwardOutput>>& promise) {
-  // The SHM input is broadcast to the entire DiT group. Encoder commands
-  // target a specific subset of workers, possibly with different inputs.
-  if (enable_shm_ &&
-      input.model_params.stage == DiTModelParams::Stage::GENERATE) {
-    const bool input_fits =
-        input_shm_manager_
-            ? input_shm_manager_->input_write(input)
-            : SharedMemoryTransport::can_write_input(input, input_shm_size_);
-    if (!input_fits) {
-      enable_shm_ = false;
-      LOG(ERROR) << "DIT shared-memory input write failed, fallback to brpc";
-    } else {
-      RawForwardOutput output;
-      if (!output_shm_manager_->dit_output_read(output)) {
-        LOG(ERROR) << "DIT shared-memory output read failed";
-        // The model has already executed. Retrying with BRPC would execute it
-        // twice and advance worker state again.
-        promise.setValue(std::nullopt);
-        return;
-      }
-      promise.setValue(std::move(output));
-      return;
-    }
+  bool input_fits;
+  if (!input_shm_manager_) {
+    input_fits = SharedMemoryTransport::can_write_input(input, input_shm_size_);
+  } else if constexpr (is_dit) {
+    input_fits = input_shm_manager_->input_write(input);
+  } else {
+    input_fits = input_shm_manager_->write_token_input(input);
   }
-  rpc_->execute_dit_model_async(input, promise);
-}
-
-void ShmChannel::execute_vlm_model_async(
-    const ForwardInput& input,
-    folly::Promise<std::optional<RawForwardOutput>>& promise,
-    ForwardInputEncoding* encoding) {
-  if (enable_shm_) {
-    const bool input_fits =
-        input_shm_manager_
-            ? input_shm_manager_->input_write(input)
-            : SharedMemoryTransport::can_write_input(input, input_shm_size_);
-    if (!input_fits) {
-      enable_shm_ = false;
-      LOG(ERROR) << "VLM shared-memory input write failed, fallback to brpc";
-    } else {
-      RawForwardOutput output;
-      if (!output_shm_manager_->vlm_output_read(output)) {
-        LOG(ERROR) << "VLM shared-memory output read failed";
-        // The model has already executed. Retrying with BRPC would execute it
-        // twice and advance worker state again.
-        promise.setValue(std::nullopt);
-        return;
-      }
-      promise.setValue(std::move(output));
-      return;
-    }
+  if (!input_fits) {
+    enabled_ = false;
+    LOG(ERROR) << "Shared-memory input write failed, falling back to brpc";
+    return false;
   }
-  rpc_->execute_vlm_model_async(input, promise, encoding);
+
+  auto output = std::make_optional<RawForwardOutput>();
+  const bool read_ok = is_dit ? output_shm_manager_->dit_output_read(*output)
+                              : output_shm_manager_->output_read(*output);
+  if (!read_ok) {
+    LOG(ERROR) << "Shared-memory output read failed";
+    // Retrying would advance worker state twice.
+    output.reset();
+  }
+  promise.setValue(std::move(output));
+  return true;
 }
 
-ShmChannel::~ShmChannel() = default;
-
-bool ShmChannel::hello() { return rpc_->hello(); }
-
-bool ShmChannel::allocate_kv_cache(const KVCacheAllocation& allocation) {
-  return rpc_->allocate_kv_cache(allocation);
-}
-
-void ShmChannel::get_store_key_layout(proto::StoreKeyLayout* layout) {
-  rpc_->get_store_key_layout(layout);
-}
-
-bool ShmChannel::get_cache_info(uint64_t& cluster_id,
-                                std::string& addr,
-                                uint16_t& port) {
-  return rpc_->get_cache_info(cluster_id, addr, port);
-}
-
-bool ShmChannel::link_cluster(const std::vector<uint64_t>& cluster_ids,
-                              const std::vector<std::string>& addrs,
-                              const std::vector<uint16_t>& ports) {
-  return rpc_->link_cluster(cluster_ids, addrs, ports);
-}
-
-bool ShmChannel::unlink_cluster(const std::vector<uint64_t>& cluster_ids,
-                                const std::vector<std::string>& addrs,
-                                const std::vector<uint16_t>& ports) {
-  return rpc_->unlink_cluster(cluster_ids, addrs, ports);
-}
-
-bool ShmChannel::link_p2p(const std::string& remote_addr) {
-  return rpc_->link_p2p(remote_addr);
-}
-
-bool ShmChannel::unlink_p2p(const std::string& remote_addr) {
-  return rpc_->unlink_p2p(remote_addr);
-}
-
-bool ShmChannel::init_model_async(const std::string& model_weights_path,
-                                  int32_t random_seed,
-                                  folly::Promise<bool>& promise,
-                                  MasterStatus master_status) {
-  return rpc_->init_model_async(
-      model_weights_path, random_seed, promise, master_status);
-}
-
-bool ShmChannel::estimate_kv_cache_capacity(int64_t& available_memory,
-                                            int64_t& total_memory) {
-  return rpc_->estimate_kv_cache_capacity(available_memory, total_memory);
-}
-
-bool ShmChannel::pull_kv_blocks(
-    const uint64_t src_cluster_id,
-    const std::string& src_addr,
-    const std::vector<KVTransferMapping>& mappings) {
-  return rpc_->pull_kv_blocks(src_cluster_id, src_addr, mappings);
-}
-
-bool ShmChannel::process_group_test() { return rpc_->process_group_test(); }
-
-bool ShmChannel::allocate_kv_cache_with_transfer(
-    const KVCacheAllocation& allocation) {
-  return rpc_->allocate_kv_cache_with_transfer(allocation);
-}
-
-void ShmChannel::transfer_kv_blocks(
-    const std::vector<BlockTransferInfo>& block_transfer_info,
-    folly::Promise<uint32_t>& promise) {
-  rpc_->transfer_kv_blocks(block_transfer_info, promise);
-}
-
-void ShmChannel::transfer_kv_blocks(
-    const uint64_t batch_id,
-    const std::vector<BlockTransferInfo>& block_transfer_info) {
-  rpc_->transfer_kv_blocks(batch_id, block_transfer_info);
-}
-
-bool ShmChannel::wait_for_kv_blocks_transfer(uint64_t batch_id,
-                                             bool writeback) {
-  return rpc_->wait_for_kv_blocks_transfer(batch_id, writeback);
-}
-
-void ShmChannel::prefetch_from_storage(const StoragePrefetchRequest& request,
-                                       std::shared_ptr<PrefetchResult> result,
-                                       size_t worker_index) {
-  rpc_->prefetch_from_storage(request, result, worker_index);
-}
-
-bool ShmChannel::get_last_llm_step_result_async(
-    folly::Promise<std::optional<RawForwardOutput>>& promise) {
-  return rpc_->get_last_llm_step_result_async(promise);
-}
-
-bool ShmChannel::get_last_vlm_step_result_async(
-    folly::Promise<std::optional<RawForwardOutput>>& promise) {
-  return rpc_->get_last_vlm_step_result_async(promise);
-}
-
-bool ShmChannel::check_health() { return rpc_->check_health(); }
-
-bool ShmChannel::sleep(MasterStatus master_status, uint64_t transition_id) {
-  return rpc_->sleep(master_status, transition_id);
-}
-
-bool ShmChannel::wakeup(const WakeupOptions& options) {
-  return rpc_->wakeup(options);
-}
-
-bool ShmChannel::start_profile() { return rpc_->start_profile(); }
-
-bool ShmChannel::stop_profile() { return rpc_->stop_profile(); }
+template bool ShmChannel::try_execute(
+    const ForwardInput&,
+    folly::Promise<std::optional<RawForwardOutput>>&);
+template bool ShmChannel::try_execute(
+    const DiTForwardInput&,
+    folly::Promise<std::optional<RawForwardOutput>>&);
 
 }  // namespace xllm

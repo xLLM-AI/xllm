@@ -15,43 +15,43 @@ limitations under the License.
 
 #include "core/transport/shared_memory_transport.h"
 
-#include <cstring>
+#include <glog/logging.h>
+
+#include <chrono>
+#include <thread>
 
 #include "core/framework/config/execution_config.h"
 #include "core/platform/stream.h"
-#include "core/runtime/forward_params.h"
+#include "core/transport/packed_forward_codec.h"
+#include "core/util/net.h"
 
 namespace xllm {
+namespace {
+constexpr std::chrono::microseconds kPollInterval{1};
+constexpr size_t kHeaderSize = sizeof(uint64_t);
+constexpr char kTokenDomain[] = "token";
+static_assert(std::atomic_ref<uint64_t>::is_always_lock_free);
+}  // namespace
+
 SharedMemoryTransport::SharedMemoryTransport(const std::string& name,
-                                             size_t size,
-                                             bool& is_creator,
-                                             ForwardType type)
-    : segment_(name, size, is_creator), forward_type_(type) {
-  control_ptr_ = static_cast<ControlMetadata*>(base_address());
-  metadata_addr_ = static_cast<char*>(base_address()) + sizeof(ControlMetadata);
-  if (::xllm::ExecutionConfig::get_instance().use_contiguous_input_buffer()) {
-    stream_ = std::make_unique<Stream>();
-  }
-}
+                                             size_t size)
+    : segment_(name, [size] {
+        CHECK_GE(size, kHeaderSize);
+        return size;
+      }()) {}
 
 SharedMemoryTransport::~SharedMemoryTransport() = default;
 
-std::string SharedMemoryTransport::create_unique_name(const std::string& prefix,
-                                                      int dp_group,
-                                                      ForwardType forward_type,
-                                                      int rank) {
-  std::string filename = prefix;
-  if (forward_type == ForwardType::PB_INPUT ||
-      forward_type == ForwardType::RAW_INPUT) {
-    filename += "_dpg_" + std::to_string(dp_group) + "_input";
-  } else if (forward_type == ForwardType::PB_OUTPUT ||
-             forward_type == ForwardType::RAW_OUTPUT) {
-    filename += "_rank_" + std::to_string(rank) + "_output";
-  } else {
-    // TODO: support more type later
-  }
+std::string SharedMemoryTransport::input_name(const std::string& master_addr,
+                                              int dp_group) {
+  return "xllm_" + net::extract_port(master_addr) + "_dpg_" +
+         std::to_string(dp_group) + "_input";
+}
 
-  return filename;
+std::string SharedMemoryTransport::output_name(const std::string& master_addr,
+                                               int rank) {
+  return "xllm_" + net::extract_port(master_addr) + "_rank_" +
+         std::to_string(rank) + "_output";
 }
 
 void SharedMemoryTransport::stop_input_read() {
@@ -59,22 +59,23 @@ void SharedMemoryTransport::stop_input_read() {
 }
 
 bool SharedMemoryTransport::wait_for_input() {
+  const std::atomic_ref<uint64_t> published_version(
+      *static_cast<uint64_t*>(segment_.base_address()));
   while (!input_read_stopped_.load(std::memory_order_relaxed)) {
-    if (control_ptr_->version != last_version_) {
-      last_version_ = control_ptr_->version;
-      std::atomic_thread_fence(std::memory_order_acquire);
+    const uint64_t version = published_version.load(std::memory_order_acquire);
+    if (version != last_version_) {
+      last_version_ = version;
       return true;
     }
-    std::this_thread::sleep_for(std::chrono::nanoseconds(kNumWaitNanoseconds));
+    std::this_thread::sleep_for(kPollInterval);
   }
   return false;
 }
 
 bool SharedMemoryTransport::can_write_input(const DiTForwardInput& input,
                                             size_t segment_size) {
-  return segment_size >= sizeof(ControlMetadata) &&
-         PackedForwardCodec::can_write_input(
-             input, segment_size - sizeof(ControlMetadata));
+  return segment_size >= kHeaderSize &&
+         PackedForwardCodec::can_write_input(input, segment_size - kHeaderSize);
 }
 bool SharedMemoryTransport::input_write(const DiTForwardInput& input) {
   if (!codec().input_write(input)) {
@@ -86,11 +87,10 @@ bool SharedMemoryTransport::input_write(const DiTForwardInput& input) {
 
 bool SharedMemoryTransport::can_write_input(const ForwardInput& input,
                                             size_t segment_size) {
-  return segment_size >= sizeof(ControlMetadata) &&
-         PackedForwardCodec::can_write_input(
-             input, segment_size - sizeof(ControlMetadata));
+  return segment_size >= kHeaderSize &&
+         PackedForwardCodec::can_write_input(input, segment_size - kHeaderSize);
 }
-bool SharedMemoryTransport::input_write(const ForwardInput& input) {
+bool SharedMemoryTransport::write_token_input(const ForwardInput& input) {
   if (!codec().input_write(input)) {
     return false;
   }
@@ -102,57 +102,56 @@ bool SharedMemoryTransport::input_read(DiTForwardInput& input) {
   return wait_for_input() && codec().input_read(input);
 }
 
-bool SharedMemoryTransport::input_read(
+bool SharedMemoryTransport::read_token_input(
     ForwardInput& input,
     const torch::Device& device,
     InputDeviceMaterializationPolicy policy) {
-  return wait_for_input() && codec().input_read(input, device, policy);
+  if (!wait_for_input()) {
+    return false;
+  }
+
+  if (policy == InputDeviceMaterializationPolicy::MATERIALIZE_ON_READ &&
+      detail::supports_contiguous_input_buffer(device.type()) &&
+      ExecutionConfig::get_instance().use_contiguous_input_buffer() &&
+      !input_copy_stream_) {
+    input_copy_stream_ = std::make_unique<Stream>(device);
+  }
+  return codec().input_read(input, device, policy);
 }
 
 void SharedMemoryTransport::publish() {
-  std::atomic_thread_fence(std::memory_order_release);
-  control_ptr_->version = ++last_version_;
+  std::atomic_ref<uint64_t>(*static_cast<uint64_t*>(segment_.base_address()))
+      .store(++last_version_, std::memory_order_release);
 }
 void SharedMemoryTransport::wait_for_output() {
-  while (control_ptr_->version == last_version_) {
-    std::this_thread::sleep_for(std::chrono::nanoseconds(kNumWaitNanoseconds));
+  const std::atomic_ref<uint64_t> published_version(
+      *static_cast<uint64_t*>(segment_.base_address()));
+  uint64_t version = published_version.load(std::memory_order_acquire);
+  while (version == last_version_) {
+    std::this_thread::sleep_for(kPollInterval);
+    version = published_version.load(std::memory_order_acquire);
   }
-  last_version_ = control_ptr_->version;
-  std::atomic_thread_fence(std::memory_order_acquire);
+  last_version_ = version;
 }
 PackedForwardCodec SharedMemoryTransport::codec() const {
   return PackedForwardCodec(
-      static_cast<char*>(base_address()) + sizeof(ControlMetadata),
-      size() - sizeof(ControlMetadata),
-      stream_.get());
+      static_cast<char*>(segment_.base_address()) + kHeaderSize,
+      static_cast<size_t>(segment_.size()) - kHeaderSize,
+      input_copy_stream_.get());
 }
 
-bool SharedMemoryTransport::llm_output_write(
+bool SharedMemoryTransport::output_write(
     const ForwardOutput& output,
     const std::vector<SpeculativeTokenStats>& stats) {
-  if (!codec().write_token_output(output, stats, "LLM")) {
+  if (!codec().write_token_output(output, stats, kTokenDomain)) {
     return false;
   }
   publish();
   return true;
 }
-bool SharedMemoryTransport::llm_output_read(RawForwardOutput& output) {
+bool SharedMemoryTransport::output_read(RawForwardOutput& output) {
   wait_for_output();
-  return codec().read_token_output(output, "LLM");
-}
-
-bool SharedMemoryTransport::vlm_output_write(
-    const ForwardOutput& output,
-    const std::vector<SpeculativeTokenStats>& stats) {
-  if (!codec().write_token_output(output, stats, "VLM")) {
-    return false;
-  }
-  publish();
-  return true;
-}
-bool SharedMemoryTransport::vlm_output_read(RawForwardOutput& output) {
-  wait_for_output();
-  return codec().read_token_output(output, "VLM");
+  return codec().read_token_output(output, kTokenDomain);
 }
 
 bool SharedMemoryTransport::dit_output_write(const DiTForwardOutput& output) {
@@ -166,5 +165,4 @@ bool SharedMemoryTransport::dit_output_read(RawForwardOutput& output) {
   wait_for_output();
   return codec().dit_output_read(output);
 }
-void SharedMemoryTransport::clear() { std::memset(base_address(), 0, size()); }
 }  // namespace xllm

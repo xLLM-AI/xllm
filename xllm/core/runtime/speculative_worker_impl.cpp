@@ -107,8 +107,7 @@ void scale_decode_parallel_token_counts(ModelParams& params,
 SpeculativeWorkerImpl::SpeculativeWorkerImpl(const ParallelArgs& parallel_args,
                                              const torch::Device& device,
                                              const runtime::Options& options,
-                                             runtime::Options target_options,
-                                             WorkerType worker_type)
+                                             runtime::Options target_options)
     : WorkerImpl(parallel_args, device, options, parallel_args.dp_size() > 1) {
   target_options.enable_schedule_overlap(/*enable_schedule_overlap=*/false);
   auto prepare_input = [this](ForwardInput& input) {
@@ -161,6 +160,7 @@ SpeculativeWorkerImpl::SpeculativeWorkerImpl(const ParallelArgs& parallel_args,
         target_options,
         parallel_args.dp_size() > 1);
   };
+  const WorkerType worker_type(options);
   if (worker_type == WorkerType::LLM) {
     impl_ = make_impl.template operator()<LLMWorkerImpl>();
   } else if (worker_type == WorkerType::VLM) {

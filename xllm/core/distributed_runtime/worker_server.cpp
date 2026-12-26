@@ -17,9 +17,6 @@ limitations under the License.
 
 #include <brpc/channel.h>
 #include <brpc/controller.h>
-#include <folly/Unit.h>
-#include <folly/futures/Future.h>
-#include <gflags/gflags.h>
 #include <glog/logging.h>
 #include <signal.h>
 #include <spawn.h>
@@ -35,51 +32,76 @@ limitations under the License.
 #include <iterator>
 #include <memory>
 #include <string>
+#include <system_error>
 #include <utility>
 
-#include "common/metrics.h"
 #include "core/distributed_runtime/spawn_worker_protocol.h"
+#include "core/distributed_runtime/worker_service.h"
 #include "core/framework/config/eplb_config.h"
 #include "core/framework/config/execution_config.h"
 #include "core/framework/config/kernel_config.h"
 #include "core/framework/config/model_config.h"
 #include "core/framework/config/parallel_config.h"
 #include "core/framework/config/service_config.h"
-#include "core/framework/config/speculative_config.h"
+#include "core/framework/parallel_state/parallel_topology.h"
 #include "core/platform/platform.h"
+#include "core/transport/shared_memory_transport.h"
 #if defined(USE_CUDA) || defined(USE_MLU) || defined(USE_DCU)
 #include "core/platform/numa_utils.h"
 #endif
-#include "core/kv_cache/storage/kv_cache.h"
-#include "framework/model/model_params.h"
+#include "core/runtime/options.h"
 #include "framework/parallel_state/collective_communicator.h"
 #include "framework/parallel_state/dit_collective_communicator.h"
-#include "framework/parallel_state/mapping_npu.h"
-#include "framework/state_dict/state_dict.h"
 #include "runtime/forward_params.h"
 #include "runtime/worker.h"
 #include "server/xllm_server_registry.h"
 #include "util/net.h"
-#include "util/threadpool.h"
-#include "util/timer.h"
-#if defined(USE_NPU)
-#include "hccl/hccl.h"
-#endif
 
 extern char** environ;
 
 namespace xllm {
 namespace {
 void handle_signal(int signum) { _exit(0); }
+
+void sync_master_node(const std::string& master_node_addr,
+                      const proto::AddressInfo& addr_info) {
+  brpc::Channel channel;
+  brpc::ChannelOptions options;
+  options.connection_type = "single";
+  options.timeout_ms = 10000;
+  options.max_retry = 3;
+  CHECK_EQ(channel.Init(
+               master_node_addr.c_str(), /*load_balancer_name=*/"", &options),
+           0)
+      << "Failed to initialize BRPC channel to " << master_node_addr;
+  proto::Collective_Stub stub(&channel);
+  const auto attempts = ServiceConfig::get_instance().max_reconnect_count();
+  for (int32_t attempt = 0; attempt < attempts; ++attempt) {
+    if (attempt > 0) {
+      std::this_thread::sleep_for(std::chrono::seconds(/*rep=*/3));
+    }
+    brpc::Controller controller;
+    proto::CommUniqueIdList response;
+    stub.Sync(&controller, &addr_info, &response, /*done=*/nullptr);
+    if (!controller.Failed()) {
+      return;
+    }
+    LOG(WARNING) << "Worker#" << addr_info.global_rank()
+                 << " failed to connect to " << master_node_addr << ": "
+                 << controller.ErrorText();
+  }
+  LOG(FATAL) << "Worker#" << addr_info.global_rank()
+             << " failed to register with " << master_node_addr;
+}
+
 }  // namespace
 
 void WorkerServer::create_server(const runtime::Options& options,
-                                 std::atomic<bool>& done,
-                                 const torch::Device& d,
-                                 ParallelArgs startup_parallel_args,
-                                 int32_t local_rank,
-                                 WorkerType worker_type) {
+                                 int32_t global_rank) {
   const auto& master_node_addr = options.master_node_addr().value();
+  const std::string addr = net::get_route_ip(master_node_addr);
+  CHECK(!addr.empty()) << "Failed to select a local address for master "
+                       << master_node_addr;
   if (options.enable_offline_inference()) {
     ExecutionConfig::get_instance()
         .enable_graph(options.enable_graph())
@@ -92,14 +114,23 @@ void WorkerServer::create_server(const runtime::Options& options,
 #if defined(USE_NPU)
   KernelConfig::get_instance().npu_kernel_backend(options.npu_kernel_backend());
 #endif
-  Device device(d);
+  Device device(options.devices()[global_rank % options.devices().size()]);
   device.set_device();
   LOG(INFO) << "Create worker server with device: " << device.index();
 
-  std::unique_ptr<SharedMemoryTransport> input_shm_manager = nullptr;
-  std::unique_ptr<SharedMemoryTransport> output_shm_manager = nullptr;
-  prepare_shm(
-      startup_parallel_args, options, input_shm_manager, output_shm_manager);
+  std::unique_ptr<SharedMemoryTransport> input_shm;
+  std::unique_ptr<SharedMemoryTransport> output_shm;
+  if (options.is_local() && options.enable_shm()) {
+    const auto group_size = parallel_state::get_workers_per_dp_rank(
+        options.world_size(), options.dp_size());
+    input_shm = std::make_unique<SharedMemoryTransport>(
+        SharedMemoryTransport::input_name(master_node_addr,
+                                          global_rank / group_size),
+        options.input_shm_size());
+    output_shm = std::make_unique<SharedMemoryTransport>(
+        SharedMemoryTransport::output_name(master_node_addr, global_rank),
+        options.output_shm_size());
+  }
 
 #if defined(USE_CUDA) || defined(USE_MLU) || defined(USE_DCU)
   // Bind worker thread to the same NUMA node as the device
@@ -120,29 +151,18 @@ void WorkerServer::create_server(const runtime::Options& options,
   }
 #endif
 
-  const int32_t global_rank = startup_parallel_args.rank();
   auto worker_service = std::make_shared<WorkerService>(options, device);
 
-  std::string addr = net::get_route_ip(master_node_addr);
-  if (addr.empty()) {
-    LOG(ERROR) << "Failed to select a local address for master "
-               << master_node_addr;
-    return;
-  }
   auto worker_server =
       ServerRegistry::get_instance().register_server(server_name_);
-  if (!worker_server->start(worker_service, addr + ":0")) {
-    LOG(ERROR) << "failed to start distribute worker server on address: "
-               << addr;
-    return;
-  }
+  CHECK(worker_server->start(worker_service, addr + ":0"))
+      << "Failed to start worker server on " << addr;
 
   auto worker_server_addr =
       addr + ":" + std::to_string(worker_server->listen_port());
   LOG(INFO) << "Worker " << global_rank
             << ": server address: " << worker_server_addr;
 
-  // Sync with master node
   proto::AddressInfo addr_info;
   addr_info.set_address(worker_server_addr);
   addr_info.set_global_rank(global_rank);
@@ -156,46 +176,36 @@ void WorkerServer::create_server(const runtime::Options& options,
     addr_info.set_ipc_namespace(boot_id + "/" + std::to_string(ipc.st_ino));
   }
 #endif
-  proto::CommUniqueIdList uids;
-  if (!sync_master_node(master_node_addr, addr_info, uids)) {
-    LOG(WARNING) << "Worker#" << global_rank
-                 << " failed to sync with master node, stop worker startup.";
-    return;
-  }
+  sync_master_node(master_node_addr, addr_info);
 
-  const ParallelArgs* parallel_args = nullptr;
   std::unique_ptr<CollectiveCommunicatorBase> comm;
-  if (worker_type == WorkerType::DIT) {
-    auto dit_comm = std::make_unique<DiTCollectiveCommunicator>(
+  if (options.backend() == "dit") {
+    comm = std::make_unique<DiTCollectiveCommunicator>(
         global_rank,
-        startup_parallel_args.world_size(),
+        options.world_size(),
         options.dp_size(),
         options.tp_size(),
         options.sp_size(),
         options.cfg_size(),
         options.vae_size(),
         options.text_encoder_tp_size());
-    comm = std::move(dit_comm);
   } else {
-    auto common_comm = std::make_unique<CollectiveCommunicator>(
+    comm = std::make_unique<CollectiveCommunicator>(
         global_rank,
-        startup_parallel_args.world_size(),
-        startup_parallel_args.dp_size(),
-        startup_parallel_args.ep_size(),
-        startup_parallel_args.cp_size(),
+        options.world_size(),
+        options.dp_size(),
+        options.ep_size(),
+        options.cp_size(),
         options.eplb_worker_config(),
         CollectiveTopologyOptions{
             .kv_split_size = options.kv_split_size(),
             .layerwise_split_size = options.layerwise_split_size(),
             .enable_mm_encoder_dp = options.enable_mm_encoder_dp(),
             .model_impl = options.model_impl()});
-    comm = std::move(common_comm);
   }
 
   comm->create_process_groups(master_node_addr, device);
-  parallel_args = comm->parallel_args();
-
-  ParallelArgs worker_parallel_args = *parallel_args;
+  const auto& worker_parallel_args = *comm->parallel_args();
   const int32_t cp_group_size =
       worker_parallel_args.cp_group_ == nullptr
           ? 1
@@ -209,375 +219,26 @@ void WorkerServer::create_server(const runtime::Options& options,
             << ", cp_sharding_stage=" << cp_sharding_stage
             << ", instance_role=" << options.instance_role().to_string();
 
-  std::unique_ptr<Worker> worker = std::make_unique<Worker>(
-      worker_parallel_args, device, options, worker_type);
-  worker_service->set_worker(std::move(worker));
-  bool create_shm =
-      options.enable_shm() && input_shm_manager && output_shm_manager;
-  if (create_shm) {
-    worker_service->create_polling_shm_thread(std::move(input_shm_manager),
-                                              std::move(output_shm_manager));
+  worker_service->set_worker(
+      std::make_unique<Worker>(worker_parallel_args, device, options));
+  if (input_shm) {
+    worker_service->create_polling_shm_thread(std::move(input_shm),
+                                              std::move(output_shm));
   }
 
-  done.store(true);
+  ready_.decrement_count();
 
-  // Wait until Ctrl-C is pressed, then Stop() and Join() the server.
   worker_server->run();
 }
 
-void WorkerServer::stop() {
-  bool expected = false;
-  if (!stopped_.compare_exchange_strong(expected, true)) {
-    return;
-  }
-
-  auto& registry = ServerRegistry::get_instance();
-  auto worker_server = registry.try_get_server(server_name_);
-  if (worker_server != nullptr) {
-    worker_server->stop();
-    registry.unregister_server(server_name_);
-  }
-
-  if (worker_thread_ && worker_thread_->joinable()) {
-    worker_thread_->join();
-  }
-
-  stop_spawn_worker();
-  use_spwan_worker_ = false;
-}
-
-void WorkerServer::create_spawn_server(int32_t local_rank,
-                                       std::atomic<bool>& done,
-                                       const ParallelArgs& parallel_args,
-                                       const torch::Device& d,
-                                       const runtime::Options& options,
-                                       WorkerType& worker_type) {
-  const auto& master_node_addr = options.master_node_addr().value();
-  std::string local_rank_str = std::to_string(local_rank);
-  const char* local_rank_ptr = local_rank_str.c_str();
-  std::string global_rank_str = std::to_string(parallel_args.rank());
-  const char* global_rank_ptr = global_rank_str.c_str();
-  std::string world_size_str = std::to_string(parallel_args.world_size());
-  const char* world_size_ptr = world_size_str.c_str();
-  std::string device_idx_str = std::to_string(d.index());
-  const char* device_idx_ptr = device_idx_str.c_str();
-  std::string block_size_str = std::to_string(options.block_size());
-  const char* block_size_ptr = block_size_str.c_str();
-  std::string max_tokens_per_batch_str =
-      std::to_string(options.max_tokens_per_batch());
-  const char* max_tokens_per_batch_ptr = max_tokens_per_batch_str.c_str();
-  std::string max_seqs_per_batch_str =
-      std::to_string(options.max_seqs_per_batch());
-  const char* max_seqs_per_batch_ptr = max_seqs_per_batch_str.c_str();
-  std::string enable_shm_str = std::to_string(options.enable_shm());
-  const char* enable_shm_ptr = enable_shm_str.c_str();
-  std::string input_shm_size_str = std::to_string(options.input_shm_size());
-  const char* input_shm_size_ptr = input_shm_size_str.c_str();
-  std::string output_shm_size_str = std::to_string(options.output_shm_size());
-  const char* output_shm_size_ptr = output_shm_size_str.c_str();
-  std::string is_local_str = std::to_string(options.is_local());
-  const char* is_local_ptr = is_local_str.c_str();
-  std::string instance_role_str = options.instance_role().to_string();
-  const char* instance_role_ptr = instance_role_str.c_str();
-  std::string num_speculative_tokens_str =
-      std::to_string(options.num_speculative_tokens());
-  const char* num_speculative_tokens_ptr = num_speculative_tokens_str.c_str();
-  std::string speculative_algorithm_str = options.speculative_algorithm();
-  const char* speculative_algorithm_ptr = speculative_algorithm_str.c_str();
-  const char* enable_graph_double_buffer_ptr =
-      options.enable_graph_double_buffer() ? "1" : "0";
-  const std::string graph_decode_batch_size_limit_str =
-      std::to_string(options.acl_graph_decode_batch_size_limit());
-  std::string enable_graph_str = std::to_string(options.enable_graph());
-  const char* enable_graph_ptr = enable_graph_str.c_str();
-  std::string enable_graph_mode_decode_no_padding_str =
-      std::to_string(options.enable_graph_mode_decode_no_padding());
-  const char* enable_graph_mode_decode_no_padding_ptr =
-      enable_graph_mode_decode_no_padding_str.c_str();
-  std::string enable_prefill_piecewise_graph_str =
-      std::to_string(options.enable_prefill_piecewise_graph());
-  const char* enable_prefill_piecewise_graph_ptr =
-      enable_prefill_piecewise_graph_str.c_str();
-  std::string max_tokens_for_graph_mode_str =
-      std::to_string(options.max_tokens_for_graph_mode());
-  const char* max_tokens_for_graph_mode_ptr =
-      max_tokens_for_graph_mode_str.c_str();
-  const char* communication_backend_ptr =
-      ::xllm::ParallelConfig::get_instance().communication_backend().c_str();
-  std::string npu_kernel_backend_str = options.npu_kernel_backend();
-  const char* npu_kernel_backend_ptr = npu_kernel_backend_str.c_str();
-  const char* rank_tablefile_ptr =
-      ::xllm::EPLBConfig::get_instance().rank_tablefile().c_str();
-  std::string max_encoder_cache_size_str =
-      std::to_string(options.max_encoder_cache_size());
-  const char* max_encoder_cache_size_ptr = max_encoder_cache_size_str.c_str();
-  std::string dp_size_str = std::to_string(options.dp_size());
-  const char* dp_size_ptr = dp_size_str.c_str();
-  std::string ep_size_str = std::to_string(parallel_args.ep_size());
-  const char* ep_size_ptr = ep_size_str.c_str();
-  std::string cp_size_str = std::to_string(options.cp_size());
-  const char* cp_size_ptr = cp_size_str.c_str();
-  std::string kv_split_size_str = std::to_string(options.kv_split_size());
-  const char* kv_split_size_ptr = kv_split_size_str.c_str();
-  const std::string layerwise_split_size_str =
-      std::to_string(options.layerwise_split_size());
-  const char* enable_mm_encoder_dp_ptr =
-      options.enable_mm_encoder_dp() ? "1" : "0";
-  std::string tp_size_str = std::to_string(options.tp_size());
-  const char* tp_size_ptr = tp_size_str.c_str();
-  std::string sp_size_str = std::to_string(options.sp_size());
-  const char* sp_size_ptr = sp_size_str.c_str();
-  std::string cfg_size_str = std::to_string(options.cfg_size());
-  const char* cfg_size_ptr = cfg_size_str.c_str();
-  std::string text_encoder_tp_size_str =
-      std::to_string(options.text_encoder_tp_size());
-  const char* text_encoder_tp_size_ptr = text_encoder_tp_size_str.c_str();
-  const std::string& indexer_cache_dtype = options.indexer_cache_dtype();
-  const char* indexer_cache_dtype_ptr = indexer_cache_dtype.c_str();
-  std::string enable_mtp_draft_body_tp1_str =
-      std::to_string(options.enable_mtp_draft_body_tp1());
-  const char* enable_mtp_draft_body_tp1_ptr =
-      enable_mtp_draft_body_tp1_str.c_str();
-  const char* enable_probabilistic_draft_ptr =
-      options.enable_probabilistic_draft() ? "1" : "0";
-  const EplbWorkerConfig& eplb_worker_config = options.eplb_worker_config();
-  const char* enable_eplb_ptr = eplb_worker_config.enabled ? "1" : "0";
-  const std::string redundant_experts_num_str =
-      std::to_string(eplb_worker_config.redundant_experts_num);
-  const char* use_decode_only_load_ptr =
-      eplb_worker_config.use_decode_only_load ? "1" : "0";
-  const std::string max_prefill_chunk_str =
-      std::to_string(options.max_tokens_per_chunk_for_prefill());
-  const char* chunked_prefill_ptr =
-      options.enable_chunked_prefill() ? "1" : "0";
-  const char* dp_fair_token_budget_ptr =
-      options.enable_dp_fair_token_budget() ? "1" : "0";
-  const std::string vae_size_str = std::to_string(options.vae_size());
-  // A null entry here would truncate the graph arguments that follow.
-  const char* vae_size_ptr =
-      worker_type == WorkerType::DIT &&
-              ModelConfig::is_python_model_impl(options.model_impl())
-          ? vae_size_str.c_str()
-          : "1";
-  const char* worker_type_ptr = worker_type.to_string();
-  std::string spawn_worker_bin_path =
-      options.spawn_worker_path() + "/spawn_worker";
-  LOG(INFO) << "Spawn worker path: " << spawn_worker_bin_path;
-  const char* cp_sharding_stage =
-      options.cp_size() <= 1
-          ? "disabled"
-          : (Platform::uses_model_cp_sharding() ? "model" : "worker");
-  LOG(INFO) << "Spawn worker CP config: cp_size=" << options.cp_size()
-            << ", global_world_size=" << parallel_args.world_size()
-            << ", global_rank=" << parallel_args.rank()
-            << ", ep_size=" << parallel_args.ep_size()
-            << ", cp_sharding_stage=" << cp_sharding_stage
-            << ", instance_role=" << options.instance_role().to_string();
-  const char* argv[] = {spawn_worker_bin_path.c_str(),
-                        master_node_addr.c_str(),
-                        local_rank_ptr,
-                        global_rank_ptr,
-                        world_size_ptr,
-                        device_idx_ptr,
-                        block_size_ptr,
-                        max_tokens_per_batch_ptr,
-                        max_seqs_per_batch_ptr,
-                        enable_shm_ptr,
-                        is_local_ptr,
-                        options.task_type().c_str(),
-                        worker_type_ptr,
-                        num_speculative_tokens_ptr,
-                        speculative_algorithm_ptr,
-                        input_shm_size_ptr,
-                        output_shm_size_ptr,
-                        communication_backend_ptr,
-                        npu_kernel_backend_ptr,
-                        rank_tablefile_ptr,
-                        enable_graph_ptr,
-                        enable_graph_mode_decode_no_padding_ptr,
-                        enable_prefill_piecewise_graph_ptr,
-                        max_tokens_for_graph_mode_ptr,
-                        max_encoder_cache_size_ptr,
-                        dp_size_ptr,
-                        tp_size_ptr,
-                        sp_size_ptr,
-                        cfg_size_ptr,
-                        cp_size_ptr,
-                        ep_size_ptr,
-                        instance_role_ptr,
-                        indexer_cache_dtype_ptr,
-                        enable_mtp_draft_body_tp1_ptr,
-                        text_encoder_tp_size_ptr,
-                        enable_probabilistic_draft_ptr,
-                        kv_split_size_ptr,
-                        options.model_impl().c_str(),
-                        options.extension_impl().c_str(),
-                        enable_eplb_ptr,
-                        redundant_experts_num_str.c_str(),
-                        use_decode_only_load_ptr,
-                        max_prefill_chunk_str.c_str(),
-                        chunked_prefill_ptr,
-                        dp_fair_token_budget_ptr,
-                        vae_size_ptr,
-                        enable_graph_double_buffer_ptr,
-                        graph_decode_batch_size_limit_str.c_str(),
-                        layerwise_split_size_str.c_str(),
-                        enable_mm_encoder_dp_ptr,
-                        options.enable_graph_vmm_pool() ? "1" : "0",
-                        options.enable_prefix_cache() ? "1" : "0",
-                        options.enable_fia_decode() ? "1" : "0",
-                        options.profile_backend().c_str(),
-                        options.profile_dir().c_str(),
-                        options.enable_torch_compile() ? "1" : "0",
-                        options.enable_dsa_multi_stream() ? "1" : "0",
-                        options.enable_attn_dp_weight_sharding() ? "1" : "0",
-                        options.enable_return_mm_full_embeddings() ? "1" : "0",
-                        options.kv_cache_dtype().c_str(),
-                        options.disable_graph_warmup() ? "1" : "0",
-                        nullptr};
-  static_assert(std::size(argv) == spawn_worker_protocol::kArgumentCount + 1);
-  pid_t pid;
-  int status = posix_spawnp(
-      &pid, argv[0], nullptr, nullptr, const_cast<char**>(argv), environ);
-  if (status != 0) {
-    LOG(ERROR) << "posix_spawnp failed: " << strerror(status);
-    return;
-  }
-  use_spwan_worker_ = true;
-  spawned_worker_pid_ = pid;
-  LOG(INFO) << "Spawn worker success, pid: " << spawned_worker_pid_;
-  done.store(true);
-}
-
-void WorkerServer::prepare_shm(
-    const ParallelArgs& parallel_args,
-    const runtime::Options& options,
-    std::unique_ptr<SharedMemoryTransport>& input_shm_manager,
-    std::unique_ptr<SharedMemoryTransport>& output_shm_manager) {
-  if (options.is_local() && options.enable_shm()) {
-    bool is_creator;
-    int32_t dp_local_tp_size =
-        parallel_args.world_size() / parallel_args.dp_size();
-    int32_t dp_group = parallel_args.rank() / dp_local_tp_size;
-
-    std::string name_prefix =
-        "xllm_" + net::extract_port(options.master_node_addr().value());
-    std::string name = SharedMemoryTransport::create_unique_name(
-        name_prefix, dp_group, ForwardType::RAW_INPUT, parallel_args.rank());
-    input_shm_manager = std::make_unique<SharedMemoryTransport>(
-        name, options.input_shm_size(), is_creator, ForwardType::RAW_INPUT);
-    LOG(INFO) << "Create input shared memory manager with name: " << name;
-
-    name = SharedMemoryTransport::create_unique_name(
-        name_prefix, dp_group, ForwardType::RAW_OUTPUT, parallel_args.rank());
-    output_shm_manager = std::make_unique<SharedMemoryTransport>(
-        name, options.output_shm_size(), is_creator, ForwardType::RAW_OUTPUT);
-    LOG(INFO) << "Create output shared memory manager with name: " << name;
-  }
-}
-
-WorkerServer::WorkerServer(int32_t local_worker_idx,
-                           std::atomic<bool>& done,
-                           const ParallelArgs& parallel_args,
-                           const torch::Device& d,
-                           const runtime::Options& options,
-                           WorkerType worker_type,
-                           bool use_spawn_worker)
-    : server_name_("DistributeWorkerServer") {
-  options.validate_startup();
-  server_name_.append(std::to_string(options.server_idx()));
-  server_name_.append("_" + std::to_string(parallel_args.rank()));
-  // Eagle3/DFlash targets capture aux hidden states and don't support spawned
-  // workers yet.
-  const std::string& speculative_algorithm = options.speculative_algorithm();
-  if (use_spawn_worker && options.num_speculative_tokens() > 0 &&
-      SpeculativeConfig::requires_aux_hidden_capture(speculative_algorithm)) {
-    LOG(FATAL) << speculative_algorithm
-               << " does not support spawned workers yet. Disable offline "
-                  "spawn workers or use --speculative_algorithm=MTP.";
-  }
-
-  if (worker_type == WorkerType::LLM || worker_type == WorkerType::ELM ||
-      worker_type == WorkerType::VLM || worker_type == WorkerType::EVLM ||
-      worker_type == WorkerType::MMEVLM || worker_type == WorkerType::DIT) {
-    if (use_spawn_worker) {
-      // start worker in a spawn process(for offline inference worker.)
-      create_spawn_server(
-          local_worker_idx, done, parallel_args, d, options, worker_type);
-      return;
-    } else {
-      // worker process should handle SIGTREM and SIGINT signals.
-      signal(SIGINT, handle_signal);
-      signal(SIGTERM, handle_signal);
-
-      // start worker in a thread.
-      worker_thread_ =
-          std::make_unique<std::thread>(&WorkerServer::create_server,
-                                        this,
-                                        options,
-                                        std::ref(done),
-                                        d,
-                                        parallel_args,
-                                        local_worker_idx,
-                                        worker_type);
+WorkerServer::~WorkerServer() {
+  if (spawned_worker_pid_ <= 0) {
+    auto& registry = ServerRegistry::get_instance();
+    if (auto* server = registry.try_get_server(server_name_)) {
+      server->stop();
+      registry.unregister_server(server_name_);
     }
-  } else {
-    // TODO: support other model type later.
-    LOG(ERROR) << "Unsupported model type: " << worker_type;
-  }
-}
-
-bool WorkerServer::sync_master_node(const std::string& master_node_addr,
-                                    proto::AddressInfo& addr_info,
-                                    proto::CommUniqueIdList& uids) {
-  // Brpc connection resources
-  brpc::Channel channel;
-  brpc::ChannelOptions options;
-  options.connection_type = "single";
-  options.timeout_ms = 10000;
-  options.max_retry = 3;
-  if (channel.Init(master_node_addr.c_str(), "", &options) != 0) {
-    LOG(ERROR) << "Failed to initialize BRPC channel to " << master_node_addr;
-    return false;
-  }
-  proto::Collective_Stub stub(&channel);
-
-  // Retry until master node ready
-  int32_t try_count = 0;
-  brpc::Controller cntl;
-  constexpr int32_t kSleepTimeSecond = 3;
-  while (try_count <
-         ::xllm::ServiceConfig::get_instance().max_reconnect_count()) {
-    cntl.Reset();
-    stub.Sync(&cntl, &addr_info, &uids, nullptr);
-    if (cntl.Failed()) {
-      LOG(WARNING) << "Worker#" << addr_info.global_rank()
-                   << " try connect to engine server error, try again."
-                   << " Error message: " << cntl.ErrorText();
-      std::this_thread::sleep_for(std::chrono::seconds(kSleepTimeSecond));
-    } else {
-      LOG(INFO) << "Worker#" << addr_info.global_rank() << " connect to "
-                << master_node_addr << " success.";
-      break;
-    }
-    try_count++;
-  }
-
-  if (try_count >=
-      ::xllm::ServiceConfig::get_instance().max_reconnect_count()) {
-    LOG(ERROR) << "Worker#" << addr_info.global_rank() << " connect to "
-               << master_node_addr << " failed."
-               << " Error message: " << cntl.ErrorText();
-    return false;
-  }
-
-  return true;
-}
-
-WorkerServer::~WorkerServer() { stop(); }
-
-void WorkerServer::stop_spawn_worker() {
-  if (!use_spwan_worker_ || spawned_worker_pid_ <= 0) {
+    worker_thread_.join();
     return;
   }
 
@@ -587,7 +248,7 @@ void WorkerServer::stop_spawn_worker() {
   }
 
   int status = 0;
-  pid_t ret = waitpid(spawned_worker_pid_, &status, 0);
+  pid_t ret = waitpid(spawned_worker_pid_, &status, /*options=*/0);
   if (ret == spawned_worker_pid_) {
     LOG(INFO) << "Spawn worker(pid=" << spawned_worker_pid_
               << ") exited with status: " << status;
@@ -595,8 +256,162 @@ void WorkerServer::stop_spawn_worker() {
     LOG(WARNING) << "waitpid failed for spawn worker pid "
                  << spawned_worker_pid_ << ", errno: " << errno;
   }
+}
 
-  spawned_worker_pid_ = -1;
+void WorkerServer::create_spawn_server(int32_t global_rank,
+                                       const runtime::Options& options) {
+  const auto& master_node_addr = options.master_node_addr().value();
+  const auto local_rank = global_rank % options.devices().size();
+  std::string local_rank_str = std::to_string(local_rank);
+  std::string global_rank_str = std::to_string(global_rank);
+  std::string world_size_str = std::to_string(options.world_size());
+  std::string device_idx_str =
+      std::to_string(options.devices()[local_rank].index());
+  std::string block_size_str = std::to_string(options.block_size());
+  std::string max_tokens_per_batch_str =
+      std::to_string(options.max_tokens_per_batch());
+  std::string max_seqs_per_batch_str =
+      std::to_string(options.max_seqs_per_batch());
+  std::string input_shm_size_str = std::to_string(options.input_shm_size());
+  std::string output_shm_size_str = std::to_string(options.output_shm_size());
+  std::string instance_role_str = options.instance_role().to_string();
+  std::string num_speculative_tokens_str =
+      std::to_string(options.num_speculative_tokens());
+  const std::string graph_decode_batch_size_limit_str =
+      std::to_string(options.acl_graph_decode_batch_size_limit());
+  std::string max_tokens_for_graph_mode_str =
+      std::to_string(options.max_tokens_for_graph_mode());
+  const char* communication_backend_ptr =
+      ::xllm::ParallelConfig::get_instance().communication_backend().c_str();
+  const char* rank_tablefile_ptr =
+      ::xllm::EPLBConfig::get_instance().rank_tablefile().c_str();
+  std::string max_encoder_cache_size_str =
+      std::to_string(options.max_encoder_cache_size());
+  std::string dp_size_str = std::to_string(options.dp_size());
+  std::string ep_size_str = std::to_string(options.ep_size());
+  std::string cp_size_str = std::to_string(options.cp_size());
+  std::string kv_split_size_str = std::to_string(options.kv_split_size());
+  const std::string layerwise_split_size_str =
+      std::to_string(options.layerwise_split_size());
+  std::string tp_size_str = std::to_string(options.tp_size());
+  std::string sp_size_str = std::to_string(options.sp_size());
+  std::string cfg_size_str = std::to_string(options.cfg_size());
+  std::string text_encoder_tp_size_str =
+      std::to_string(options.text_encoder_tp_size());
+  const EplbWorkerConfig& eplb_worker_config = options.eplb_worker_config();
+  const std::string redundant_experts_num_str =
+      std::to_string(eplb_worker_config.redundant_experts_num);
+  const std::string max_prefill_chunk_str =
+      std::to_string(options.max_tokens_per_chunk_for_prefill());
+  const std::string vae_size_str = std::to_string(
+      options.backend() == "dit" &&
+              ModelConfig::is_python_model_impl(options.model_impl())
+          ? options.vae_size()
+          : 1);
+  std::string spawn_worker_bin_path =
+      options.spawn_worker_path() + "/spawn_worker";
+  LOG(INFO) << "Spawn worker path: " << spawn_worker_bin_path;
+  const char* cp_sharding_stage =
+      options.cp_size() <= 1
+          ? "disabled"
+          : (Platform::uses_model_cp_sharding() ? "model" : "worker");
+  LOG(INFO) << "Spawn worker CP config: cp_size=" << options.cp_size()
+            << ", global_world_size=" << options.world_size()
+            << ", global_rank=" << global_rank
+            << ", ep_size=" << options.ep_size()
+            << ", cp_sharding_stage=" << cp_sharding_stage
+            << ", instance_role=" << instance_role_str;
+  const char* argv[] = {
+      spawn_worker_bin_path.c_str(),
+      master_node_addr.c_str(),
+      local_rank_str.c_str(),
+      global_rank_str.c_str(),
+      world_size_str.c_str(),
+      device_idx_str.c_str(),
+      block_size_str.c_str(),
+      max_tokens_per_batch_str.c_str(),
+      max_seqs_per_batch_str.c_str(),
+      options.enable_shm() ? "1" : "0",
+      options.is_local() ? "1" : "0",
+      options.task_type().c_str(),
+      WorkerType(options).to_string(),
+      num_speculative_tokens_str.c_str(),
+      options.speculative_algorithm().c_str(),
+      input_shm_size_str.c_str(),
+      output_shm_size_str.c_str(),
+      communication_backend_ptr,
+      options.npu_kernel_backend().c_str(),
+      rank_tablefile_ptr,
+      options.enable_graph() ? "1" : "0",
+      options.enable_graph_mode_decode_no_padding() ? "1" : "0",
+      options.enable_prefill_piecewise_graph() ? "1" : "0",
+      max_tokens_for_graph_mode_str.c_str(),
+      max_encoder_cache_size_str.c_str(),
+      dp_size_str.c_str(),
+      tp_size_str.c_str(),
+      sp_size_str.c_str(),
+      cfg_size_str.c_str(),
+      cp_size_str.c_str(),
+      ep_size_str.c_str(),
+      instance_role_str.c_str(),
+      options.indexer_cache_dtype().c_str(),
+      options.enable_mtp_draft_body_tp1() ? "1" : "0",
+      text_encoder_tp_size_str.c_str(),
+      options.enable_probabilistic_draft() ? "1" : "0",
+      kv_split_size_str.c_str(),
+      options.model_impl().c_str(),
+      options.extension_impl().c_str(),
+      eplb_worker_config.enabled ? "1" : "0",
+      redundant_experts_num_str.c_str(),
+      eplb_worker_config.use_decode_only_load ? "1" : "0",
+      max_prefill_chunk_str.c_str(),
+      options.enable_chunked_prefill() ? "1" : "0",
+      options.enable_dp_fair_token_budget() ? "1" : "0",
+      vae_size_str.c_str(),
+      options.enable_graph_double_buffer() ? "1" : "0",
+      graph_decode_batch_size_limit_str.c_str(),
+      layerwise_split_size_str.c_str(),
+      options.enable_mm_encoder_dp() ? "1" : "0",
+      options.enable_graph_vmm_pool() ? "1" : "0",
+      options.enable_prefix_cache() ? "1" : "0",
+      options.enable_fia_decode() ? "1" : "0",
+      options.profile_backend().c_str(),
+      options.profile_dir().c_str(),
+      options.enable_torch_compile() ? "1" : "0",
+      options.enable_dsa_multi_stream() ? "1" : "0",
+      options.enable_attn_dp_weight_sharding() ? "1" : "0",
+      options.enable_return_mm_full_embeddings() ? "1" : "0",
+      options.kv_cache_dtype().c_str(),
+      options.disable_graph_warmup() ? "1" : "0",
+      nullptr};
+  static_assert(std::size(argv) == spawn_worker_protocol::kArgumentCount + 1);
+  const int status = posix_spawnp(&spawned_worker_pid_,
+                                  argv[0],
+                                  /*file_actions=*/nullptr,
+                                  /*attrp=*/nullptr,
+                                  const_cast<char**>(argv),
+                                  environ);
+  CHECK_EQ(status, 0) << "posix_spawnp failed: "
+                      << std::generic_category().message(status);
+  LOG(INFO) << "Spawn worker success, pid: " << spawned_worker_pid_;
+  ready_.decrement_count();
+}
+
+WorkerServer::WorkerServer(int32_t global_rank,
+                           const runtime::Options& options,
+                           bool use_spawn_worker) {
+  if (use_spawn_worker) {
+    create_spawn_server(global_rank, options);
+    return;
+  }
+
+  server_name_ = "DistributeWorkerServer" +
+                 std::to_string(options.server_idx()) + "_" +
+                 std::to_string(global_rank);
+  signal(SIGINT, handle_signal);
+  signal(SIGTERM, handle_signal);
+  worker_thread_ =
+      std::thread(&WorkerServer::create_server, this, options, global_rank);
 }
 
 }  // namespace xllm

@@ -44,6 +44,7 @@ limitations under the License.
 #include "core/framework/eplb/eplb_controller.h"
 #include "core/framework/model/model_type.h"
 #include "core/framework/model_loader/model_loader.h"
+#include "core/framework/parallel_state/parallel_topology.h"
 #include "core/framework/speculative/draft_config.h"
 #include "core/kv_cache/layout/kv_cache_allocation.h"
 #include "core/kv_cache/manager/kv_cache_manager_factory.h"
@@ -106,7 +107,8 @@ LLMEngine::LLMEngine(
               KVCacheConfig::get_instance().enable_shared_kv_cache(),
       });
   worker_clients_num_ = worker_clients_.size();
-  dp_local_size_ = get_workers_per_dp_rank(worker_clients_num_, dp_size_);
+  dp_local_size_ =
+      parallel_state::get_workers_per_dp_rank(worker_clients_num_, dp_size_);
   // MLU and NPU model-side CP both use orthogonal CP x attention-TP, so the
   // DP-local TP width is divided by CP.
   dp_local_tp_size_ = dp_local_size_ / cp_size;
