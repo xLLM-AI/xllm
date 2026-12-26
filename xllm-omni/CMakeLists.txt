@@ -21,38 +21,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   find_package(Python COMPONENTS Interpreter Development REQUIRED)
 endif()
 
-add_library(xllm_omni_objects OBJECT
-  api_service/dit_api_service.cpp
-  api_service/image_generation_service_impl.cpp
-  api_service/video_generation_service_impl.cpp
-  api_service/video_jobs_service.cpp
-  api_service/video_request_adapter.cpp
-  core/distributed_runtime/dit_collective_service.cpp
-  core/distributed_runtime/dit_engine.cpp
-  core/distributed_runtime/dit_master.cpp
-  core/distributed_runtime/dit_worker_model_codec.cpp
-  core/distributed_runtime/dit_worker_service.cpp
-  core/framework/batch/dit_batch.cpp
-  core/framework/batch/dit_forward_input_builder.cpp
-  core/framework/config/cache_dit_config.cpp
-  core/framework/config/dit_config.cpp
-  core/framework/model/dit_model_policy.cpp
-  core/framework/model_loader/dit_model_loader.cpp
-  core/framework/parallel_state/dit_parallel_args.cpp
-  core/framework/request/dit_input_sources.cpp
-  core/framework/request/dit_request.cpp
-  core/framework/request/dit_request_output.cpp
-  core/framework/request/dit_request_params.cpp
-  core/framework/request/dit_request_state.cpp
-  core/framework/request/dit_source_decoder.cpp
-  core/runtime/dit_forward_params.cpp
-  core/runtime/dit_worker.cpp
-  core/runtime/py_dit_model.cpp
-  core/scheduler/dit_scheduler.cpp
-  core/transport/dit_packed_codec.cpp
-  core/transport/dit_worker_transport.cpp
-  entrypoints/omni.cpp
-)
+add_library(xllm_omni_objects OBJECT)
 set_target_properties(xllm_omni_objects PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(xllm_omni_objects PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/..")
 target_link_libraries(xllm_omni_objects PUBLIC
@@ -60,6 +29,11 @@ target_link_libraries(xllm_omni_objects PUBLIC
   $<COMPILE_ONLY:unofficial::brpc::brpc>
   $<COMPILE_ONLY:Python::Python>
 )
+
+add_subdirectory(api_service)
+add_subdirectory(core)
+add_subdirectory(entrypoints)
+add_subdirectory(python)
 
 # The host exports its runtime and registries. Linking static host libraries
 # here would duplicate global configuration, metrics and protobuf descriptors.
@@ -75,5 +49,8 @@ if(TARGET xllm)
   # tree and the installed wheel.
   set_target_properties(xllm_omni PROPERTIES
     LIBRARY_OUTPUT_DIRECTORY "$<TARGET_FILE_DIR:xllm>")
+  if(BUILD_TESTING)
+    add_subdirectory(tests)
+  endif()
 endif()
 install(TARGETS xllm_omni LIBRARY DESTINATION . COMPONENT omni)

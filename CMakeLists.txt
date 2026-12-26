@@ -792,10 +792,7 @@ file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/mooncake_ha_runtime_libraries.txt"
 # target is visible to xllm, tests, and downstream extension fixtures.
 include(native_extension)
 add_subdirectory(xllm)
+add_subdirectory(tests)
 if(USE_NPU)
   add_subdirectory(xllm-omni)
-endif()
-add_subdirectory(tests)
-if(USE_NPU AND BUILD_TESTING)
-  add_subdirectory(xllm-omni/tests)
 endif()

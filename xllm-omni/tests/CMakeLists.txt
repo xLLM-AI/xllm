@@ -41,37 +41,25 @@ set(omni_test_deps
   nnopbase
 )
 
+# cc_test discovers all CPU cases at configure time. Collect their absolute
+# paths here so the suites share one executable and one set of host libraries.
+function(omni_cpu_test_sources)
+  list(TRANSFORM ARGN PREPEND "${CMAKE_CURRENT_SOURCE_DIR}/")
+  set_property(DIRECTORY "${CMAKE_CURRENT_FUNCTION_LIST_DIR}" APPEND
+    PROPERTY OMNI_CPU_TEST_SOURCES ${ARGN})
+endfunction()
+
+add_subdirectory(api_service)
+add_subdirectory(core)
+add_subdirectory(python)
+
+get_directory_property(omni_cpu_sources OMNI_CPU_TEST_SOURCES)
 cc_test(
   NAME
     xllm_omni_test
   CPU_ONLY
   SRCS
-    api_service/video_service_test.cpp
-    core/framework/batch/dit_batch_test.cpp
-    core/framework/batch/dit_forward_input_builder_test.cpp
-    core/framework/config/dit_config_test.cpp
-    core/framework/model_loader/dit_model_loader_test.cpp
-    core/framework/request/dit_media_sources_test.cpp
-    core/framework/request/dit_request_params_test.cpp
-    core/framework/request/dit_request_test.cpp
-    core/framework/request/dit_tensor_sources_test.cpp
-    core/scheduler/dit_scheduler_test.cpp
-    core/transport/dit_packed_input_test.cpp
-    core/transport/dit_protocol_test.cpp
-    core/transport/dit_shared_memory_test.cpp
-    core/transport/dit_transport_test.cpp
+    ${omni_cpu_sources}
   DEPS
     ${omni_test_deps}
 )
-
-cc_test(
-  NAME
-    dit_worker_service_test
-  SRCS
-    core/distributed_runtime/dit_worker_service_test.cpp
-  DEPS
-    ${omni_test_deps}
-)
-
-file(GLOB omni_python_tests CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/python/test_*.py")
-xllm_add_python_tests(${omni_python_tests})

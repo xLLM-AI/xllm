@@ -50,6 +50,10 @@ dependency tree from the corresponding host build in this checkout. For another
 build tree, pass the CMake toolchain and dependency paths through `CMAKE_ARGS`.
 The standalone wheel and the combined xLLM wheel contain the same backend files.
 
+For a CMake-only install, use the `omni` and `omni_python` components with
+the same xLLM package directory as the install prefix. Wheel builds use
+setuptools to package the Python modules.
+
 ## Code layout
 
 | Directory | Responsibility |
@@ -63,6 +67,11 @@ The standalone wheel and the combined xLLM wheel contain the same backend files.
 | [core/runtime](core/runtime) | Device execution and the Python pipeline bridge |
 | [python/dit](python/dit) | Python pipelines, models, Cache-DiT and offline weight conversion |
 | [tests](tests) | Native and Python backend tests |
+
+Each directory maintains its own `CMakeLists.txt`. Parent directories use
+`add_subdirectory()` to include their children. C++ directories add sources
+to `xllm_omni_objects`, so the backend and its tests share compiled objects.
+Python packages list their modules alongside the source files.
 
 The host owns the public protobuf contracts, device primitives, generic packed
 buffer utilities and worker connections. The backend imports host symbols at
