@@ -98,6 +98,7 @@ cc_library(
     worker.cpp
     worker_cache_layout_creator.cpp
     worker_impl.cpp
+    worker_residency_state.cpp
     worker_rendezvous.cpp
     decoder_worker_impl.cpp
     llm_worker_impl.cpp
@@ -106,7 +107,6 @@ cc_library(
     embed_worker_impl.cpp
     embed_vlm_worker_impl.cpp
     mm_embed_vlm_worker_impl.cpp
-    worker_client.cpp
     dit_forward_params.cpp
     draft_model_spec_worker_impl.cpp
     speculative_worker_impl.cpp

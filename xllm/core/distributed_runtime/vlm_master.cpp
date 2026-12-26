@@ -20,6 +20,7 @@ limitations under the License.
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <functional>
 #include <future>
 #include <memory>
 #include <stdexcept>
@@ -197,11 +198,9 @@ VLMMaster::VLMMaster(const Options& options)
         std::make_unique<SpeculativeEngineBase<VLMEngine>>(engine_options);
     draft_model_residency_coordinator_ =
         std::make_unique<ModelResidencyCoordinator>(
-            ModelResidencyCoordinator::Options{
-                .enabled = KVCacheConfig::get_instance().enable_vmm_kvcache() ||
-                           LoadConfig::get_instance().enable_vmm_weights(),
-                .model_id = engine_options.model_id()},
-            speculative_engine_->get_distributed_worker_manager());
+            engine_options.model_id(),
+            share_worker_clients(
+                speculative_engine_->get_distributed_worker_manager()));
   } else {
     vlm_engine_ = std::make_unique<VLMEngine>(engine_options);
   }
@@ -211,11 +210,8 @@ VLMMaster::VLMMaster(const Options& options)
       speculative_engine_.get());
   if (vlm_engine_ != nullptr) {
     model_residency_coordinator_ = std::make_shared<ModelResidencyCoordinator>(
-        ModelResidencyCoordinator::Options{
-            .enabled = KVCacheConfig::get_instance().enable_vmm_kvcache() ||
-                       LoadConfig::get_instance().enable_vmm_weights(),
-            .model_id = engine_options.model_id()},
-        distributed_worker_manager_);
+        engine_options.model_id(),
+        share_worker_clients(distributed_worker_manager_));
   }
   if (!is_leader()) {
     return;
@@ -226,7 +222,7 @@ VLMMaster::VLMMaster(const Options& options)
           .dp_size = options_.dp_size(),
           .prefetch_timeout_ms = options_.prefetch_timeout(),
           .prefetch_batch_size = options_.prefetch_batch_size()},
-      distributed_worker_manager_);
+      share_worker_clients(distributed_worker_manager_));
 
   auto finish_engine_initialization = [this, &engine_options](auto* engine) {
     if (auto* manager = engine->kv_cache_manager();
@@ -244,30 +240,18 @@ VLMMaster::VLMMaster(const Options& options)
     }
   };
   if (use_speculative_engine) {
-    const LLMEngine::ModelInitCallback prepare_draft =
-        [this](const ModelLoader& model_loader,
-               int64_t num_layers,
-               int32_t dp_size,
-               int32_t tp_size,
-               MasterStatus master_status) {
-          return draft_model_residency_coordinator_->initialize_model(
-              model_loader, num_layers, dp_size, tp_size, master_status);
-        };
     CHECK(speculative_engine_->init(
-        options_.master_status(), prepare_draft, kv_transfer_coordinator_));
+        options_.master_status(),
+        std::bind_front(&ModelResidencyCoordinator::initialize_model,
+                        draft_model_residency_coordinator_.get()),
+        kv_transfer_coordinator_));
     finish_engine_initialization(speculative_engine_.get());
   } else {
-    const VLMEngine::ModelInitCallback prepare_model =
-        [this](const ModelLoader& loader,
-               int64_t num_layers,
-               int32_t dp_size,
-               int32_t tp_size,
-               MasterStatus status) {
-          return model_residency_coordinator_->initialize_model(
-              loader, num_layers, dp_size, tp_size, status);
-        };
     CHECK(vlm_engine_->init(
-        master_status_, prepare_model, kv_transfer_coordinator_));
+        master_status_,
+        std::bind_front(&ModelResidencyCoordinator::initialize_model,
+                        model_residency_coordinator_.get()),
+        kv_transfer_coordinator_));
     CHECK(model_residency_coordinator_->finish_initialization(master_status_));
     finish_engine_initialization(vlm_engine_.get());
   }
@@ -817,11 +801,12 @@ bool VLMMaster::wakeup(const WakeupOptions& options) {
 }
 
 bool VLMMaster::link_p2p(const std::vector<std::string>& remote_addrs) {
-  return distributed_worker_manager_->link_p2p(remote_addrs);
+  return distributed_worker_manager_->set_p2p_link(remote_addrs, /*link=*/true);
 }
 
 bool VLMMaster::unlink_p2p(const std::vector<std::string>& remote_addrs) {
-  return distributed_worker_manager_->unlink_p2p(remote_addrs);
+  return distributed_worker_manager_->set_p2p_link(remote_addrs,
+                                                   /*link=*/false);
 }
 
 void VLMMaster::run() {

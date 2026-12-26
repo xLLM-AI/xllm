@@ -15,8 +15,6 @@ limitations under the License.
 
 #pragma once
 
-#include <torch/types.h>
-
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -44,8 +42,6 @@ class KVCacheManagerFactory final {
   static KVCacheManagerFactoryResult create(
       const KVCacheCapacity& kv_cache_capacity,
       const ModelArgs& model_args,
-      int64_t world_size,
-      torch::ScalarType dtype,
       KVCacheManagerOptions options,
       const PrefillPolicy& prefill_policy,
       std::shared_ptr<KVTransferCoordinatorBase> transfer_coordinator,

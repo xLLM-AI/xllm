@@ -16,15 +16,11 @@ limitations under the License.
 
 #pragma once
 
-#include <gflags/gflags.h>
-
 #include <memory>
 #include <string>
 #include <vector>
 
-#include "common/macros.h"
 #include "core/distributed_runtime/distributed_worker_manager.h"
-#include "core/framework/batch/dit_forward_input_factory.h"
 #include "engine.h"
 #include "framework/batch/dit_batch.h"
 
@@ -32,11 +28,7 @@ namespace xllm {
 
 class DiTEngine : public Engine {
  public:
-  DiTEngine(const runtime::Options& options,
-            std::shared_ptr<DistributedWorkerManager>
-                distributed_worker_manager = nullptr);
-
-  ~DiTEngine() = default;
+  explicit DiTEngine(const runtime::Options& options);
 
   DiTForwardOutput step(std::vector<DiTBatch>& batch);
   using EncodingGroup = std::vector<std::shared_ptr<DiTRequest>>;
@@ -49,46 +41,19 @@ class DiTEngine : public Engine {
 
   bool init();
 
-  // return the active activation memory
-
   std::shared_ptr<DistributedWorkerManager> get_distributed_worker_manager()
       const {
     return distributed_worker_manager_;
   }
 
- protected:
+ private:
   folly::SemiFuture<DiTForwardOutput> execute(const DiTForwardInput& input,
-                                              int32_t first_rank,
-                                              int32_t worker_count);
+                                              int32_t first_rank);
+
+  std::shared_ptr<DistributedWorkerManager> distributed_worker_manager_;
+  runtime::Options options_;
   int32_t encoder_replicas_ = 1;
   int32_t workers_per_encoder_group_ = 0;
-
-  // worker client which is used for call worker
-  // The reason for adding a worker client is to unify the
-  // access code for both local and remote workers, thereby
-  // introducing an additional worker_client abstraction.
-  std::vector<std::shared_ptr<WorkerClient>> worker_clients_;
-
-  // For multi-node serving
-  // engine brpc server, all workers connect to engine_server_,
-  // engine_server_ will send a UniqueId for workers to
-  // create process group. And workers send worker brpc server
-  // address to engine, engine will create WorkerClient for each worker.
-  // Engine call workers to step via these WorkerClients.
-  std::shared_ptr<DistributedWorkerManager> distributed_worker_manager_ =
-      nullptr;
-
-  std::unique_ptr<DiTForwardInputFactory> forward_input_factory_;
-
- private:
-  // setup workers internal
-  void setup_workers(const runtime::Options& options);
-  // init models
-  bool init_model();
-  // options
-  runtime::Options options_;
-  // num of worker_clients
-  int64_t worker_clients_num_;
 };
 
 }  // namespace xllm

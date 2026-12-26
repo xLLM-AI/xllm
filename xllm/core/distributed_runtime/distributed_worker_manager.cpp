@@ -18,8 +18,10 @@ limitations under the License.
 #include <folly/futures/Future.h>
 #include <glog/logging.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <thread>
 #include <unordered_set>
 #include <utility>
@@ -30,6 +32,7 @@ limitations under the License.
 #include "core/distributed_runtime/worker_server.h"
 #include "core/framework/config/service_config.h"
 #include "core/framework/parallel_state/parallel_args.h"
+#include "core/framework/parallel_state/parallel_topology.h"
 #include "core/kv_cache/manager/kv_cache_manager.h"
 #include "core/kv_cache/transfer/kv_store_backend.h"
 #include "core/transport/worker_transport.h"
@@ -37,20 +40,90 @@ limitations under the License.
 #if defined(USE_CUDA) || defined(USE_MLU) || defined(USE_DCU)
 #include "core/platform/numa_utils.h"
 #endif
+#include "core/util/env_var.h"
 #include "core/util/net.h"
 #include "core/util/threadpool.h"
 #include "server/xllm_server_registry.h"
 
 namespace xllm {
 
-bool DistributedWorkerManager::init_model(const std::string& model_path,
-                                          int32_t random_seed,
-                                          MasterStatus master_status) const {
-  std::vector<folly::SemiFuture<bool>> futures;
+void DistributedWorkerManager::warmup_process_group() const {
+#if !defined(USE_NPU)
+  if (worker_clients_.size() <= 1) {
+    return;
+  }
+  std::vector<folly::SemiFuture<folly::Unit>> futures;
   futures.reserve(worker_clients_.size());
   for (const auto& worker : worker_clients_) {
-    futures.push_back(
-        worker->init_model_async(model_path, random_seed, master_status));
+    futures.emplace_back(worker->warmup_process_group_async());
+  }
+  const auto timeout = util::get_int_env(
+      /*key=*/"XLLM_PROCESS_GROUP_ASYNC_TIMEOUT_SECONDS", /*defaultValue=*/4);
+  folly::collectAll(futures).within(std::chrono::seconds(timeout)).get();
+#endif
+}
+
+bool DistributedWorkerManager::start_profile() {
+  std::lock_guard<std::mutex> lock(profile_mutex_);
+  LOG(INFO) << "Starting profiler on " << worker_clients_.size()
+            << " worker(s).";
+  if (!profile_workers(/*is_start=*/true)) {
+    // A partially successful broadcast must not leave other workers tracing.
+    if (!profile_workers(/*is_start=*/false)) {
+      LOG(ERROR) << "Failed to clean up profiling on some workers. "
+                    "Retry /stop_profile.";
+    }
+    return false;
+  }
+  return true;
+}
+
+bool DistributedWorkerManager::stop_profile() {
+  std::lock_guard<std::mutex> lock(profile_mutex_);
+  LOG(INFO) << "Stopping profiler on " << worker_clients_.size()
+            << " worker(s).";
+  return profile_workers(/*is_start=*/false);
+}
+
+bool DistributedWorkerManager::profile_workers(bool is_start) {
+  if (worker_clients_.empty()) {
+    LOG(ERROR) << "No worker clients available for profiling.";
+    return false;
+  }
+
+  std::vector<folly::SemiFuture<bool>> futures;
+  futures.reserve(worker_clients_.size());
+  for (auto& worker : worker_clients_) {
+    futures.emplace_back(is_start ? worker->start_profile_async()
+                                  : worker->stop_profile_async());
+  }
+
+  auto results = folly::collectAll(futures).get();
+  bool success = true;
+  for (const auto& result : results) {
+    if (result.hasException()) {
+      LOG(ERROR) << "Profiling worker RPC failed: "
+                 << result.exception().what();
+      success = false;
+      continue;
+    }
+    if (!result.value()) {
+      LOG(ERROR) << "Profiling failed on a worker (start=" << is_start << ").";
+      success = false;
+    }
+  }
+
+  return success;
+}
+
+namespace {
+
+template <typename Start>
+bool run_on_workers(const WorkerClientList& workers, Start start) {
+  std::vector<folly::SemiFuture<bool>> futures;
+  futures.reserve(workers.size());
+  for (const auto& worker : workers) {
+    futures.emplace_back(start(*worker));
   }
   const auto results = folly::collectAll(futures).get();
   for (const auto& result : results) {
@@ -61,12 +134,34 @@ bool DistributedWorkerManager::init_model(const std::string& model_path,
   return true;
 }
 
+}  // namespace
+
+bool DistributedWorkerManager::init_model(const std::string& model_path,
+                                          int32_t random_seed,
+                                          MasterStatus master_status) const {
+  return run_on_workers(worker_clients_, [&](WorkerClient& worker) {
+    return worker.init_model_async(model_path, random_seed, master_status);
+  });
+}
+
+bool DistributedWorkerManager::allocate_kv_cache(
+    const KVCacheAllocation& allocation,
+    InstanceRole role) const {
+  const auto allocate =
+      role == InstanceRole::DEFAULT
+          ? &WorkerClient::allocate_kv_cache_async
+          : &WorkerClient::allocate_kv_cache_with_transfer_async;
+  return run_on_workers(worker_clients_, [&](WorkerClient& worker) {
+    return std::invoke(allocate, worker, allocation);
+  });
+}
+
 void DistributedWorkerManager::connect_global_kv_store(
     KVCacheManager& manager,
     const runtime::Options& options) const {
-  CHECK(!worker_clients_.empty() &&
-        worker_clients_.size() % options.dp_size() == 0);
-  const size_t workers_per_dp = worker_clients_.size() / options.dp_size();
+  CHECK(!worker_clients_.empty());
+  const size_t workers_per_dp = parallel_state::get_workers_per_dp_rank(
+      worker_clients_.size(), options.dp_size());
   std::vector<StoreKeyPrefixes> layouts(options.dp_size());
   for (size_t rank = 0; rank < worker_clients_.size(); ++rank) {
     proto::StoreKeyLayout layout;
@@ -122,20 +217,12 @@ DistributedWorkerManager::DistributedWorkerManager(
     start_health_checks();
   }
   wait_for_worker_servers();
-  runtime_resources_started_ = true;
 }
-
-DistributedWorkerManager::DistributedWorkerManager(
-    std::vector<std::shared_ptr<WorkerClient>> worker_clients)
-    : worker_clients_(std::move(worker_clients)) {}
 
 DistributedWorkerManager::~DistributedWorkerManager() {
   std::lock_guard<std::mutex> lock(link_mutex_);
   // Drain connection work while the worker clients and servers are still alive.
   link_threadpool_.reset();
-  if (!runtime_resources_started_) {
-    return;
-  }
   HealthCheckManager::instance().stop_health_check_thread();
 
   XllmServer* collective_server =
@@ -168,198 +255,62 @@ void DistributedWorkerManager::get_cache_info(
   }
 }
 
-void DistributedWorkerManager::ensure_link_threadpool() {
-  if (link_threadpool_ != nullptr) {
-    return;
+template <typename Operation>
+bool DistributedWorkerManager::run_link_tasks(Operation operation) {
+  if (worker_clients_.empty()) {
+    LOG(ERROR) << "Only the leader node can change worker connections.";
+    return false;
   }
-  link_threadpool_ = std::make_unique<ThreadPool>(
-      /*num_threads=*/worker_clients_.size(),
-      /*cpu_binding=*/false,
-      /*pool_name=*/"DistributedWorkerManager.link");
+  std::lock_guard<std::mutex> lock(link_mutex_);
+  if (!link_threadpool_) {
+    link_threadpool_ = std::make_unique<ThreadPool>(
+        worker_clients_.size(),
+        /*cpu_binding=*/false,
+        /*pool_name=*/"DistributedWorkerManager.link");
+  }
+
+  std::atomic<bool> success{true};
+  TaskGroup tasks(static_cast<int32_t>(worker_clients_.size()));
+  for (size_t rank = 0; rank < worker_clients_.size(); ++rank) {
+    link_threadpool_->schedule(tasks.wrap([&, rank] {
+      if (!operation(rank)) {
+        LOG(ERROR) << "Connection update failed for worker " << rank;
+        success = false;
+      }
+    }));
+  }
+  tasks.wait();
+  return success;
 }
 
-bool DistributedWorkerManager::link_cluster(
+bool DistributedWorkerManager::set_cluster_link(
     const std::vector<uint64_t>& cluster_ids,
     const std::vector<std::string>& addrs,
     const std::vector<uint16_t>& ports,
-    int32_t src_dp_size,
-    int32_t src_kv_split_size) {
-  std::lock_guard<std::mutex> lock(link_mutex_);
-  if (worker_clients_.empty()) {
-    LOG(ERROR) << "Only the leader node can link clusters.";
-    return false;
-  }
-  const int32_t src_world_size = static_cast<int32_t>(cluster_ids.size());
-  if (src_dp_size <= 0 || src_kv_split_size <= 0 || src_world_size <= 0 ||
-      src_world_size % src_dp_size != 0 ||
-      (src_world_size / src_dp_size) % src_kv_split_size != 0 ||
-      addrs.size() != cluster_ids.size() ||
-      ports.size() != cluster_ids.size()) {
-    LOG(ERROR) << "Invalid source topology for cache layout negotiation.";
-    return false;
-  }
-  ensure_link_threadpool();
-
-  // Every D worker negotiates with all P workers. Logical shard intersection
-  // determines which edges carry bytes; modulo TP routing cannot represent
-  // non-integer TP changes or KV-head replication.
-  std::vector<folly::SemiFuture<bool>> futures;
-  futures.reserve(worker_clients_.size());
-  for (size_t worker_rank = 0; worker_rank < worker_clients_.size();
-       ++worker_rank) {
-    folly::Promise<bool> promise;
-    auto future = promise.getSemiFuture();
-    link_threadpool_->schedule([this,
-                                promise = std::move(promise),
-                                worker_rank,
-                                &cluster_ids,
-                                &addrs,
-                                &ports]() mutable {
-      promise.setValue(worker_clients_[worker_rank]->link_cluster(
-          cluster_ids, addrs, ports));
-    });
-    futures.emplace_back(std::move(future));
-  }
-
-  auto results = folly::collectAll(futures).get();
-  for (const auto& result : results) {
-    if (!result.value()) {
-      LOG(ERROR) << "Link cluster failed.";
-      return false;
-    }
-  }
-  return true;
+    bool link) {
+  // Each decode worker negotiates all source edges, including replicated KV
+  // heads.
+  const auto update =
+      link ? &WorkerClient::link_cluster : &WorkerClient::unlink_cluster;
+  return run_link_tasks([&](size_t rank) {
+    return std::invoke(
+        update, *worker_clients_[rank], cluster_ids, addrs, ports);
+  });
 }
 
-bool DistributedWorkerManager::unlink_cluster(
-    const std::vector<uint64_t>& cluster_ids,
-    const std::vector<std::string>& addrs,
-    const std::vector<uint16_t>& ports,
-    int32_t src_dp_size,
-    int32_t src_kv_split_size) {
-  std::lock_guard<std::mutex> lock(link_mutex_);
-  if (worker_clients_.empty()) {
-    LOG(ERROR) << "Only the leader node can unlink clusters.";
-    return false;
-  }
-  const int32_t src_world_size = static_cast<int32_t>(cluster_ids.size());
-  if (src_dp_size <= 0 || src_kv_split_size <= 0 || src_world_size <= 0 ||
-      src_world_size % src_dp_size != 0 ||
-      (src_world_size / src_dp_size) % src_kv_split_size != 0 ||
-      addrs.size() != cluster_ids.size() ||
-      ports.size() != cluster_ids.size()) {
-    LOG(ERROR) << "Invalid source topology for cache unlink.";
-    return false;
-  }
-  ensure_link_threadpool();
-
-  // Symmetric to link_cluster: close every negotiated source edge.
-  std::vector<folly::SemiFuture<bool>> futures;
-  futures.reserve(worker_clients_.size());
-  for (size_t worker_rank = 0; worker_rank < worker_clients_.size();
-       ++worker_rank) {
-    folly::Promise<bool> promise;
-    auto future = promise.getSemiFuture();
-    link_threadpool_->schedule([this,
-                                promise = std::move(promise),
-                                worker_rank,
-                                &cluster_ids,
-                                &addrs,
-                                &ports]() mutable {
-      promise.setValue(worker_clients_[worker_rank]->unlink_cluster(
-          cluster_ids, addrs, ports));
-    });
-    futures.emplace_back(std::move(future));
-  }
-
-  auto results = folly::collectAll(futures).get();
-  for (const auto& result : results) {
-    if (!result.value()) {
-      LOG(ERROR) << "Unlink cluster failed.";
-      return false;
-    }
-  }
-  return true;
-}
-
-bool DistributedWorkerManager::link_p2p(
-    const std::vector<std::string>& remote_addrs) {
-  std::lock_guard<std::mutex> lock(link_mutex_);
-  if (worker_clients_.empty()) {
-    LOG(ERROR) << "Only the leader node can link P2P addresses.";
-    return false;
-  }
+bool DistributedWorkerManager::set_p2p_link(
+    const std::vector<std::string>& remote_addrs,
+    bool link) {
   if (remote_addrs.size() != worker_clients_.size()) {
     LOG(ERROR) << "remote_addrs size " << remote_addrs.size()
                << " != worker_clients_num " << worker_clients_.size();
     return false;
   }
-  ensure_link_threadpool();
-
-  std::vector<folly::SemiFuture<bool>> futures;
-  futures.reserve(worker_clients_.size());
-  for (size_t worker_rank = 0; worker_rank < worker_clients_.size();
-       ++worker_rank) {
-    folly::Promise<bool> promise;
-    auto future = promise.getSemiFuture();
-    link_threadpool_->schedule([this,
-                                promise = std::move(promise),
-                                worker_rank,
-                                &remote_addrs]() mutable {
-      promise.setValue(
-          worker_clients_[worker_rank]->link_p2p(remote_addrs[worker_rank]));
-    });
-    futures.emplace_back(std::move(future));
-  }
-
-  auto results = folly::collectAll(futures).get();
-  for (const auto& result : results) {
-    if (!result.value()) {
-      LOG(ERROR) << "Link P2P failed.";
-      return false;
-    }
-  }
-  return true;
-}
-
-bool DistributedWorkerManager::unlink_p2p(
-    const std::vector<std::string>& remote_addrs) {
-  std::lock_guard<std::mutex> lock(link_mutex_);
-  if (worker_clients_.empty()) {
-    LOG(ERROR) << "Only the leader node can unlink P2P addresses.";
-    return false;
-  }
-  if (remote_addrs.size() != worker_clients_.size()) {
-    LOG(ERROR) << "remote_addrs size " << remote_addrs.size()
-               << " != worker_clients_num " << worker_clients_.size();
-    return false;
-  }
-  ensure_link_threadpool();
-
-  std::vector<folly::SemiFuture<bool>> futures;
-  futures.reserve(worker_clients_.size());
-  for (size_t worker_rank = 0; worker_rank < worker_clients_.size();
-       ++worker_rank) {
-    folly::Promise<bool> promise;
-    auto future = promise.getSemiFuture();
-    link_threadpool_->schedule([this,
-                                promise = std::move(promise),
-                                worker_rank,
-                                &remote_addrs]() mutable {
-      promise.setValue(
-          worker_clients_[worker_rank]->unlink_p2p(remote_addrs[worker_rank]));
-    });
-    futures.emplace_back(std::move(future));
-  }
-
-  auto results = folly::collectAll(futures).get();
-  for (const auto& result : results) {
-    if (!result.value()) {
-      LOG(ERROR) << "Unlink P2P failed.";
-      return false;
-    }
-  }
-  return true;
+  const auto update =
+      link ? &WorkerClient::link_p2p : &WorkerClient::unlink_p2p;
+  return run_link_tasks([&](size_t rank) {
+    return std::invoke(update, *worker_clients_[rank], remote_addrs[rank]);
+  });
 }
 
 namespace {
@@ -545,10 +496,7 @@ void DistributedWorkerManager::connect_worker_clients(
     auto transport = std::make_unique<WorkerTransport>(
         it->second, rank, dp_local_tp_size, options);
     worker_clients_.emplace_back(
-        std::make_shared<RemoteWorker>(rank,
-                                       it->second,
-                                       devices[rank % each_node_ranks],
-                                       std::move(transport)));
+        std::make_shared<RemoteWorker>(rank, it->second, std::move(transport)));
   }
 }
 
@@ -573,6 +521,11 @@ void DistributedWorkerManager::wait_for_worker_servers() const {
       std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
   }
+}
+
+std::shared_ptr<const WorkerClientList> share_worker_clients(
+    const std::shared_ptr<DistributedWorkerManager>& manager) {
+  return {manager, &manager->get_worker_clients()};
 }
 
 }  // namespace xllm

@@ -16,14 +16,8 @@ limitations under the License.
 
 #include "core/distributed_runtime/llm_engine.h"
 
-#include <absl/strings/str_format.h>
-#include <absl/time/clock.h>
-#include <gflags/gflags.h>
 #include <glog/logging.h>
 
-#include <algorithm>
-#include <boost/algorithm/string.hpp>
-#include <chrono>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -33,11 +27,9 @@ limitations under the License.
 #include "core/common/global_flags.h"
 #include "core/common/prefill_policy.h"
 #include "core/common/types.h"
-#include "core/distributed_runtime/distributed_vmm_coordinator.h"
 #include "core/distributed_runtime/kv_capacity_planner.h"
 #include "core/distributed_runtime/worker_step_dispatch.h"
 #include "core/framework/config/kv_cache_config.h"
-#include "core/framework/config/load_config.h"
 #include "core/framework/config/model_config.h"
 #include "core/framework/config/service_config.h"
 #include "core/framework/config/speculative_config.h"
@@ -49,47 +41,21 @@ limitations under the License.
 #include "core/kv_cache/manager/kv_cache_manager_factory.h"
 #include "core/kv_cache/storage/host_cache_layout.h"
 #include "core/platform/platform.h"
-#include "core/util/tensor_helper.h"
-#include "core/util/tensor_options.h"
-#include "framework/model/model_args.h"
-#include "runtime/decode_graph_bucket.h"
-#include "runtime/llm_worker_impl.h"
-#include "runtime/worker.h"
-#include "server/xllm_server_registry.h"
-#include "util/env_var.h"
+#include "core/util/timer.h"
 #include "util/pretty_print.h"
 #include "util/utils.h"
 
 namespace xllm {
 
-LLMEngine::LLMEngine(
-    const runtime::Options& options,
-    std::shared_ptr<DistributedWorkerManager> distributed_worker_manager)
+TokenEngine::TokenEngine(const runtime::Options& options)
     : options_(options),
-      distributed_worker_manager_(std::move(distributed_worker_manager)) {
-  options_.validate_startup();
-  auto master_node_addr = options.master_node_addr().value_or("");
-  CHECK(!master_node_addr.empty())
-      << " LLM need to set master node addr, Please set --master_node_addr.";
-  const auto& devices = options_.devices();
-  CHECK_GT(devices.size(), 0) << "At least one device is required";
-
-  CHECK(!devices[0].is_cpu()) << "CPU device is not supported";
-  const auto device_type = devices[0].type();
-  for (const auto device : devices) {
-    CHECK_EQ(device.type(), device_type)
-        << "All devices should be the same type";
-  }
-
-  // setup all workers and create worker clients in nnode_rank=0 engine side.
-  setup_workers(options);
-
-  dp_size_ = options_.dp_size();
-  const uint32_t cp_size = options_.cp_size();
+      distributed_worker_manager_(
+          std::make_shared<DistributedWorkerManager>(options_)) {
+  distributed_worker_manager_->warmup_process_group();
   forward_input_factory_ =
       std::make_unique<ForwardInputFactory>(ForwardInputFactoryOptions{
-          .dp_size = dp_size_,
-          .cp_size = cp_size,
+          .dp_size = static_cast<uint32_t>(options_.dp_size()),
+          .cp_size = static_cast<uint32_t>(options_.cp_size()),
           .input_options = {.kv_split_size = options_.kv_split_size(),
                             .build_execution_batch =
                                 ModelConfig::is_python_model_impl(
@@ -97,7 +63,8 @@ LLMEngine::LLMEngine(
                             .enable_json_object_output =
                                 options_.enable_json_object_output(),
                             .build_eplb_decode_token_mask =
-                                options_.eplb_worker_config().enabled},
+                                options_.eplb_worker_config().enabled,
+                            .use_vlm_transport = options_.backend() == "vlm"},
           .max_tokens_per_batch =
               static_cast<int64_t>(options_.max_tokens_per_batch()),
           .enable_graph = options_.enable_graph(),
@@ -105,79 +72,25 @@ LLMEngine::LLMEngine(
           .enable_shared_kv_cache_deltas =
               KVCacheConfig::get_instance().enable_shared_kv_cache(),
       });
-  worker_clients_num_ = worker_clients_.size();
-  dp_local_size_ = get_workers_per_dp_rank(worker_clients_num_, dp_size_);
-  // MLU and NPU model-side CP both use orthogonal CP x attention-TP, so the
-  // DP-local TP width is divided by CP.
-  dp_local_tp_size_ = dp_local_size_ / cp_size;
-
-  process_group_test();
 }
 
-LLMEngine::~LLMEngine() = default;
+TokenEngine::~TokenEngine() = default;
 
-void LLMEngine::process_group_test() {
-#if !defined(USE_NPU)
-  // In multi-node serving mode, only driver engine
-  // create worker_clients_.
-  if (worker_clients_num_ > 1) {
-    // test process group
-    std::vector<folly::SemiFuture<folly::Unit>> futures;
-    futures.reserve(worker_clients_num_);
-    for (auto& worker : worker_clients_) {
-      futures.emplace_back(worker->process_group_test_async());
-    }
-    // Wait for all futures to complete with a configurable timeout.
-    // The timeout can be adjusted via the
-    // XLLM_PROCESS_GROUP_ASYNC_TIMEOUT_SECONDS environment variable (default: 4
-    // seconds). This is particularly important in multi-node multi-device
-    // scenarios where network latency may require a longer timeout period.
-    const int timeout_seconds = util::get_process_group_test_timeout_seconds();
-    folly::collectAll(futures)
-        .within(std::chrono::seconds(timeout_seconds))
-        .get();
-  }
-#endif
-}
-
-bool LLMEngine::init(MasterStatus master_status) {
-  return init(master_status, /*prepare_model=*/{});
-}
-
-bool LLMEngine::init(
+bool TokenEngine::init(
     MasterStatus master_status,
     const ModelInitCallback& prepare_model,
     std::shared_ptr<KVTransferCoordinatorBase> transfer_coordinator) {
-  if (!init_model(master_status, prepare_model)) {
-    LOG(ERROR) << "Failed to init model from: " << options_.model_path();
-    return false;
-  }
-
-  eplb_controller_ =
-      EplbController::create(args_,
-                             static_cast<int32_t>(worker_clients_num_),
-                             options_.ep_size(),
-                             options_.eplb_controller_config());
-  forward_input_factory_->set_eplb_controller(eplb_controller_.get());
-
-  if (!allocate_kv_cache(plan_kv_cache(), std::move(transfer_coordinator))) {
-    LOG(ERROR) << "Failed to initialize kv cache";
-    return false;
-  } else {
-    LOG(INFO) << "Successfully initialized kv cache";
-  }
-
-  return true;
+  auto planner = init_model(master_status, prepare_model);
+  return planner &&
+         allocate_kv_cache(*planner, std::move(transfer_coordinator));
 }
 
-bool LLMEngine::init_model(MasterStatus master_status,
-                           const ModelInitCallback& prepare_model) {
+std::optional<KVCapacityPlanner> TokenEngine::init_model(
+    MasterStatus master_status,
+    const ModelInitCallback& prepare_model) {
   const std::string& model_path = options_.model_path();
   ModelArgsAdapter adapt_args;
-  if (options_.is_draft_engine()) {
-    adapt_args = build_draft_model_args_adapter(
-        options_.speculative_algorithm(), options_.model_impl());
-  } else if (options_.num_speculative_tokens() > 0) {
+  if (options_.num_speculative_tokens() > 0) {
     adapt_args = build_target_model_args_adapter(
         options_.speculative_algorithm(), options_.draft_model_path());
   }
@@ -186,44 +99,33 @@ bool LLMEngine::init_model(MasterStatus master_status,
   LOG(INFO) << "Initializing model from: " << model_path;
 
   args_ = model_loader->model_args();
-  if (options_.is_draft_engine()) {
-    options_.validate(args_.model_type());
-  }
+  tokenizer_ = model_loader->tokenizer();
+  CHECK(tokenizer_ != nullptr);
+  tokenizer_args_ = model_loader->tokenizer_args();
 
-  // A draft engine is fed token ids and detokenized by the target, so it
-  // shares the target vocabulary and loads no tokenizer of its own.
-  if (!options_.is_draft_engine()) {
-    tokenizer_ = model_loader->tokenizer();
-    CHECK(tokenizer_ != nullptr);
-    tokenizer_args_ = model_loader->tokenizer_args();
-  }
+  KVCapacityPlanner planner(args_,
+                            options_,
+                            distributed_worker_manager_->get_worker_clients(),
+                            master_status);
 
-  dtype_ = util::parse_dtype(args_.dtype(), options_.devices()[0]);
-  LOG(INFO) << "Block info, block_size: " << options_.block_size()
-            << ", n_layers: " << args_.n_layers() << ", dtype: " << dtype_
-            << ", kv_cache_dtype: " << options_.kv_cache_dtype();
-
-  if (tokenizer_ != nullptr) {
-    const int64_t tokenizer_vocab_size = tokenizer_->vocab_size();
-    int64_t model_vocab_size = args_.vocab_size();
-    if (tokenizer_vocab_size != model_vocab_size) {
-      // use tokenizer vocab size if model vocab size is not set
-      if (model_vocab_size <= 0) {
-        LOG(WARNING) << "Model vocab size is not set, using tokenizer vocab "
-                        "size: "
-                     << tokenizer_vocab_size;
-        args_.vocab_size(tokenizer_vocab_size);
-      } else if (tokenizer_vocab_size > model_vocab_size) {
-        LOG(WARNING) << "Unsafe vocab mismatch: tokenizer: "
-                     << tokenizer_vocab_size << ", model: " << model_vocab_size;
-      } else {
-        LOG(INFO) << "Tokenizer/model vocab differ: tokenizer="
-                  << tokenizer_vocab_size << ", model=" << model_vocab_size;
-      }
+  const int64_t tokenizer_vocab_size = tokenizer_->vocab_size();
+  const int64_t model_vocab_size = args_.vocab_size();
+  if (tokenizer_vocab_size != model_vocab_size) {
+    if (model_vocab_size <= 0) {
+      LOG(WARNING) << "Model vocab size is not set, using tokenizer vocab "
+                      "size: "
+                   << tokenizer_vocab_size;
+      args_.vocab_size(tokenizer_vocab_size);
+    } else if (tokenizer_vocab_size > model_vocab_size) {
+      LOG(WARNING) << "Unsafe vocab mismatch: tokenizer: "
+                   << tokenizer_vocab_size << ", model: " << model_vocab_size;
+    } else {
+      LOG(INFO) << "Tokenizer/model vocab differ: tokenizer="
+                << tokenizer_vocab_size << ", model=" << model_vocab_size;
     }
   }
 
-  if (!options_.is_draft_engine() && options_.num_speculative_tokens() > 0 &&
+  if (options_.num_speculative_tokens() > 0 &&
       SpeculativeConfig::is_block_diffusion_algorithm(
           options_.speculative_algorithm())) {
     apply_block_diffusion_target_config(args_,
@@ -238,43 +140,30 @@ bool LLMEngine::init_model(MasterStatus master_status,
             << options_.random_seed();
 
   if (prepare_model && !prepare_model(*model_loader,
-                                      args_.n_layers(),
-                                      static_cast<int32_t>(dp_size_),
-                                      static_cast<int32_t>(dp_local_tp_size_),
+                                      options_.dp_size(),
+                                      planner.tp_size(),
                                       master_status)) {
-    return false;
+    return std::nullopt;
   }
-
-  if (LoadConfig::get_instance().enable_vmm_weights() &&
-      !KVCacheConfig::get_instance().enable_vmm_kvcache() &&
-      master_status != MasterStatus::WAKEUP) {
-    // Sleeping weights have no device allocation yet. Keep ordinary KV
-    // tensors from consuming the page budget needed by the first wakeup.
-    const size_t weight_pages =
-        DistributedVmmCoordinator::get_instance().get_weight_page_count(
-            options_.model_id());
-    initial_weight_reservation_bytes_ =
-        weight_pages *
-        KVCacheConfig::get_instance().phy_page_granularity_size();
+  if (!distributed_worker_manager_->init_model(
+          model_path, options_.random_seed(), master_status)) {
+    return std::nullopt;
   }
-
-  return distributed_worker_manager_->init_model(
-      model_path, options_.random_seed(), master_status);
+  return planner;
 }
 
-KVCachePlan LLMEngine::plan_kv_cache(const KVCapacityPlanner* draft_planner) {
-  return KVCapacityPlanner(args_,
-                           options_,
-                           dtype_,
-                           dp_local_tp_size_,
-                           worker_clients_,
-                           initial_weight_reservation_bytes_)
-      .plan(draft_planner);
-}
-
-bool LLMEngine::allocate_kv_cache(
-    const KVCachePlan& plan,
-    std::shared_ptr<KVTransferCoordinatorBase> transfer_coordinator) {
+bool TokenEngine::allocate_kv_cache(
+    const KVCapacityPlanner& planner,
+    std::shared_ptr<KVTransferCoordinatorBase> transfer_coordinator,
+    const KVCapacityPlanner* draft) {
+  eplb_controller_ = EplbController::create(
+      args_,
+      static_cast<int32_t>(
+          distributed_worker_manager_->get_worker_clients().size()),
+      options_.ep_size(),
+      options_.eplb_controller_config());
+  forward_input_factory_->set_eplb_controller(eplb_controller_.get());
+  const auto plan = planner.plan(draft);
   const auto& kv_cache_cap = plan.capacity;
   const KVCacheConfig& kv_cache_config = KVCacheConfig::get_instance();
 
@@ -305,7 +194,6 @@ bool LLMEngine::allocate_kv_cache(
             << ", n_layers: " << kv_cache_cap.n_layers()
             << ", kv_cache_dtype: " << options_.kv_cache_dtype();
 
-  CHECK_GT(kv_cache_cap.n_blocks(), 0) << "no memory for kv cache";
   const int32_t block_size = static_cast<int32_t>(kv_cache_cap.block_size());
   const double host_blocks_factor = options_.host_blocks_factor();
   const std::string& model_type = args_.model_type();
@@ -328,22 +216,17 @@ bool LLMEngine::allocate_kv_cache(
       .indexer_cache_dtype = options_.indexer_cache_dtype(),
       .model_type = model_type,
   };
-  // initialize block manager
-  // Logical block_size *= kv_split_size.
-  const int32_t kv_split_size_eff = kv_cache_cap.kv_split_size();
   const int32_t max_tokens_per_batch = options_.max_tokens_per_batch();
-  const bool is_draft_engine = options_.is_draft_engine();
   const int32_t num_speculative_tokens = options_.num_speculative_tokens();
   KVCacheManagerOptions options;
   options.num_blocks(kv_cache_cap.n_blocks())
-      .kv_events_config(is_draft_engine ? std::string()
-                                        : kv_cache_config.kv_events_config())
-      .num_lookahead_tokens(SpeculativeConfig::num_lookahead_tokens(
-          num_speculative_tokens,
-          options_.speculative_algorithm(),
-          is_draft_engine))
-      .block_size(kv_split_size_eff > 1 ? block_size * kv_split_size_eff
-                                        : block_size)
+      .kv_events_config(kv_cache_config.kv_events_config())
+      .num_lookahead_tokens(num_speculative_tokens > 0 &&
+                                    SpeculativeConfig::is_eagle_family(
+                                        options_.speculative_algorithm())
+                                ? 1
+                                : 0)
+      .block_size(block_size * kv_cache_cap.kv_split_size())
       .enable_linear_state(enable_state_cache)
       .enable_prefix_cache(options_.enable_prefix_cache())
       .enable_disagg_pd(options_.enable_disagg_pd())
@@ -364,13 +247,7 @@ bool LLMEngine::allocate_kv_cache(
         static_cast<int32_t>(kv_cache_cap.num_linear_state_blocks()));
   }
 
-  if (is_draft_engine &&
-      SpeculativeConfig::is_mtp_algorithm(options_.speculative_algorithm())) {
-    // The speculative scheduler owns only the target engine BlockManager.
-    // Keep the draft engine's placeholder manager non-caching so a Draft
-    // model with only SWA tensors does not pretend to own logical prefixes.
-    options.enable_prefix_cache(false).enable_vmm_kvcache(false);
-  } else if (host_blocks_factor > 1.0) {
+  if (host_blocks_factor > 1.0) {
     options.host_num_blocks_by_type(
         build_host_cache_block_counts(kv_cache_cap, host_blocks_factor));
     options.enable_host_offload(true);
@@ -391,68 +268,36 @@ bool LLMEngine::allocate_kv_cache(
   auto factory_result = KVCacheManagerFactory::create(
       kv_cache_cap,
       args_,
-      dp_local_tp_size_,
-      dtype_,
       std::move(options),
       prefill_policy,
       std::move(transfer_coordinator),
-      dp_size_,
+      options_.dp_size(),
       std::move(host_cache_validation_options),
       plan.vmm_layout ? &*plan.vmm_layout : nullptr);
   factory_result.shape.print_shapes();
   const KVCacheAllocation allocation =
       plan.bind(std::move(factory_result.shape));
   kv_cache_manager_ = std::move(factory_result.manager);
-
-  // init kv cache for each worker in parallel
-  std::vector<folly::SemiFuture<bool>> futures;
-  futures.reserve(worker_clients_num_);
-  if (instance_role == InstanceRole::DEFAULT) {
-    for (auto& worker : worker_clients_) {
-      futures.emplace_back(worker->allocate_kv_cache_async(allocation));
-    }
-  } else {
-    for (auto& worker : worker_clients_) {
-      futures.emplace_back(
-          worker->allocate_kv_cache_with_transfer_async(allocation));
-    }
-  }
-  // wait for all futures to complete
-  auto results = folly::collectAll(futures).get();
-  for (const auto& result : results) {
-    if (!result.value()) {
-      return false;
-    }
+  if (!distributed_worker_manager_->allocate_kv_cache(allocation,
+                                                      instance_role)) {
+    return false;
   }
   forward_input_factory_->reset_shared_kv_mapping_tracker();
-  // VirtualMemory mode: reserve padding blocks and start prealloc thread.
   kv_cache_manager_->reserve_virtual_memory_padding_blocks();
 
   return true;
 }
 
-ForwardOutput LLMEngine::step(BatchGroup& batch) {
-  if (worker_clients_.empty()) {
-    // empty worker, return
-    return {};
-  }
-  Timer timer;
-  DCHECK(dp_size_ == batch.size())
-      << "Split DP batch failed with dp_size as " << dp_size_
-      << " and actual batch size as " << batch.size() << ".";
-
+std::vector<RawForwardOutput> TokenEngine::execute_step(BatchGroup& batch) {
+  const auto& workers = distributed_worker_manager_->get_worker_clients();
   std::vector<ForwardInput> forward_inputs;
   const bool is_graph_warmup =
       forward_input_factory_->create_inputs(batch, args_, forward_inputs);
   if (eplb_controller_ != nullptr) {
     eplb_controller_->on_step_dispatched(forward_inputs, is_graph_warmup);
   }
-  DCHECK(dp_size_ == forward_inputs.size())
-      << "The processed forward inputs size " << forward_inputs.size()
-      << " is not equal to dp size " << dp_size_ << ".";
 
-  auto results =
-      dispatch_worker_step(worker_clients_, forward_inputs, dp_local_size_);
+  auto results = dispatch_worker_step(workers, forward_inputs);
   forward_input_factory_->acknowledge_shared_kv_cache();
 
   if (eplb_controller_ != nullptr && !options_.enable_schedule_overlap() &&
@@ -460,13 +305,15 @@ ForwardOutput LLMEngine::step(BatchGroup& batch) {
     eplb_controller_->on_step_completed(results, is_graph_warmup);
   }
 
-  std::vector<RawForwardOutput> outputs;
-  outputs.reserve(dp_size_);
-  for (uint32_t worker_rank = 0; worker_rank < worker_clients_num_;
-       worker_rank += dp_local_size_) {
-    auto& result = results[worker_rank].value();
-    outputs.emplace_back(std::move(result.value()));
+  return take_driver_outputs(std::move(results), forward_inputs.size());
+}
+
+ForwardOutput LLMEngine::step(BatchGroup& batch) {
+  if (distributed_worker_manager_->get_worker_clients().empty()) {
+    return {};
   }
+  Timer timer;
+  auto outputs = execute_step(batch);
   batch.apply_outputs(outputs,
                       options_.enable_schedule_overlap()
                           ? BatchOutputAction::RESERVE_PENDING
@@ -478,103 +325,20 @@ ForwardOutput LLMEngine::step(BatchGroup& batch) {
 
 std::vector<RawForwardOutput> LLMEngine::collect_step_outputs(
     const BatchGroup& batch) {
-  CHECK_EQ(batch.size(), dp_size_);
-  const bool is_graph_warmup = batch.contains_graph_warmup();
-  std::vector<RawForwardOutput> raw_forward_outputs;
-  raw_forward_outputs.reserve(dp_size_);
-
-  // NOTE: We only need to get the output from the driver worker,
-  // cause the output on other workers is the same as that on driver.
-  // Under data parallelism (DP), we need to get dp_size outputs.
-  // The `stride` means the workers num we can skip.
-  // One retrievable result per DP group lives on its driver worker
-  // (dp_driver_: rank % (tp_size*cp_size) == 0), spaced dp_local_size_
-  // (= tp_size*cp_size) apart. dp_local_tp_size_ divides by cp_size, so
-  // under cp_size>1 it lands on cp_rank=1 non-driver workers whose
-  // get_last_step_result() waits indefinitely for a result they never publish.
-  uint32_t stride = dp_local_size_;
-  // If EPLB is enabled, we need to get results from all workers,
-  // because the experts on each worker are different,
-  // and the controller needs the token load of every expert shard.
-  // so we can not skip any worker.
-  if (eplb_controller_ != nullptr &&
-      eplb_controller_->requires_all_worker_results()) {
-    stride = 1;
-  }
-
-  auto last_step_results = collect_worker_step_results(
-      worker_clients_, stride, &WorkerClient::get_last_llm_step_result_async);
-
-  if (eplb_controller_ != nullptr) {
-    eplb_controller_->on_step_completed(last_step_results, is_graph_warmup);
-  }
-
-  for (auto worker_rank = 0; worker_rank < worker_clients_num_;
-       worker_rank += dp_local_size_) {
-    auto& result = last_step_results[worker_rank / stride].value();
-    raw_forward_outputs.emplace_back(std::move(result.value()));
-  }
-
-  return raw_forward_outputs;
+  CHECK_EQ(batch.size(), options_.dp_size());
+  return collect_worker_step_outputs(
+      distributed_worker_manager_->get_worker_clients(),
+      batch,
+      eplb_controller_.get(),
+      &WorkerClient::get_last_llm_step_result_async);
 }
 
-void LLMEngine::setup_workers(const runtime::Options& options) {
-  if (!distributed_worker_manager_) {
-    distributed_worker_manager_ =
-        std::make_shared<DistributedWorkerManager>(options);
-  }
-  worker_clients_ = distributed_worker_manager_->get_worker_clients();
+bool TokenEngine::start_profile() {
+  return distributed_worker_manager_->start_profile();
 }
 
-bool LLMEngine::start_profile() {
-  std::lock_guard<std::mutex> lock(profile_mutex_);
-  LOG(INFO) << "Starting profiler on " << worker_clients_num_ << " worker(s).";
-  if (!profile_workers(/*is_start=*/true)) {
-    // A partially successful broadcast must not leave other workers tracing.
-    if (!profile_workers(/*is_start=*/false)) {
-      LOG(ERROR) << "Failed to clean up profiling on some workers. "
-                    "Retry /stop_profile.";
-    }
-    return false;
-  }
-  return true;
-}
-
-bool LLMEngine::stop_profile() {
-  std::lock_guard<std::mutex> lock(profile_mutex_);
-  LOG(INFO) << "Stopping profiler on " << worker_clients_num_ << " worker(s).";
-  return profile_workers(/*is_start=*/false);
-}
-
-bool LLMEngine::profile_workers(bool is_start) {
-  if (worker_clients_.empty()) {
-    LOG(ERROR) << "No worker clients available for profiling.";
-    return false;
-  }
-
-  std::vector<folly::SemiFuture<bool>> futures;
-  futures.reserve(worker_clients_num_);
-  for (auto& worker : worker_clients_) {
-    futures.emplace_back(is_start ? worker->start_profile_async()
-                                  : worker->stop_profile_async());
-  }
-
-  auto results = folly::collectAll(futures).get();
-  bool success = true;
-  for (const auto& result : results) {
-    if (result.hasException()) {
-      LOG(ERROR) << "Profiling worker RPC failed: "
-                 << result.exception().what();
-      success = false;
-      continue;
-    }
-    if (!result.value()) {
-      LOG(ERROR) << "Profiling failed on a worker (start=" << is_start << ").";
-      success = false;
-    }
-  }
-
-  return success;
+bool TokenEngine::stop_profile() {
+  return distributed_worker_manager_->stop_profile();
 }
 
 }  // namespace xllm

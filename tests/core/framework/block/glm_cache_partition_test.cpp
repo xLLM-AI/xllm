@@ -132,8 +132,6 @@ TEST_F(GlmCachePartitionTest, HybridPartitionsMatchStorageAndStateGrowth) {
       auto result = KVCacheManagerFactory::create(
           capacity,
           args,
-          /*world_size=*/1,
-          torch::kBFloat16,
           options,
           PrefillPolicy(/*max_batch_tokens=*/128,
                         /*chunk_tokens=*/16,

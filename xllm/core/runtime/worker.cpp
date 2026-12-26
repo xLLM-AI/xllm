@@ -224,8 +224,6 @@ StoreKeyHits Worker::prefetch_kv_blocks(
   return impl_->prefetch_kv_blocks(block_transfer_info);
 }
 
-const torch::Device& Worker::device() const { return impl_->device(); }
-
 folly::SemiFuture<std::optional<ForwardOutput>>
 Worker::get_last_step_result_async() {
   folly::Promise<std::optional<ForwardOutput>> promise;
@@ -244,34 +242,8 @@ bool Worker::wakeup(const WakeupOptions& options) {
   return impl_->wakeup(options);
 }
 
-folly::SemiFuture<bool> Worker::wakeup_async(const WakeupOptions& options) {
-  folly::Promise<bool> promise;
-  auto future = promise.getSemiFuture();
-  threadpool_.schedule([this, options, promise = std::move(promise)]() mutable {
-    promise.setValue(this->wakeup(options));
-  });
-  return future;
-}
-
 bool Worker::start_profile() { return impl_->start_profile(); }
 
 bool Worker::stop_profile() { return impl_->stop_profile(); }
 
-folly::SemiFuture<bool> Worker::start_profile_async() {
-  folly::Promise<bool> promise;
-  auto future = promise.getSemiFuture();
-  threadpool_.schedule([this, promise = std::move(promise)]() mutable {
-    promise.setValue(this->start_profile());
-  });
-  return future;
-}
-
-folly::SemiFuture<bool> Worker::stop_profile_async() {
-  folly::Promise<bool> promise;
-  auto future = promise.getSemiFuture();
-  threadpool_.schedule([this, promise = std::move(promise)]() mutable {
-    promise.setValue(this->stop_profile());
-  });
-  return future;
-}
 }  // namespace xllm

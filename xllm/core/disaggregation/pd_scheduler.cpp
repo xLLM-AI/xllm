@@ -22,6 +22,7 @@ limitations under the License.
 
 #include <algorithm>
 #include <limits>
+#include <mutex>
 #include <queue>
 #include <vector>
 
@@ -417,10 +418,6 @@ void PDScheduler::dispatch_requests() {
       output_dispatcher_->process_failed_request(request, reservation.error());
       continue;
     }
-    {
-      std::lock_guard lock(linked_instances_mutex_);
-      linked_instance_.emplace(selected_instance);
-    }
     const int32_t remote_status = *reservation;
     if (remote_status != 200) {
       const bool invalid_request =
@@ -664,54 +661,23 @@ void PDScheduler::get_latency_metrics(std::vector<int64_t>& ttft,
   scheduler_metrics_->get_latency_metrics(ttft, tbt);
 }
 
-bool PDScheduler::link_instance(const std::string& instance_name,
-                                const std::vector<uint64_t>& cluster_ids,
-                                const std::vector<std::string>& addrs,
-                                const std::vector<uint16_t>& ports,
-                                const int32_t dp_size,
-                                const int32_t src_kv_split_size) {
-  std::lock_guard<std::mutex> lock(linked_instances_mutex_);
-  if (distributed_worker_manager_ == nullptr) {
+bool PDScheduler::set_instance_link(const std::string& instance_name,
+                                    const std::vector<uint64_t>& cluster_ids,
+                                    const std::vector<std::string>& addrs,
+                                    const std::vector<uint16_t>& ports,
+                                    bool link) {
+  if (!distributed_worker_manager_) {
     LOG(ERROR)
-        << "Cannot link an instance without a distributed worker manager.";
+        << "Cannot change instance links without a distributed worker manager.";
     return false;
   }
-  if (!distributed_worker_manager_->link_cluster(
-          cluster_ids, addrs, ports, dp_size, src_kv_split_size)) {
-    LOG(ERROR) << "Link instance failed, instance_name: " << instance_name;
-    return false;
+  if (!link) {
+    for (auto& request : pd_connector_->detach(instance_name)) {
+      pd_connector_->retire(std::move(request), /*cache_prefix=*/false).get();
+    }
   }
-  LOG(INFO) << "Successfully linked instance, instance_name: " << instance_name
-            << ", prefill_kv_split_size: " << src_kv_split_size;
-  linked_instance_.emplace(instance_name);
-  return true;
-}
-
-bool PDScheduler::unlink_instance(const std::string& instance_name,
-                                  const std::vector<uint64_t>& cluster_ids,
-                                  const std::vector<std::string>& addrs,
-                                  const std::vector<uint16_t>& ports,
-                                  const int32_t dp_size,
-                                  const int32_t src_kv_split_size) {
-  for (auto& request : pd_connector_->detach(instance_name)) {
-    pd_connector_->retire(std::move(request), /*cache_prefix=*/false).get();
-  }
-
-  std::lock_guard<std::mutex> lock(linked_instances_mutex_);
-  if (distributed_worker_manager_ == nullptr) {
-    LOG(ERROR)
-        << "Cannot unlink an instance without a distributed worker manager.";
-    return false;
-  }
-  if (!distributed_worker_manager_->unlink_cluster(
-          cluster_ids, addrs, ports, dp_size, src_kv_split_size)) {
-    LOG(ERROR) << "Unlink instance failed, instance_name: " << instance_name;
-    return false;
-  }
-  LOG(INFO) << "Successfully unlinked instance, instance_name: "
-            << instance_name;
-  linked_instance_.erase(instance_name);
-  return true;
+  return distributed_worker_manager_->set_cluster_link(
+      cluster_ids, addrs, ports, link);
 }
 
 }  // namespace xllm

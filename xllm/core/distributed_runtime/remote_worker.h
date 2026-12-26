@@ -40,7 +40,6 @@ class RemoteWorker : public WorkerClient {
  public:
   explicit RemoteWorker(int32_t global_rank,
                         const std::string& server_address,
-                        const torch::Device& d,
                         std::unique_ptr<WorkerTransport> transport);
   virtual ~RemoteWorker() = default;
 
@@ -104,9 +103,7 @@ class RemoteWorker : public WorkerClient {
   folly::SemiFuture<std::optional<RawForwardOutput>> step_remote_async(
       const DiTForwardInput& inputs) override;
 
-  folly::SemiFuture<folly::Unit> process_group_test_async() override;
-
-  const torch::Device& device() const override;
+  folly::SemiFuture<folly::Unit> warmup_process_group_async() override;
 
   folly::SemiFuture<std::optional<RawForwardOutput>>
   get_last_llm_step_result_async() override;
@@ -147,6 +144,5 @@ class RemoteWorker : public WorkerClient {
   ThreadPool threadpool_{/*num_threads=*/1,
                          /*cpu_binding=*/false,
                          /*pool_name=*/"RemoteWorker.request"};
-  const torch::Device device_;
 };
 }  // namespace xllm

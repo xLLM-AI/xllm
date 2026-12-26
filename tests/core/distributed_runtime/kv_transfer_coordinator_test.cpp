@@ -32,12 +32,12 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
-#include "core/distributed_runtime/distributed_worker_manager.h"
+#include "tests/core/distributed_runtime/stub_worker_client.h"
 
 namespace xllm {
 namespace {
 
-class RecordingTransferWorkerClient final : public WorkerClient {
+class RecordingTransferWorkerClient final : public StubWorkerClient {
  public:
   bool pull_kv_blocks(uint64_t src_cluster_id,
                       const std::string& src_addr,
@@ -167,19 +167,17 @@ class KVTransferCoordinatorTest : public ::testing::Test {
           clients,
       int32_t dp_size = 1,
       uint32_t prefetch_timeout_ms = 0) {
-    std::vector<std::shared_ptr<WorkerClient>> worker_clients;
+    WorkerClientList worker_clients;
     worker_clients.reserve(clients.size());
     for (const auto& client : clients) {
       worker_clients.emplace_back(client);
     }
-    auto manager = std::shared_ptr<DistributedWorkerManager>(
-        new DistributedWorkerManager(std::move(worker_clients)));
     return KVTransferCoordinator(
         KVTransferCoordinator::Options{
             .dp_size = dp_size,
             .prefetch_timeout_ms = prefetch_timeout_ms,
             .prefetch_batch_size = 2},
-        std::move(manager));
+        std::make_shared<WorkerClientList>(std::move(worker_clients)));
   }
 };
 

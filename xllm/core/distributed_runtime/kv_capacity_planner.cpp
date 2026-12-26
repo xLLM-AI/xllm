@@ -29,10 +29,12 @@ limitations under the License.
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/load_config.h"
 #include "core/framework/config/speculative_config.h"
+#include "core/framework/parallel_state/parallel_topology.h"
 #include "core/kv_cache/layout/vmm_kv_layout.h"
 #include "core/platform/platform.h"
 #include "core/runtime/options.h"
 #include "core/runtime/worker_client.h"
+#include "core/util/tensor_options.h"
 #include "models/model_registry.h"
 
 namespace xllm {
@@ -64,32 +66,42 @@ KVCacheAllocation KVCachePlan::bind(KVCacheShape shape) const {
 KVCapacityPlanner::KVCapacityPlanner(
     const ModelArgs& model_args,
     const runtime::Options& options,
-    torch::ScalarType dtype,
-    int64_t world_size,
     const std::vector<std::shared_ptr<WorkerClient>>& worker_clients,
-    int64_t reserved_memory_bytes)
+    MasterStatus master_status)
     : model_args_(model_args),
       options_(options),
       worker_clients_(worker_clients),
-      dtype_(dtype),
-      world_size_(world_size),
-      reserved_memory_bytes_(reserved_memory_bytes) {}
+      dtype_(util::parse_dtype(model_args.dtype(), options.devices().front())),
+      master_status_(master_status) {
+  const auto workers_per_dp = parallel_state::get_workers_per_dp_rank(
+      worker_clients.size(), options.dp_size());
+  CHECK_GT(options.cp_size(), 0);
+  CHECK_EQ(workers_per_dp % options.cp_size(), 0);
+  tp_size_ = workers_per_dp / options.cp_size();
+  CHECK_GT(tp_size_, 0);
+}
 
 KVCacheEstimateContext KVCapacityPlanner::observe_memory() const {
   KVCacheEstimateContext context;
   context.dtype = dtype_;
-  context.world_size = world_size_;
-  context.reserved_memory_bytes = reserved_memory_bytes_;
+  context.world_size = tp_size_;
   context.linear_state_cache_block_limit =
       get_npu_linear_state_cache_block_limit(model_args_.model_type());
   const KVCacheConfig& config = KVCacheConfig::get_instance();
+  if (master_status_.is_sleep() && !config.enable_vmm_kvcache() &&
+      LoadConfig::get_instance().enable_vmm_weights()) {
+    // Sleeping weights still need their pages at first wakeup.
+    context.reserved_memory_bytes =
+        DistributedVmmCoordinator::get_instance().get_weight_page_count(
+            options_.model_id()) *
+        config.phy_page_granularity_size();
+  }
   const auto& phy_pool = PhysicalPagePool::get_instance();
   if (config.enable_vmm_kvcache() && phy_pool.is_initialized()) {
     context.virtual_memory_cache_size =
         static_cast<int64_t>(phy_pool.num_total()) *
         config.phy_page_granularity_size();
   } else {
-    CHECK(!worker_clients_.empty()) << "KV cache estimation requires workers";
     std::vector<folly::SemiFuture<std::tuple<int64_t, int64_t>>> futures;
     futures.reserve(worker_clients_.size());
     for (const auto& worker : worker_clients_) {
@@ -109,13 +121,13 @@ KVCacheEstimateContext KVCapacityPlanner::observe_memory() const {
           options_.encoder_cache_size_bytes(model_args_);
       int64_t initial_bytes = std::numeric_limits<int64_t>::max();
       for (const KVCacheMemorySnapshot& memory : context.worker_memory) {
-        const VmmArenaCapacity arena = calculate_vmm_arena_capacity(
-            memory.available_memory,
-            memory.total_memory,
-            config.max_memory_utilization(),
-            config.vmm_elastic(),
-            config.max_cache_size(),
-            reserved_memory_bytes_ + encoder_bytes);
+        const VmmArenaCapacity arena =
+            calculate_vmm_arena_capacity(memory.available_memory,
+                                         memory.total_memory,
+                                         config.max_memory_utilization(),
+                                         config.vmm_elastic(),
+                                         config.max_cache_size(),
+                                         encoder_bytes);
         initial_bytes = std::min(initial_bytes, arena.initial_bytes);
       }
       // Persistent states must fit startup memory, rather than the larger
@@ -178,6 +190,8 @@ std::optional<VmmKVLayout> KVCapacityPlanner::prepare_virtual_memory(
   const size_t blocks_per_group =
       layout.page_layout(page_size).blocks_per_page();
   const size_t total_pages = prepare_pool(resident_bytes);
+  CHECK_GE(total_pages, pages_per_group)
+      << "Insufficient pages for one KV group";
   target
       .n_blocks(static_cast<int64_t>(total_pages / pages_per_group *
                                      blocks_per_group))
@@ -191,6 +205,38 @@ KVCacheCapacity KVCapacityPlanner::estimate(
   auto context = observe_memory();
   context.shared_kpool_tail_len = shared_kpool_tail_len;
   return KVCacheEstimator(model_args_).estimate(options_, context);
+}
+
+void KVCapacityPlanner::plan_shared_cache(KVCachePlan& plan) const {
+  auto& target = plan.capacity;
+  const auto& draft = *plan.draft_capacity;
+  if (target.shared_slot_bytes() > 0) {
+    target = plan_shared_static_kv_cache(std::move(target), draft);
+    return;
+  }
+  const auto& layout = *target.model_layout();
+  if (layout.is_grouped()) {
+    return;
+  }
+  if (target.kpool_tail_slot_size() > 0 && draft.kpool_tail_slot_size() > 0) {
+    target = plan_shared_kpool(std::move(target), draft, model_args_);
+    return;
+  }
+  CHECK_EQ(target.block_size(), draft.block_size());
+  const int64_t budget =
+      std::min(target.cache_size_in_bytes(), draft.cache_size_in_bytes());
+  const int64_t available = budget - target.linear_cache_size_in_bytes() -
+                            draft.linear_cache_size_in_bytes();
+  const int64_t draft_bytes = standard_block_bytes(draft);
+  int64_t blocks;
+  if (layout.layerwise_split_size() > 1) {
+    blocks =
+        estimate_layerwise_split_block_count(layout, available, draft_bytes);
+  } else {
+    blocks = available / (standard_block_bytes(target) + draft_bytes);
+    CHECK_GT(blocks, 0) << "No memory for a shared KV block";
+  }
+  target.n_blocks(blocks).cache_size_in_bytes(budget);
 }
 
 KVCachePlan KVCapacityPlanner::plan(
@@ -209,12 +255,15 @@ KVCachePlan KVCapacityPlanner::plan(
         auto& coordinator = DistributedVmmCoordinator::get_instance();
         coordinator.prepare_kv_cache_pool(
             options_,
-            world_size_,
+            tp_size_,
             worker_clients_.size(),
             resident_bytes,
             options_.encoder_cache_size_bytes(model_args_));
         return coordinator.get_num_total_phy_pages();
       });
+  if (draft_planner && !plan.vmm_layout) {
+    draft_planner->plan_shared_cache(plan);
+  }
   GAUGE_SET(total_kv_cache_size_in_kilobytes,
             plan.capacity.cache_size_in_bytes() / 1024);
   return plan;

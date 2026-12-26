@@ -23,8 +23,12 @@ limitations under the License.
 #include <functional>
 #include <memory>
 #include <optional>
+#include <utility>
 #include <vector>
 
+#include "core/framework/batch/batch_group.h"
+#include "core/framework/eplb/eplb_controller.h"
+#include "core/framework/parallel_state/parallel_topology.h"
 #include "core/runtime/forward_input_encoding.h"
 #include "core/runtime/worker_client.h"
 
@@ -33,41 +37,23 @@ namespace xllm {
 using WorkerStepResults =
     std::vector<folly::Try<std::optional<RawForwardOutput>>>;
 
-// Validate the fixed worker grouping once, during engine initialization.
-// Non-driver engines have no worker clients and therefore a group width of 0.
-inline uint32_t get_workers_per_dp_rank(uint32_t worker_count,
-                                        uint32_t dp_size) {
-  CHECK_GT(dp_size, 0);
-  CHECK_EQ(worker_count % dp_size, 0);
-  return worker_count / dp_size;
-}
-
-// Inputs and their borrowed tensor storage stay alive until every RPC
-// completes. A successful empty shard still returns a RawForwardOutput.
-// RPC and shared-memory read failures must stop the step before the engine
-// acknowledges the shared KV mappings or submits EPLB results.
-template <typename Input>
-WorkerStepResults dispatch_worker_step(
-    const std::vector<std::shared_ptr<WorkerClient>>& workers,
-    const std::vector<Input>& inputs,
-    uint32_t workers_per_dp_rank) {
-  CHECK_EQ(workers.size(), inputs.size() * workers_per_dp_rank);
-
-  std::vector<std::shared_ptr<ForwardInputEncoding>> encodings;
-  encodings.reserve(inputs.size());
-  for (size_t dp_rank = 0; dp_rank < inputs.size(); ++dp_rank) {
-    encodings.emplace_back(workers_per_dp_rank > 1
-                               ? std::make_shared<ForwardInputEncoding>()
-                               : nullptr);
-  }
-
+// Borrow input storage until every worker finishes, including empty shards.
+inline WorkerStepResults dispatch_worker_step(
+    const WorkerClientList& workers,
+    const std::vector<ForwardInput>& inputs) {
+  const size_t workers_per_dp_rank =
+      parallel_state::get_workers_per_dp_rank(workers.size(), inputs.size());
   std::vector<folly::SemiFuture<std::optional<RawForwardOutput>>> futures;
   futures.reserve(workers.size());
+  auto worker = workers.begin();
   // Model-side CP consumes the full DP input, just like the other TP workers.
-  for (size_t worker_rank = 0; worker_rank < workers.size(); ++worker_rank) {
-    const size_t dp_rank = worker_rank / workers_per_dp_rank;
-    futures.emplace_back(workers[worker_rank]->step_remote_async(
-        inputs[dp_rank], encodings[dp_rank]));
+  for (const auto& input : inputs) {
+    const auto encoding = workers_per_dp_rank > 1
+                              ? std::make_shared<ForwardInputEncoding>()
+                              : nullptr;
+    for (size_t rank = 0; rank < workers_per_dp_rank; ++rank, ++worker) {
+      futures.emplace_back((*worker)->step_remote_async(input, encoding));
+    }
   }
 
   auto results = folly::collectAll(futures).get();
@@ -82,21 +68,35 @@ WorkerStepResults dispatch_worker_step(
   return results;
 }
 
-// A full DP-local TP/CP width selects drivers; stride 1 retains every EPLB
-// shard.
+inline std::vector<RawForwardOutput> take_driver_outputs(
+    WorkerStepResults&& results,
+    size_t dp_size) {
+  const size_t stride = results.size() / dp_size;
+  std::vector<RawForwardOutput> outputs;
+  outputs.reserve(dp_size);
+  for (size_t rank = 0; rank < dp_size; ++rank) {
+    outputs.emplace_back(std::move(results[rank * stride].value().value()));
+  }
+  return outputs;
+}
+
 template <typename GetResult>
-WorkerStepResults collect_worker_step_results(
-    const std::vector<std::shared_ptr<WorkerClient>>& workers,
-    uint32_t stride,
+std::vector<RawForwardOutput> collect_worker_step_outputs(
+    const WorkerClientList& workers,
+    const BatchGroup& batch,
+    EplbController* eplb,
     GetResult get_result) {
-  // Only the driver engine owns worker clients in multi-node serving.
   if (workers.empty()) {
     return {};
   }
   std::vector<folly::SemiFuture<std::optional<RawForwardOutput>>> futures;
-  futures.reserve(workers.size() / stride);
+  const auto group_size =
+      parallel_state::get_workers_per_dp_rank(workers.size(), batch.size());
+  const bool all_shards = eplb && eplb->requires_all_worker_results();
+  const auto worker_stride = all_shards ? 1 : group_size;
+  futures.reserve(all_shards ? workers.size() : batch.size());
   for (size_t worker_rank = 0; worker_rank < workers.size();
-       worker_rank += stride) {
+       worker_rank += worker_stride) {
     futures.emplace_back(std::invoke(get_result, *workers[worker_rank]));
   }
   auto results = folly::collectAll(futures).get();
@@ -104,9 +104,13 @@ WorkerStepResults collect_worker_step_results(
     const auto& result = results[index];
     CHECK(result.hasValue() && result.value().has_value())
         << "Failed to get last step results, result has no value at rank "
-        << index * stride;
+        << index * worker_stride;
   }
-  return results;
+  if (eplb) {
+    eplb->on_step_completed(results, batch.contains_graph_warmup());
+  }
+
+  return take_driver_outputs(std::move(results), batch.size());
 }
 
 }  // namespace xllm

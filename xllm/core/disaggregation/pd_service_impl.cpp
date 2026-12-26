@@ -19,6 +19,7 @@ limitations under the License.
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -330,34 +331,37 @@ void PDServiceImpl::decode_recv_first_generation(
   response->set_ok(true);
 }
 
-void PDServiceImpl::link_instance(const proto::InstanceClusterInfo* request,
-                                  proto::Status* response) {
-  const bool success = scheduler_.link_instance(
-      request->instance_name(),
-      {request->cluster_ids().begin(), request->cluster_ids().end()},
-      {request->addrs().begin(), request->addrs().end()},
-      {request->ports().begin(), request->ports().end()},
-      request->dp_size(),
-      request->kv_split_size());
-  if (!success) {
-    LOG(ERROR) << "Failed to link instance: " << request->instance_name();
+bool PDServiceImpl::set_instance_link(const proto::InstanceClusterInfo& request,
+                                      bool link) {
+  const int32_t count = request.cluster_ids_size();
+  const int32_t dp_size = request.dp_size();
+  const int32_t kv_split = request.kv_split_size();
+  if (count == 0 || request.addrs_size() != count ||
+      request.ports_size() != count || dp_size <= 0 || kv_split <= 0 ||
+      count % (static_cast<int64_t>(dp_size) * kv_split) != 0) {
+    LOG(ERROR) << "Invalid source topology for " << request.instance_name();
+    return false;
   }
-  response->set_ok(success);
-}
-
-void PDServiceImpl::unlink_instance(const proto::InstanceClusterInfo* request,
-                                    proto::Status* response) {
-  const bool success = scheduler_.unlink_instance(
-      request->instance_name(),
-      {request->cluster_ids().begin(), request->cluster_ids().end()},
-      {request->addrs().begin(), request->addrs().end()},
-      {request->ports().begin(), request->ports().end()},
-      request->dp_size(),
-      request->kv_split_size());
-  if (!success) {
-    LOG(ERROR) << "Failed to unlink instance: " << request->instance_name();
+  std::vector<uint16_t> ports;
+  ports.reserve(count);
+  for (uint32_t port : request.ports()) {
+    if (port > std::numeric_limits<uint16_t>::max()) {
+      LOG(ERROR) << "Invalid cluster port " << port;
+      return false;
+    }
+    ports.emplace_back(static_cast<uint16_t>(port));
   }
-  response->set_ok(success);
+  if (!scheduler_.set_instance_link(
+          request.instance_name(),
+          {request.cluster_ids().begin(), request.cluster_ids().end()},
+          {request.addrs().begin(), request.addrs().end()},
+          ports,
+          link)) {
+    LOG(ERROR) << "Failed to " << (link ? "link " : "unlink ")
+               << request.instance_name();
+    return false;
+  }
+  return true;
 }
 
 }  // namespace xllm

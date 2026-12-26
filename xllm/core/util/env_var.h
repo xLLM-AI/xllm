@@ -15,6 +15,7 @@ limitations under the License.
 
 #pragma once
 
+#include <cstdint>
 #include <optional>
 #include <string>
 
@@ -30,16 +31,6 @@ int64_t get_int_env(const std::string& key, int64_t defaultValue);
 
 std::string get_string_env(const std::string& name);
 std::optional<std::string> get_optional_string_env(const std::string& name);
-
-// Get the timeout in seconds for process group test operations.
-// This timeout is used when waiting for process group initialization tests
-// to complete in multi-device/multi-node scenarios. The default value is 4
-// seconds, but can be overridden by setting the
-// XLLM_PROCESS_GROUP_ASYNC_TIMEOUT_SECONDS environment variable. This is
-// particularly useful in multi-node multi-device communication scenarios
-// where network latency may cause the default 4-second timeout to be
-// insufficient.
-int64_t get_process_group_test_timeout_seconds();
 
 }  // namespace util
 }  // namespace xllm
