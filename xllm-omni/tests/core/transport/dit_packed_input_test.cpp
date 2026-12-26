@@ -30,18 +30,18 @@ limitations under the License.
 #include "worker.pb.h"
 #include "xllm-omni/core/transport/dit_shared_memory_transport.h"
 
-namespace xllm {
+namespace xllm_omni {
 namespace {
 class ScopedContiguousInputBuffer final {
  public:
   explicit ScopedContiguousInputBuffer(bool enabled)
-      : previous_enabled_(
-            ExecutionConfig::get_instance().use_contiguous_input_buffer()) {
-    ExecutionConfig::get_instance().use_contiguous_input_buffer(enabled);
+      : previous_enabled_(xllm::ExecutionConfig::get_instance()
+                              .use_contiguous_input_buffer()) {
+    xllm::ExecutionConfig::get_instance().use_contiguous_input_buffer(enabled);
   }
 
   ~ScopedContiguousInputBuffer() {
-    ExecutionConfig::get_instance().use_contiguous_input_buffer(
+    xllm::ExecutionConfig::get_instance().use_contiguous_input_buffer(
         previous_enabled_);
   }
 
@@ -113,12 +113,12 @@ TEST(SharedMemoryShutdownTest, CancellationDoesNotPublishOrConsumeInput) {
   ScopedContiguousInputBuffer contiguous_input_buffer(/*enabled=*/false);
   const std::string name = "shm_input_local_stop_" + std::to_string(getpid());
   bool is_creator = false;
-  SharedMemoryTransport writer(
-      name, /*size=*/1 << 20, is_creator, ForwardType::RAW_INPUT);
-  SharedMemoryTransport stopped_reader(
-      name, /*size=*/1 << 20, is_creator, ForwardType::RAW_INPUT);
-  SharedMemoryTransport active_reader(
-      name, /*size=*/1 << 20, is_creator, ForwardType::RAW_INPUT);
+  xllm::SharedMemoryTransport writer(
+      name, /*size=*/1 << 20, is_creator, xllm::ForwardType::RAW_INPUT);
+  xllm::SharedMemoryTransport stopped_reader(
+      name, /*size=*/1 << 20, is_creator, xllm::ForwardType::RAW_INPUT);
+  xllm::SharedMemoryTransport active_reader(
+      name, /*size=*/1 << 20, is_creator, xllm::ForwardType::RAW_INPUT);
   stopped_reader.stop_input_read();
   DiTForwardInput source;
   source.model_params.batch_size = 1;
@@ -140,7 +140,7 @@ TEST(DiTPackedInputTest, NativeDiTPackedProtoRejectsMalformedPayloads) {
   input.model_params.batch_size = 1;
   input.model_params.prompts = {"prompt"};
   input.model_params.tensor_sources.add("latent", torch::tensor({1.5f, 2.5f}));
-  proto::PackedForwardInput packed_input;
+  xllm::proto::PackedForwardInput packed_input;
   ASSERT_TRUE(input.to_packed_proto(&packed_input));
   DiTForwardInput baseline;
   ASSERT_TRUE(baseline.from_packed_proto(packed_input));
@@ -211,7 +211,7 @@ TEST(DiTPackedInputTest, NativeDiTPackedProtoRejectsMalformedPayloads) {
 
   for (const auto& [name, payload] : malformed_payloads) {
     SCOPED_TRACE(name);
-    proto::PackedForwardInput malformed_input;
+    xllm::proto::PackedForwardInput malformed_input;
     malformed_input.set_payload(payload);
     DiTForwardInput unpacked_input;
     EXPECT_FALSE(unpacked_input.from_packed_proto(malformed_input));
@@ -223,10 +223,10 @@ TEST(DiTPackedInputTest, PackedTokenDecoderRejectsNativeDiTDomain) {
   input.model_params.batch_size = 1;
   input.model_params.prompts = {"prompt"};
   input.model_params.tensor_sources.add("latent", torch::tensor({1.5f, 2.5f}));
-  proto::PackedForwardInput packed_input;
+  xllm::proto::PackedForwardInput packed_input;
   ASSERT_TRUE(input.to_packed_proto(&packed_input));
 
-  ForwardInput token_input;
+  xllm::ForwardInput token_input;
   EXPECT_FALSE(token_input.from_packed_proto(packed_input));
   EXPECT_FALSE(token_input.runtime.input_host_buffer.defined());
 }
@@ -275,7 +275,7 @@ TEST(DiTPackedInputTest,
   params.boundary_ratio = 0.8f;
   params.flow_shift = 1.25f;
 
-  proto::PackedForwardInput packed_input;
+  xllm::proto::PackedForwardInput packed_input;
   ASSERT_TRUE(dit_input.to_packed_proto(&packed_input));
   ASSERT_GE(packed_input.payload().size(), 40u);
   EXPECT_EQ(static_cast<uint8_t>(packed_input.payload()[10]), 4u);
@@ -284,13 +284,13 @@ TEST(DiTPackedInputTest,
   ASSERT_TRUE(unpacked_input.from_packed_proto(packed_input));
   expect_dit_forward_input_eq(unpacked_input, dit_input);
 
-  proto::DiTForwardInput proto_input;
+  xllm::proto::DiTForwardInput proto_input;
   ASSERT_TRUE(dit_input.to_proto(&proto_input));
   DiTForwardInput proto_input_round_trip;
   ASSERT_TRUE(proto_input_round_trip.from_proto(proto_input));
   expect_dit_forward_input_eq(proto_input_round_trip, dit_input);
 
-  proto::DiTGenerationParams proto_params;
+  xllm::proto::DiTGenerationParams proto_params;
   ASSERT_TRUE(params.to_proto(&proto_params));
   DiTGenerationParams proto_round_trip;
   ASSERT_TRUE(proto_round_trip.from_proto(proto_params));
@@ -311,7 +311,7 @@ TEST(DiTPackedInputTest, NativeDiTPackedProtoOwnsSourcesAfterPayloadRelease) {
                                            torch::tensor({1.5f, 2.5f}));
     source.model_params.tensor_sources.add(
         "empty", torch::empty({0, 2}, torch::dtype(torch::kFloat32)));
-    proto::PackedForwardInput packed_input;
+    xllm::proto::PackedForwardInput packed_input;
     ASSERT_TRUE(source.to_packed_proto(&packed_input));
     ASSERT_TRUE(unpacked_input.from_packed_proto(packed_input));
     packed_input.mutable_payload()->assign(packed_input.payload().size(), '\0');
@@ -355,8 +355,9 @@ TEST(DiTPackedInputTest, NativeDiTPackedProtoOwnsSourcesAfterPayloadRelease) {
 
 TEST(DiTPackedInputTest,
      DiTModelParamsConversionRetainsInputsAfterSourceRelease) {
-  const TensorParameters image_parameters = {{"frame_count", int64_t{2}}};
-  const TensorParameters latent_parameters = {{"layout", std::string("BCHW")}};
+  const xllm::TensorParameters image_parameters = {{"frame_count", int64_t{2}}};
+  const xllm::TensorParameters latent_parameters = {
+      {"layout", std::string("BCHW")}};
   DiTModelParams prepared;
   {
     DiTModelParams source;
@@ -416,7 +417,7 @@ TEST(DiTPackedInputTest,
 
 TEST(DiTPackedInputTest, NativeDiTPackedProtoRoundTripsEmptyInput) {
   DiTForwardInput input;
-  proto::PackedForwardInput packed_input;
+  xllm::proto::PackedForwardInput packed_input;
   ASSERT_TRUE(input.to_packed_proto(&packed_input));
 
   DiTForwardInput unpacked_input;
@@ -447,20 +448,21 @@ TEST(DiTPackedInputTest,
   DiTForwardInput round_trip;
   {
     const std::string shm_name =
-        SharedMemoryTransport::create_unique_name("batch_test_native_dit",
-                                                  /*dp_group=*/0,
-                                                  ForwardType::RAW_INPUT,
-                                                  /*rank=*/0);
+        xllm::SharedMemoryTransport::create_unique_name(
+            "batch_test_native_dit",
+            /*dp_group=*/0,
+            xllm::ForwardType::RAW_INPUT,
+            /*rank=*/0);
     bool is_creator = false;
-    SharedMemoryTransport writer_manager(shm_name,
-                                         /*size=*/1 << 20,
-                                         is_creator,
-                                         ForwardType::RAW_INPUT);
+    xllm::SharedMemoryTransport writer_manager(shm_name,
+                                               /*size=*/1 << 20,
+                                               is_creator,
+                                               xllm::ForwardType::RAW_INPUT);
     bool is_reader_creator = false;
-    SharedMemoryTransport reader_manager(shm_name,
-                                         /*size=*/1 << 20,
-                                         is_reader_creator,
-                                         ForwardType::RAW_INPUT);
+    xllm::SharedMemoryTransport reader_manager(shm_name,
+                                               /*size=*/1 << 20,
+                                               is_reader_creator,
+                                               xllm::ForwardType::RAW_INPUT);
     ASSERT_TRUE(DiTSharedMemoryTransport(writer_manager).input_write(input));
     ASSERT_TRUE(
         DiTSharedMemoryTransport(reader_manager).input_read(round_trip));
@@ -537,8 +539,8 @@ TEST(DiTPackedInputTest,
 
 TEST(DiTPackedInputTest, RejectsLanguageAndVisionPayloads) {
   for (bool multimodal : {false, true}) {
-    ForwardInput source(multimodal);
-    proto::PackedForwardInput payload;
+    xllm::ForwardInput source(multimodal);
+    xllm::proto::PackedForwardInput payload;
     ASSERT_TRUE(source.to_packed_proto(&payload));
     DiTForwardInput input;
     EXPECT_FALSE(input.from_packed_proto(payload));
@@ -553,7 +555,7 @@ TEST(DiTPackedInputTest, PreservesSharedEncoderStagesAndControlId) {
     source.model_params.batch_size = 1;
     source.model_params.conditioning_request_ids = {"video-42"};
     source.model_params.generation_params.control_id = 37;
-    proto::PackedForwardInput payload;
+    xllm::proto::PackedForwardInput payload;
     ASSERT_TRUE(source.to_packed_proto(&payload));
     DiTForwardInput restored;
     ASSERT_TRUE(restored.from_packed_proto(payload));
@@ -567,4 +569,4 @@ TEST(DiTPackedInputTest, PreservesSharedEncoderStagesAndControlId) {
 }
 
 }  // namespace
-}  // namespace xllm
+}  // namespace xllm_omni

@@ -28,15 +28,16 @@ limitations under the License.
 #include "xllm-omni/core/framework/config/dit_config.h"
 #include "xllm-omni/core/framework/model/dit_model_policy.h"
 
-namespace xllm {
+namespace xllm_omni {
 
-DiTEngine::DiTEngine(const runtime::Options& options, DiTParallelSizes sizes) {
+DiTEngine::DiTEngine(const xllm::runtime::Options& options,
+                     DiTParallelSizes sizes) {
   const int32_t world_size =
       static_cast<int32_t>(options.devices().size()) * options.nnodes();
   collective_ = std::make_shared<DiTCollectiveService>(world_size);
-  workers_ = std::make_unique<DistributedWorkerManager>(
+  workers_ = std::make_unique<xllm::DistributedWorkerManager>(
       options,
-      [sizes](const runtime::Options& worker_options,
+      [sizes](const xllm::runtime::Options& worker_options,
               const torch::Device& device) {
         return std::make_shared<DiTWorkerService>(
             worker_options, device, sizes);
@@ -66,12 +67,12 @@ DiTEngine::DiTEngine(const runtime::Options& options, DiTParallelSizes sizes) {
   }
 
   CHECK(workers_->init_model(
-      options.model_path(), options.random_seed(), MasterStatus::WAKEUP))
+      options.model_path(), options.random_seed(), xllm::MasterStatus::WAKEUP))
       << "Failed to initialize DiT model from " << options.model_path();
 }
 
 void DiTEngine::step(DiTBatch& batch) {
-  Timer timer;
+  xllm::Timer timer;
   auto forward_input = batch.prepare_forward_input();
   if (auto control = batch.control()) {
     forward_input.model_params.generation_params.control_id =
@@ -221,4 +222,4 @@ folly::SemiFuture<DiTForwardOutput> DiTEngine::execute(
   });
 }
 
-}  // namespace xllm
+}  // namespace xllm_omni

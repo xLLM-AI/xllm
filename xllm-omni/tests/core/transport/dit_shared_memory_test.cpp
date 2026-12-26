@@ -27,49 +27,49 @@ limitations under the License.
 #include "core/transport/shared_memory_transport.h"
 #include "xllm-omni/core/transport/dit_shared_memory_transport.h"
 
-namespace xllm {
+namespace xllm_omni {
 namespace {
 
 class SharedMemoryOutputTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    auto& execution_config = ExecutionConfig::get_instance();
+    auto& execution_config = xllm::ExecutionConfig::get_instance();
     previous_contiguous_ = execution_config.use_contiguous_input_buffer();
     execution_config.use_contiguous_input_buffer(false);
-    previous_eplb_ = EPLBConfig::get_instance().enable_eplb();
-    EPLBConfig::get_instance().enable_eplb(false);
+    previous_eplb_ = xllm::EPLBConfig::get_instance().enable_eplb();
+    xllm::EPLBConfig::get_instance().enable_eplb(false);
     const std::string prefix =
         "forward_output_" + std::to_string(getpid()) + "_" +
         ::testing::UnitTest::GetInstance()->current_test_info()->name();
-    const std::string name = SharedMemoryTransport::create_unique_name(
-        prefix, /*dp_group=*/0, ForwardType::RAW_OUTPUT, /*rank=*/0);
+    const std::string name = xllm::SharedMemoryTransport::create_unique_name(
+        prefix, /*dp_group=*/0, xllm::ForwardType::RAW_OUTPUT, /*rank=*/0);
     bool is_creator = false;
-    writer_ = std::make_unique<SharedMemoryTransport>(
-        name, kSegmentBytes, is_creator, ForwardType::RAW_OUTPUT);
+    writer_ = std::make_unique<xllm::SharedMemoryTransport>(
+        name, kSegmentBytes, is_creator, xllm::ForwardType::RAW_OUTPUT);
     ASSERT_TRUE(is_creator);
-    reader_ = std::make_unique<SharedMemoryTransport>(
-        name, kSegmentBytes, is_creator, ForwardType::RAW_OUTPUT);
+    reader_ = std::make_unique<xllm::SharedMemoryTransport>(
+        name, kSegmentBytes, is_creator, xllm::ForwardType::RAW_OUTPUT);
     ASSERT_FALSE(is_creator);
   }
 
   void TearDown() override {
     reader_.reset();
     writer_.reset();
-    ExecutionConfig::get_instance().use_contiguous_input_buffer(
+    xllm::ExecutionConfig::get_instance().use_contiguous_input_buffer(
         previous_contiguous_);
-    EPLBConfig::get_instance().enable_eplb(previous_eplb_);
+    xllm::EPLBConfig::get_instance().enable_eplb(previous_eplb_);
   }
 
   uint64_t published_version() const {
-    return static_cast<const ControlMetadata*>(writer_->base_address())
+    return static_cast<const xllm::ControlMetadata*>(writer_->base_address())
         ->version;
   }
 
   static constexpr size_t kSegmentBytes = 4096;
   bool previous_contiguous_ = false;
   bool previous_eplb_ = false;
-  std::unique_ptr<SharedMemoryTransport> writer_;
-  std::unique_ptr<SharedMemoryTransport> reader_;
+  std::unique_ptr<xllm::SharedMemoryTransport> writer_;
+  std::unique_ptr<xllm::SharedMemoryTransport> reader_;
 };
 
 TEST_F(SharedMemoryOutputTest, DiTPreservesAudioOnlyOutputAfterSourceMutation) {
@@ -170,7 +170,7 @@ TEST_F(SharedMemoryOutputTest, MalformedAudioTensorSizeFailsWithoutMutation) {
   ASSERT_TRUE(DiTSharedMemoryTransport(*writer_).output_write(source));
   // An empty image vector precedes the audio vector and its tensor header.
   constexpr size_t kAudioTensorBytesOffset =
-      sizeof(ControlMetadata) + 3 * sizeof(uint64_t) + sizeof(int64_t) +
+      sizeof(xllm::ControlMetadata) + 3 * sizeof(uint64_t) + sizeof(int64_t) +
       sizeof(bool) + 2 * sizeof(int32_t) + sizeof(uint64_t) + sizeof(int64_t) +
       sizeof(int8_t);
   const uint64_t invalid_bytes = kSegmentBytes;
@@ -189,7 +189,7 @@ TEST_F(SharedMemoryOutputTest, TokenReaderRejectsDiTOutputWithoutMutation) {
   DiTForwardOutput source;
   source.audio_tensors = {torch::tensor({3.0f})};
   ASSERT_TRUE(DiTSharedMemoryTransport(*writer_).output_write(source));
-  RawForwardOutput output;
+  xllm::RawForwardOutput output;
   output.prepared_token = 81;
   EXPECT_FALSE(reader_->vlm_output_read(output));
   EXPECT_EQ(output.prepared_token, 81);
@@ -202,7 +202,7 @@ TEST_F(SharedMemoryOutputTest, MalformedTensorSizeFailsWithoutMutation) {
   // RAW_OUTPUT framing, tensor vector count, rank, shape, and dtype precede
   // the tensor byte count. Corrupt only that count in an otherwise valid frame.
   constexpr size_t kTensorBytesOffset =
-      sizeof(ControlMetadata) + 3 * sizeof(uint64_t) + sizeof(int64_t) +
+      sizeof(xllm::ControlMetadata) + 3 * sizeof(uint64_t) + sizeof(int64_t) +
       sizeof(bool) + sizeof(int32_t) + sizeof(uint64_t) + sizeof(int64_t) +
       sizeof(int8_t);
   char* byte_count =
@@ -217,7 +217,7 @@ TEST_F(SharedMemoryOutputTest, MalformedTensorSizeFailsWithoutMutation) {
 }
 
 TEST_F(SharedMemoryOutputTest, DiTReaderRejectsTokenOutputWithoutMutation) {
-  ForwardOutput source;
+  xllm::ForwardOutput source;
   source.sample_output.next_tokens = torch::tensor({7}, torch::kInt32);
   ASSERT_TRUE(writer_->llm_output_write(source, {}));
   DiTForwardOutput output;
@@ -228,4 +228,4 @@ TEST_F(SharedMemoryOutputTest, DiTReaderRejectsTokenOutputWithoutMutation) {
 }
 
 }  // namespace
-}  // namespace xllm
+}  // namespace xllm_omni

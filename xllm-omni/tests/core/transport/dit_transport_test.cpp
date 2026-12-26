@@ -31,13 +31,13 @@ limitations under the License.
 #include "xllm-omni/core/transport/dit_shared_memory_transport.h"
 #include "xllm-omni/core/transport/dit_worker_transport.h"
 
-namespace xllm {
+namespace xllm_omni {
 namespace {
-class EchoDiTService final : public proto::DistributeWorker {
+class EchoDiTService final : public xllm::proto::DistributeWorker {
  public:
   void ExecuteDITModel(google::protobuf::RpcController* controller,
-                       const proto::DITForwardRequest* request,
-                       proto::DITForwardResponse* response,
+                       const xllm::proto::DITForwardRequest* request,
+                       xllm::proto::DITForwardResponse* response,
                        google::protobuf::Closure* done) override {
     brpc::ClosureGuard guard(done);
     DiTForwardInput input;
@@ -61,8 +61,8 @@ class DiTTransportTest : public ::testing::Test {
  protected:
   void SetUp() override {
     previous_contiguous_ =
-        ExecutionConfig::get_instance().use_contiguous_input_buffer();
-    ExecutionConfig::get_instance().use_contiguous_input_buffer(false);
+        xllm::ExecutionConfig::get_instance().use_contiguous_input_buffer();
+    xllm::ExecutionConfig::get_instance().use_contiguous_input_buffer(false);
     ASSERT_EQ(server_.AddService(&service_, brpc::SERVER_DOESNT_OWN_SERVICE),
               0);
     ASSERT_EQ(server_.Start("127.0.0.1:0", nullptr), 0);
@@ -71,7 +71,7 @@ class DiTTransportTest : public ::testing::Test {
   void TearDown() override {
     server_.Stop(0);
     server_.Join();
-    ExecutionConfig::get_instance().use_contiguous_input_buffer(
+    xllm::ExecutionConfig::get_instance().use_contiguous_input_buffer(
         previous_contiguous_);
   }
   EchoDiTService service_;
@@ -81,9 +81,9 @@ class DiTTransportTest : public ::testing::Test {
 };
 
 TEST_F(DiTTransportTest, ExecutesTypedRpcThroughTheSharedClientConnection) {
-  runtime::Options options;
+  xllm::runtime::Options options;
   options.backend("dit").enable_shm(false);
-  WorkerTransport control(address_, 0, 1, options);
+  xllm::WorkerTransport control(address_, 0, 1, options);
   DiTWorkerTransport execution(control, options);
   DiTForwardInput input;
   const torch::Tensor latent = torch::tensor({3.0f, 5.0f});
@@ -96,25 +96,25 @@ TEST_F(DiTTransportTest, ExecutesTypedRpcThroughTheSharedClientConnection) {
 }
 
 TEST_F(DiTTransportTest, SharedEncoderRpcKeepsSharedMemoryForGeneration) {
-  runtime::Options options;
+  xllm::runtime::Options options;
   options.backend("dit")
       .enable_shm(true)
       .master_node_addr(address_)
       .input_shm_size(4096)
       .output_shm_size(4096);
-  WorkerTransport control(address_, 0, 1, options);
+  xllm::WorkerTransport control(address_, 0, 1, options);
   DiTWorkerTransport execution(control, options);
   ASSERT_NE(control.input_shared_memory(), nullptr);
   ASSERT_NE(control.output_shared_memory(), nullptr);
   bool created = false;
-  SharedMemoryTransport reader(control.input_shared_memory()->name(),
-                               options.input_shm_size(),
-                               created,
-                               ForwardType::RAW_INPUT);
-  SharedMemoryTransport writer(control.output_shared_memory()->name(),
-                               options.output_shm_size(),
-                               created,
-                               ForwardType::RAW_OUTPUT);
+  xllm::SharedMemoryTransport reader(control.input_shared_memory()->name(),
+                                     options.input_shm_size(),
+                                     created,
+                                     xllm::ForwardType::RAW_INPUT);
+  xllm::SharedMemoryTransport writer(control.output_shared_memory()->name(),
+                                     options.output_shm_size(),
+                                     created,
+                                     xllm::ForwardType::RAW_OUTPUT);
 
   // Encoder requests target a subset of the ranks. They must leave the
   // broadcast buffer untouched and available to the next denoising request.
@@ -126,8 +126,9 @@ TEST_F(DiTTransportTest, SharedEncoderRpcKeepsSharedMemoryForGeneration) {
     ASSERT_TRUE(execution.execute_async(command).get().has_value());
   }
   EXPECT_EQ(service_.requests.load(), 2);
-  EXPECT_EQ(static_cast<const ControlMetadata*>(reader.base_address())->version,
-            0U);
+  EXPECT_EQ(
+      static_cast<const xllm::ControlMetadata*>(reader.base_address())->version,
+      0U);
 
   DiTForwardInput input;
   const auto latent = torch::tensor({3.0f, 5.0f});
@@ -152,14 +153,14 @@ TEST_F(DiTTransportTest, SharedEncoderRpcKeepsSharedMemoryForGeneration) {
 
 TEST_F(DiTTransportTest,
        CapacityOverflowSelectsRpcForEveryRankBeforePublication) {
-  runtime::Options options;
+  xllm::runtime::Options options;
   options.backend("dit")
       .enable_shm(true)
       .master_node_addr(address_)
       .input_shm_size(4096)
       .output_shm_size(4096);
-  WorkerTransport driver(address_, 0, 2, options);
-  WorkerTransport follower(address_, 1, 2, options);
+  xllm::WorkerTransport driver(address_, 0, 2, options);
+  xllm::WorkerTransport follower(address_, 1, 2, options);
   DiTWorkerTransport first(driver, options);
   DiTWorkerTransport second(follower, options);
   DiTForwardInput oversized;
@@ -172,7 +173,7 @@ TEST_F(DiTTransportTest,
   EXPECT_TRUE(second.execute_async(small).get().has_value());
   EXPECT_EQ(service_.requests.load(), 4);
   ASSERT_NE(driver.input_shared_memory(), nullptr);
-  EXPECT_EQ(static_cast<const ControlMetadata*>(
+  EXPECT_EQ(static_cast<const xllm::ControlMetadata*>(
                 driver.input_shared_memory()->base_address())
                 ->version,
             0U);
@@ -182,7 +183,7 @@ TEST(DiTPackedCodecTest, ExactCapacityAndRejectedWritePreserveDestination) {
   DiTForwardInput input;
   input.model_params.prompts = {"capacity"};
   input.model_params.tensor_sources.add("latent", torch::ones({2, 3}));
-  proto::PackedForwardInput encoded;
+  xllm::proto::PackedForwardInput encoded;
   ASSERT_TRUE(input.to_packed_proto(&encoded));
   const size_t capacity = sizeof(uint64_t) + encoded.payload().size();
   ASSERT_TRUE(DiTPackedForwardCodec::can_write_input(input, capacity));
@@ -201,4 +202,4 @@ TEST(DiTPackedCodecTest, ExactCapacityAndRejectedWritePreserveDestination) {
                            torch::ones({2, 3})));
 }
 }  // namespace
-}  // namespace xllm
+}  // namespace xllm_omni

@@ -26,7 +26,7 @@ namespace brpc {
 class Channel;
 }
 
-namespace xllm {
+namespace xllm_omni {
 
 class PyDiTModel;
 
@@ -44,11 +44,11 @@ class DiTWorker final {
   DiTForwardOutput step(const DiTForwardInput& input);
 
  private:
-  Device device_;
+  xllm::Device device_;
   DiTParallelArgs parallel_args_;
   std::string master_addr_;
   std::unique_ptr<brpc::Channel> checkpoint_channel_;
   std::unique_ptr<PyDiTModel> model_;
 };
 
-}  // namespace xllm
+}  // namespace xllm_omni

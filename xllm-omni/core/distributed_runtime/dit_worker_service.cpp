@@ -27,9 +27,9 @@ limitations under the License.
 #include "xllm-omni/core/distributed_runtime/dit_worker_model_codec.h"
 #include "xllm-omni/core/transport/dit_shared_memory_transport.h"
 
-namespace xllm {
+namespace xllm_omni {
 
-DiTWorkerService::DiTWorkerService(const runtime::Options& options,
+DiTWorkerService::DiTWorkerService(const xllm::runtime::Options& options,
                                    const torch::Device& device,
                                    DiTParallelSizes sizes)
     : master_address_(options.master_node_addr().value()),
@@ -39,7 +39,7 @@ DiTWorkerService::DiTWorkerService(const runtime::Options& options,
       sizes_(sizes),
       executor_(
           1,
-          [device] { Device(device).set_device(); },
+          [device] { xllm::Device(device).set_device(); },
           /*cpu_binding=*/false,
           "DiTWorkerService.execute") {}
 
@@ -51,10 +51,10 @@ DiTWorkerService::~DiTWorkerService() {
 }
 
 void DiTWorkerService::initialize(
-    const ParallelArgs& startup,
-    WorkerType,
-    std::unique_ptr<SharedMemoryTransport> input,
-    std::unique_ptr<SharedMemoryTransport> output) {
+    const xllm::ParallelArgs& startup,
+    xllm::WorkerType,
+    std::unique_ptr<xllm::SharedMemoryTransport> input,
+    std::unique_ptr<xllm::SharedMemoryTransport> output) {
   worker_ = std::make_unique<DiTWorker>(
       device_,
       DiTParallelArgs{.rank = startup.rank(),
@@ -76,8 +76,8 @@ void DiTWorkerService::begin_shutdown() {
 }
 
 void DiTWorkerService::Hello(google::protobuf::RpcController* controller,
-                             const proto::Status*,
-                             proto::Status* response,
+                             const xllm::proto::Status*,
+                             xllm::proto::Status* response,
                              google::protobuf::Closure* done) {
   brpc::ClosureGuard guard(done);
   if (!initialized_) {
@@ -88,8 +88,8 @@ void DiTWorkerService::Hello(google::protobuf::RpcController* controller,
 }
 
 void DiTWorkerService::InitModel(google::protobuf::RpcController* controller,
-                                 const proto::InitModelRequest* request,
-                                 proto::Status* response,
+                                 const xllm::proto::InitModelRequest* request,
+                                 xllm::proto::Status* response,
                                  google::protobuf::Closure* done) {
   executor_.schedule([this, controller, request, response, done] {
     brpc::ClosureGuard guard(done);
@@ -107,8 +107,8 @@ void DiTWorkerService::InitModel(google::protobuf::RpcController* controller,
 
 void DiTWorkerService::ExecuteDITModel(
     google::protobuf::RpcController* controller,
-    const proto::DITForwardRequest* request,
-    proto::DITForwardResponse* response,
+    const xllm::proto::DITForwardRequest* request,
+    xllm::proto::DITForwardResponse* response,
     google::protobuf::Closure* done) {
   executor_.schedule([this, controller, request, response, done] {
     brpc::ClosureGuard guard(done);
@@ -116,7 +116,7 @@ void DiTWorkerService::ExecuteDITModel(
       controller->SetFailed("Worker is not initialized");
       return;
     }
-    Timer timer;
+    xllm::Timer timer;
     if (!request->has_packed_input()) {
       controller->SetFailed("DIT requires a packed input payload");
       return;
@@ -134,7 +134,8 @@ void DiTWorkerService::ExecuteDITModel(
   });
 }
 
-void DiTWorkerService::poll(std::unique_ptr<SharedMemoryTransport> output) {
+void DiTWorkerService::poll(
+    std::unique_ptr<xllm::SharedMemoryTransport> output) {
   DiTSharedMemoryTransport reader(*input_);
   DiTSharedMemoryTransport writer(*output);
   while (true) {
@@ -142,7 +143,7 @@ void DiTWorkerService::poll(std::unique_ptr<SharedMemoryTransport> output) {
     if (!reader.input_read(input)) {
       break;
     }
-    Timer timer;
+    xllm::Timer timer;
     folly::Promise<DiTForwardOutput> promise;
     auto result = promise.getSemiFuture();
     executor_.schedule([this, &input, promise = std::move(promise)]() mutable {
@@ -154,4 +155,4 @@ void DiTWorkerService::poll(std::unique_ptr<SharedMemoryTransport> output) {
   }
 }
 
-}  // namespace xllm
+}  // namespace xllm_omni

@@ -21,7 +21,7 @@ limitations under the License.
 #include "xllm-omni/core/framework/request/dit_request.h"
 #include "xllm-omni/core/runtime/dit_forward_params.h"
 
-namespace xllm {
+namespace xllm_omni {
 
 class DiTForwardInputBuilder final {
  public:
@@ -36,4 +36,4 @@ class DiTForwardInputBuilder final {
   const std::vector<std::shared_ptr<DiTRequest>>& requests_;
 };
 
-}  // namespace xllm
+}  // namespace xllm_omni

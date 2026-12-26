@@ -20,7 +20,7 @@ limitations under the License.
 #include "xllm-omni/core/framework/model/dit_model_output.h"
 #include "xllm-omni/core/framework/model/dit_model_params.h"
 
-namespace xllm {
+namespace xllm_omni {
 
 struct DiTModelContext;
 class DiTModelLoader;
@@ -40,4 +40,4 @@ class __attribute__((visibility("hidden"))) PyDiTModel final {
   pybind11::object pipeline_;
 };
 
-}  // namespace xllm
+}  // namespace xllm_omni

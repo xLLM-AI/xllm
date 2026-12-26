@@ -34,7 +34,7 @@ limitations under the License.
 #include "xllm-omni/core/distributed_runtime/dit_engine.h"
 #include "xllm-omni/core/framework/request/dit_request.h"
 
-namespace xllm {
+namespace xllm_omni {
 
 namespace {
 constexpr size_t kRequestQueueSize = 100;
@@ -98,7 +98,7 @@ DiTAsyncResponseProcessor::~DiTAsyncResponseProcessor() { wait_completion(); }
 
 void DiTAsyncResponseProcessor::wait_completion() {
   size_t thread_num = response_threadpool_.size();
-  BlockingCounter counter(static_cast<int32_t>(thread_num));
+  xllm::BlockingCounter counter(static_cast<int32_t>(thread_num));
   for (size_t i = 0; i < thread_num; ++i) {
     response_threadpool_.schedule_with_tid(
         [&counter]() mutable { counter.decrement_count(); }, i);
@@ -121,7 +121,8 @@ void DiTAsyncResponseProcessor::process_completed_request(
       DiTRequestOutput output;
       output.request_id = request->request_id();
       output.service_request_id = request->service_request_id();
-      output.status = Status{StatusCode::CANCELLED, "DiT request cancelled"};
+      output.status =
+          xllm::Status{xllm::StatusCode::CANCELLED, "DiT request cancelled"};
       output.finished = request->finished();
       output.cancelled = true;
       request->state().output_func()(std::move(output));
@@ -136,7 +137,7 @@ void DiTAsyncResponseProcessor::process_completed_request(
       request->log_statistic(end_2_end_latency_seconds);
     }
 
-    Timer output_timer;
+    xllm::Timer output_timer;
     auto output = request->generate_output();
     output.output_ms = output_timer.elapsed_milliseconds();
     output.engine_step_latency_ms = engine_step_latency_ms;
@@ -146,7 +147,7 @@ void DiTAsyncResponseProcessor::process_completed_request(
 
 void DiTAsyncResponseProcessor::process_failed_request(
     std::shared_ptr<DiTRequest> request,
-    Status status) {
+    xllm::Status status) {
   response_threadpool_.schedule(
       [request = std::move(request), status = std::move(status)]() mutable {
         DiTRequestOutput output;
@@ -162,7 +163,7 @@ void DiTAsyncResponseProcessor::process_failed_request(
 DiTScheduler::DiTScheduler(DiTEngine* engine, const Options& options)
     : options_(options),
       engine_(engine),
-      notifier_(std::make_shared<SchedulerNotifier>()) {
+      notifier_(std::make_shared<xllm::SchedulerNotifier>()) {
   CHECK(engine_ != nullptr);
 
   response_handler_ = std::make_unique<DiTAsyncResponseProcessor>(
@@ -225,7 +226,7 @@ void DiTScheduler::step(const absl::Duration& timeout) {
   const auto deadline = absl::Now() + timeout;
 
   while (true) {
-    const SchedulerNotifier::Snapshot snapshot = notifier_->snapshot();
+    const xllm::SchedulerNotifier::Snapshot snapshot = notifier_->snapshot();
     if (snapshot.stop_requested) {
       return;
     }
@@ -254,7 +255,7 @@ void DiTScheduler::step(const absl::Duration& timeout) {
       control->stage.store(DiTRequestControl::Stage::GENERATING);
     }
   }
-  Timer timer;
+  xllm::Timer timer;
   engine_->step(running_batch_);
   process_batch_output(timer.elapsed_milliseconds());
 }
@@ -393,7 +394,8 @@ void DiTScheduler::abort_all_requests() {
     request->set_cancel();
     response_handler_->process_failed_request(
         std::move(request),
-        {StatusCode::CANCELLED, "Request aborted during scheduler shutdown"});
+        {xllm::StatusCode::CANCELLED,
+         "Request aborted during scheduler shutdown"});
   };
 
   for (auto& request : running_batch_.requests()) {
@@ -407,4 +409,4 @@ void DiTScheduler::abort_all_requests() {
   request_queue_.clear();
 }
 
-}  // namespace xllm
+}  // namespace xllm_omni

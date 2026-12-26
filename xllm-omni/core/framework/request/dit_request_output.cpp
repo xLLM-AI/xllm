@@ -18,7 +18,7 @@ limitations under the License.
 
 #include "core/common/metrics.h"
 
-namespace xllm {
+namespace xllm_omni {
 
 void DiTRequestOutput::log_request_status() const {
   if (!status.has_value()) {
@@ -27,22 +27,22 @@ void DiTRequestOutput::log_request_status() const {
 
   auto code = status.value().code();
   switch (code) {
-    case StatusCode::OK:
+    case xllm::StatusCode::OK:
       COUNTER_INC(request_status_total_ok);
       break;
-    case StatusCode::CANCELLED:
+    case xllm::StatusCode::CANCELLED:
       COUNTER_INC(request_status_total_cancelled);
       break;
-    case StatusCode::UNKNOWN:
+    case xllm::StatusCode::UNKNOWN:
       COUNTER_INC(request_status_total_unknown);
       break;
-    case StatusCode::INVALID_ARGUMENT:
+    case xllm::StatusCode::INVALID_ARGUMENT:
       COUNTER_INC(request_status_total_invalid_argument);
       break;
-    case StatusCode::DEADLINE_EXCEEDED:
+    case xllm::StatusCode::DEADLINE_EXCEEDED:
       COUNTER_INC(request_status_total_deadline_exceeded);
       break;
-    case StatusCode::RESOURCE_EXHAUSTED:
+    case xllm::StatusCode::RESOURCE_EXHAUSTED:
       COUNTER_INC(request_status_total_resource_exhausted);
       break;
     default:
@@ -50,4 +50,4 @@ void DiTRequestOutput::log_request_status() const {
       break;
   }
 }
-}  // namespace xllm
+}  // namespace xllm_omni

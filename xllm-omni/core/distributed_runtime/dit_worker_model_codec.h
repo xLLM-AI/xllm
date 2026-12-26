@@ -18,11 +18,11 @@ limitations under the License.
 #include "model_execution.pb.h"
 #include "xllm-omni/core/framework/model/dit_model_output.h"
 
-namespace xllm {
+namespace xllm_omni {
 
 bool encode_dit_output(const DiTForwardOutput& output,
-                       proto::DITForwardResponse* response);
-bool decode_dit_output(const proto::DITForwardResponse& response,
+                       xllm::proto::DITForwardResponse* response);
+bool decode_dit_output(const xllm::proto::DITForwardResponse& response,
                        DiTForwardOutput& output);
 
-}  // namespace xllm
+}  // namespace xllm_omni

@@ -30,7 +30,7 @@ limitations under the License.
 #include "xllm-omni/core/framework/request/dit_request_output.h"
 #include "xllm-omni/core/framework/request/dit_request_params.h"
 
-namespace xllm {
+namespace xllm_omni {
 namespace {
 
 bool send_result_to_client_brpc(std::shared_ptr<ImageGenerationCall> call,
@@ -40,7 +40,7 @@ bool send_result_to_client_brpc(std::shared_ptr<ImageGenerationCall> call,
                                 const std::string& output_type,
                                 const DiTRequestOutput& req_output) {
   auto& response = call->response();
-  auto* proto_output = mm_service_utils::initialize_generation_response(
+  auto* proto_output = xllm::mm_service_utils::initialize_generation_response(
       response, request_id, created_time, model);
   const std::vector<DiTGenerationOutput>& outputs = req_output.outputs;
   proto_output->mutable_results()->Reserve(outputs.size());
@@ -49,24 +49,25 @@ bool send_result_to_client_brpc(std::shared_ptr<ImageGenerationCall> call,
   std::string image;
   std::string binary_payload;
   if (use_binary_output &&
-      !mm_service_utils::reserve_binary_payload(
+      !xllm::mm_service_utils::reserve_binary_payload(
           outputs,
           [](const DiTGenerationOutput& output) -> std::string_view {
             return output.image;
           },
           binary_payload)) {
-    return call->finish_with_error(StatusCode::UNKNOWN,
+    return call->finish_with_error(xllm::StatusCode::UNKNOWN,
                                    "Binary image payload size overflow");
   }
   for (const auto& output : outputs) {
-    proto::ImageGenData* proto_result = proto_output->add_results();
+    xllm::proto::ImageGenData* proto_result = proto_output->add_results();
 
     if (use_binary_output) {
-      mm_service_utils::fill_media_source(output.image,
-                                          /*name=*/"image",
-                                          /*use_binary=*/true,
-                                          *proto_result->mutable_image_source(),
-                                          binary_payload);
+      xllm::mm_service_utils::fill_media_source(
+          output.image,
+          /*name=*/"image",
+          /*use_binary=*/true,
+          *proto_result->mutable_image_source(),
+          binary_payload);
     } else {
       image.clear();
       butil::Base64Encode(output.image, &image);
@@ -85,7 +86,7 @@ bool send_result_to_client_brpc(std::shared_ptr<ImageGenerationCall> call,
 ImageGenerationServiceImpl::ImageGenerationServiceImpl(
     DiTMaster* master,
     const std::vector<std::string>& models)
-    : APIServiceImpl(models), master_{master} {
+    : xllm::APIServiceImpl<ImageGenerationCall>(models), master_{master} {
   CHECK(master_ != nullptr);
 }
 
@@ -96,23 +97,24 @@ void ImageGenerationServiceImpl::process_async_impl(
   // check if model is supported
   const auto& model = rpc_request.model();
   if (!models_.contains(model)) {
-    call->finish_with_error(StatusCode::UNKNOWN, "Model not supported");
+    call->finish_with_error(xllm::StatusCode::UNKNOWN, "Model not supported");
     return;
   }
 
   // Check if the request is being rate-limited.
   if (master_->get_rate_limiter()->is_limited()) {
     call->finish_with_error(
-        StatusCode::RESOURCE_EXHAUSTED,
+        xllm::StatusCode::RESOURCE_EXHAUSTED,
         "The number of concurrent requests has reached the limit.");
     return;
   }
 
   // create DiTRequestParams for image generation request
-  DiTRequestParams request_params(rpc_request,
-                                  call->get_x_request_id(),
-                                  call->get_x_request_time(),
-                                  BinaryPayload(call->take_request_iobuf()));
+  DiTRequestParams request_params(
+      rpc_request,
+      call->get_x_request_id(),
+      call->get_x_request_time(),
+      xllm::BinaryPayload(call->take_request_iobuf()));
 
   auto saved_request_id = request_params.request_id;
   std::string output_type = request_params.output_type;
@@ -138,4 +140,4 @@ void ImageGenerationServiceImpl::process_async_impl(
       });
 }
 
-}  // namespace xllm
+}  // namespace xllm_omni

@@ -17,7 +17,7 @@ limitations under the License.
 
 #include "xllm-omni/core/runtime/dit_forward_params.h"
 
-namespace xllm {
+namespace xllm_omni {
 class DiTPackedForwardCodec final {
  public:
   DiTPackedForwardCodec(void* data, int64_t capacity)
@@ -34,4 +34,4 @@ class DiTPackedForwardCodec final {
   void* data_;
   int64_t capacity_;
 };
-}  // namespace xllm
+}  // namespace xllm_omni

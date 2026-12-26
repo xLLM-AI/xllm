@@ -32,7 +32,7 @@ limitations under the License.
 #include "video_generation.pb.h"
 #include "xllm-omni/core/framework/config/dit_config.h"
 
-namespace xllm {
+namespace xllm_omni {
 namespace {
 
 constexpr char kTinyPngBase64[] =
@@ -48,40 +48,40 @@ const std::string& TinyPngBytes() {
   return bytes;
 }
 
-proto::ImageGenerationRequest MakeImageRequest() {
-  proto::ImageGenerationRequest request;
+xllm::proto::ImageGenerationRequest MakeImageRequest() {
+  xllm::proto::ImageGenerationRequest request;
   request.set_model("QwenImageEditPlus");
   request.mutable_input()->set_prompt("edit image");
   return request;
 }
 
-proto::VideoGenerationRequest MakeVideoRequest() {
-  proto::VideoGenerationRequest request;
+xllm::proto::VideoGenerationRequest MakeVideoRequest() {
+  xllm::proto::VideoGenerationRequest request;
   request.set_model("WanI2V");
   request.mutable_input()->set_prompt("animate image");
   return request;
 }
 
 TEST(DiTRequestParamsTest, RejectsNegativeImageCountBeforeBatching) {
-  proto::ImageGenerationRequest request = MakeImageRequest();
+  xllm::proto::ImageGenerationRequest request = MakeImageRequest();
   request.mutable_parameters()->set_num_images_per_prompt(-1);
   const DiTRequestParams params(request, /*x_rid=*/"rid", /*x_rtime=*/"rtime");
-  EXPECT_EQ(params.validate().code(), StatusCode::INVALID_ARGUMENT);
+  EXPECT_EQ(params.validate().code(), xllm::StatusCode::INVALID_ARGUMENT);
 }
 
 TEST(DiTRequestParamsTest, RejectsNonpositiveVideoCountsBeforeBatching) {
-  proto::VideoGenerationRequest request = MakeVideoRequest();
+  xllm::proto::VideoGenerationRequest request = MakeVideoRequest();
   for (const int32_t count : {0, -1, std::numeric_limits<int32_t>::min()}) {
     SCOPED_TRACE(count);
     request.mutable_parameters()->set_num_videos_per_prompt(count);
     const DiTRequestParams params(
         request, /*x_rid=*/"rid", /*x_rtime=*/"rtime");
-    EXPECT_EQ(params.validate().code(), StatusCode::INVALID_ARGUMENT);
+    EXPECT_EQ(params.validate().code(), xllm::StatusCode::INVALID_ARGUMENT);
   }
 }
 
 TEST(DiTRequestParamsTest, LegacyImagesMapToOrderedUnknownSources) {
-  proto::ImageGenerationRequest request = MakeImageRequest();
+  xllm::proto::ImageGenerationRequest request = MakeImageRequest();
   request.mutable_input()->add_images(kTinyPngBase64);
   request.mutable_input()->add_images(kTinyPngBase64);
 
@@ -97,14 +97,14 @@ TEST(DiTRequestParamsTest, LegacyImagesMapToOrderedUnknownSources) {
 }
 
 TEST(DiTRequestParamsTest, ImageSourcesSupportBase64AndBinaryInOrder) {
-  proto::ImageGenerationRequest request = MakeImageRequest();
-  proto::Input* input = request.mutable_input();
-  proto::MediaSource* base64 = input->add_media_sources();
+  xllm::proto::ImageGenerationRequest request = MakeImageRequest();
+  xllm::proto::Input* input = request.mutable_input();
+  xllm::proto::MediaSource* base64 = input->add_media_sources();
   base64->set_type("base64");
   base64->set_name("unknown");
   base64->set_modality("image");
   base64->set_base64(kTinyPngBase64);
-  proto::MediaSource* binary = input->add_media_sources();
+  xllm::proto::MediaSource* binary = input->add_media_sources();
   binary->set_type("binary");
   binary->set_name("control_image");
   binary->set_modality("image");
@@ -112,7 +112,8 @@ TEST(DiTRequestParamsTest, ImageSourcesSupportBase64AndBinaryInOrder) {
   binary->mutable_binary()->set_length(TinyPngBytes().size());
   const std::string payload = "xx" + TinyPngBytes() + "trailing bytes";
 
-  DiTRequestParams params(request, "rid", "rtime", BinaryPayload(payload));
+  DiTRequestParams params(
+      request, "rid", "rtime", xllm::BinaryPayload(payload));
 
   ASSERT_TRUE(params.request_parse_status.ok());
   ASSERT_EQ(params.input_params.media_sources.size(), 2u);
@@ -123,15 +124,15 @@ TEST(DiTRequestParamsTest, ImageSourcesSupportBase64AndBinaryInOrder) {
 }
 
 TEST(DiTRequestParamsTest, VideoImageSourcesAreDecoded) {
-  proto::VideoGenerationRequest request = MakeVideoRequest();
-  proto::VideoInput* input = request.mutable_input();
+  xllm::proto::VideoGenerationRequest request = MakeVideoRequest();
+  xllm::proto::VideoInput* input = request.mutable_input();
   const size_t image_size = TinyPngBytes().size();
-  proto::MediaSource* first = input->add_media_sources();
+  xllm::proto::MediaSource* first = input->add_media_sources();
   first->set_type("binary");
   first->set_name("image");
   first->set_modality("image");
   first->mutable_binary()->set_length(image_size);
-  proto::MediaSource* last = input->add_media_sources();
+  xllm::proto::MediaSource* last = input->add_media_sources();
   last->set_type("binary");
   last->set_name("last_image");
   last->set_modality("image");
@@ -139,7 +140,8 @@ TEST(DiTRequestParamsTest, VideoImageSourcesAreDecoded) {
   last->mutable_binary()->set_length(image_size);
   const std::string payload = TinyPngBytes() + TinyPngBytes();
 
-  DiTRequestParams params(request, "rid", "rtime", BinaryPayload(payload));
+  DiTRequestParams params(
+      request, "rid", "rtime", xllm::BinaryPayload(payload));
 
   ASSERT_TRUE(params.request_parse_status.ok());
   std::vector<torch::Tensor> images =
@@ -148,14 +150,14 @@ TEST(DiTRequestParamsTest, VideoImageSourcesAreDecoded) {
 }
 
 TEST(DiTRequestParamsTest, MixedImageSourcesAndLegacyImagesPreserveOrder) {
-  proto::ImageGenerationRequest request = MakeImageRequest();
-  proto::Input* input = request.mutable_input();
-  proto::MediaSource* base64 = input->add_media_sources();
+  xllm::proto::ImageGenerationRequest request = MakeImageRequest();
+  xllm::proto::Input* input = request.mutable_input();
+  xllm::proto::MediaSource* base64 = input->add_media_sources();
   base64->set_type("base64");
   base64->set_name("first");
   base64->set_modality("image");
   base64->set_base64(kTinyPngBase64);
-  proto::MediaSource* binary = input->add_media_sources();
+  xllm::proto::MediaSource* binary = input->add_media_sources();
   binary->set_type("binary");
   binary->set_name("second");
   binary->set_modality("image");
@@ -163,7 +165,7 @@ TEST(DiTRequestParamsTest, MixedImageSourcesAndLegacyImagesPreserveOrder) {
   input->add_images(kTinyPngBase64);
 
   DiTRequestParams params(
-      request, "rid", "rtime", BinaryPayload(TinyPngBytes()));
+      request, "rid", "rtime", xllm::BinaryPayload(TinyPngBytes()));
 
   ASSERT_TRUE(params.request_parse_status.ok());
   ASSERT_EQ(params.input_params.media_sources.size(), 3u);
@@ -177,14 +179,14 @@ TEST(DiTRequestParamsTest, MixedImageSourcesAndLegacyImagesPreserveOrder) {
 }
 
 TEST(DiTRequestParamsTest, FailedParallelImageDecodeCommitsNoSources) {
-  proto::ImageGenerationRequest request = MakeImageRequest();
-  proto::Input* input = request.mutable_input();
-  proto::MediaSource* valid = input->add_media_sources();
+  xllm::proto::ImageGenerationRequest request = MakeImageRequest();
+  xllm::proto::Input* input = request.mutable_input();
+  xllm::proto::MediaSource* valid = input->add_media_sources();
   valid->set_type("base64");
   valid->set_name("valid");
   valid->set_modality("image");
   valid->set_base64(kTinyPngBase64);
-  proto::MediaSource* invalid = input->add_media_sources();
+  xllm::proto::MediaSource* invalid = input->add_media_sources();
   invalid->set_type("base64");
   invalid->set_name("invalid");
   invalid->set_modality("image");
@@ -194,15 +196,15 @@ TEST(DiTRequestParamsTest, FailedParallelImageDecodeCommitsNoSources) {
 
   DiTRequestParams params(request, "rid", "rtime");
 
-  EXPECT_EQ(params.validate().code(), StatusCode::INVALID_ARGUMENT);
+  EXPECT_EQ(params.validate().code(), xllm::StatusCode::INVALID_ARGUMENT);
   EXPECT_EQ(params.input_params.media_sources.size(), 0u);
 }
 
 TEST(DiTRequestParamsTest, DuplicateImageSourceNamesArePreserved) {
-  proto::ImageGenerationRequest request = MakeImageRequest();
-  proto::Input* input = request.mutable_input();
+  xllm::proto::ImageGenerationRequest request = MakeImageRequest();
+  xllm::proto::Input* input = request.mutable_input();
   for (int32_t index = 0; index < 2; ++index) {
-    proto::MediaSource* source = input->add_media_sources();
+    xllm::proto::MediaSource* source = input->add_media_sources();
     source->set_type("base64");
     source->set_name("image");
     source->set_modality("image");
@@ -217,49 +219,51 @@ TEST(DiTRequestParamsTest, DuplicateImageSourceNamesArePreserved) {
 }
 
 TEST(DiTRequestParamsTest, RejectsOutOfBoundsBinaryImage) {
-  proto::ImageGenerationRequest request = MakeImageRequest();
-  proto::MediaSource* source = request.mutable_input()->add_media_sources();
+  xllm::proto::ImageGenerationRequest request = MakeImageRequest();
+  xllm::proto::MediaSource* source =
+      request.mutable_input()->add_media_sources();
   source->set_type("binary");
   source->set_name("image");
   source->set_modality("image");
-  proto::BinaryRef* binary = source->mutable_binary();
+  xllm::proto::BinaryRef* binary = source->mutable_binary();
   binary->set_offset(TinyPngBytes().size());
   binary->set_length(1);
 
   DiTRequestParams params(
-      request, "rid", "rtime", BinaryPayload(TinyPngBytes()));
+      request, "rid", "rtime", xllm::BinaryPayload(TinyPngBytes()));
 
-  EXPECT_EQ(params.validate().code(), StatusCode::INVALID_ARGUMENT);
+  EXPECT_EQ(params.validate().code(), xllm::StatusCode::INVALID_ARGUMENT);
 }
 
 TEST(DiTRequestParamsTest, RejectsOverflowingBinaryImageRange) {
-  proto::ImageGenerationRequest request = MakeImageRequest();
-  proto::MediaSource* source = request.mutable_input()->add_media_sources();
+  xllm::proto::ImageGenerationRequest request = MakeImageRequest();
+  xllm::proto::MediaSource* source =
+      request.mutable_input()->add_media_sources();
   source->set_type("binary");
   source->set_name("image");
   source->set_modality("image");
-  proto::BinaryRef* binary = source->mutable_binary();
+  xllm::proto::BinaryRef* binary = source->mutable_binary();
   binary->set_offset(1);
   binary->set_length(std::numeric_limits<uint64_t>::max());
 
   DiTRequestParams params(
-      request, "rid", "rtime", BinaryPayload(TinyPngBytes()));
+      request, "rid", "rtime", xllm::BinaryPayload(TinyPngBytes()));
 
-  EXPECT_EQ(params.validate().code(), StatusCode::INVALID_ARGUMENT);
+  EXPECT_EQ(params.validate().code(), xllm::StatusCode::INVALID_ARGUMENT);
 }
 
 TEST(DiTRequestParamsTest, RejectsEmptyImageSource) {
-  proto::ImageGenerationRequest request = MakeImageRequest();
+  xllm::proto::ImageGenerationRequest request = MakeImageRequest();
   request.mutable_input()->add_media_sources();
 
   DiTRequestParams params(request, "rid", "rtime");
 
-  EXPECT_EQ(params.validate().code(), StatusCode::INVALID_ARGUMENT);
+  EXPECT_EQ(params.validate().code(), xllm::StatusCode::INVALID_ARGUMENT);
 }
 
 TEST(DiTRequestParamsTest, BinaryTensorInputMatchesContentsInput) {
-  proto::ImageGenerationRequest contents_request = MakeImageRequest();
-  proto::Tensor* contents_tensor =
+  xllm::proto::ImageGenerationRequest contents_request = MakeImageRequest();
+  xllm::proto::Tensor* contents_tensor =
       contents_request.mutable_input()->mutable_prompt_embed();
   contents_tensor->set_datatype("FP32");
   contents_tensor->add_shape(2);
@@ -267,8 +271,8 @@ TEST(DiTRequestParamsTest, BinaryTensorInputMatchesContentsInput) {
   contents_tensor->mutable_contents()->add_fp32_contents(-2.5f);
   DiTRequestParams contents_params(contents_request, "rid", "rtime");
 
-  proto::ImageGenerationRequest binary_request = MakeImageRequest();
-  proto::Tensor* binary_tensor =
+  xllm::proto::ImageGenerationRequest binary_request = MakeImageRequest();
+  xllm::proto::Tensor* binary_tensor =
       binary_request.mutable_input()->mutable_prompt_embed();
   binary_tensor->set_datatype("FP32");
   binary_tensor->add_shape(2);
@@ -280,7 +284,7 @@ TEST(DiTRequestParamsTest, BinaryTensorInputMatchesContentsInput) {
   std::string payload = "xx";
   payload.append(reinterpret_cast<const char*>(values), sizeof(values));
   DiTRequestParams binary_params(
-      binary_request, "rid", "rtime", BinaryPayload(payload));
+      binary_request, "rid", "rtime", xllm::BinaryPayload(payload));
 
   ASSERT_TRUE(binary_params.request_parse_status.ok());
   EXPECT_TRUE(torch::equal(
@@ -289,8 +293,8 @@ TEST(DiTRequestParamsTest, BinaryTensorInputMatchesContentsInput) {
 }
 
 TEST(DiTRequestParamsTest, VideoBinaryTensorInputMatchesContentsInput) {
-  proto::VideoGenerationRequest contents_request = MakeVideoRequest();
-  proto::Tensor* contents_tensor =
+  xllm::proto::VideoGenerationRequest contents_request = MakeVideoRequest();
+  xllm::proto::Tensor* contents_tensor =
       contents_request.mutable_input()->mutable_prompt_embed();
   contents_tensor->set_datatype("FP32");
   contents_tensor->add_shape(2);
@@ -298,8 +302,8 @@ TEST(DiTRequestParamsTest, VideoBinaryTensorInputMatchesContentsInput) {
   contents_tensor->mutable_contents()->add_fp32_contents(-2.5f);
   DiTRequestParams contents_params(contents_request, "rid", "rtime");
 
-  proto::VideoGenerationRequest binary_request = MakeVideoRequest();
-  proto::Tensor* binary_tensor =
+  xllm::proto::VideoGenerationRequest binary_request = MakeVideoRequest();
+  xllm::proto::Tensor* binary_tensor =
       binary_request.mutable_input()->mutable_prompt_embed();
   binary_tensor->set_datatype("FP32");
   binary_tensor->add_shape(2);
@@ -311,7 +315,7 @@ TEST(DiTRequestParamsTest, VideoBinaryTensorInputMatchesContentsInput) {
   std::string payload = "xx";
   payload.append(reinterpret_cast<const char*>(values), sizeof(values));
   DiTRequestParams binary_params(
-      binary_request, "rid", "rtime", BinaryPayload(payload));
+      binary_request, "rid", "rtime", xllm::BinaryPayload(payload));
 
   ASSERT_TRUE(binary_params.request_parse_status.ok());
   EXPECT_TRUE(torch::equal(
@@ -320,9 +324,9 @@ TEST(DiTRequestParamsTest, VideoBinaryTensorInputMatchesContentsInput) {
 }
 
 TEST(DiTRequestParamsTest, PromptTokenTagsDecodeFromPromptEmbedParameters) {
-  proto::VideoGenerationRequest request = MakeVideoRequest();
-  proto::VideoInput* input = request.mutable_input();
-  proto::Tensor* prompt_embed = input->mutable_prompt_embed();
+  xllm::proto::VideoGenerationRequest request = MakeVideoRequest();
+  xllm::proto::VideoInput* input = request.mutable_input();
+  xllm::proto::Tensor* prompt_embed = input->mutable_prompt_embed();
   prompt_embed->set_datatype("FP32");
   prompt_embed->add_shape(2);
   prompt_embed->add_shape(2);
@@ -330,7 +334,7 @@ TEST(DiTRequestParamsTest, PromptTokenTagsDecodeFromPromptEmbedParameters) {
     prompt_embed->mutable_contents()->add_fp32_contents(
         static_cast<float>(index));
   }
-  proto::Parameter& prompt_token_tags =
+  xllm::proto::Parameter& prompt_token_tags =
       (*prompt_embed->mutable_parameters())["prompt_token_tags"];
   prompt_token_tags.add_int64_tensor_param(0);
   prompt_token_tags.add_int64_tensor_param(1);
@@ -341,44 +345,47 @@ TEST(DiTRequestParamsTest, PromptTokenTagsDecodeFromPromptEmbedParameters) {
   const std::optional<NamedTensorConstRef> parsed_prompt_embed =
       params.input_params.tensor_sources.get_named_tensor("prompt_embed");
   ASSERT_TRUE(parsed_prompt_embed.has_value());
-  const std::vector<int64_t>* tags = get_tensor_parameter<std::vector<int64_t>>(
-      parsed_prompt_embed->get().parameters, "prompt_token_tags");
+  const std::vector<int64_t>* tags =
+      xllm::get_tensor_parameter<std::vector<int64_t>>(
+          parsed_prompt_embed->get().parameters, "prompt_token_tags");
   ASSERT_NE(tags, nullptr);
   EXPECT_EQ(*tags, std::vector<int64_t>({0, 1}));
 }
 
 TEST(DiTRequestParamsTest, ImageOutputTypeDefaultsAndValidates) {
-  proto::ImageGenerationRequest default_request = MakeImageRequest();
+  xllm::proto::ImageGenerationRequest default_request = MakeImageRequest();
   DiTRequestParams default_params(default_request, "rid", "rtime");
   EXPECT_EQ(default_params.output_type, "base64");
 
-  proto::ImageGenerationRequest binary_request = MakeImageRequest();
+  xllm::proto::ImageGenerationRequest binary_request = MakeImageRequest();
   binary_request.mutable_parameters()->set_output_type("binary");
   DiTRequestParams binary_params(binary_request, "rid", "rtime");
   EXPECT_EQ(binary_params.output_type, "binary");
   EXPECT_TRUE(binary_params.request_parse_status.ok());
 
-  proto::ImageGenerationRequest invalid_request = MakeImageRequest();
+  xllm::proto::ImageGenerationRequest invalid_request = MakeImageRequest();
   invalid_request.mutable_parameters()->set_output_type("url");
   DiTRequestParams invalid_params(invalid_request, "rid", "rtime");
-  EXPECT_EQ(invalid_params.validate().code(), StatusCode::INVALID_ARGUMENT);
+  EXPECT_EQ(invalid_params.validate().code(),
+            xllm::StatusCode::INVALID_ARGUMENT);
 }
 
 TEST(DiTRequestParamsTest, VideoOutputTypeDefaultsAndValidates) {
-  proto::VideoGenerationRequest default_request = MakeVideoRequest();
+  xllm::proto::VideoGenerationRequest default_request = MakeVideoRequest();
   DiTRequestParams default_params(default_request, "rid", "rtime");
   EXPECT_EQ(default_params.output_type, "base64");
 
-  proto::VideoGenerationRequest binary_request = MakeVideoRequest();
+  xllm::proto::VideoGenerationRequest binary_request = MakeVideoRequest();
   binary_request.mutable_parameters()->set_output_type("binary");
   DiTRequestParams binary_params(binary_request, "rid", "rtime");
   EXPECT_EQ(binary_params.output_type, "binary");
   EXPECT_TRUE(binary_params.request_parse_status.ok());
 
-  proto::VideoGenerationRequest invalid_request = MakeVideoRequest();
+  xllm::proto::VideoGenerationRequest invalid_request = MakeVideoRequest();
   invalid_request.mutable_parameters()->set_output_type("url");
   DiTRequestParams invalid_params(invalid_request, "rid", "rtime");
-  EXPECT_EQ(invalid_params.validate().code(), StatusCode::INVALID_ARGUMENT);
+  EXPECT_EQ(invalid_params.validate().code(),
+            xllm::StatusCode::INVALID_ARGUMENT);
 }
 
 TEST(DiTRequestParamsTest, VideoReferenceAudioSupportsBase64AndBinary) {
@@ -389,9 +396,10 @@ TEST(DiTRequestParamsTest, VideoReferenceAudioSupportsBase64AndBinary) {
   std::string wav;
   ASSERT_TRUE(butil::Base64Decode(kWavBase64, &wav));
 
-  proto::VideoGenerationRequest request = MakeVideoRequest();
+  xllm::proto::VideoGenerationRequest request = MakeVideoRequest();
   request.set_model("MiniMax-H3");
-  proto::MediaSource* source = request.mutable_input()->add_media_sources();
+  xllm::proto::MediaSource* source =
+      request.mutable_input()->add_media_sources();
   source->set_name("prompt_audio");
   source->set_modality("audio");
   source->set_type("base64");
@@ -403,7 +411,7 @@ TEST(DiTRequestParamsTest, VideoReferenceAudioSupportsBase64AndBinary) {
   source->mutable_binary()->set_offset(2);
   source->mutable_binary()->set_length(wav.size());
   DiTRequestParams binary_params(
-      request, "rid", "rtime", BinaryPayload("xx" + wav));
+      request, "rid", "rtime", xllm::BinaryPayload("xx" + wav));
 
   ASSERT_TRUE(base64_params.request_parse_status.ok());
   ASSERT_TRUE(binary_params.request_parse_status.ok());
@@ -419,23 +427,25 @@ TEST(DiTRequestParamsTest, VideoReferenceAudioSupportsBase64AndBinary) {
 }
 
 TEST(DiTRequestParamsTest, RejectsOutOfBoundsBinaryVideoReferenceAudio) {
-  proto::VideoGenerationRequest request = MakeVideoRequest();
+  xllm::proto::VideoGenerationRequest request = MakeVideoRequest();
   request.set_model("MiniMax-H3");
-  proto::MediaSource* source = request.mutable_input()->add_media_sources();
+  xllm::proto::MediaSource* source =
+      request.mutable_input()->add_media_sources();
   source->set_type("binary");
   source->set_name("prompt_audio");
   source->set_modality("audio");
   source->mutable_binary()->set_offset(1);
   source->mutable_binary()->set_length(std::numeric_limits<uint64_t>::max());
 
-  DiTRequestParams params(request, "rid", "rtime", BinaryPayload("xx"));
+  DiTRequestParams params(request, "rid", "rtime", xllm::BinaryPayload("xx"));
 
-  EXPECT_EQ(params.request_parse_status.code(), StatusCode::INVALID_ARGUMENT);
+  EXPECT_EQ(params.request_parse_status.code(),
+            xllm::StatusCode::INVALID_ARGUMENT);
 }
 
 TEST(DiTRequestParamsTest, RejectsBinaryTensorLengthMismatch) {
-  proto::ImageGenerationRequest request = MakeImageRequest();
-  proto::Tensor* tensor = request.mutable_input()->mutable_prompt_embed();
+  xllm::proto::ImageGenerationRequest request = MakeImageRequest();
+  xllm::proto::Tensor* tensor = request.mutable_input()->mutable_prompt_embed();
   tensor->set_datatype("FP32");
   tensor->add_shape(2);
   (*tensor->mutable_parameters())["is_binary"].set_bool_param(true);
@@ -443,14 +453,16 @@ TEST(DiTRequestParamsTest, RejectsBinaryTensorLengthMismatch) {
   (*tensor->mutable_parameters())["len"].set_int64_param(sizeof(float));
 
   const std::string payload(sizeof(float), 0);
-  DiTRequestParams params(request, "rid", "rtime", BinaryPayload(payload));
+  DiTRequestParams params(
+      request, "rid", "rtime", xllm::BinaryPayload(payload));
 
-  EXPECT_EQ(params.validate().code(), StatusCode::INVALID_ARGUMENT);
+  EXPECT_EQ(params.validate().code(), xllm::StatusCode::INVALID_ARGUMENT);
 }
 
 TEST(DiTRequestParamsTest, RejectsMissingOrInvalidBinaryImagePayload) {
-  proto::ImageGenerationRequest request = MakeImageRequest();
-  proto::MediaSource* source = request.mutable_input()->add_media_sources();
+  xllm::proto::ImageGenerationRequest request = MakeImageRequest();
+  xllm::proto::MediaSource* source =
+      request.mutable_input()->add_media_sources();
   source->set_type("binary");
   source->set_name("image");
   source->set_modality("image");
@@ -458,10 +470,12 @@ TEST(DiTRequestParamsTest, RejectsMissingOrInvalidBinaryImagePayload) {
 
   DiTRequestParams missing_params(request, "rid", "rtime");
   DiTRequestParams invalid_params(
-      request, "rid", "rtime", BinaryPayload("nope"));
+      request, "rid", "rtime", xllm::BinaryPayload("nope"));
 
-  EXPECT_EQ(missing_params.validate().code(), StatusCode::INVALID_ARGUMENT);
-  EXPECT_EQ(invalid_params.validate().code(), StatusCode::INVALID_ARGUMENT);
+  EXPECT_EQ(missing_params.validate().code(),
+            xllm::StatusCode::INVALID_ARGUMENT);
+  EXPECT_EQ(invalid_params.validate().code(),
+            xllm::StatusCode::INVALID_ARGUMENT);
 }
 
 // ===========================================================================
@@ -489,7 +503,7 @@ TEST(DiTGenerationParamsEqualityTest, DifferentSeedIsSetAreNotEqual) {
 // ===========================================================================
 
 TEST(DiTRequestParamsVerifyTest, MiniMaxH3ValidVideoRequestPasses) {
-  proto::VideoGenerationRequest request = MakeVideoRequest();
+  xllm::proto::VideoGenerationRequest request = MakeVideoRequest();
   request.set_model("MiniMax-H3");
   request.mutable_parameters()->set_num_inference_steps(16);
   request.mutable_parameters()->set_size("1280*720");
@@ -500,57 +514,58 @@ TEST(DiTRequestParamsVerifyTest, MiniMaxH3ValidVideoRequestPasses) {
 }
 
 TEST(DiTRequestParamsVerifyTest, MiniMaxH3BoundsScheduleBeforeDispatch) {
-  proto::VideoGenerationRequest request = MakeVideoRequest();
+  xllm::proto::VideoGenerationRequest request = MakeVideoRequest();
   request.set_model("MiniMax-H3");
   request.mutable_parameters()->set_num_inference_steps(1000);
   DiTRequestParams valid(request, "rid", "rtime");
   EXPECT_TRUE(valid.validate().ok());
   request.mutable_parameters()->set_num_inference_steps(1001);
   DiTRequestParams excessive(request, "rid", "rtime");
-  EXPECT_EQ(excessive.validate().code(), StatusCode::INVALID_ARGUMENT);
+  EXPECT_EQ(excessive.validate().code(), xllm::StatusCode::INVALID_ARGUMENT);
 }
 
 TEST(DiTRequestParamsVerifyTest, MiniMaxH3NumVideosPerPromptRejected) {
-  proto::VideoGenerationRequest request = MakeVideoRequest();
+  xllm::proto::VideoGenerationRequest request = MakeVideoRequest();
   request.set_model("MiniMax-H3");
   request.mutable_parameters()->set_num_videos_per_prompt(2);
   DiTRequestParams params(request, "rid", "rtime");
 
-  EXPECT_EQ(params.validate().code(), StatusCode::INVALID_ARGUMENT);
+  EXPECT_EQ(params.validate().code(), xllm::StatusCode::INVALID_ARGUMENT);
 }
 
 TEST(DiTRequestParamsVerifyTest, MiniMaxH3InvalidFrameCountRejected) {
-  proto::VideoGenerationRequest request = MakeVideoRequest();
+  xllm::proto::VideoGenerationRequest request = MakeVideoRequest();
   request.set_model("MiniMax-H3");
   request.mutable_parameters()->set_num_frames(0);
   DiTRequestParams params(request, "rid", "rtime");
 
-  EXPECT_EQ(params.validate().code(), StatusCode::INVALID_ARGUMENT);
+  EXPECT_EQ(params.validate().code(), xllm::StatusCode::INVALID_ARGUMENT);
 }
 
 TEST(DiTRequestParamsVerifyTest, MiniMaxH3InvalidFpsRejected) {
-  proto::VideoGenerationRequest request = MakeVideoRequest();
+  xllm::proto::VideoGenerationRequest request = MakeVideoRequest();
   request.set_model("MiniMax-H3");
   request.mutable_parameters()->set_fps(0.0);
   DiTRequestParams params(request, "rid", "rtime");
 
-  EXPECT_EQ(params.validate().code(), StatusCode::INVALID_ARGUMENT);
+  EXPECT_EQ(params.validate().code(), xllm::StatusCode::INVALID_ARGUMENT);
 }
 
 TEST(DiTRequestParamsVerifyTest, MiniMaxH3UnsupportedDurationRejected) {
-  proto::VideoGenerationRequest request = MakeVideoRequest();
+  xllm::proto::VideoGenerationRequest request = MakeVideoRequest();
   request.set_model("MiniMax-H3");
   request.mutable_parameters()->set_num_frames(32);
   request.mutable_parameters()->set_fps(8.0);
   DiTRequestParams params(request, "rid", "rtime");
 
-  EXPECT_EQ(params.validate().code(), StatusCode::INVALID_ARGUMENT);
+  EXPECT_EQ(params.validate().code(), xllm::StatusCode::INVALID_ARGUMENT);
 }
 
 TEST(DiTRequestParamsVerifyTest, MiniMaxH3UnsupportedMediaNameRejected) {
-  proto::VideoGenerationRequest request = MakeVideoRequest();
+  xllm::proto::VideoGenerationRequest request = MakeVideoRequest();
   request.set_model("MiniMaxH3ModularPipeline");
-  proto::MediaSource* source = request.mutable_input()->add_media_sources();
+  xllm::proto::MediaSource* source =
+      request.mutable_input()->add_media_sources();
   source->set_type("base64");
   source->set_name("bogus_source");
   source->set_modality("image");
@@ -558,11 +573,11 @@ TEST(DiTRequestParamsVerifyTest, MiniMaxH3UnsupportedMediaNameRejected) {
   DiTRequestParams params(request, "rid", "rtime");
 
   ASSERT_TRUE(params.request_parse_status.ok());
-  EXPECT_EQ(params.validate().code(), StatusCode::INVALID_ARGUMENT);
+  EXPECT_EQ(params.validate().code(), xllm::StatusCode::INVALID_ARGUMENT);
 }
 
 TEST(DiTRequestParamsVerifyTest, NonMiniMaxVideoRequestSkipsH3Validation) {
-  proto::VideoGenerationRequest request = MakeVideoRequest();
+  xllm::proto::VideoGenerationRequest request = MakeVideoRequest();
   request.mutable_parameters()->set_num_videos_per_prompt(2);
   request.mutable_parameters()->set_num_inference_steps(16);
   request.mutable_parameters()->set_size("1280*720");
@@ -583,7 +598,7 @@ TEST(CacheDiTRequestTest, OverridesPreserveFalseZeroAndMinusOne) {
   defaults.fn_compute_blocks = 2;
   defaults.enable_taylorseer = true;
   config.cache_dit_params(defaults);
-  proto::VideoGenerationRequest request;
+  xllm::proto::VideoGenerationRequest request;
   request.set_model("MiniMax-H3");
   const auto status = google::protobuf::util::JsonStringToMessage(
       R"({"enable_cache_dit":false,"cache_dit_params":{"Fn_compute_blocks":0,"Bn_compute_blocks":0,"max_warmup_steps":0,"residual_diff_threshold":0,"max_continuous_cached_steps":-1,"enable_taylorseer":false}})",
@@ -604,12 +619,12 @@ TEST(CacheDiTRequestTest, OverridesPreserveFalseZeroAndMinusOne) {
 }
 
 TEST(CacheDiTRequestTest, RejectsUnknownAndNonfiniteParameters) {
-  proto::VideoParameters params;
+  xllm::proto::VideoParameters params;
   EXPECT_FALSE(
       google::protobuf::util::JsonStringToMessage(
           R"({"cache_dit_params":{"num_inference_steps":10}})", &params)
           .ok());
-  proto::VideoGenerationRequest request;
+  xllm::proto::VideoGenerationRequest request;
   request.mutable_parameters()
       ->mutable_cache_dit_params()
       ->set_residual_diff_threshold(std::numeric_limits<double>::infinity());
@@ -624,7 +639,7 @@ TEST(CacheDiTRequestTest, MissingFieldsInheritServiceValues) {
   defaults.fn_compute_blocks = 2;
   defaults.taylorseer_order = 2;
   config.cache_dit_params(defaults);
-  proto::VideoGenerationRequest request;
+  xllm::proto::VideoGenerationRequest request;
   request.mutable_parameters()
       ->mutable_cache_dit_params()
       ->set_bn_compute_blocks(1);
@@ -637,7 +652,7 @@ TEST(CacheDiTRequestTest, MissingFieldsInheritServiceValues) {
 }
 
 TEST(CacheDiTRequestTest, RejectsZeroFnWhenEnabled) {
-  proto::VideoGenerationRequest request;
+  xllm::proto::VideoGenerationRequest request;
   request.mutable_parameters()->set_enable_cache_dit(true);
   request.mutable_parameters()
       ->mutable_cache_dit_params()
@@ -649,14 +664,14 @@ TEST(CacheDiTRequestTest, RejectsZeroFnWhenEnabled) {
 }
 
 TEST(CacheDiTRequestTest, EnabledCacheRequiresPythonEagerResidentExecution) {
-  auto& model_config = ModelConfig::get_instance();
-  auto& execution_config = ExecutionConfig::get_instance();
-  auto& load_config = LoadConfig::get_instance();
-  const ModelConfig saved_model_config = model_config;
-  const ExecutionConfig saved_execution_config = execution_config;
-  const LoadConfig saved_load_config = load_config;
+  auto& model_config = xllm::ModelConfig::get_instance();
+  auto& execution_config = xllm::ExecutionConfig::get_instance();
+  auto& load_config = xllm::LoadConfig::get_instance();
+  const xllm::ModelConfig saved_model_config = model_config;
+  const xllm::ExecutionConfig saved_execution_config = execution_config;
+  const xllm::LoadConfig saved_load_config = load_config;
 
-  proto::VideoGenerationRequest request;
+  xllm::proto::VideoGenerationRequest request;
   request.mutable_parameters()->set_enable_cache_dit(true);
   model_config.model_impl("python");
   execution_config.enable_graph(false);
@@ -683,4 +698,4 @@ TEST(CacheDiTRequestTest, EnabledCacheRequiresPythonEagerResidentExecution) {
   EXPECT_FALSE(rolling_request.request_parse_status.ok());
 }
 
-}  // namespace xllm
+}  // namespace xllm_omni

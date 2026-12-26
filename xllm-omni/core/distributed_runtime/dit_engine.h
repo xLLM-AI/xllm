@@ -28,11 +28,11 @@ limitations under the License.
 #include "xllm-omni/core/framework/parallel_state/dit_parallel_args.h"
 #include "xllm-omni/core/transport/dit_worker_transport.h"
 
-namespace xllm {
+namespace xllm_omni {
 
 class DiTEngine final {
  public:
-  DiTEngine(const runtime::Options& options, DiTParallelSizes sizes);
+  DiTEngine(const xllm::runtime::Options& options, DiTParallelSizes sizes);
 
   void step(DiTBatch& batch);
   using EncodingGroup = std::vector<std::shared_ptr<DiTRequest>>;
@@ -49,9 +49,9 @@ class DiTEngine final {
   int32_t workers_per_encoder_group_ = 0;
 
   std::shared_ptr<DiTCollectiveService> collective_;
-  std::unique_ptr<DistributedWorkerManager> workers_;
+  std::unique_ptr<xllm::DistributedWorkerManager> workers_;
   // Each transport borrows the corresponding manager-owned connection.
   std::vector<std::unique_ptr<DiTWorkerTransport>> transports_;
 };
 
-}  // namespace xllm
+}  // namespace xllm_omni

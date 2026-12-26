@@ -32,16 +32,16 @@ limitations under the License.
 #include "xllm-omni/core/framework/config/dit_config.h"
 #include "xllm-omni/core/framework/request/dit_source_decoder.h"
 
-namespace xllm {
+namespace xllm_omni {
 namespace {
-thread_local ShortUUID short_uuid;
+thread_local xllm::ShortUUID short_uuid;
 
 // H3's causal VAE decodes 5 initial frames plus whole 17-frame clips.
 constexpr int64_t kH3InitialFrames = 5;
 constexpr int64_t kH3ClipLength = 17;
 
 std::string generate_request_id(const std::string& prefix) {
-  return prefix + InstanceName::name()->get_name_hash() + "-" +
+  return prefix + xllm::InstanceName::name()->get_name_hash() + "-" +
          short_uuid.random();
 }
 
@@ -53,22 +53,24 @@ std::pair<int, int> split_resolution(const std::string& s) {
 }
 
 bool decode_tensor_input(std::string_view name,
-                         const proto::Tensor& proto_tensor,
-                         const BinaryPayload& request_payload,
+                         const xllm::proto::Tensor& proto_tensor,
+                         const xllm::BinaryPayload& request_payload,
                          DiTTensorSources& tensor_sources,
-                         Status& request_parse_status) {
-  torch::Tensor tensor = util::proto_to_torch(proto_tensor, request_payload);
+                         xllm::Status& request_parse_status) {
+  torch::Tensor tensor =
+      xllm::util::proto_to_torch(proto_tensor, request_payload);
   if (!tensor.defined()) {
-    request_parse_status = Status(StatusCode::INVALID_ARGUMENT,
-                                  "invalid " + std::string(name) + " tensor");
+    request_parse_status =
+        xllm::Status(xllm::StatusCode::INVALID_ARGUMENT,
+                     "invalid " + std::string(name) + " tensor");
     return false;
   }
-  std::optional<TensorParameters> parameters =
+  std::optional<xllm::TensorParameters> parameters =
       proto_to_tensor_parameters(proto_tensor);
   if (!parameters.has_value()) {
     request_parse_status =
-        Status(StatusCode::INVALID_ARGUMENT,
-               "invalid " + std::string(name) + " tensor parameters");
+        xllm::Status(xllm::StatusCode::INVALID_ARGUMENT,
+                     "invalid " + std::string(name) + " tensor parameters");
     return false;
   }
   tensor_sources.add(
@@ -76,8 +78,9 @@ bool decode_tensor_input(std::string_view name,
   return true;
 }
 
-DiTSourceDecoder::DecodeFn media_decode_fn(int64_t audio_sampling_rate,
-                                           ReserveMediaBytes reserve = {}) {
+DiTSourceDecoder::DecodeFn media_decode_fn(
+    int64_t audio_sampling_rate,
+    xllm::ReserveMediaBytes reserve = {}) {
   return [audio_sampling_rate, reserve = std::move(reserve)](
              std::string_view name,
              std::string_view modality,
@@ -85,8 +88,8 @@ DiTSourceDecoder::DecodeFn media_decode_fn(int64_t audio_sampling_rate,
              std::vector<MediaNamedTensor>& outputs) {
     if (modality == "audio") {
       torch::Tensor tensor;
-      AudioMetadata metadata;
-      FFmpegAudioDecoder decoder;
+      xllm::AudioMetadata metadata;
+      xllm::FFmpegAudioDecoder decoder;
       if (!decoder.decode(raw_bytes,
                           tensor,
                           metadata,
@@ -102,12 +105,12 @@ DiTSourceDecoder::DecodeFn media_decode_fn(int64_t audio_sampling_rate,
     }
     if (modality == "video") {
       torch::Tensor tensor;
-      VideoMetadata metadata;
-      FFmpegVideoDecoder decoder;
+      xllm::VideoMetadata metadata;
+      xllm::FFmpegVideoDecoder decoder;
       if (!decoder.decode(raw_bytes, tensor, metadata, reserve)) {
         return false;
       }
-      TensorParameters parameters;
+      xllm::TensorParameters parameters;
       parameters.emplace("prompt_video_fps", metadata.fps);
       outputs.emplace_back(
           MediaNamedTensor{.name = std::string(name),
@@ -118,7 +121,7 @@ DiTSourceDecoder::DecodeFn media_decode_fn(int64_t audio_sampling_rate,
     }
     if (modality == "image") {
       torch::Tensor tensor;
-      OpenCVImageDecoder decoder;
+      xllm::OpenCVImageDecoder decoder;
       if (!decoder.decode(raw_bytes, tensor, reserve)) {
         return false;
       }
@@ -134,8 +137,8 @@ DiTSourceDecoder::DecodeFn media_decode_fn(int64_t audio_sampling_rate,
 template <typename InputProto>
 bool fill_input_params(DiTInputParams& input_params,
                        const InputProto& input,
-                       const BinaryPayload& request_payload,
-                       Status& request_parse_status) {
+                       const xllm::BinaryPayload& request_payload,
+                       xllm::Status& request_parse_status) {
   input_params.prompt = input.prompt();
   if (input.has_negative_prompt()) {
     input_params.negative_prompt = input.negative_prompt();
@@ -162,14 +165,14 @@ bool fill_input_params(DiTInputParams& input_params,
 template <typename ParamsProto>
 void apply_output_type(std::string& output_type,
                        const ParamsProto& params,
-                       Status& request_parse_status) {
+                       xllm::Status& request_parse_status) {
   if (params.has_output_type()) {
     output_type = params.output_type();
   }
   if (output_type != "base64" && output_type != "binary") {
     request_parse_status =
-        Status(StatusCode::INVALID_ARGUMENT,
-               "output_type must be either base64 or binary");
+        xllm::Status(xllm::StatusCode::INVALID_ARGUMENT,
+                     "output_type must be either base64 or binary");
   }
 }
 
@@ -203,7 +206,7 @@ void fill_generation_params(DiTGenerationParams& generation_params,
 template <typename ParamsProto>
 void apply_cache_dit(DiTGenerationParams& generation_params,
                      const ParamsProto& params,
-                     Status& request_parse_status) {
+                     xllm::Status& request_parse_status) {
   const DiTConfig& config = DiTConfig::get_instance();
   generation_params.enable_cache_dit = params.has_enable_cache_dit()
                                            ? params.enable_cache_dit()
@@ -214,7 +217,8 @@ void apply_cache_dit(DiTGenerationParams& generation_params,
   const std::string error =
       generation_params.cache_dit_params.validation_error();
   if (!error.empty()) {
-    request_parse_status = Status(StatusCode::INVALID_ARGUMENT, error);
+    request_parse_status =
+        xllm::Status(xllm::StatusCode::INVALID_ARGUMENT, error);
     return;
   }
   if (!generation_params.enable_cache_dit) {
@@ -222,17 +226,17 @@ void apply_cache_dit(DiTGenerationParams& generation_params,
   }
   if (generation_params.cache_dit_params.fn_compute_blocks == 0) {
     request_parse_status =
-        Status(StatusCode::INVALID_ARGUMENT,
-               "Cache-DiT 1.5.1 requires Fn_compute_blocks >= 1");
+        xllm::Status(xllm::StatusCode::INVALID_ARGUMENT,
+                     "Cache-DiT 1.5.1 requires Fn_compute_blocks >= 1");
     return;
   }
-  if (!ModelConfig::is_python_model_impl(
-          ModelConfig::get_instance().model_impl()) ||
-      ExecutionConfig::get_instance().enable_graph() ||
-      LoadConfig::get_instance().enable_rolling_load()) {
+  if (!xllm::ModelConfig::is_python_model_impl(
+          xllm::ModelConfig::get_instance().model_impl()) ||
+      xllm::ExecutionConfig::get_instance().enable_graph() ||
+      xllm::LoadConfig::get_instance().enable_rolling_load()) {
     request_parse_status =
-        Status(StatusCode::INVALID_ARGUMENT,
-               "Cache-DiT requires Python DiT, eager resident execution");
+        xllm::Status(xllm::StatusCode::INVALID_ARGUMENT,
+                     "Cache-DiT requires Python DiT, eager resident execution");
   }
 }
 
@@ -270,7 +274,7 @@ const char* minimax_h3_generation_reject_reason(
     return "MiniMax-H3 duration must be between 5 and 15 seconds";
   }
   // The driver publishes raw RGB24 and stereo audio before MP4 muxing.
-  const auto& execution = ExecutionConfig::get_instance();
+  const auto& execution = xllm::ExecutionConfig::get_instance();
   if (execution.enable_shm()) {
     const uint64_t delivered = generation_params.use_exact_duration
                                    ? generation_params.seconds * 24
@@ -380,10 +384,11 @@ const char* minimax_h3_reference_reject_reason(size_t images,
 // ---------------------------------------------------------------------------
 // Image generation constructor
 // ---------------------------------------------------------------------------
-DiTRequestParams::DiTRequestParams(const proto::ImageGenerationRequest& request,
-                                   const std::string& x_rid,
-                                   const std::string& x_rtime,
-                                   const BinaryPayload& request_payload) {
+DiTRequestParams::DiTRequestParams(
+    const xllm::proto::ImageGenerationRequest& request,
+    const std::string& x_rid,
+    const std::string& x_rtime,
+    const xllm::BinaryPayload& request_payload) {
   request_kind = DiTRequestKind::kImage;
   request_id = request.has_request_id() ? request.request_id()
                                         : generate_request_id("imggen-");
@@ -477,11 +482,12 @@ DiTRequestParams::DiTRequestParams(const proto::ImageGenerationRequest& request,
 // ---------------------------------------------------------------------------
 // Video generation constructor
 // ---------------------------------------------------------------------------
-DiTRequestParams::DiTRequestParams(const proto::VideoGenerationRequest& request,
-                                   const std::string& x_rid,
-                                   const std::string& x_rtime,
-                                   const BinaryPayload& request_payload,
-                                   const ReserveMediaBytes& reserve_media) {
+DiTRequestParams::DiTRequestParams(
+    const xllm::proto::VideoGenerationRequest& request,
+    const std::string& x_rid,
+    const std::string& x_rtime,
+    const xllm::BinaryPayload& request_payload,
+    const xllm::ReserveMediaBytes& reserve_media) {
   request_kind = DiTRequestKind::kVideo;
   request_id = request.has_request_id() ? request.request_id()
                                         : generate_request_id("vidgen-");
@@ -542,8 +548,8 @@ DiTRequestParams::DiTRequestParams(const proto::VideoGenerationRequest& request,
       // Preserve frame-based requests from clients that populate both fields.
       generation_params.use_exact_duration =
           !params.has_num_frames() &&
-          ModelConfig::is_python_model_impl(
-              ModelConfig::get_instance().model_impl());
+          xllm::ModelConfig::is_python_model_impl(
+              xllm::ModelConfig::get_instance().model_impl());
     }
     if (params.has_boundary_ratio()) {
       generation_params.boundary_ratio = params.boundary_ratio();
@@ -558,20 +564,20 @@ DiTRequestParams::DiTRequestParams(const proto::VideoGenerationRequest& request,
   }
 }
 
-Status DiTRequestParams::validate() const {
+xllm::Status DiTRequestParams::validate() const {
   if (!request_parse_status.ok()) {
     return request_parse_status;
   }
   if (input_params.prompt.empty() &&
       !input_params.tensor_sources.contains("prompt_embed")) {
-    return {StatusCode::INVALID_ARGUMENT, "prompt is empty"};
+    return {xllm::StatusCode::INVALID_ARGUMENT, "prompt is empty"};
   }
   if (generation_params.width <= 0 || generation_params.height <= 0) {
-    return {StatusCode::INVALID_ARGUMENT,
+    return {xllm::StatusCode::INVALID_ARGUMENT,
             "Invalid image dimensions: width and height must be positive."};
   }
   if (generation_params.num_inference_steps <= 0) {
-    return {StatusCode::INVALID_ARGUMENT,
+    return {xllm::StatusCode::INVALID_ARGUMENT,
             "num_inference_steps must be positive."};
   }
 
@@ -579,20 +585,20 @@ Status DiTRequestParams::validate() const {
   if (generation_params.enable_cache_dit && !mask.empty() &&
       mask.size() !=
           static_cast<size_t>(generation_params.num_inference_steps)) {
-    return {StatusCode::INVALID_ARGUMENT,
+    return {xllm::StatusCode::INVALID_ARGUMENT,
             "Cache-DiT static_step_mask must have one bit per inference step."};
   }
   if (generation_params.num_images_per_prompt == 0) {
-    return {StatusCode::INVALID_ARGUMENT,
+    return {xllm::StatusCode::INVALID_ARGUMENT,
             "num_images_per_prompt must be greater than 0."};
   }
   if (generation_params.num_videos_per_prompt == 0) {
-    return {StatusCode::INVALID_ARGUMENT,
+    return {xllm::StatusCode::INVALID_ARGUMENT,
             "num_videos_per_prompt must be greater than 0."};
   }
   if (const char* reason = minimax_h3_video_reject_reason(
           model, input_params, generation_params)) {
-    return {StatusCode::INVALID_ARGUMENT, reason};
+    return {xllm::StatusCode::INVALID_ARGUMENT, reason};
   }
 
   const int64_t limit =
@@ -600,7 +606,7 @@ Status DiTRequestParams::validate() const {
   const int64_t area =
       static_cast<int64_t>(generation_params.width) * generation_params.height;
   if (limit > 0 && area > limit) {
-    return {StatusCode::INVALID_ARGUMENT,
+    return {xllm::StatusCode::INVALID_ARGUMENT,
             "Requested image area (" + std::to_string(area) +
                 ") exceeds the maximum allowed area (" + std::to_string(limit) +
                 ")."};
@@ -608,4 +614,4 @@ Status DiTRequestParams::validate() const {
   return {};
 }
 
-}  // namespace xllm
+}  // namespace xllm_omni

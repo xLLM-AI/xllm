@@ -23,7 +23,7 @@ limitations under the License.
 
 #include "xllm-omni/core/framework/batch/dit_batch.h"
 
-namespace xllm {
+namespace xllm_omni {
 namespace {
 
 std::shared_ptr<DiTRequest> make_request(const std::string& prompt,
@@ -102,4 +102,4 @@ TEST(DiTForwardInputBuilderDeathTest, RejectsMixedGenerationParameters) {
 }
 
 }  // namespace
-}  // namespace xllm
+}  // namespace xllm_omni

@@ -30,7 +30,7 @@ limitations under the License.
 #include "video_generation.pb.h"
 #include "xllm-omni/core/framework/request/dit_request_state.h"
 
-namespace xllm {
+namespace xllm_omni {
 
 const char* minimax_h3_generation_reject_reason(
     const DiTGenerationParams& generation_params);
@@ -43,17 +43,17 @@ const char* minimax_h3_reference_reject_reason(size_t images,
 class DiTRequestParams final {
  public:
   DiTRequestParams() = default;
-  DiTRequestParams(const proto::ImageGenerationRequest& request,
+  DiTRequestParams(const xllm::proto::ImageGenerationRequest& request,
                    const std::string& x_rid,
                    const std::string& x_rtime,
-                   const BinaryPayload& request_payload = {});
-  DiTRequestParams(const proto::VideoGenerationRequest& request,
+                   const xllm::BinaryPayload& request_payload = {});
+  DiTRequestParams(const xllm::proto::VideoGenerationRequest& request,
                    const std::string& x_rid,
                    const std::string& x_rtime,
-                   const BinaryPayload& request_payload = {},
+                   const xllm::BinaryPayload& request_payload = {},
                    const std::function<bool(size_t)>& reserve_media = {});
 
-  [[nodiscard]] Status validate() const;
+  [[nodiscard]] xllm::Status validate() const;
 
   // request id
   std::string request_id;
@@ -70,8 +70,8 @@ class DiTRequestParams final {
   DiTGenerationParams generation_params;
   std::shared_ptr<DiTRequestControl> control;
 
-  Status request_parse_status;
+  xllm::Status request_parse_status;
   std::string output_type = "base64";
 };
 
-}  // namespace xllm
+}  // namespace xllm_omni

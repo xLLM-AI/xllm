@@ -22,7 +22,7 @@ limitations under the License.
 #include <memory>
 #include <string>
 
-namespace xllm {
+namespace xllm_omni {
 class DiTMaster;
 
 namespace api_service {
@@ -67,4 +67,4 @@ class VideoJobService final {
   class Impl;
   std::unique_ptr<Impl> impl_;
 };
-}  // namespace xllm
+}  // namespace xllm_omni

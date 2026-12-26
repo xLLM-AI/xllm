@@ -22,7 +22,7 @@ limitations under the License.
 #include <string>
 #include <vector>
 
-namespace xllm {
+namespace xllm_omni {
 namespace {
 
 std::shared_ptr<DiTRequest> make_dit_request(const std::string& prompt) {
@@ -128,4 +128,4 @@ TEST(DiTBatchTest, SingleRequestSourcesUseBatchViews) {
 }
 
 }  // namespace
-}  // namespace xllm
+}  // namespace xllm_omni

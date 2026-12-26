@@ -23,7 +23,7 @@ limitations under the License.
 
 #include "xllm-omni/core/framework/batch/dit_forward_input_builder.h"
 
-namespace xllm {
+namespace xllm_omni {
 
 void DiTBatch::add(std::shared_ptr<DiTRequest> request) {
   CHECK(request != nullptr);
@@ -51,4 +51,4 @@ void DiTBatch::process_forward_output(const DiTForwardOutput& output) {
   }
 }
 
-}  // namespace xllm
+}  // namespace xllm_omni

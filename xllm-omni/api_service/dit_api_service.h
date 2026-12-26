@@ -19,9 +19,9 @@ limitations under the License.
 #include "xllm-omni/api_service/image_generation_service_impl.h"
 #include "xllm-omni/api_service/video_generation_service_impl.h"
 
-namespace xllm {
+namespace xllm_omni {
 
-class DiTAPIService final : public APIService {
+class DiTAPIService final : public xllm::APIService {
  public:
   DiTAPIService(DiTMaster* master,
                 const std::vector<std::string>& model_names,
@@ -32,28 +32,28 @@ class DiTAPIService final : public APIService {
   std::string additional_routes() const override;
 
   void ImageGeneration(::google::protobuf::RpcController* controller,
-                       const proto::ImageGenerationRequest* request,
-                       proto::ImageGenerationResponse* response,
+                       const xllm::proto::ImageGenerationRequest* request,
+                       xllm::proto::ImageGenerationResponse* response,
                        ::google::protobuf::Closure* done) override;
 
   void ImageGenerationHttp(::google::protobuf::RpcController* controller,
-                           const proto::HttpRequest* request,
-                           proto::HttpResponse* response,
+                           const xllm::proto::HttpRequest* request,
+                           xllm::proto::HttpResponse* response,
                            ::google::protobuf::Closure* done) override;
 
   void VideoGeneration(::google::protobuf::RpcController* controller,
-                       const proto::VideoGenerationRequest* request,
-                       proto::VideoGenerationResponse* response,
+                       const xllm::proto::VideoGenerationRequest* request,
+                       xllm::proto::VideoGenerationResponse* response,
                        ::google::protobuf::Closure* done) override;
 
   void AsyncVideoGenerationHttp(::google::protobuf::RpcController* controller,
-                                const proto::HttpRequest* request,
-                                proto::HttpResponse* response,
+                                const xllm::proto::HttpRequest* request,
+                                xllm::proto::HttpResponse* response,
                                 ::google::protobuf::Closure* done) override;
 
   void VideoGenerationHttp(::google::protobuf::RpcController* controller,
-                           const proto::HttpRequest* request,
-                           proto::HttpResponse* response,
+                           const xllm::proto::HttpRequest* request,
+                           xllm::proto::HttpResponse* response,
                            ::google::protobuf::Closure* done) override;
 
  private:
@@ -61,4 +61,4 @@ class DiTAPIService final : public APIService {
   std::unique_ptr<VideoGenerationServiceImpl> video_generation_service_impl_;
 };
 
-}  // namespace xllm
+}  // namespace xllm_omni

@@ -17,7 +17,7 @@ limitations under the License.
 
 #include "xllm-omni/core/framework/request/dit_input_sources.h"
 
-namespace xllm {
+namespace xllm_omni {
 namespace {
 
 TEST(DiTTensorSourcesTest, GetsTensorStrictlyByName) {
@@ -57,4 +57,4 @@ TEST(DiTTensorSourcesTest, BatchSignatureMatchesByName) {
 }
 
 }  // namespace
-}  // namespace xllm
+}  // namespace xllm_omni

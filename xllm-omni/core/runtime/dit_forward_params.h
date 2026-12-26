@@ -18,23 +18,22 @@ limitations under the License.
 
 #include <iostream>
 
+#include "dit.pb.h"
+#include "model_execution.pb.h"
 #include "xllm-omni/core/framework/model/dit_model_output.h"
 #include "xllm-omni/core/framework/model/dit_model_params.h"
 
-namespace xllm {
-
-namespace proto {
-class DiTForwardInput;
-class PackedForwardInput;
-}  // namespace proto
+namespace xllm_omni {
 
 // Execution input transported to DiT workers.
 class DiTForwardInput final {
  public:
-  bool to_packed_proto(proto::PackedForwardInput* packed_forward_input) const;
-  bool from_packed_proto(const proto::PackedForwardInput& packed_forward_input);
-  bool to_proto(proto::DiTForwardInput* proto_input) const;
-  bool from_proto(const proto::DiTForwardInput& proto_input);
+  bool to_packed_proto(
+      xllm::proto::PackedForwardInput* packed_forward_input) const;
+  bool from_packed_proto(
+      const xllm::proto::PackedForwardInput& packed_forward_input);
+  bool to_proto(xllm::proto::DiTForwardInput* proto_input) const;
+  bool from_proto(const xllm::proto::DiTForwardInput& proto_input);
 
   void debug_print(std::ostream& os = std::cout) const {
     os << "=== DiTForwardInput Debug Info ===" << std::endl;
@@ -134,4 +133,4 @@ class DiTForwardInput final {
   DiTModelParams model_params;
 };
 
-}  // namespace xllm
+}  // namespace xllm_omni

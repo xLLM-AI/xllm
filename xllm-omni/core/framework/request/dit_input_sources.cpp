@@ -21,13 +21,11 @@ limitations under the License.
 #include <iterator>
 #include <utility>
 
-#include "tensor.pb.h"
+namespace xllm_omni {
 
-namespace xllm {
-
-std::optional<TensorParameters> proto_to_tensor_parameters(
-    const proto::Tensor& proto_tensor) {
-  TensorParameters parameters;
+std::optional<xllm::TensorParameters> proto_to_tensor_parameters(
+    const xllm::proto::Tensor& proto_tensor) {
+  xllm::TensorParameters parameters;
   for (const auto& [name, proto_parameter] : proto_tensor.parameters()) {
     if (name == "is_binary" || name == "offset" || name == "len") {
       continue;
@@ -63,13 +61,13 @@ std::optional<TensorParameters> proto_to_tensor_parameters(
   return parameters;
 }
 
-bool tensor_parameters_to_proto(const TensorParameters& parameters,
-                                proto::Tensor* proto_tensor) {
+bool tensor_parameters_to_proto(const xllm::TensorParameters& parameters,
+                                xllm::proto::Tensor* proto_tensor) {
   if (proto_tensor == nullptr) {
     return false;
   }
   for (const auto& [name, value] : parameters) {
-    proto::Parameter& proto_parameter =
+    xllm::proto::Parameter& proto_parameter =
         (*proto_tensor->mutable_parameters())[name];
     if (const bool* typed_value = std::get_if<bool>(&value)) {
       proto_parameter.set_bool_param(*typed_value);
@@ -100,7 +98,7 @@ bool tensor_parameters_to_proto(const TensorParameters& parameters,
 void DiTMediaSources::add(std::string name,
                           std::string modality,
                           torch::Tensor tensor,
-                          TensorParameters parameters) {
+                          xllm::TensorParameters parameters) {
   entries_.emplace_back(MediaNamedTensor{.name = std::move(name),
                                          .modality = std::move(modality),
                                          .tensor = std::move(tensor),
@@ -188,7 +186,7 @@ bool DiTMediaSources::batch_signature_matches(
     const MediaNamedTensor& rhs = other.entries_[index];
     if (lhs.name != rhs.name || lhs.modality != rhs.modality ||
         lhs.parameters != rhs.parameters ||
-        !tensor_batch_signature_matches(lhs.tensor, rhs.tensor)) {
+        !xllm::tensor_batch_signature_matches(lhs.tensor, rhs.tensor)) {
       return false;
     }
   }
@@ -211,7 +209,7 @@ DiTMediaSources DiTMediaSources::to(const torch::Device& device) const {
 
 void DiTTensorSources::add(std::string name,
                            torch::Tensor tensor,
-                           TensorParameters parameters) {
+                           xllm::TensorParameters parameters) {
   entries_.emplace_back(NamedTensor{.name = std::move(name),
                                     .tensor = std::move(tensor),
                                     .parameters = std::move(parameters)});
@@ -258,8 +256,8 @@ bool DiTTensorSources::batch_signature_matches(
         other.get_named_tensor(input.name);
     if (!other_input.has_value() ||
         input.parameters != other_input->get().parameters ||
-        !tensor_batch_signature_matches(input.tensor,
-                                        other_input->get().tensor)) {
+        !xllm::tensor_batch_signature_matches(input.tensor,
+                                              other_input->get().tensor)) {
       return false;
     }
   }
@@ -278,4 +276,4 @@ DiTTensorSources DiTTensorSources::to(const torch::Device& device,
   return result;
 }
 
-}  // namespace xllm
+}  // namespace xllm_omni

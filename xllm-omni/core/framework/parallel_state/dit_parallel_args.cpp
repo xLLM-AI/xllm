@@ -23,7 +23,7 @@ limitations under the License.
 #include "core/util/net.h"
 #include "xllm-omni/core/framework/config/dit_config.h"
 
-namespace xllm {
+namespace xllm_omni {
 
 void DiTParallelArgs::create_process_groups(const std::string& master_addr,
                                             const torch::Device& device) {
@@ -33,16 +33,16 @@ void DiTParallelArgs::create_process_groups(const std::string& master_addr,
   CHECK_GT(sizes.text_encoder_tp, 0);
   CHECK_EQ(world_size % sizes.text_encoder_tp, 0);
 
-  const RankGenerator generator(world_size);
+  const xllm::RankGenerator generator(world_size);
   const std::vector<int32_t> dims = {sizes.tp, sizes.sp, sizes.cfg, sizes.dp};
   const std::vector<std::string> order = {"tp", "sp", "cfg", "dp"};
   std::string host;
   int32_t port = 0;
-  net::parse_host_port_from_addr(master_addr, host, port);
-  world = create_process_group(
+  xllm::net::parse_host_port_from_addr(master_addr, host, port);
+  world = xllm::create_process_group(
       rank, world_size, world_size, ++port, false, host, "world_group", device);
   // Reserve a port for every replica so all ranks advance in the same order.
-  auto create = [&](const std::string& name, const RankGroup& group) {
+  auto create = [&](const std::string& name, const xllm::RankGroup& group) {
     const int32_t group_port = port + group.index + 1;
     port += group.count;
     if (DiTConfig::get_instance().dit_debug_print()) {
@@ -50,15 +50,15 @@ void DiTParallelArgs::create_process_groups(const std::string& master_addr,
                 << " for rank " << rank << ", local rank " << group.rank
                 << ", size " << group.ranks.size() << ", port " << group_port;
     }
-    return create_process_group(rank,
-                                group.rank,
-                                group.ranks,
-                                world_size,
-                                group.ranks.size(),
-                                group_port,
-                                host,
-                                name + "_group",
-                                device);
+    return xllm::create_process_group(rank,
+                                      group.rank,
+                                      group.ranks,
+                                      world_size,
+                                      group.ranks.size(),
+                                      group_port,
+                                      host,
+                                      name + "_group",
+                                      device);
   };
   tp = create("tp", generator.get_rank_group("tp", dims, order, rank));
   sp = create("sp", generator.get_rank_group("sp", dims, order, rank));
@@ -75,4 +75,4 @@ void DiTParallelArgs::create_process_groups(const std::string& master_addr,
                            replicas("text_encoder_tp", sizes.text_encoder_tp));
 }
 
-}  // namespace xllm
+}  // namespace xllm_omni

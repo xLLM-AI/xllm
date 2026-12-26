@@ -24,7 +24,7 @@ limitations under the License.
 
 #include "xllm-omni/core/framework/request/dit_request_state.h"
 
-namespace xllm {
+namespace xllm_omni {
 
 // Inputs consumed by DiT model pipelines.
 class DiTModelParams final {
@@ -62,4 +62,4 @@ class DiTModelParams final {
   std::function<bool(int32_t, int32_t)> progress_callback;
 };
 
-}  // namespace xllm
+}  // namespace xllm_omni

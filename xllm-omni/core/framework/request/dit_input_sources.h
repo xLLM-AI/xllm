@@ -24,22 +24,19 @@ limitations under the License.
 #include <vector>
 
 #include "core/util/tensor_helper.h"
+#include "tensor.pb.h"
 
-namespace xllm::proto {
-class Tensor;
-}
+namespace xllm_omni {
 
-namespace xllm {
-
-std::optional<TensorParameters> proto_to_tensor_parameters(
-    const proto::Tensor& proto_tensor);
-bool tensor_parameters_to_proto(const TensorParameters& parameters,
-                                proto::Tensor* proto_tensor);
+std::optional<xllm::TensorParameters> proto_to_tensor_parameters(
+    const xllm::proto::Tensor& proto_tensor);
+bool tensor_parameters_to_proto(const xllm::TensorParameters& parameters,
+                                xllm::proto::Tensor* proto_tensor);
 
 struct NamedTensor {
   std::string name;
   torch::Tensor tensor;
-  TensorParameters parameters;
+  xllm::TensorParameters parameters;
 };
 
 using NamedTensorConstRef = std::reference_wrapper<const NamedTensor>;
@@ -48,7 +45,7 @@ struct MediaNamedTensor {
   std::string name;
   std::string modality;
   torch::Tensor tensor;
-  TensorParameters parameters;
+  xllm::TensorParameters parameters;
 };
 
 class DiTMediaSources final {
@@ -56,7 +53,7 @@ class DiTMediaSources final {
   void add(std::string name,
            std::string modality,
            torch::Tensor tensor,
-           TensorParameters parameters = {});
+           xllm::TensorParameters parameters = {});
 
   void add_decoded(std::vector<MediaNamedTensor> decoded);
 
@@ -87,7 +84,7 @@ class DiTTensorSources final {
  public:
   void add(std::string name,
            torch::Tensor tensor,
-           TensorParameters parameters = {});
+           xllm::TensorParameters parameters = {});
 
   bool contains(std::string_view name) const;
   std::optional<torch::Tensor> get(std::string_view name) const;
@@ -107,4 +104,4 @@ class DiTTensorSources final {
   std::vector<NamedTensor> entries_;
 };
 
-}  // namespace xllm
+}  // namespace xllm_omni

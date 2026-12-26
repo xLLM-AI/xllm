@@ -24,7 +24,7 @@ limitations under the License.
 #include "xllm-omni/core/framework/request/dit_request.h"
 #include "xllm-omni/core/runtime/dit_forward_params.h"
 
-namespace xllm {
+namespace xllm_omni {
 
 class DiTBatch final {
  public:
@@ -48,4 +48,4 @@ class DiTBatch final {
   std::vector<std::shared_ptr<DiTRequest>> request_vec_;
 };
 
-}  // namespace xllm
+}  // namespace xllm_omni

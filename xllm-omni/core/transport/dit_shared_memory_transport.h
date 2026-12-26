@@ -18,15 +18,15 @@ limitations under the License.
 #include "core/transport/shared_memory_transport.h"
 #include "xllm-omni/core/transport/dit_packed_codec.h"
 
-namespace xllm {
+namespace xllm_omni {
 class DiTSharedMemoryTransport final {
  public:
-  explicit DiTSharedMemoryTransport(SharedMemoryTransport& transport)
+  explicit DiTSharedMemoryTransport(xllm::SharedMemoryTransport& transport)
       : transport_(transport) {}
   static bool can_write_input(const DiTForwardInput& input, size_t capacity) {
-    return capacity >= sizeof(ControlMetadata) &&
+    return capacity >= sizeof(xllm::ControlMetadata) &&
            DiTPackedForwardCodec::can_write_input(
-               input, capacity - sizeof(ControlMetadata));
+               input, capacity - sizeof(xllm::ControlMetadata));
   }
   bool input_write(const DiTForwardInput& input) {
     if (!codec().input_write(input)) {
@@ -55,6 +55,6 @@ class DiTSharedMemoryTransport final {
     return DiTPackedForwardCodec(transport_.payload_data(),
                                  transport_.payload_capacity());
   }
-  SharedMemoryTransport& transport_;
+  xllm::SharedMemoryTransport& transport_;
 };
-}  // namespace xllm
+}  // namespace xllm_omni

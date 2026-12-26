@@ -19,7 +19,7 @@ limitations under the License.
 
 #include <utility>
 
-namespace xllm {
+namespace xllm_omni {
 
 // Disjoint encoder groups can have concurrent forwards.
 uint64_t DiTCollectiveService::track_forward(CheckpointHandler handler) {
@@ -34,8 +34,8 @@ void DiTCollectiveService::finish_forward(uint64_t id) {
 }
 
 void DiTCollectiveService::Checkpoint(google::protobuf::RpcController*,
-                                      const proto::DiTCheckpoint* request,
-                                      proto::DiTDecision* response,
+                                      const xllm::proto::DiTCheckpoint* request,
+                                      xllm::proto::DiTDecision* response,
                                       google::protobuf::Closure* done) {
   brpc::ClosureGuard guard(done);
   std::lock_guard lock(mutex_);
@@ -45,4 +45,4 @@ void DiTCollectiveService::Checkpoint(google::protobuf::RpcController*,
   }
 }
 
-}  // namespace xllm
+}  // namespace xllm_omni

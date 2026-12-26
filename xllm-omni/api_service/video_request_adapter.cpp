@@ -24,19 +24,18 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
-#include "api_service/multipart_form_data.h"
 #include "core/util/binary_payload.h"
 #include "core/util/pybind_helper.h"
 #include "xllm-omni/core/framework/config/dit_config.h"
 #include "xllm-omni/core/framework/request/dit_request_params.h"
 
-namespace xllm::api_service {
+namespace xllm_omni::api_service {
 namespace py = pybind11;
 namespace {
 
 py::object parse_body(py::handle processor,
                       const butil::IOBuf& body,
-                      const MultipartFormData* form) {
+                      const xllm::api_service::MultipartFormData* form) {
   py::list uploads;
   if (!form) {
     return processor.attr("parse")(py::bytes(body.to_string()), uploads);
@@ -52,7 +51,8 @@ py::object parse_body(py::handle processor,
   return processor.attr("parse")(fields, uploads);
 }
 
-void apply_cache_overrides(py::handle spec, proto::VideoParameters& params) {
+void apply_cache_overrides(py::handle spec,
+                           xllm::proto::VideoParameters& params) {
   if (auto enabled = spec.attr("enable_cache_dit"); !enabled.is_none()) {
     params.set_enable_cache_dit(enabled.cast<bool>());
   }
@@ -138,7 +138,8 @@ const char* fill_video_request(py::handle spec,
   return policy.validate(generation);
 }
 
-BinaryPayload pack_media(py::handle spec, proto::VideoInput& input) {
+xllm::BinaryPayload pack_media(py::handle spec,
+                               xllm::proto::VideoInput& input) {
   butil::IOBuf media;
   for (auto item : spec.attr("media_sources")) {
     auto& source = *input.add_media_sources();
@@ -159,7 +160,7 @@ BinaryPayload pack_media(py::handle spec, proto::VideoInput& input) {
       audio.set_name("prompt_audio_in_video");
     }
   }
-  return BinaryPayload(std::move(media));
+  return xllm::BinaryPayload(std::move(media));
 }
 
 void set_conditioning(py::handle spec,
@@ -179,7 +180,7 @@ void set_conditioning(py::handle spec,
   // The shared encoder reads prompt metadata from input_ids on the worker.
   for (auto item : conditioning.cast<py::dict>()) {
     std::string name = item.first.cast<std::string>();
-    TensorParameters metadata;
+    xllm::TensorParameters metadata;
     if (name == "input_ids") {
       inputs.conditioning_key =
           spec.attr("conditioning_key").attr("hex")().cast<std::string>();
@@ -197,8 +198,8 @@ void set_conditioning(py::handle spec,
 }  // namespace
 
 ParsedVideoRequest::~ParsedVideoRequest() {
-  clear_python_object(cached_);
-  clear_python_object(spec_);
+  xllm::clear_python_object(cached_);
+  xllm::clear_python_object(spec_);
 }
 
 VideoRequestAdapter::VideoRequestAdapter(const std::string& path,
@@ -219,17 +220,20 @@ VideoRequestAdapter::VideoRequestAdapter(const std::string& path,
                        config.dit_video_conditioning_cache_mib());
 }
 
-VideoRequestAdapter::~VideoRequestAdapter() { clear_python_object(processor_); }
+VideoRequestAdapter::~VideoRequestAdapter() {
+  xllm::clear_python_object(processor_);
+}
 
-Status VideoRequestAdapter::parse(const butil::IOBuf& body,
-                                  const MultipartFormData* form,
-                                  ParsedVideoRequest& parsed) const {
+xllm::Status VideoRequestAdapter::parse(
+    const butil::IOBuf& body,
+    const xllm::api_service::MultipartFormData* form,
+    ParsedVideoRequest& parsed) const {
   py::gil_scoped_acquire gil;
   try {
     parsed.spec_ = parse_body(processor_, body, form);
     if (const char* reason =
             fill_video_request(parsed.spec_, policy_, parsed)) {
-      return {StatusCode::INVALID_ARGUMENT, reason};
+      return {xllm::StatusCode::INVALID_ARGUMENT, reason};
     }
     // Avoid pinning shared visual inputs while the job waits in the host queue.
     if (DiTConfig::get_instance().dit_video_encoder_device() != "shared") {
@@ -240,18 +244,18 @@ Status VideoRequestAdapter::parse(const butil::IOBuf& body,
   } catch (const py::error_already_set& e) {
     if (e.matches(PyExc_ValueError) || e.matches(PyExc_TypeError) ||
         e.matches(PyExc_OverflowError) || e.matches(PyExc_RecursionError)) {
-      return {StatusCode::INVALID_ARGUMENT,
+      return {xllm::StatusCode::INVALID_ARGUMENT,
               "Invalid video request or incompatible task"};
     }
     LOG(ERROR) << "Video request parsing failed: "
                << Py_TYPE(e.value().ptr())->tp_name;
-    return {StatusCode::UNKNOWN, "Failed to parse video request"};
+    return {xllm::StatusCode::UNKNOWN, "Failed to parse video request"};
   } catch (const py::cast_error&) {
-    return {StatusCode::INVALID_ARGUMENT, "Video parameter out of range"};
+    return {xllm::StatusCode::INVALID_ARGUMENT, "Video parameter out of range"};
   }
 }
 
-Status VideoRequestAdapter::prepare(
+xllm::Status VideoRequestAdapter::prepare(
     ParsedVideoRequest& parsed,
     DiTRequestParams& params,
     DiTRequestControl& control,
@@ -271,7 +275,7 @@ Status VideoRequestAdapter::prepare(
       return params.request_parse_status;
     }
     if (control.cancelled.load()) {
-      return {StatusCode::CANCELLED, "Cancelled before prompt encoding"};
+      return {xllm::StatusCode::CANCELLED, "Cancelled before prompt encoding"};
     }
     control.stage.store(DiTRequestControl::Stage::ENCODING);
     py::object result = std::move(parsed.cached_);
@@ -288,15 +292,15 @@ Status VideoRequestAdapter::prepare(
     return {};
   } catch (const py::error_already_set& e) {
     if (e.matches(PyExc_ValueError) || e.matches(PyExc_OverflowError)) {
-      return {StatusCode::INVALID_ARGUMENT,
+      return {xllm::StatusCode::INVALID_ARGUMENT,
               "Invalid video conditioning inputs"};
     }
     LOG(ERROR) << "Video conditioning failed for " << parsed.x_request_id
                << ": " << Py_TYPE(e.value().ptr())->tp_name;
-    return {StatusCode::UNKNOWN, "Video conditioning failed"};
+    return {xllm::StatusCode::UNKNOWN, "Video conditioning failed"};
   } catch (const py::cast_error&) {
     LOG(ERROR) << "Invalid video encoder output for " << parsed.x_request_id;
-    return {StatusCode::UNKNOWN, "Invalid video encoder output"};
+    return {xllm::StatusCode::UNKNOWN, "Invalid video encoder output"};
   }
 }
-}  // namespace xllm::api_service
+}  // namespace xllm_omni::api_service

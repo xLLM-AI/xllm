@@ -21,18 +21,18 @@ limitations under the License.
 
 #include "core/distributed_runtime/collective_service.h"
 
-namespace xllm {
+namespace xllm_omni {
 
-class DiTCollectiveService final : public CollectiveService {
+class DiTCollectiveService final : public xllm::CollectiveService {
  public:
-  using CollectiveService::CollectiveService;
+  using xllm::CollectiveService::CollectiveService;
 
   using CheckpointHandler = std::function<bool(int32_t)>;
   uint64_t track_forward(CheckpointHandler handler);
   void finish_forward(uint64_t id);
   void Checkpoint(google::protobuf::RpcController*,
-                  const proto::DiTCheckpoint* request,
-                  proto::DiTDecision* response,
+                  const xllm::proto::DiTCheckpoint* request,
+                  xllm::proto::DiTDecision* response,
                   google::protobuf::Closure* done) override;
 
  private:
@@ -41,4 +41,4 @@ class DiTCollectiveService final : public CollectiveService {
   std::unordered_map<uint64_t, CheckpointHandler> checkpoints_;
 };
 
-}  // namespace xllm
+}  // namespace xllm_omni

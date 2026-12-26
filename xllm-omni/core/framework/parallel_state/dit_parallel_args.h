@@ -21,7 +21,7 @@ limitations under the License.
 
 #include "core/framework/parallel_state/process_group.h"
 
-namespace xllm {
+namespace xllm_omni {
 
 struct DiTParallelSizes {
   int32_t dp = 1;
@@ -38,16 +38,16 @@ class DiTParallelArgs final {
   int32_t rank = 0;
   int32_t world_size = 1;
   DiTParallelSizes sizes;
-  std::unique_ptr<ProcessGroup> world;
-  std::unique_ptr<ProcessGroup> tp;
-  std::unique_ptr<ProcessGroup> sp;
-  std::unique_ptr<ProcessGroup> cfg;
-  std::unique_ptr<ProcessGroup> dp;
-  std::unique_ptr<ProcessGroup> vae;
-  std::unique_ptr<ProcessGroup> text_encoder_tp;
+  std::unique_ptr<xllm::ProcessGroup> world;
+  std::unique_ptr<xllm::ProcessGroup> tp;
+  std::unique_ptr<xllm::ProcessGroup> sp;
+  std::unique_ptr<xllm::ProcessGroup> cfg;
+  std::unique_ptr<xllm::ProcessGroup> dp;
+  std::unique_ptr<xllm::ProcessGroup> vae;
+  std::unique_ptr<xllm::ProcessGroup> text_encoder_tp;
 
   void create_process_groups(const std::string& master_addr,
                              const torch::Device& device);
 };
 
-}  // namespace xllm
+}  // namespace xllm_omni

@@ -18,10 +18,9 @@ limitations under the License.
 #include <cmath>
 #include <tuple>
 
-#include "cache_dit.pb.h"
-
-namespace xllm {
-void CacheDiTConfig::merge_from_proto(const proto::CacheDiTParams& overrides) {
+namespace xllm_omni {
+void CacheDiTConfig::merge_from_proto(
+    const xllm::proto::CacheDiTParams& overrides) {
   if (overrides.has_fn_compute_blocks()) {
     fn_compute_blocks = overrides.fn_compute_blocks();
   }
@@ -48,7 +47,7 @@ void CacheDiTConfig::merge_from_proto(const proto::CacheDiTParams& overrides) {
   }
 }
 
-void CacheDiTConfig::to_proto(proto::CacheDiTParams* output) const {
+void CacheDiTConfig::to_proto(xllm::proto::CacheDiTParams* output) const {
   output->set_fn_compute_blocks(fn_compute_blocks);
   output->set_bn_compute_blocks(bn_compute_blocks);
   output->set_max_warmup_steps(max_warmup_steps);
@@ -98,4 +97,4 @@ bool CacheDiTConfig::operator==(const CacheDiTConfig& other) const {
                   other.taylorseer_order,
                   other.static_step_mask);
 }
-}  // namespace xllm
+}  // namespace xllm_omni

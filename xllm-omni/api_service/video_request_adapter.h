@@ -22,6 +22,7 @@ limitations under the License.
 #include <functional>
 #include <string>
 
+#include "api_service/multipart_form_data.h"
 #include "core/common/types.h"
 #include "video_generation.pb.h"
 #include "xllm-omni/core/framework/model/dit_model_policy.h"
@@ -30,17 +31,15 @@ namespace butil {
 class IOBuf;
 }
 
-namespace xllm {
+namespace xllm_omni {
 class DiTRequestControl;
 
 namespace api_service {
-struct MultipartFormData;
-
 class __attribute__((visibility("hidden"))) ParsedVideoRequest final {
  public:
   ~ParsedVideoRequest();
 
-  proto::VideoGenerationRequest request;
+  xllm::proto::VideoGenerationRequest request;
   std::string x_request_id;
   std::string task;
   std::string size;
@@ -62,18 +61,18 @@ class __attribute__((visibility("hidden"))) VideoRequestAdapter final {
   ~VideoRequestAdapter();
 
   // Admission validates the request before queuing any media decoding.
-  Status parse(const butil::IOBuf& body,
-               const MultipartFormData* form,
-               ParsedVideoRequest& parsed) const;
+  xllm::Status parse(const butil::IOBuf& body,
+                     const xllm::api_service::MultipartFormData* form,
+                     ParsedVideoRequest& parsed) const;
 
-  Status prepare(ParsedVideoRequest& parsed,
-                 DiTRequestParams& params,
-                 DiTRequestControl& control,
-                 const std::function<bool(size_t)>& reserve_media) const;
+  xllm::Status prepare(ParsedVideoRequest& parsed,
+                       DiTRequestParams& params,
+                       DiTRequestControl& control,
+                       const std::function<bool(size_t)>& reserve_media) const;
 
  private:
   VideoRequestPolicy policy_;
   pybind11::object processor_;
 };
 }  // namespace api_service
-}  // namespace xllm
+}  // namespace xllm_omni

@@ -26,7 +26,7 @@ limitations under the License.
 #include "api_service/call.h"
 #include "core/framework/multimodal/mm_codec.h"
 
-namespace xllm {
+namespace xllm_omni {
 namespace {
 
 torch::Tensor to_audio_encoder_tensor(const torch::Tensor& tensor) {
@@ -60,13 +60,13 @@ DiTRequest::DiTRequest(const std::string& request_id,
                        DiTRequestState state,
                        const std::string& service_request_id,
                        const std::string& source_xservice_addr,
-                       RateLimiter* rate_limiter)
-    : RequestBase(request_id,
-                  x_request_id,
-                  x_request_time,
-                  service_request_id,
-                  source_xservice_addr,
-                  rate_limiter),
+                       xllm::RateLimiter* rate_limiter)
+    : xllm::RequestBase(request_id,
+                        x_request_id,
+                        x_request_time,
+                        service_request_id,
+                        source_xservice_addr,
+                        rate_limiter),
       state_(std::move(state)) {}
 
 bool DiTRequest::finished() const { return true; }
@@ -79,7 +79,7 @@ void DiTRequest::log_statistic(double total_latency) {
 }
 
 bool DiTRequest::cancel_if_disconnected() {
-  Call* call = state_.call().value_or(nullptr);
+  xllm::Call* call = state_.call().value_or(nullptr);
   if (call == nullptr || !call->is_disconnected()) {
     return false;
   }
@@ -106,7 +106,7 @@ std::vector<DiTGenerationOutput> DiTRequest::generate_image_outputs() const {
 
   std::vector<DiTGenerationOutput> outputs;
   outputs.reserve(output_.tensors.size());
-  OpenCVImageEncoder encoder;
+  xllm::OpenCVImageEncoder encoder;
   for (size_t index = 0; index < output_.tensors.size(); ++index) {
     torch::Tensor tensor = output_.tensors[index]
                                .squeeze(0)
@@ -139,14 +139,14 @@ std::vector<DiTGenerationOutput> DiTRequest::generate_video_outputs() const {
     }
     tensor = tensor.contiguous();
     CHECK_EQ(tensor.dim(), 4);
-    const bool packed_rgb = FFmpegVideoEncoder::is_packed_rgb24(tensor);
+    const bool packed_rgb = xllm::FFmpegVideoEncoder::is_packed_rgb24(tensor);
     DiTGenerationOutput output;
     fill_output_identity(output, index, params);
     output.height = static_cast<int32_t>(tensor.size(packed_rgb ? 1 : 2));
     output.width = static_cast<int32_t>(tensor.size(packed_rgb ? 2 : 3));
     output.num_frames = static_cast<int32_t>(tensor.size(0));
     output.video_fps = params.video_fps;
-    FFmpegVideoEncoder encoder;
+    xllm::FFmpegVideoEncoder encoder;
     if (output_.audio_tensors.empty()) {
       CHECK(encoder.encode(tensor, params.video_fps, "mp4", output.video));
     } else {
@@ -168,7 +168,7 @@ const DiTRequestOutput DiTRequest::generate_output() {
   DiTRequestOutput output;
   output.request_id = request_id_;
   output.service_request_id = service_request_id_;
-  output.status = Status(StatusCode::OK);
+  output.status = xllm::Status(xllm::StatusCode::OK);
   output.finished = finished();
   output.cancelled = cancelled();
 
@@ -183,4 +183,4 @@ const DiTRequestOutput DiTRequest::generate_output() {
   return output;
 }
 
-}  // namespace xllm
+}  // namespace xllm_omni

@@ -24,11 +24,11 @@ limitations under the License.
 
 #include "core/util/json_reader.h"
 
-namespace xllm {
+namespace xllm_omni {
 namespace {
 
-JsonReader parse_json_string(std::string_view config_json) {
-  JsonReader reader;
+xllm::JsonReader parse_json_string(std::string_view config_json) {
+  xllm::JsonReader reader;
   EXPECT_TRUE(reader.parse_text(std::string(config_json)));
   return reader;
 }
@@ -76,4 +76,4 @@ TEST(DiTConfigTest, RejectsFp16WithDecoderPartition) {
 }
 
 }  // namespace
-}  // namespace xllm
+}  // namespace xllm_omni

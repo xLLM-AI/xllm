@@ -25,7 +25,6 @@ limitations under the License.
 #include <unordered_map>
 #include <vector>
 
-#include "core/common/options.h"
 #include "core/framework/config/execution_config.h"
 #include "core/framework/config/load_config.h"
 #include "core/framework/config/model_config.h"
@@ -39,16 +38,16 @@ limitations under the License.
 #include "xllm-omni/core/framework/parallel_state/minimax_h3_ref2va_topology.h"
 #include "xllm-omni/core/framework/request/dit_request_params.h"
 
-namespace xllm {
+namespace xllm_omni {
 
 namespace {
-std::optional<int32_t> minimax_h3_encoder_tp(const Options& options) {
+std::optional<int32_t> minimax_h3_encoder_tp(const xllm::Options& options) {
   const auto& config = DiTConfig::get_instance();
   if (config.dit_video_encoder_device() != "shared" ||
       config.dit_video_encoder_parallel() != "auto") {
     return std::nullopt;
   }
-  JsonReader reader;
+  xllm::JsonReader reader;
   CHECK(reader.parse(options.model_path() + "/text_encoder/config.json"));
   const int32_t heads =
       reader.value_or<int32_t>("text_config.num_attention_heads", 0);
@@ -70,8 +69,8 @@ constexpr int32_t kFluxMaxSequenceLength = 512;
 
 // Every Python DiT pipeline runs one request at a time without graph capture.
 void require_eager_single_request(const char* pipeline) {
-  CHECK(!ExecutionConfig::get_instance().enable_graph() &&
-        !LoadConfig::get_instance().enable_rolling_load())
+  CHECK(!xllm::ExecutionConfig::get_instance().enable_graph() &&
+        !xllm::LoadConfig::get_instance().enable_rolling_load())
       << pipeline << " requires eager execution without rolling load";
   CHECK_EQ(DiTConfig::get_instance().max_requests_per_batch(), 1);
 }
@@ -194,9 +193,9 @@ void validate_minimax_h3(const DiTModelContext& context) {
   require_eager_single_request("Python MiniMax-H3");
   MiniMaxH3Ref2VATarget ref2va_target = MiniMaxH3Ref2VATarget::DISABLED;
   if (ref2va) {
-    if (Platform::is_ascend_a3()) {
+    if (xllm::Platform::is_ascend_a3()) {
       ref2va_target = MiniMaxH3Ref2VATarget::ASCEND_A3;
-    } else if (Platform::is_ascend_a2()) {
+    } else if (xllm::Platform::is_ascend_a2()) {
       ref2va_target = MiniMaxH3Ref2VATarget::ASCEND_910B2;
     } else {
       ref2va_target = MiniMaxH3Ref2VATarget::UNSUPPORTED;
@@ -220,8 +219,8 @@ void validate_minimax_h3(const DiTModelContext& context) {
       << "Python MiniMax-H3 requires the configured TP, SP and VAE groups";
 }
 
-int64_t flux_cache_blocks(const Options& options) {
-  JsonReader reader;
+int64_t flux_cache_blocks(const xllm::Options& options) {
+  xllm::JsonReader reader;
   CHECK(reader.parse(options.model_path() + "/transformer/config.json"));
   const int32_t joint = reader.value_or<int32_t>("num_layers", 19);
   const int32_t single = reader.value_or<int32_t>("num_single_layers", 38);
@@ -375,7 +374,7 @@ const char* validate_minimax_h3_prompt_embed(const DiTRequestParams& params,
              embedding.size(1) != 5120 || !embedding.is_floating_point()) {
     return "Python MiniMax-H3 requires a floating point [L, 5120] prompt_embed";
   }
-  const auto* tags = get_tensor_parameter<std::vector<int64_t>>(
+  const auto* tags = xllm::get_tensor_parameter<std::vector<int64_t>>(
       source->get().parameters, "prompt_token_tags");
   if (tags == nullptr ||
       tags->size() != static_cast<size_t>(embedding.size(shared ? 1 : 0)) ||
@@ -449,8 +448,8 @@ const char* validate_minimax_h3_ref2va_request(const DiTRequestParams& params) {
              "an aspect ratio between 1:4 and 4:1";
     }
     if (source.modality == "video") {
-      const double* fps =
-          get_tensor_parameter<double>(source.parameters, "prompt_video_fps");
+      const double* fps = xllm::get_tensor_parameter<double>(
+          source.parameters, "prompt_video_fps");
       if (fps == nullptr || !std::isfinite(*fps) || *fps <= 0.0) {
         return "Python MiniMax-H3 Ref2VA requires finite positive reference "
                "video fps";
@@ -652,12 +651,12 @@ void validate_dit_vae_decode_dtype(const DiTModelPolicy* policy,
 const DiTModelPolicy& resolve_dit_model_policy(const DiTModelContext& context) {
   const auto& config = DiTConfig::get_instance();
   const bool python_impl =
-      ModelConfig::is_python_model_impl(context.model_impl);
+      xllm::ModelConfig::is_python_model_impl(context.model_impl);
   const DiTModelPolicy* policy =
       python_impl ? find_dit_model_policy(context.model_type) : nullptr;
   const bool python_npu =
-      python_impl && Platform::is_npu() &&
-      context.tensor_options.device().type() == Platform::type_torch();
+      python_impl && xllm::Platform::is_npu() &&
+      context.tensor_options.device().type() == xllm::Platform::type_torch();
   validate_dit_vae_decode_dtype(
       policy, config.dit_vae_decode_dtype(), python_npu);
   if (config.w8a8_dynamic_enabled()) {
@@ -710,15 +709,15 @@ const char* DiTRequestPolicy::validate(const DiTRequestParams& params) const {
   return validator ? validator(params) : nullptr;
 }
 
-DiTRequestPolicy resolve_dit_request_policy(const Options& options) {
+DiTRequestPolicy resolve_dit_request_policy(const xllm::Options& options) {
   const DiTModelPolicy* policy = nullptr;
-  if (ModelConfig::is_python_model_impl(options.model_impl())) {
+  if (xllm::ModelConfig::is_python_model_impl(options.model_impl())) {
     policy = find_dit_model_policy(resolve_dit_model_type(
         get_dit_model_type(options.model_path()), options.model_id()));
   }
   const auto& config = DiTConfig::get_instance();
   validate_dit_vae_decode_dtype(
-      policy, config.dit_vae_decode_dtype(), Platform::is_npu());
+      policy, config.dit_vae_decode_dtype(), xllm::Platform::is_npu());
   if (policy == nullptr) {
     return {};
   }
@@ -757,4 +756,4 @@ DiTRequestPolicy resolve_dit_request_policy(const Options& options) {
   return request;
 }
 
-}  // namespace xllm
+}  // namespace xllm_omni

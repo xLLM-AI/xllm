@@ -25,12 +25,11 @@ limitations under the License.
 
 #include "core/common/types.h"
 #include "core/util/binary_payload.h"
+#include "core/util/threadpool.h"
 #include "multimodal.pb.h"
 #include "xllm-omni/core/framework/request/dit_input_sources.h"
 
-namespace xllm {
-
-class ThreadPool;
+namespace xllm_omni {
 
 class DiTSourceDecoder final {
  public:
@@ -41,11 +40,11 @@ class DiTSourceDecoder final {
 
   // Source views refer to the request proto or request_payload. Keep both
   // alive until this decoder and its synchronous decode calls are finished.
-  explicit DiTSourceDecoder(const BinaryPayload& request_payload);
+  explicit DiTSourceDecoder(const xllm::BinaryPayload& request_payload);
 
-  bool add_sources(
-      const google::protobuf::RepeatedPtrField<proto::MediaSource>& sources,
-      Status& status);
+  bool add_sources(const google::protobuf::RepeatedPtrField<
+                       xllm::proto::MediaSource>& sources,
+                   xllm::Status& status);
 
   void add_sources(
       const google::protobuf::RepeatedPtrField<std::string>& sources,
@@ -53,7 +52,7 @@ class DiTSourceDecoder final {
 
   bool decode(const DecodeFn& decode_fn,
               std::vector<MediaNamedTensor>& outputs,
-              Status& status) const;
+              xllm::Status& status) const;
 
  private:
   enum class Encoding : uint8_t {
@@ -70,11 +69,11 @@ class DiTSourceDecoder final {
     Encoding encoding = Encoding::BASE64;
   };
 
-  bool add_source(const proto::MediaSource& source, Status& status);
-  static ThreadPool& thread_pool();
+  bool add_source(const xllm::proto::MediaSource& source, xllm::Status& status);
+  static xllm::ThreadPool& thread_pool();
 
-  const BinaryPayload& request_payload_;
+  const xllm::BinaryPayload& request_payload_;
   std::vector<Input> inputs_;
 };
 
-}  // namespace xllm
+}  // namespace xllm_omni

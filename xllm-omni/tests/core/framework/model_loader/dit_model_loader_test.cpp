@@ -29,7 +29,7 @@ limitations under the License.
 #include "xllm-omni/core/framework/model_context/dit_model_context.h"
 #include "xllm-omni/core/framework/request/dit_request_params.h"
 
-namespace xllm {
+namespace xllm_omni {
 namespace {
 
 class DiTModelLoaderTest : public ::testing::Test {
@@ -160,10 +160,10 @@ TEST(DiTModelPolicyTest, RejectsUnsupportedVideoDecodeBeforeWorkerSetup) {
   char* const directory = ::mkdtemp(pattern.data());
   ASSERT_NE(directory, nullptr);
   const std::filesystem::path model_path(directory);
-  ScopeGuard cleanup([&] { std::filesystem::remove_all(model_path); });
+  xllm::ScopeGuard cleanup([&] { std::filesystem::remove_all(model_path); });
   std::ofstream(model_path / "model_index.json")
       << R"({"_class_name":"MiniMaxH3ModularPipeline"})";
-  Options options;
+  xllm::Options options;
   options.model_path(model_path.string()).backend("dit").model_id("minimax-h3");
   const auto resolve = [&](const std::string& impl) {
     DiTConfig::get_instance().dit_vae_decode_dtype("bf16");
@@ -251,14 +251,14 @@ TEST(DiTModelPolicyTest, WanI2VRequiresOneLatentRowPerVaeRank) {
   char* const directory = ::mkdtemp(pattern.data());
   ASSERT_NE(directory, nullptr);
   const std::filesystem::path model_path(directory);
-  ScopeGuard cleanup([&] { std::filesystem::remove_all(model_path); });
+  xllm::ScopeGuard cleanup([&] { std::filesystem::remove_all(model_path); });
   std::ofstream(model_path / "model_index.json")
       << R"({"_class_name":"WanImageToVideoPipeline"})";
-  Options options;
+  xllm::Options options;
   options.model_path(model_path.string()).backend("dit").model_id("wan-i2v");
   auto& config = DiTConfig::get_instance();
   const int32_t saved = config.vae_size();
-  ScopeGuard restore([&] { config.vae_size(saved); });
+  xllm::ScopeGuard restore([&] { config.vae_size(saved); });
   config.vae_size(4);
   options.model_impl("python");
   const auto parallel = resolve_dit_request_policy(options);
@@ -291,4 +291,4 @@ TEST(DiTModelPolicyTest, PythonWanResolvesAlias) {
 }
 
 }  // namespace
-}  // namespace xllm
+}  // namespace xllm_omni

@@ -25,36 +25,36 @@ limitations under the License.
 #include "core/util/threadpool.h"
 #include "xllm-omni/core/runtime/dit_worker.h"
 
-namespace xllm {
+namespace xllm_omni {
 
-class DiTWorkerService final : public WorkerEndpoint {
+class DiTWorkerService final : public xllm::WorkerEndpoint {
  public:
-  DiTWorkerService(const runtime::Options& options,
+  DiTWorkerService(const xllm::runtime::Options& options,
                    const torch::Device& device,
                    DiTParallelSizes sizes);
   ~DiTWorkerService() override;
 
-  void initialize(const ParallelArgs& startup,
-                  WorkerType type,
-                  std::unique_ptr<SharedMemoryTransport> input,
-                  std::unique_ptr<SharedMemoryTransport> output) override;
+  void initialize(const xllm::ParallelArgs& startup,
+                  xllm::WorkerType type,
+                  std::unique_ptr<xllm::SharedMemoryTransport> input,
+                  std::unique_ptr<xllm::SharedMemoryTransport> output) override;
   void begin_shutdown() override;
 
   void Hello(google::protobuf::RpcController* controller,
-             const proto::Status* request,
-             proto::Status* response,
+             const xllm::proto::Status* request,
+             xllm::proto::Status* response,
              google::protobuf::Closure* done) override;
   void InitModel(google::protobuf::RpcController* controller,
-                 const proto::InitModelRequest* request,
-                 proto::Status* response,
+                 const xllm::proto::InitModelRequest* request,
+                 xllm::proto::Status* response,
                  google::protobuf::Closure* done) override;
   void ExecuteDITModel(google::protobuf::RpcController* controller,
-                       const proto::DITForwardRequest* request,
-                       proto::DITForwardResponse* response,
+                       const xllm::proto::DITForwardRequest* request,
+                       xllm::proto::DITForwardResponse* response,
                        google::protobuf::Closure* done) override;
 
  private:
-  void poll(std::unique_ptr<SharedMemoryTransport> output);
+  void poll(std::unique_ptr<xllm::SharedMemoryTransport> output);
 
   const std::string master_address_;
   const std::string model_id_;
@@ -62,11 +62,11 @@ class DiTWorkerService final : public WorkerEndpoint {
   const torch::Device device_;
   const DiTParallelSizes sizes_;
   std::unique_ptr<DiTWorker> worker_;
-  std::unique_ptr<SharedMemoryTransport> input_;
+  std::unique_ptr<xllm::SharedMemoryTransport> input_;
   std::thread polling_thread_;
   std::atomic<bool> initialized_{false};
   // Keep model loading and both transport paths on one device-bound thread.
-  ThreadPool executor_;
+  xllm::ThreadPool executor_;
 };
 
-}  // namespace xllm
+}  // namespace xllm_omni

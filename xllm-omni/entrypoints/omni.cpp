@@ -28,19 +28,19 @@ limitations under the License.
 
 DEFINE_NATIVE_LIBRARY()
 
-namespace xllm {
+namespace xllm_omni {
 namespace {
 namespace py = pybind11;
 
 bool startup(bool selected) {
-  const auto& model_config = ModelConfig::get_instance();
+  const auto& model_config = xllm::ModelConfig::get_instance();
   const auto& dit_config = DiTConfig::get_instance();
   CHECK(selected || dit_config.dit_vae_decode_dtype() == "fp32")
       << "Non-default dit_vae_decode_dtype requires the DiT backend";
   const bool rainfusion = dit_config.dit_sparse_attention_enabled() &&
                           dit_config.dit_sparse_attention_sparsity() > 0.0;
   if (selected &&
-      ModelConfig::is_python_model_impl(model_config.model_impl()) &&
+      xllm::ModelConfig::is_python_model_impl(model_config.model_impl()) &&
       (dit_config.dit_laser_attention_enabled() || rainfusion)) {
     try {
       py::module_::import("xllm.python.dit").attr("configure_mindiesd_ops")();
@@ -52,12 +52,12 @@ bool startup(bool selected) {
   return true;
 }
 
-std::unique_ptr<Master> make_master(const Options& options) {
+std::unique_ptr<xllm::Master> make_master(const xllm::Options& options) {
   return std::make_unique<DiTMaster>(options);
 }
 
-std::unique_ptr<APIService> make_service(
-    Master* master,
+std::unique_ptr<xllm::APIService> make_service(
+    xllm::Master* master,
     const std::vector<std::string>& names,
     const std::vector<std::string>& repositories,
     const std::vector<std::string>& versions) {
@@ -67,9 +67,9 @@ std::unique_ptr<APIService> make_service(
 
 }  // namespace
 
-extern "C" __attribute__((visibility("default"))) const ServerBackend*
+extern "C" __attribute__((visibility("default"))) const xllm::ServerBackend*
 xllm_server_backend() {
-  static const ServerBackend backend{
+  static const xllm::ServerBackend backend{
       .name = "dit",
       .options = DiTConfig::option_category(),
       .supports = is_dit_checkpoint,
@@ -84,4 +84,4 @@ xllm_server_backend() {
   return &backend;
 }
 
-}  // namespace xllm
+}  // namespace xllm_omni

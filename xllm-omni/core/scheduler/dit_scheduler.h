@@ -37,7 +37,7 @@ limitations under the License.
 #include "xllm-omni/core/framework/batch/dit_batch.h"
 #include "xllm-omni/core/framework/request/dit_request.h"
 
-namespace xllm {
+namespace xllm_omni {
 
 class DiTAsyncResponseProcessor final {
  public:
@@ -48,7 +48,7 @@ class DiTAsyncResponseProcessor final {
   void process_completed_request(std::shared_ptr<DiTRequest> request,
                                  double engine_step_latency_ms);
   void process_failed_request(std::shared_ptr<DiTRequest> request,
-                              Status status);
+                              xllm::Status status);
 
   // Wait for all previously scheduled response tasks to complete.
   void wait_completion();
@@ -59,7 +59,7 @@ class DiTAsyncResponseProcessor final {
   // The thread pool handles output generation and the corresponding callback
   // in one task. Different requests can run concurrently, while each request
   // keeps generate_output() -> output_func() ordering.
-  ThreadPool response_threadpool_;
+  xllm::ThreadPool response_threadpool_;
 
   bool disable_log_stats_ = false;
 };
@@ -103,7 +103,7 @@ class DiTScheduler final {
   std::mutex queue_mutex_;
   std::deque<std::shared_ptr<DiTRequest>> request_queue_;
   size_t reserved_slots_ = 0;
-  std::shared_ptr<SchedulerNotifier> notifier_;
+  std::shared_ptr<xllm::SchedulerNotifier> notifier_;
 
   // a batch of requests in running state
   DiTBatch running_batch_;
@@ -127,4 +127,4 @@ class DiTScheduler final {
   void abort_all_requests();
 };
 
-}  // namespace xllm
+}  // namespace xllm_omni

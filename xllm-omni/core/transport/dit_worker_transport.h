@@ -24,26 +24,26 @@ limitations under the License.
 #include "worker.pb.h"
 #include "xllm-omni/core/runtime/dit_forward_params.h"
 
-namespace xllm {
+namespace xllm_omni {
 // Borrows the worker client's RPC connection and local transport buffers. The
 // distributed worker manager outlives the engine's execution transports.
 class DiTWorkerTransport final {
  public:
-  DiTWorkerTransport(WorkerTransport& transport,
-                     const runtime::Options& options);
+  DiTWorkerTransport(xllm::WorkerTransport& transport,
+                     const xllm::runtime::Options& options);
   folly::SemiFuture<std::optional<DiTForwardOutput>> execute_async(
       const DiTForwardInput& input);
 
  private:
   void execute(const DiTForwardInput& input,
                folly::Promise<std::optional<DiTForwardOutput>> promise);
-  proto::DistributeWorker_Stub stub_;
-  SharedMemoryTransport* input_;
-  SharedMemoryTransport* output_;
+  xllm::proto::DistributeWorker_Stub stub_;
+  xllm::SharedMemoryTransport* input_;
+  xllm::SharedMemoryTransport* output_;
   bool use_shared_memory_;
   size_t input_capacity_;
-  ThreadPool threadpool_{/*num_threads=*/1,
-                         /*cpu_binding=*/false,
-                         /*pool_name=*/"DiTWorkerTransport.request"};
+  xllm::ThreadPool threadpool_{/*num_threads=*/1,
+                               /*cpu_binding=*/false,
+                               /*pool_name=*/"DiTWorkerTransport.request"};
 };
-}  // namespace xllm
+}  // namespace xllm_omni

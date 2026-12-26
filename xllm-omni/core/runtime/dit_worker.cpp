@@ -40,7 +40,7 @@ limitations under the License.
 DEFINE_COUNTER(dit_checkpoint_failures_total,
                "Failed DiT progress and cancellation checkpoint RPCs");
 
-namespace xllm {
+namespace xllm_omni {
 
 DiTWorker::DiTWorker(const torch::Device& device,
                      DiTParallelArgs parallel,
@@ -62,7 +62,7 @@ void DiTWorker::init_model(const std::string& model_path,
   CHECK(!model_) << "Model is already initialized.";
   device_.set_seed(random_seed);
   DiTModelLoader loader(model_path);
-  const auto dtype = util::parse_dtype(loader.get_torch_dtype(), device_);
+  const auto dtype = xllm::util::parse_dtype(loader.get_torch_dtype(), device_);
   const DiTModelContext context{
       .parallel = parallel_args_,
       .loader = loader,
@@ -75,7 +75,7 @@ void DiTWorker::init_model(const std::string& model_path,
 
 DiTForwardOutput DiTWorker::step(const DiTForwardInput& inputs) {
   torch::DeviceGuard device_guard(device_);
-  Timer timer;
+  xllm::Timer timer;
   // Shared encoders transfer their inputs only on a group-wide cache miss.
   DiTForwardInput input_on_device =
       inputs.model_params.stage == DiTModelParams::Stage::ENCODE
@@ -85,7 +85,7 @@ DiTForwardOutput DiTWorker::step(const DiTForwardInput& inputs) {
   if (id) {
     const bool encoding =
         inputs.model_params.stage == DiTModelParams::Stage::ENCODE;
-    ProcessGroup* group = nullptr;
+    xllm::ProcessGroup* group = nullptr;
     if (encoding) {
       const auto& config = DiTConfig::get_instance();
       const bool world =
@@ -119,48 +119,49 @@ DiTForwardOutput DiTWorker::step(const DiTForwardInput& inputs) {
           {1},
           torch::TensorOptions().device(device_.unwrap()).dtype(torch::kFloat));
     }
-    input_on_device.model_params.progress_callback =
-        [this, id, cancel_flag, is_group_leader, group](int32_t step,
-                                                        int32_t total) mutable {
-          // Limit extra device barriers on longer schedules, but keep
-          // cancellation latency bounded and always check before decode.
-          const int32_t interval =
-              cancel_flag.defined() ? std::clamp(1 + (total - 1) / 7, 4, 8) : 4;
-          // Full-compute warmup steps can dominate the first interval.
-          if (step != 1 && step != 3 && step != total && step % interval != 0) {
-            return false;
-          }
-          bool cancelled = false;
-          if (is_group_leader && checkpoint_channel_) {
-            proto::DiTCheckpoint request;
-            request.set_control_id(id);
-            request.set_progress(total > 0 ? 100LL * step / total : 0);
-            proto::DiTDecision result;
-            brpc::Controller ctrl;
-            proto::Collective_Stub(checkpoint_channel_.get())
-                .Checkpoint(&ctrl, &request, &result, /*done=*/nullptr);
-            if (ctrl.Failed()) {
-              COUNTER_ADD(dit_checkpoint_failures_total, 1);
-              LOG_EVERY_N(WARNING, 100) << "DiT checkpoint failed at step "
-                                        << step << ": " << ctrl.ErrorText();
-            } else {
-              cancelled = result.cancelled();
-            }
-          }
-          if (!cancel_flag.defined()) {
-            return cancelled;
-          }
-          // All participants follow the group leader, even on RPC failure.
-          cancel_flag.fill_(cancelled ? 1.0f : 0.0f);
-          if (group) {
-            return parallel_state::reduce(cancel_flag, group).item<float>() !=
-                   0;
-          }
-          auto decision =
-              parallel_state::reduce(cancel_flag, parallel_args_.tp.get());
-          decision = parallel_state::reduce(decision, parallel_args_.sp.get());
-          return decision.item<float>() != 0;
-        };
+    input_on_device.model_params
+        .progress_callback = [this, id, cancel_flag, is_group_leader, group](
+                                 int32_t step, int32_t total) mutable {
+      // Limit extra device barriers on longer schedules, but keep
+      // cancellation latency bounded and always check before decode.
+      const int32_t interval =
+          cancel_flag.defined() ? std::clamp(1 + (total - 1) / 7, 4, 8) : 4;
+      // Full-compute warmup steps can dominate the first interval.
+      if (step != 1 && step != 3 && step != total && step % interval != 0) {
+        return false;
+      }
+      bool cancelled = false;
+      if (is_group_leader && checkpoint_channel_) {
+        xllm::proto::DiTCheckpoint request;
+        request.set_control_id(id);
+        request.set_progress(total > 0 ? 100LL * step / total : 0);
+        xllm::proto::DiTDecision result;
+        brpc::Controller ctrl;
+        xllm::proto::Collective_Stub(checkpoint_channel_.get())
+            .Checkpoint(&ctrl, &request, &result, /*done=*/nullptr);
+        if (ctrl.Failed()) {
+          COUNTER_ADD(dit_checkpoint_failures_total, 1);
+          LOG_EVERY_N(WARNING, 100) << "DiT checkpoint failed at step " << step
+                                    << ": " << ctrl.ErrorText();
+        } else {
+          cancelled = result.cancelled();
+        }
+      }
+      if (!cancel_flag.defined()) {
+        return cancelled;
+      }
+      // All participants follow the group leader, even on RPC failure.
+      cancel_flag.fill_(cancelled ? 1.0f : 0.0f);
+      if (group) {
+        return xllm::parallel_state::reduce(cancel_flag, group).item<float>() !=
+               0;
+      }
+      auto decision =
+          xllm::parallel_state::reduce(cancel_flag, parallel_args_.tp.get());
+      decision =
+          xllm::parallel_state::reduce(decision, parallel_args_.sp.get());
+      return decision.item<float>() != 0;
+    };
   }
   auto output = model_->forward(input_on_device.model_params);
 
@@ -171,14 +172,14 @@ DiTForwardOutput DiTWorker::step(const DiTForwardInput& inputs) {
     output = {};
   }
   for (auto& tensor : output.tensors) {
-    tensor = safe_to(tensor, torch::kCPU, /*non_blocking=*/true);
+    tensor = xllm::safe_to(tensor, torch::kCPU, /*non_blocking=*/true);
   }
   for (auto& tensor : output.audio_tensors) {
-    tensor = safe_to(tensor, torch::kCPU, /*non_blocking=*/true);
+    tensor = xllm::safe_to(tensor, torch::kCPU, /*non_blocking=*/true);
   }
   CHECK_EQ(device_.synchronize_default_stream(), 0);
   COUNTER_ADD(execution_latency_seconds_model, timer.elapsed_seconds());
   return output;
 }
 
-}  // namespace xllm
+}  // namespace xllm_omni

@@ -35,15 +35,15 @@ limitations under the License.
 #include "xllm-omni/core/framework/model/dit_model_policy.h"
 #include "xllm-omni/core/framework/model_context/dit_model_context.h"
 
-namespace xllm {
+namespace xllm_omni {
 namespace py = pybind11;
 
 namespace {
-int32_t group_rank(const ProcessGroup* group) {
+int32_t group_rank(const xllm::ProcessGroup* group) {
   return group == nullptr ? 0 : group->rank();
 }
 
-int32_t group_size(const ProcessGroup* group) {
+int32_t group_size(const xllm::ProcessGroup* group) {
   return group == nullptr ? 1 : group->world_size();
 }
 
@@ -91,11 +91,11 @@ PyDiTModel::PyDiTModel(const DiTModelContext& context)
     : device_(context.tensor_options.device()) {
   const DiTModelPolicy& policy = resolve_dit_model_policy(context);
   const auto& parallel = context.parallel;
-  ProcessGroup* const tp = parallel.tp.get();
-  ProcessGroup* const sp = parallel.sp.get();
-  ProcessGroup* const vae = parallel.vae.get();
+  xllm::ProcessGroup* const tp = parallel.tp.get();
+  xllm::ProcessGroup* const sp = parallel.sp.get();
+  xllm::ProcessGroup* const vae = parallel.vae.get();
 
-  ensure_embedded_python();
+  xllm::ensure_embedded_python();
   const torch::DeviceGuard device_guard(device());
   py::gil_scoped_acquire gil;
   py::object pipeline_class =
@@ -131,7 +131,7 @@ PyDiTModel::PyDiTModel(const DiTModelContext& context)
       if (!context.loader.has_component(component)) {
         continue;
       }
-      const QuantArgs& args = context.loader.get_quant_args(component);
+      const xllm::QuantArgs& args = context.loader.get_quant_args(component);
       if (!args.quant_method().empty() || !args.quant_descs().empty()) {
         quantization[component] =
             py::make_tuple(args.quant_method(), args.quant_descs());
@@ -160,16 +160,16 @@ PyDiTModel::PyDiTModel(const DiTModelContext& context)
       if ((config.dit_video_encoder_parallel() != "tp" &&
            config.dit_video_encoder_parallel() != "auto") ||
           parallel.rank < size) {
-        ProcessGroup* group = size == parallel.world_size
-                                  ? parallel.world.get()
-                                  : parallel.text_encoder_tp.get();
+        xllm::ProcessGroup* group = size == parallel.world_size
+                                        ? parallel.world.get()
+                                        : parallel.text_encoder_tp.get();
         CHECK_EQ(group_size(group), size);
         pipeline_args["encoder_tp"] =
             py::make_tuple(group_rank(group),
                            size,
                            py::cpp_function([group](torch::Tensor input) {
                              py::gil_scoped_release release;
-                             return parallel_state::reduce(input, group);
+                             return xllm::parallel_state::reduce(input, group);
                            }));
       }
     }
@@ -210,7 +210,7 @@ PyDiTModel::PyDiTModel(const DiTModelContext& context)
           std::function<torch::Tensor()> work;
           {
             py::gil_scoped_release release;
-            work = parallel_state::all_to_all_4D(
+            work = xllm::parallel_state::all_to_all_4D(
                 input, scatter_dim, gather_dim, /*async_ops=*/true, sp);
           }
           return py::cpp_function([work = std::move(work)]() mutable {
@@ -230,21 +230,21 @@ PyDiTModel::PyDiTModel(const DiTModelContext& context)
       group_size(vae),
       py::cpp_function([tp](torch::Tensor input) {
         py::gil_scoped_release release;
-        return parallel_state::reduce(input, tp);
+        return xllm::parallel_state::reduce(input, tp);
       }),
       py::cpp_function([tp](const torch::Tensor& input) {
         py::gil_scoped_release release;
-        return parallel_state::gather(input, tp, /*dim=*/-1);
+        return xllm::parallel_state::gather(input, tp, /*dim=*/-1);
       }),
       py::cpp_function([sp](const torch::Tensor& input) {
         py::gil_scoped_release release;
-        return parallel_state::gather(input, sp, /*dim=*/1);
+        return xllm::parallel_state::gather(input, sp, /*dim=*/1);
       }),
       py::cpp_function([sp](const torch::Tensor& input, bool scatter_heads) {
         py::gil_scoped_release release;
         const int32_t scatter_dim = scatter_heads ? 2 : 1;
         const int32_t gather_dim = scatter_heads ? 1 : 2;
-        return parallel_state::all_to_all_4D(
+        return xllm::parallel_state::all_to_all_4D(
             input, scatter_dim, gather_dim, /*async_ops=*/false, sp)();
       }),
       py::cpp_function([vae](const torch::Tensor& input) {
@@ -276,25 +276,25 @@ PyDiTModel::PyDiTModel(const DiTModelContext& context)
     pipeline_.attr("set_cache_reduce_mean")(
         py::cpp_function([tp, sp](torch::Tensor stats) {
           py::gil_scoped_release release;
-          stats = parallel_state::reduce(stats, tp);
-          stats = parallel_state::reduce(stats, sp);
+          stats = xllm::parallel_state::reduce(stats, tp);
+          stats = xllm::parallel_state::reduce(stats, sp);
           return stats.div_(group_size(tp) * group_size(sp));
         }));
   }
 }
 
-PyDiTModel::~PyDiTModel() { clear_python_object(pipeline_); }
+PyDiTModel::~PyDiTModel() { xllm::clear_python_object(pipeline_); }
 
 void PyDiTModel::load_model(DiTModelLoader& loader) {
   const torch::DeviceGuard device_guard(device());
   using ComponentLoad = std::tuple<std::string, bool, bool>;
   const auto components = [this]() {
     py::gil_scoped_acquire gil;
-    ensure_xllm_weight_loader_module();
+    xllm::ensure_xllm_weight_loader_module();
     return pipeline_.attr("checkpoint_components")()
         .cast<std::vector<ComponentLoad>>();
   }();
-  const std::vector<std::unique_ptr<StateDict>> no_weights;
+  const std::vector<std::unique_ptr<xllm::StateDict>> no_weights;
   for (const auto& [name, required, load_weights] : components) {
     if (!loader.has_component(name)) {
       CHECK(!required) << "Missing Python DiT component " << name;
@@ -307,7 +307,7 @@ void PyDiTModel::load_model(DiTModelLoader& loader) {
     py::list shards;
     // Python consumes the borrowed StateDict views within load_component.
     for (const auto& state_dict : state_dicts) {
-      shards.append(py::cast(PyStateDict(state_dict.get()),
+      shards.append(py::cast(xllm::PyStateDict(state_dict.get()),
                              py::return_value_policy::move));
     }
     pipeline_.attr("load_component")(
@@ -386,4 +386,4 @@ DiTForwardOutput PyDiTModel::forward(const DiTModelParams& params) {
                           .audio_tensors = std::move(audio_tensors)};
 }
 
-}  // namespace xllm
+}  // namespace xllm_omni

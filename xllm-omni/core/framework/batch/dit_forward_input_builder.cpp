@@ -62,11 +62,11 @@ torch::Tensor batch_tensors(const std::vector<torch::Tensor>& tensors) {
 
 }  // namespace
 
-namespace xllm {
+namespace xllm_omni {
 
 DiTForwardInput DiTForwardInputBuilder::build_forward_input() const {
   CHECK(!requests_.empty());
-  if (::xllm::DiTConfig::get_instance().dit_debug_print()) {
+  if (DiTConfig::get_instance().dit_debug_print()) {
     LOG(INFO) << "DiT batch_size=" << requests_.size();
   }
 
@@ -162,4 +162,4 @@ DiTForwardInput DiTForwardInputBuilder::build_forward_input() const {
   return input;
 }
 
-}  // namespace xllm
+}  // namespace xllm_omni

@@ -27,7 +27,7 @@ limitations under the License.
 #include "core/framework/tokenizer/tokenizer_args.h"
 #include "core/util/json_reader.h"
 
-namespace xllm {
+namespace xllm_omni {
 
 DiTFolderLoader::DiTFolderLoader(std::string folder_path,
                                  std::string component_name,
@@ -51,14 +51,15 @@ DiTFolderLoader::DiTFolderLoader(std::string folder_path,
   }
 }
 
-std::vector<std::unique_ptr<StateDict>>& DiTFolderLoader::get_state_dicts() {
+std::vector<std::unique_ptr<xllm::StateDict>>&
+DiTFolderLoader::get_state_dicts() {
   if (state_dicts_.empty()) {
     // load state dict
     state_dicts_.reserve(model_weights_files_.size());
     for (auto& model_weights_file : model_weights_files_) {
       LOG(INFO) << "Loading model weights from " << model_weights_file;
       state_dicts_.emplace_back(
-          StateDictFromSafeTensor::load(model_weights_file));
+          xllm::StateDictFromSafeTensor::load(model_weights_file));
     }
   }
   return state_dicts_;
@@ -100,7 +101,7 @@ bool DiTFolderLoader::load_model_args(const std::string& model_weights_path) {
   }
 
   auto load_json_config = [&](const std::string& json_filename) -> bool {
-    JsonReader reader;
+    xllm::JsonReader reader;
     std::string json_path = model_weights_path + "/" + json_filename;
 
     if (!std::filesystem::exists(json_path)) {
@@ -168,7 +169,7 @@ bool DiTFolderLoader::load_model_args(const std::string& model_weights_path) {
 
 bool DiTFolderLoader::load_tokenizer_args(
     const std::string& model_weights_path) {
-  JsonReader tokenizer_reader;
+  xllm::JsonReader tokenizer_reader;
   if (!tokenizer_reader.parse(model_weights_path + "/tokenizer_config.json")) {
     return true;
   }
@@ -263,7 +264,7 @@ bool DiTFolderLoader::load_quant_args(const std::string& model_weights_path) {
     return true;  // No quant config — not an error.
   }
 
-  JsonReader quant_desc_reader;
+  xllm::JsonReader quant_desc_reader;
   if (!quant_desc_reader.parse(quant_desc_file_path)) {
     LOG(WARNING) << "Failed to parse quant description file: "
                  << quant_desc_file_path;
@@ -310,9 +311,9 @@ bool DiTFolderLoader::load_quant_args(const std::string& model_weights_path) {
 
   quant_args_.quant_descs() = std::move(quant_descs);
   if (desc_has_w4a8) {
-    quant_args_.quant_method() = kQuantMethodAscendInt4;
+    quant_args_.quant_method() = xllm::kQuantMethodAscendInt4;
   } else if (desc_has_w8a8) {
-    quant_args_.quant_method() = kQuantMethodAscendInt8;
+    quant_args_.quant_method() = xllm::kQuantMethodAscendInt8;
   }
 
   // Read model-level quant metadata.
@@ -342,7 +343,7 @@ bool is_dit_checkpoint(const std::filesystem::path& root) {
   if (!std::filesystem::exists(path)) {
     return false;
   }
-  JsonReader index;
+  xllm::JsonReader index;
   CHECK(index.parse(path.string()) &&
         index.value<std::string>("_diffusers_version").has_value())
       << "Expected _diffusers_version in " << path;
@@ -350,7 +351,7 @@ bool is_dit_checkpoint(const std::filesystem::path& root) {
 }
 
 std::string get_dit_model_type(const std::filesystem::path& root) {
-  JsonReader index;
+  xllm::JsonReader index;
   CHECK(index.parse((root / "model_index.json").string()))
       << "Failed to parse model index in " << root;
   return index.value_or<std::string>("_class_name", "");
@@ -358,7 +359,7 @@ std::string get_dit_model_type(const std::filesystem::path& root) {
 
 DiTModelLoader::DiTModelLoader(const std::string& model_root_path) {
   const std::filesystem::path root(model_root_path);
-  JsonReader index;
+  xllm::JsonReader index;
   CHECK(index.parse((root / "model_index.json").string()))
       << "Failed to parse model index in " << model_root_path;
   const auto& components = index.data();
@@ -386,7 +387,7 @@ std::unique_ptr<DiTFolderLoader> DiTModelLoader::take_component_loader(
   return std::move(node.mapped());
 }
 
-const QuantArgs& DiTModelLoader::get_quant_args(
+const xllm::QuantArgs& DiTModelLoader::get_quant_args(
     const std::string& component) const {
   const auto it = name_to_loader_.find(component);
   CHECK(it != name_to_loader_.end()) << "Missing component: " << component;
@@ -399,4 +400,4 @@ std::string DiTModelLoader::get_torch_dtype() const {
                                               : transformer->second->dtype();
 }
 
-}  // namespace xllm
+}  // namespace xllm_omni

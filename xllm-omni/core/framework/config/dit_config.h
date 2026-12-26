@@ -21,11 +21,10 @@ limitations under the License.
 
 #include "core/common/macros.h"
 #include "core/framework/config/option_category.h"
+#include "core/util/json_reader.h"
 #include "xllm-omni/core/framework/config/cache_dit_config.h"
 
-namespace xllm {
-
-class JsonReader;
+namespace xllm_omni {
 
 class DiTConfig final {
  public:
@@ -35,15 +34,15 @@ class DiTConfig final {
   static DiTConfig& get_instance();
 
   void from_flags();
-  void from_json(const JsonReader& json);
+  void from_json(const xllm::JsonReader& json);
   void append_config_json(nlohmann::ordered_json& config_json) const;
   void initialize();
   [[nodiscard]] bool w8a8_dynamic_enabled() const;
   [[nodiscard]] int32_t encoder_group_size(int32_t world,
                                            int32_t text_tp) const;
 
-  [[nodiscard]] static const OptionCategory& option_category() {
-    static const OptionCategory kOptionCategory = {
+  [[nodiscard]] static const xllm::OptionCategory& option_category() {
+    static const xllm::OptionCategory kOptionCategory = {
         "DiT MODEL OPTIONS",
         {"sp_size",
          "cfg_size",
@@ -138,4 +137,4 @@ class DiTConfig final {
   PROPERTY(int64_t, dit_sparse_attention_mask_refresh_steps) = 1;
 };
 
-}  // namespace xllm
+}  // namespace xllm_omni

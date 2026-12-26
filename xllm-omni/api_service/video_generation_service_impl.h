@@ -20,15 +20,16 @@ limitations under the License.
 #include "api_service/non_stream_call.h"
 #include "video_generation.pb.h"
 
-namespace xllm {
+namespace xllm_omni {
 
-using VideoGenerationCall = NonStreamCall<proto::VideoGenerationRequest,
-                                          proto::VideoGenerationResponse>;
+using VideoGenerationCall =
+    xllm::NonStreamCall<xllm::proto::VideoGenerationRequest,
+                        xllm::proto::VideoGenerationResponse>;
 class DiTMaster;
 class VideoJobService;
 // Handles /v1/video/generation requests
 class VideoGenerationServiceImpl final
-    : public APIServiceImpl<VideoGenerationCall> {
+    : public xllm::APIServiceImpl<VideoGenerationCall> {
  public:
   VideoGenerationServiceImpl(DiTMaster* master,
                              const std::vector<std::string>& models);
@@ -43,4 +44,4 @@ class VideoGenerationServiceImpl final
   std::shared_ptr<VideoJobService> video_job_service_;
 };
 
-}  // namespace xllm
+}  // namespace xllm_omni

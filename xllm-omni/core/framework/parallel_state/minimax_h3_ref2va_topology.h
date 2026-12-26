@@ -20,7 +20,7 @@ limitations under the License.
 #include "xllm-omni/core/framework/config/dit_config.h"
 #include "xllm-omni/core/framework/parallel_state/dit_parallel_args.h"
 
-namespace xllm {
+namespace xllm_omni {
 
 enum class MiniMaxH3Ref2VATarget {
   DISABLED,
@@ -64,4 +64,4 @@ inline const char* minimax_h3_ref2va_topology_reject_reason(
   return nullptr;
 }
 
-}  // namespace xllm
+}  // namespace xllm_omni

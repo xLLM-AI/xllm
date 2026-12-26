@@ -38,7 +38,7 @@ limitations under the License.
 #include "xllm-omni/core/distributed_runtime/dit_master.h"
 #include "xllm-omni/core/framework/config/dit_config.h"
 
-namespace xllm {
+namespace xllm_omni {
 namespace {
 using Json = nlohmann::json;
 using Clock = std::chrono::steady_clock;
@@ -177,7 +177,7 @@ class VideoJobStore final {
   // copy a large MP4 or run the brpc completion closure under the store lock.
   void finish_sync(const std::shared_ptr<VideoJob>& job,
                    std::unique_lock<bthread::Mutex>& lock,
-                   const Status& status,
+                   const xllm::Status& status,
                    const std::string* video = nullptr) {
     auto pending = sync_requests.extract(job);
     lock.unlock();
@@ -185,13 +185,15 @@ class VideoJobStore final {
       return;
     }
     auto& response = *pending.mapped();
-    if (is_job_cancelled(*job) || status.code() == StatusCode::CANCELLED) {
+    if (is_job_cancelled(*job) ||
+        status.code() == xllm::StatusCode::CANCELLED) {
       return error(response.controller(), 503, "Video request cancelled");
     }
     if (!status.ok()) {
-      const int32_t code = status.code() == StatusCode::RESOURCE_EXHAUSTED
-                               ? 429
-                               : api_service::openai_http_status(status.code());
+      const int32_t code =
+          status.code() == xllm::StatusCode::RESOURCE_EXHAUSTED
+              ? 429
+              : xllm::api_service::openai_http_status(status.code());
       return error(response.controller(), code, status.message());
     }
     CHECK(video != nullptr);
@@ -202,12 +204,12 @@ class VideoJobStore final {
                      size_t index,
                      DiTRequestOutput output) {
     std::unique_lock lock(mutex);
-    Status status;
+    xllm::Status status;
     if (output.status && !output.status->ok()) {
       status = *output.status;
     } else if (output.outputs.size() != 1 ||
                output.outputs.front().video.empty()) {
-      status = {StatusCode::UNKNOWN, "No video returned"};
+      status = {xllm::StatusCode::UNKNOWN, "No video returned"};
     }
     if (job->sync) {
       try_reserve_input_bytes(*job, /*total_bytes=*/0);
@@ -290,12 +292,12 @@ class __attribute__((visibility("hidden"))) VideoJobService::Impl {
         request_adapter(owner->options().model_path(),
                         model,
                         owner->video_request_policy()) {}
-  ThreadPool encoding_pool{/*num_threads=*/1};
-  std::unique_ptr<ThreadPool> cache_hit_pool =
+  xllm::ThreadPool encoding_pool{/*num_threads=*/1};
+  std::unique_ptr<xllm::ThreadPool> cache_hit_pool =
       DiTConfig::get_instance().dit_video_encoder_device() == "shared"
           ? nullptr
-          : std::make_unique<ThreadPool>(/*num_threads=*/1);
-  ThreadPool parsing_pool{/*num_threads=*/1};
+          : std::make_unique<xllm::ThreadPool>(/*num_threads=*/1);
+  xllm::ThreadPool parsing_pool{/*num_threads=*/1};
 
   void create(brpc::Controller* ctrl,
               google::protobuf::Closure* done,
@@ -304,12 +306,12 @@ class __attribute__((visibility("hidden"))) VideoJobService::Impl {
     brpc::ClosureGuard guard(done);
     auto* limiter = master->get_rate_limiter();
     int32_t num_reserved_requests = 1;
-    ScopeGuard rollback([&] {
+    xllm::ScopeGuard rollback([&] {
       for (int32_t i = 0; i < num_reserved_requests; ++i) {
         limiter->decrease_one_request();
       }
     });
-    ScopeGuard release_input([&] {
+    xllm::ScopeGuard release_input([&] {
       std::lock_guard lock(store->mutex);
       store->try_reserve_input_bytes(*job, /*total_bytes=*/0);
     });
@@ -320,10 +322,10 @@ class __attribute__((visibility("hidden"))) VideoJobService::Impl {
       }
     }
     const auto& type = ctrl->http_request().content_type();
-    api_service::MultipartFormData form;
+    xllm::api_service::MultipartFormData form;
     const bool multipart = type.starts_with("multipart/form-data");
     if (multipart) {
-      auto status = api_service::parse_multipart_form_data(
+      auto status = xllm::api_service::parse_multipart_form_data(
           type, ctrl->request_attachment(), kMaxUpload, form);
       if (!status.ok()) {
         return error(ctrl, 400, status.message());
@@ -332,15 +334,16 @@ class __attribute__((visibility("hidden"))) VideoJobService::Impl {
       return error(ctrl, 415, "Expected JSON or multipart/form-data");
     }
     auto parsed_request = std::make_unique<ParsedVideoRequest>();
-    parsed_request->x_request_id = api_service::resolve_x_request_id(ctrl);
+    parsed_request->x_request_id =
+        xllm::api_service::resolve_x_request_id(ctrl);
 
-    const Status parse_status =
+    const xllm::Status parse_status =
         request_adapter.parse(ctrl->request_attachment(),
                               multipart ? &form : nullptr,
                               *parsed_request);
     if (!parse_status.ok()) {
       return error(ctrl,
-                   api_service::openai_http_status(parse_status.code()),
+                   xllm::api_service::openai_http_status(parse_status.code()),
                    parse_status.message());
     }
     job->pending_outputs = parsed_request->num_outputs_per_prompt;
@@ -348,7 +351,7 @@ class __attribute__((visibility("hidden"))) VideoJobService::Impl {
             ctrl->http_request(), job->pending_outputs)) {
       return error(ctrl, 400, reason);
     }
-    thread_local ShortUUID uuid;
+    thread_local xllm::ShortUUID uuid;
     job->id = "video_" + uuid.random();
     job->videos.resize(job->pending_outputs);
     job->controls.reserve(job->pending_outputs);
@@ -427,7 +430,7 @@ class __attribute__((visibility("hidden"))) VideoJobService::Impl {
 
   // Called with the store locked, before ownership passes to DiTMaster.
   void finish_unsubmitted(const std::shared_ptr<VideoJob>& pending,
-                          const Status& status,
+                          const xllm::Status& status,
                           std::unique_lock<bthread::Mutex>& lock) {
     auto& job = *pending;
     for (int32_t i = 0; i < job.pending_outputs; ++i) {
@@ -457,7 +460,9 @@ class __attribute__((visibility("hidden"))) VideoJobService::Impl {
       }
       if (store->stopping || is_job_cancelled(*job)) {
         return finish_unsubmitted(
-            job, {StatusCode::CANCELLED, "Video request cancelled"}, lock);
+            job,
+            {xllm::StatusCode::CANCELLED, "Video request cancelled"},
+            lock);
       }
       job->metadata["encoder_queue_ms"] = milliseconds(job->encoding_queued_at);
       job->metadata["status"] = "in_progress";
@@ -482,10 +487,10 @@ class __attribute__((visibility("hidden"))) VideoJobService::Impl {
     {
       std::unique_lock lock(store->mutex);
       if (input_budget_exceeded) {
-        return finish_unsubmitted(
-            job,
-            {StatusCode::RESOURCE_EXHAUSTED, "Video input budget exceeded"},
-            lock);
+        return finish_unsubmitted(job,
+                                  {xllm::StatusCode::RESOURCE_EXHAUSTED,
+                                   "Video input budget exceeded"},
+                                  lock);
       }
       if (prepared.input_params.encoder_inputs.size()) {
         job->metadata["preprocessing_ms"] = milliseconds(start);
@@ -498,7 +503,7 @@ class __attribute__((visibility("hidden"))) VideoJobService::Impl {
       }
       if (store->stopping) {
         return finish_unsubmitted(
-            job, {StatusCode::CANCELLED, "Video service stopping"}, lock);
+            job, {xllm::StatusCode::CANCELLED, "Video service stopping"}, lock);
       }
       size_t size = 0;
       const auto& inputs = prepared.input_params;
@@ -512,10 +517,10 @@ class __attribute__((visibility("hidden"))) VideoJobService::Impl {
         size += source.tensor.nbytes();
       }
       if (!store->try_reserve_input_bytes(*job, size)) {
-        return finish_unsubmitted(
-            job,
-            {StatusCode::RESOURCE_EXHAUSTED, "Video input budget exceeded"},
-            lock);
+        return finish_unsubmitted(job,
+                                  {xllm::StatusCode::RESOURCE_EXHAUSTED,
+                                   "Video input budget exceeded"},
+                                  lock);
       }
       job->submitted_at = Clock::now();
       for (const auto& control : job->controls) {
@@ -631,7 +636,7 @@ void VideoJobService::process(brpc::Controller* ctrl,
       }
       auto pending_request = std::move(job->parsed_request);
       if (pending_request) {
-        impl_->finish_unsubmitted(job, Status(), lock);
+        impl_->finish_unsubmitted(job, xllm::Status(), lock);
       } else {
         job->metadata["status"] = "cancelling";
         store.changed.notify_all();
@@ -688,4 +693,4 @@ void VideoJobService::process(brpc::Controller* ctrl,
   lock.unlock();
   VideoHttpResponse(ctrl, guard.release()).write_video(job->videos[index]);
 }
-}  // namespace xllm
+}  // namespace xllm_omni

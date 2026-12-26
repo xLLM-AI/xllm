@@ -28,7 +28,7 @@ limitations under the License.
 #include "core/framework/config/service_config.h"
 #include "core/util/scope_guard.h"
 
-namespace xllm {
+namespace xllm_omni {
 namespace {
 
 class ResponseGate final {
@@ -71,7 +71,7 @@ TEST(DiTAsyncResponseProcessorTest, CancelledVideoReturnsErrorToWaitingCaller) {
         EXPECT_TRUE(output.outputs.empty());
         EXPECT_TRUE(output.status.has_value());
         if (output.status) {
-          EXPECT_EQ(output.status->code(), StatusCode::CANCELLED);
+          EXPECT_EQ(output.status->code(), xllm::StatusCode::CANCELLED);
         }
         return true;
       },
@@ -91,7 +91,7 @@ TEST(DiTAsyncResponseProcessorTest, CancelledVideoReturnsErrorToWaitingCaller) {
       DiTRequestKind::kImage);
   processor.process_failed_request(
       std::make_shared<DiTRequest>("blocker", "", "", std::move(blocker)),
-      Status(StatusCode::INVALID_ARGUMENT, "invalid request"));
+      xllm::Status(xllm::StatusCode::INVALID_ARGUMENT, "invalid request"));
   EXPECT_TRUE(gate.wait_for_entries());
   processor.process_completed_request(request, /*engine_step_latency_ms=*/0);
   request->set_cancel();
@@ -128,9 +128,10 @@ TEST(DiTAsyncResponseProcessorTest, CancelledCandidatesEachCompleteOnce) {
 }
 
 TEST(DiTAsyncResponseProcessorTest, ResponseWorkersUseExplicitThreadCount) {
-  auto& config = ServiceConfig::get_instance();
+  auto& config = xllm::ServiceConfig::get_instance();
   const auto saved = config.num_response_handling_threads();
-  ScopeGuard restore([&] { config.num_response_handling_threads(saved); });
+  xllm::ScopeGuard restore(
+      [&] { config.num_response_handling_threads(saved); });
   config.num_response_handling_threads(1);
   auto gate = std::make_shared<ResponseGate>();
   DiTAsyncResponseProcessor processor(/*num_response_handling_threads=*/2,
@@ -150,7 +151,7 @@ TEST(DiTAsyncResponseProcessorTest, ResponseWorkersUseExplicitThreadCount) {
                                                 std::move(state));
     processor.process_failed_request(
         std::move(request),
-        Status(StatusCode::INVALID_ARGUMENT, "invalid request"));
+        xllm::Status(xllm::StatusCode::INVALID_ARGUMENT, "invalid request"));
   }
 
   const bool all_responses_started = gate->wait_for_entries(/*count=*/2);
@@ -160,4 +161,4 @@ TEST(DiTAsyncResponseProcessorTest, ResponseWorkersUseExplicitThreadCount) {
 }
 
 }  // namespace
-}  // namespace xllm
+}  // namespace xllm_omni

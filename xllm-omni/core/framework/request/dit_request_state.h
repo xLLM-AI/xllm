@@ -26,19 +26,15 @@ limitations under the License.
 #include <string>
 #include <utility>
 
+#include "api_service/call.h"
+#include "dit.pb.h"
 #include "xllm-omni/core/framework/config/cache_dit_config.h"
 #include "xllm-omni/core/framework/request/dit_input_sources.h"
 #include "xllm-omni/core/framework/request/dit_request_output.h"
 
-namespace xllm {
-
-namespace proto {
-class DiTGenerationParams;
-}  // namespace proto
+namespace xllm_omni {
 
 using DiTOutputFunc = DiTOutputCallback;
-
-class Call;
 
 enum class DiTRequestKind : int8_t {
   kImage = 0,
@@ -76,8 +72,8 @@ class DiTRequestControl final {
 
 class DiTGenerationParams final {
  public:
-  bool to_proto(proto::DiTGenerationParams* proto_params) const;
-  bool from_proto(const proto::DiTGenerationParams& proto_params);
+  bool to_proto(xllm::proto::DiTGenerationParams* proto_params) const;
+  bool from_proto(const xllm::proto::DiTGenerationParams& proto_params);
 
   bool operator==(const DiTGenerationParams& other) const {
     return width == other.width && height == other.height &&
@@ -176,7 +172,7 @@ class DiTRequestState final {
                   DiTGenerationParams generation_params,
                   DiTOutputFunc output_func,
                   DiTRequestKind request_kind,
-                  std::optional<Call*> call = std::nullopt)
+                  std::optional<xllm::Call*> call = std::nullopt)
       : input_params_(std::move(input_params)),
         generation_params_(std::move(generation_params)),
         output_func_(std::move(output_func)),
@@ -191,14 +187,14 @@ class DiTRequestState final {
   }
   DiTOutputFunc& output_func() { return output_func_; }
   DiTRequestKind request_kind() const { return request_kind_; }
-  std::optional<Call*>& call() { return call_; }
+  std::optional<xllm::Call*>& call() { return call_; }
 
  private:
   DiTInputParams input_params_;
   DiTGenerationParams generation_params_;
   DiTOutputFunc output_func_;
   DiTRequestKind request_kind_ = DiTRequestKind::kImage;
-  std::optional<Call*> call_;
+  std::optional<xllm::Call*> call_;
 };
 
-}  // namespace xllm
+}  // namespace xllm_omni

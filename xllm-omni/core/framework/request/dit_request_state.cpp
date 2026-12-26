@@ -19,10 +19,10 @@ limitations under the License.
 
 #include "worker.pb.h"
 
-namespace xllm {
+namespace xllm_omni {
 
 bool DiTGenerationParams::to_proto(
-    proto::DiTGenerationParams* proto_params) const {
+    xllm::proto::DiTGenerationParams* proto_params) const {
   if (proto_params == nullptr) {
     return false;
   }
@@ -55,7 +55,7 @@ bool DiTGenerationParams::to_proto(
 }
 
 bool DiTGenerationParams::from_proto(
-    const proto::DiTGenerationParams& proto_params) {
+    const xllm::proto::DiTGenerationParams& proto_params) {
   DiTGenerationParams decoded_params;
   decoded_params.enable_cache_dit = proto_params.enable_cache_dit();
   decoded_params.cache_dit_params.merge_from_proto(
@@ -94,4 +94,4 @@ bool DiTGenerationParams::from_proto(
   return true;
 }
 
-}  // namespace xllm
+}  // namespace xllm_omni

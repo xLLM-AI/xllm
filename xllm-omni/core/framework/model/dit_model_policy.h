@@ -20,9 +20,10 @@ limitations under the License.
 #include <optional>
 #include <string>
 
-namespace xllm {
+#include "core/common/options.h"
 
-class Options;
+namespace xllm_omni {
+
 class DiTRequestParams;
 struct DiTModelContext;
 class DiTGenerationParams;
@@ -66,7 +67,7 @@ struct DiTModelPolicy {
   bool minimax_h3 = false;
   bool image_vae_options = false;
   bool wan_vae = false;
-  int64_t (*image_cache_blocks)(const Options&) = nullptr;
+  int64_t (*image_cache_blocks)(const xllm::Options&) = nullptr;
   DiTModelValidator validate = nullptr;
   const char* (*validate_request)(const DiTRequestParams&) = nullptr;
 };
@@ -83,6 +84,6 @@ void validate_dit_vae_decode_dtype(const DiTModelPolicy* policy,
 std::string resolve_dit_model_type(const std::string& checkpoint_model_type,
                                    const std::string& model_id);
 
-DiTRequestPolicy resolve_dit_request_policy(const Options& options);
+DiTRequestPolicy resolve_dit_request_policy(const xllm::Options& options);
 
-}  // namespace xllm
+}  // namespace xllm_omni

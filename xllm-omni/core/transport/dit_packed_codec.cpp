@@ -31,14 +31,14 @@ limitations under the License.
 #include "core/transport/packed_codec.h"
 #include "worker.pb.h"
 
-namespace xllm {
+namespace xllm_omni {
 namespace {
 
-using packed::PackedInputDomain;
-using packed::RawInputLayoutHeader;
-using packed::RawInputSectionCursor;
-using packed::RawInputSerializeContext;
-using packed::write_data;
+using xllm::packed::PackedInputDomain;
+using xllm::packed::RawInputLayoutHeader;
+using xllm::packed::RawInputSectionCursor;
+using xllm::packed::RawInputSerializeContext;
+using xllm::packed::write_data;
 
 constexpr uint16_t kDiTInputSchemaVersion = 31;
 
@@ -161,7 +161,8 @@ void write_dit_forward_input(RawInputSerializeContext& context,
       generation_fields(params.generation_params));
 }
 
-bool read_parameter(packed::Reader& reader, TensorParameterValue& value) {
+bool read_parameter(xllm::packed::Reader& reader,
+                    xllm::TensorParameterValue& value) {
   RawTensorParameterType type;
   if (!reader.read(type)) {
     return false;
@@ -183,7 +184,8 @@ bool read_parameter(packed::Reader& reader, TensorParameterValue& value) {
   return false;
 }
 
-bool read_parameters(packed::Reader& reader, TensorParameters& parameters) {
+bool read_parameters(xllm::packed::Reader& reader,
+                     xllm::TensorParameters& parameters) {
   uint64_t count = 0;
   if (!reader.read_count(count,
                          sizeof(uint64_t) + sizeof(RawTensorParameterType))) {
@@ -192,7 +194,7 @@ bool read_parameters(packed::Reader& reader, TensorParameters& parameters) {
   parameters.reserve(count);
   for (uint64_t index = 0; index < count; ++index) {
     std::string name;
-    TensorParameterValue value;
+    xllm::TensorParameterValue value;
     if (!reader.read(name) || !read_parameter(reader, value)) {
       return false;
     }
@@ -202,8 +204,8 @@ bool read_parameters(packed::Reader& reader, TensorParameters& parameters) {
 }
 
 template <typename Source>
-bool read_sources(packed::Reader& descriptor,
-                  packed::Reader& arena,
+bool read_sources(xllm::packed::Reader& descriptor,
+                  xllm::packed::Reader& arena,
                   std::vector<Source>& sources) {
   uint64_t count = 0;
   // Even an empty source has a name length, a rank and a parameter count.
@@ -228,7 +230,8 @@ bool read_sources(packed::Reader& descriptor,
   return true;
 }
 
-bool read_prompts(packed::Reader& reader, std::vector<std::string>& prompts) {
+bool read_prompts(xllm::packed::Reader& reader,
+                  std::vector<std::string>& prompts) {
   uint64_t count = 0;
   if (!reader.read_count(count, sizeof(uint64_t))) {
     return false;
@@ -252,10 +255,10 @@ bool deserialize_dit_input_payload(const char* payload,
     return false;
   }
 
-  packed::Reader descriptor(payload + packed::kPackedInputHeaderBytes,
-                            layout.descriptor_bytes);
-  packed::Reader arena(payload + layout.tensor_arena_offset,
-                       layout.tensor_arena_bytes);
+  xllm::packed::Reader descriptor(
+      payload + xllm::packed::kPackedInputHeaderBytes, layout.descriptor_bytes);
+  xllm::packed::Reader arena(payload + layout.tensor_arena_offset,
+                             layout.tensor_arena_bytes);
   DiTForwardInput decoded;
   auto& params = decoded.model_params;
   if (!descriptor.read(params.batch_size) || params.batch_size < 0 ||
@@ -303,7 +306,7 @@ void serialize_dit_input(const DiTForwardInput& input,
 }  // namespace
 
 bool DiTForwardInput::to_packed_proto(
-    proto::PackedForwardInput* packed_forward_input) const {
+    xllm::proto::PackedForwardInput* packed_forward_input) const {
   CHECK(packed_forward_input != nullptr);
   const RawInputLayoutHeader layout = calculate_dit_input_layout(*this);
   std::string payload(get_input_layout_size(layout), '\0');
@@ -314,7 +317,7 @@ bool DiTForwardInput::to_packed_proto(
 }
 
 bool DiTForwardInput::from_packed_proto(
-    const proto::PackedForwardInput& packed_forward_input) {
+    const xllm::proto::PackedForwardInput& packed_forward_input) {
   const std::string& payload = packed_forward_input.payload();
   return deserialize_dit_input_payload(payload.data(), payload.size(), *this);
 }
@@ -355,10 +358,10 @@ bool DiTPackedForwardCodec::input_read(DiTForwardInput& input) {
 bool DiTPackedForwardCodec::dit_output_write(const DiTForwardOutput& output) {
   if (!std::all_of(output.tensors.begin(),
                    output.tensors.end(),
-                   packed::valid_dense_output_tensor) ||
+                   xllm::packed::valid_dense_output_tensor) ||
       !std::all_of(output.audio_tensors.begin(),
                    output.audio_tensors.end(),
-                   packed::valid_dense_output_tensor)) {
+                   xllm::packed::valid_dense_output_tensor)) {
     LOG(ERROR) << "Invalid DiT shared-memory output tensor";
     return false;
   }
@@ -368,8 +371,8 @@ bool DiTPackedForwardCodec::dit_output_write(const DiTForwardOutput& output) {
   uint64_t payload_bytes =
       3 * sizeof(uint64_t) + sizeof(int64_t) + sizeof(bool);
   if (has_output) {
-    payload_bytes += packed::get_vector_tensor_size(output.tensors) +
-                     packed::get_vector_tensor_size(output.audio_tensors);
+    payload_bytes += xllm::packed::get_vector_tensor_size(output.tensors) +
+                     xllm::packed::get_vector_tensor_size(output.audio_tensors);
   }
   if (payload_bytes > static_cast<uint64_t>(size())) {
     LOG(ERROR) << "DiT shared-memory output size exceeds segment capacity";
@@ -383,16 +386,16 @@ bool DiTPackedForwardCodec::dit_output_write(const DiTForwardOutput& output) {
   write_data(cursor, int64_t{-1});  // EPLB prepare token
   write_data(cursor, has_output);
   if (has_output) {
-    packed::write_vector_tensor(cursor, output.tensors);
-    packed::write_vector_tensor(cursor, output.audio_tensors);
+    xllm::packed::write_vector_tensor(cursor, output.tensors);
+    xllm::packed::write_vector_tensor(cursor, output.audio_tensors);
   }
   CHECK_EQ(static_cast<uint64_t>(cursor - payload_begin), payload_bytes);
   return true;
 }
 
 bool DiTPackedForwardCodec::dit_output_read(DiTForwardOutput& output) {
-  packed::Reader reader(static_cast<const char*>(base_address()),
-                        static_cast<uint64_t>(size()));
+  xllm::packed::Reader reader(static_cast<const char*>(base_address()),
+                              static_cast<uint64_t>(size()));
   uint64_t token_rows = 0;
   uint64_t json_errors = 0;
   uint64_t expert_loads = 0;
@@ -415,4 +418,4 @@ bool DiTPackedForwardCodec::dit_output_read(DiTForwardOutput& output) {
   return true;
 }
 
-}  // namespace xllm
+}  // namespace xllm_omni

@@ -18,15 +18,15 @@ limitations under the License.
 #include "core/common/metrics.h"
 #include "core/util/timer.h"
 
-namespace xllm {
+namespace xllm_omni {
 
 bool encode_dit_output(const DiTForwardOutput& output,
-                       proto::DITForwardResponse* response) {
+                       xllm::proto::DITForwardResponse* response) {
   if (!response) {
     return false;
   }
-  Timer timer;
-  proto::DITForwardResponse encoded;
+  xllm::Timer timer;
+  xllm::proto::DITForwardResponse encoded;
   if (!output.to_proto(encoded.mutable_dit_forward_output())) {
     return false;
   }
@@ -35,9 +35,9 @@ bool encode_dit_output(const DiTForwardOutput& output,
   return true;
 }
 
-bool decode_dit_output(const proto::DITForwardResponse& response,
+bool decode_dit_output(const xllm::proto::DITForwardResponse& response,
                        DiTForwardOutput& output) {
-  Timer timer;
+  xllm::Timer timer;
   if (!output.from_proto(response.dit_forward_output())) {
     return false;
   }
@@ -45,4 +45,4 @@ bool decode_dit_output(const proto::DITForwardResponse& response,
   return true;
 }
 
-}  // namespace xllm
+}  // namespace xllm_omni

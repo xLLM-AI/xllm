@@ -17,7 +17,7 @@ limitations under the License.
 
 #include "xllm-omni/core/framework/request/dit_input_sources.h"
 
-namespace xllm {
+namespace xllm_omni {
 namespace {
 
 TEST(DiTMediaSourcesTest, PreservesDuplicateNamesAndOrder) {
@@ -73,4 +73,4 @@ TEST(DiTMediaSourcesTest, BatchSignatureChecksNameShapeAndDtypeByPosition) {
 }
 
 }  // namespace
-}  // namespace xllm
+}  // namespace xllm_omni

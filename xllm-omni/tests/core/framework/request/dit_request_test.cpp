@@ -17,7 +17,7 @@ limitations under the License.
 
 #include <gtest/gtest.h>
 
-namespace xllm {
+namespace xllm_omni {
 namespace {
 
 DiTRequest create_request(DiTRequestKind request_kind,
@@ -57,4 +57,4 @@ TEST(DiTRequestTest, GeneratesVideoOutputByRequestKind) {
 }
 
 }  // namespace
-}  // namespace xllm
+}  // namespace xllm_omni

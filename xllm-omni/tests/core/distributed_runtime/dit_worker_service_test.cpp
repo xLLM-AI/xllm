@@ -25,7 +25,7 @@ limitations under the License.
 #include "core/transport/shared_memory_transport.h"
 #include "core/util/net.h"
 
-namespace xllm {
+namespace xllm_omni {
 namespace {
 
 class Completion final : public google::protobuf::Closure {
@@ -35,14 +35,14 @@ class Completion final : public google::protobuf::Closure {
 };
 
 TEST(DiTWorkerServiceTest, RejectsInvalidRequestsBeforeModelExecution) {
-  runtime::Options options;
+  xllm::runtime::Options options;
   options.backend("dit").enable_shm(false).master_node_addr(
-      "127.0.0.1:" + std::to_string(net::get_local_free_port()));
+      "127.0.0.1:" + std::to_string(xllm::net::get_local_free_port()));
   DiTWorkerService service(options, torch::Device("npu:0"), {});
-  proto::DITForwardRequest request;
+  xllm::proto::DITForwardRequest request;
   auto expect_rejected = [&](const std::string& error) {
     brpc::Controller controller;
-    proto::DITForwardResponse response;
+    xllm::proto::DITForwardResponse response;
     Completion done;
     auto completed = done.completed.get_future();
     service.ExecuteDITModel(&controller, &request, &response, &done);
@@ -53,17 +53,17 @@ TEST(DiTWorkerServiceTest, RejectsInvalidRequestsBeforeModelExecution) {
   };
 
   expect_rejected("Worker is not initialized");
-  const ParallelArgs startup(/*rank=*/0, /*world_size=*/1, nullptr);
-  service.initialize(startup, WorkerType::EXTERNAL, nullptr, nullptr);
+  const xllm::ParallelArgs startup(/*rank=*/0, /*world_size=*/1, nullptr);
+  service.initialize(startup, xllm::WorkerType::EXTERNAL, nullptr, nullptr);
   expect_rejected("requires a packed input");
   request.mutable_packed_input()->set_payload("truncated");
   expect_rejected("Invalid DIT input");
   for (bool multimodal : {false, true}) {
-    ForwardInput token_input(multimodal);
+    xllm::ForwardInput token_input(multimodal);
     ASSERT_TRUE(token_input.to_packed_proto(request.mutable_packed_input()));
     expect_rejected("Invalid DIT input");
   }
 }
 
 }  // namespace
-}  // namespace xllm
+}  // namespace xllm_omni

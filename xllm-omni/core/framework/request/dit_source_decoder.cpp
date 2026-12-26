@@ -22,17 +22,16 @@ limitations under the License.
 #include <utility>
 
 #include "butil/base64.h"
-#include "core/util/threadpool.h"
 
-namespace xllm {
+namespace xllm_omni {
 
-DiTSourceDecoder::DiTSourceDecoder(const BinaryPayload& request_payload)
+DiTSourceDecoder::DiTSourceDecoder(const xllm::BinaryPayload& request_payload)
     : request_payload_(request_payload) {}
 
-ThreadPool& DiTSourceDecoder::thread_pool() {
-  static ThreadPool thread_pool(/*num_threads=*/8,
-                                /*cpu_binding=*/false,
-                                /*pool_name=*/"DiT.media_decode");
+xllm::ThreadPool& DiTSourceDecoder::thread_pool() {
+  static xllm::ThreadPool thread_pool(/*num_threads=*/8,
+                                      /*cpu_binding=*/false,
+                                      /*pool_name=*/"DiT.media_decode");
   return thread_pool;
 }
 
@@ -52,8 +51,8 @@ constexpr std::array<CanonicalMediaName, 3> kCanonicalMediaNames{{
 
 }  // namespace
 
-bool DiTSourceDecoder::add_source(const proto::MediaSource& source,
-                                  Status& status) {
+bool DiTSourceDecoder::add_source(const xllm::proto::MediaSource& source,
+                                  xllm::Status& status) {
   Input input;
   input.modality = source.modality().empty() ? "image" : source.modality();
   const auto* canonical =
@@ -63,8 +62,8 @@ bool DiTSourceDecoder::add_source(const proto::MediaSource& source,
                      return entry.modality == input.modality;
                    });
   if (canonical == kCanonicalMediaNames.end()) {
-    status = Status(StatusCode::INVALID_ARGUMENT,
-                    "modality must be image, video, or audio");
+    status = xllm::Status(xllm::StatusCode::INVALID_ARGUMENT,
+                          "modality must be image, video, or audio");
     return false;
   }
   if (source.name().empty()) {
@@ -78,8 +77,8 @@ bool DiTSourceDecoder::add_source(const proto::MediaSource& source,
                                      });
     if (named != kCanonicalMediaNames.end() &&
         input.modality != named->modality) {
-      status = Status(StatusCode::INVALID_ARGUMENT,
-                      "media source name and modality do not match");
+      status = xllm::Status(xllm::StatusCode::INVALID_ARGUMENT,
+                            "media source name and modality do not match");
       return false;
     }
   }
@@ -90,14 +89,16 @@ bool DiTSourceDecoder::add_source(const proto::MediaSource& source,
     const uint64_t length = source.binary().length();
     const uint64_t payload_size = request_payload_.size();
     if (offset > payload_size || length > payload_size - offset) {
-      status = Status(StatusCode::INVALID_ARGUMENT, "invalid media source");
+      status = xllm::Status(xllm::StatusCode::INVALID_ARGUMENT,
+                            "invalid media source");
       return false;
     }
     input.encoding = Encoding::BINARY;
     input.binary_offset = static_cast<size_t>(offset);
     input.binary_length = static_cast<size_t>(length);
   } else {
-    status = Status(StatusCode::INVALID_ARGUMENT, "invalid media source");
+    status = xllm::Status(xllm::StatusCode::INVALID_ARGUMENT,
+                          "invalid media source");
     return false;
   }
   inputs_.emplace_back(std::move(input));
@@ -105,10 +106,10 @@ bool DiTSourceDecoder::add_source(const proto::MediaSource& source,
 }
 
 bool DiTSourceDecoder::add_sources(
-    const google::protobuf::RepeatedPtrField<proto::MediaSource>& sources,
-    Status& status) {
+    const google::protobuf::RepeatedPtrField<xllm::proto::MediaSource>& sources,
+    xllm::Status& status) {
   inputs_.reserve(inputs_.size() + sources.size());
-  for (const proto::MediaSource& source : sources) {
+  for (const xllm::proto::MediaSource& source : sources) {
     if (!add_source(source, status)) {
       return false;
     }
@@ -129,7 +130,7 @@ void DiTSourceDecoder::add_sources(
 
 bool DiTSourceDecoder::decode(const DecodeFn& decode_fn,
                               std::vector<MediaNamedTensor>& outputs,
-                              Status& status) const {
+                              xllm::Status& status) const {
   if (inputs_.empty()) {
     return true;
   }
@@ -158,7 +159,7 @@ bool DiTSourceDecoder::decode(const DecodeFn& decode_fn,
   if (inputs_.size() == 1) {
     decode_one(/*index=*/0);
   } else {
-    TaskGroup tasks(static_cast<int32_t>(inputs_.size()));
+    xllm::TaskGroup tasks(static_cast<int32_t>(inputs_.size()));
     for (size_t index = 0; index < inputs_.size(); ++index) {
       thread_pool().schedule(
           tasks.wrap([&decode_one, index]() { decode_one(index); }));
@@ -168,8 +169,8 @@ bool DiTSourceDecoder::decode(const DecodeFn& decode_fn,
 
   for (size_t index = 0; index < inputs_.size(); ++index) {
     if (!is_decoded[index]) {
-      status = Status(
-          StatusCode::INVALID_ARGUMENT,
+      status = xllm::Status(
+          xllm::StatusCode::INVALID_ARGUMENT,
           "failed to decode media source at index " + std::to_string(index));
       return false;
     }
@@ -187,4 +188,4 @@ bool DiTSourceDecoder::decode(const DecodeFn& decode_fn,
   return true;
 }
 
-}  // namespace xllm
+}  // namespace xllm_omni

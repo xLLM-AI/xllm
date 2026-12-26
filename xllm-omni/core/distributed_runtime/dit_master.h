@@ -23,30 +23,29 @@ limitations under the License.
 #include <string>
 #include <vector>
 
+#include "api_service/call.h"
 #include "core/distributed_runtime/master.h"
 #include "xllm-omni/core/distributed_runtime/dit_engine.h"
 #include "xllm-omni/core/framework/model/dit_model_policy.h"
 #include "xllm-omni/core/framework/request/dit_request_params.h"
 #include "xllm-omni/core/scheduler/dit_scheduler.h"
 
-namespace xllm {
+namespace xllm_omni {
 
-class Call;
-
-class DiTMaster final : public Master {
+class DiTMaster final : public xllm::Master {
  public:
-  explicit DiTMaster(const Options& options);
+  explicit DiTMaster(const xllm::Options& options);
   ~DiTMaster() override;
   void remove_cancelled_requests() { scheduler_->remove_cancelled_requests(); }
   const VideoRequestPolicy& video_request_policy() const {
     return request_policy_.video_request_policy.value();
   }
 
-  const ModelArgs* model_args() const override { return nullptr; }
+  const xllm::ModelArgs* model_args() const override { return nullptr; }
 
   // handle a request, the engine will execute the request asynchronously
   void handle_request(DiTRequestParams params,
-                      std::optional<Call*> call,
+                      std::optional<xllm::Call*> call,
                       DiTOutputCallback callback);
 
   // batch generation
@@ -58,7 +57,7 @@ class DiTMaster final : public Master {
 
  private:
   void schedule_requests(std::vector<DiTRequestParams> params,
-                         std::optional<Call*> call,
+                         std::optional<xllm::Call*> call,
                          BatchDiTOutputCallback callback);
   DiTRequestPolicy request_policy_;
   std::unique_ptr<DiTEngine> dit_engine_;
@@ -66,7 +65,7 @@ class DiTMaster final : public Master {
   std::unique_ptr<DiTScheduler> scheduler_;
 
   // thread pool for handling requests
-  std::unique_ptr<ThreadPool> threadpool_;
+  std::unique_ptr<xllm::ThreadPool> threadpool_;
 
   // thread for moving forward the scheduler
   std::thread loop_thread_;
@@ -78,4 +77,4 @@ class DiTMaster final : public Master {
   std::atomic_bool running_{false};
 };
 
-}  // namespace xllm
+}  // namespace xllm_omni

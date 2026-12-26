@@ -25,7 +25,7 @@ limitations under the License.
 
 #include "core/common/types.h"
 
-namespace xllm {
+namespace xllm_omni {
 
 struct DiTGenerationOutput {
   // the index of the sequence in the request.
@@ -63,7 +63,8 @@ class DiTRequestOutput final {
   double output_ms = 0;
   DiTRequestOutput() = default;
 
-  explicit DiTRequestOutput(Status status, std::string service_request_id = "")
+  explicit DiTRequestOutput(xllm::Status status,
+                            std::string service_request_id = "")
       : status(std::move(status)),
         service_request_id(std::move(service_request_id)) {}
 
@@ -76,7 +77,7 @@ class DiTRequestOutput final {
   std::string service_request_id;
 
   // the status of the request.
-  std::optional<Status> status;
+  std::optional<xllm::Status> status;
 
   // the output for each sequence in the request.
   std::vector<DiTGenerationOutput> outputs;
@@ -96,4 +97,4 @@ using DiTOutputCallback = std::function<bool(DiTRequestOutput output)>;
 using BatchDiTOutputCallback =
     std::function<bool(size_t index, DiTRequestOutput output)>;
 
-}  // namespace xllm
+}  // namespace xllm_omni

@@ -21,7 +21,7 @@ limitations under the License.
 #include "xllm-omni/core/distributed_runtime/dit_worker_model_codec.h"
 #include "xllm-omni/core/runtime/dit_forward_params.h"
 
-namespace xllm {
+namespace xllm_omni {
 namespace {
 DiTForwardOutput original_dit_output() {
   DiTForwardOutput output;
@@ -47,10 +47,10 @@ TEST(DiTProtocolTest, CancellationOnlyReachesTheActiveForward) {
     return false;
   });
   auto cancelled = [&](uint64_t id, int32_t value) {
-    proto::DiTCheckpoint request;
+    xllm::proto::DiTCheckpoint request;
     request.set_control_id(id);
     request.set_progress(value);
-    proto::DiTDecision response;
+    xllm::proto::DiTDecision response;
     service.Checkpoint(nullptr, &request, &response, nullptr);
     return response.cancelled();
   };
@@ -69,7 +69,7 @@ TEST(DiTProtocolTest, GenerationParamsEncodeReuseClearsUnsetOptionals) {
   DiTGenerationParams source;
   source.seed = 42;
   source.seed_is_set = true;
-  proto::DiTGenerationParams encoded;
+  xllm::proto::DiTGenerationParams encoded;
   ASSERT_TRUE(source.to_proto(&encoded));
   ASSERT_TRUE(encoded.has_seed());
 
@@ -80,7 +80,7 @@ TEST(DiTProtocolTest, GenerationParamsEncodeReuseClearsUnsetOptionals) {
 }
 
 TEST(DiTProtocolTest, GenerationParamsDecodeReuseRestoresOptionalDefaults) {
-  proto::DiTGenerationParams source;
+  xllm::proto::DiTGenerationParams source;
   source.set_seed(42);
   source.set_seed_is_set(true);
   source.set_audio_sampling_rate(1234);
@@ -98,7 +98,7 @@ TEST(DiTProtocolTest, GenerationParamsDecodeReuseRestoresOptionalDefaults) {
 }
 
 TEST(DiTProtocolTest, GenerationParamsAcceptLegacyAndExplicitZeroSeed) {
-  proto::DiTGenerationParams legacy;
+  xllm::proto::DiTGenerationParams legacy;
   legacy.set_seed(42);
   ASSERT_FALSE(legacy.seed_is_set());
   DiTGenerationParams decoded;
@@ -109,7 +109,7 @@ TEST(DiTProtocolTest, GenerationParamsAcceptLegacyAndExplicitZeroSeed) {
   DiTGenerationParams explicit_zero;
   explicit_zero.seed_is_set = true;
   explicit_zero.seed = 0;
-  proto::DiTGenerationParams encoded;
+  xllm::proto::DiTGenerationParams encoded;
   ASSERT_TRUE(explicit_zero.to_proto(&encoded));
   ASSERT_TRUE(encoded.has_seed());
   EXPECT_EQ(encoded.seed(), 0);
@@ -130,7 +130,7 @@ TEST(DiTProtocolTest, CacheDiTResolvedParametersSurviveProtoRoundTrip) {
   source.cache_dit_params.enable_taylorseer = false;
   source.cache_dit_params.taylorseer_order = 2;
   source.cache_dit_params.static_step_mask = "1010";
-  proto::DiTGenerationParams encoded;
+  xllm::proto::DiTGenerationParams encoded;
   ASSERT_TRUE(source.to_proto(&encoded));
   DiTGenerationParams decoded;
   ASSERT_TRUE(decoded.from_proto(encoded));
@@ -138,7 +138,7 @@ TEST(DiTProtocolTest, CacheDiTResolvedParametersSurviveProtoRoundTrip) {
   DiTForwardInput input;
   input.model_params.batch_size = 1;
   input.model_params.generation_params = source;
-  proto::PackedForwardInput packed;
+  xllm::proto::PackedForwardInput packed;
   ASSERT_TRUE(input.to_packed_proto(&packed));
   DiTForwardInput lazy;
   ASSERT_TRUE(lazy.from_packed_proto(packed));
@@ -155,7 +155,7 @@ TEST(DiTProtocolTest, TensorAndAudioResultsReplacePreviousPayloads) {
   DiTForwardOutput source;
   source.tensors = {torch::tensor({5.0f, 6.0f})};
   source.audio_tensors = {torch::tensor({{0.25f, 0.5f}, {0.75f, 1.0f}})};
-  proto::DITForwardResponse encoded;
+  xllm::proto::DITForwardResponse encoded;
   ASSERT_TRUE(encode_dit_output(source, &encoded));
   DiTForwardOutput decoded = original_dit_output();
   ASSERT_TRUE(decode_dit_output(encoded, decoded));
@@ -178,7 +178,7 @@ TEST(DiTProtocolTest, TensorAndAudioResultsReplacePreviousPayloads) {
 }
 
 TEST(DiTProtocolTest, InvalidTensorEncodePreservesDestination) {
-  proto::DITForwardResponse destination;
+  xllm::proto::DITForwardResponse destination;
   destination.mutable_dit_forward_output()
       ->mutable_audio_tensors()
       ->add_tensors();
@@ -195,7 +195,7 @@ TEST(DiTProtocolTest, InvalidTensorEncodePreservesDestination) {
 }
 
 TEST(DiTProtocolTest, InvalidTensorDecodePreservesDestination) {
-  proto::DITForwardResponse source;
+  xllm::proto::DITForwardResponse source;
   source.mutable_dit_forward_output()->mutable_tensors()->add_tensors();
   DiTForwardOutput destination = original_dit_output();
   EXPECT_FALSE(decode_dit_output(source, destination));
@@ -206,7 +206,7 @@ TEST(DiTProtocolTest, InvalidAudioTensorEncodePreservesDestination) {
   DiTForwardOutput source;
   source.tensors = {torch::tensor({5.0f, 6.0f})};
   source.audio_tensors = {torch::tensor({0.25f, 0.5f})};
-  proto::DITForwardResponse destination;
+  xllm::proto::DITForwardResponse destination;
   ASSERT_TRUE(encode_dit_output(source, &destination));
   const std::string original = destination.SerializeAsString();
 
@@ -223,7 +223,7 @@ TEST(DiTProtocolTest, InvalidAudioTensorDecodePreservesDestination) {
   DiTForwardOutput source;
   source.tensors = {torch::tensor({5.0f, 6.0f})};
   source.audio_tensors = {torch::tensor({0.25f, 0.5f})};
-  proto::DITForwardResponse encoded;
+  xllm::proto::DITForwardResponse encoded;
   ASSERT_TRUE(encode_dit_output(source, &encoded));
   encoded.mutable_dit_forward_output()->mutable_audio_tensors()->add_tensors();
 
@@ -237,4 +237,4 @@ TEST(DiTProtocolTest, InvalidAudioTensorDecodePreservesDestination) {
 }
 
 }  // namespace
-}  // namespace xllm
+}  // namespace xllm_omni

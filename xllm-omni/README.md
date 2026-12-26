@@ -69,9 +69,15 @@ setuptools to package the Python modules.
 | [tests](tests) | Native and Python backend tests |
 
 Each directory maintains its own `CMakeLists.txt`. Parent directories use
-`add_subdirectory()` to include their children. C++ directories add sources
-to `xllm_omni_objects`, so the backend and its tests share compiled objects.
+`add_subdirectory()` to include their children. C++ directories use
+`target_sources()` to contribute to the `xllm_omni_objects` object library.
+The backend and tests share the compiled objects. Linking the objects directly
+also keeps the entry point that the server looks up by name at runtime.
 Python packages list their modules alongside the source files.
+
+Backend C++ types and functions live in `xllm_omni`. References to host
+interfaces and messages use `xllm::` and `xllm::proto::`. The C entry points
+`xllm_native_library_build_info` and `xllm_server_backend` keep their exported names.
 
 The host owns the public protobuf contracts, device primitives, generic packed
 buffer utilities and worker connections. The backend imports host symbols at

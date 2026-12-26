@@ -36,14 +36,14 @@ limitations under the License.
 #include "core/util/closure_guard.h"
 #include "xllm-omni/core/distributed_runtime/dit_master.h"
 
-namespace xllm {
+namespace xllm_omni {
 namespace {
 
 size_t get_json_content_length(const brpc::Controller* ctrl) {
   const std::string* content_len =
-      ctrl->http_request().GetHeader(kInferContentLength);
+      ctrl->http_request().GetHeader(xllm::kInferContentLength);
   if (content_len == nullptr) {
-    content_len = ctrl->http_request().GetHeader(kContentLength);
+    content_len = ctrl->http_request().GetHeader(xllm::kContentLength);
   }
   if (content_len != nullptr) {
     size_t length = 0;
@@ -64,8 +64,8 @@ template <typename CallT, typename Service>
 void media_generation_http_impl(std::unique_ptr<Service>& service,
                                 xllm::ClosureGuard& guard,
                                 brpc::Controller* ctrl,
-                                const proto::HttpRequest* request,
-                                proto::HttpResponse* response) {
+                                const xllm::proto::HttpRequest* request,
+                                xllm::proto::HttpResponse* response) {
   const size_t json_content_length = get_json_content_length(ctrl);
   if (json_content_length == static_cast<size_t>(-1L)) {
     ctrl->SetFailed("JSON content length header is missing or invalid.");
@@ -93,7 +93,7 @@ void media_generation_http_impl(std::unique_ptr<Service>& service,
   std::string error;
   bool parsed = false;
   if constexpr (std::is_same_v<typename CallT::ReqType,
-                               proto::VideoGenerationRequest>) {
+                               xllm::proto::VideoGenerationRequest>) {
     // ProtoJSON honors explicit field names and rejects misspelled cache
     // options.
     std::string body;
@@ -116,7 +116,7 @@ void media_generation_http_impl(std::unique_ptr<Service>& service,
       google::protobuf::Arena::CreateMessage<typename CallT::ResType>(arena);
   std::unique_ptr<typename CallT::ResType> response_owner(
       arena == nullptr ? resp_pb : nullptr);
-  std::shared_ptr<Call> call =
+  std::shared_ptr<xllm::Call> call =
       std::make_shared<CallT>(ctrl,
                               guard.release(),
                               req_pb,
@@ -135,8 +135,11 @@ DiTAPIService::DiTAPIService(
     const std::vector<std::string>& model_names,
     const std::vector<std::string>& model_repository_names,
     const std::vector<std::string>& model_versions)
-    : APIService(master, model_names, model_repository_names, model_versions) {
-  if (DistributedConfig::get_instance().node_rank() == 0) {
+    : xllm::APIService(master,
+                       model_names,
+                       model_repository_names,
+                       model_versions) {
+  if (xllm::DistributedConfig::get_instance().node_rank() == 0) {
     image_generation_service_impl_ =
         std::make_unique<ImageGenerationServiceImpl>(master, model_names);
     video_generation_service_impl_ =
@@ -153,10 +156,11 @@ std::string DiTAPIService::additional_routes() const {
 
 void DiTAPIService::ImageGeneration(
     ::google::protobuf::RpcController* controller,
-    const proto::ImageGenerationRequest* request,
-    proto::ImageGenerationResponse* response,
+    const xllm::proto::ImageGenerationRequest* request,
+    xllm::proto::ImageGenerationResponse* response,
     ::google::protobuf::Closure* done) {
-  process_typed_brpc_request<ImageGenerationCall, ImageGenerationServiceImpl>(
+  xllm::process_typed_brpc_request<ImageGenerationCall,
+                                   ImageGenerationServiceImpl>(
       image_generation_service_impl_,
       controller,
       request,
@@ -167,14 +171,14 @@ void DiTAPIService::ImageGeneration(
 
 void DiTAPIService::ImageGenerationHttp(
     ::google::protobuf::RpcController* controller,
-    const proto::HttpRequest* request,
-    proto::HttpResponse* response,
+    const xllm::proto::HttpRequest* request,
+    xllm::proto::HttpResponse* response,
     ::google::protobuf::Closure* done) {
   xllm::ClosureGuard done_guard(
       done,
-      [](void* /*unused*/) { request_in_metric(nullptr); },
+      [](void* /*unused*/) { xllm::request_in_metric(nullptr); },
       [controller](void* /*unused*/) {
-        request_out_metric(static_cast<void*>(controller));
+        xllm::request_out_metric(static_cast<void*>(controller));
       });
   if (!request || !response || !controller) {
     LOG(ERROR) << "brpc request | response | controller is null";
@@ -182,7 +186,7 @@ void DiTAPIService::ImageGenerationHttp(
   }
 
   auto* ctrl = static_cast<brpc::Controller*>(controller);
-  api_service::ensure_http_x_request_id(ctrl);
+  xllm::api_service::ensure_http_x_request_id(ctrl);
   if (!image_generation_service_impl_) {
     ctrl->SetFailed("ImageGeneration service is not available on this server");
     return;
@@ -199,10 +203,11 @@ void DiTAPIService::prepare_for_shutdown() {
 
 void DiTAPIService::VideoGeneration(
     ::google::protobuf::RpcController* controller,
-    const proto::VideoGenerationRequest* request,
-    proto::VideoGenerationResponse* response,
+    const xllm::proto::VideoGenerationRequest* request,
+    xllm::proto::VideoGenerationResponse* response,
     ::google::protobuf::Closure* done) {
-  process_typed_brpc_request<VideoGenerationCall, VideoGenerationServiceImpl>(
+  xllm::process_typed_brpc_request<VideoGenerationCall,
+                                   VideoGenerationServiceImpl>(
       video_generation_service_impl_,
       controller,
       request,
@@ -213,12 +218,12 @@ void DiTAPIService::VideoGeneration(
 
 void DiTAPIService::AsyncVideoGenerationHttp(
     ::google::protobuf::RpcController* controller,
-    const proto::HttpRequest*,
-    proto::HttpResponse*,
+    const xllm::proto::HttpRequest*,
+    xllm::proto::HttpResponse*,
     ::google::protobuf::Closure* done) {
   auto* ctrl = static_cast<brpc::Controller*>(controller);
-  api_service::ensure_http_x_request_id(ctrl);
-  request_in_metric(nullptr);
+  xllm::api_service::ensure_http_x_request_id(ctrl);
+  xllm::request_in_metric(nullptr);
   // POST parsing can finish after this handler returns.
   brpc::ClosureGuard guard(brpc::NewCallback(
       +[](brpc::Controller* ctrl, google::protobuf::Closure* done) {
@@ -229,7 +234,7 @@ void DiTAPIService::AsyncVideoGenerationHttp(
             COUNTER_INC(server_request_total_limit);
           }
         } else {
-          request_out_metric(ctrl);
+          xllm::request_out_metric(ctrl);
         }
         done->Run();
       },
@@ -244,14 +249,14 @@ void DiTAPIService::AsyncVideoGenerationHttp(
 
 void DiTAPIService::VideoGenerationHttp(
     ::google::protobuf::RpcController* controller,
-    const proto::HttpRequest* request,
-    proto::HttpResponse* response,
+    const xllm::proto::HttpRequest* request,
+    xllm::proto::HttpResponse* response,
     ::google::protobuf::Closure* done) {
   xllm::ClosureGuard done_guard(
       done,
-      [](void* /*unused*/) { request_in_metric(nullptr); },
+      [](void* /*unused*/) { xllm::request_in_metric(nullptr); },
       [controller](void* /*unused*/) {
-        request_out_metric(static_cast<void*>(controller));
+        xllm::request_out_metric(static_cast<void*>(controller));
       });
   if (!request || !response || !controller) {
     LOG(ERROR) << "brpc request | response | controller is null";
@@ -259,7 +264,7 @@ void DiTAPIService::VideoGenerationHttp(
   }
 
   auto* ctrl = static_cast<brpc::Controller*>(controller);
-  api_service::ensure_http_x_request_id(ctrl);
+  xllm::api_service::ensure_http_x_request_id(ctrl);
   if (!video_generation_service_impl_) {
     ctrl->SetFailed("VideoGeneration service is not available on this server");
     return;
@@ -268,4 +273,4 @@ void DiTAPIService::VideoGenerationHttp(
       video_generation_service_impl_, done_guard, ctrl, request, response);
 }
 
-}  // namespace xllm
+}  // namespace xllm_omni

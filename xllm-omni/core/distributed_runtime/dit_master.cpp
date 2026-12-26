@@ -23,7 +23,6 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
-#include "api_service/call.h"
 #include "core/common/metrics.h"
 #include "core/framework/config/parallel_config_validation.h"
 #include "core/framework/config/service_config.h"
@@ -34,12 +33,13 @@ limitations under the License.
 #include "xllm-omni/core/framework/config/dit_config.h"
 #include "xllm-omni/core/framework/request/dit_request.h"
 
-namespace xllm {
+namespace xllm_omni {
 
-DiTMaster::DiTMaster(const Options& options) : Master(options) {
+DiTMaster::DiTMaster(const xllm::Options& options) : xllm::Master(options) {
   options_.validate(/*model_type=*/"");
-  const std::optional<std::string> cp_error = validate_context_parallel_config(
-      options_, /*engine_type=*/EngineType::DIT, /*model_type=*/"");
+  const std::optional<std::string> cp_error =
+      xllm::validate_context_parallel_config(
+          options_, /*engine_type=*/xllm::EngineType::DIT, /*model_type=*/"");
   CHECK(!cp_error.has_value()) << cp_error.value();
   CHECK(!options_.enable_disagg_pd())
       << "Disaggregated PD is not supported by the DiT engine.";
@@ -55,7 +55,7 @@ DiTMaster::DiTMaster(const Options& options) : Master(options) {
         config.dit_video_encoder_device().empty())
       << "The loaded pipeline does not support raw video prompts";
 
-  runtime::Options engine_options;
+  xllm::runtime::Options engine_options;
   engine_options.model_path(options_.model_path())
       .model_id(options_.model_id())
       .random_seed(options_.random_seed())
@@ -87,14 +87,14 @@ DiTMaster::DiTMaster(const Options& options) : Master(options) {
   DiTScheduler::Options scheduler_options;
   scheduler_options.max_request_per_batch(config.max_requests_per_batch())
       .num_response_handling_threads(
-          ServiceConfig::get_instance().num_response_handling_threads())
+          xllm::ServiceConfig::get_instance().num_response_handling_threads())
       .disable_log_stats(options.disable_log_stats());
 
   scheduler_ =
       std::make_unique<DiTScheduler>(dit_engine_.get(), scheduler_options);
   LOG(INFO) << "created dit scheduler in DiTMaster.";
 
-  threadpool_ = std::make_unique<ThreadPool>(
+  threadpool_ = std::make_unique<xllm::ThreadPool>(
       /*num_threads=*/options.num_request_handling_threads(),
       /*cpu_binding=*/false,
       /*pool_name=*/"DiTMaster.request");
@@ -111,7 +111,7 @@ DiTMaster::~DiTMaster() {
 }
 
 void DiTMaster::handle_request(DiTRequestParams params,
-                               std::optional<Call*> call,
+                               std::optional<xllm::Call*> call,
                                DiTOutputCallback callback) {
   std::vector<DiTRequestParams> requests;
   requests.emplace_back(std::move(params));
@@ -124,7 +124,7 @@ void DiTMaster::handle_request(DiTRequestParams params,
 }
 
 void DiTMaster::schedule_requests(std::vector<DiTRequestParams> inputs,
-                                  std::optional<Call*> call,
+                                  std::optional<xllm::Call*> call,
                                   BatchDiTOutputCallback on_output) {
   scheduler_->incr_pending_requests(inputs.size());
   threadpool_->schedule([this,
@@ -151,12 +151,13 @@ void DiTMaster::schedule_requests(std::vector<DiTRequestParams> inputs,
       xllm::ScopeGuard rate_limit_guard(
           [this] { get_rate_limiter()->decrease_one_request(); });
 
-      if (Status status = params.validate(); !status.ok()) {
+      if (xllm::Status status = params.validate(); !status.ok()) {
         callback(DiTRequestOutput(std::move(status)));
         continue;
       }
       if (const char* error = request_policy_.validate(params)) {
-        callback(DiTRequestOutput(Status{StatusCode::INVALID_ARGUMENT, error}));
+        callback(DiTRequestOutput(
+            xllm::Status{xllm::StatusCode::INVALID_ARGUMENT, error}));
         continue;
       }
       DiTRequestState dit_state(std::move(params.input_params),
@@ -178,8 +179,8 @@ void DiTMaster::schedule_requests(std::vector<DiTRequestParams> inputs,
     if (!requests.empty() && !scheduler_->add_requests(requests)) {
       for (auto& request : requests) {
         request->state().output_func()(DiTRequestOutput(
-            Status{StatusCode::RESOURCE_EXHAUSTED,
-                   "No available resources to schedule request"}));
+            xllm::Status{xllm::StatusCode::RESOURCE_EXHAUSTED,
+                         "No available resources to schedule request"}));
       }
     }
   });
@@ -192,7 +193,7 @@ void DiTMaster::handle_batch_request(std::vector<DiTRequestParams> params_vec,
 
 void DiTMaster::run() {
   if (!is_leader()) {
-    Master::run();
+    xllm::Master::run();
     return;
   }
 
@@ -213,4 +214,4 @@ void DiTMaster::run() {
   });
 }
 
-}  // namespace xllm
+}  // namespace xllm_omni

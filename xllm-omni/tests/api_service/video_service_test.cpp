@@ -26,7 +26,7 @@ limitations under the License.
 #include "xllm-omni/api_service/video_jobs_service.h"
 #include "xllm-omni/core/framework/request/dit_request.h"
 
-namespace xllm {
+namespace xllm_omni {
 namespace {
 
 class NoopClosure final : public google::protobuf::Closure {
@@ -35,17 +35,19 @@ class NoopClosure final : public google::protobuf::Closure {
 };
 
 using CompletionCallForTest =
-    NonStreamCall<proto::CompletionRequest, proto::CompletionResponse>;
+    xllm::NonStreamCall<xllm::proto::CompletionRequest,
+                        xllm::proto::CompletionResponse>;
 
 TEST(RequestIdTest, VideoAdmissionPreservesIdAndTransfersOneSlot) {
-  RateLimiter limiter(/*max_concurrent_requests=*/3);
+  xllm::RateLimiter limiter(/*max_concurrent_requests=*/3);
   ASSERT_TRUE(limiter.acquire(/*num_requests=*/2).ok());
   brpc::Controller controller;
   controller.http_request().SetHeader("x-request-id", "legacy");
-  proto::VideoGenerationRequest request;
-  proto::VideoGenerationResponse response;
+  xllm::proto::VideoGenerationRequest request;
+  xllm::proto::VideoGenerationResponse response;
   NoopClosure done;
-  NonStreamCall<proto::VideoGenerationRequest, proto::VideoGenerationResponse>
+  xllm::NonStreamCall<xllm::proto::VideoGenerationRequest,
+                      xllm::proto::VideoGenerationResponse>
       call(&controller,
            &done,
            &request,
@@ -123,4 +125,4 @@ TEST(VideoHttpResponseTest, DefersCompletionAndPreservesBinaryPayload) {
 }
 
 }  // namespace
-}  // namespace xllm
+}  // namespace xllm_omni

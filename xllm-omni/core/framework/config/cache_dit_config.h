@@ -18,16 +18,14 @@ limitations under the License.
 #include <cstdint>
 #include <string>
 
-namespace xllm {
-namespace proto {
-class CacheDiTParams;
-}
+#include "cache_dit.pb.h"
 
+namespace xllm_omni {
 // Resolved values, shared by service configuration and worker requests.
 class CacheDiTConfig final {
  public:
-  void merge_from_proto(const proto::CacheDiTParams& overrides);
-  void to_proto(proto::CacheDiTParams* output) const;
+  void merge_from_proto(const xllm::proto::CacheDiTParams& overrides);
+  void to_proto(xllm::proto::CacheDiTParams* output) const;
   std::string validation_error() const;
   bool operator==(const CacheDiTConfig& other) const;
 
@@ -41,4 +39,4 @@ class CacheDiTConfig final {
   std::string static_step_mask;
 };
 
-}  // namespace xllm
+}  // namespace xllm_omni

@@ -30,9 +30,9 @@ limitations under the License.
 #include "xllm-omni/core/framework/request/dit_request_state.h"
 #include "xllm-omni/core/runtime/dit_forward_params.h"
 
-namespace xllm {
+namespace xllm_omni {
 
-class DiTRequest final : public RequestBase {
+class DiTRequest final : public xllm::RequestBase {
  public:
   DiTRequest(const std::string& request_id,
              const std::string& x_request_id,
@@ -40,7 +40,7 @@ class DiTRequest final : public RequestBase {
              DiTRequestState state,
              const std::string& service_request_id = "",
              const std::string& source_xservice_addr = "",
-             RateLimiter* rate_limiter = nullptr);
+             xllm::RateLimiter* rate_limiter = nullptr);
 
   bool finished() const;
 
@@ -74,4 +74,4 @@ class DiTRequest final : public RequestBase {
   std::atomic<bool> cancelled_{false};
 };
 
-}  // namespace xllm
+}  // namespace xllm_omni

@@ -24,7 +24,7 @@ limitations under the License.
 #include "xllm-omni/core/distributed_runtime/dit_worker_model_codec.h"
 #include "xllm-omni/core/transport/dit_shared_memory_transport.h"
 
-namespace xllm {
+namespace xllm_omni {
 namespace {
 class ExecuteDiTClosure final : public google::protobuf::Closure {
  public:
@@ -46,13 +46,13 @@ class ExecuteDiTClosure final : public google::protobuf::Closure {
     promise.setValue(std::move(output));
   }
   brpc::Controller controller;
-  proto::DITForwardResponse response;
+  xllm::proto::DITForwardResponse response;
   folly::Promise<std::optional<DiTForwardOutput>> promise;
 };
 }  // namespace
 
-DiTWorkerTransport::DiTWorkerTransport(WorkerTransport& transport,
-                                       const runtime::Options& options)
+DiTWorkerTransport::DiTWorkerTransport(xllm::WorkerTransport& transport,
+                                       const xllm::runtime::Options& options)
     : stub_(&transport.rpc_channel().connection()),
       input_(transport.input_shared_memory()),
       output_(transport.output_shared_memory()),
@@ -92,7 +92,7 @@ void DiTWorkerTransport::execute(
     }
     use_shared_memory_ = false;
   }
-  proto::DITForwardRequest request;
+  xllm::proto::DITForwardRequest request;
   if (!input.to_packed_proto(request.mutable_packed_input())) {
     promise.setValue(std::nullopt);
     return;
@@ -100,4 +100,4 @@ void DiTWorkerTransport::execute(
   auto* done = new ExecuteDiTClosure(std::move(promise));
   stub_.ExecuteDITModel(&done->controller, &request, &done->response, done);
 }
-}  // namespace xllm
+}  // namespace xllm_omni

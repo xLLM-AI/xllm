@@ -20,14 +20,15 @@ limitations under the License.
 #include "api_service/non_stream_call.h"
 #include "image_generation.pb.h"
 
-namespace xllm {
+namespace xllm_omni {
 
-using ImageGenerationCall = NonStreamCall<proto::ImageGenerationRequest,
-                                          proto::ImageGenerationResponse>;
+using ImageGenerationCall =
+    xllm::NonStreamCall<xllm::proto::ImageGenerationRequest,
+                        xllm::proto::ImageGenerationResponse>;
 class DiTMaster;
 // a class to handle image generation requests
 class ImageGenerationServiceImpl final
-    : public APIServiceImpl<ImageGenerationCall> {
+    : public xllm::APIServiceImpl<ImageGenerationCall> {
  public:
   ImageGenerationServiceImpl(DiTMaster* master,
                              const std::vector<std::string>& models);
@@ -40,4 +41,4 @@ class ImageGenerationServiceImpl final
   DiTMaster* master_ = nullptr;
 };
 
-}  // namespace xllm
+}  // namespace xllm_omni

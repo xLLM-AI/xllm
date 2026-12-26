@@ -22,7 +22,7 @@ limitations under the License.
 #include "xllm-omni/core/framework/model_loader/dit_model_loader.h"
 #include "xllm-omni/core/framework/parallel_state/dit_parallel_args.h"
 
-namespace xllm {
+namespace xllm_omni {
 
 // A construction-time view. Python consumes component metadata before the
 // loader releases its weight shards. Process groups live with the worker.
@@ -34,4 +34,4 @@ struct DiTModelContext {
   const std::string& model_impl;
 };
 
-}  // namespace xllm
+}  // namespace xllm_omni

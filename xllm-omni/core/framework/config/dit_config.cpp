@@ -156,12 +156,13 @@ DEFINE_int64(dit_sparse_attention_mask_refresh_steps,
              1,
              "Wan2.1 RainFusion recomputes the mask on every call. Must be 1.");
 
-namespace xllm {
+namespace xllm_omni {
 namespace {
 
 constexpr char kVaeDecodeDtype[] = "dit_vae_decode_dtype";
 
-std::optional<std::string> parse_vae_decode_dtype(const JsonReader& json) {
+std::optional<std::string> parse_vae_decode_dtype(
+    const xllm::JsonReader& json) {
   if (const auto* value = json.resolve(kVaeDecodeDtype)) {
     CHECK(value->is_string()) << kVaeDecodeDtype << " must be a JSON string";
     return value->get<std::string>();
@@ -207,7 +208,7 @@ void DiTConfig::from_flags() {
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_sparse_attention_mask_refresh_steps);
 }
 
-void DiTConfig::from_json(const JsonReader& json) {
+void DiTConfig::from_json(const xllm::JsonReader& json) {
   XLLM_CONFIG_ASSIGN_FROM_JSON(sp_size);
   XLLM_CONFIG_ASSIGN_FROM_JSON(cfg_size);
   XLLM_CONFIG_ASSIGN_FROM_JSON(vae_size);
@@ -231,7 +232,7 @@ void DiTConfig::from_json(const JsonReader& json) {
   // Apply JSON only when the canonical command-line flag was not specified.
   // Writing JSON back to gflags would make it look like explicit CLI input.
   const auto dtype = parse_vae_decode_dtype(json);
-  if (dtype && !config::is_flag_specified(kVaeDecodeDtype)) {
+  if (dtype && !xllm::config::is_flag_specified(kVaeDecodeDtype)) {
     dit_vae_decode_dtype(*dtype);
   }
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_minimax_h3_rainfusion_enabled);
@@ -336,7 +337,7 @@ bool DiTConfig::w8a8_dynamic_enabled() const {
 
 void DiTConfig::initialize() {
   from_flags();
-  if (const auto& json_config = config::get_parsed_json_config()) {
+  if (const auto& json_config = xllm::config::get_parsed_json_config()) {
     from_json(*json_config);
   }
   CHECK_GT(dit_video_max_jobs(), 0);
@@ -371,7 +372,7 @@ void DiTConfig::initialize() {
     CHECK(file.is_open()) << "Cannot open Cache-DiT config: "
                           << cache_dit_config();
     const std::string contents((std::istreambuf_iterator<char>(file)), {});
-    proto::CacheDiTParams overrides;
+    xllm::proto::CacheDiTParams overrides;
     const auto status =
         google::protobuf::util::JsonStringToMessage(contents, &overrides);
     CHECK(status.ok()) << "Invalid Cache-DiT config: " << status.ToString();
@@ -385,4 +386,4 @@ void DiTConfig::initialize() {
       << cache_dit_params_.validation_error();
 }
 
-}  // namespace xllm
+}  // namespace xllm_omni

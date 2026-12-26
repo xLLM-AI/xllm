@@ -24,7 +24,7 @@ limitations under the License.
 #include "xllm-omni/core/framework/config/dit_config.h"
 #include "xllm-omni/core/framework/request/dit_request_params.h"
 
-namespace xllm {
+namespace xllm_omni {
 
 namespace {
 
@@ -35,7 +35,7 @@ bool send_result_to_client_brpc(std::shared_ptr<VideoGenerationCall> call,
                                 const std::string& output_type,
                                 const DiTRequestOutput& req_output) {
   auto& response = call->response();
-  auto* proto_output = mm_service_utils::initialize_generation_response(
+  auto* proto_output = xllm::mm_service_utils::initialize_generation_response(
       response, request_id, created_time, model);
   const std::vector<DiTGenerationOutput>& outputs = req_output.outputs;
   proto_output->mutable_results()->Reserve(outputs.size());
@@ -43,23 +43,23 @@ bool send_result_to_client_brpc(std::shared_ptr<VideoGenerationCall> call,
   const bool use_binary_output = output_type == "binary";
   std::string binary_payload;
   if (use_binary_output &&
-      !mm_service_utils::reserve_binary_payload(
+      !xllm::mm_service_utils::reserve_binary_payload(
           outputs,
           [](const DiTGenerationOutput& output) -> std::string_view {
             return output.video;
           },
           binary_payload)) {
-    return call->finish_with_error(StatusCode::UNKNOWN,
+    return call->finish_with_error(xllm::StatusCode::UNKNOWN,
                                    "Binary video payload size overflow");
   }
   for (const auto& output : outputs) {
     auto* proto_result = proto_output->add_results();
 
-    mm_service_utils::fill_media_source(output.video,
-                                        /*name=*/"video",
-                                        use_binary_output,
-                                        *proto_result->mutable_video(),
-                                        binary_payload);
+    xllm::mm_service_utils::fill_media_source(output.video,
+                                              /*name=*/"video",
+                                              use_binary_output,
+                                              *proto_result->mutable_video(),
+                                              binary_payload);
 
     proto_result->set_width(output.width);
     proto_result->set_height(output.height);
@@ -76,7 +76,7 @@ bool send_result_to_client_brpc(std::shared_ptr<VideoGenerationCall> call,
 VideoGenerationServiceImpl::VideoGenerationServiceImpl(
     DiTMaster* master,
     const std::vector<std::string>& models)
-    : APIServiceImpl(models), master_{master} {
+    : xllm::APIServiceImpl<VideoGenerationCall>(models), master_{master} {
   CHECK(master_ != nullptr);
   if (!DiTConfig::get_instance().dit_video_encoder_device().empty()) {
     video_job_service_ =
@@ -105,14 +105,15 @@ void VideoGenerationServiceImpl::process_async_impl(
   const auto& rpc_request = call->request();
   const auto& model = rpc_request.model();
   if (!models_.contains(model)) {
-    call->finish_with_error(StatusCode::UNKNOWN, "Model not supported");
+    call->finish_with_error(xllm::StatusCode::UNKNOWN, "Model not supported");
     return;
   }
 
-  DiTRequestParams request_params(rpc_request,
-                                  call->get_x_request_id(),
-                                  call->get_x_request_time(),
-                                  BinaryPayload(call->take_request_iobuf()));
+  DiTRequestParams request_params(
+      rpc_request,
+      call->get_x_request_id(),
+      call->get_x_request_time(),
+      xllm::BinaryPayload(call->take_request_iobuf()));
 
   std::string saved_request_id = request_params.request_id;
   std::string output_type = request_params.output_type;
@@ -138,4 +139,4 @@ void VideoGenerationServiceImpl::process_async_impl(
   });
 }
 
-}  // namespace xllm
+}  // namespace xllm_omni

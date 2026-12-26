@@ -25,7 +25,7 @@ limitations under the License.
 #include "core/framework/state_dict/state_dict.h"
 #include "core/framework/tokenizer/tokenizer_args.h"
 
-namespace xllm {
+namespace xllm_omni {
 
 bool is_dit_checkpoint(const std::filesystem::path& root);
 std::string get_dit_model_type(const std::filesystem::path& root);
@@ -36,11 +36,11 @@ class DiTFolderLoader final {
                   std::string component_name,
                   std::string model_type);
 
-  std::vector<std::unique_ptr<StateDict>>& get_state_dicts();
+  std::vector<std::unique_ptr<xllm::StateDict>>& get_state_dicts();
   const std::string& model_weights_path() const { return model_weights_path_; }
   const std::string& dtype() const { return dtype_; }
-  const TokenizerArgs& tokenizer_args() const { return tokenizer_args_; }
-  const QuantArgs& quant_args() const { return quant_args_; }
+  const xllm::TokenizerArgs& tokenizer_args() const { return tokenizer_args_; }
+  const xllm::QuantArgs& quant_args() const { return quant_args_; }
 
  private:
   bool load_args(const std::string& model_weights_path);
@@ -54,13 +54,13 @@ class DiTFolderLoader final {
 
   std::string component_name_;
   std::string dtype_;
-  QuantArgs quant_args_;
-  TokenizerArgs tokenizer_args_;
+  xllm::QuantArgs quant_args_;
+  xllm::TokenizerArgs tokenizer_args_;
 
   // sorted model weights files
   std::vector<std::string> model_weights_files_;
   // models weights tensors
-  std::vector<std::unique_ptr<StateDict>> state_dicts_;
+  std::vector<std::unique_ptr<xllm::StateDict>> state_dicts_;
 };
 
 class DiTModelLoader final {
@@ -73,7 +73,7 @@ class DiTModelLoader final {
   bool has_component(const std::string& component) const {
     return name_to_loader_.contains(component);
   }
-  const QuantArgs& get_quant_args(const std::string& component) const;
+  const xllm::QuantArgs& get_quant_args(const std::string& component) const;
   const std::string& get_model_type() const { return model_type_; }
   std::string get_torch_dtype() const;
 
@@ -82,4 +82,4 @@ class DiTModelLoader final {
   std::unordered_map<std::string, std::unique_ptr<DiTFolderLoader>>
       name_to_loader_;
 };
-}  // namespace xllm
+}  // namespace xllm_omni

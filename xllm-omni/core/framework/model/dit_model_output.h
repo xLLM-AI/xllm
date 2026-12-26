@@ -19,16 +19,14 @@ limitations under the License.
 
 #include <vector>
 
-namespace xllm {
+#include "dit.pb.h"
 
-namespace proto {
-class DiTForwardOutput;
-}  // namespace proto
+namespace xllm_omni {
 
 class DiTForwardOutput final {
  public:
-  bool to_proto(proto::DiTForwardOutput* proto_output) const;
-  bool from_proto(const proto::DiTForwardOutput& proto_output);
+  bool to_proto(xllm::proto::DiTForwardOutput* proto_output) const;
+  bool from_proto(const xllm::proto::DiTForwardOutput& proto_output);
 
   // Generated images or video frames.
   std::vector<torch::Tensor> tensors;
@@ -36,4 +34,4 @@ class DiTForwardOutput final {
   std::vector<torch::Tensor> audio_tensors;
 };
 
-}  // namespace xllm
+}  // namespace xllm_omni
