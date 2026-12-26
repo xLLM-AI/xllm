@@ -27,8 +27,6 @@ limitations under the License.
 
 #include "core/framework/model/causal_lm.h"
 #include "core/framework/model/causal_vlm.h"
-#include "core/framework/model/dit_model.h"
-#include "core/framework/model_context/dit_model_context.h"
 #include "core/framework/model_context/model_context.h"
 #include "core/framework/tokenizer/tokenizer_args.h"
 #include "core/util/json_reader.h"
@@ -44,9 +42,6 @@ using CausalLMFactory =
 
 using CausalVLMFactory =
     std::function<std::unique_ptr<CausalVLM>(const ModelContext& context)>;
-
-using DiTModelFactory =
-    std::function<std::unique_ptr<DiTModel>(const DiTModelContext& context)>;
 
 using MultimodalProcessorFactory =
     std::function<std::unique_ptr<MultimodalProcessorBase>(
@@ -84,7 +79,6 @@ struct ModelMeta {
   std::unordered_map<std::string, CausalLMRegistration> causal_lm_factories;
   SpeechModelFactory speech_model_factory;
   std::unordered_map<std::string, CausalVLMRegistration> causal_vlm_factories;
-  DiTModelFactory dit_model_factory;
   MultimodalProcessorFactory multimodal_processor_factory;
   ModelArgsLoader model_args_loader;
   TokenizerArgsLoader tokenizer_args_loader;
@@ -137,9 +131,6 @@ class ModelRegistry {
                                          CausalVLMFactory factory,
                                          int32_t priority = 0);
 
-  static void register_dit_model_factory(const std::string& name,
-                                         DiTModelFactory factory);
-
   static void register_model_backend(const std::string& name,
                                      const std::string& backend);
 
@@ -174,8 +165,6 @@ class ModelRegistry {
       const std::string& name,
       const std::string& implementation);
 
-  static DiTModelFactory get_dit_model_factory(const std::string& name);
-
   static ModelArgsLoader get_model_args_loader(const std::string& name);
 
   static TokenizerArgsLoader get_tokenizer_args_loader(const std::string& name);
@@ -184,8 +173,6 @@ class ModelRegistry {
       const std::string& name);
 
   static SpeechModelFactory get_speech_model_factory(const std::string& name);
-
-  static bool has_dit_model_factory(const std::string& name);
 
   static std::string get_model_backend(const std::string& name);
 
@@ -226,10 +213,7 @@ bool resolve_model_registration(const std::string& model_type,
                                 std::string* error_message = nullptr);
 
 #if defined(USE_NPU)
-// Resolve the model-specific NPU kernel backend before constructing a runtime
-// engine. This applies only to the LLM/VLM model registry; DiT has its own
-// model registry and backend selection. LLM/VLM pass their model component to
-// apply Options::extension_impl before built-in backend validation.
+// Apply the selected LLM/VLM extension before built-in backend validation.
 void resolve_npu_kernel_backend(Options* options,
                                 std::string_view model_component = "");
 #endif
@@ -239,8 +223,6 @@ std::unique_ptr<CausalLM> create_llm_model(const ModelContext& context);
 std::unique_ptr<CausalVLM> create_vlm_model(const ModelContext& context);
 
 std::unique_ptr<CausalLM> create_decoder_model(const ModelContext& context);
-
-std::unique_ptr<DiTModel> create_dit_model(const DiTModelContext& context);
 
 // Macro to register a model with the ModelRegistry
 #define REGISTER_CAUSAL_MODEL_WITH_VARNAME(                        \
@@ -324,21 +306,6 @@ std::unique_ptr<DiTModel> create_dit_model(const DiTModelContext& context);
       ModelType,                                                             \
       Implementation,                                                        \
       ModelClass __VA_OPT__(, ) __VA_ARGS__)
-
-#define REGISTER_DIT_MODEL_WITH_VARNAME(VarName, ModelType, ModelClass) \
-  const bool VarName##_registered = []() {                              \
-    ModelRegistry::register_dit_model_factory(                          \
-        #ModelType, [](const DiTModelContext& context) {                \
-          ModelClass model(context);                                    \
-          model->eval();                                                \
-          return std::make_unique<xllm::DiTModelImpl<ModelClass>>(      \
-              std::move(model), context.get_tensor_options());          \
-        });                                                             \
-    return true;                                                        \
-  }()
-
-#define REGISTER_DIT_MODEL(ModelType, ModelClass) \
-  REGISTER_DIT_MODEL_WITH_VARNAME(ModelType, ModelType, ModelClass)
 
 #define REGISTER_MODEL_BACKEND_WITH_VARNAME(VarName, ModelType, Backend) \
   const bool VarName##_backend_registered = []() {                       \

@@ -15,6 +15,8 @@
 
 # Keep existing archive ownership while codec dependencies are separated.
 target_sources(runtime PRIVATE
+  packed_codec.h
+  packed_codec.cpp
   packed_forward_codec.h
   packed_forward_codec.cpp
   shared_memory_transport.h

@@ -103,6 +103,9 @@ xllm_export_native_host(xllm)
 xllm_export_native_host(xllm_export)
 
 if(USE_NPU)
+  # Native backends use bthread conditions. Keep their object file from
+  # static brpc even when only a dynamically loaded backend calls them.
+  target_link_options(xllm PRIVATE "LINKER:--undefined=bthread_cond_init")
   include(npu_runtime)
   foreach(_native_host xllm xllm_export)
     xllm_configure_npu_runtime(${_native_host})

@@ -563,6 +563,22 @@ class ExtBuild(build_ext):
             )
             _stage_python_kernel_package(py_pkg_src, py_pkg_dst, self.device)
 
+        # Stage the backend only after the host and its Python package are in
+        # place. Both builds write to the same wheel staging directory.
+        if self.device != "npu":
+            Path(extdir, "libxllm_omni.so").unlink(missing_ok=True)
+        subprocess.check_call(
+            [
+                sys.executable,
+                "setup.py",
+                "build" if self.device == "npu" else "build_py",
+                "--build-lib",
+                os.path.dirname(extdir),
+            ],
+            cwd=os.path.join(self.base_dir, "xllm-omni"),
+            env={**env, "XLLM_BUILD_DIR": cmake_dir},
+        )
+
         # Operators come from CANN and xllm-kernel; remove old vendor bundles.
         legacy_opp = os.path.join(extdir, "opp")
         if os.path.islink(legacy_opp) or os.path.isfile(legacy_opp):

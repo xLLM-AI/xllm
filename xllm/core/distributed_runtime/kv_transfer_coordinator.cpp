@@ -23,6 +23,7 @@ limitations under the License.
 
 #include "core/distributed_runtime/distributed_worker_manager.h"
 #include "core/distributed_runtime/kv_transfer_topology.h"
+#include "core/runtime/worker_client.h"
 
 namespace xllm {
 

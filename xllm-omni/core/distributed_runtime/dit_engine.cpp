@@ -1,0 +1,224 @@
+/* Copyright 2025-2026 The xLLM Authors.
+Copyright 2024 The ScaleLLM Authors. All Rights Reserved.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+
+#include "xllm-omni/core/distributed_runtime/dit_engine.h"
+
+#include <glog/logging.h>
+
+#include <algorithm>
+#include <utility>
+
+#include "core/common/metrics.h"
+#include "core/common/types.h"
+#include "core/util/timer.h"
+#include "xllm-omni/core/distributed_runtime/dit_worker_service.h"
+#include "xllm-omni/core/framework/config/dit_config.h"
+#include "xllm-omni/core/framework/model/dit_model_policy.h"
+
+namespace xllm {
+
+DiTEngine::DiTEngine(const runtime::Options& options, DiTParallelSizes sizes) {
+  const int32_t world_size =
+      static_cast<int32_t>(options.devices().size()) * options.nnodes();
+  collective_ = std::make_shared<DiTCollectiveService>(world_size);
+  workers_ = std::make_unique<DistributedWorkerManager>(
+      options,
+      [sizes](const runtime::Options& worker_options,
+              const torch::Device& device) {
+        return std::make_shared<DiTWorkerService>(
+            worker_options, device, sizes);
+      },
+      collective_);
+  if (options.node_rank() != 0) {
+    return;
+  }
+  transports_.reserve(world_size);
+  for (int32_t rank = 0; rank < world_size; ++rank) {
+    transports_.emplace_back(std::make_unique<DiTWorkerTransport>(
+        workers_->worker_transport(rank), options));
+  }
+  const auto& config = DiTConfig::get_instance();
+  if (config.dit_video_encoder_device() == "shared") {
+    const auto& mode = config.dit_video_encoder_parallel();
+    workers_per_encoder_group_ =
+        mode == "replicate"
+            ? world_size
+            : config.encoder_group_size(world_size, sizes.text_encoder_tp);
+    if (mode == "dp") {
+      encoder_replicas_ = world_size / workers_per_encoder_group_;
+    }
+    LOG(INFO) << "Shared encoder: " << mode
+              << ", workers per request=" << workers_per_encoder_group_
+              << ", replicas=" << encoder_replicas_;
+  }
+
+  CHECK(workers_->init_model(
+      options.model_path(), options.random_seed(), MasterStatus::WAKEUP))
+      << "Failed to initialize DiT model from " << options.model_path();
+}
+
+void DiTEngine::step(DiTBatch& batch) {
+  Timer timer;
+  auto forward_input = batch.prepare_forward_input();
+  if (auto control = batch.control()) {
+    forward_input.model_params.generation_params.control_id =
+        collective_->track_forward(
+            [weak = std::weak_ptr(control)](int32_t progress) {
+              auto active = weak.lock();
+              return active && active->update_progress(progress);
+            });
+  }
+  COUNTER_ADD(prepare_input_latency_seconds, timer.elapsed_seconds());
+
+  auto output = execute(forward_input,
+                        /*first_rank=*/0,
+                        static_cast<int32_t>(transports_.size()))
+                    .get();
+  if (const uint64_t id =
+          forward_input.model_params.generation_params.control_id) {
+    collective_->finish_forward(id);
+  }
+  batch.process_forward_output(output);
+}
+
+void DiTEngine::prepare_conditioning(const std::vector<EncodingGroup>& groups) {
+  CHECK_LE(groups.size(), encoder_replicas_);
+  std::vector<folly::Future<folly::Unit>> results;
+  results.reserve(groups.size());
+  std::vector<bool> occupied(encoder_replicas_);
+  auto& service = *collective_;
+  for (const auto& group : groups) {
+    if (std::ranges::all_of(group, &DiTRequest::cancelled)) {
+      continue;
+    }
+    const auto& key = group.front()->state().input_params().conditioning_key;
+    size_t replica = std::hash<std::string>{}(key) % encoder_replicas_;
+    while (occupied[replica]) {
+      replica = (replica + 1) % encoder_replicas_;
+    }
+    occupied[replica] = true;
+    const int32_t encoder_root_rank =
+        static_cast<int32_t>(replica) * workers_per_encoder_group_;
+    DiTForwardInput input;
+    input.model_params.batch_size = 1;
+    input.model_params.stage = DiTModelParams::Stage::ENCODE;
+    input.model_params.conditioning_request_ids.reserve(group.size());
+    for (const auto& request : group) {
+      auto& state = request->state();
+      state.encoder_root_rank = encoder_root_rank;
+      state.control->stage.store(DiTRequestControl::Stage::ENCODING);
+      input.model_params.conditioning_request_ids.push_back(
+          request->request_id());
+      auto sources =
+          prepare_encoder_input(state.input_params(),
+                                request->request_id(),
+                                encoder_root_rank,
+                                workers_per_encoder_group_ !=
+                                    static_cast<int32_t>(transports_.size()));
+      if (request == group.front()) {
+        input.model_params.tensor_sources = std::move(sources);
+      }
+    }
+    const auto start = std::chrono::steady_clock::now();
+    const uint64_t id = service.track_forward([group](int32_t) {
+      return std::ranges::all_of(group, &DiTRequest::cancelled);
+    });
+    input.model_params.generation_params.control_id = id;
+    // A host preprocessing hit is only a hint. Probe the selected replica
+    // without visual tensors and resend the full input on independent eviction.
+    auto encode = [&]() -> folly::Future<DiTForwardOutput> {
+      auto& sources = input.model_params.tensor_sources;
+      for (auto& source : sources.entries()) {
+        if (!source.parameters.erase("probe_cache")) {
+          continue;
+        }
+        DiTForwardInput probe;
+        probe.model_params.batch_size = 1;
+        probe.model_params.stage = DiTModelParams::Stage::ENCODE;
+        probe.model_params.conditioning_request_ids =
+            input.model_params.conditioning_request_ids;
+        auto metadata = source.parameters;
+        metadata["probe_cache"] = true;
+        probe.model_params.tensor_sources.add(
+            source.name, source.tensor, std::move(metadata));
+        return execute(probe, encoder_root_rank, workers_per_encoder_group_)
+            .toUnsafeFuture()
+            .thenValue([this, encoder_root_rank, input = std::move(input)](
+                           DiTForwardOutput result) {
+              if (result.tensors.at(0).item<bool>()) {
+                return folly::makeFuture(std::move(result));
+              }
+              return execute(
+                         input, encoder_root_rank, workers_per_encoder_group_)
+                  .toUnsafeFuture();
+            });
+      }
+      return execute(input, encoder_root_rank, workers_per_encoder_group_)
+          .toUnsafeFuture();
+    };
+    results.push_back(encode().thenValue(
+        [group, start, &service, id](DiTForwardOutput output) {
+          service.finish_forward(id);
+          for (const auto& request : group) {
+            const auto& control = request->state().control;
+            control->conditioning_cache_hit = output.tensors.at(0).item<bool>();
+            control->worker_conditioning_ms =
+                std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - start)
+                    .count();
+            control->stage.store(DiTRequestControl::Stage::QUEUED);
+          }
+        }));
+  }
+  for (auto& result : results) {
+    std::move(result).get();
+  }
+}
+
+void DiTEngine::release_conditioning(int32_t encoder_root_rank,
+                                     std::vector<std::string> request_ids) {
+  DiTForwardInput input;
+  input.model_params.batch_size = 1;
+  input.model_params.stage = DiTModelParams::Stage::RELEASE;
+  input.model_params.conditioning_request_ids = std::move(request_ids);
+  execute(input, encoder_root_rank, workers_per_encoder_group_).get();
+}
+
+folly::SemiFuture<DiTForwardOutput> DiTEngine::execute(
+    const DiTForwardInput& forward_input,
+    int32_t first_rank,
+    int32_t worker_count) {
+  std::vector<folly::SemiFuture<std::optional<DiTForwardOutput>>> futures;
+  futures.reserve(worker_count);
+  for (int32_t worker_rank = first_rank;
+       worker_rank < first_rank + worker_count;
+       ++worker_rank) {
+    futures.emplace_back(
+        transports_[worker_rank]->execute_async(forward_input));
+  }
+
+  return folly::collectAll(futures).deferValue([first_rank](auto results) {
+    // Even ranks without output tensors acknowledge a successful transport.
+    for (size_t i = 0; i < results.size(); ++i) {
+      const auto& result = results[i];
+      CHECK(result.hasValue() && result.value().has_value())
+          << "DiT worker execution failed on rank " << first_rank + i;
+    }
+    return std::move(*results.front().value());
+  });
+}
+
+}  // namespace xllm

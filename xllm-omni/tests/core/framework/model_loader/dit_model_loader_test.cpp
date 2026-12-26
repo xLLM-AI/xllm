@@ -1,0 +1,294 @@
+/* Copyright 2026 The xLLM Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+
+#include "xllm-omni/core/framework/model_loader/dit_model_loader.h"
+
+#include <gtest/gtest.h>
+
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <string>
+
+#include "core/common/options.h"
+#include "core/util/scope_guard.h"
+#include "xllm-omni/core/framework/config/dit_config.h"
+#include "xllm-omni/core/framework/model/dit_model_policy.h"
+#include "xllm-omni/core/framework/model_context/dit_model_context.h"
+#include "xllm-omni/core/framework/request/dit_request_params.h"
+
+namespace xllm {
+namespace {
+
+class DiTModelLoaderTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    std::string pattern =
+        (std::filesystem::temp_directory_path() / "xllm_dit_XXXXXX").string();
+    char* directory = ::mkdtemp(pattern.data());
+    ASSERT_NE(directory, nullptr);
+    model_path_ = directory;
+  }
+
+  void TearDown() override { std::filesystem::remove_all(model_path_); }
+
+  std::filesystem::path model_path_;
+};
+
+TEST_F(DiTModelLoaderTest, LoadsIndexedDiffusionModelWithoutRootConfig) {
+  std::ofstream(model_path_ / "model_index.json") << R"json({
+    "_class_name": "MiniMaxH3ModularPipeline",
+    "_diffusers_version": "0.36.0.dev0"
+  })json";
+
+  EXPECT_TRUE(is_dit_checkpoint(model_path_));
+  EXPECT_EQ(get_dit_model_type(model_path_), "MiniMaxH3ModularPipeline");
+  DiTModelLoader loader(model_path_.string());
+  EXPECT_EQ(loader.get_model_type(), "MiniMaxH3ModularPipeline");
+}
+
+#if defined(USE_NPU)
+TEST_F(DiTModelLoaderTest, QwenImageEditLoadsTransformerDtype) {
+  std::ofstream(model_path_ / "model_index.json") << R"json({
+    "_class_name": "QwenImageEditPlusPipeline",
+    "transformer": ["diffusers", "QwenImageTransformer2DModel"]
+  })json";
+  const auto transformer = model_path_ / "transformer";
+  std::filesystem::create_directory(transformer);
+  std::ofstream(transformer / "model.safetensors");
+  std::ofstream(transformer / "config.json") << "{}";
+  EXPECT_EQ(DiTModelLoader(model_path_.string()).get_torch_dtype(), "bfloat16");
+
+  std::ofstream(transformer / "config.json") << R"({"dtype":"float16"})";
+  EXPECT_EQ(DiTModelLoader(model_path_.string()).get_torch_dtype(), "float16");
+}
+#endif
+
+TEST_F(DiTModelLoaderTest, QwenImageEditUsesProcessorTokenizer) {
+  std::ofstream(model_path_ / "model_index.json") << R"json({
+    "_class_name": "QwenImageEditPipeline",
+    "tokenizer": ["transformers", "Qwen2Tokenizer"],
+    "processor": ["transformers", "Qwen2VLProcessor"]
+  })json";
+  const auto tokenizer = model_path_ / "tokenizer";
+  const auto processor = model_path_ / "processor";
+  std::filesystem::create_directory(tokenizer);
+  std::filesystem::create_directory(processor);
+  std::ofstream(tokenizer / "tokenizer_config.json") << "{}";
+  std::ofstream(processor / "tokenizer_config.json") << "{}";
+  std::ofstream(processor / "tokenizer.json") << "{}";
+
+  DiTModelLoader loader(model_path_.string());
+  auto component = loader.take_component_loader("tokenizer");
+  EXPECT_EQ(component->tokenizer_args().vocab_file(),
+            (processor / "tokenizer.json").string());
+
+  std::ofstream(tokenizer / "tokenizer.json") << "{}";
+  DiTModelLoader with_tokenizer(model_path_.string());
+  component = with_tokenizer.take_component_loader("tokenizer");
+  EXPECT_EQ(component->tokenizer_args().vocab_file(),
+            (tokenizer / "tokenizer.json").string());
+}
+
+TEST_F(DiTModelLoaderTest, WanTransformerDeterminesPipelinePrecision) {
+  std::ofstream(model_path_ / "model_index.json") << R"json({
+    "_class_name": "WanImageToVideoPipeline",
+    "transformer": ["diffusers", "WanTransformer3DModel"],
+    "vae": ["diffusers", "AutoencoderKLWan"]
+  })json";
+  for (const auto* name : {"transformer", "vae"}) {
+    std::filesystem::create_directory(model_path_ / name);
+    std::ofstream(model_path_ / name / "model.safetensors");
+    std::ofstream(model_path_ / name / "config.json") << "{}";
+  }
+  std::ofstream(model_path_ / "vae" / "config.json")
+      << R"({"dtype":"float32"})";
+  EXPECT_EQ(DiTModelLoader(model_path_.string()).get_torch_dtype(), "bfloat16");
+  std::ofstream(model_path_ / "transformer" / "config.json")
+      << R"({"dtype":"float16"})";
+  EXPECT_EQ(DiTModelLoader(model_path_.string()).get_torch_dtype(), "float16");
+}
+
+TEST(DiTModelPolicyTest, ResolvesPythonOnlyDiTWithCustomModelId) {
+  constexpr char kModelType[] = "MiniMaxH3ModularPipeline";
+  EXPECT_NE(find_dit_model_policy(kModelType), nullptr);
+  EXPECT_EQ(resolve_dit_model_type(kModelType, "minimax-h3"), kModelType);
+  EXPECT_EQ(resolve_dit_model_type("UnknownPipeline", "custom"), "custom");
+}
+
+TEST(DiTModelPolicyTest, VideoDecodePrecisionDependsOnPipelineAndDevice) {
+  const auto* wan = find_dit_model_policy("WanImageToVideoPipeline");
+  const auto* h3 = find_dit_model_policy("MiniMaxH3ModularPipeline");
+  const auto* edit = find_dit_model_policy("QwenImageEditPipeline");
+  ASSERT_NE(wan, nullptr);
+  ASSERT_NE(h3, nullptr);
+  ASSERT_NE(edit, nullptr);
+
+  for (const auto* policy : {wan, h3, edit}) {
+    validate_dit_vae_decode_dtype(policy, "fp32", /*is_npu=*/false);
+  }
+  validate_dit_vae_decode_dtype(nullptr, "fp32", /*is_npu=*/true);
+  validate_dit_vae_decode_dtype(wan, "bf16", /*is_npu=*/true);
+  validate_dit_vae_decode_dtype(h3, "fp16", /*is_npu=*/true);
+  EXPECT_DEATH(validate_dit_vae_decode_dtype(wan, "fp16", /*is_npu=*/true),
+               "requires Python MiniMax-H3");
+  EXPECT_DEATH(validate_dit_vae_decode_dtype(h3, "bf16", /*is_npu=*/true),
+               "requires Python Wan I2V");
+  EXPECT_DEATH(validate_dit_vae_decode_dtype(h3, "fp16", /*is_npu=*/false),
+               "on Ascend NPU");
+  EXPECT_DEATH(validate_dit_vae_decode_dtype(edit, "bf16", /*is_npu=*/true),
+               "requires Python Wan I2V");
+  EXPECT_DEATH(validate_dit_vae_decode_dtype(edit, "fp16", /*is_npu=*/true),
+               "requires Python MiniMax-H3");
+}
+
+TEST(DiTModelPolicyTest, RejectsUnsupportedVideoDecodeBeforeWorkerSetup) {
+  std::string pattern =
+      (std::filesystem::temp_directory_path() / "xllm_dit_XXXXXX").string();
+  char* const directory = ::mkdtemp(pattern.data());
+  ASSERT_NE(directory, nullptr);
+  const std::filesystem::path model_path(directory);
+  ScopeGuard cleanup([&] { std::filesystem::remove_all(model_path); });
+  std::ofstream(model_path / "model_index.json")
+      << R"({"_class_name":"MiniMaxH3ModularPipeline"})";
+  Options options;
+  options.model_path(model_path.string()).backend("dit").model_id("minimax-h3");
+  const auto resolve = [&](const std::string& impl) {
+    DiTConfig::get_instance().dit_vae_decode_dtype("bf16");
+    options.model_impl(impl);
+    resolve_dit_request_policy(options);
+  };
+  EXPECT_DEATH(resolve("python"), "dit_vae_decode_dtype=bf16");
+  EXPECT_DEATH(resolve("native"), "dit_vae_decode_dtype=bf16");
+}
+
+TEST_F(DiTModelLoaderTest,
+       RejectsUnsupportedVideoDecodePrecisionBeforeLoading) {
+  std::ofstream(model_path_ / "model_index.json") << "{}";
+  DiTModelLoader loader(model_path_.string());
+  const DiTParallelArgs parallel;
+  const auto create = [&](const std::string& model_type,
+                          const std::string& dtype,
+                          const std::string& impl) {
+    const DiTModelContext context{parallel,
+                                  loader,
+                                  torch::TensorOptions().device(torch::kCPU),
+                                  model_type,
+                                  impl};
+    DiTConfig::get_instance().dit_vae_decode_dtype(dtype);
+    resolve_dit_model_policy(context);
+  };
+  EXPECT_DEATH(create("WanImageToVideoPipeline", "fp16", "python"),
+               "dit_vae_decode_dtype=fp16");
+  EXPECT_DEATH(create("MiniMaxH3ModularPipeline", "bf16", "python"),
+               "dit_vae_decode_dtype=bf16");
+  EXPECT_DEATH(create("MiniMaxH3ModularPipeline", "fp16", "python"),
+               "requires Python MiniMax-H3 on Ascend NPU");
+  EXPECT_DEATH(create("QwenImageEditPipeline", "bf16", "python"),
+               "dit_vae_decode_dtype=bf16");
+  EXPECT_DEATH(create("WanImageToVideoPipeline", "bf16", "native"),
+               "dit_vae_decode_dtype=bf16");
+}
+
+TEST(DiTModelPolicyTest, QwenImageEditPoliciesDistinguishReferenceCounts) {
+  const auto* edit = find_dit_model_policy(
+      resolve_dit_model_type("QwenImageEditPipeline", "edit"));
+  const auto* plus = find_dit_model_policy(
+      resolve_dit_model_type("QwenImageEditPlusPipeline", "edit-plus"));
+  ASSERT_NE(edit, nullptr);
+  ASSERT_NE(plus, nullptr);
+  DiTRequestParams params;
+  params.input_params.prompt = "Change the background";
+  auto& media = params.input_params.media_sources;
+  EXPECT_NE(edit->validate_request(params), nullptr);
+  EXPECT_NE(plus->validate_request(params), nullptr);
+  media.add("unknown", "image", torch::zeros({3, 32, 48}, torch::kUInt8));
+  EXPECT_EQ(edit->validate_request(params), nullptr);
+  EXPECT_EQ(plus->validate_request(params), nullptr);
+  media.add("second", "image", torch::zeros({3, 64, 80}, torch::kUInt8));
+  EXPECT_NE(edit->validate_request(params), nullptr);
+  EXPECT_EQ(plus->validate_request(params), nullptr);
+  media.add("clip", "video", torch::zeros({1, 3, 32, 32}, torch::kUInt8));
+  EXPECT_NE(plus->validate_request(params), nullptr);
+}
+
+TEST(DiTModelPolicyTest, QwenImageEditValidatesPackedLatentsBeforeBatching) {
+  const auto* policy = find_dit_model_policy("QwenImageEditPlusPipeline");
+  ASSERT_NE(policy, nullptr);
+  DiTRequestParams params;
+  params.input_params.media_sources.add(
+      "image", "image", torch::zeros({3, 64, 64}, torch::kUInt8));
+  auto& tensors = params.input_params.tensor_sources;
+  tensors.add("prompt_embed", torch::zeros({5, 3584}));
+  tensors.add("latent", torch::zeros({24, 64}));
+  params.generation_params.width = 96;
+  params.generation_params.height = 64;
+  EXPECT_EQ(policy->validate_request(params), nullptr);
+  params.generation_params.height = 65;
+  EXPECT_NE(policy->validate_request(params), nullptr);
+  params.generation_params.height = 80;
+  EXPECT_NE(policy->validate_request(params), nullptr);
+  params.generation_params.height = 64;
+  tensors.add("negative_prompt_embed", torch::zeros({6, 512}));
+  EXPECT_NE(policy->validate_request(params), nullptr);
+}
+
+TEST(DiTModelPolicyTest, WanI2VRequiresOneLatentRowPerVaeRank) {
+  std::string pattern =
+      (std::filesystem::temp_directory_path() / "wan_XXXXXX").string();
+  char* const directory = ::mkdtemp(pattern.data());
+  ASSERT_NE(directory, nullptr);
+  const std::filesystem::path model_path(directory);
+  ScopeGuard cleanup([&] { std::filesystem::remove_all(model_path); });
+  std::ofstream(model_path / "model_index.json")
+      << R"({"_class_name":"WanImageToVideoPipeline"})";
+  Options options;
+  options.model_path(model_path.string()).backend("dit").model_id("wan-i2v");
+  auto& config = DiTConfig::get_instance();
+  const int32_t saved = config.vae_size();
+  ScopeGuard restore([&] { config.vae_size(saved); });
+  config.vae_size(4);
+  options.model_impl("python");
+  const auto parallel = resolve_dit_request_policy(options);
+  config.vae_size(1);
+  const auto single = resolve_dit_request_policy(options);
+  ASSERT_TRUE(parallel.validator);
+  ASSERT_TRUE(single.validator);
+
+  DiTRequestParams params;
+  params.request_kind = DiTRequestKind::kVideo;
+  params.input_params.prompt = "A sunrise";
+  params.generation_params.height = 16;
+  ASSERT_NE(single.validator(params), nullptr);
+  EXPECT_STREQ(parallel.validator(params), single.validator(params));
+  params.input_params.media_sources.add(
+      "image", "image", torch::zeros({3, 32, 32}, torch::kUInt8));
+  EXPECT_EQ(single.validator(params), nullptr);
+  EXPECT_STREQ(parallel.validator(params),
+               "Python Wan I2V requires at least one latent row per VAE rank");
+  params.generation_params.height = 32;
+  EXPECT_EQ(parallel.validator(params), nullptr);
+  params.generation_params.height = 48;  // Six rows can be split unevenly.
+  EXPECT_EQ(parallel.validator(params), nullptr);
+}
+
+TEST(DiTModelPolicyTest, PythonWanResolvesAlias) {
+  constexpr char kModelType[] = "WanImageToVideoPipeline";
+  EXPECT_NE(find_dit_model_policy(kModelType), nullptr);
+  EXPECT_EQ(resolve_dit_model_type(kModelType, "wan-i2v"), kModelType);
+}
+
+}  // namespace
+}  // namespace xllm

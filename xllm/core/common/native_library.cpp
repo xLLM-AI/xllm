@@ -75,7 +75,9 @@ void check_string(const char* field,
       << ": expected " << expected << ", got " << actual << ".";
 }
 
-void check_build_info(void* handle, const std::filesystem::path& path) {
+void check_build_info(void* handle,
+                      const std::filesystem::path& path,
+                      bool bundled) {
   using BuildInfoGetter = const NativeLibraryBuildInfo* (*)();
   dlerror();
   auto getter = reinterpret_cast<BuildInfoGetter>(
@@ -106,8 +108,13 @@ void check_build_info(void* handle, const std::filesystem::path& path) {
       << " has an incompatible descriptor version.";
   CHECK_EQ(actual->size, kExpected.size)
       << "Native library " << path << " has an incompatible descriptor size.";
-  CHECK_NE(std::strcmp(kExpected.revision, "unknown"), 0)
-      << "Native libraries require an xLLM build with a known source revision.";
+  // A source archive may have no Git metadata. Only siblings produced by
+  // that build can share its unknown revision.
+  if (!bundled) {
+    CHECK_NE(std::strcmp(kExpected.revision, "unknown"), 0)
+        << "Native libraries require an xLLM build with a known source "
+           "revision.";
+  }
   check_string("source revision", kExpected.revision, actual->revision, path);
   check_string(
       "xLLM version", kExpected.xllm_version, actual->xllm_version, path);
@@ -131,7 +138,26 @@ void check_build_info(void* handle, const std::filesystem::path& path) {
       << "Native library " << path << " uses an incompatible pointer size.";
 }
 
+void* open_library(const std::filesystem::path& path, bool bundled) {
+  void* handle = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+  CHECK_NE(handle, nullptr)
+      << "Cannot load native library " << path << ": " << dlerror();
+  check_build_info(handle, path, bundled);
+  // Retain the reference for the lifetime of registered callbacks and vtables.
+  return handle;
+}
+
 }  // namespace
+
+void* load_bundled_native_library(const char* name) {
+  const auto path =
+      std::filesystem::canonical("/proc/self/exe").parent_path() / name;
+  if (!std::filesystem::exists(path)) {
+    return nullptr;
+  }
+  export_host_symbols();
+  return open_library(std::filesystem::canonical(path), /*bundled=*/true);
+}
 
 void load_native_libraries() {
   static std::once_flag initialized;
@@ -154,12 +180,7 @@ void load_native_libraries() {
       CHECK(!error) << "Cannot resolve native library " << requested << ": "
                     << error.message();
       if (loaded.insert(path.string()).second) {
-        void* handle = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
-        CHECK_NE(handle, nullptr)
-            << "Cannot load native library " << path << ": " << dlerror();
-        check_build_info(handle, path);
-        // Intentionally retain the dlopen reference: registries own callbacks,
-        // vtables, and objects whose code remains in this library.
+        open_library(path, /*bundled=*/false);
         LOG(INFO) << "Loaded native library " << path;
       }
       if (separator == std::string_view::npos) {

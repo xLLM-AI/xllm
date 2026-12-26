@@ -100,7 +100,9 @@ REGISTER_CAUSAL_VLM(example_vlm, "custom", ExampleCausalVLM, 100);
 
 描述符记录 xLLM 源码修订版本、Torch 版本、编译器、标准库及 C++ ABI、架构、
 指针位宽及已启用的设备支持。
-当前描述符版本为 3；升级 xLLM 时，需使用匹配的 SDK 重新构建扩展。
+当前描述符版本为 4。升级 xLLM 时，需使用匹配的 SDK 重新构建扩展。
+NPU 服务在解析命令行参数前自动加载随包分发的 `libxllm_omni.so`，
+无需将它加入 `XLLM_NATIVE_LIBRARIES`。
 加载器会在 DSO 的静态初始化器执行后检查这些字段，
 发现不匹配时终止启动。此检查用于发现意外的 ABI 不匹配，不用于验证扩展的可信性。
 

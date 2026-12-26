@@ -41,9 +41,4 @@ bool decode_vlm_output(const proto::VLMForwardResponse& response,
                        RawForwardOutput& output,
                        const BinaryPayload* attachment = nullptr);
 
-bool encode_dit_output(const ForwardOutput& output,
-                       proto::DITForwardResponse* response);
-bool decode_dit_output(const proto::DITForwardResponse& response,
-                       RawForwardOutput& output);
-
 }  // namespace xllm

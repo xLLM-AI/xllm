@@ -30,6 +30,8 @@ limitations under the License.
 
 namespace xllm {
 class CommChannel;
+class RpcChannel;
+class SharedMemoryTransport;
 class ForwardInput;
 class ForwardInputEncoding;
 
@@ -43,6 +45,10 @@ class WorkerTransport final {
   ~WorkerTransport();
   WorkerTransport(const WorkerTransport&) = delete;
   WorkerTransport& operator=(const WorkerTransport&) = delete;
+
+  RpcChannel& rpc_channel() { return *rpc_; }
+  SharedMemoryTransport* input_shared_memory() const;
+  SharedMemoryTransport* output_shared_memory() const;
 
   bool hello();
 
@@ -80,10 +86,6 @@ class WorkerTransport final {
       const ForwardInput& input,
       folly::Promise<std::optional<RawForwardOutput>>& promise,
       ForwardInputEncoding* encoding = nullptr);
-
-  void execute_dit_model_async(
-      const DiTForwardInput& input,
-      folly::Promise<std::optional<RawForwardOutput>>& promise);
 
   void execute_vlm_model_async(
       const ForwardInput& input,
@@ -127,5 +129,7 @@ class WorkerTransport final {
 
  private:
   std::unique_ptr<CommChannel> channel_;
+  RpcChannel* rpc_ =
+      nullptr;  // Owned by channel_, directly or through ShmChannel.
 };
 }  // namespace xllm

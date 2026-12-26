@@ -33,7 +33,6 @@ limitations under the License.
 #include "core/framework/model/causal_lm.h"
 #include "core/framework/model/model_args.h"
 #include "core/framework/model/model_type.h"
-#include "core/framework/model_loader/dit_model_loader.h"
 #include "core/framework/model_loader/hf_model_args.h"
 #include "core/framework/model_loader/hf_model_config.h"
 #include "core/framework/model_loader/model_loader.h"
@@ -94,62 +93,6 @@ class HFModelLoaderBackendTest : public ::testing::Test {
 
   std::filesystem::path model_path_;
 };
-
-TEST_F(HFModelLoaderBackendTest, LoadsIndexedDiffusionModelWithoutRootConfig) {
-  std::filesystem::remove(model_path_ / "config.json");
-  std::ofstream(model_path_ / "model_index.json") << R"json({
-    "_class_name": "MiniMaxH3ModularPipeline",
-    "_diffusers_version": "0.36.0.dev0"
-  })json";
-
-  EXPECT_EQ(get_model_backend(model_path_), "dit");
-  EXPECT_EQ(get_model_type(model_path_), "MiniMaxH3ModularPipeline");
-  DiTModelLoader loader(model_path_.string());
-  EXPECT_EQ(loader.get_model_type(), "MiniMaxH3ModularPipeline");
-}
-
-#if defined(USE_NPU)
-TEST_F(HFModelLoaderBackendTest, QwenImageEditLoadsTransformerDtype) {
-  std::ofstream(model_path_ / "model_index.json") << R"json({
-    "_class_name": "QwenImageEditPlusPipeline",
-    "transformer": ["diffusers", "QwenImageTransformer2DModel"]
-  })json";
-  const auto transformer = model_path_ / "transformer";
-  std::filesystem::create_directory(transformer);
-  std::ofstream(transformer / "model.safetensors");
-  std::ofstream(transformer / "config.json") << "{}";
-  EXPECT_EQ(DiTModelLoader(model_path_.string()).get_torch_dtype(), "bfloat16");
-
-  std::ofstream(transformer / "config.json") << R"({"dtype":"float16"})";
-  EXPECT_EQ(DiTModelLoader(model_path_.string()).get_torch_dtype(), "float16");
-}
-#endif
-
-TEST_F(HFModelLoaderBackendTest, QwenImageEditUsesProcessorTokenizer) {
-  std::ofstream(model_path_ / "model_index.json") << R"json({
-    "_class_name": "QwenImageEditPipeline",
-    "tokenizer": ["transformers", "Qwen2Tokenizer"],
-    "processor": ["transformers", "Qwen2VLProcessor"]
-  })json";
-  const auto tokenizer = model_path_ / "tokenizer";
-  const auto processor = model_path_ / "processor";
-  std::filesystem::create_directory(tokenizer);
-  std::filesystem::create_directory(processor);
-  std::ofstream(tokenizer / "tokenizer_config.json") << "{}";
-  std::ofstream(processor / "tokenizer_config.json") << "{}";
-  std::ofstream(processor / "tokenizer.json") << "{}";
-
-  DiTModelLoader loader(model_path_.string());
-  auto component = loader.take_component_loader("tokenizer");
-  EXPECT_EQ(component->tokenizer_args().vocab_file(),
-            (processor / "tokenizer.json").string());
-
-  std::ofstream(tokenizer / "tokenizer.json") << "{}";
-  DiTModelLoader with_tokenizer(model_path_.string());
-  component = with_tokenizer.take_component_loader("tokenizer");
-  EXPECT_EQ(component->tokenizer_args().vocab_file(),
-            (tokenizer / "tokenizer.json").string());
-}
 
 TEST_F(HFModelLoaderBackendTest, ReadsSpeculatorsCaptureLayerBoundaries) {
   const auto config_path = model_path_ / "config.json";

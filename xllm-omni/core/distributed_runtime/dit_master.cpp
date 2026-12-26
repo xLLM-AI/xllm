@@ -1,0 +1,216 @@
+/* Copyright 2025-2026 The xLLM Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+
+#include "xllm-omni/core/distributed_runtime/dit_master.h"
+
+#include <glog/logging.h>
+
+#include <atomic>
+#include <memory>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include "api_service/call.h"
+#include "core/common/metrics.h"
+#include "core/framework/config/parallel_config_validation.h"
+#include "core/framework/config/service_config.h"
+#include "core/runtime/options.h"
+#include "core/util/scope_guard.h"
+#include "core/util/timer.h"
+#include "xllm-omni/core/distributed_runtime/dit_engine.h"
+#include "xllm-omni/core/framework/config/dit_config.h"
+#include "xllm-omni/core/framework/request/dit_request.h"
+
+namespace xllm {
+
+DiTMaster::DiTMaster(const Options& options) : Master(options) {
+  options_.validate(/*model_type=*/"");
+  const std::optional<std::string> cp_error = validate_context_parallel_config(
+      options_, /*engine_type=*/EngineType::DIT, /*model_type=*/"");
+  CHECK(!cp_error.has_value()) << cp_error.value();
+  CHECK(!options_.enable_disagg_pd())
+      << "Disaggregated PD is not supported by the DiT engine.";
+  CHECK(options_.host_blocks_factor() <= 1.0)
+      << "Basic host KV cache offload is not supported by the DiT engine.";
+  const auto& config = DiTConfig::get_instance();
+  request_policy_ = resolve_dit_request_policy(options_);
+  if (request_policy_.required_batch_size.has_value()) {
+    CHECK_EQ(config.max_requests_per_batch(),
+             *request_policy_.required_batch_size);
+  }
+  CHECK(request_policy_.video_request_policy.has_value() ||
+        config.dit_video_encoder_device().empty())
+      << "The loaded pipeline does not support raw video prompts";
+
+  runtime::Options engine_options;
+  engine_options.model_path(options_.model_path())
+      .model_id(options_.model_id())
+      .random_seed(options_.random_seed())
+      .model_impl(options_.model_impl())
+      .devices(devices_)
+      .backend(options_.backend())
+      .npu_kernel_backend(options_.npu_kernel_backend())
+      .master_node_addr(options_.master_node_addr())
+      .nnodes(options_.nnodes())
+      .node_rank(options_.node_rank())
+      .dp_size(options_.dp_size())
+      .enable_shm(options_.enable_shm())
+      .input_shm_size(options_.input_shm_size() * 1024 * 1024)
+      .output_shm_size(options_.output_shm_size() * 1024 * 1024)
+      .is_local(options_.is_local());
+  const DiTParallelSizes sizes{
+      .dp = options_.dp_size(),
+      .tp = options_.tp_size(),
+      .sp = config.sp_size(),
+      .cfg = config.cfg_size(),
+      .vae = config.vae_size(),
+      .text_encoder_tp =
+          request_policy_.encoder_tp.value_or(config.text_encoder_tp_size())};
+  dit_engine_ = std::make_unique<DiTEngine>(engine_options, sizes);
+  if (!is_leader()) {
+    return;
+  }
+
+  DiTScheduler::Options scheduler_options;
+  scheduler_options.max_request_per_batch(config.max_requests_per_batch())
+      .num_response_handling_threads(
+          ServiceConfig::get_instance().num_response_handling_threads())
+      .disable_log_stats(options.disable_log_stats());
+
+  scheduler_ =
+      std::make_unique<DiTScheduler>(dit_engine_.get(), scheduler_options);
+  LOG(INFO) << "created dit scheduler in DiTMaster.";
+
+  threadpool_ = std::make_unique<ThreadPool>(
+      /*num_threads=*/options.num_request_handling_threads(),
+      /*cpu_binding=*/false,
+      /*pool_name=*/"DiTMaster.request");
+  LOG(INFO) << "ThreadPool with " << options.num_request_handling_threads()
+            << " threads created in DiTMaster.";
+}
+
+DiTMaster::~DiTMaster() {
+  stopped_.store(true, std::memory_order_relaxed);
+  // wait for the loop thread to finish
+  if (loop_thread_.joinable()) {
+    loop_thread_.join();
+  }
+}
+
+void DiTMaster::handle_request(DiTRequestParams params,
+                               std::optional<Call*> call,
+                               DiTOutputCallback callback) {
+  std::vector<DiTRequestParams> requests;
+  requests.emplace_back(std::move(params));
+  schedule_requests(
+      std::move(requests),
+      call,
+      [callback = std::move(callback)](size_t, DiTRequestOutput output) {
+        return callback(std::move(output));
+      });
+}
+
+void DiTMaster::schedule_requests(std::vector<DiTRequestParams> inputs,
+                                  std::optional<Call*> call,
+                                  BatchDiTOutputCallback on_output) {
+  scheduler_->incr_pending_requests(inputs.size());
+  threadpool_->schedule([this,
+                         inputs = std::move(inputs),
+                         on_output = std::move(on_output),
+                         call]() mutable {
+    AUTO_COUNTER(request_handling_latency_seconds_completion);
+    SCOPE_GUARD([this, count = inputs.size()] {
+      for (size_t i = 0; i < count; ++i) {
+        scheduler_->decr_pending_requests();
+      }
+    });
+    std::vector<std::shared_ptr<DiTRequest>> requests;
+    requests.reserve(inputs.size());
+    for (size_t i = 0; i < inputs.size(); ++i) {
+      auto& params = inputs[i];
+      DiTOutputCallback callback = [on_output, i](DiTRequestOutput output) {
+        output.log_request_status();
+        return on_output(i, std::move(output));
+      };
+
+      // Guard the rate-limit slot acquired at the service entry. Dismissed
+      // right before DiTRequest takes ownership; any early return releases it.
+      xllm::ScopeGuard rate_limit_guard(
+          [this] { get_rate_limiter()->decrease_one_request(); });
+
+      if (Status status = params.validate(); !status.ok()) {
+        callback(DiTRequestOutput(std::move(status)));
+        continue;
+      }
+      if (const char* error = request_policy_.validate(params)) {
+        callback(DiTRequestOutput(Status{StatusCode::INVALID_ARGUMENT, error}));
+        continue;
+      }
+      DiTRequestState dit_state(std::move(params.input_params),
+                                std::move(params.generation_params),
+                                std::move(callback),
+                                params.request_kind,
+                                call);
+      dit_state.control = std::move(params.control);
+      requests.emplace_back(
+          std::make_shared<DiTRequest>(params.request_id,
+                                       params.x_request_id,
+                                       params.x_request_time,
+                                       std::move(dit_state),
+                                       /*service_request_id=*/"",
+                                       /*source_xservice_addr=*/"",
+                                       get_rate_limiter()));
+      rate_limit_guard.dismiss();
+    }
+    if (!requests.empty() && !scheduler_->add_requests(requests)) {
+      for (auto& request : requests) {
+        request->state().output_func()(DiTRequestOutput(
+            Status{StatusCode::RESOURCE_EXHAUSTED,
+                   "No available resources to schedule request"}));
+      }
+    }
+  });
+}
+
+void DiTMaster::handle_batch_request(std::vector<DiTRequestParams> params_vec,
+                                     BatchDiTOutputCallback callback) {
+  schedule_requests(std::move(params_vec), std::nullopt, std::move(callback));
+}
+
+void DiTMaster::run() {
+  if (!is_leader()) {
+    Master::run();
+    return;
+  }
+
+  const bool already_running = running_.load(std::memory_order_relaxed);
+  if (already_running) {
+    LOG(WARNING) << "DiTMaster is already running.";
+    return;
+  }
+
+  running_.store(true, std::memory_order_relaxed);
+  loop_thread_ = std::thread([this]() {
+    const auto timeout = absl::Milliseconds(500);
+    while (!stopped_.load(std::memory_order_relaxed)) {
+      scheduler_->step(timeout);
+    }
+    LOG(INFO) << "DiTMaster loop thread exiting.";
+    running_.store(false, std::memory_order_relaxed);
+  });
+}
+
+}  // namespace xllm

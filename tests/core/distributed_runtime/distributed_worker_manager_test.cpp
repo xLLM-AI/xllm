@@ -24,6 +24,8 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "core/runtime/worker_client.h"
+
 namespace xllm {
 namespace {
 

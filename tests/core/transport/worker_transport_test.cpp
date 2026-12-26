@@ -36,7 +36,6 @@ limitations under the License.
 
 #include "core/framework/config/execution_config.h"
 #include "core/transport/shared_memory_transport.h"
-#include "core/util/tensor_codec.h"
 #include "runtime/forward_params.h"
 #include "util/net.h"
 #include "worker.pb.h"
@@ -70,18 +69,6 @@ class ShmFallbackService final : public proto::DistributeWorker {
     brpc::ClosureGuard guard(done);
     executions_.fetch_add(1);
     response->add_outputs()->add_tokens()->set_id(99);
-  }
-
-  void ExecuteDITModel(google::protobuf::RpcController* /*controller*/,
-                       const proto::DITForwardRequest* /*request*/,
-                       proto::DITForwardResponse* response,
-                       google::protobuf::Closure* done) override {
-    brpc::ClosureGuard guard(done);
-    executions_.fetch_add(1);
-    EXPECT_TRUE(util::torch_to_proto(torch::tensor({3.0f}),
-                                     response->mutable_dit_forward_output()
-                                         ->mutable_audio_tensors()
-                                         ->add_tensors()));
   }
 
   int32_t execution_count() const { return executions_.load(); }
@@ -256,21 +243,6 @@ TEST_F(WorkerTransportTest, ReadsVlmOutputWithoutRpcExecution) {
   EXPECT_EQ(service_.execution_count(), 0);
 }
 
-TEST_F(WorkerTransportTest, ReadsDitOutputWithoutRpcExecution) {
-  DiTForwardOutput source;
-  source.audio_tensors = {torch::tensor({3.0f})};
-  ASSERT_TRUE(writer_->dit_output_write(source));
-  OutputPromise promise;
-  auto future = promise.getSemiFuture();
-  channel_->execute_dit_model_async(DiTForwardInput(), promise);
-  const auto output = std::move(future).get();
-  ASSERT_TRUE(output.has_value());
-  ASSERT_EQ(output->dit_forward_output.audio_tensors.size(), 1);
-  EXPECT_TRUE(torch::equal(output->dit_forward_output.audio_tensors[0],
-                           source.audio_tensors[0]));
-  EXPECT_EQ(service_.execution_count(), 0);
-}
-
 TEST_F(WorkerTransportTest, DifferentHostUsesRpcWithoutWaitingForSharedOutput) {
   channel_.reset();
   options_.master_node_addr("192.0.2.1:12345");
@@ -337,15 +309,8 @@ TEST_F(WorkerTransportTest, VlmOverflowFallsBackForEveryRankAndStaysOnBrpc) {
                               &WorkerTransport::execute_vlm_model_async);
 }
 
-TEST_F(WorkerTransportTest, DitOverflowFallsBackForEveryRankAndStaysOnBrpc) {
-  DiTForwardInput oversized;
-  oversized.model_params.prompts = {std::string(kInputBytes * 2, 'x')};
-  expect_group_input_fallback(
-      oversized, DiTForwardInput(), &WorkerTransport::execute_dit_model_async);
-}
-
 TEST_F(WorkerTransportTest, DecodeFailureDoesNotReexecuteAndNextReadRecovers) {
-  const std::array<std::function<void(OutputPromise&)>, 3> execute = {
+  const std::vector<std::function<void(OutputPromise&)>> execute = {
       [this](OutputPromise& promise) {
         channel_->execute_llm_model_async(ForwardInput(), promise);
       },
@@ -353,9 +318,7 @@ TEST_F(WorkerTransportTest, DecodeFailureDoesNotReexecuteAndNextReadRecovers) {
         channel_->execute_vlm_model_async(ForwardInput(/*is_multimodal=*/true),
                                           promise);
       },
-      [this](OutputPromise& promise) {
-        channel_->execute_dit_model_async(DiTForwardInput(), promise);
-      }};
+  };
   for (const auto& execute_model : execute) {
     ASSERT_TRUE(writer_->llm_output_write(ForwardOutput(), {}));
     const uint64_t invalid_count = std::numeric_limits<uint64_t>::max();
@@ -369,17 +332,17 @@ TEST_F(WorkerTransportTest, DecodeFailureDoesNotReexecuteAndNextReadRecovers) {
     EXPECT_FALSE(std::move(future).get().has_value());
     EXPECT_EQ(service_.execution_count(), 0);
   }
-  DiTForwardOutput source;
-  source.audio_tensors = {torch::tensor({5.0f})};
-  ASSERT_TRUE(writer_->dit_output_write(source));
+  ForwardOutput source;
+  source.sample_output.next_tokens = torch::tensor({7}, torch::kInt32);
+  ASSERT_TRUE(writer_->llm_output_write(source, {}));
   OutputPromise promise;
   auto future = promise.getSemiFuture();
-  channel_->execute_dit_model_async(DiTForwardInput(), promise);
+  channel_->execute_llm_model_async(ForwardInput(), promise);
   const auto output = std::move(future).get();
   ASSERT_TRUE(output.has_value());
-  ASSERT_EQ(output->dit_forward_output.audio_tensors.size(), 1);
-  EXPECT_TRUE(torch::equal(output->dit_forward_output.audio_tensors[0],
-                           source.audio_tensors[0]));
+  ASSERT_EQ(output->outputs.size(), 1u);
+  ASSERT_EQ(output->outputs[0].tokens.size(), 1u);
+  EXPECT_EQ(output->outputs[0].tokens[0].id, 7);
   EXPECT_EQ(service_.execution_count(), 0);
 }
 
@@ -393,9 +356,6 @@ TEST_F(WorkerTransportTest, InputPreflightMatchesExactPackedSize) {
   vlm_input.positions =
       torch::arange(8, torch::kInt64).reshape({2, 4}).transpose(0, 1);
   ASSERT_NO_FATAL_FAILURE(expect_input_capacity(vlm_input));
-  DiTForwardInput dit_input;
-  dit_input.model_params.prompts = {"capacity boundary"};
-  ASSERT_NO_FATAL_FAILURE(expect_input_capacity(dit_input));
 }
 
 }  // namespace

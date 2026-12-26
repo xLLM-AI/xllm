@@ -18,7 +18,6 @@ limitations under the License.
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
-#include <functional>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -29,18 +28,10 @@ limitations under the License.
 
 namespace xllm {
 
-class CollectiveService final : public proto::Collective {
+class CollectiveService : public proto::Collective {
  public:
   explicit CollectiveService(int32_t total_num);
   ~CollectiveService() override = default;
-
-  using CheckpointHandler = std::function<bool(int32_t)>;
-  uint64_t track_forward(CheckpointHandler handler);
-  void finish_forward(uint64_t id);
-  void Checkpoint(google::protobuf::RpcController*,
-                  const proto::DiTCheckpoint* request,
-                  proto::DiTDecision* response,
-                  google::protobuf::Closure* done) override;
 
   void Sync(::google::protobuf::RpcController* controller,
             const proto::AddressInfo* request,
@@ -59,8 +50,6 @@ class CollectiveService final : public proto::Collective {
 
   int32_t total_num_ = 0;
   std::mutex mutex_;
-  uint64_t forward_id_ = 0;
-  std::unordered_map<uint64_t, CheckpointHandler> checkpoints_;
   std::condition_variable registration_cv_;
   std::unordered_map<int32_t, std::string> addrs_map_;
   std::unordered_map<int32_t, std::string> ipc_namespaces_;

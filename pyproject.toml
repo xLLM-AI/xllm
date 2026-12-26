@@ -104,6 +104,10 @@ ignore = [
     "UP045",
 ]
 
+[tool.ruff.lint.isort]
+# The wheel merges xllm/python and xllm-omni/python into xllm.python.
+known-first-party = ["xllm"]
+
 [tool.ruff.format]
 docstring-code-format = true
 

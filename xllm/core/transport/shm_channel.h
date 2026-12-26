@@ -71,10 +71,6 @@ class ShmChannel final : public CommChannel {
       folly::Promise<std::optional<RawForwardOutput>>& promise,
       ForwardInputEncoding* encoding = nullptr) override;
 
-  void execute_dit_model_async(
-      const DiTForwardInput& input,
-      folly::Promise<std::optional<RawForwardOutput>>& promise) override;
-
   void execute_vlm_model_async(
       const ForwardInput& input,
       folly::Promise<std::optional<RawForwardOutput>>& promise,
@@ -116,6 +112,13 @@ class ShmChannel final : public CommChannel {
   bool start_profile() override;
 
   bool stop_profile() override;
+
+  SharedMemoryTransport* input_shared_memory() const {
+    return input_shm_manager_.get();
+  }
+  SharedMemoryTransport* output_shared_memory() const {
+    return output_shm_manager_.get();
+  }
 
  private:
   std::unique_ptr<RpcChannel> rpc_;

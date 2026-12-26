@@ -24,7 +24,7 @@ limitations under the License.
 
 #include "core/disaggregation/pd_service.h"
 #include "core/distributed_runtime/collective_service.h"
-#include "core/distributed_runtime/worker_service.h"
+#include "core/distributed_runtime/worker_endpoint.h"
 #include "core/framework/config/disagg_pd_config.h"
 #include "core/framework/config/service_config.h"
 
@@ -88,7 +88,7 @@ bool XllmServer::start(std::shared_ptr<CollectiveService> collective_service,
   return true;
 }
 
-bool XllmServer::start(std::shared_ptr<WorkerService> worker_service,
+bool XllmServer::start(std::shared_ptr<WorkerEndpoint> worker_service,
                        const std::string& addr) {
   worker_service_ = worker_service;
   return create_server(worker_service.get(), addr, -1, "DistributeWorker");

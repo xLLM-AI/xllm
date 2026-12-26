@@ -121,8 +121,10 @@ and factory call.
 The descriptor records the xLLM source revision, Torch version, compiler,
 standard library and C++ ABI, architecture, pointer width, enabled device
 support.
-The current descriptor is version 3; rebuild extensions with the matching SDK
-when updating xLLM.
+The current descriptor is version 4. Rebuild extensions with the matching SDK
+when updating xLLM. The NPU server automatically loads the bundled
+`libxllm_omni.so` before parsing command-line flags. Leave it out of
+`XLLM_NATIVE_LIBRARIES`.
 The loader checks these fields after the DSO's static initializers
 run and terminates startup on a mismatch. This check detects accidental ABI
 mismatches; it does not authenticate the extension.

@@ -27,6 +27,7 @@ limitations under the License.
 #include <vector>
 
 #include "core/framework/model/model_args.h"
+#include "core/framework/model/model_type.h"
 #include "core/framework/model_loader/hf_model_config.h"
 #include "core/framework/quantization/quant_args.h"
 #include "core/platform/platform.h"
@@ -573,7 +574,7 @@ bool load_hf_model_args(const std::filesystem::path& model_weights_path,
                                "layers_to_capture"},
       args->layers_to_capture()));
   args->supports_multimodal(supports_multimodal(resolved_model_type, mode));
-  args->enable_mla(should_enable_mla(model_type, backend));
+  args->enable_mla(is_mla_model_type(model_type));
 
   return true;
 }

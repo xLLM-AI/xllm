@@ -44,12 +44,8 @@ constexpr const char* kApiServiceRoutes =
     "v1/chat/completions => ChatCompletionsHttp,"
     "v1/embeddings => EmbeddingsHttp,"
     "v1/models => ModelsHttp,"
-    "v1/image/generation => ImageGenerationHttp,"
     "v1/audio/transcriptions => AudioTranscriptionHttp,"
     "v1/audio/translations => AudioTranslationHttp,"
-    "v1/video/generation => VideoGenerationHttp,"
-    "v1/videos => AsyncVideoGenerationHttp,"
-    "v1/videos/* => AsyncVideoGenerationHttp,"
     "v1/rerank => RerankHttp,"
     "v1/messages => AnthropicMessagesHttp,"
     "v1/messages/count_tokens => AnthropicCountTokensHttp,"
@@ -113,8 +109,16 @@ bool XllmServer::start(std::unique_ptr<APIService> api_service) {
   server_ = std::make_unique<brpc::Server>();
   if (const char* routes = get_api_service_routes_for_current_mode();
       routes != nullptr) {
-    if (server_->AddService(
-            api_service.get(), brpc::SERVER_DOESNT_OWN_SERVICE, routes) != 0) {
+    std::string service_routes(routes);
+    if (is_master_node()) {
+      const auto extra = api_service->additional_routes();
+      if (!extra.empty()) {
+        service_routes += "," + extra;
+      }
+    }
+    if (server_->AddService(api_service.get(),
+                            brpc::SERVER_DOESNT_OWN_SERVICE,
+                            service_routes.c_str()) != 0) {
       LOG(ERROR) << "Fail to add api service";
       return false;
     }

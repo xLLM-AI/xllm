@@ -13,6 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
+#include <dlfcn.h>
 #include <folly/init/Init.h>
 #include <gflags/gflags.h>
 #include <glog/logging.h>
@@ -45,7 +46,6 @@ namespace py = pybind11;
 #include "core/framework/config/config_utils.h"
 #include "core/framework/config/disagg_pd_config.h"
 #include "core/framework/config/distributed_config.h"
-#include "core/framework/config/dit_config.h"
 #include "core/framework/config/eplb_config.h"
 #include "core/framework/config/execution_config.h"
 #include "core/framework/config/help_formatter.h"
@@ -76,12 +76,25 @@ namespace py = pybind11;
 #include "core/util/verbose_trace_logger.h"
 #include "function_call/function_call_parser.h"
 #include "parser/reasoning_parser.h"
+#include "server/server_backend.h"
 #include "server/xllm_server_registry.h"
 using namespace xllm;
 
 namespace {
 
-void initialize_configs() {
+const ServerBackend* load_server_backend() {
+  void* handle = load_bundled_native_library("libxllm_omni.so");
+  if (!handle) {
+    return nullptr;
+  }
+  auto get_backend = reinterpret_cast<ServerBackendGetter>(
+      dlsym(handle, "xllm_server_backend"));
+  CHECK(get_backend != nullptr)
+      << "Missing server backend entry point: " << dlerror();
+  return get_backend();
+}
+
+void initialize_configs(const ServerBackend* backend) {
   // Preserve user intent before any legacy config writes JSON values to FLAGS_.
   const auto flag_inputs = config::FlagInputSnapshot::capture();
   auto scheduler_input = scheduler_config_input_from_flags(flag_inputs);
@@ -99,7 +112,9 @@ void initialize_configs() {
 
   DisaggPDConfig::get_instance().initialize();
   DistributedConfig::get_instance().initialize();
-  DiTConfig::get_instance().initialize();
+  if (backend) {
+    backend->initialize_config();
+  }
   EPLBConfig::get_instance().initialize(eplb_input);
   ExecutionConfig::get_instance().initialize();
   KernelConfig::get_instance().initialize();
@@ -129,7 +144,6 @@ Options create_options(const std::string& instance_name, bool is_local) {
   const ProfileConfig& profile_config = ProfileConfig::get_instance();
   const ExecutionConfig& execution_config = ExecutionConfig::get_instance();
   const KernelConfig& kernel_config = KernelConfig::get_instance();
-  const DiTConfig& dit_config = DiTConfig::get_instance();
 
   Options options;
 #if defined(USE_NPU)
@@ -206,11 +220,6 @@ Options create_options(const std::string& instance_name, bool is_local) {
       .enable_mm_encoder_dp(parallel_config.enable_mm_encoder_dp())
       .ep_size(parallel_config.ep_size())
       .tp_size(static_cast<int32_t>(parallel_config.tp_size()))
-      .sp_size(static_cast<int32_t>(parallel_config.sp_size()))
-      .cfg_size(static_cast<int32_t>(parallel_config.cfg_size()))
-      .vae_size(static_cast<int32_t>(parallel_config.vae_size()))
-      .text_encoder_tp_size(
-          static_cast<int32_t>(parallel_config.text_encoder_tp_size()))
       .instance_name(instance_name)
       .enable_disagg_pd(disagg_pd_config.enable_disagg_pd())
       .enable_schedule_overlap(scheduler_config.enable_schedule_overlap())
@@ -271,7 +280,6 @@ Options create_options(const std::string& instance_name, bool is_local) {
       .max_tokens_for_graph_mode(execution_config.max_tokens_for_graph_mode())
       .max_global_ttft_ms(profile_config.max_global_ttft_ms())
       .max_global_tpot_ms(profile_config.max_global_tpot_ms())
-      .max_requests_per_batch(dit_config.max_requests_per_batch())
       .enable_shm(execution_config.enable_shm())
       .input_shm_size(execution_config.input_shm_size())
       .output_shm_size(execution_config.output_shm_size())
@@ -300,10 +308,6 @@ void validate_config(const std::string& model_type) {
   validate_kv_cache_store_config(
       model_type, model_config, kv_cache_config, kv_cache_store_config);
 
-  CHECK(model_config.backend() == "dit" ||
-        DiTConfig::get_instance().dit_vae_decode_dtype() == "fp32")
-      << "Non-default dit_vae_decode_dtype requires the DiT backend";
-
   if (model_config.max_encoder_cache_size() < 0) {
     LOG(FATAL) << "max_encoder_cache_size must be >= 0.";
   }
@@ -321,7 +325,7 @@ void validate_config(const std::string& model_type) {
   }
   // TODO: support other block sizes in the future
   if (kv_cache_config.block_size() != 16 && kv_cache_config.block_size() != 1 &&
-      model_config.backend() != "dit") {
+      (model_config.backend() == "llm" || model_config.backend() == "vlm")) {
     LOG(FATAL) << "Currently, block_size must be 16 for MLU backend, we will "
                   "support other block sizes in the future.";
   }
@@ -382,7 +386,7 @@ void validate_config(const std::string& model_type) {
 #endif
 }
 
-int run() {
+int run(const ServerBackend* backend) {
   ModelConfig& model_config = ModelConfig::get_instance();
   LoadConfig& load_config = LoadConfig::get_instance();
   KVCacheConfig& kv_cache_config = KVCacheConfig::get_instance();
@@ -409,7 +413,9 @@ int run() {
   }
 
   if (model_config.backend().empty()) {
-    model_config.backend(xllm::get_model_backend(model_path));
+    model_config.backend(backend && backend->supports(model_path)
+                             ? backend->name
+                             : xllm::get_model_backend(model_path));
     if (model_config.backend().empty()) {
       LOG(FATAL) << "Model is not supported currently, model type: "
                  << xllm::get_model_type(model_path);
@@ -439,7 +445,10 @@ int run() {
       static_cast<int32_t>(prefill_policy.chunk_tokens()));
 
   std::string model_type = "";
-  if (model_config.backend() != "dit") {
+  const bool external = backend && model_config.backend() == backend->name;
+  if (!external) {
+    CHECK(model_config.backend() == "llm" || model_config.backend() == "vlm")
+        << "No server backend installed for " << model_config.backend();
     model_type = xllm::get_model_type(model_path, model_config.backend());
     model_config.tool_call_parser(
         function_call::FunctionCallParser::get_parser_auto(
@@ -454,6 +463,9 @@ int run() {
 #if defined(USE_NPU)
   {
     py::gil_scoped_acquire gil;
+    if (backend && !backend->startup(external)) {
+      return 1;
+    }
     if (!initialize_npu_startup()) {
       return 1;
     }
@@ -466,7 +478,7 @@ int run() {
   }
 
   if (distributed_config.node_rank() == 0) {
-    config::dump_startup_config();
+    config::dump_startup_config(backend ? backend->append_config : nullptr);
   }
 
   // Create Master
@@ -511,7 +523,8 @@ int run() {
   }
 
   std::unique_ptr<Master> master =
-      create_master(model_config.backend(), options);
+      external ? backend->create_master(options)
+               : create_master(model_config.backend(), options);
   master->run();
 
   // supported models
@@ -521,8 +534,15 @@ int run() {
   std::vector<std::string> model_versions = {model_version};
 
   if (distributed_config.node_rank() == 0 || load_config.enable_vmm_weights()) {
-    auto api_service = std::make_unique<APIService>(
-        master.get(), model_names, model_repository_names, model_versions);
+    auto api_service =
+        external ? backend->create_service(master.get(),
+                                           model_names,
+                                           model_repository_names,
+                                           model_versions)
+                 : std::make_unique<APIService>(master.get(),
+                                                model_names,
+                                                model_repository_names,
+                                                model_versions);
     auto xllm_server =
         ServerRegistry::get_instance().register_server("HttpServer");
 
@@ -542,11 +562,12 @@ int run() {
 }
 
 int main(int argc, char** argv) {
-  // Check for --help flag before parsing other flags
+  // Load before parsing flags so the backend also participates in --help.
+  const ServerBackend* backend = load_server_backend();
   for (int i = 1; i < argc; ++i) {
     std::string arg(argv[i]);
     if (arg == "--help" || arg == "-h") {
-      HelpFormatter::print_help();
+      HelpFormatter::print_help(backend ? &backend->options : nullptr);
       return 0;
     }
   }
@@ -562,7 +583,7 @@ int main(int argc, char** argv) {
   FLAGS_minloglevel = 0;
   google::ParseCommandLineFlags(&argc, &argv, true);
   google::InitGoogleLogging("xllm");
-  initialize_configs();
+  initialize_configs(backend);
 
   const ServiceConfig& service_config = ServiceConfig::get_instance();
   const DistributedConfig& distributed_config =
@@ -611,7 +632,7 @@ int main(int argc, char** argv) {
   py::gil_scoped_release release;
 #endif
 
-  const int32_t exit_code = run();
+  const int32_t exit_code = run(backend);
 #if defined(USE_NPU) || defined(USE_MLU) || defined(USE_DCU)
   // Master and workers have stopped. Release the shared transport before
   // Python/device finalization and its dependencies' static destructors.

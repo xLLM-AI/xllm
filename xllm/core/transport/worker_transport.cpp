@@ -30,6 +30,7 @@ WorkerTransport::WorkerTransport(const std::string& worker_address,
                                  const runtime::Options& options) {
   CHECK_GT(dp_local_tp_size, 0);
   auto rpc = std::make_unique<RpcChannel>();
+  rpc_ = rpc.get();
   CHECK(rpc->init_brpc(worker_address))
       << "Failed to initialize worker transport";
   if (options.enable_shm() &&
@@ -46,6 +47,15 @@ WorkerTransport::WorkerTransport(const std::string& worker_address,
 }
 
 WorkerTransport::~WorkerTransport() = default;
+
+SharedMemoryTransport* WorkerTransport::input_shared_memory() const {
+  const auto* local = dynamic_cast<const ShmChannel*>(channel_.get());
+  return local != nullptr ? local->input_shared_memory() : nullptr;
+}
+SharedMemoryTransport* WorkerTransport::output_shared_memory() const {
+  const auto* local = dynamic_cast<const ShmChannel*>(channel_.get());
+  return local != nullptr ? local->output_shared_memory() : nullptr;
+}
 
 bool WorkerTransport::hello() { return channel_->hello(); }
 
@@ -108,12 +118,6 @@ void WorkerTransport::execute_llm_model_async(
     folly::Promise<std::optional<RawForwardOutput>>& promise,
     ForwardInputEncoding* encoding) {
   channel_->execute_llm_model_async(input, promise, encoding);
-}
-
-void WorkerTransport::execute_dit_model_async(
-    const DiTForwardInput& input,
-    folly::Promise<std::optional<RawForwardOutput>>& promise) {
-  channel_->execute_dit_model_async(input, promise);
 }
 
 void WorkerTransport::execute_vlm_model_async(

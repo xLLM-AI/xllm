@@ -205,7 +205,7 @@ Python 组图开启 Cache-DiT 时保持 `--enable_graph=false --enable_rolling_l
 使用 CPU PyTorch 和 safetensors 在仓库根目录导出权重：
 
 ```bash
-python tools/quantize_minimax_h3.py \
+python -m xllm.python.dit.quantize_minimax_h3 \
   --input-dir /path/to/MiniMax-H3 \
   --output-dir /path/to/MiniMax-H3-W8A8 \
   --component transformer

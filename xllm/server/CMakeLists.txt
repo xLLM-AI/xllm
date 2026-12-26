@@ -4,6 +4,7 @@ cc_library(
   NAME
     xllm_server
   HDRS
+    server_backend.h
     xllm_server.h
     xllm_server_registry.h
   SRCS

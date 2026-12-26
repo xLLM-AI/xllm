@@ -28,10 +28,16 @@ import urllib.error
 import urllib.request
 from collections.abc import Sequence
 from dataclasses import dataclass
+from importlib.util import find_spec
 from typing import NoReturn, TextIO
 
 from scripts.logger import logger
 from xllm._npu_runtime import configure_npu_runtime
+
+if find_spec("xllm.python.dit") is not None:
+    from xllm.python.dit import launch as omni_launch
+else:
+    omni_launch = None
 
 
 @dataclass
@@ -201,12 +207,8 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Print the commands that would be launched and exit.",
     )
-    parser.add_argument(
-        "--video-drain-timeout",
-        type=int,
-        default=600,
-        help="Seconds to allow the local video leader to finish before stopping workers (default 600).",
-    )
+    if omni_launch is not None:
+        omni_launch.add_arguments(parser)
     return parser
 
 
@@ -525,8 +527,6 @@ def launch_server(argv: Sequence[str] | None = None) -> int:
             parser.error("specify the model either as MODEL_PATH or with --model, not both")
         argv[0] = f"--model={argv[0]}"
     args, extra_args = parser.parse_known_args(argv)
-    if args.video_drain_timeout < 0:
-        parser.error("--video-drain-timeout must be nonnegative")
 
     if args.show_help:
         parser.print_help()
@@ -571,14 +571,7 @@ def launch_server(argv: Sequence[str] | None = None) -> int:
 
     _install_signal_handlers()
     processes: list[ServerProcess] = []
-    encoder = ""
-    for i, arg in enumerate(extra_args):
-        if arg.startswith("--dit_video_encoder_device="):
-            encoder = arg.partition("=")[2]
-        elif arg == "--dit_video_encoder_device" and i + 1 < len(extra_args):
-            encoder = extra_args[i + 1]
-    video_jobs = (config_json or {}).get("dit_video_encoder_device", encoder)
-    drain_timeout = args.video_drain_timeout if args.machine_rank is None and video_jobs else 0
+    drain_timeout = omni_launch.drain_timeout(args, extra_args, config_json) if omni_launch else 0
     readiness_stop_event: threading.Event | None = None
     try:
         for (rank, _port), command in zip(targets, commands):

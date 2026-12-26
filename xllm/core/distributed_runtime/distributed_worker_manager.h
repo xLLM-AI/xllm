@@ -24,13 +24,16 @@ limitations under the License.
 #include <vector>
 
 #include "core/common/macros.h"
+#include "core/common/types.h"
+#include "core/distributed_runtime/worker_endpoint.h"
 #include "core/runtime/options.h"
-#include "core/runtime/worker_client.h"
 
 namespace xllm {
 
 class KVCacheManager;
 class WorkerServer;
+class WorkerClient;
+class WorkerTransport;
 class CollectiveService;
 class ThreadPool;
 class DistributedWorkerManagerTest;
@@ -42,14 +45,19 @@ class PDSchedulerTestPeer;
 // can share the manager to use the same distributed workers.
 class DistributedWorkerManager final {
  public:
-  explicit DistributedWorkerManager(const runtime::Options& options);
+  explicit DistributedWorkerManager(
+      const runtime::Options& options,
+      WorkerEndpointFactory factory = {},
+      std::shared_ptr<CollectiveService> collective_service = nullptr);
   ~DistributedWorkerManager();
 
   // Only the leader node creates clients for all global ranks.
-  CollectiveService& collective_service() const { return *collective_service_; }
   const std::vector<std::shared_ptr<WorkerClient>>& get_worker_clients() const {
     return worker_clients_;
   }
+
+  // External backends reuse the connection and buffers of the rank's client.
+  WorkerTransport& worker_transport(size_t rank) const;
 
   bool init_model(const std::string& model_path,
                   int32_t random_seed,
@@ -66,9 +74,6 @@ class DistributedWorkerManager final {
   void get_cache_info(std::vector<uint64_t>& cluster_ids,
                       std::vector<std::string>& addrs,
                       std::vector<uint16_t>& ports) const;
-
-  // Queries every worker before waiting, then returns bytes in worker rank
-  // order.
 
   bool link_cluster(const std::vector<uint64_t>& cluster_ids,
                     const std::vector<std::string>& addrs,
@@ -96,7 +101,8 @@ class DistributedWorkerManager final {
   explicit DistributedWorkerManager(
       std::vector<std::shared_ptr<WorkerClient>> worker_clients);
 
-  void start_worker_servers(const runtime::Options& options);
+  void start_worker_servers(const runtime::Options& options,
+                            const WorkerEndpointFactory& factory);
   void connect_worker_clients(const runtime::Options& options,
                               const std::string& master_node_addr);
   void ensure_link_threadpool();

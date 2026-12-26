@@ -37,6 +37,7 @@ limitations under the License.
 #include "core/framework/request/sequence.h"
 #include "core/kv_cache/manager/kv_cache_manager.h"
 #include "core/kv_cache/storage/vmm_kv_page_allocator_impl.h"
+#include "core/runtime/worker_client.h"
 
 namespace xllm {
 
