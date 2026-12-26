@@ -20,8 +20,18 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   find_package(unofficial-brpc CONFIG REQUIRED)
   find_package(Python COMPONENTS Interpreter Development REQUIRED)
   include("${XLLMNative_DIR}/cc_library.cmake")
+
+  # Exposing the checkout root here would shadow installed xllm/... headers
+  # with a second copy from the source tree. Expose only Omni's headers.
+  set(omni_include_dir "${CMAKE_CURRENT_BINARY_DIR}/include")
+  file(MAKE_DIRECTORY "${omni_include_dir}/xllm-omni")
+  foreach(dir IN ITEMS api_service core)
+    file(CREATE_LINK "${CMAKE_CURRENT_SOURCE_DIR}/${dir}"
+         "${omni_include_dir}/xllm-omni/${dir}" SYMBOLIC)
+  endforeach()
 else()
   include(cc_library)
+  set(omni_include_dir "${CMAKE_CURRENT_SOURCE_DIR}/..")
 endif()
 
 # The pipeline bridge uses the Tensor caster implemented by libtorch_python.
@@ -31,7 +41,7 @@ cc_library(
   NAME
     omni_sdk
   INCLUDES
-    "${CMAKE_CURRENT_SOURCE_DIR}/.."
+    "${omni_include_dir}"
   DEPS
     XLLM::native_extension
     $<COMPILE_ONLY:unofficial::brpc::brpc>
