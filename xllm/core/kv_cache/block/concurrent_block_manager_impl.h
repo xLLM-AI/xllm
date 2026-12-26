@@ -63,6 +63,8 @@ class ConcurrentBlockManagerImpl : public BlockManager {
 
   CacheBlockCapacity capacity_snapshot() const override;
 
+  size_t num_recyclable_window_blocks(const Slice<Block>& expired,
+                                      size_t limit) const override;
   std::optional<CacheGrowthReservation> reserve_window_blocks(
       size_t count,
       const Slice<Block>& expired) override;

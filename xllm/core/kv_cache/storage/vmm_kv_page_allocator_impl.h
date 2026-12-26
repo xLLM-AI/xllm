@@ -98,8 +98,8 @@ class VmmKVPageAllocatorImpl final : public VmmKVPageAllocator {
   bool map_pages(const std::string& model_id, const KVCacheMappingPlan& plan);
   void unmap_pages(const std::string& model_id, const KVCacheMappingPlan& plan);
 
-  size_t get_num_available_virt_pages(const std::string& model_id,
-                                      int32_t dp_rank) const override;
+  VmmKVPageCapacity page_capacity(const std::string& model_id,
+                                  int32_t dp_rank) const override;
   size_t get_num_free_virt_pages(const std::string& model_id,
                                  int32_t dp_rank) const;
   size_t get_num_inuse_virt_pages(const std::string& model_id,

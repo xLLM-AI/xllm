@@ -353,17 +353,25 @@ bool PrefixCache::evict_block(const XXH3Key& hash) {
   return true;
 }
 
-bool PrefixCache::evict_for_reuse(const Block& block) {
+PrefixCache::Node* PrefixCache::find_reusable_node(const Block& block) const {
   if (block.ref_count() != 2u) {
-    return false;
+    return nullptr;
   }
   const auto it =
       cached_blocks_.find(XXH3Key(block.get_immutable_hash_value()));
   if (it == cached_blocks_.end() || it->second->block.id() != block.id() ||
       (it->second->producer && !it->second->producer->reclaimable())) {
+    return nullptr;
+  }
+  return it->second;
+}
+
+bool PrefixCache::evict_for_reuse(const Block& block) {
+  Node* node = find_reusable_node(block);
+  if (!node) {
     return false;
   }
-  evict_node(it->second);
+  evict_node(node);
   return true;
 }
 

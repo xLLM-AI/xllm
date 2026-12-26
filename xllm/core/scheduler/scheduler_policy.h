@@ -177,6 +177,12 @@ class SchedulerPolicy {
   size_t compute_prefill_tokens(Sequence* seq,
                                 size_t remaining_budget,
                                 const SchedulerState& state);
+  bool can_admit_prefill(
+      Sequence* candidate,
+      size_t chunk_end_tokens,
+      std::vector<KVCacheManager::KVCacheReservation>& reservations,
+      CacheCapacityCheck check,
+      const SchedulerState& state) const;
   bool allocate_for_prefill(Sequence* seq,
                             size_t token_budget,
                             size_t* actual_tokens,
@@ -234,6 +240,10 @@ class SchedulerPolicy {
     STOPPED,
     DEFERRED,
   };
+
+  size_t prefill_chunk_end(const Sequence& sequence,
+                           size_t token_budget,
+                           const SchedulerState& state) const;
 
   PrefillScheduleResult schedule_one_prefill_request(
       RequestPriorityQueue* queue,

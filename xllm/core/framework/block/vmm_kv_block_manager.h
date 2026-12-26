@@ -117,8 +117,8 @@ class VmmKVBlockManager final : public BlockManager {
   // Get number of allocated blocks
   size_t get_num_allocated_blocks() const;
 
-  // Advisory allocator capacity; call without mtx_ held.
-  size_t unallocated_block_capacity() const;
+  // Sample local handles and allocator budget without taking the prefix lock.
+  CacheBlockCapacity block_capacity() const;
 
  private:
   // Non-owning; the runtime keeps the allocator alive until all blocks and

@@ -1458,7 +1458,8 @@ bool CompositeBlockManager::reclaim_shared_prefix() {
 CacheGrowthRequirements CompositeBlockManager::cache_growth_requirements(
     const Sequence& sequence,
     size_t num_tokens,
-    int32_t dp_rank) const {
+    int32_t dp_rank,
+    std::optional<size_t> chunk_end_tokens) const {
   const KVCacheState& state = cache_tier_ == CacheTier::HOST
                                   ? sequence.host_kv_state()
                                   : sequence.kv_state();
@@ -1470,10 +1471,18 @@ CacheGrowthRequirements CompositeBlockManager::cache_growth_requirements(
     const SequenceCacheView current = state.view(id);
     CacheBlockGrowthRequirements growth;
     if (leaf.cache_retention() == CacheRetention::WINDOW) {
-      growth.additional_blocks =
-          plan_window_growth(
-              leaf, sequence, state, num_tokens, decoder_window(options_))
-              .live_blocks;
+      const auto window =
+          plan_window_growth(leaf,
+                             sequence,
+                             state,
+                             chunk_end_tokens.value_or(num_tokens),
+                             decoder_window(options_));
+      growth.additional_blocks = window.live_blocks;
+      if (chunk_end_tokens && window.expired_blocks > 0) {
+        growth.recyclable_blocks = leaf.num_recyclable_window_blocks(
+            state.blocks(id).slice(0, window.expired_blocks),
+            window.live_blocks);
+      }
     } else if (uses_recurrent_slots(leaf.cache_retention())) {
       const auto plan = plan_recurrent_growth(leaf, sequence, state);
       growth.additional_blocks =

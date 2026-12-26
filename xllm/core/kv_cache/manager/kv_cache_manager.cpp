@@ -19,6 +19,7 @@ limitations under the License.
 #include <iterator>
 #include <limits>
 #include <map>
+#include <unordered_set>
 #include <utility>
 
 #include "core/common/scheduler_task_queue.h"
@@ -49,6 +50,120 @@ size_t saturated_multiply(size_t lhs, size_t rhs) {
   }
   return lhs * rhs;
 }
+
+// Round only after all rows on this rank have been combined. Cache-only
+// handles are already part of mapped_blocks and can be reclaimed in place.
+size_t additional_physical_pages(const CacheVirtualPageCapacity& pages,
+                                 size_t peak_blocks) {
+  if (peak_blocks == 0) {
+    return 0;
+  }
+  const size_t required =
+      saturated_add(peak_blocks, pages.pending_padding_blocks);
+  if (required <= pages.mapped_blocks) {
+    return 0;
+  }
+  const size_t missing = required - pages.mapped_blocks;
+  const size_t virtual_pages = missing / pages.blocks_per_virtual_page +
+                               (missing % pages.blocks_per_virtual_page != 0);
+  return saturated_multiply(
+      virtual_pages - std::min(virtual_pages, pages.reserved_virtual_pages),
+      pages.physical_pages_per_virtual_page);
+}
+
+class RankCacheBudget final {
+ public:
+  explicit RankCacheBudget(CacheCapacitySnapshot snapshot)
+      : snapshot_(std::move(snapshot)), growth_(snapshot_.partitions.size()) {}
+
+  bool add(const Sequence& sequence,
+           const CachePartitionGrowthRequirements& row,
+           size_t additional_blocks,
+           bool deduplicate_held) {
+    const auto& partitions = snapshot_.partitions;
+    const auto capacity = std::ranges::find(
+        partitions, row.partition_id, &CachePartitionCapacity::partition_id);
+    if (capacity == partitions.end()) {
+      return false;
+    }
+    auto& growth = growth_[std::distance(partitions.begin(), capacity)];
+    growth.additional = saturated_add(growth.additional, additional_blocks);
+    size_t held = row.current.resident_blocks;
+    // Usage is sampled once per pool. Only decode protection needs to
+    // distinguish blocks held by these rows from other active handles.
+    if (deduplicate_held && held && row.retention != CacheRetention::WINDOW) {
+      for (const auto& block : sequence.kv_state().blocks(row.partition_id)) {
+        if (block.is_shared() && !growth.shared_ids.insert(block.id()).second) {
+          --held;
+        }
+      }
+    }
+    growth.held = saturated_add(growth.held, held);
+    return true;
+  }
+
+  bool fits(bool protect_decode) const {
+    size_t shared_growth = 0;
+    size_t shared_held = 0;
+    size_t physical_pages = 0;
+    size_t available_pages = std::numeric_limits<size_t>::max();
+    for (size_t i = 0; i < growth_.size(); ++i) {
+      const auto& partition = snapshot_.partitions[i];
+      const auto& blocks = partition.blocks;
+      const auto& growth = growth_[i];
+      const size_t peak = peak_usage(
+          blocks.used_blocks,
+          growth.held,
+          growth.additional,
+          protect_decode && partition.retention != CacheRetention::WINDOW);
+      if (peak > blocks.admission_blocks) {
+        return false;
+      }
+      if (partition.shared_units_per_block) {
+        const size_t units = *partition.shared_units_per_block;
+        shared_growth = saturated_add(
+            shared_growth, saturated_multiply(growth.additional, units));
+        shared_held =
+            saturated_add(shared_held, saturated_multiply(growth.held, units));
+      }
+      if (blocks.virtual_pages) {
+        const auto& pages = *blocks.virtual_pages;
+        // Each leaf samples the same rank budget. Use the tightest sample.
+        available_pages =
+            std::min(available_pages, pages.available_physical_pages);
+        physical_pages = saturated_add(physical_pages,
+                                       additional_physical_pages(pages, peak));
+      }
+    }
+    if (physical_pages > available_pages) {
+      return false;
+    }
+    const auto& pool = snapshot_.shared_pool;
+    return !pool || peak_usage(pool->used_units,
+                               shared_held,
+                               shared_growth,
+                               protect_decode) <= pool->total_units;
+  }
+
+ private:
+  struct PartitionGrowth {
+    size_t additional = 0;
+    size_t held = 0;
+    std::unordered_set<int32_t> shared_ids;
+  };
+
+  static size_t peak_usage(size_t used,
+                           size_t held,
+                           size_t additional,
+                           bool protect_decode) {
+    const size_t other = used - std::min(used, held);
+    return saturated_add(saturated_add(used, additional),
+                         protect_decode ? other / 10 : 0);
+  }
+
+  CacheCapacitySnapshot snapshot_;
+  std::vector<PartitionGrowth> growth_;
+};
 
 size_t total_admission_blocks(const BlockManager& manager) {
   size_t total_blocks = manager.num_total_blocks();
@@ -349,6 +464,11 @@ bool KVCacheManager::exceeds_total_capacity(Sequence* sequence,
   return true;
 }
 
+bool KVCacheManager::has_sliding_window() const {
+  return std::ranges::any_of(options_.grouped_partitions(),
+                             &PagedCachePartition::is_sliding_window);
+}
+
 bool KVCacheManager::exceeds_total_capacity(
     const std::vector<KVCacheReservation>& reservations) const {
   if (reservations.empty() || device_blocks_->size() == 0) {
@@ -356,7 +476,9 @@ bool KVCacheManager::exceeds_total_capacity(
   }
 
   bool can_aggregate = !options_.enable_prefix_cache();
-  for (const auto& [sequence, num_tokens] : reservations) {
+  for (const auto& reservation : reservations) {
+    Sequence* sequence = reservation.sequence;
+    const size_t num_tokens = reservation.target_tokens;
     if (sequence == nullptr) {
       return false;
     }
@@ -376,11 +498,11 @@ bool KVCacheManager::exceeds_total_capacity(
     return false;
   }
 
-  const size_t num_tokens = reservations.front().second;
+  const size_t num_tokens = reservations.front().target_tokens;
   if (std::any_of(reservations.begin(),
                   reservations.end(),
                   [num_tokens](const auto& reservation) {
-                    return reservation.second != num_tokens;
+                    return reservation.target_tokens != num_tokens;
                   })) {
     // Different footprints require an assignment strategy across DP ranks.
     // Preserve those requests when only individual bounds are known.
@@ -436,7 +558,7 @@ bool KVCacheManager::exceeds_total_capacity(
 
   size_t unassigned_sequences = 0;
   for (const auto& reservation : reservations) {
-    const Sequence* sequence = reservation.first;
+    const Sequence* sequence = reservation.sequence;
     const int32_t assigned_rank = sequence->dp_rank();
     if (assigned_rank < 0) {
       ++unassigned_sequences;
@@ -466,123 +588,65 @@ CacheCapacityStatus KVCacheManager::check_cache_capacity(
                : CacheCapacityStatus::CAN_ATTEMPT;
   }
 
-  struct PartitionDemand {
-    size_t required_blocks = 0;
-    size_t held_blocks = 0;
-    const CachePartitionCapacity* capacity = nullptr;
-  };
-  struct RankDemand {
-    std::vector<PartitionDemand> partitions;
-    size_t required_shared_units = 0;
-    size_t held_shared_units = 0;
-    const SharedCacheCapacity* shared_capacity = nullptr;
-  };
-
-  std::vector<std::optional<CacheCapacitySnapshot>> snapshots(
-      device_blocks_->size());
-  std::vector<RankDemand> rank_demands(device_blocks_->size());
-  for (const auto& [sequence, num_tokens] : reservations) {
+  const bool protect_decode =
+      check == CacheCapacityCheck::PRESERVE_DECODE_HEADROOM;
+  std::vector<std::optional<RankCacheBudget>> budgets(device_blocks_->size());
+  for (const auto& reservation : reservations) {
+    const Sequence* sequence = reservation.sequence;
     if (sequence == nullptr || sequence->dp_rank() < 0 ||
-        static_cast<size_t>(sequence->dp_rank()) >= device_blocks_->size()) {
+        static_cast<size_t>(sequence->dp_rank()) >= budgets.size()) {
       // An unassigned or invalid rank has no usable live observation.
       return CacheCapacityStatus::CAN_ATTEMPT;
     }
-    const size_t rank = static_cast<size_t>(sequence->dp_rank());
-    if (!snapshots[rank].has_value()) {
-      snapshots[rank] = capacity_snapshot(static_cast<int32_t>(rank));
-      if (!snapshots[rank].has_value()) {
+    const int32_t rank = sequence->dp_rank();
+    auto& budget = budgets[rank];
+    if (!budget) {
+      auto snapshot = capacity_snapshot(rank);
+      if (!snapshot) {
         return CacheCapacityStatus::CAN_ATTEMPT;
       }
-      rank_demands[rank].partitions.resize(snapshots[rank]->partitions.size());
+      budget.emplace(std::move(*snapshot));
     }
 
-    const std::optional<CacheGrowthRequirements> requirements =
-        cache_growth_requirements(
-            *sequence, num_tokens, static_cast<int32_t>(rank));
-    if (!requirements.has_value()) {
+    const auto requirements =
+        cache_growth_requirements(*sequence,
+                                  reservation.target_tokens,
+                                  rank,
+                                  reservation.chunk_end_tokens);
+    if (!requirements) {
       return CacheCapacityStatus::CAN_ATTEMPT;
     }
 
-    RankDemand& demand = rank_demands[rank];
-    for (const CachePartitionGrowthRequirements& partition_growth :
-         requirements->partitions) {
-      const auto capacity = std::find_if(
-          snapshots[rank]->partitions.begin(),
-          snapshots[rank]->partitions.end(),
-          [&partition_growth](const CachePartitionCapacity& candidate) {
-            return candidate.partition_id == partition_growth.partition_id;
-          });
-      if (capacity == snapshots[rank]->partitions.end()) {
-        return CacheCapacityStatus::CAN_ATTEMPT;
-      }
-      // A full prompt's window growth precedes recycling and is not a retained
-      // footprint across chunks. The chunk allocator confirms rolling capacity.
-      if (capacity->retention == CacheRetention::WINDOW) {
+    const auto* batch = restore_batch_for(*sequence);
+    for (const auto& row : requirements->partitions) {
+      if (row.retention == CacheRetention::WINDOW &&
+          !reservation.chunk_end_tokens) {
         continue;
       }
-      const size_t held_blocks = partition_growth.current.resident_blocks;
-      // Only future mandatory growth is added to sampled usage. Held blocks
-      // are already counted once by their pool, even when sequences share them.
-      size_t required_blocks = partition_growth.growth.additional_blocks;
-      if (const auto* batch = restore_batch_for(*sequence);
-          batch && required_blocks) {
-        const auto& entry = device_blocks_->at(rank).partition_entries().at(
-            capacity->partition_id);
-        const size_t shared = batch->shared_pages(
-            *sequence,
-            *entry.leaf,
-            std::min(sequence->kv_cache_tokens_num(), num_tokens));
-        required_blocks -= std::min(required_blocks, shared);
+      size_t additional =
+          row.growth.additional_blocks - row.growth.recyclable_blocks;
+      if (batch && additional) {
+        const auto& entry =
+            device_blocks_->at(rank).partition_entries().at(row.partition_id);
+        const size_t shared =
+            batch->shared_pages(*sequence,
+                                *entry.leaf,
+                                std::min(sequence->kv_cache_tokens_num(),
+                                         reservation.target_tokens));
+        additional -= std::min(additional, shared);
       }
-      if (snapshots[rank]->shared_pool.has_value() &&
-          capacity->shared_units_per_block.has_value()) {
-        demand.required_shared_units = saturated_add(
-            demand.required_shared_units,
-            saturated_multiply(required_blocks,
-                               *capacity->shared_units_per_block));
-        demand.held_shared_units = saturated_add(
-            demand.held_shared_units,
-            saturated_multiply(held_blocks, *capacity->shared_units_per_block));
-        demand.shared_capacity = &*snapshots[rank]->shared_pool;
+      if (!budget->add(*sequence,
+                       row,
+                       additional,
+                       protect_decode && reservations.size() > 1)) {
+        return CacheCapacityStatus::CAN_ATTEMPT;
       }
-
-      const size_t partition_index = static_cast<size_t>(
-          std::distance(snapshots[rank]->partitions.begin(), capacity));
-      PartitionDemand& partition = demand.partitions[partition_index];
-      partition.required_blocks =
-          saturated_add(partition.required_blocks, required_blocks);
-      partition.held_blocks = saturated_add(partition.held_blocks, held_blocks);
-      partition.capacity = &*capacity;
     }
   }
 
-  const bool protect_decode =
-      check == CacheCapacityCheck::PRESERVE_DECODE_HEADROOM;
-  for (const RankDemand& demand : rank_demands) {
-    if (demand.shared_capacity != nullptr) {
-      const size_t used = demand.shared_capacity->used_units;
-      const size_t other_used =
-          used > demand.held_shared_units ? used - demand.held_shared_units : 0;
-      const size_t reserved_units =
-          protect_decode ? saturated_add(used, other_used / 10) : used;
-      if (saturated_add(demand.required_shared_units, reserved_units) >
-          demand.shared_capacity->total_units) {
-        return CacheCapacityStatus::WAIT_FOR_CAPACITY;
-      }
-    }
-    for (const PartitionDemand& partition : demand.partitions) {
-      if (partition.capacity == nullptr) {
-        continue;
-      }
-      const size_t used = partition.capacity->blocks.used_blocks;
-      const size_t other_used =
-          used > partition.held_blocks ? used - partition.held_blocks : 0;
-      const size_t reserved_blocks =
-          protect_decode ? saturated_add(used, other_used / 10) : used;
-      if (saturated_add(partition.required_blocks, reserved_blocks) >
-          partition.capacity->blocks.admission_blocks) {
-        return CacheCapacityStatus::WAIT_FOR_CAPACITY;
-      }
+  for (const auto& budget : budgets) {
+    if (budget && !budget->fits(protect_decode)) {
+      return CacheCapacityStatus::WAIT_FOR_CAPACITY;
     }
   }
   return CacheCapacityStatus::CAN_ATTEMPT;
@@ -682,6 +746,28 @@ void KVCacheManager::allocate_shared(Sequence* sequence) {
   composite.allocate_shared_for_sequence(sequence);
 }
 
+void KVCacheManager::release_prefill_match(Sequence* sequence) {
+  auto& device = sequence->kv_state();
+  if (device.kv_cache_tokens_num() > device.shared_tokens_num()) {
+    return;
+  }
+  // Host copy discounts only apply to the batch that supplied the pages.
+  if (hierarchy_connector_) {
+    hierarchy_connector_->release_match(sequence);
+  }
+  if (!device.prefix_cache_matched()) {
+    return;
+  }
+  // A probe can extend an existing preallocation. Preserve its private tail.
+  const auto& manager = device_blocks_->at(sequence->dp_rank());
+  for (const auto& [id, entry] : manager.partition_entries()) {
+    if (device.num_blocks(id) > device.shared_blocks_num(id)) {
+      return;
+    }
+  }
+  device.reset();
+}
+
 void KVCacheManager::publish_prefix(Sequence* sequence) {
   if (hierarchy_connector_ && hierarchy_connector_->is_restoring(sequence)) {
     return;
@@ -718,15 +804,17 @@ float KVCacheManager::average_cache_utilization() const {
 uint32_t KVCacheManager::num_blocks() const { return options_.num_blocks(); }
 
 std::optional<CacheGrowthRequirements>
-KVCacheManager::cache_growth_requirements(const Sequence& sequence,
-                                          size_t num_tokens,
-                                          int32_t dp_rank) const {
+KVCacheManager::cache_growth_requirements(
+    const Sequence& sequence,
+    size_t num_tokens,
+    int32_t dp_rank,
+    std::optional<size_t> chunk_end_tokens) const {
   CHECK_GE(dp_rank, 0);
   CHECK_LT(static_cast<size_t>(dp_rank), device_blocks_->size());
   CHECK(sequence.dp_rank() < 0 || sequence.dp_rank() == dp_rank)
       << "cache growth requirements must use the sequence's assigned rank";
   return device_blocks_->at(dp_rank).cache_growth_requirements(
-      sequence, num_tokens, dp_rank);
+      sequence, num_tokens, dp_rank, chunk_end_tokens);
 }
 
 std::optional<CacheCapacitySnapshot> KVCacheManager::capacity_snapshot(

@@ -295,12 +295,10 @@ size_t VmmKVBlockManager::evict_prefix_cache(size_t num_blocks) {
 }
 
 size_t VmmKVBlockManager::num_free_blocks() const {
-  size_t resident_free_blocks;
-  {
-    std::lock_guard<std::mutex> lock(mtx_);
-    resident_free_blocks = num_avail_blocks_ + inactive_blocks_.size();
-  }
-  return resident_free_blocks + unallocated_block_capacity();
+  // This legacy query includes handles reclaimable through prefix eviction.
+  const auto capacity = block_capacity();
+  return capacity.admission_blocks -
+         std::min(capacity.admission_blocks, capacity.used_blocks);
 }
 
 size_t VmmKVBlockManager::num_used_blocks() const {
@@ -331,56 +329,48 @@ size_t VmmKVBlockManager::num_total_blocks() const {
 }
 
 size_t VmmKVBlockManager::admission_capacity() const {
-  size_t resident_pages;
-  bool padding_reserved;
-  {
-    std::lock_guard<std::mutex> lock(mtx_);
-    resident_pages = avail_pages_.size() + full_pages_.size();
-    padding_reserved = padding_block_.has_value();
-  }
-  const size_t resident_blocks = resident_pages * num_blocks_per_page_;
-  size_t capacity = std::min(static_cast<size_t>(options_.num_blocks()),
-                             resident_blocks + unallocated_block_capacity());
-  if (padding_reserved && capacity > 0) {
-    --capacity;
-  }
-  return capacity;
+  return block_capacity().admission_blocks;
 }
 
 CacheBlockCapacity VmmKVBlockManager::capacity_snapshot() const {
-  CacheBlockCapacity snapshot;
-  snapshot.configured_blocks = num_total_blocks() - 1;
-  snapshot.uses_virtual_memory = true;
-  size_t occupied_blocks = 0;
-  size_t resident_blocks = 0;
-  {
-    std::lock_guard<std::mutex> lock(mtx_);
-    const size_t padding = padding_block_.has_value() ? 1 : 0;
-    occupied_blocks = get_num_allocated_blocks() - padding;
-    snapshot.used_blocks = occupied_blocks - inactive_blocks_.size();
-    // Cache-only aliases require eviction and do not count as free handles.
-    snapshot.free_blocks = num_avail_blocks_;
-    resident_blocks = occupied_blocks + snapshot.free_blocks;
-  }
-  const size_t growth = unallocated_block_capacity();
-  const size_t logical_headroom =
-      snapshot.configured_blocks -
-      std::min(snapshot.configured_blocks, occupied_blocks);
-  snapshot.free_blocks =
-      std::min(logical_headroom, snapshot.free_blocks + growth);
-  snapshot.admission_blocks =
-      std::min(snapshot.configured_blocks, resident_blocks + growth);
+  auto snapshot = block_capacity();
   snapshot.prefix_cached_blocks = num_blocks_in_prefix_cache();
   return snapshot;
 }
 
-size_t VmmKVBlockManager::unallocated_block_capacity() const {
-  // An empty elastic pool can grow within its live execution budget. The
-  // snapshot is advisory: alloc_internal commits mappings and rolls back the
-  // complete block batch if the actual reservation fails.
-  const size_t reserved_pages = page_allocator_.get_num_available_virt_pages(
-      options_.model_id(), dp_rank_);
-  return reserved_pages * num_blocks_per_page_;
+CacheBlockCapacity VmmKVBlockManager::block_capacity() const {
+  CacheBlockCapacity snapshot;
+  snapshot.configured_blocks = num_total_blocks() - 1;
+  size_t occupied_blocks;
+  size_t mapped_blocks;
+  size_t pending_padding_blocks;
+  {
+    std::lock_guard<std::mutex> lock(mtx_);
+    const size_t padding = padding_block_.has_value() ? 1 : 0;
+    pending_padding_blocks = 1 - padding;
+    occupied_blocks = get_num_allocated_blocks() - padding;
+    snapshot.used_blocks = occupied_blocks - inactive_blocks_.size();
+    mapped_blocks = occupied_blocks + num_avail_blocks_;
+  }
+  // Never hold the leaf lock while querying the live shared budget.
+  const auto pages =
+      page_allocator_.page_capacity(options_.model_id(), dp_rank_);
+  snapshot.virtual_pages = CacheVirtualPageCapacity{
+      .blocks_per_virtual_page = num_blocks_per_page_,
+      .physical_pages_per_virtual_page = pages.physical_pages_per_virtual_page,
+      .mapped_blocks = mapped_blocks,
+      .reserved_virtual_pages = pages.reserved_virtual_pages,
+      .available_physical_pages = pages.available_physical_pages,
+      .pending_padding_blocks = pending_padding_blocks};
+  const size_t backed_blocks =
+      mapped_blocks + available_virtual_pages(pages) * num_blocks_per_page_;
+  snapshot.admission_blocks =
+      std::min(snapshot.configured_blocks,
+               backed_blocks - std::min(backed_blocks, pending_padding_blocks));
+  // Cache-only aliases require eviction and do not count as free handles.
+  snapshot.free_blocks = snapshot.admission_blocks -
+                         std::min(snapshot.admission_blocks, occupied_blocks);
+  return snapshot;
 }
 
 size_t VmmKVBlockManager::get_num_allocated_blocks() const {

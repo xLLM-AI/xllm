@@ -99,6 +99,13 @@ void ConcurrentBlockManagerImpl::cache(
   inner_->cache(blocks, std::move(event_data));
 }
 
+size_t ConcurrentBlockManagerImpl::num_recyclable_window_blocks(
+    const Slice<Block>& expired,
+    size_t limit) const {
+  std::lock_guard<std::recursive_mutex> lock(mutex_);
+  return inner_->num_recyclable_window_blocks(expired, limit);
+}
+
 std::optional<CacheGrowthReservation>
 ConcurrentBlockManagerImpl::reserve_window_blocks(size_t count,
                                                   const Slice<Block>& expired) {

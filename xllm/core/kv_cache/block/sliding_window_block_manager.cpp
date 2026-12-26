@@ -27,6 +27,25 @@ SlidingWindowBlockManager::SlidingWindowBlockManager(Options options)
       << "swa_blocks_per_seq must be positive";
 }
 
+size_t SlidingWindowBlockManager::num_recyclable_window_blocks(
+    const Slice<Block>& expired,
+    size_t limit) const {
+  // The newest expired positions precede the live window. Older positions
+  // are often holes left by earlier releases.
+  size_t count = 0;
+  for (size_t end = expired.size(); end > 0 && count < limit; --end) {
+    const Block& block = expired[end - 1];
+    if (!block.is_valid()) {
+      continue;
+    }
+    if (block.ref_count() == 1u ||
+        (prefix_cache_ && prefix_cache_->can_evict_for_reuse(block))) {
+      ++count;
+    }
+  }
+  return count;
+}
+
 std::optional<CacheGrowthReservation>
 SlidingWindowBlockManager::reserve_window_blocks(size_t count,
                                                  const Slice<Block>& expired) {

@@ -108,8 +108,11 @@ class PrefixCache {
 
   std::vector<PrefixCacheEntry> entries() const;
   bool evict_block(const XXH3Key& hash);
-  // Remove the cache alias of a recyclable sequence block. Any additional
-  // owner (another sequence or an in-flight read) prevents reuse.
+  // The cache alias can be removed for reuse only when the sequence and
+  // cache are the sole owners and the producer has finished.
+  bool can_evict_for_reuse(const Block& block) const {
+    return find_reusable_node(block) != nullptr;
+  }
   bool evict_for_reuse(const Block& block);
   void set_dependency(const XXH3Key& hash, const XXH3Key& dependency);
 
@@ -212,6 +215,9 @@ class PrefixCache {
            (!node.producer || node.producer->reclaimable());
   }
   Node* evict_node(Node* node);
+
+ private:
+  Node* find_reusable_node(const Block& block) const;
 };
 
 }  // namespace xllm

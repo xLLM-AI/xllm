@@ -24,6 +24,18 @@ limitations under the License.
 
 namespace xllm {
 
+// Mapped blocks include active, cache-only and free handles. Reserved pages
+// are already backed but have no handles yet. Only new mappings draw from
+// the physical page budget shared by partitions on the same DP rank.
+struct CacheVirtualPageCapacity {
+  size_t blocks_per_virtual_page;
+  size_t physical_pages_per_virtual_page;
+  size_t mapped_blocks = 0;
+  size_t reserved_virtual_pages = 0;
+  size_t available_physical_pages = 0;
+  size_t pending_padding_blocks = 0;
+};
+
 // Counts logical handles in this partition, including recurrent state slots.
 // Padding is excluded. Free handles do not include cache-only aliases; cached
 // counts can include active aliases, so these fields must not be summed.
@@ -37,7 +49,7 @@ struct CacheBlockCapacity {
   // the whole pool into their own units and must also honor the shared budget.
   // A virtual cache bound is advisory, never proof of permanent failure.
   size_t admission_blocks = 0;
-  bool uses_virtual_memory = false;
+  std::optional<CacheVirtualPageCapacity> virtual_pages;
 };
 
 struct CachePartitionCapacity {

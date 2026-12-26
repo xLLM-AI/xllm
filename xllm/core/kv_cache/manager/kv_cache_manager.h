@@ -64,7 +64,13 @@ enum class CacheCapacityCheck : int8_t {
 // Owns the device partitions and the connectors that populate them.
 class KVCacheManager {
  public:
-  using KVCacheReservation = std::pair<Sequence*, size_t>;
+  struct KVCacheReservation {
+    Sequence* sequence;
+    size_t target_tokens;
+    // Only a pending chunk needs new window blocks. Earlier rows in the
+    // batch already hold their windows but still need future history.
+    std::optional<size_t> chunk_end_tokens = std::nullopt;
+  };
 
   using PrefetchDoneCallback = std::function<void(std::shared_ptr<Request>)>;
 
@@ -115,6 +121,7 @@ class KVCacheManager {
   virtual void deallocate_without_cache(Sequence* sequence);
   // Reject a PD request permanently only for a proven active-layout bound.
   virtual bool exceeds_decode_capacity(Sequence* sequence) const;
+  bool has_sliding_window() const;
   virtual bool uses_virtual_memory() const {
     return options_.enable_vmm_kvcache();
   }
@@ -124,6 +131,8 @@ class KVCacheManager {
   virtual void prepare_prefix_consumer(Sequence* sequence);
   virtual void bind_prefix_batch(BatchGroup& batches);
   virtual void allocate_shared(Sequence* sequence);
+  // Drop an uncommitted match when admission defers the prefill.
+  void release_prefill_match(Sequence* sequence);
   virtual bool needs_shared_reprobe(Sequence* sequence) const;
   virtual bool supports_host_cache_restore() const;
   virtual HostCacheRestorePoint select_host_cache_restore(
@@ -155,7 +164,8 @@ class KVCacheManager {
   virtual std::optional<CacheGrowthRequirements> cache_growth_requirements(
       const Sequence& sequence,
       size_t num_tokens,
-      int32_t dp_rank) const;
+      int32_t dp_rank,
+      std::optional<size_t> chunk_end_tokens = std::nullopt) const;
   virtual std::optional<CacheCapacitySnapshot> capacity_snapshot(
       int32_t dp_rank) const;
 

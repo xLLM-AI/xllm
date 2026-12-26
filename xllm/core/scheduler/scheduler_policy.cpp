@@ -449,8 +449,7 @@ SchedulerPolicy::schedule_one_prefill_request(
       prefill_sequence->set_dp_rank(state.kv_cache_manager->select_dp_rank());
     }
 
-    // Capacity admission needs the Host prefix to account for destinations
-    // already reserved by earlier rows of this batch.
+    // Host restores can reuse destinations from earlier rows of this batch.
     const bool matched_host =
         state.kv_cache_manager->supports_host_cache_restore();
     if (matched_host) {
@@ -494,28 +493,34 @@ SchedulerPolicy::schedule_one_prefill_request(
       }
     }
 
+    // Probe only after the candidate has a token budget. A device prefix
+    // changes both the missing history and the absolute window end.
+    const bool match_device = !matched_host &&
+                              batch_mode_.enable_chunked_prefill &&
+                              (state.kv_cache_manager->has_sliding_window() ||
+                               state.kv_cache_manager->uses_virtual_memory());
+    if (match_device) {
+      allocate_shared_blocks_for(prefill_sequence.get(), state);
+    }
     bool reserve_full_prompt = false;
     if (batch_mode_.enable_chunked_prefill &&
-        prefill_sequence->kv_state().kv_cache_tokens_num() == 0) {
-      admission_reservations.emplace_back(prefill_sequence.get(),
-                                          prefill_sequence->num_tokens());
-      const CacheCapacityStatus capacity_status =
-          state.kv_cache_manager->check_cache_capacity(admission_reservations,
-                                                       capacity_check);
-      if (capacity_status == CacheCapacityStatus::WAIT_FOR_CAPACITY) {
-        if (!state.running_sequences.empty() || !state.decode_queue.empty() ||
-            !prefill_sequences.empty()) {
-          result = PrefillScheduleResult::BLOCKS_EXHAUSTED;
-          break;
+        !can_admit_prefill(
+            prefill_sequence.get(),
+            prefill_chunk_end(*prefill_sequence, num_tokens, state),
+            admission_reservations,
+            capacity_check,
+            state)) {
+      if (!state.running_sequences.empty() || !state.decode_queue.empty() ||
+          !prefill_sequences.empty()) {
+        if (matched_host || match_device) {
+          state.kv_cache_manager->release_prefill_match(prefill_sequence.get());
         }
-        // An idle elastic cache may report stale capacity. Confirm the full
-        // prompt with real allocation while preserving the chunk's token
-        // budget.
-        reserve_full_prompt = true;
+        result = PrefillScheduleResult::BLOCKS_EXHAUSTED;
+        break;
       }
-    } else if (batch_mode_.enable_chunked_prefill) {
-      admission_reservations.emplace_back(prefill_sequence.get(),
-                                          prefill_sequence->num_tokens());
+      // Probe stale capacity when idle. A sliding window can recycle blocks
+      // between chunks, so its allocator must only see this chunk.
+      reserve_full_prompt = !state.kv_cache_manager->has_sliding_window();
     }
 
     size_t actual_tokens = 0;
@@ -523,7 +528,7 @@ SchedulerPolicy::schedule_one_prefill_request(
                               num_tokens,
                               &actual_tokens,
                               state,
-                              /*skip_shared=*/matched_host,
+                              /*skip_shared=*/matched_host || match_device,
                               reserve_full_prompt)) {
       allocation_deferred = true;
       budget.kv_allocation_deferred = true;
@@ -531,6 +536,10 @@ SchedulerPolicy::schedule_one_prefill_request(
       break;
     }
 
+    if (batch_mode_.enable_chunked_prefill) {
+      admission_reservations.emplace_back(prefill_sequence.get(),
+                                          prefill_sequence->num_tokens());
+    }
     prefill_sequences_budget.emplace_back(actual_tokens);
     prefill_sequences.emplace_back(prefill_sequence.get());
     allocated_tokens += actual_tokens;
@@ -610,6 +619,47 @@ size_t SchedulerPolicy::compute_prefill_tokens(Sequence* seq,
   return num_tokens;
 }
 
+bool SchedulerPolicy::can_admit_prefill(
+    Sequence* candidate,
+    size_t chunk_end_tokens,
+    std::vector<KVCacheManager::KVCacheReservation>& reservations,
+    CacheCapacityCheck check,
+    const SchedulerState& state) const {
+  // A prefix hit alone is still a new prefill. A continuation already
+  // reserved history, but its next chunk can have a different window peak.
+  const KVCacheState& device = candidate->kv_state();
+  if (device.kv_cache_tokens_num() > device.shared_tokens_num() &&
+      !state.kv_cache_manager->has_sliding_window()) {
+    return true;
+  }
+  // Earlier chunks already occupy their windows in the live snapshot. Only
+  // the candidate needs window growth in addition to its full history.
+  reservations.emplace_back(
+      candidate, candidate->num_tokens(), chunk_end_tokens);
+  const CacheCapacityStatus status =
+      state.kv_cache_manager->check_cache_capacity(reservations, check);
+  reservations.pop_back();
+  return status != CacheCapacityStatus::WAIT_FOR_CAPACITY;
+}
+
+size_t SchedulerPolicy::prefill_chunk_end(const Sequence& sequence,
+                                          size_t token_budget,
+                                          const SchedulerState& state) const {
+  const size_t cached_tokens = sequence.kv_cache_tokens_num();
+  size_t chunk_end =
+      std::min(cached_tokens + token_budget, sequence.num_tokens());
+  if (state.enable_prefix_cache && sequence.is_prefill_stage() &&
+      has_linear_attention_layers(state.model_args)) {
+    const size_t chunk_stride =
+        static_cast<size_t>(prefill_policy_.chunk_tokens());
+    const size_t aligned = chunk_end / chunk_stride * chunk_stride;
+    if (aligned > cached_tokens) {
+      chunk_end = aligned;
+    }
+  }
+  return chunk_end;
+}
+
 bool SchedulerPolicy::allocate_for_prefill(Sequence* seq,
                                            size_t token_budget,
                                            size_t* actual_tokens,
@@ -634,17 +684,8 @@ bool SchedulerPolicy::allocate_for_prefill(Sequence* seq,
   }
 
   const size_t kv_cache_tokens_num = seq->kv_cache_tokens_num();
-  size_t max_handle_num_tokens =
-      std::min(kv_cache_tokens_num + token_budget, seq->num_tokens());
-  if (has_linear_attention_layers(state.model_args) &&
-      state.enable_prefix_cache && seq->is_prefill_stage()) {
-    const size_t chunk_stride =
-        static_cast<size_t>(prefill_policy_.chunk_tokens());
-    const size_t aligned = max_handle_num_tokens / chunk_stride * chunk_stride;
-    if (aligned > kv_cache_tokens_num) {
-      max_handle_num_tokens = aligned;
-    }
-  }
+  const size_t max_handle_num_tokens =
+      prefill_chunk_end(*seq, token_budget, state);
 
   CHECK_GT(max_handle_num_tokens, kv_cache_tokens_num);
   *actual_tokens = max_handle_num_tokens - kv_cache_tokens_num;

@@ -116,9 +116,11 @@ class CompositeBlockManager final {
 
   BlockManager* leaf_of(BlockType type) const;
 
-  CacheGrowthRequirements cache_growth_requirements(const Sequence& sequence,
-                                                    size_t num_tokens,
-                                                    int32_t dp_rank) const;
+  CacheGrowthRequirements cache_growth_requirements(
+      const Sequence& sequence,
+      size_t num_tokens,
+      int32_t dp_rank,
+      std::optional<size_t> chunk_end_tokens = std::nullopt) const;
   CacheCapacitySnapshot capacity_snapshot(int32_t dp_rank) const;
 
   // Stats use the shared pool when enabled, otherwise the capacity leaf.

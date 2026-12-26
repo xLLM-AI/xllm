@@ -748,6 +748,11 @@ TEST(VmmKVPageAllocatorImplTest,
   ASSERT_TRUE(allocator.register_model("model", /*num_layers=*/2));
   EXPECT_EQ(allocator.get_num_available_virt_pages("model", /*dp_rank=*/0), 3);
   ASSERT_TRUE(backend.try_reserve_pages("weights", /*dp_rank=*/0, 5));
+  const auto constrained = allocator.page_capacity("model", /*dp_rank=*/0);
+  EXPECT_EQ(constrained.unmapped_virtual_pages, 3u);
+  EXPECT_EQ(constrained.reserved_virtual_pages, 0u);
+  EXPECT_EQ(constrained.available_physical_pages, 7u);
+  EXPECT_EQ(constrained.physical_pages_per_virtual_page, 4u);
   EXPECT_EQ(allocator.get_num_available_virt_pages("model", /*dp_rank=*/0), 1);
   EXPECT_EQ(allocator.get_num_free_virt_pages("model", /*dp_rank=*/0), 3);
   backend.release_pages("weights", /*dp_rank=*/0, 5);
@@ -757,6 +762,10 @@ TEST(VmmKVPageAllocatorImplTest,
   ASSERT_NE(page, nullptr);
   allocator.free_kv_cache_pages("model", /*dp_rank=*/0, {page->page_id()});
   ASSERT_TRUE(backend.try_reserve_pages("weights", /*dp_rank=*/0, 8));
+  const auto prepaid = allocator.page_capacity("model", /*dp_rank=*/0);
+  EXPECT_EQ(prepaid.unmapped_virtual_pages, 2u);
+  EXPECT_EQ(prepaid.reserved_virtual_pages, 1u);
+  EXPECT_EQ(prepaid.available_physical_pages, 0u);
   EXPECT_EQ(allocator.get_num_available_virt_pages("model", /*dp_rank=*/0), 1);
   auto resident = allocator.alloc_kv_cache_page("model", /*dp_rank=*/0);
   ASSERT_NE(resident, nullptr);
@@ -771,6 +780,9 @@ TEST(VmmKVPageAllocatorImplTest,
   EXPECT_EQ(allocator.get_num_available_virt_pages("model", /*dp_rank=*/0), 0);
   complete_suspend(allocator, backend, "model", *plan);
   EXPECT_EQ(backend.available_pages("model", /*dp_rank=*/0), 12);
+  const auto suspended = allocator.page_capacity("model", /*dp_rank=*/0);
+  EXPECT_EQ(suspended.available_physical_pages, 0u);
+  EXPECT_EQ(suspended.physical_pages_per_virtual_page, 4u);
   EXPECT_EQ(allocator.get_num_available_virt_pages("model", /*dp_rank=*/0), 0);
 }
 
@@ -1084,7 +1096,14 @@ TEST(VmmKVPageAllocatorImplTest,
   EXPECT_TRUE(backend.wait_until_map_started());
   EXPECT_EQ(backend.available_pages("model", /*dp_rank=*/0), 16);
   EXPECT_EQ(backend.available_pages("model", /*dp_rank=*/1), 16);
-  EXPECT_GT(allocator.get_num_available_virt_pages("model", /*dp_rank=*/0), 0);
+  // Neither the executing batch nor the queued one is usable until mapped.
+  for (int32_t dp_rank = 0; dp_rank < 2; ++dp_rank) {
+    const auto pending = allocator.page_capacity("model", dp_rank);
+    EXPECT_EQ(pending.unmapped_virtual_pages, 8u);
+    EXPECT_EQ(pending.reserved_virtual_pages, 0u);
+    EXPECT_EQ(pending.available_physical_pages, 16u);
+    EXPECT_EQ(available_virtual_pages(pending), 8u);
+  }
   std::promise<void> unregister_started;
   auto unregistering =
       std::async(std::launch::async, [&allocator, &unregister_started] {
@@ -1304,10 +1323,15 @@ TEST(VmmKVPageAllocatorImplTest, MlaShortagePreservesPhysicalBudget) {
                                        /*num_layers=*/2,
                                        /*physical_pages_per_virtual_page=*/18));
   ASSERT_TRUE(backend.try_reserve_pages("weights", /*dp_rank=*/0, 19));
+  const auto shortage = allocator.page_capacity("mla", /*dp_rank=*/0);
+  EXPECT_EQ(shortage.available_physical_pages, 17u);
+  EXPECT_EQ(shortage.physical_pages_per_virtual_page, 18u);
+  EXPECT_EQ(available_virtual_pages(shortage), 0u);
   EXPECT_EQ(allocator.alloc_kv_cache_page("mla", /*dp_rank=*/0), nullptr);
   EXPECT_EQ(backend.available_pages("mla", /*dp_rank=*/0), 17);
   EXPECT_EQ(allocator.get_num_free_virt_pages("mla", /*dp_rank=*/0), 2);
   backend.release_pages("weights", /*dp_rank=*/0, 1);
+  EXPECT_EQ(allocator.get_num_available_virt_pages("mla", /*dp_rank=*/0), 1u);
   EXPECT_NE(allocator.alloc_kv_cache_page("mla", /*dp_rank=*/0), nullptr);
   EXPECT_EQ(backend.available_pages("mla", /*dp_rank=*/0), 0);
 }

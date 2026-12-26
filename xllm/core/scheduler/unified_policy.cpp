@@ -113,6 +113,10 @@ void UnifiedPolicy::schedule_from_unified_queue(
     preempted_request_vec.emplace_back(std::move(request));
   };
   std::list<std::shared_ptr<Request>> deferred_prefill;
+  std::vector<KVCacheManager::KVCacheReservation> prefill_reservations;
+  prefill_reservations.reserve(
+      std::min(unified.size(), budget.remaining_seq_budget));
+  CacheCapacityCheck capacity_check = CacheCapacityCheck::AVAILABLE_CAPACITY;
   bool is_preempt_iterator_valid = true;
   auto preempt_iterator = std::prev(unified.end());
 
@@ -288,20 +292,38 @@ void UnifiedPolicy::schedule_from_unified_queue(
       size_t current_step_handle_tokens =
           max_handle_num_tokens - kv_cache_tokens_num;
 
-      bool alloc_success = false;
       if (host_cache_enabled) {
         state.kv_cache_manager->trim_host_cache(sequence.get(),
                                                 selected_restore);
-        alloc_success = state.kv_cache_manager->allocate(sequence.get(),
-                                                         max_handle_num_tokens);
-      } else {
-        alloc_success = state.kv_cache_manager->allocate(sequence.get(),
-                                                         max_handle_num_tokens);
       }
-      if (!alloc_success) {
+      // The first row can always probe the allocator. Subsequent prefills
+      // must leave room for histories already admitted in this batch.
+      const bool is_prefill = sequence->is_prefill_stage();
+      bool can_allocate = true;
+      if (is_prefill && !state.running_sequences.empty()) {
+        if (sequence->dp_rank() < 0) {
+          sequence->set_dp_rank(state.kv_cache_manager->select_dp_rank());
+        }
+        can_allocate = can_admit_prefill(sequence.get(),
+                                         max_handle_num_tokens,
+                                         prefill_reservations,
+                                         capacity_check,
+                                         state);
+      }
+      if (!can_allocate || !state.kv_cache_manager->allocate(
+                               sequence.get(), max_handle_num_tokens)) {
+        if (!can_allocate) {
+          state.kv_cache_manager->release_prefill_match(sequence.get());
+        }
         blocks_exhausted = true;
         budget.kv_allocation_deferred = true;
         break;
+      }
+      if (is_prefill) {
+        prefill_reservations.emplace_back(sequence.get(),
+                                          sequence->num_tokens());
+      } else {
+        capacity_check = CacheCapacityCheck::PRESERVE_DECODE_HEADROOM;
       }
 
       allocated_tokens += current_step_handle_tokens;

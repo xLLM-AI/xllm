@@ -195,9 +195,15 @@ class HostOffloadPageAllocator final : public VmmKVPageAllocator {
   void trim_kv_cache(const std::string& /*model_id*/,
                      int32_t /*dp_rank*/) override {}
 
-  size_t get_num_available_virt_pages(const std::string& /*model_id*/,
-                                      int32_t /*dp_rank*/) const override {
-    return max_pages_ - mapped_pages_.size();
+  VmmKVPageCapacity page_capacity(const std::string& model_id,
+                                  int32_t dp_rank) const override {
+    const size_t available = max_pages_ - mapped_pages_.size();
+    const size_t reserved = get_num_reserved_virt_pages(model_id, dp_rank);
+    const size_t cost = phy_pages_per_virt_page(model_id);
+    return {.unmapped_virtual_pages = available - reserved,
+            .reserved_virtual_pages = reserved,
+            .available_physical_pages = (available - reserved) * cost,
+            .physical_pages_per_virtual_page = cost};
   }
   size_t get_num_inuse_virt_pages(const std::string& /*model_id*/,
                                   int32_t /*dp_rank*/) const override {
