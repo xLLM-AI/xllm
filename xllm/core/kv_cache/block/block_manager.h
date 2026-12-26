@@ -191,6 +191,16 @@ class BlockManager {
 
   virtual CacheBlockCapacity capacity_snapshot() const;
 
+  virtual std::optional<CacheGrowthReservation> reserve_history_blocks(
+      size_t count,
+      SlabPlacement* placement = nullptr) {
+    CacheGrowthReservation reservation(allocate(count, placement));
+    if (reservation.size() != count) {
+      return std::nullopt;
+    }
+    return reservation;
+  }
+
   // Count up to limit expired blocks eligible for reuse without evicting
   // cache entries. A subsequent reservation rechecks ownership.
   virtual size_t num_recyclable_window_blocks(const Slice<Block>& /*expired*/,

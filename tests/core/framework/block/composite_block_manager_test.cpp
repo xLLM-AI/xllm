@@ -201,7 +201,6 @@ class TestVmmKVPageAllocator final : public VmmKVPageAllocator {
  public:
   explicit TestVmmKVPageAllocator(int32_t dp_size, size_t max_pages_per_dp = 1)
       : allocated_pages_(dp_size),
-        next_page_ids_(dp_size, 0),
         admission_page_limits_(dp_size, 0),
         max_pages_per_dp_(max_pages_per_dp) {}
 
@@ -214,19 +213,24 @@ class TestVmmKVPageAllocator final : public VmmKVPageAllocator {
     ++prealloc_starts;
   }
 
-  std::unique_ptr<VmmKVPageState> alloc_kv_cache_page(
+  std::optional<VmmKVPageBatch> reserve_kv_cache_pages(
       const std::string& model_id,
-      int32_t dp_rank) override {
+      int32_t dp_rank,
+      size_t count) override {
     if (before_allocate) {
       before_allocate();
     }
     allocation_requests.emplace_back(model_id, dp_rank);
-    if (allocated_pages_.at(dp_rank).size() >= max_pages_per_dp_) {
-      return nullptr;
+    if (count > max_pages_per_dp_ - allocated_pages_.at(dp_rank).size()) {
+      return std::nullopt;
     }
-    const int64_t page_id = next_page_ids_.at(dp_rank)++;
-    allocated_pages_.at(dp_rank).insert(page_id);
-    return std::make_unique<VmmKVPageState>(page_id, page_size());
+    VmmKVPageBatch batch;
+    for (int64_t id = 0; batch.page_ids.size() < count; ++id) {
+      if (allocated_pages_.at(dp_rank).insert(id).second) {
+        batch.page_ids.push_back(id);
+      }
+    }
+    return batch;
   }
 
   void free_kv_cache_pages(
@@ -286,7 +290,6 @@ class TestVmmKVPageAllocator final : public VmmKVPageAllocator {
 
  private:
   std::vector<std::set<int64_t>> allocated_pages_;
-  std::vector<int64_t> next_page_ids_;
   std::vector<size_t> admission_page_limits_;
   size_t max_pages_per_dp_;
 };
@@ -1878,7 +1881,82 @@ TEST(CompositeBlockManagerTest, VirtualHistoryPlanningDoesNotMapPages) {
   manager.deallocate_for_sequence(&sequence, /*cache_prefix=*/false);
 }
 
-TEST(CompositeBlockManagerTest, PagedShortageReturnsPagesToInjectedAllocator) {
+TEST(CompositeBlockManagerTest, RecurrentShortageCancelsVirtualHistoryGrowth) {
+  TestVmmKVPageAllocator allocator(/*dp_size=*/1, /*max_pages_per_dp=*/3);
+  BlockManager::Options options;
+  options.num_blocks(12)
+      .block_size(4)
+      .enable_vmm_kvcache(true)
+      .virtual_block_bytes(kVmmBlockBytes)
+      .model_id(kInjectedCacheModel)
+      .enable_prefix_cache(false)
+      .enable_linear_state(true)
+      .linear_state_num_slots(2)
+      .enable_disagg_pd(true);
+  CompositeBlockManager manager(
+      build_composite_partitions(options, /*dp_rank=*/0, &allocator), options);
+  manager.reserve_virtual_memory_padding_blocks();
+  Sequence active = MakeTestSequence(0, {1, 2, 3, 4});
+  ASSERT_TRUE(manager.allocate_sequence(&active, 4));
+  const int32_t live_id = active.kv_state().blocks(BlockType::KV).front().id();
+
+  // The only writable state slot is busy. History borrows two blocks from
+  // the padding page and needs two more pages before discovering the shortage.
+  Sequence waiting = MakeTestSequence(1, std::vector<int32_t>(32, 2));
+  EXPECT_FALSE(manager.allocate_sequence(&waiting, 32));
+  EXPECT_FALSE(waiting.kv_state().has_any_blocks());
+  EXPECT_EQ(allocator.released_pages.size(), 2u);
+  EXPECT_EQ(allocator.get_num_inuse_virt_pages(kInjectedCacheModel, 0), 1u);
+  EXPECT_EQ(active.kv_state().blocks(BlockType::KV).front().id(), live_id);
+
+  manager.deallocate_for_sequence(&active, /*cache_prefix=*/false);
+  ASSERT_TRUE(manager.allocate_sequence(&waiting, 32));
+  const auto history = waiting.kv_state().blocks(BlockType::KV);
+  ASSERT_EQ(history.size(), 8u);
+  const auto* leaf = manager.leaf_entries().at(BlockType::KV).leaf;
+  for (const Block& block : history) {
+    EXPECT_EQ(block.manager(), leaf);
+  }
+  EXPECT_EQ(waiting.kv_state().num_blocks(BlockType::LINEAR), 1u);
+  waiting.kv_state().start_pd_receive(/*target_tokens=*/32);
+  auto receive = waiting.kv_state().pd_transfer();
+  manager.deallocate_for_sequence(&waiting, /*cache_prefix=*/false);
+  EXPECT_EQ(allocator.get_num_inuse_virt_pages(kInjectedCacheModel, 0), 3u);
+  EXPECT_FALSE(receive->prepare_pull({}));
+  receive.reset();
+  EXPECT_EQ(allocator.get_num_inuse_virt_pages(kInjectedCacheModel, 0), 1u);
+}
+
+TEST(CompositeBlockManagerTest, UncommittedVirtualPagesRemainPrivate) {
+  TestVmmKVPageAllocator allocator(/*dp_size=*/1, /*max_pages_per_dp=*/2);
+  BlockManager::Options options;
+  options.num_blocks(8)
+      .block_size(4)
+      .virtual_block_bytes(kVmmBlockBytes)
+      .model_id(kInjectedCacheModel);
+  VmmKVBlockManager leaf(options, allocator, /*dp_rank=*/0);
+  leaf.reserve_virtual_memory_padding_blocks();
+  auto pending = leaf.reserve_history_blocks(4);
+  ASSERT_TRUE(pending);
+  EXPECT_EQ(pending->size(), 4u);
+  EXPECT_TRUE(leaf.allocate(1).empty());
+  pending.reset();
+  EXPECT_EQ(leaf.num_used_blocks(), 0u);
+  EXPECT_EQ(allocator.get_num_inuse_virt_pages(kInjectedCacheModel, 0), 1u);
+
+  auto retry = leaf.reserve_history_blocks(4);
+  ASSERT_TRUE(retry);
+  auto blocks = std::move(*retry).take_blocks();
+  ASSERT_EQ(blocks.size(), 4u);
+  auto neighbors = leaf.allocate(3);
+  ASSERT_EQ(neighbors.size(), 3u);
+  blocks.clear();
+  EXPECT_EQ(allocator.get_num_inuse_virt_pages(kInjectedCacheModel, 0), 2u);
+  neighbors.clear();
+  EXPECT_EQ(allocator.get_num_inuse_virt_pages(kInjectedCacheModel, 0), 1u);
+}
+
+TEST(CompositeBlockManagerTest, PagedShortageRejectsGrowthBeforeMapping) {
   TestVmmKVPageAllocator allocator(/*dp_size=*/1);
   BlockManager::Options options;
   options.num_blocks(8)
@@ -1889,20 +1967,19 @@ TEST(CompositeBlockManagerTest, PagedShortageReturnsPagesToInjectedAllocator) {
   auto leaves = build_composite_partitions(options, /*dp_rank=*/0, &allocator);
   BlockManager& leaf = *leaves.begin()->second.leaf;
 
-  // One page holds four blocks. A five-block request must release its partial
-  // allocation, making the same page capacity available to the next request.
+  // One page holds four blocks. Reject both pages as a batch.
   EXPECT_TRUE(leaf.allocate(/*num_blocks=*/5).empty());
   EXPECT_EQ(
       allocator.get_num_inuse_virt_pages(kInjectedCacheModel, /*dp_rank=*/0),
       0u);
-  ASSERT_EQ(allocator.released_pages.size(), 1u);
+  EXPECT_TRUE(allocator.released_pages.empty());
   std::vector<Block> blocks = leaf.allocate(/*num_blocks=*/1);
   ASSERT_EQ(blocks.size(), 1u);
   blocks.clear();
   EXPECT_EQ(
       allocator.get_num_inuse_virt_pages(kInjectedCacheModel, /*dp_rank=*/0),
       0u);
-  EXPECT_EQ(allocator.released_pages.size(), 2u);
+  EXPECT_EQ(allocator.released_pages.size(), 1u);
 }
 
 TEST(CompositeBlockManagerTest, VirtualPrefixRetainsPagesAndReusesBlockIds) {
@@ -1939,6 +2016,24 @@ TEST(CompositeBlockManagerTest, VirtualPrefixRetainsPagesAndReusesBlockIds) {
     EXPECT_EQ(leaf.num_used_blocks(), 0u);
   }
   EXPECT_EQ(allocator.released_pages.size(), 1u);
+}
+
+TEST(CompositeBlockManagerTest, VirtualGrowthEvictsOnlyTheUnfundedTail) {
+  TestVmmKVPageAllocator allocator(/*dp_size=*/1, /*max_pages_per_dp=*/2);
+  allocator.set_admission_page_limit(/*dp_rank=*/0, 2);
+  auto manager = make_vmm_prefix_manager(allocator);
+  manager->reserve_virtual_memory_padding_blocks();
+  const std::vector<int32_t> tokens(12, 7);
+  auto prefix = manager->allocate(3);
+  ASSERT_EQ(prefix.size(), 3u);
+  manager->cache(tokens, prefix);
+  manager->release(prefix);
+
+  // The unissued page supplies four blocks. Only one cached block must go.
+  auto growth = manager->allocate(5);
+  ASSERT_EQ(growth.size(), 5u);
+  EXPECT_EQ(manager->num_blocks_in_prefix_cache(), 2u);
+  EXPECT_EQ(manager->allocate_shared(tokens).size(), 2u);
 }
 
 TEST(CompositeBlockManagerTest, VirtualPrefixEvictsIdleBlocksUnderPressure) {
