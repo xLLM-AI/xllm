@@ -48,6 +48,7 @@ namespace xllm {
 class CacheTableLayout;
 class StaticKVBlockPool;
 class StaticKVLayout;
+class VmmKVBlockPool;
 
 class BlockManager {
  public:
@@ -93,6 +94,7 @@ class BlockManager {
     PROPERTY(std::shared_ptr<const StaticKVLayout>, shared_layout);
     PROPERTY(std::shared_ptr<StaticKVBlockPool>, shared_block_pool);
     PROPERTY(size_t, virtual_block_bytes) = 0;
+    PROPERTY(std::shared_ptr<VmmKVBlockPool>, virtual_block_pool);
     PROPERTY(std::string, model_id);
     PROPERTY(std::shared_ptr<KVCacheEventJournal>, event_journal);
     PROPERTY(KVCacheEventScope, event_scope);

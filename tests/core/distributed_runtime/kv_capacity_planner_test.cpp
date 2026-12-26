@@ -20,6 +20,8 @@ limitations under the License.
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <utility>
+#include <vector>
 
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/load_config.h"
@@ -99,7 +101,7 @@ TEST_F(KVCapacityPlannerTest, RejectsUnsupportedDeviceBeforePool) {
 }
 
 #if defined(USE_NPU)
-TEST_F(KVCapacityPlannerTest, RejectsGroupedTargetAndKPoolDraftBeforePool) {
+TEST_F(KVCapacityPlannerTest, RejectsKPoolAndGroupedDraftBeforePool) {
   const auto target = capacity();
   args_.model_type("glm5_next")
       .index_n_heads(1)
@@ -116,7 +118,74 @@ TEST_F(KVCapacityPlannerTest, RejectsGroupedTargetAndKPoolDraftBeforePool) {
       .index_head_dim(8)
       .sliding_window(128)
       .compress_ratios({1, 4, 128});
-  expect_rejection(KVCacheEstimator(grouped).estimate(estimate_), "grouped");
+  const auto grouped_draft = KVCacheEstimator(grouped).estimate(estimate_);
+  expect_rejection(target, "grouped draft", &grouped_draft);
+}
+
+TEST_F(KVCapacityPlannerTest, BudgetsDeepSeekV4ProHistoryAfterResidentState) {
+  std::vector<int32_t> ratios(61, 128);
+  for (size_t layer = 2; layer < ratios.size(); layer += 2) {
+    ratios[layer] = 4;
+  }
+  args_.model_type("deepseek_v4")
+      .n_layers(61)
+      .head_dim(512)
+      .index_head_dim(128)
+      .sliding_window(128)
+      .compress_ratios(std::move(ratios));
+  estimate_.cache_size_in_bytes = 1024 * kPageSize;
+  auto target = capacity();
+  ASSERT_EQ(target.swa_count(), 8);
+  // Every layer has a BF16 window. C4 has two pairs of FP32 accumulators
+  // with doubled widths, C128 has one pair at the original head width.
+  const int64_t resident_bytes =
+      target.swa_count() * 128 *
+      (61 * 512 * 2 + 30 * 2 * (512 + 128) * 2 * 4 + 31 * 512 * 2 * 4);
+  // 96 C4 blocks need 6 KEY, 1 INDEX and 1 scale page on each of
+  // 30 layers. Three C128 blocks need 1 KEY page on each of 31 layers.
+  constexpr size_t kPages = 30 * 8 + 31;
+  const auto layout = KVCapacityPlanner::prepare_virtual_memory(
+      options_, target, nullptr, [&](int64_t reserved) -> size_t {
+        EXPECT_EQ(reserved, resident_bytes);
+        return kPages;
+      });
+  ASSERT_TRUE(layout);
+  EXPECT_EQ(target.swa_count(), 8);
+  EXPECT_EQ(target.c4_count(), 96);
+  EXPECT_EQ(target.c128_count(), 3);
+  EXPECT_EQ(target.n_blocks(), 384);
+  EXPECT_EQ(target.cache_size_in_bytes(), resident_bytes + kPages * kPageSize);
+  EXPECT_EQ(layout->block_capacity(kPages - 1, kPageSize), 256u);
+}
+
+TEST_F(KVCapacityPlannerTest, RejectsUnsupportedCompressedHistoryBeforePool) {
+  args_.model_type("deepseek_v4")
+      .n_layers(3)
+      .head_dim(512)
+      .index_head_dim(128)
+      .sliding_window(128)
+      .compress_ratios({1, 4, 128});
+  const auto target = capacity();
+  expect_rejection(target, "speculative", &target);
+  options_.devices({torch::Device(torch::kPrivateUse1, 0),
+                    torch::Device(torch::kPrivateUse1, 1)});
+  expect_rejection(target, "one NPU");
+  options_.devices({torch::Device(torch::kPrivateUse1, 0)});
+  options_.enable_disagg_pd(true);
+  expect_rejection(target, "local device-only");
+  options_.enable_disagg_pd(false).host_blocks_factor(2.0);
+  expect_rejection(target, "local device-only");
+  options_.host_blocks_factor(0.0);
+  LoadConfig::get_instance().enable_vmm_weights(true);
+  expect_rejection(target, "resident window");
+  LoadConfig::get_instance().enable_vmm_weights(false);
+  options_.enable_prefix_cache(true);
+  args_.compress_ratios({1, 4, 4});
+  expect_rejection(capacity(), "requires both C4 and C128");
+  args_.model_type("deepseek_v41")
+      .compress_ratios({0, 1, 2})
+      .kv_source_layer_ids({1, 2});
+  expect_rejection(capacity(), "DeepSeek V4.1");
 }
 
 TEST_F(KVCapacityPlannerTest, RejectsUnsupportedStorageFormatsBeforePool) {

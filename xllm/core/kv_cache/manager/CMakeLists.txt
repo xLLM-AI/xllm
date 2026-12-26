@@ -63,6 +63,7 @@ cc_library(
     :cache_restore
     :kv_cache_block
     :kv_cache_memory_interfaces
+    :kv_cache_shape
     :kv_cache_events
     :config
     :common

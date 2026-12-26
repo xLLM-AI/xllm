@@ -31,6 +31,7 @@ limitations under the License.
 #include "core/kv_cache/block/concurrent_block_manager_impl.h"
 #include "core/kv_cache/block/linear_state_block_manager.h"
 #include "core/kv_cache/block/sliding_window_block_manager.h"
+#include "core/kv_cache/block/vmm_history_block_manager.h"
 #include "core/kv_cache/layout/cache_restore.h"
 #include "core/kv_cache/layout/cache_table_layout.h"
 #include "core/kv_cache/layout/history_growth_plan.h"
@@ -494,6 +495,12 @@ CompositeBlockManager::PartitionMap build_composite_partitions(
   }
 
   const auto& tables = options.cache_tables();
+  std::shared_ptr<VmmKVBlockPool> virtual_pool;
+  if (options.enable_vmm_kvcache()) {
+    CHECK(page_allocator);
+    virtual_pool =
+        std::make_shared<VmmKVBlockPool>(*page_allocator, model_id, dp_rank);
+  }
   // A standalone partition set can contain several leaves in one pool.
   // Only unambiguous pool aliases can serve legacy callers.
   std::map<BlockType, size_t> binding_counts;
@@ -523,7 +530,8 @@ CompositeBlockManager::PartitionMap build_composite_partitions(
     if (sliding) {
       CHECK_GT(options.swa_num_blocks(), 0u)
           << "swa_num_blocks must be provided by the KV cache estimator";
-      opts.num_blocks(options.swa_num_blocks())
+      opts.enable_vmm_kvcache(false)
+          .num_blocks(options.swa_num_blocks())
           .sliding_window_size(partition.sliding_window());
       if (const auto* decoder = decoder_window(options)) {
         auto decoder_opts = opts;
@@ -541,7 +549,12 @@ CompositeBlockManager::PartitionMap build_composite_partitions(
       leaf = std::make_unique<SlidingWindowBlockManager>(opts);
     } else {
       opts.num_blocks(options.num_blocks() / partition.compression_ratio());
-      leaf = std::make_unique<BlockManagerImpl>(opts);
+      if (virtual_pool) {
+        opts.virtual_block_pool(virtual_pool);
+        leaf = std::make_unique<VmmHistoryBlockManager>(opts);
+      } else {
+        leaf = std::make_unique<BlockManagerImpl>(opts);
+      }
     }
     auto legacy_type = key;
     if (!tables && key && binding_counts.at(*key) != 1) {
@@ -570,6 +583,9 @@ CompositeBlockManager::CompositeBlockManager(PartitionMap partitions,
   CHECK(!partitions_.empty());
   for (const auto& [id, entry] : partitions_) {
     CHECK(id == entry.leaf->partition_id());
+    if (const auto& pool = entry.leaf->options().virtual_block_pool()) {
+      virtual_block_pool_ = pool;
+    }
     const bool supports_prefix_cache =
         entry.leaf->options().enable_prefix_cache();
     CHECK(entry.legacy_type.has_value() ||
@@ -864,6 +880,24 @@ bool CompositeBlockManager::allocate_sequence(Sequence* seq,
       return false;
     }
     staged.emplace(id, std::move(*growth));
+  }
+
+  // All logical handles (including the resident window) must be available
+  // before charging the workers for one atomic history mapping.
+  if (virtual_block_pool_) {
+    std::vector<VmmKVBlockPool::Growth> histories;
+    for (auto& [id, growth] : staged) {
+      auto& leaf = *partitions_.at(id).leaf;
+      if (leaf.options().virtual_block_pool()) {
+        if (histories.empty()) {
+          histories.reserve(staged.size());
+        }
+        histories.emplace_back(leaf, growth.reservation);
+      }
+    }
+    if (!histories.empty() && !virtual_block_pool_->reserve_growth(histories)) {
+      return false;
+    }
   }
 
   // Retire borrowed window sources before publication can expose them again.
@@ -1579,6 +1613,17 @@ size_t CompositeBlockManager::num_total_blocks() const {
 }
 
 void CompositeBlockManager::reserve_virtual_memory_padding_blocks() {
+  if (virtual_block_pool_) {
+    VmmKVBlocks padding;
+    padding.reserve(partitions_.size());
+    for (const auto& [id, entry] : partitions_) {
+      if (entry.leaf->options().virtual_block_pool()) {
+        padding.push_back({{CacheNamespace::MAIN, id.ordinal}, {0}});
+      }
+    }
+    virtual_block_pool_->reserve_padding(std::move(padding));
+    return;
+  }
   for (auto& [id, entry] : partitions_) {
     entry.leaf->reserve_virtual_memory_padding_blocks();
   }

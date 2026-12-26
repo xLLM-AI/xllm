@@ -81,11 +81,14 @@ cc_library(
     composite_block_manager
   HDRS
     composite_block_manager.h
+    vmm_history_block_manager.h
   SRCS
     composite_block_manager.cpp
+    vmm_history_block_manager.cpp
   DEPS
     :block
     :kv_cache_block
+    :kv_cache_memory_interfaces
     :history_growth_plan
     :recurrent_state_growth_plan
     :sliding_window_retention

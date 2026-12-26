@@ -21,6 +21,7 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "core/kv_cache/layout/kv_cache_allocation.h"
 #include "core/kv_cache/layout/model_cache_layout.h"
 #include "core/kv_cache/layout/vmm_kv_layout.h"
 #include "core/kv_cache/storage/vmm_kv_registry.h"
@@ -30,39 +31,37 @@ namespace {
 
 class VmmKVTensorAllocator final : public KVTensorAllocator {
  public:
-  VmmKVTensorAllocator(VmmKVRegistry& registry,
-                       const std::string& model_id,
-                       VmmKVPartition partition,
-                       int64_t num_layers,
-                       const std::vector<CacheAllocationRow>& rows,
-                       int64_t num_blocks)
-      : num_layers_(num_layers) {
-    for (const auto& row : rows) {
-      if (row.layers().empty() ||
-          VmmKVLayout::placement(row.role()) == CachePlacement::RESIDENT) {
-        continue;
-      }
-      std::vector<bool> owned(num_layers, false);
-      for (int32_t layer : row.layers()) {
-        owned.at(layer) = true;
-      }
-      auto tensors = registry.create_tensors(model_id,
-                                             partition,
-                                             row.role(),
-                                             row.bind(num_blocks),
-                                             row.dtype(),
-                                             num_layers,
-                                             owned);
-      // Views share their physical row and never reserve a second region.
-      for (const auto& view : row.views()) {
-        std::vector<torch::Tensor> aliases(num_layers);
-        for (int32_t layer : row.layers()) {
-          aliases[layer] = tensors[layer].narrow(-1, view.offset, view.width);
-        }
-        bind(view.role, std::move(aliases));
-      }
-      bind(row.role(), std::move(tensors));
+  explicit VmmKVTensorAllocator(int64_t num_layers) : num_layers_(num_layers) {}
+
+  void bind_row(VmmKVRegistry& registry,
+                const std::string& model_id,
+                VmmKVPartition partition,
+                const CacheAllocationRow& row,
+                int64_t num_blocks) {
+    if (row.layers().empty() ||
+        VmmKVLayout::placement(row.role()) == CachePlacement::RESIDENT) {
+      return;
     }
+    std::vector<bool> owned(num_layers_, false);
+    for (int32_t layer : row.layers()) {
+      owned.at(layer) = true;
+    }
+    auto tensors = registry.create_tensors(model_id,
+                                           partition,
+                                           row.role(),
+                                           row.bind(num_blocks),
+                                           row.dtype(),
+                                           num_layers_,
+                                           owned);
+    // Views share their physical row and never reserve a second region.
+    for (const auto& view : row.views()) {
+      std::vector<torch::Tensor> aliases(num_layers_);
+      for (int32_t layer : row.layers()) {
+        aliases[layer] = tensors[layer].narrow(-1, view.offset, view.width);
+      }
+      bind(view.role, row.layers(), std::move(aliases));
+    }
+    bind(row.role(), row.layers(), std::move(tensors));
   }
 
   void begin_layer(int64_t layer_id) override {
@@ -89,9 +88,20 @@ class VmmKVTensorAllocator final : public KVTensorAllocator {
   }
 
  private:
-  void bind(KVCacheTensorRole role, std::vector<torch::Tensor> tensors) {
-    const bool inserted = tensors_.emplace(role, std::move(tensors)).second;
-    CHECK(inserted) << "Duplicate virtual cache tensor " << role.to_string();
+  void bind(KVCacheTensorRole role,
+            const std::vector<int32_t>& layers,
+            std::vector<torch::Tensor> tensors) {
+    // C4 and C128 both own KEY tensors, on disjoint sets of layers.
+    const auto [it, inserted] = tensors_.try_emplace(role, std::move(tensors));
+    if (inserted) {
+      return;
+    }
+    for (int32_t layer : layers) {
+      CHECK(!it->second[layer].defined())
+          << "Duplicate virtual cache tensor " << role.to_string()
+          << " for layer " << layer;
+      it->second[layer] = std::move(tensors[layer]);
+    }
   }
 
   int64_t num_layers_;
@@ -101,6 +111,34 @@ class VmmKVTensorAllocator final : public KVTensorAllocator {
 };
 
 }  // namespace
+
+std::shared_ptr<KVTensorAllocator> create_vmm_kv_tensor_allocator(
+    VmmKVRegistry& registry,
+    const std::string& model_id,
+    CacheNamespace cache_namespace,
+    const KVCacheAllocation& allocation) {
+  const auto& layout = *allocation.layout;
+  const auto& counts = allocation.shape.key_cache_shape();
+  if (!layout.is_grouped()) {
+    return create_vmm_kv_tensor_allocator(
+        registry, model_id, cache_namespace, layout, counts.at(0));
+  }
+
+  CHECK(!layout.grouped_kv_reuse())
+      << "Virtual memory does not support DeepSeek V4.1 history";
+  auto allocator = std::make_shared<VmmKVTensorAllocator>(layout.num_layers());
+  for (const auto& slot : layout.cache_tables().history()) {
+    // The wire shape always includes both pools, even if only C128 is active.
+    const int64_t blocks = counts.at(slot.pool == BlockType::C4 ? 1 : 2);
+    const VmmKVPartition partition{cache_namespace, slot.partition_id.ordinal};
+    for (const auto& row : layout.allocation_rows()) {
+      if (row.pool() == slot.pool) {
+        allocator->bind_row(registry, model_id, partition, row, blocks);
+      }
+    }
+  }
+  return allocator;
+}
 
 std::shared_ptr<KVTensorAllocator> create_vmm_kv_tensor_allocator(
     VmmKVRegistry& registry,
@@ -125,8 +163,11 @@ std::shared_ptr<KVTensorAllocator> create_vmm_kv_tensor_allocator(
     int64_t num_layers,
     const std::vector<CacheAllocationRow>& rows,
     int64_t num_blocks) {
-  return std::make_shared<VmmKVTensorAllocator>(
-      registry, model_id, partition, num_layers, rows, num_blocks);
+  auto allocator = std::make_shared<VmmKVTensorAllocator>(num_layers);
+  for (const auto& row : rows) {
+    allocator->bind_row(registry, model_id, partition, row, num_blocks);
+  }
+  return allocator;
 }
 
 }  // namespace xllm

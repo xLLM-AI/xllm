@@ -161,6 +161,9 @@ if(USE_NPU)
     SRCS
       vmm_cache_execution_test.cpp
     DEPS
+      :batch
+      :common_layers
+      :kv_cache_manager_factory
       :distributed_runtime
       :kv_cache_manager
       :kv_cache
@@ -171,6 +174,7 @@ if(USE_NPU)
   set_tests_properties(
     VmmCacheExecutionTest.Glm53SharesIndexAndMapsMtpTogether
     VmmCacheExecutionTest.Qwen38KeepsRecurrentStateResident
+    VmmCacheExecutionTest.DeepSeekV4ProRestoresCompressedHistory
     PROPERTIES TIMEOUT 90 RUN_SERIAL TRUE
   )
 

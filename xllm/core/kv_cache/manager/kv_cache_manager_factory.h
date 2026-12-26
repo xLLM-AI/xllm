@@ -33,6 +33,7 @@ class KVTransferCoordinatorBase;
 class ModelArgs;
 class PrefillPolicy;
 class VmmKVLayout;
+class VmmKVPageAllocatorImpl;
 
 struct KVCacheManagerFactoryResult final {
   std::unique_ptr<KVCacheManager> manager;
@@ -52,7 +53,8 @@ class KVCacheManagerFactory final {
       int32_t dp_size = 1,
       std::optional<HostCacheValidationOptions> host_validation_options =
           std::nullopt,
-      const VmmKVLayout* shared_vmm_layout = nullptr);
+      const VmmKVLayout* shared_vmm_layout = nullptr,
+      VmmKVPageAllocatorImpl* page_allocator = nullptr);
 };
 
 }  // namespace xllm

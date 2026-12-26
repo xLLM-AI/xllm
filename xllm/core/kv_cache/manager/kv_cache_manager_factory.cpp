@@ -47,7 +47,8 @@ KVCacheManagerFactoryResult KVCacheManagerFactory::create(
     std::shared_ptr<KVTransferCoordinatorBase> transfer_coordinator,
     int32_t dp_size,
     std::optional<HostCacheValidationOptions> host_validation_options,
-    const VmmKVLayout* shared_vmm_layout) {
+    const VmmKVLayout* shared_vmm_layout,
+    VmmKVPageAllocatorImpl* page_allocator) {
   CHECK_GT(world_size, 0) << "world_size must be greater than 0";
   CHECK_GT(dp_size, 0) << "dp_size must be greater than 0";
   if (options.enable_linear_state()) {
@@ -186,37 +187,45 @@ KVCacheManagerFactoryResult KVCacheManagerFactory::create(
     }
   }
 
-  VmmKVPageAllocator* page_allocator = nullptr;
   if (options.enable_vmm_kvcache()) {
+    if (!page_allocator) {
+      page_allocator =
+          &DistributedVmmCoordinator::get_instance().vmm_kv_page_allocator();
+    }
     std::optional<VmmKVLayout> component_layout;
     if (shared_vmm_layout == nullptr) {
       component_layout.emplace(kv_cache_capacity);
     }
     const VmmKVLayout& tensors =
         shared_vmm_layout == nullptr ? *component_layout : *shared_vmm_layout;
-    auto& allocator =
-        DistributedVmmCoordinator::get_instance().vmm_kv_page_allocator();
-    const size_t page_size = allocator.page_size();
-    const VmmKVPageLayout layout = tensors.page_layout(page_size);
-    const size_t physical_pages = tensors.physical_pages(page_size);
-    const size_t blocks_per_page = layout.blocks_per_page();
-    // Leave the tensor shape unchanged, but expose only complete page groups
-    // to the scheduler. This prevents mapping past a short final tensor page.
-    const size_t virtual_pages =
-        static_cast<size_t>(kv_cache_capacity.n_blocks()) / blocks_per_page;
-    CHECK_GT(virtual_pages, 0)
-        << "KV cache must fit one complete VM page group";
-    CHECK(allocator.register_model(
-        model_id, model_args.n_layers(), physical_pages, virtual_pages));
-    const size_t usable_pages = allocator.get_num_total_virt_pages(model_id);
-    CHECK_GT(usable_pages, 0) << "Physical pool cannot fit one VM page group";
-    const size_t usable_blocks = usable_pages * blocks_per_page;
-    LOG(INFO) << "Virtual KV cache: blocks=" << usable_blocks
-              << ", blocks_per_page=" << blocks_per_page
-              << ", physical_pages_per_group=" << physical_pages;
-    options.virtual_block_bytes(layout.block_bytes())
-        .num_blocks(static_cast<uint32_t>(usable_blocks));
-    page_allocator = &allocator;
+    if (model_layout.is_grouped()) {
+      CHECK(page_allocator->register_partitioned_model(model_id,
+                                                       model_args.n_layers()));
+      options.num_blocks(static_cast<uint32_t>(kv_cache_capacity.n_blocks()))
+          .virtual_history_layout(std::make_shared<VmmKVLayout>(tensors));
+    } else {
+      const size_t page_size = page_allocator->page_size();
+      const VmmKVPageLayout layout = tensors.page_layout(page_size);
+      const size_t physical_pages = tensors.physical_pages(page_size);
+      const size_t blocks_per_page = layout.blocks_per_page();
+      // Leave the tensor shape unchanged, but expose only complete page groups
+      // to the scheduler. This prevents mapping past a short final tensor page.
+      const size_t virtual_pages =
+          static_cast<size_t>(kv_cache_capacity.n_blocks()) / blocks_per_page;
+      CHECK_GT(virtual_pages, 0)
+          << "KV cache must fit one complete VM page group";
+      CHECK(page_allocator->register_model(
+          model_id, model_args.n_layers(), physical_pages, virtual_pages));
+      const size_t usable_pages =
+          page_allocator->get_num_total_virt_pages(model_id);
+      CHECK_GT(usable_pages, 0) << "Physical pool cannot fit one VM page group";
+      const size_t usable_blocks = usable_pages * blocks_per_page;
+      LOG(INFO) << "Virtual KV cache: blocks=" << usable_blocks
+                << ", blocks_per_page=" << blocks_per_page
+                << ", physical_pages_per_group=" << physical_pages;
+      options.virtual_block_bytes(layout.block_bytes())
+          .num_blocks(static_cast<uint32_t>(usable_blocks));
+    }
   }
   if (options.enable_host_offload()) {
     CHECK(transfer_coordinator != nullptr)

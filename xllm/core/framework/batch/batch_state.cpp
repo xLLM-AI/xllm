@@ -19,14 +19,11 @@ limitations under the License.
 #include <glog/logging.h>
 #include <torch/torch.h>
 
-#include <algorithm>
-#include <numeric>
 #include <utility>
 
 #include "core/framework/batch/forward_input_builder.h"
 #include "core/framework/config/parallel_config.h"
 #include "core/framework/model/model_args.h"
-#include "core/kv_cache/block/block_manager.h"
 
 namespace xllm {
 
@@ -128,36 +125,24 @@ BatchInputData BatchState::prepare_batch_input() {
     }
   }
   if (forward_cache_lease_ == nullptr) {
-    const auto needs_execution_lease = [](Slice<Block> blocks) {
-      const auto block = std::find_if(
-          blocks.begin(), blocks.end(), [](const Block& candidate) {
-            return candidate.is_valid();
-          });
-      return block != blocks.end() && block->manager() != nullptr &&
-             block->manager()->options().enable_vmm_kvcache();
-    };
-    std::vector<Block> retained_blocks;
-    size_t block_count = 0;
-    for (auto* sequence : sequence_plan_.sequences()) {
-      const auto blocks = sequence->kv_state().blocks(BlockType::KV);
-      if (!sequence->kv_state().pd_transfer() &&
-          needs_execution_lease(blocks)) {
+    std::vector<Slice<Block>> histories;
+    for (const auto* sequence : sequence_plan_.sequences()) {
+      const auto& state = sequence->kv_state();
+      if (!state.pd_transfer()) {
+        state.collect_virtual_history(histories);
+      }
+    }
+    if (!histories.empty() || !pending_cache_leases_.empty()) {
+      size_t block_count = 0;
+      for (const auto blocks : histories) {
         block_count += blocks.size();
       }
-    }
-    retained_blocks.reserve(block_count);
-    for (auto* sequence : sequence_plan_.sequences()) {
-      const auto blocks = sequence->kv_state().blocks(BlockType::KV);
-      if (sequence->kv_state().pd_transfer() ||
-          !needs_execution_lease(blocks)) {
-        continue;
+      std::vector<Block> retained_blocks;
+      retained_blocks.reserve(block_count);
+      for (const auto blocks : histories) {
+        retained_blocks.insert(
+            retained_blocks.end(), blocks.begin(), blocks.end());
       }
-      // Static aliases affect recurrent copy-on-write and Host offload
-      // eligibility. Only mapped KV needs an extra forward alias.
-      retained_blocks.insert(
-          retained_blocks.end(), blocks.begin(), blocks.end());
-    }
-    if (!retained_blocks.empty() || !pending_cache_leases_.empty()) {
       forward_cache_lease_ = std::make_shared<KVCacheBlockLease>(
           std::move(retained_blocks), std::move(pending_cache_leases_));
     }

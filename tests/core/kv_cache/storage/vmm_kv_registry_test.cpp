@@ -33,6 +33,7 @@ limitations under the License.
 #include "core/framework/allocator/virtual_memory/physical_page_pool.h"
 #include "core/framework/allocator/virtual_memory/shared_physical_page_mapping.h"
 #include "core/kv_cache/layout/cache_allocation_row.h"
+#include "core/kv_cache/layout/kv_cache_allocation.h"
 #include "core/kv_cache/layout/model_cache_layout.h"
 #include "core/kv_cache/storage/kv_cache.h"
 #include "core/kv_cache/storage/vmm_kv_tensor_allocator.h"
@@ -49,6 +50,23 @@ constexpr int64_t kBlockSize = 128;
 constexpr int64_t kLatentSize = 512;
 constexpr int64_t kRopeSize = 64;
 constexpr int64_t kIndexSize = 128;
+
+void capture_copy(c10_npu::NPUGraph& graph,
+                  aclrtStream stream,
+                  const torch::Tensor& source,
+                  const torch::Tensor& destination) {
+  graph.capture_begin(
+      c10_npu::graph_pool_handle(),
+      aclmdlRICaptureMode::ACL_MODEL_RI_CAPTURE_MODE_THREAD_LOCAL);
+  const aclError status = aclrtMemcpyAsync(destination.data_ptr(),
+                                           destination.nbytes(),
+                                           source.data_ptr(),
+                                           source.nbytes(),
+                                           ACL_MEMCPY_DEVICE_TO_DEVICE,
+                                           stream);
+  graph.capture_end();
+  ASSERT_EQ(status, ACL_SUCCESS);
+}
 
 void fill_block_pattern(const torch::Tensor& tensor,
                         int64_t block_id,
@@ -321,17 +339,8 @@ TEST_F(VmmKVRegistryTest, GraphReplaysAfterRemappingCachePages) {
       c10_npu::getStreamFromPool(/*isHighPriority=*/false, device_.index());
   c10_npu::NPUStreamGuard stream_guard(stream);
   c10_npu::NPUGraph graph;
-  graph.capture_begin(
-      c10_npu::graph_pool_handle(),
-      aclmdlRICaptureMode::ACL_MODEL_RI_CAPTURE_MODE_THREAD_LOCAL);
-  const aclError status = aclrtMemcpyAsync(values.front().data_ptr(),
-                                           page_size_,
-                                           keys.front().data_ptr(),
-                                           page_size_,
-                                           ACL_MEMCPY_DEVICE_TO_DEVICE,
-                                           stream.stream());
-  graph.capture_end();
-  ASSERT_EQ(status, ACL_SUCCESS);
+  ASSERT_NO_FATAL_FAILURE(
+      capture_copy(graph, stream.stream(), keys.front(), values.front()));
   fill_block_pattern(keys.front(), /*block_id=*/0, /*pattern=*/11);
   graph.replay();
   ASSERT_EQ(aclrtSynchronizeStream(stream.stream()), ACL_SUCCESS);
@@ -828,20 +837,16 @@ TEST_F(VmmCompressedKVCacheRegistryTest, DeepSeekV4ProMapsOnlyTouchedC4Pages) {
       .compress_ratios(std::move(ratios));
   CacheLayoutOptions options;
   options.block_size = kBlockSize;
-  const ModelCacheLayout layout(args, options);
-  const auto& tables = layout.cache_tables();
+  auto layout = std::make_shared<const ModelCacheLayout>(args, options);
+  const auto& tables = layout->cache_tables();
   const auto& slot = tables.slots().at(tables.history_slot(4));
   const VmmKVPartition c4{CacheNamespace::MAIN, slot.partition_id.ordinal};
-  std::vector<CacheAllocationRow> rows;
-  rows.reserve(3);
-  for (const auto& row : layout.allocation_rows()) {
-    if (row.pool() == BlockType::C4) {
-      rows.push_back(row);
-    }
-  }
-  constexpr int64_t kBlocks = 129;
+  constexpr int64_t kBlocks = 160;
+  KVCacheCapacity capacity;
+  capacity.swa_count(3).c4_count(kBlocks).c128_count(5);
+  const KVCacheAllocation allocation{KVCacheShape(capacity, *layout), layout};
   auto allocator = create_vmm_kv_tensor_allocator(
-      registry_, "pro", c4, layout.num_layers(), rows, kBlocks);
+      registry_, "pro", CacheNamespace::MAIN, allocation);
   allocator->begin_layer(2);
   auto scale = allocator->allocate(
       Role::INDEX_SCALE, {kBlocks, kBlockSize, 1}, torch::kFloat16, device_);
@@ -864,6 +869,90 @@ TEST_F(VmmCompressedKVCacheRegistryTest, DeepSeekV4ProMapsOnlyTouchedC4Pages) {
   expect_block_pattern(scale, 128, 99);
   ASSERT_TRUE(registry_.unmap_blocks("pro", c4, {128}));
   EXPECT_EQ(pool.num_available(), pool_pages());
+}
+
+TEST_F(VmmKVRegistryTest, DeepSeekV4GraphReplaysAcrossHistoryPartitions) {
+  ModelArgs args;
+  args.model_type("deepseek_v4")
+      .n_layers(3)
+      .head_dim(kLatentSize)
+      .index_head_dim(kIndexSize)
+      .sliding_window(kBlockSize)
+      .compress_ratios({1, 128, 4});
+  CacheLayoutOptions options;
+  options.block_size = kBlockSize;
+  auto layout = std::make_shared<const ModelCacheLayout>(args, options);
+  KVCacheCapacity capacity;
+  capacity.swa_count(3).c4_count(64).c128_count(2);
+  const KVCacheAllocation allocation{KVCacheShape(capacity, *layout), layout};
+  KVCacheCreateOptions storage(*layout);
+  storage.device(device_)
+      .model_id("v4")
+      .enable_vmm_kvcache(true)
+      .tensor_allocator(create_vmm_kv_tensor_allocator(
+          registry_, "v4", CacheNamespace::MAIN, allocation));
+  std::vector<KVCache> caches;
+  allocate_kv_caches(caches, allocation.shape, storage);
+  const auto& pool = PhysicalPagePool::get_instance();
+  EXPECT_EQ(pool.num_available(), kPoolPages);
+  const auto window = caches[2].get_swa_cache();
+  const auto state = caches[1].get_compress_kv_state();
+  fill_block_pattern(window, /*block_id=*/1, /*pattern=*/17);
+  fill_block_pattern(state, /*block_id=*/1, /*pattern=*/33);
+
+  const auto& tables = layout->cache_tables();
+  const auto partition = [&](int32_t ratio) {
+    const auto& slot = tables.slots().at(tables.history_slot(ratio));
+    return VmmKVPartition{CacheNamespace::MAIN, slot.partition_id.ordinal};
+  };
+  const auto c4 = partition(4);
+  const auto c128 = partition(128);
+  ASSERT_TRUE(registry_.map_blocks("v4", c4, {1}));
+  EXPECT_EQ(pool.num_available(), 1u);
+  ASSERT_TRUE(registry_.map_blocks("v4", c128, {1}));
+  EXPECT_EQ(pool.num_available(), 0u);
+  const auto source = caches[2].get_k_cache()[1];
+  const auto destination = caches[1].get_k_cache()[1];
+  const auto index = caches[2].get_index_cache();
+  const auto scale = caches[2].get_indexer_cache_scale();
+  ASSERT_TRUE(scale);
+  fill_block_pattern(index, /*block_id=*/1, /*pattern=*/51);
+  fill_block_pattern(*scale, /*block_id=*/1, /*pattern=*/67);
+
+  const auto stream =
+      c10_npu::getStreamFromPool(/*isHighPriority=*/false, device_.index());
+  c10_npu::NPUStreamGuard stream_guard(stream);
+  c10_npu::NPUGraph graph;
+  ASSERT_NO_FATAL_FAILURE(
+      capture_copy(graph, stream.stream(), source, destination));
+  const auto replay = [&](uint8_t pattern) {
+    fill_block_pattern(caches[2].get_k_cache(), /*block_id=*/1, pattern);
+    fill_block_pattern(caches[1].get_k_cache(), /*block_id=*/1, /*pattern=*/0);
+    graph.replay();
+    ASSERT_EQ(aclrtSynchronizeStream(stream.stream()), ACL_SUCCESS);
+    expect_block_pattern(caches[1].get_k_cache(), /*block_id=*/1, pattern);
+  };
+  replay(11);
+
+  // With a full pool the next C4 key takes C128's page. Rebinding C128
+  // then takes the original C4 key page while INDEX and SCALE stay shared.
+  const int32_t next = static_cast<int32_t>(page_size_ / source.nbytes());
+  ASSERT_TRUE(registry_.unmap_blocks("v4", c128, {1}));
+  expect_block_pattern(index, /*block_id=*/1, /*pattern=*/51);
+  expect_block_pattern(*scale, /*block_id=*/1, /*pattern=*/67);
+  ASSERT_TRUE(registry_.map_blocks("v4", c4, {next}));
+  ASSERT_TRUE(registry_.unmap_blocks("v4", c4, {1}));
+  ASSERT_TRUE(registry_.map_blocks("v4", c128, {1}));
+  ASSERT_TRUE(registry_.unmap_blocks("v4", c4, {next}));
+  ASSERT_TRUE(registry_.map_blocks("v4", c4, {1}));
+  replay(22);
+
+  ASSERT_TRUE(registry_.unmap_blocks("v4", c4, {1}));
+  expect_block_pattern(caches[1].get_k_cache(), /*block_id=*/1, /*pattern=*/22);
+  ASSERT_TRUE(registry_.unmap_blocks("v4", c128, {1}));
+  EXPECT_EQ(pool.num_available(), kPoolPages);
+  expect_block_pattern(window, /*block_id=*/1, /*pattern=*/17);
+  expect_block_pattern(state, /*block_id=*/1, /*pattern=*/33);
 }
 
 TEST_F(VmmKVRegistryTest, TransferRejectsBlocksThatDoNotDivideOnePage) {
