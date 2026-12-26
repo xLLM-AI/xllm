@@ -415,7 +415,7 @@ std::optional<StoppingChecker> VLMRequestFactory::build_stopping_checker(
   if (sp.stop.has_value()) {
     for (const auto& s : sp.stop.value()) {
       std::vector<int32_t> tmp_tokens;
-      if (!tokenizer_->encode(s, &tmp_tokens)) {
+      if (!tokenizer_->encode(s, &tmp_tokens) || tmp_tokens.empty()) {
         CALLBACK_WITH_ERROR(StatusCode::INVALID_ARGUMENT,
                             "Failed to encode stop sequence",
                             sp.service_request_id,

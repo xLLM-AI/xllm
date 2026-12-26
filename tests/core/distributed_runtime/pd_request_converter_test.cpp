@@ -274,6 +274,37 @@ TEST(PDRequestConverterTest, PreservesStopSequenceOrderAndMetadata) {
   EXPECT_EQ(std::get<int32_t>(stop_reason), 3);
 }
 
+TEST(PDRequestConverterTest, SkipsEmptyStopSequences) {
+  proto::DisaggRequest req;
+  req.set_max_tokens(4);
+  req.set_max_context_len(20);
+  req.set_eos_token_id(2);
+  auto* empty_stop = req.add_stop_sequences();
+  empty_stop->set_stop_string("empty");
+  auto* valid_stop = req.add_stop_sequences();
+  valid_stop->add_seq_tokens(4);
+  valid_stop->add_seq_tokens(5);
+  valid_stop->set_stop_string("valid");
+
+  StoppingChecker checker = make_pd_stopping_checker(req);
+
+  EXPECT_EQ(checker.get_stop_sequences(),
+            (std::vector<std::vector<int32_t>>{{4, 5}}));
+  EXPECT_EQ(checker.get_stop_strings(), (std::vector<std::string>{"valid"}));
+  EXPECT_EQ(checker.check(std::vector<int32_t>{1, 3},
+                          /*num_prompt_tokens=*/1),
+            FinishReason::NONE);
+
+  StopReason stop_reason;
+  EXPECT_EQ(checker.check(std::vector<int32_t>{1, 4, 5},
+                          /*num_prompt_tokens=*/1,
+                          /*matched_stop_token_count=*/nullptr,
+                          &stop_reason),
+            FinishReason::STOP);
+  ASSERT_TRUE(std::holds_alternative<std::string>(stop_reason));
+  EXPECT_EQ(std::get<std::string>(stop_reason), "valid");
+}
+
 TEST(PDRequestConverterTest, EnforcesMinTokensBeforeStopCriteria) {
   proto::DisaggRequest req;
   req.set_max_tokens(10);

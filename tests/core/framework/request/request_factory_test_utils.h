@@ -28,9 +28,10 @@ limitations under the License.
 namespace xllm::test {
 
 // Deterministic tokenizer for request factory tests. It encodes each character
-// to a token id inside the vocabulary range, and fails encoding of any text
-// containing the marker "FAIL" so tokenize and stop-sequence error paths can be
-// exercised independently.
+// to a token id inside the vocabulary range, fails encoding of any text
+// containing the marker "FAIL", and returns an empty token list for any text
+// containing the marker "EMPTY_TOKENS" so tokenize and stop-sequence error
+// paths can be exercised independently.
 class FakeTokenizer final : public Tokenizer {
  public:
   explicit FakeTokenizer(int32_t vocab_size) : vocab_size_(vocab_size) {}
@@ -42,6 +43,9 @@ class FakeTokenizer final : public Tokenizer {
       return false;
     }
     ids->clear();
+    if (text.find("EMPTY_TOKENS") != std::string_view::npos) {
+      return true;
+    }
     for (const char c : text) {
       ids->push_back(static_cast<int32_t>(static_cast<unsigned char>(c)) %
                      vocab_size_);

@@ -587,6 +587,25 @@ TEST_F(LLMRequestFactoryTest, FailsWhenStopSequenceEncodingFails) {
   EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
 }
 
+TEST_F(LLMRequestFactoryTest, FailsWhenStopSequenceEncodesToEmpty) {
+  auto factory = make_factory();
+  CallbackCapture capture;
+  RequestParams sp;
+  sp.stop = std::vector<std::string>{"EMPTY_TOKENS"};
+
+  auto request = factory->create(/*prompt=*/"hello world",
+                                 /*prompt_tokens=*/std::nullopt,
+                                 sp,
+                                 /*call=*/std::nullopt,
+                                 make_capture_callback(&capture));
+
+  EXPECT_EQ(request, nullptr);
+  ASSERT_TRUE(capture.status.has_value());
+  EXPECT_EQ(capture.status->code(), StatusCode::INVALID_ARGUMENT);
+  EXPECT_EQ(capture.status->message(), "Failed to encode stop sequence");
+  EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
+}
+
 TEST_F(LLMRequestFactoryTest, ContextErrorRetainsServiceCallbackOwnership) {
   auto factory = make_factory(/*vocab_size=*/1000, /*max_position=*/8);
   RequestParams params;

@@ -18,7 +18,10 @@ limitations under the License.
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <string>
 #include <unordered_set>
+#include <utility>
+#include <variant>
 #include <vector>
 
 namespace xllm {
@@ -139,6 +142,86 @@ TEST(StoppingCheckerTest, StopSequenceIgnoresOverlapPlaceholder) {
                           &matched_stop_token_count),
             FinishReason::STOP);
   EXPECT_EQ(matched_stop_token_count, 2);
+}
+
+TEST(StoppingCheckerTest, EmptyStopSequenceDoesNotCrashOrMatch) {
+  std::vector<int32_t> cleared_seq = {42, 43};
+  cleared_seq.clear();
+  std::vector<std::vector<int32_t>> stop_sequences;
+  stop_sequences.reserve(3);
+  stop_sequences.emplace_back();
+  stop_sequences.emplace_back(std::move(cleared_seq));
+  stop_sequences.emplace_back(std::vector<int32_t>{4, 5});
+
+  StoppingChecker checker(/*max_generated_tokens=*/4,
+                          /*max_context_len=*/32,
+                          /*eos_token=*/2,
+                          /*ignore_eos=*/false,
+                          /*stop_tokens=*/{},
+                          std::move(stop_sequences),
+                          /*stop_strings=*/{"empty", "cleared", "valid"});
+
+  size_t matched_stop_token_count = 99;
+  StopReason stop_reason;
+  EXPECT_EQ(checker.check(std::vector<int32_t>{1, 3},
+                          /*num_prompt_tokens=*/2,
+                          &matched_stop_token_count,
+                          &stop_reason),
+            FinishReason::NONE);
+  EXPECT_EQ(matched_stop_token_count, 0u);
+  EXPECT_TRUE(std::holds_alternative<std::monostate>(stop_reason));
+
+  EXPECT_EQ(checker.check(std::vector<int32_t>{1, 4, 5},
+                          /*num_prompt_tokens=*/1,
+                          &matched_stop_token_count,
+                          &stop_reason),
+            FinishReason::STOP);
+  EXPECT_EQ(matched_stop_token_count, 2u);
+  ASSERT_TRUE(std::holds_alternative<std::string>(stop_reason));
+  EXPECT_EQ(std::get<std::string>(stop_reason), "valid");
+
+  checker.set_stop_sequences({{}});
+  EXPECT_EQ(checker.check(std::vector<int32_t>{1, 4, 5},
+                          /*num_prompt_tokens=*/1),
+            FinishReason::NONE);
+}
+
+TEST(StoppingCheckerTest, EmptyGeneratedStopSequenceDoesNotCrashOrMatch) {
+  StoppingChecker checker(/*max_generated_tokens=*/4,
+                          /*max_context_len=*/32,
+                          /*eos_token=*/2,
+                          /*ignore_eos=*/false,
+                          /*stop_tokens=*/{},
+                          /*stop_sequences=*/{});
+  std::vector<int32_t> cleared_seq = {42};
+  cleared_seq.clear();
+  std::vector<std::vector<int32_t>> generated_sequences;
+  generated_sequences.reserve(3);
+  generated_sequences.emplace_back();
+  generated_sequences.emplace_back(std::move(cleared_seq));
+  generated_sequences.emplace_back(std::vector<int32_t>{6});
+  checker.set_generated_stop_sequences(
+      std::move(generated_sequences),
+      /*stop_strings=*/{"empty", "cleared", "."});
+
+  size_t matched_stop_token_count = 99;
+  StopReason stop_reason;
+  EXPECT_EQ(checker.check(std::vector<int32_t>{1, 3},
+                          /*num_prompt_tokens=*/1,
+                          &matched_stop_token_count,
+                          &stop_reason),
+            FinishReason::NONE);
+  EXPECT_EQ(matched_stop_token_count, 0u);
+  EXPECT_TRUE(std::holds_alternative<std::monostate>(stop_reason));
+
+  EXPECT_EQ(checker.check(std::vector<int32_t>{1, 6},
+                          /*num_prompt_tokens=*/1,
+                          &matched_stop_token_count,
+                          &stop_reason),
+            FinishReason::STOP);
+  EXPECT_EQ(matched_stop_token_count, 1u);
+  ASSERT_TRUE(std::holds_alternative<std::string>(stop_reason));
+  EXPECT_EQ(std::get<std::string>(stop_reason), ".");
 }
 
 }  // namespace
