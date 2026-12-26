@@ -12,10 +12,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-target_sources(xllm_omni_objects PRIVATE
-  dit_packed_codec.cpp
-  dit_packed_codec.h
-  dit_shared_memory_transport.h
-  dit_worker_transport.cpp
-  dit_worker_transport.h
+cc_library(
+  NAME
+    omni_transport
+  TYPE
+    OBJECT
+  HDRS
+    dit_packed_codec.h
+    dit_shared_memory_transport.h
+    dit_worker_transport.h
+  SRCS
+    dit_packed_codec.cpp
+    dit_worker_transport.cpp
+  DEPS
+    :omni_sdk
 )

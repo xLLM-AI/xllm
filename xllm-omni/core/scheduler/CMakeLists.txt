@@ -12,7 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-target_sources(xllm_omni_objects PRIVATE
-  dit_scheduler.cpp
-  dit_scheduler.h
+cc_library(
+  NAME
+    omni_scheduler
+  TYPE
+    OBJECT
+  HDRS
+    dit_scheduler.h
+  SRCS
+    dit_scheduler.cpp
+  DEPS
+    :omni_sdk
 )

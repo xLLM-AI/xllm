@@ -23,12 +23,12 @@ limitations under the License.
 #include <string>
 #include <vector>
 
-#include "api_service/call.h"
-#include "core/distributed_runtime/master.h"
 #include "xllm-omni/core/distributed_runtime/dit_engine.h"
 #include "xllm-omni/core/framework/model/dit_model_policy.h"
 #include "xllm-omni/core/framework/request/dit_request_params.h"
 #include "xllm-omni/core/scheduler/dit_scheduler.h"
+#include "xllm/api_service/call.h"
+#include "xllm/core/distributed_runtime/master.h"
 
 namespace xllm_omni {
 

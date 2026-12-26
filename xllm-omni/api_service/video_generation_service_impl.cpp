@@ -17,12 +17,12 @@ limitations under the License.
 
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
-#include "api_service/mm_service_utils.h"
-#include "core/util/binary_payload.h"
 #include "xllm-omni/api_service/video_jobs_service.h"
 #include "xllm-omni/core/distributed_runtime/dit_master.h"
 #include "xllm-omni/core/framework/config/dit_config.h"
 #include "xllm-omni/core/framework/request/dit_request_params.h"
+#include "xllm/api_service/mm_service_utils.h"
+#include "xllm/core/util/binary_payload.h"
 
 namespace xllm_omni {
 

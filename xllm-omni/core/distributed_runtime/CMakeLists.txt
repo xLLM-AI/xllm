@@ -12,15 +12,23 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-target_sources(xllm_omni_objects PRIVATE
-  dit_collective_service.cpp
-  dit_collective_service.h
-  dit_engine.cpp
-  dit_engine.h
-  dit_master.cpp
-  dit_master.h
-  dit_worker_model_codec.cpp
-  dit_worker_model_codec.h
-  dit_worker_service.cpp
-  dit_worker_service.h
+cc_library(
+  NAME
+    omni_distributed_runtime
+  TYPE
+    OBJECT
+  HDRS
+    dit_collective_service.h
+    dit_engine.h
+    dit_master.h
+    dit_worker_model_codec.h
+    dit_worker_service.h
+  SRCS
+    dit_collective_service.cpp
+    dit_engine.cpp
+    dit_master.cpp
+    dit_worker_model_codec.cpp
+    dit_worker_service.cpp
+  DEPS
+    :omni_sdk
 )

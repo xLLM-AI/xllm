@@ -25,10 +25,10 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
-#include "core/framework/config/execution_config.h"
-#include "core/runtime/forward_params.h"
-#include "worker.pb.h"
 #include "xllm-omni/core/transport/dit_shared_memory_transport.h"
+#include "xllm/core/framework/config/execution_config.h"
+#include "xllm/core/runtime/forward_params.h"
+#include "xllm/proto/worker.pb.h"
 
 namespace xllm_omni {
 namespace {

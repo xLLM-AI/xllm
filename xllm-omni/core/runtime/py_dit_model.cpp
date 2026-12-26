@@ -27,13 +27,13 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
-#include "core/framework/parallel_state/parallel_state.h"
-#include "core/framework/parallel_state/process_group.h"
-#include "core/util/pybind_helper.h"
-#include "models/py_model_helper.h"
 #include "xllm-omni/core/framework/config/dit_config.h"
 #include "xllm-omni/core/framework/model/dit_model_policy.h"
 #include "xllm-omni/core/framework/model_context/dit_model_context.h"
+#include "xllm/core/framework/parallel_state/parallel_state.h"
+#include "xllm/core/framework/parallel_state/process_group.h"
+#include "xllm/core/util/pybind_helper.h"
+#include "xllm/models/py_model_helper.h"
 
 namespace xllm_omni {
 namespace py = pybind11;

@@ -18,9 +18,9 @@ limitations under the License.
 #include <memory>
 #include <string>
 
-#include "core/platform/device.h"
 #include "xllm-omni/core/framework/parallel_state/dit_parallel_args.h"
 #include "xllm-omni/core/runtime/dit_forward_params.h"
+#include "xllm/core/platform/device.h"
 
 namespace brpc {
 class Channel;

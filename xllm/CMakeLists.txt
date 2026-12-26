@@ -1,4 +1,5 @@
 include(cc_binary)
+include(cc_library)
 
 include_directories(.)
 
@@ -67,9 +68,63 @@ add_subdirectory(models)
 add_subdirectory(parser)
 add_subdirectory(processors)
 add_subdirectory(proto)
-add_subdirectory(pybind)
 add_subdirectory(server)
 
+# One copy of the runtime owns registrations, configuration and protobuf
+# descriptors for the server, Python bindings, spawned workers and backends.
+cc_library(
+  NAME
+    xllm_core
+  TYPE
+    SHARED
+  SRCS
+    $<TARGET_OBJECTS:xllm_proto>
+)
+add_library(XLLM::core ALIAS xllm_core)
+set_target_properties(xllm_core PROPERTIES
+  EXPORT_NAME core
+  LINKER_LANGUAGE CXX
+  BUILD_WITH_INSTALL_RPATH ON
+)
+# ARM64 FFmpeg assembly references private transform tables with local
+# relocations. Keep those symbols local to the runtime that embeds libavutil.
+target_link_options(xllm_core PRIVATE "LINKER:--exclude-libs,libavutil.a")
+# Keep archives private. Entry points need their compile requirements without
+# pulling a second copy of the runtime into each executable or module.
+target_link_libraries(xllm_core
+  INTERFACE
+    $<BUILD_INTERFACE:$<COMPILE_ONLY:api_service>>
+  PRIVATE
+    :api_service
+    :master
+    :distributed_runtime
+    :distributed_vmm_coordinator
+    :worker_memory_resources
+    :config
+    :xllm_server
+    :model_loader
+    :kv_cache_store_config_validation
+    :util
+    $<$<BOOL:${USE_NPU}>:npu_startup>
+    unofficial::brpc::brpc
+    protobuf::libprotobuf
+    ${OpenCV_LIBS}
+    ${FFMPEG_LIBRARIES}
+)
+# These archives expose API entry points used only by consumers of the DSO.
+# Other private dependencies use normal on-demand archive extraction.
+foreach(archive IN ITEMS api_service master distributed_runtime config xllm_server
+                         models native_library extension_registry util kv_cache_store_config_validation)
+  set_property(TARGET xllm_core PROPERTY LINK_LIBRARY_OVERRIDE_${archive} WHOLE_ARCHIVE)
+endforeach()
+if(USE_NPU)
+  set_property(TARGET xllm_core PROPERTY LINK_LIBRARY_OVERRIDE_npu_startup WHOLE_ARCHIVE)
+  # Only the dynamically loaded backend calls the bthread condition API.
+  target_link_options(xllm_core PRIVATE "LINKER:--undefined=bthread_cond_init" "LINKER:-z,defs")
+endif()
+xllm_export_native_host(xllm_core)
+
+add_subdirectory(pybind)
 if(USE_NPU OR USE_CUDA OR USE_MUSA OR USE_MLU OR USE_DCU)
   add_subdirectory(entrypoints/spawn_worker)
 endif()
@@ -81,40 +136,23 @@ cc_binary(
   SRCS
     entrypoints/xllm.cpp
   DEPS
-    :distributed_vmm_coordinator
-    :worker_memory_resources
-    $<$<BOOL:${USE_NPU}>:npu_startup>
-    :config
-    :api_service
-    :xllm_server
-    :master
-    :model_loader
-    :kv_cache_store_config_validation
-    :util
+    :xllm_core
     absl::strings
     Boost::serialization
     gflags::gflags
     glog::glog
     Folly::folly
     nlohmann_json::nlohmann_json
+    torch
+    Python::Python
 )
 
-xllm_export_native_host(xllm)
-xllm_export_native_host(xllm_export)
-
 if(USE_NPU)
-  # Native backends use bthread conditions. Keep their object file from
-  # static brpc even when only a dynamically loaded backend calls them.
-  target_link_options(xllm PRIVATE "LINKER:--undefined=bthread_cond_init")
   include(npu_runtime)
-  foreach(_native_host xllm xllm_export)
+  foreach(_native_host xllm xllm_export xllm_core)
     xllm_configure_npu_runtime(${_native_host})
   endforeach()
-endif()
 
-target_link_libraries(xllm PRIVATE glog::glog unofficial::brpc::brpc protobuf::libprotobuf ${OpenCV_LIBS} ${FFMPEG_LIBRARIES})
-
-if(USE_NPU)
   set(COMMON_LIBS
       torch_npu
       torch_python
@@ -144,18 +182,17 @@ endif()
 if(USE_MSPTI)
   list(APPEND COMMON_LIBS mspti)
 endif()
-target_link_libraries(xllm PUBLIC ${COMMON_LIBS})
+target_link_libraries(xllm_core PRIVATE ${COMMON_LIBS})
+target_link_libraries(xllm PRIVATE ${COMMON_LIBS})
 if(USE_MUSA)
-  target_link_libraries(xllm PUBLIC atomic musa_python torch_cpu c10)
-endif()
-
-if(USE_MUSA)
-  target_link_options(xllm PRIVATE
+  target_link_libraries(xllm_core PRIVATE atomic musa_python torch_cpu c10)
+  target_link_options(xllm_core PRIVATE
     "LINKER:--whole-archive,$<TARGET_FILE:runtime>,--no-whole-archive"
   )
 endif()
 
-# install xllm
+install(TARGETS xllm_core EXPORT XLLMNativeTargets
+  LIBRARY DESTINATION . COMPONENT native_sdk)
 install(TARGETS xllm RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
 # Install all dependencies for xllm

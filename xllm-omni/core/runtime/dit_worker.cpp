@@ -24,18 +24,18 @@ limitations under the License.
 #include <algorithm>
 #include <utility>
 
-#include "core/common/metrics.h"
-#include "core/framework/parallel_state/parallel_state.h"
-#include "core/util/tensor_helper.h"
-#include "core/util/tensor_options.h"
-#include "core/util/timer.h"
-#include "core/util/utils.h"
-#include "worker.pb.h"
 #include "xllm-omni/core/framework/config/dit_config.h"
 #include "xllm-omni/core/framework/model/dit_model_policy.h"
 #include "xllm-omni/core/framework/model_context/dit_model_context.h"
 #include "xllm-omni/core/framework/model_loader/dit_model_loader.h"
 #include "xllm-omni/core/runtime/py_dit_model.h"
+#include "xllm/core/common/metrics.h"
+#include "xllm/core/framework/parallel_state/parallel_state.h"
+#include "xllm/core/util/tensor_helper.h"
+#include "xllm/core/util/tensor_options.h"
+#include "xllm/core/util/timer.h"
+#include "xllm/core/util/utils.h"
+#include "xllm/proto/worker.pb.h"
 
 DEFINE_COUNTER(dit_checkpoint_failures_total,
                "Failed DiT progress and cancellation checkpoint RPCs");

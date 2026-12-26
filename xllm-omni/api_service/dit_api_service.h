@@ -15,9 +15,9 @@ limitations under the License.
 
 #pragma once
 
-#include "api_service/api_service.h"
 #include "xllm-omni/api_service/image_generation_service_impl.h"
 #include "xllm-omni/api_service/video_generation_service_impl.h"
+#include "xllm/api_service/api_service.h"
 
 namespace xllm_omni {
 

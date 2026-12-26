@@ -19,9 +19,9 @@ limitations under the License.
 
 #include <vector>
 
-#include "core/framework/parallel_state/rank_generator.h"
-#include "core/util/net.h"
 #include "xllm-omni/core/framework/config/dit_config.h"
+#include "xllm/core/framework/parallel_state/rank_generator.h"
+#include "xllm/core/util/net.h"
 
 namespace xllm_omni {
 

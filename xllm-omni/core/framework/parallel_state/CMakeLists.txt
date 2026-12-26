@@ -12,8 +12,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-target_sources(xllm_omni_objects PRIVATE
-  dit_parallel_args.cpp
-  dit_parallel_args.h
-  minimax_h3_ref2va_topology.h
+cc_library(
+  NAME
+    omni_parallel_state
+  TYPE
+    OBJECT
+  HDRS
+    dit_parallel_args.h
+    minimax_h3_ref2va_topology.h
+  SRCS
+    dit_parallel_args.cpp
+  DEPS
+    :omni_sdk
 )

@@ -23,8 +23,8 @@ limitations under the License.
 #include <string_view>
 #include <vector>
 
-#include "core/util/tensor_helper.h"
-#include "tensor.pb.h"
+#include "xllm/core/util/tensor_helper.h"
+#include "xllm/proto/tensor.pb.h"
 
 namespace xllm_omni {
 

@@ -20,7 +20,7 @@ limitations under the License.
 #include <optional>
 #include <string>
 
-#include "core/common/options.h"
+#include "xllm/core/common/options.h"
 
 namespace xllm_omni {
 

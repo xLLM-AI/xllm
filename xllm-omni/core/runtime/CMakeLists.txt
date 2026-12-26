@@ -12,11 +12,20 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-target_sources(xllm_omni_objects PRIVATE
-  dit_forward_params.cpp
-  dit_forward_params.h
-  dit_worker.cpp
-  dit_worker.h
-  py_dit_model.cpp
-  py_dit_model.h
+cc_library(
+  NAME
+    omni_runtime
+  TYPE
+    OBJECT
+  HDRS
+    dit_forward_params.h
+    dit_worker.h
+    py_dit_model.h
+  SRCS
+    dit_forward_params.cpp
+    dit_worker.cpp
+    py_dit_model.cpp
+  DEPS
+    :omni_sdk
+    :omni_model_context
 )

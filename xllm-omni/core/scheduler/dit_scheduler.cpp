@@ -26,13 +26,13 @@ limitations under the License.
 #include <memory>
 #include <vector>
 
-#include "core/common/metrics.h"
-#include "core/common/types.h"
-#include "core/util/blocking_counter.h"
-#include "core/util/tensor_helper.h"
-#include "core/util/utils.h"
 #include "xllm-omni/core/distributed_runtime/dit_engine.h"
 #include "xllm-omni/core/framework/request/dit_request.h"
+#include "xllm/core/common/metrics.h"
+#include "xllm/core/common/types.h"
+#include "xllm/core/util/blocking_counter.h"
+#include "xllm/core/util/tensor_helper.h"
+#include "xllm/core/util/utils.h"
 
 namespace xllm_omni {
 

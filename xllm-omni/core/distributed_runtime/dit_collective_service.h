@@ -19,7 +19,7 @@ limitations under the License.
 #include <mutex>
 #include <unordered_map>
 
-#include "core/distributed_runtime/collective_service.h"
+#include "xllm/core/distributed_runtime/collective_service.h"
 
 namespace xllm_omni {
 

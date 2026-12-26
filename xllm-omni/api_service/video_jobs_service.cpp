@@ -29,14 +29,14 @@ limitations under the License.
 #include <unordered_map>
 #include <utility>
 
-#include "api_service/multipart_form_data.h"
-#include "api_service/openai_json.h"
-#include "api_service/request_id.h"
-#include "core/util/scope_guard.h"
-#include "core/util/uuid.h"
 #include "xllm-omni/api_service/video_request_adapter.h"
 #include "xllm-omni/core/distributed_runtime/dit_master.h"
 #include "xllm-omni/core/framework/config/dit_config.h"
+#include "xllm/api_service/multipart_form_data.h"
+#include "xllm/api_service/openai_json.h"
+#include "xllm/api_service/request_id.h"
+#include "xllm/core/util/scope_guard.h"
+#include "xllm/core/util/uuid.h"
 
 namespace xllm_omni {
 namespace {

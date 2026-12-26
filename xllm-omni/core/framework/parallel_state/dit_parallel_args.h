@@ -19,7 +19,7 @@ limitations under the License.
 #include <memory>
 #include <string>
 
-#include "core/framework/parallel_state/process_group.h"
+#include "xllm/core/framework/parallel_state/process_group.h"
 
 namespace xllm_omni {
 

@@ -22,7 +22,7 @@ limitations under the License.
 #include <string>
 #include <string_view>
 
-#include "core/util/json_reader.h"
+#include "xllm/core/util/json_reader.h"
 
 namespace xllm_omni {
 namespace {

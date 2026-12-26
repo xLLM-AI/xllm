@@ -81,6 +81,11 @@ bool wait_batch(TransferEngine* engine, BatchID batch_id) {
 
 }  // namespace
 
+MooncakeTransferEngineCore& MooncakeTransferEngineCore::get_instance() {
+  static MooncakeTransferEngineCore instance;
+  return instance;
+}
+
 MooncakeTransferEngineCore::~MooncakeTransferEngineCore() { shutdown(); }
 
 void MooncakeTransferEngineCore::shutdown() {

@@ -22,11 +22,11 @@ limitations under the License.
 #include <string>
 #include <vector>
 
-#include "core/distributed_runtime/distributed_worker_manager.h"
 #include "xllm-omni/core/distributed_runtime/dit_collective_service.h"
 #include "xllm-omni/core/framework/batch/dit_batch.h"
 #include "xllm-omni/core/framework/parallel_state/dit_parallel_args.h"
 #include "xllm-omni/core/transport/dit_worker_transport.h"
+#include "xllm/core/distributed_runtime/distributed_worker_manager.h"
 
 namespace xllm_omni {
 

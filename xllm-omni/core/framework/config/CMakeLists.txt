@@ -12,9 +12,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-target_sources(xllm_omni_objects PRIVATE
-  cache_dit_config.cpp
-  cache_dit_config.h
-  dit_config.cpp
-  dit_config.h
+cc_library(
+  NAME
+    omni_config
+  TYPE
+    OBJECT
+  HDRS
+    cache_dit_config.h
+    dit_config.h
+  SRCS
+    cache_dit_config.cpp
+    dit_config.cpp
+  DEPS
+    :omni_sdk
 )

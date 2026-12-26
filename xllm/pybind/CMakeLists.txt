@@ -12,12 +12,8 @@ pybind_extension(
   LINKDIRS
     ${TORCH_INSTALL_PREFIX}/lib
   DEPS
-    :config
-    :master
-    :request
-    :util
+    :xllm_core
     absl::strings
-    unofficial::brpc::brpc
     gflags::gflags
     glog::glog
     Python::Module

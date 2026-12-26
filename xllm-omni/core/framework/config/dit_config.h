@@ -19,10 +19,10 @@ limitations under the License.
 #include <nlohmann/json_fwd.hpp>
 #include <string>
 
-#include "core/common/macros.h"
-#include "core/framework/config/option_category.h"
-#include "core/util/json_reader.h"
 #include "xllm-omni/core/framework/config/cache_dit_config.h"
+#include "xllm/core/common/macros.h"
+#include "xllm/core/framework/config/option_category.h"
+#include "xllm/core/util/json_reader.h"
 
 namespace xllm_omni {
 

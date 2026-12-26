@@ -18,10 +18,10 @@ limitations under the License.
 
 #include <iostream>
 
-#include "dit.pb.h"
-#include "model_execution.pb.h"
 #include "xllm-omni/core/framework/model/dit_model_output.h"
 #include "xllm-omni/core/framework/model/dit_model_params.h"
+#include "xllm/proto/dit.pb.h"
+#include "xllm/proto/model_execution.pb.h"
 
 namespace xllm_omni {
 

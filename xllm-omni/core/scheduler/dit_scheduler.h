@@ -29,13 +29,13 @@ limitations under the License.
 #include <unordered_map>
 #include <vector>
 
-#include "core/common/macros.h"
-#include "core/common/types.h"
-#include "core/scheduler/scheduler_notifier.h"
-#include "core/util/threadpool.h"
 #include "xllm-omni/core/distributed_runtime/dit_engine.h"
 #include "xllm-omni/core/framework/batch/dit_batch.h"
 #include "xllm-omni/core/framework/request/dit_request.h"
+#include "xllm/core/common/macros.h"
+#include "xllm/core/common/types.h"
+#include "xllm/core/scheduler/scheduler_notifier.h"
+#include "xllm/core/util/threadpool.h"
 
 namespace xllm_omni {
 

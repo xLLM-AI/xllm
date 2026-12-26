@@ -16,7 +16,7 @@ limitations under the License.
 
 #include "xllm-omni/core/framework/request/dit_request_output.h"
 
-#include "core/common/metrics.h"
+#include "xllm/core/common/metrics.h"
 
 namespace xllm_omni {
 

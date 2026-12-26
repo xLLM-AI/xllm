@@ -23,15 +23,15 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
-#include "core/common/metrics.h"
-#include "core/framework/config/parallel_config_validation.h"
-#include "core/framework/config/service_config.h"
-#include "core/runtime/options.h"
-#include "core/util/scope_guard.h"
-#include "core/util/timer.h"
 #include "xllm-omni/core/distributed_runtime/dit_engine.h"
 #include "xllm-omni/core/framework/config/dit_config.h"
 #include "xllm-omni/core/framework/request/dit_request.h"
+#include "xllm/core/common/metrics.h"
+#include "xllm/core/framework/config/parallel_config_validation.h"
+#include "xllm/core/framework/config/service_config.h"
+#include "xllm/core/runtime/options.h"
+#include "xllm/core/util/scope_guard.h"
+#include "xllm/core/util/timer.h"
 
 namespace xllm_omni {
 

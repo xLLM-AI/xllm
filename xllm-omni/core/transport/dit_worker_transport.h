@@ -19,10 +19,10 @@ limitations under the License.
 
 #include <optional>
 
-#include "core/transport/worker_transport.h"
-#include "core/util/threadpool.h"
-#include "worker.pb.h"
 #include "xllm-omni/core/runtime/dit_forward_params.h"
+#include "xllm/core/transport/worker_transport.h"
+#include "xllm/core/util/threadpool.h"
+#include "xllm/proto/worker.pb.h"
 
 namespace xllm_omni {
 // Borrows the worker client's RPC connection and local transport buffers. The

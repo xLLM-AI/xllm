@@ -19,7 +19,7 @@ limitations under the License.
 
 #include <vector>
 
-#include "dit.pb.h"
+#include "xllm/proto/dit.pb.h"
 
 namespace xllm_omni {
 

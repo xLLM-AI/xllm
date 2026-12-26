@@ -22,11 +22,11 @@ limitations under the License.
 #include <string_view>
 #include <utility>
 
-#include "core/util/tensor_codec.h"
-#include "core/util/utils.h"
-#include "tensor.pb.h"
-#include "worker.pb.h"
 #include "xllm-omni/core/framework/request/dit_input_sources.h"
+#include "xllm/core/util/tensor_codec.h"
+#include "xllm/core/util/utils.h"
+#include "xllm/proto/tensor.pb.h"
+#include "xllm/proto/worker.pb.h"
 
 namespace xllm_omni {
 

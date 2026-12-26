@@ -44,6 +44,10 @@ Neuware SDK 和 torch_mlu 包路径。对于 MUSA 构建，需要将 `MUSA_HOME`
 `TORCH_MUSA_PYTHONPATH` 设置为匹配的 MUSA SDK 路径和 TorchMusa CMake 包前缀。
 使用 SDK 的项目从自身安装的设备厂商 SDK 中查找这些头文件。
 
+需要直接使用公共运行时的后端可以链接 `XLLM::core`，它指向安装目录中的 `libxllm_core.so`。
+在 `target_link_libraries` 中把 `XLLM::core` 放在 `XLLM::native_extension` 前面，
+让链接器在搜索 Torch 的静态依赖前，先从宿主运行时解析 protobuf 和 Abseil 符号。
+
 ## 构建扩展
 
 使用安装后的接口目标获取头文件、Torch 的 ABI 标志和后端定义。在 DSO（动态共享对象）

@@ -38,10 +38,7 @@ class MooncakeTransferEngineService;
 
 class MooncakeTransferEngineCore final {
  public:
-  static MooncakeTransferEngineCore& get_instance() {
-    static MooncakeTransferEngineCore instance;
-    return instance;
-  }
+  static MooncakeTransferEngineCore& get_instance();
 
   // Initialize the shared core. Only the first call takes effect.
   bool initialize(uint16_t listen_port, const torch::Device& device);

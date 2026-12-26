@@ -12,7 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-target_sources(xllm_omni_objects PRIVATE
-  dit_model_loader.cpp
-  dit_model_loader.h
+cc_library(
+  NAME
+    omni_model_loader
+  TYPE
+    OBJECT
+  HDRS
+    dit_model_loader.h
+  SRCS
+    dit_model_loader.cpp
+  DEPS
+    :omni_sdk
 )

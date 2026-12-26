@@ -50,10 +50,7 @@ struct WorkerMemoryCapacity {
 // lifecycle. Distributed operations are coordinated by a separate service.
 class WorkerMemoryResources final {
  public:
-  static WorkerMemoryResources& get_instance() {
-    static WorkerMemoryResources instance;
-    return instance;
-  }
+  static WorkerMemoryResources& get_instance();
 
   void init(const torch::Device& device);
   void init_physical_page_pool(int64_t num_pages, bool lazy = true);

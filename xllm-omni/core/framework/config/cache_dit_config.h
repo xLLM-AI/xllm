@@ -18,7 +18,7 @@ limitations under the License.
 #include <cstdint>
 #include <string>
 
-#include "cache_dit.pb.h"
+#include "xllm/proto/cache_dit.pb.h"
 
 namespace xllm_omni {
 // Resolved values, shared by service configuration and worker requests.

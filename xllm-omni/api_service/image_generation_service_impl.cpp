@@ -19,16 +19,16 @@ limitations under the License.
 
 #include <string>
 
-#include "api_service/mm_service_utils.h"
 #include "butil/base64.h"
-#include "core/common/instance_name.h"
-#include "core/common/types.h"
-#include "core/util/binary_payload.h"
-#include "core/util/utils.h"
-#include "core/util/uuid.h"
 #include "xllm-omni/core/distributed_runtime/dit_master.h"
 #include "xllm-omni/core/framework/request/dit_request_output.h"
 #include "xllm-omni/core/framework/request/dit_request_params.h"
+#include "xllm/api_service/mm_service_utils.h"
+#include "xllm/core/common/instance_name.h"
+#include "xllm/core/common/types.h"
+#include "xllm/core/util/binary_payload.h"
+#include "xllm/core/util/utils.h"
+#include "xllm/core/util/uuid.h"
 
 namespace xllm_omni {
 namespace {

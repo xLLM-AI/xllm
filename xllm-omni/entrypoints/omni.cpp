@@ -18,13 +18,13 @@ limitations under the License.
 
 #include <memory>
 
-#include "core/common/native_library.h"
-#include "core/framework/config/model_config.h"
-#include "server/server_backend.h"
 #include "xllm-omni/api_service/dit_api_service.h"
 #include "xllm-omni/core/distributed_runtime/dit_master.h"
 #include "xllm-omni/core/framework/config/dit_config.h"
 #include "xllm-omni/core/framework/model_loader/dit_model_loader.h"
+#include "xllm/core/common/native_library.h"
+#include "xllm/core/framework/config/model_config.h"
+#include "xllm/server/server_backend.h"
 
 DEFINE_NATIVE_LIBRARY()
 

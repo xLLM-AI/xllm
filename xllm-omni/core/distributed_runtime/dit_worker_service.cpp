@@ -20,12 +20,12 @@ limitations under the License.
 
 #include <utility>
 
-#include "core/common/metrics.h"
-#include "core/framework/parallel_state/parallel_args.h"
-#include "core/runtime/forward_params.h"
-#include "core/util/timer.h"
 #include "xllm-omni/core/distributed_runtime/dit_worker_model_codec.h"
 #include "xllm-omni/core/transport/dit_shared_memory_transport.h"
+#include "xllm/core/common/metrics.h"
+#include "xllm/core/framework/parallel_state/parallel_args.h"
+#include "xllm/core/runtime/forward_params.h"
+#include "xllm/core/util/timer.h"
 
 namespace xllm_omni {
 

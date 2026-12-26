@@ -12,4 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-target_sources(xllm_omni_objects PRIVATE omni.cpp)
+cc_library(
+  NAME
+    omni_entrypoints
+  TYPE
+    OBJECT
+  SRCS
+    omni.cpp
+  DEPS
+    :omni_sdk
+)

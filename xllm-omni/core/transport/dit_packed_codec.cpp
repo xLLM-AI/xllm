@@ -28,8 +28,8 @@ limitations under the License.
 #include <variant>
 #include <vector>
 
-#include "core/transport/packed_codec.h"
-#include "worker.pb.h"
+#include "xllm/core/transport/packed_codec.h"
+#include "xllm/proto/worker.pb.h"
 
 namespace xllm_omni {
 namespace {

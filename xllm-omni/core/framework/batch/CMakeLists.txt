@@ -12,9 +12,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-target_sources(xllm_omni_objects PRIVATE
-  dit_batch.cpp
-  dit_batch.h
-  dit_forward_input_builder.cpp
-  dit_forward_input_builder.h
+cc_library(
+  NAME
+    omni_batch
+  TYPE
+    OBJECT
+  HDRS
+    dit_batch.h
+    dit_forward_input_builder.h
+  SRCS
+    dit_batch.cpp
+    dit_forward_input_builder.cpp
+  DEPS
+    :omni_sdk
 )

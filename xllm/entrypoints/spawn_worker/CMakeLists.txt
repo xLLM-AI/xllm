@@ -9,10 +9,10 @@ cc_binary(
     spawn_worker_server.cpp
     spawn_worker_server_process.cpp
   DEPS
-    :distributed_runtime
-    $<$<BOOL:${USE_NPU}>:npu_startup>
+    :xllm_core
+    glog::glog
+    torch
     pybind11::embed
 )
 
-xllm_export_native_host(spawn_worker)
 add_dependencies(export_module spawn_worker)

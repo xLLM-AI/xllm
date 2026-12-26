@@ -26,11 +26,11 @@ limitations under the License.
 #include <string>
 #include <utility>
 
-#include "api_service/call.h"
-#include "dit.pb.h"
 #include "xllm-omni/core/framework/config/cache_dit_config.h"
 #include "xllm-omni/core/framework/request/dit_input_sources.h"
 #include "xllm-omni/core/framework/request/dit_request_output.h"
+#include "xllm/api_service/call.h"
+#include "xllm/proto/dit.pb.h"
 
 namespace xllm_omni {
 

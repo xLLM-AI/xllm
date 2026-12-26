@@ -24,11 +24,11 @@ limitations under the License.
 #include <string>
 #include <vector>
 
-#include "common.pb.h"
-#include "core/framework/request/request_base.h"
 #include "xllm-omni/core/framework/request/dit_request_output.h"
 #include "xllm-omni/core/framework/request/dit_request_state.h"
 #include "xllm-omni/core/runtime/dit_forward_params.h"
+#include "xllm/core/framework/request/request_base.h"
+#include "xllm/proto/common.pb.h"
 
 namespace xllm_omni {
 

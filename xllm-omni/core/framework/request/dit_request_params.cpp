@@ -19,18 +19,18 @@ limitations under the License.
 #include <cmath>
 #include <optional>
 
-#include "core/common/instance_name.h"
-#include "core/common/types.h"
-#include "core/framework/config/execution_config.h"
-#include "core/framework/config/load_config.h"
-#include "core/framework/config/model_config.h"
-#include "core/framework/multimodal/mm_codec.h"
-#include "core/util/tensor_codec.h"
-#include "core/util/utils.h"
-#include "core/util/uuid.h"
-#include "tensor.pb.h"
 #include "xllm-omni/core/framework/config/dit_config.h"
 #include "xllm-omni/core/framework/request/dit_source_decoder.h"
+#include "xllm/core/common/instance_name.h"
+#include "xllm/core/common/types.h"
+#include "xllm/core/framework/config/execution_config.h"
+#include "xllm/core/framework/config/load_config.h"
+#include "xllm/core/framework/config/model_config.h"
+#include "xllm/core/framework/multimodal/mm_codec.h"
+#include "xllm/core/util/tensor_codec.h"
+#include "xllm/core/util/utils.h"
+#include "xllm/core/util/uuid.h"
+#include "xllm/proto/tensor.pb.h"
 
 namespace xllm_omni {
 namespace {

@@ -21,9 +21,9 @@ limitations under the License.
 #include <unordered_map>
 #include <vector>
 
-#include "core/framework/quantization/quant_args.h"
-#include "core/framework/state_dict/state_dict.h"
-#include "core/framework/tokenizer/tokenizer_args.h"
+#include "xllm/core/framework/quantization/quant_args.h"
+#include "xllm/core/framework/state_dict/state_dict.h"
+#include "xllm/core/framework/tokenizer/tokenizer_args.h"
 
 namespace xllm_omni {
 

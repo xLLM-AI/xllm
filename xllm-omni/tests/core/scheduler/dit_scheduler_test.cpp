@@ -25,8 +25,8 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
-#include "core/framework/config/service_config.h"
-#include "core/util/scope_guard.h"
+#include "xllm/core/framework/config/service_config.h"
+#include "xllm/core/util/scope_guard.h"
 
 namespace xllm_omni {
 namespace {

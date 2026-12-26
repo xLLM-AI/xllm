@@ -24,10 +24,10 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
-#include "core/util/binary_payload.h"
-#include "core/util/pybind_helper.h"
 #include "xllm-omni/core/framework/config/dit_config.h"
 #include "xllm-omni/core/framework/request/dit_request_params.h"
+#include "xllm/core/util/binary_payload.h"
+#include "xllm/core/util/pybind_helper.h"
 
 namespace xllm_omni::api_service {
 namespace py = pybind11;

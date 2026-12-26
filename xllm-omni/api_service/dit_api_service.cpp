@@ -27,14 +27,14 @@ limitations under the License.
 #include <limits>
 #include <type_traits>
 
-#include "api_service/request_dispatch.h"
-#include "api_service/request_id.h"
-#include "api_service/rpc_request_metrics.h"
-#include "core/common/constants.h"
-#include "core/common/metrics.h"
-#include "core/framework/config/distributed_config.h"
-#include "core/util/closure_guard.h"
 #include "xllm-omni/core/distributed_runtime/dit_master.h"
+#include "xllm/api_service/request_dispatch.h"
+#include "xllm/api_service/request_id.h"
+#include "xllm/api_service/rpc_request_metrics.h"
+#include "xllm/core/common/constants.h"
+#include "xllm/core/common/metrics.h"
+#include "xllm/core/framework/config/distributed_config.h"
+#include "xllm/core/util/closure_guard.h"
 
 namespace xllm_omni {
 namespace {

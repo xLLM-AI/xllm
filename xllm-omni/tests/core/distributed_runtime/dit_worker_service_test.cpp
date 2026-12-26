@@ -20,10 +20,10 @@ limitations under the License.
 
 #include <future>
 
-#include "core/framework/parallel_state/parallel_args.h"
-#include "core/runtime/forward_params.h"
-#include "core/transport/shared_memory_transport.h"
-#include "core/util/net.h"
+#include "xllm/core/framework/parallel_state/parallel_args.h"
+#include "xllm/core/runtime/forward_params.h"
+#include "xllm/core/transport/shared_memory_transport.h"
+#include "xllm/core/util/net.h"
 
 namespace xllm_omni {
 namespace {

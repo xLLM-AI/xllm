@@ -22,8 +22,8 @@ limitations under the License.
 #include <iterator>
 #include <optional>
 
-#include "cache_dit.pb.h"
-#include "core/framework/config/config_utils.h"
+#include "xllm/core/framework/config/config_utils.h"
+#include "xllm/proto/cache_dit.pb.h"
 
 DEFINE_int32(sp_size, 1, "Sequence parallelism size.");
 DEFINE_int32(cfg_size, 1, "Classifier-free guidance parallelism size.");

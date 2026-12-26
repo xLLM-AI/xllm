@@ -22,12 +22,12 @@ limitations under the License.
 #include <fstream>
 #include <string>
 
-#include "core/common/options.h"
-#include "core/util/scope_guard.h"
 #include "xllm-omni/core/framework/config/dit_config.h"
 #include "xllm-omni/core/framework/model/dit_model_policy.h"
 #include "xllm-omni/core/framework/model_context/dit_model_context.h"
 #include "xllm-omni/core/framework/request/dit_request_params.h"
+#include "xllm/core/common/options.h"
+#include "xllm/core/util/scope_guard.h"
 
 namespace xllm_omni {
 namespace {

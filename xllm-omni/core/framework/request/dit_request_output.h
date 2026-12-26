@@ -23,7 +23,7 @@ limitations under the License.
 #include <string>
 #include <vector>
 
-#include "core/common/types.h"
+#include "xllm/core/common/types.h"
 
 namespace xllm_omni {
 

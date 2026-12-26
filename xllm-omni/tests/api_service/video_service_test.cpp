@@ -20,11 +20,11 @@ limitations under the License.
 #include <stdexcept>
 #include <string>
 
-#include "api_service/non_stream_call.h"
-#include "api_service/request_id.h"
-#include "video_generation.pb.h"
 #include "xllm-omni/api_service/video_jobs_service.h"
 #include "xllm-omni/core/framework/request/dit_request.h"
+#include "xllm/api_service/non_stream_call.h"
+#include "xllm/api_service/request_id.h"
+#include "xllm/proto/video_generation.pb.h"
 
 namespace xllm_omni {
 namespace {

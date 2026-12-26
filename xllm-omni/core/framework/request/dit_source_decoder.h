@@ -23,11 +23,11 @@ limitations under the License.
 #include <string_view>
 #include <vector>
 
-#include "core/common/types.h"
-#include "core/util/binary_payload.h"
-#include "core/util/threadpool.h"
-#include "multimodal.pb.h"
 #include "xllm-omni/core/framework/request/dit_input_sources.h"
+#include "xllm/core/common/types.h"
+#include "xllm/core/util/binary_payload.h"
+#include "xllm/core/util/threadpool.h"
+#include "xllm/proto/multimodal.pb.h"
 
 namespace xllm_omni {
 

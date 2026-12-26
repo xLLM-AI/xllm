@@ -12,4 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-target_sources(xllm_omni_objects PRIVATE dit_model_context.h)
+cc_library(
+  NAME
+    omni_model_context
+  HDRS
+    dit_model_context.h
+  DEPS
+    :omni_sdk
+)

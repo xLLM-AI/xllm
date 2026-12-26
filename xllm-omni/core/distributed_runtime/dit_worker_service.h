@@ -20,10 +20,10 @@ limitations under the License.
 #include <string>
 #include <thread>
 
-#include "core/distributed_runtime/worker_endpoint.h"
-#include "core/runtime/options.h"
-#include "core/util/threadpool.h"
 #include "xllm-omni/core/runtime/dit_worker.h"
+#include "xllm/core/distributed_runtime/worker_endpoint.h"
+#include "xllm/core/runtime/options.h"
+#include "xllm/core/util/threadpool.h"
 
 namespace xllm_omni {
 

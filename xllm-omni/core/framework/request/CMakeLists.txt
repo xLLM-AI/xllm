@@ -12,17 +12,25 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-target_sources(xllm_omni_objects PRIVATE
-  dit_input_sources.cpp
-  dit_input_sources.h
-  dit_request.cpp
-  dit_request.h
-  dit_request_output.cpp
-  dit_request_output.h
-  dit_request_params.cpp
-  dit_request_params.h
-  dit_request_state.cpp
-  dit_request_state.h
-  dit_source_decoder.cpp
-  dit_source_decoder.h
+cc_library(
+  NAME
+    omni_request
+  TYPE
+    OBJECT
+  HDRS
+    dit_input_sources.h
+    dit_request.h
+    dit_request_output.h
+    dit_request_params.h
+    dit_request_state.h
+    dit_source_decoder.h
+  SRCS
+    dit_input_sources.cpp
+    dit_request.cpp
+    dit_request_output.cpp
+    dit_request_params.cpp
+    dit_request_state.cpp
+    dit_source_decoder.cpp
+  DEPS
+    :omni_sdk
 )

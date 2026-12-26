@@ -23,8 +23,8 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
-#include "api_service/call.h"
-#include "core/framework/multimodal/mm_codec.h"
+#include "xllm/api_service/call.h"
+#include "xllm/core/framework/multimodal/mm_codec.h"
 
 namespace xllm_omni {
 namespace {

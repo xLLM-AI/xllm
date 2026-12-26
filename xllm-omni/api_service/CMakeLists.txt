@@ -12,15 +12,23 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-target_sources(xllm_omni_objects PRIVATE
-  dit_api_service.cpp
-  dit_api_service.h
-  image_generation_service_impl.cpp
-  image_generation_service_impl.h
-  video_generation_service_impl.cpp
-  video_generation_service_impl.h
-  video_jobs_service.cpp
-  video_jobs_service.h
-  video_request_adapter.cpp
-  video_request_adapter.h
+cc_library(
+  NAME
+    omni_api_service
+  TYPE
+    OBJECT
+  HDRS
+    dit_api_service.h
+    image_generation_service_impl.h
+    video_generation_service_impl.h
+    video_jobs_service.h
+    video_request_adapter.h
+  SRCS
+    dit_api_service.cpp
+    image_generation_service_impl.cpp
+    video_generation_service_impl.cpp
+    video_jobs_service.cpp
+    video_request_adapter.cpp
+  DEPS
+    :omni_sdk
 )

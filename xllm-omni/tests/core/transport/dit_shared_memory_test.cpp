@@ -22,10 +22,10 @@ limitations under the License.
 #include <memory>
 #include <string>
 
-#include "core/framework/config/eplb_config.h"
-#include "core/framework/config/execution_config.h"
-#include "core/transport/shared_memory_transport.h"
 #include "xllm-omni/core/transport/dit_shared_memory_transport.h"
+#include "xllm/core/framework/config/eplb_config.h"
+#include "xllm/core/framework/config/execution_config.h"
+#include "xllm/core/transport/shared_memory_transport.h"
 
 namespace xllm_omni {
 namespace {

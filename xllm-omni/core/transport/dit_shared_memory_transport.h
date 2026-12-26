@@ -15,8 +15,8 @@ limitations under the License.
 
 #pragma once
 
-#include "core/transport/shared_memory_transport.h"
 #include "xllm-omni/core/transport/dit_packed_codec.h"
+#include "xllm/core/transport/shared_memory_transport.h"
 
 namespace xllm_omni {
 class DiTSharedMemoryTransport final {

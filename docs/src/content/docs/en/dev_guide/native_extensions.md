@@ -51,6 +51,12 @@ Neuware SDK and torch_mlu package. For MUSA builds, set `MUSA_HOME` and
 `TORCH_MUSA_PYTHONPATH` to the matching MUSA SDK and TorchMusa CMake package
 prefix. The consumer resolves these headers from its own vendor installation.
 
+The SDK exports `XLLM::core` for backends that use the shared runtime directly.
+It resolves to `libxllm_core.so` in the installed xLLM package. List
+`XLLM::core` before `XLLM::native_extension` in `target_link_libraries` so
+protobuf and Abseil symbols resolve to the host runtime before the linker
+searches Torch's static dependencies.
+
 ## Build an extension
 
 Use the installed interface target for headers, Torch's ABI flags, and backend

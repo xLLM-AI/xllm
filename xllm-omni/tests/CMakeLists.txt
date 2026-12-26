@@ -24,17 +24,9 @@ set_tests_properties(omni_server_load PROPERTIES
   LABELS cpu)
 
 set(omni_test_deps
-  xllm_omni_objects
-  :api_service
-  :master
-  :distributed_runtime
-  :xllm_server
-  :model_loader
-  :parallel_config_validation
+  ${omni_backend_deps}
   GTest::gtest_main
-  Python::Python
   torch_npu
-  torch_python
   ascendcl
   hccl
   c_sec

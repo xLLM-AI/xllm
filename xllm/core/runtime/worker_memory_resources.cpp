@@ -29,6 +29,11 @@ limitations under the License.
 
 namespace xllm {
 
+WorkerMemoryResources& WorkerMemoryResources::get_instance() {
+  static WorkerMemoryResources instance;
+  return instance;
+}
+
 WorkerMemoryResources::WorkerMemoryResources()
     : weight_memory_(PhysicalPagePool::get_instance(),
                      GlobalVirtualMemoryRegion::get_instance()) {}

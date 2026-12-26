@@ -16,10 +16,10 @@ limitations under the License.
 #include <gtest/gtest.h>
 #include <torch/torch.h>
 
-#include "worker.pb.h"
 #include "xllm-omni/core/distributed_runtime/dit_collective_service.h"
 #include "xllm-omni/core/distributed_runtime/dit_worker_model_codec.h"
 #include "xllm-omni/core/runtime/dit_forward_params.h"
+#include "xllm/proto/worker.pb.h"
 
 namespace xllm_omni {
 namespace {

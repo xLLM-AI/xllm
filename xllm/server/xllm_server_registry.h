@@ -24,10 +24,7 @@ namespace xllm {
 
 class ServerRegistry {
  public:
-  static ServerRegistry& get_instance() {
-    static ServerRegistry instance;
-    return instance;
-  }
+  static ServerRegistry& get_instance();
 
   XllmServer* register_server(const std::string& name);
   void unregister_server(const std::string& name);

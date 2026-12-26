@@ -25,18 +25,18 @@ limitations under the License.
 #include <unordered_map>
 #include <vector>
 
-#include "core/framework/config/execution_config.h"
-#include "core/framework/config/load_config.h"
-#include "core/framework/config/model_config.h"
-#include "core/platform/platform.h"
-#include "core/util/json_reader.h"
-#include "core/util/tensor_helper.h"
 #include "xllm-omni/core/framework/config/dit_config.h"
 #include "xllm-omni/core/framework/model_context/dit_model_context.h"
 #include "xllm-omni/core/framework/model_loader/dit_model_loader.h"
 #include "xllm-omni/core/framework/parallel_state/dit_parallel_args.h"
 #include "xllm-omni/core/framework/parallel_state/minimax_h3_ref2va_topology.h"
 #include "xllm-omni/core/framework/request/dit_request_params.h"
+#include "xllm/core/framework/config/execution_config.h"
+#include "xllm/core/framework/config/load_config.h"
+#include "xllm/core/framework/config/model_config.h"
+#include "xllm/core/platform/platform.h"
+#include "xllm/core/util/json_reader.h"
+#include "xllm/core/util/tensor_helper.h"
 
 namespace xllm_omni {
 

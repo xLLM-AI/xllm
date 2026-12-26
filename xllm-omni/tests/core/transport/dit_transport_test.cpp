@@ -24,12 +24,12 @@ limitations under the License.
 #include <string>
 #include <vector>
 
-#include "core/framework/config/execution_config.h"
-#include "core/transport/worker_transport.h"
 #include "xllm-omni/core/distributed_runtime/dit_worker_model_codec.h"
 #include "xllm-omni/core/transport/dit_packed_codec.h"
 #include "xllm-omni/core/transport/dit_shared_memory_transport.h"
 #include "xllm-omni/core/transport/dit_worker_transport.h"
+#include "xllm/core/framework/config/execution_config.h"
+#include "xllm/core/transport/worker_transport.h"
 
 namespace xllm_omni {
 namespace {

@@ -24,8 +24,8 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
-#include "core/framework/tokenizer/tokenizer_args.h"
-#include "core/util/json_reader.h"
+#include "xllm/core/framework/tokenizer/tokenizer_args.h"
+#include "xllm/core/util/json_reader.h"
 
 namespace xllm_omni {
 

@@ -15,8 +15,8 @@ limitations under the License.
 
 #include "xllm-omni/core/distributed_runtime/dit_worker_model_codec.h"
 
-#include "core/common/metrics.h"
-#include "core/util/timer.h"
+#include "xllm/core/common/metrics.h"
+#include "xllm/core/util/timer.h"
 
 namespace xllm_omni {
 
