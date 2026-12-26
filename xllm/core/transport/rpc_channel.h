@@ -42,7 +42,7 @@ class RpcChannel final : public CommChannel {
 
   bool init_brpc(const std::string& server_address);
 
-  brpc::Channel& connection() { return channel_; }
+  google::protobuf::RpcChannel& rpc_channel() override { return channel_; }
 
   bool hello() override;
 

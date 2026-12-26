@@ -16,6 +16,7 @@ limitations under the License.
 #pragma once
 
 #include <folly/futures/Future.h>
+#include <google/protobuf/service.h>
 
 #include <memory>
 #include <optional>
@@ -30,7 +31,6 @@ limitations under the License.
 
 namespace xllm {
 class CommChannel;
-class RpcChannel;
 class SharedMemoryTransport;
 class ForwardInput;
 class ForwardInputEncoding;
@@ -46,7 +46,7 @@ class WorkerTransport final {
   WorkerTransport(const WorkerTransport&) = delete;
   WorkerTransport& operator=(const WorkerTransport&) = delete;
 
-  RpcChannel& rpc_channel() { return *rpc_; }
+  google::protobuf::RpcChannel& rpc_channel();
   SharedMemoryTransport* input_shared_memory() const;
   SharedMemoryTransport* output_shared_memory() const;
 
@@ -129,7 +129,5 @@ class WorkerTransport final {
 
  private:
   std::unique_ptr<CommChannel> channel_;
-  RpcChannel* rpc_ =
-      nullptr;  // Owned by channel_, directly or through ShmChannel.
 };
 }  // namespace xllm

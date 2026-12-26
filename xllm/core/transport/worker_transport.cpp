@@ -30,7 +30,6 @@ WorkerTransport::WorkerTransport(const std::string& worker_address,
                                  const runtime::Options& options) {
   CHECK_GT(dp_local_tp_size, 0);
   auto rpc = std::make_unique<RpcChannel>();
-  rpc_ = rpc.get();
   CHECK(rpc->init_brpc(worker_address))
       << "Failed to initialize worker transport";
   if (options.enable_shm() &&
@@ -48,13 +47,16 @@ WorkerTransport::WorkerTransport(const std::string& worker_address,
 
 WorkerTransport::~WorkerTransport() = default;
 
-SharedMemoryTransport* WorkerTransport::input_shared_memory() const {
-  const auto* local = dynamic_cast<const ShmChannel*>(channel_.get());
-  return local != nullptr ? local->input_shared_memory() : nullptr;
+google::protobuf::RpcChannel& WorkerTransport::rpc_channel() {
+  return channel_->rpc_channel();
 }
+
+SharedMemoryTransport* WorkerTransport::input_shared_memory() const {
+  return channel_->input_shared_memory();
+}
+
 SharedMemoryTransport* WorkerTransport::output_shared_memory() const {
-  const auto* local = dynamic_cast<const ShmChannel*>(channel_.get());
-  return local != nullptr ? local->output_shared_memory() : nullptr;
+  return channel_->output_shared_memory();
 }
 
 bool WorkerTransport::hello() { return channel_->hello(); }

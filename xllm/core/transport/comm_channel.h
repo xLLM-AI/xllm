@@ -16,6 +16,7 @@ limitations under the License.
 #pragma once
 
 #include <folly/futures/Future.h>
+#include <google/protobuf/service.h>
 
 #include <cstdint>
 #include <memory>
@@ -31,10 +32,18 @@ limitations under the License.
 namespace xllm {
 class ForwardInput;
 class ForwardInputEncoding;
+class SharedMemoryTransport;
 
 class CommChannel {
  public:
   virtual ~CommChannel() = default;
+
+  // Backends reuse the worker connection for their own protobuf stubs.
+  virtual google::protobuf::RpcChannel& rpc_channel() = 0;
+  virtual SharedMemoryTransport* input_shared_memory() const { return nullptr; }
+  virtual SharedMemoryTransport* output_shared_memory() const {
+    return nullptr;
+  }
 
   virtual bool hello() = 0;
 

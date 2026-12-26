@@ -112,6 +112,10 @@ void ShmChannel::execute_vlm_model_async(
 
 ShmChannel::~ShmChannel() = default;
 
+google::protobuf::RpcChannel& ShmChannel::rpc_channel() {
+  return rpc_->rpc_channel();
+}
+
 bool ShmChannel::hello() { return rpc_->hello(); }
 
 bool ShmChannel::allocate_kv_cache(const KVCacheAllocation& allocation) {

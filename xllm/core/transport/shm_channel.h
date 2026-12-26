@@ -32,6 +32,14 @@ class ShmChannel final : public CommChannel {
                       std::unique_ptr<RpcChannel> rpc);
   ~ShmChannel() override;
 
+  google::protobuf::RpcChannel& rpc_channel() override;
+  SharedMemoryTransport* input_shared_memory() const override {
+    return input_shm_manager_.get();
+  }
+  SharedMemoryTransport* output_shared_memory() const override {
+    return output_shm_manager_.get();
+  }
+
   bool hello() override;
 
   bool allocate_kv_cache(const KVCacheAllocation& allocation) override;
@@ -112,13 +120,6 @@ class ShmChannel final : public CommChannel {
   bool start_profile() override;
 
   bool stop_profile() override;
-
-  SharedMemoryTransport* input_shared_memory() const {
-    return input_shm_manager_.get();
-  }
-  SharedMemoryTransport* output_shared_memory() const {
-    return output_shm_manager_.get();
-  }
 
  private:
   std::unique_ptr<RpcChannel> rpc_;

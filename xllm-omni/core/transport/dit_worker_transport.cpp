@@ -20,7 +20,6 @@ limitations under the License.
 
 #include <utility>
 
-#include "core/transport/rpc_channel.h"
 #include "xllm-omni/core/distributed_runtime/dit_worker_model_codec.h"
 #include "xllm-omni/core/transport/dit_shared_memory_transport.h"
 
@@ -53,7 +52,7 @@ class ExecuteDiTClosure final : public google::protobuf::Closure {
 
 DiTWorkerTransport::DiTWorkerTransport(xllm::WorkerTransport& transport,
                                        const xllm::runtime::Options& options)
-    : stub_(&transport.rpc_channel().connection()),
+    : stub_(&transport.rpc_channel()),
       input_(transport.input_shared_memory()),
       output_(transport.output_shared_memory()),
       use_shared_memory_(output_ != nullptr),
