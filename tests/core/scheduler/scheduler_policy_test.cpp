@@ -1519,7 +1519,8 @@ TEST(SchedulerPolicyTest, AdmitsTwoHostRestoresWithFourDevicePages) {
        {std::pair{false, 4u}, std::pair{true, 4u}, std::pair{true, 3u}}) {
     SCOPED_TRACE(limit_copies);
     SCOPED_TRACE(device_pages);
-    auto copies = std::make_shared<test::PrefixCopyRecorder>();
+    auto copies = std::make_shared<test::PrefixCopyRecorder>(
+        /*delay_load=*/device_pages == 3);
     KVCacheManager::Options cache;
     cache.num_blocks(device_pages + 1)
         .host_num_blocks(12)
@@ -1586,10 +1587,12 @@ TEST(SchedulerPolicyTest, AdmitsTwoHostRestoresWithFourDevicePages) {
       }
       EXPECT_FALSE(deferred->host_kv_state().prefix_cache_matched());
       EXPECT_EQ(deferred->kv_cache_tokens_num(), 0u);
-      pool->scheduler_tasks()->run_ready();
+      // Rematch before the first transfer publishes the prefix on device.
       pool->allocate_shared(deferred);
       EXPECT_EQ(deferred->host_cache_copy_units(), 2u);
       pool->deallocate_without_cache(deferred);
+      copies->finish_load();
+      pool->scheduler_tasks()->run_ready();
       continue;
     }
     ASSERT_EQ(batch[0].size(), 2u);
