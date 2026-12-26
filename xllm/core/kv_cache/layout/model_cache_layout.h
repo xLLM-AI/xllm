@@ -69,6 +69,8 @@ struct CacheLayoutOptions {
   std::optional<int64_t> n_local_linear_v_heads;
   int64_t num_speculative_tokens = 0;
   bool enable_prefix_cache = false;
+  // FlashInfer FA2 uses 128-wide storage for 96-wide heads.
+  bool pad_flashinfer_heads_ = false;
   // Physical format is independent of draft prefix-reuse eligibility.
   bool use_npu_nz_layout = false;
   // Explicit storage metadata used by shape-only boundary callers.

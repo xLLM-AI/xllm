@@ -122,6 +122,7 @@ KVCacheShape build_speculative_draft_kv_cache_shape(
     int64_t block_size,
     int64_t draft_world_size,
     const std::string& kv_cache_dtype,
-    bool use_npu_nz_layout);
+    bool use_npu_nz_layout,
+    bool pad_flashinfer_heads = false);
 
 }  // namespace xllm

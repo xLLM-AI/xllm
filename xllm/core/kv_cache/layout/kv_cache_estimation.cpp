@@ -73,6 +73,7 @@ CacheLayoutOptions cache_layout_options(const ModelArgs& model_args,
   layout.num_speculative_tokens = options.num_speculative_tokens;
   layout.linear_ssm_checkpoint_stride = options.linear_ssm_checkpoint_stride_;
   layout.enable_prefix_cache = options.enable_prefix_cache;
+  layout.pad_flashinfer_heads_ = options.pad_flashinfer_heads_;
   layout.use_npu_nz_layout = options.use_npu_nz_layout;
   if (!layout.linear_ssm_checkpoint_stride &&
       options.num_speculative_tokens > 0) {
@@ -753,6 +754,8 @@ KVCacheCapacity KVCacheEstimator::estimate(
     const runtime::Options& options,
     const KVCacheEstimateContext& context) const {
   KVCacheEstimateOptions estimate_options;
+  estimate_options.pad_flashinfer_heads_ =
+      use_flashinfer_head_padding(options.model_impl());
   estimate_options.dtype = context.dtype;
   estimate_options.shared_kpool_tail_len = context.shared_kpool_tail_len;
   const CacheNamespace cache_namespace = options.cache_namespace();

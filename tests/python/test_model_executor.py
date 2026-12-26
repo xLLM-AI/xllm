@@ -391,16 +391,23 @@ def test_flashinfer_rejects_mismatched_cache_heads() -> None:
         Attention(4, 4, 128, sliding_window=16, layer_id=0), device=device, dtype=torch.bfloat16
     )
     cache = torch.empty(2, 16, 4, 128, device=device, dtype=torch.bfloat16)
-    with pytest.raises(ValueError, match="KV cache head shape"):
+    with pytest.raises(ValueError, match="physical head_dim"):
         backend.bind_kv_caches([LayerCache(cache[:, :, :2], cache)])
-    with pytest.raises(ValueError, match="KV cache head shape"):
+    with pytest.raises(ValueError, match="physical head_dim"):
+        backend.bind_kv_caches([LayerCache(cache, cache[:1])])
+    with pytest.raises(ValueError, match="physical head_dim"):
         backend.bind_kv_caches([LayerCache(cache, cache[..., :64])])
+    with pytest.raises(ValueError, match="KV cache head width"):
+        backend.bind_kv_caches([LayerCache(cache[..., :64], cache[..., :64])])
+    wide = cache.new_empty(2, 16, 4, 160)
+    with pytest.raises(ValueError, match="contiguous"):
+        backend.bind_kv_caches([LayerCache(cache, wide[..., :128])])
 
 
-@pytest.mark.parametrize("window", [16, 2048])
+@pytest.mark.parametrize(("window", "head_dim"), [(16, 96), (16, 128), (2048, 128)])
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @torch.inference_mode()
-def test_window_boundary_excludes_an_attention_sink(window: int) -> None:
+def test_window_boundary_excludes_an_attention_sink(window: int, head_dim: int) -> None:
     """A dominant first key makes an off-by-one window observable exactly."""
     pytest.importorskip("flashinfer")
     from xllm.python.attention.flashinfer import FlashInferBackend
@@ -409,8 +416,7 @@ def test_window_boundary_excludes_an_attention_sink(window: int) -> None:
     max_length = window + 4
     block_size = 16
     num_blocks = (max_length + block_size - 1) // block_size
-    head_dim = 128
-    shape = (num_blocks, block_size, 4, head_dim)
+    shape = (num_blocks, block_size, 4, 128)
     cache = LayerCache(
         torch.zeros(shape, device=device, dtype=torch.bfloat16),
         torch.zeros(shape, device=device, dtype=torch.bfloat16),

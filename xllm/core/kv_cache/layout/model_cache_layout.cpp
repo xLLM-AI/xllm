@@ -30,6 +30,11 @@ limitations under the License.
 
 namespace xllm {
 namespace {
+#if defined(USE_NPU)
+constexpr auto kDefaultIndexScaleDtype = torch::kFloat16;
+#else
+constexpr auto kDefaultIndexScaleDtype = torch::kFloat32;
+#endif
 
 CacheScalarType cache_scalar_type(torch::ScalarType dtype) {
   switch (dtype) {
@@ -257,11 +262,7 @@ ModelCacheLayout::ModelCacheLayout(const ModelArgs& args,
       dtype_(options.dtype),
       kv_dtype_(options.dtype),
       index_dtype_(options.dtype),
-#if defined(USE_NPU)
-      index_scale_dtype_(torch::kFloat16),
-#else
-      index_scale_dtype_(torch::kFloat32),
-#endif
+      index_scale_dtype_(kDefaultIndexScaleDtype),
       ssm_dtype_(args.linear_num_value_heads() > 0
                      ? resolve_ssm_dtype(args.mamba_ssm_dtype(), options.dtype)
                      : options.dtype),
@@ -285,6 +286,12 @@ ModelCacheLayout::ModelCacheLayout(const ModelArgs& args,
       linear_ssm_checkpoint_stride_(
           options.linear_ssm_checkpoint_stride.value_or(1)) {
   KVCacheConfig::validate_dtype(options.kv_cache_dtype);
+  constexpr int64_t kFlashInferLogicalHeadDim = 96;
+  constexpr int64_t kFlashInferPaddedHeadDim = 128;
+  if (options.pad_flashinfer_heads_ && !grouped_cache_ && !enable_mla_ &&
+      head_dim_ == kFlashInferLogicalHeadDim) {
+    head_dim_ = kFlashInferPaddedHeadDim;
+  }
   CHECK_GT(options.world_size, 0) << "world_size must be positive";
 #if defined(USE_NPU)
   use_npu_nz_layout_ = options.use_npu_nz_layout;

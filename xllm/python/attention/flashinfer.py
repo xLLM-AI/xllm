@@ -40,6 +40,9 @@ class FlashInferBackend(AttentionBackend):
     def __init__(self, layer: Attention, device: torch.device, dtype: torch.dtype) -> None:
         self.num_heads, self.num_kv_heads, self.head_dim = layer.num_heads, layer.num_kv_heads, layer.head_dim
         self._page_size: int | None = None
+        self._physical_dim = self.head_dim
+        self._padding_stream: torch.cuda.Stream | None = None
+        self._padded_qkv: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
         self.scale = layer.scale
         self._window_left = max(0, layer.sliding_window) - 1
         self.causal = layer.causal
@@ -72,19 +75,25 @@ class FlashInferBackend(AttentionBackend):
         ] = {}
 
     def bind_kv_caches(self, kv_caches: list[LayerCache]) -> None:
-        expected = (self.num_kv_heads, self.head_dim)
-        page_size = None
+        geometry = None
         for layer_id, cache in enumerate(kv_caches):
             for tensor in (cache.key, cache.value):
-                if tensor is not None and tensor.numel() and tensor.shape[-2:] != expected:
+                if tensor is None or not tensor.numel():
+                    continue
+                if geometry is None:
+                    if tensor.size(-1) < self.head_dim:
+                        raise ValueError("KV cache head width is smaller than the logical head dimension")
+                    geometry = (tensor.size(0), tensor.size(1), self.num_kv_heads, tensor.size(-1))
+                if tensor.shape != geometry:
                     raise ValueError(
-                        f"layer {layer_id}: expected KV cache head shape {expected}, got {tensor.shape[-2:]}"
+                        f"layer {layer_id}: expected KV cache shape {geometry} with physical head_dim={geometry[-1]}"
                     )
-            if page_size is None and cache.key is not None and cache.key.numel():
-                page_size = cache.key.size(1)
-        if page_size is None:
+                if not tensor.is_contiguous():
+                    raise ValueError(f"layer {layer_id}: KV cache must be contiguous in NHD layout")
+        if geometry is None or not any(c.key is not None and c.key.numel() for c in kv_caches):
             raise ValueError("no full-attention KV cache is bound")
-        self._page_size = page_size
+        _, self._page_size, _, self._physical_dim = geometry
+        self._padded_qkv = None
         self._kv_caches = kv_caches
 
     @property
@@ -139,7 +148,7 @@ class FlashInferBackend(AttentionBackend):
             last_page,
             self.num_heads,
             self.num_kv_heads,
-            self.head_dim,
+            self._physical_dim,
             self.page_size,
         )
 
@@ -147,13 +156,25 @@ class FlashInferBackend(AttentionBackend):
         if not self._kv_caches:
             raise RuntimeError("KV caches are not bound")
         self._metadata = None
+        head_dim = self._physical_dim
+        self._graph_mode = graph_mode
+        if head_dim > self.head_dim and not graph_mode:
+            slots = metadata.slot_mapping
+            tokens = slots.numel()
+            stream = torch.cuda.current_stream(slots.device)
+            if self._padded_qkv is None or self._padding_stream != stream or self._padded_qkv[0].size(0) < tokens:
+                self._padded_qkv = None
+                q = slots.new_zeros((tokens, self.num_heads, head_dim), dtype=self.dtype)
+                k = slots.new_zeros((tokens, self.num_kv_heads, head_dim), dtype=self.dtype)
+                self._padded_qkv = q, k, torch.zeros_like(k)
+                self._padding_stream = stream
         if not graph_mode and not self._use_xqa and metadata.block_table is None:
             self._prefill_ragged_wrapper.plan(
                 metadata.q_cu_seq_lens,
                 metadata.q_cu_seq_lens,
                 self.num_heads,
                 self.num_kv_heads,
-                self.head_dim,
+                self._physical_dim,
                 causal=self.causal,
                 sm_scale=self.scale,
                 window_left=self._window_left,
@@ -240,14 +261,34 @@ class FlashInferBackend(AttentionBackend):
         k_cache, v_cache = layer_cache.key, layer_cache.value
         if k_cache is None or v_cache is None:
             raise RuntimeError(f"full-attention KV cache is missing for layer {layer.layer_id}")
-        q_3d = q.view(-1, layer.num_heads, layer.head_dim)
-        # The cache writer requires packed head axes after Dynamo layout selection.
-        k_3d = k.view(-1, layer.num_kv_heads, layer.head_dim).contiguous()
-        v_3d = v.view(-1, layer.num_kv_heads, layer.head_dim).contiguous()
+        head_dim = layer.head_dim
+        q_3d = q.view(-1, layer.num_heads, head_dim)
+        k_3d = k.view(-1, layer.num_kv_heads, head_dim)
+        v_3d = v.view(-1, layer.num_kv_heads, head_dim)
+
+        padding = self._physical_dim - head_dim
+        if not self._graph_mode and self._padded_qkv is not None:
+            q_buf = self._padded_qkv[0][: q_3d.size(0)]
+            k_buf = self._padded_qkv[1][: k_3d.size(0)]
+            v_buf = self._padded_qkv[2][: v_3d.size(0)]
+            q_buf[..., :head_dim].copy_(q_3d)
+            k_buf[..., :head_dim].copy_(k_3d)
+            v_buf[..., :head_dim].copy_(v_3d)
+            q_3d, k_3d, v_3d = q_buf, k_buf, v_buf
+        elif padding:
+            q_3d = torch.nn.functional.pad(q_3d, (0, padding))
+            k_3d = torch.nn.functional.pad(k_3d, (0, padding))
+            v_3d = torch.nn.functional.pad(v_3d, (0, padding))
+        else:
+            # The cache writer requires packed head axes after Dynamo layout selection.
+            k_3d = k_3d.contiguous()
+            v_3d = v_3d.contiguous()
         kernels.reshape_paged_cache(metadata.slot_mapping, k_3d, v_3d, k_cache, v_cache)
 
         if self._active_paged_wrapper is None:
             output: torch.Tensor = self._prefill_ragged_wrapper.run(q_3d, k_3d, v_3d)
         else:
             output = self._active_paged_wrapper.run(q_3d, (k_cache, v_cache))
+        if padding:
+            output = output[..., :head_dim]
         return output.flatten(1)

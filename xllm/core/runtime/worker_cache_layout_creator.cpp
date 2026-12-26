@@ -38,6 +38,8 @@ std::shared_ptr<const ModelCacheLayout> try_create_worker_cache_layout(
     return nullptr;
   }
   CacheLayoutOptions layout_options;
+  layout_options.pad_flashinfer_heads_ =
+      use_flashinfer_head_padding(options.model_impl());
   layout_options.dtype = dtype;
   layout_options.cache_namespace = options.cache_namespace();
   layout_options.layerwise_split_size = parallel_args.layerwise_split_size();

@@ -412,7 +412,8 @@ KVCacheShape build_speculative_draft_kv_cache_shape(
     int64_t block_size,
     int64_t draft_world_size,
     const std::string& kv_cache_dtype,
-    bool use_npu_nz_layout) {
+    bool use_npu_nz_layout,
+    bool pad_flashinfer_heads) {
   CHECK(!target_kv_cache_shape.key_cache_shape().empty())
       << "target KV cache shape must contain key cache shape";
   if (target_kv_cache_shape.has_grouped_cache_layout()) {
@@ -434,6 +435,7 @@ KVCacheShape build_speculative_draft_kv_cache_shape(
       draft_capacity, draft_model_args, draft_world_size);
   options.cache_namespace = CacheNamespace::SPEC_DRAFT;
   options.use_npu_nz_layout = use_npu_nz_layout;
+  options.pad_flashinfer_heads_ = pad_flashinfer_heads;
   options.kv_cache_dtype = kv_cache_dtype;
   options.mla_packed_c8.reset();
   const ModelCacheLayout layout =
