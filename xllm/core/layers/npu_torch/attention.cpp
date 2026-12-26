@@ -22,7 +22,7 @@ limitations under the License.
 #include <vector>
 
 #include "core/platform/npu/acl_graph_task_update_context.h"
-#include "kernels/npu/npu_ops_api.h"
+#include "csrc/npu/npu_ops_api.h"
 #include "kernels/ops_api.h"
 #include "layers/common/attention_metadata.h"
 #include "layers/npu_torch/fused_infer_attention_graph.h"

@@ -117,7 +117,7 @@ def _assert_fia_capacity_graphs(
         return borrow_acl_graph_tensor(tensor)
 
     monkeypatch.setattr("xllm.python.attention.npu_paged_attention.borrow_acl_graph_tensor", observe_borrow)
-    monkeypatch.setattr("xllm.python.kernels_npu.attention.borrow_acl_graph_tensor", observe_borrow)
+    monkeypatch.setattr("xllm.python.attention.fia_visibility.borrow_acl_graph_tensor", observe_borrow)
 
     class AttentionProbe(torch.nn.Module):
         def forward(self, tokens: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:

@@ -26,7 +26,7 @@ limitations under the License.
 #include "core/framework/sampling/logits_processor.h"
 #include "core/framework/sampling/sampler.h"
 #if defined(USE_NPU)
-#include "core/kernels/npu/tilelang/tilelang_ops_api.h"
+#include "csrc/npu/tilelang/tilelang_ops_api.h"
 #endif
 
 #include "core/util/tensor_helper.h"

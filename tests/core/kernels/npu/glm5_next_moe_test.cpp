@@ -25,6 +25,7 @@ limitations under the License.
 #include <string>
 
 #include "core/kernels/xllm_torch_ops.h"
+#include "core/platform/npu/startup.h"
 
 namespace py = pybind11;
 
@@ -54,7 +55,7 @@ void run_python_case(const char* name) {
 
 class Glm5NextMoeTest : public ::testing::Test {
  protected:
-  void SetUp() override {
+  static void SetUpTestSuite() {
     ensure_xllm_torch_ops_registered();
     if (c10::impl::getDeviceGuardImpl(c10::DeviceType::PrivateUse1)
             ->deviceCount() == 0) {
@@ -66,12 +67,8 @@ class Glm5NextMoeTest : public ::testing::Test {
     py::gil_scoped_acquire gil;
     try {
       py::module_::import("sys").attr("path").attr("insert")(
-          0, XLLM_TEST_SOURCE_DIR);
-      // npu_test_environment.cpp already initialized torch and torch_npu.
-      // The full-model bootstrap also loads optional attention operator
-      // libraries; do not mutate the initialized ACL vendor set in a local MoE
-      // test.
-      py::module_::import("xllm.python").attr("initialize_runtime")();
+          0, XLLM_TEST_SOURCE_DIR "/xllm-kernel/python");
+      load_cases()["initialize_moe_kernels"]();
     } catch (const py::error_already_set& error) {
       FAIL() << error.what();
     }
@@ -95,6 +92,9 @@ TEST_F(Glm5NextMoeTest, LocalShardGraphBuffersMatchEager) {
 
 int main(int argc, char** argv) {
   ::testing::InitGoogleTest(&argc, argv);
+  if (!xllm::configure_bundled_npu_ops()) {
+    return 1;
+  }
   const int32_t result = RUN_ALL_TESTS();
   if (!Py_IsInitialized()) {
     return result;

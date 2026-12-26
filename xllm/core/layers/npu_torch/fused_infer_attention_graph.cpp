@@ -20,7 +20,8 @@ limitations under the License.
 #include <memory>
 #include <utility>
 
-#include "kernels/npu/npu_ops_api.h"
+#include "core/framework/parallel_state/process_group.h"
+#include "csrc/npu/npu_ops_api.h"
 #include "platform/npu/acl_graph_task_update_context.h"
 
 void xllm::layer::detail::run_fused_infer_attention_graph(

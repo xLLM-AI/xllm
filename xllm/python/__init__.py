@@ -21,7 +21,7 @@ kernel package and publishes it as :mod:`xllm.python.kernels`.
 
 Keeping ordinary package import free of platform and native-operator side
 effects lets build tools import leaf DSL modules such as
-``xllm.python.kernels_npu.tilelang`` before the xLLM binary exists.
+``xllm_kernel.ops.attention.gdn._tilelang`` before the xLLM binary exists.
 """
 
 from __future__ import annotations
@@ -65,6 +65,7 @@ def initialize_runtime() -> None:
 
         xllm_kernel = _load_kernel_package()
 
+        from xllm_kernel.ops.attention.dsv4 import SWA_OPERATIONS, supports_sparse_flash_mla_swa
         from xllm_kernel.ops.attention.dsv41 import ASCENDC_OPERATIONS as V41_ASCENDC_OPERATIONS
         from xllm_kernel.ops.attention.dsv41 import TILELANG_OPERATIONS as V41_TILELANG_OPERATIONS
         from xllm_kernel.ops.attention.dsv41 import TRITON_OPERATIONS as V41_TRITON_OPERATIONS
@@ -87,6 +88,7 @@ def initialize_runtime() -> None:
         )
         from xllm_kernel.ops.moe.mega import CANN_BINDINGS as MEGA_MOE_CANN_BINDINGS
         from xllm_kernel.ops.normalization import has_rms_norm_cast
+        from xllm_kernel.ops.quantization import MXFP_OPERATIONS
 
         from scripts.logger import logger
 
@@ -116,6 +118,22 @@ def initialize_runtime() -> None:
                 "silu_and_mul",
                 "fused_add_gemma_rms_norm",
                 "rms_norm_gated",
+                "clipped_swiglu",
+                "fused_sigmoid_mul",
+                "fused_add_rms_norm_dynamic_quant",
+                "rms_norm_sigmoid_gated",
+                "fused_eh_norm",
+                "tp_add_rms_norm",
+                "interleaved_rotary_embedding",
+                "pack_dcp_output_lse",
+                "fused_dcp_lse_combine",
+                "update_compact_kpool_fast",
+                *((op.contract.operation for op in SWA_OPERATIONS) if supports_sparse_flash_mla_swa() else ()),
+                *(
+                    (op.contract.operation for op in MXFP_OPERATIONS)
+                    if current_platform.get_ascend_soc_generation() == "a5"
+                    else ()
+                ),
                 "rms_norm_dynamic_quant",
                 *(("rms_norm_cast",) if has_rms_norm_cast() else ()),
                 "hc_pre",
@@ -199,13 +217,12 @@ def initialize_runtime() -> None:
         )
         for operation, kernel in prepared.items():
             logger.info("Python kernel %s: %s (generation=%s)", operation, kernel.spec.name, kernel.generation)
-        backend_name = "xllm.python.kernels_npu"
+        backend_name = "xllm_kernel.npu"
     else:
         device_type = current_platform.device_type()
         raise ImportError(
-            f"no Python kernel package for platform '{device_type}'; add "
-            f"xllm/python/kernels_{device_type}/ with the APIs required by "
-            "that platform's supported models"
+            f"no Python kernel package for platform '{device_type}'; "
+            "register the platform's model kernels in xllm_kernel and select them in initialize_runtime()"
         )
 
     backend = importlib.import_module(backend_name)

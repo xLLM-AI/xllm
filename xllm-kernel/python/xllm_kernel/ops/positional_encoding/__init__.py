@@ -111,9 +111,10 @@ TORCH_NPU_ROTARY_OPERATIONS = tuple(
         ("apply_qk_rotary", ("query", "key"), True),
         ("mrope", (), False),
         ("vision_rotary_mul", (), False),
+        ("interleaved_rotary_embedding", (), False),
     )
 )
-_APPLY_ROTARY, _APPLY_QK_ROTARY, _MROPE, _VISION_ROTARY = TORCH_NPU_ROTARY_OPERATIONS
+_APPLY_ROTARY, _APPLY_QK_ROTARY, _MROPE, _VISION_ROTARY, _INTERLEAVED_ROTARY = TORCH_NPU_ROTARY_OPERATIONS
 OPERATIONS = (
     PARTIAL_ROTARY_EMBEDDING_OPERATION,
     INPLACE_PARTIAL_ROTARY_MUL_OPERATION,
@@ -323,3 +324,8 @@ def fused_qk_norm_rope(
         head_dim,
         eps,
     )
+
+
+def interleaved_rotary_embedding(value: torch.Tensor, cosine: torch.Tensor, sine: torch.Tensor) -> torch.Tensor:
+    """Apply RoPE with interleaved halves to [tokens, heads, head_dim]."""
+    return _INTERLEAVED_ROTARY.get_prepared().function(value, cosine, sine)

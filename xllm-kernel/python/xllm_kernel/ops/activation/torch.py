@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from xllm_kernel.ops.activation import CONTRACT
+from xllm_kernel.ops.activation import CLIPPED_SWIGLU, CONTRACT
 from xllm_kernel.platform import Platform, PlatformEnum
 from xllm_kernel.registry import register_kernel
 
@@ -29,3 +29,22 @@ if Platform.is_npu():
     )
     def silu_and_mul(value: torch.Tensor) -> torch.Tensor:
         return _npu_swiglu(value, dim=-1)
+
+    @register_kernel(
+        name=CLIPPED_SWIGLU.implementations[0],
+        contract=CLIPPED_SWIGLU.contract,
+        platform=PlatformEnum.NPU,
+        execution_modes=("eager", "aclgraph"),
+        input_domain="Gate and up channels concatenated on the last dimension.",
+        solution="torch",
+        binding="torch_npu",
+    )
+    def clipped_swiglu(value: torch.Tensor, limit: float) -> torch.Tensor:
+        return torch_npu.npu_clipped_swiglu(
+            value.float(),
+            dim=-1,
+            alpha=1.0,
+            limit=limit,
+            bias=0.0,
+            interleaved=False,
+        )

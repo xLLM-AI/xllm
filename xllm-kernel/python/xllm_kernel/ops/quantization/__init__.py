@@ -42,7 +42,23 @@ QUANTIZE_QUERY_FP8_OPERATION = Operation(
     ),
     include_by_default=False,
 )
-OPERATIONS = (QUANTIZE_PER_TENSOR_OPERATION, DYNAMIC_QUANT_OPERATION, QUANTIZE_QUERY_FP8_OPERATION)
+MXFP_OPERATIONS = tuple(
+    Operation(
+        OpContract(name, 1, (), False, "mxfp8_e4m3_ue8m0"),
+        (
+            BackendModule(
+                module="xllm_kernel.ops.quantization.mxfp",
+                platform=PlatformEnum.NPU,
+                requires=("torch_npu",),
+                implementations=(f"npu.torch.{name}",),
+            ),
+        ),
+        include_by_default=False,
+    )
+    for name in ("dynamic_mx_quant", "quant_matmul_mx")
+)
+_DYNAMIC_MX_QUANT, _QUANT_MATMUL_MX = MXFP_OPERATIONS
+OPERATIONS = (QUANTIZE_PER_TENSOR_OPERATION, DYNAMIC_QUANT_OPERATION, QUANTIZE_QUERY_FP8_OPERATION, *MXFP_OPERATIONS)
 
 
 def quantize_per_tensor(
@@ -81,3 +97,19 @@ def quantize_query_fp8(query: torch.Tensor, scale: float) -> torch.Tensor:
     clamped to [-448, 448] before the cast. Empty inputs retain their shape.
     """
     return QUANTIZE_QUERY_FP8_OPERATION.get_prepared().function(query, scale)
+
+
+def dynamic_mx_quant(value: torch.Tensor, *, scale_alg: int = 0) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return E4M3 activations and grouped UE8M0 scale bytes."""
+    return _DYNAMIC_MX_QUANT.get_prepared().function(value, scale_alg=scale_alg)
+
+
+def quant_matmul_mx(
+    x_quant: torch.Tensor,
+    weight: torch.Tensor,
+    scale: torch.Tensor,
+    x_scale: torch.Tensor,
+    output_dtype: torch.dtype | None = None,
+) -> torch.Tensor:
+    """Multiply MXFP8 activations and weights, defaulting to BF16 output."""
+    return _QUANT_MATMUL_MX.get_prepared().function(x_quant, weight, scale, x_scale, output_dtype)

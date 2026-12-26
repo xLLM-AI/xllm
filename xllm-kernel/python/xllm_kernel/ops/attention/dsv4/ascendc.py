@@ -4,14 +4,14 @@
 import torch
 
 from xllm_kernel import _ascendc_opp  # noqa: F401
-from xllm_kernel.ops.attention.dsv4 import OPERATIONS
+from xllm_kernel.ops.attention.dsv4 import ASCENDC_OPERATIONS
 from xllm_kernel.platform import PlatformEnum
 from xllm_kernel.registry import register_kernel
 
 torch.ops.xllm_kernel.prepare_ascendc_sparse_attention()
 
 for operation, domain in zip(
-    OPERATIONS,
+    ASCENDC_OPERATIONS,
     (
         "Project and compress KV while updating paged compressor state.",
         "Attend jointly over original and compressed KV.",

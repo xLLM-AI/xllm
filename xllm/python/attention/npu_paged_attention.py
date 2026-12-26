@@ -44,8 +44,8 @@ from xllm.python.attention.backend import (
     has_rope_dim,
     resolve_linear_state_io_indices,
 )
+from xllm.python.attention.fia_visibility import FiaVisibility
 from xllm.python.attention.mla_index_context import KPoolIndexContext, KPoolMlaIndexContext, is_compact_kpool_tail
-from xllm.python.kernels_npu.attention import FiaVisibility
 from xllm.python.model_executor.cp_utils import cp_gather_kv
 from xllm.python.model_executor.forward_context import (
     FIARebindInputs,

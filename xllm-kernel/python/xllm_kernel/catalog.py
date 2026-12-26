@@ -68,6 +68,7 @@ _BUILTINS = (
     "xllm_kernel.ops.collectives",
     "xllm_kernel.ops.speculative",
     "xllm_kernel.ops.sampling",
+    "xllm_kernel.ops.attention.dcp",
     "xllm_kernel.ops.attention.fia",
     "xllm_kernel.ops.attention.gdn",
     "xllm_kernel.ops.attention.gdn.mega",

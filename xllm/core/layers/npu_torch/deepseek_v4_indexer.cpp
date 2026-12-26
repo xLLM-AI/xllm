@@ -25,8 +25,8 @@ limitations under the License.
 
 #include "core/layers/npu_torch/deepseek_v4_cp_context.h"
 #include "core/util/linalg.h"
+#include "csrc/npu/xllm_ops/xllm_ops_api.h"
 #include "kernels/ops_api.h"
-#include "xllm/core/kernels/npu/xllm_ops/xllm_ops_api.h"
 
 namespace xllm {
 namespace layer {

@@ -27,19 +27,11 @@
 #include <utility>
 #include <vector>
 
+#include "csrc/npu/soc.h"
 #include "csrc/npu/triton_adapter/args_builder.h"
 #include "csrc/npu/triton_adapter/kernel_registry.h"
 
 namespace xllm::kernel::npu {
-
-inline bool is_ascend950_soc() {
-  static const bool is_ascend950 = []() {
-    const char* soc_name = aclrtGetSocName();
-    return soc_name != nullptr &&
-           std::string(soc_name).find("Ascend950") != std::string::npos;
-  }();
-  return is_ascend950;
-}
 
 inline bool is_auto_map_parallel_blocks_enabled() {
   const char* value = std::getenv("TRITON_ALL_BLOCKS_PARALLEL");
@@ -88,7 +80,8 @@ class OperationBase {
     void* ffts_addr = nullptr;
     uint32_t ffts_len = 0;
     // Ascend950 Triton binaries omit the legacy hardware-sync argument.
-    bool has_hardware_sync_arg = !is_ascend950_soc();
+    static const bool is_ascend950 = is_ascend950_soc();
+    bool has_hardware_sync_arg = !is_ascend950;
     rtError_t rt_ret = RT_ERROR_NONE;
     if (has_hardware_sync_arg) {
       rt_ret =

@@ -58,6 +58,7 @@ from xllm.python.model_executor.cp_utils import (
 )
 from xllm.python.model_executor.forward_context import (
     get_forward_context,
+    get_forward_context_or_none,
     record_layer_event,
 )
 from xllm.python.model_loader import (
@@ -973,6 +974,7 @@ class DeepseekV3MLAAttention(Attention):
         assert projection is not None
         if projection._dynamic_activation:
             fuse_q_norm_quant = self._can_fuse_q_norm_quant()
+            forward = get_forward_context_or_none()
             q_c, q_c_scale, q_latent, q_pe = kernels.deepseek_mla_preprocess_decode_dynamic(
                 hidden,
                 projection.weight,
@@ -997,6 +999,7 @@ class DeepseekV3MLAAttention(Attention):
                 fuse_q_norm_quant,
                 hidden_scale,
                 slot_mapping_int64[: hidden.shape[0]] if slot_mapping_int64 is not None else None,
+                use_out=forward is not None and forward.execution_state is not None,
             )
             if fuse_q_norm_quant:
                 q_c = (q_c, q_c_scale)
@@ -1650,6 +1653,7 @@ class DeepseekV3MoE(nn.Module):
                 self.cfg.norm_topk_prob,
                 self.routed_scaling,
                 [self.local_expert_start, self.local_expert_end],
+                use_out=get_forward_context().execution_state is not None,
             )
         topk_weights, topk_ids = self._route_tokens(hidden)
         return kernels.mega_moe(
@@ -1739,6 +1743,7 @@ class DeepseekV3MoE(nn.Module):
                 self.experts_w2,
                 self.experts_w13_scale,
                 self.experts_w2_scale_compute,
+                use_out=get_forward_context().execution_state is not None,
             )
         else:
             routed = self._run_routed_experts(hidden, use_mega_moe)
@@ -1798,6 +1803,7 @@ class DeepseekV3MoE(nn.Module):
             group_list,
             expanded_row_idx,
             topk_weights,
+            use_out=get_forward_context().execution_state is not None,
         )
 
         # Record events before the auxiliary stream waits on them.

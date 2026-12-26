@@ -13,13 +13,8 @@
 # limitations under the License.
 
 import tilelang
-
-from xllm.python.kernels_npu.tilelang import (
-    decode_paged_attention_tiling_update as kernel_impl,
-)
-from xllm.python.kernels_npu.tilelang import (
-    utils as tilelang_utils,
-)
+from xllm_kernel import _tilelang_config as tilelang_utils
+from xllm_kernel.ops.kv_cache._tilelang import _decode_paged_attention_tiling_update as kernel_impl
 
 from ....common.spec import DispatchField, TilelangKernel, register_kernel
 

@@ -263,7 +263,7 @@ class _WanAttentionProcessor:
         swap = self.head_swap
         shared_quant = self._quantized_qkv_enabled
         if shared_quant:
-            from xllm.python.kernels_npu.quantization import dynamic_quant
+            from xllm_kernel.ops.quantization import dynamic_quant
 
             tokens, scale = dynamic_quant(hidden_states.flatten(0, 1).contiguous())
 

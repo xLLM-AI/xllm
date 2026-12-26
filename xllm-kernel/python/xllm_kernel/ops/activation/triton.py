@@ -19,10 +19,12 @@ from xllm_kernel.registry import register_kernel
 
 if current_platform.is_npu():
     import torch
+    import torch_npu
     import triton
     import triton.language as tl
 
-    from xllm_kernel.ops.activation import SWIGLU_CONTRACT
+    from xllm_kernel.ops.activation import FUSED_SIGMOID_MUL, SWIGLU_CONTRACT
+    from xllm_kernel.ops.activation._triton import fused_sigmoid_mul as sigmoid_kernel
 
     @triton.jit
     def _swiglu_kernel(
@@ -77,3 +79,36 @@ if current_platform.is_npu():
             enable_fp_fusion=False,
         )
         return output
+
+    @register_kernel(
+        name=FUSED_SIGMOID_MUL.implementations[0],
+        contract=FUSED_SIGMOID_MUL.contract,
+        platform=PlatformEnum.NPU,
+        execution_modes=("eager", "aclgraph"),
+        input_domain="FP16, BF16 or FP32 input [tokens, width] and a 2D or 3D gate.",
+        solution="triton",
+        binding="python",
+    )
+    @torch.library.custom_op("xllm_python::fused_sigmoid_mul", mutates_args=())
+    def fused_sigmoid_mul(input: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+        """Apply a fused Triton gate, adapting an optional head dimension."""
+        torch._check(input.ndim == 2)
+        torch._check(gate.ndim in (2, 3))
+        torch._check(input.shape[0] == gate.shape[0])
+        width = gate.shape[-1] if gate.ndim == 2 else gate.shape[1] * gate.shape[2]
+        torch._check(input.shape[1] == width)
+        torch._check(width > 0)
+        torch._check(input.dtype in (torch.bfloat16, torch.float16, torch.float32))
+        torch._check(input.dtype == gate.dtype)
+        torch._check(input.device == gate.device)
+        torch._check(input.device.type in ("npu", "privateuseone"))
+
+        with torch.npu.device(input.device):
+            # Triton consumes ND storage; contiguous() alone does not unpack NZ.
+            value = input
+            if torch_npu.get_npu_format(value) != torch_npu.Format.ND:
+                value = torch_npu.npu_format_cast(value, torch_npu.Format.ND)
+            if torch_npu.get_npu_format(gate) != torch_npu.Format.ND:
+                gate = torch_npu.npu_format_cast(gate, torch_npu.Format.ND)
+            output = sigmoid_kernel.fused_sigmoid_mul(value.reshape(gate.shape), gate)
+        return output.reshape(input.shape)

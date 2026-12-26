@@ -92,8 +92,9 @@ def test_dynamic_quant_uses_packaged_operator_abi() -> None:
     torch.testing.assert_close(scale.cpu(), expected_scale, rtol=1e-3, atol=1e-6)
 
 
-def test_legacy_shim_and_glm_shared_layer_use_same_binding() -> None:
-    from xllm.python.kernels_npu import mla, normalization
+def test_mla_and_glm_shared_layer_use_same_binding() -> None:
+    from xllm_kernel.ops import normalization
+    from xllm_kernel.ops.attention.mla.npu import decode as mla
 
     assert kernels.rms_norm is rms_norm
     assert normalization.rms_norm is rms_norm

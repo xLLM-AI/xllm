@@ -178,10 +178,10 @@ class W8A8ParallelLinear(ParallelLinear):
         return scale if self._row else self.shard(scale, key)
 
     def prepare_weight(self, weight: torch.Tensor) -> torch.Tensor:
-        from xllm.python.kernels_npu.linear import prepare_quant_weight
+        from xllm_kernel.ops.gemm.linear import prepare_quant_weight
 
         if not self.serialized:
-            from xllm.python.kernels_npu.quantization import dynamic_quant
+            from xllm_kernel.ops.quantization import dynamic_quant
 
             weight, scale = dynamic_quant(weight)
             self.register_buffer("weight_scale", scale, persistent=False)
@@ -189,7 +189,7 @@ class W8A8ParallelLinear(ParallelLinear):
         return weight.t() if self._use_transposed_weight else prepare_quant_weight(weight)
 
     def _project_local(self, hidden_states: torch.Tensor, bias: torch.Tensor | None) -> torch.Tensor:
-        from xllm.python.kernels_npu.quantization import dynamic_quant
+        from xllm_kernel.ops.quantization import dynamic_quant
 
         shape = hidden_states.shape
         quantized, scale = dynamic_quant(hidden_states.reshape(-1, shape[-1]).contiguous())
@@ -198,7 +198,7 @@ class W8A8ParallelLinear(ParallelLinear):
     def project_quantized(
         self, quantized: torch.Tensor, scale: torch.Tensor, dtype: torch.dtype, bias: torch.Tensor | None
     ) -> torch.Tensor:
-        from xllm.python.kernels_npu.quantization import quant_matmul
+        from xllm_kernel.ops.gemm import quant_matmul
 
         result = quant_matmul(
             quantized,

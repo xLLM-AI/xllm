@@ -49,14 +49,15 @@ if TYPE_CHECKING:
     from xllm.python.attention.csa_attention import DsaAttentionBackend
     from xllm.python.model_executor.v4_cp_context import DeepseekV4CpContext
 
+from xllm_kernel.ops.moe import moe_gating_top_k_hash
+from xllm_kernel.ops.normalization import rms_norm_dynamic_quant
+
 from xllm.python import distributed, kernels
 from xllm.python.attention.backend import LayerCache
 from xllm.python.attention.csa_attention import (
     scatter_by_slot,
 )
 from xllm.python.attention.dsa_metadata import DsaMetadata
-from xllm.python.kernels_npu.moe import moe_gating_top_k_hash
-from xllm.python.kernels_npu.normalization import rms_norm_dynamic_quant
 from xllm.python.layers.attention import Attention
 from xllm.python.layers.embedding import HiddenParallelEmbedding
 from xllm.python.layers.layernorm import RMSNorm

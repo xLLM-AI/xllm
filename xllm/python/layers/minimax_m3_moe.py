@@ -27,6 +27,7 @@ from xllm.python.layers.linear import ColumnParallelLinear, RowParallelLinear
 from xllm.python.layers.moe_parallel import (
     Eplv2CommPolicy,
     TokenParallelLayout,
+    eager_moe_ep_group_name,
     shared_expert_stream,
 )
 from xllm.python.model_executor.forward_context import get_execution_context, get_forward_context, in_acl_graph
@@ -395,7 +396,7 @@ class MiniMaxM3MoE(nn.Module):
             self.experts_w2,
             self.experts_w13_scale,
             self.experts_w2_scale,
-            group_ep=group if group is not None else "moe_ep",
+            group_ep=group if group is not None else eager_moe_ep_group_name(local.device),
             ep_size=self._parallel.ep_size,
             ep_rank=self._parallel.ep_rank,
             num_experts=cfg.num_experts,

@@ -38,10 +38,10 @@ limitations under the License.
 #include "core/framework/config/model_config.h"
 #include "core/framework/model/model_args.h"
 #if defined(USE_NPU)
-#include "core/kernels/npu/paged_attention_tiling_layout.h"
-#include "core/kernels/npu/tilelang/mtp_prepare_next_draft.h"
-#include "core/kernels/npu/tilelang/tilelang_ops_api.h"
 #include "core/runtime/acl_graph_persistent_param.h"
+#include "csrc/npu/paged_attention_tiling_layout.h"
+#include "csrc/npu/tilelang/mtp_prepare_next_draft.h"
+#include "csrc/npu/tilelang/tilelang_ops_api.h"
 #endif
 #include "core/common/types.h"
 #include "core/framework/batch/decode_input_builder.h"

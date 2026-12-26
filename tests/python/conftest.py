@@ -98,7 +98,7 @@ def _rms_norm_sigmoid_gated(
     weight: torch.Tensor,
     eps: float,
 ) -> torch.Tensor:
-    """CPU reference for kernels_npu rms_norm_sigmoid_gated.
+    """CPU reference for the NPU rms_norm_sigmoid_gated kernel.
 
     Matches the Triton kernel contract: RMSNorm over the last dim, scaled by
     ``weight`` and gated by ``sigmoid(gate)``. Used by pure-Python model

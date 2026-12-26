@@ -16,11 +16,8 @@
 
 ``xllm.python.initialize_runtime()`` binds this package as
 ``xllm.python.kernels`` when the active platform is CUDA, so layers and models
-import one fixed path and carry no hardware branch. Its peers -- ``kernels_npu``
-and any package added for new hardware -- are bound the same way on their own
-platform. Exactly one of them is initialized in a process; they share no code
-and never import each other. ``setup.py`` ships only the package matching
-``--device``.
+import one fixed path and carry no hardware branch. NPU workers bind ``xllm_kernel.npu``
+instead.
 
 Launchers live under ``triton/`` and ``flashinfer/``; the modules here bind one
 kernel per name in ``__all__``. Peer packages export the same names, so a name

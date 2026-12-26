@@ -136,8 +136,30 @@ if current_platform.is_npu():
         """
         return torch_npu.npu_rotary_mul(value.unsqueeze(0).contiguous(), cos_full, sin_full).squeeze(0)
 
+    @torch.library.custom_op("xllm_python::interleaved_rotary_embedding", mutates_args=())
+    def interleaved_rotary_embedding(
+        value: torch.Tensor,
+        cosine: torch.Tensor,
+        sine: torch.Tensor,
+    ) -> torch.Tensor:
+        """Apply RoPE to a tensor whose rotary halves are interleaved.
+
+        Args:
+            value: Tensor of shape ``[num_tokens, num_heads, head_dim]``.
+            cosine: Cosine table broadcastable over ``value``.
+            sine: Sine table broadcastable over ``value``.
+
+        Returns:
+            A tensor with the shape and dtype of ``value``.
+        """
+        num_tokens, num_heads, head_dim = value.shape
+        output = torch_npu.npu_interleave_rope(value.view(num_tokens, num_heads, 1, head_dim), cosine, sine)
+        return output.view(num_tokens, num_heads, head_dim)
+
     for operation, function in zip(
-        TORCH_NPU_ROTARY_OPERATIONS, (apply_rotary_embedding, apply_qk_rotary, mrope, vision_rotary_mul), strict=True
+        TORCH_NPU_ROTARY_OPERATIONS,
+        (apply_rotary_embedding, apply_qk_rotary, mrope, vision_rotary_mul, interleaved_rotary_embedding),
+        strict=True,
     ):
         register_kernel(
             name=operation.implementations[0],

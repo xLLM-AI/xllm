@@ -61,6 +61,7 @@ from xllm.python.layers.moe_parallel import (
     Eplv2CommPolicy,
     TokenParallelLayout,
     dp_gather_tokens,
+    eager_moe_ep_group_name,
     reduce_and_scatter,
     shared_expert_stream,
 )
@@ -99,7 +100,7 @@ def _load_compact_kpool_update_op() -> Callable[..., None] | None:
     """Load the NPU-only compact KPool updater without affecting other backends."""
     if torch_npu is None or importlib.util.find_spec("triton") is None:
         return None
-    from xllm.python.kernels_npu.triton.kpool_compress import (
+    from xllm_kernel.ops.attention.dsa.indexer import (
         update_compact_kpool_fast,
     )
 
@@ -1643,7 +1644,7 @@ class Glm5NextMoE(nn.Module):
             indices = layout.pad_dispatch(indices)
             mask = layout.pad_dispatch(mask)
         else:
-            group_ep = "moe_ep"
+            group_ep = eager_moe_ep_group_name(hidden.device)
         output = kernels.ep_moe_w8a8(
             hidden,
             weights,

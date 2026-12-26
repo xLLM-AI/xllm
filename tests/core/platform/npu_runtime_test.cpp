@@ -27,7 +27,7 @@ limitations under the License.
 #include <string>
 #include <thread>
 
-#include "core/kernels/npu/xllm_ops/xllm_ops_api.h"
+#include "csrc/npu/xllm_ops/xllm_ops_api.h"
 
 namespace xllm::npu {
 namespace {

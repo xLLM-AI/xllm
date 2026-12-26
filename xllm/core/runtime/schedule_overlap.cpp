@@ -25,7 +25,7 @@ limitations under the License.
 #include "core/runtime/json_object_decode_adapter.h"
 #include "core/runtime/worker_impl.h"
 #if defined(USE_NPU)
-#include "core/kernels/npu/xllm_ops/xllm_ops_api.h"
+#include "csrc/npu/xllm_ops/xllm_ops_api.h"
 #elif defined(USE_MUSA)
 #include "core/kernels/musa/musa_ops_api.h"
 #endif

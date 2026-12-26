@@ -307,7 +307,7 @@ def test_fixed_verify_routes_to_dense_kernel_without_host_lengths(monkeypatch: p
 def test_varlen_gdn_accepts_only_one_state_index_mapping(
     entrypoint: str, error_type: type[Exception], error_message: str
 ) -> None:
-    from xllm.python.kernels_npu.gated_delta_net import mega_gdn_mtp_decode_varlen
+    from xllm_kernel.ops.attention.gdn.mega import mega_gdn_mtp_decode_varlen
 
     operator = mega_gdn_mtp_decode_varlen if entrypoint == "python" else torch.ops.xllm_ops.mega_gdn_mtp_decode_varlen
     arguments = dict(
@@ -336,7 +336,7 @@ def test_npu_verify_rejection_matches_sequential_decode(key_heads: int, value_he
     pytest.importorskip("torch_npu")
     if not torch.npu.is_available():
         pytest.skip("requires an Ascend NPU")
-    from xllm.python.kernels_npu.gated_delta_net import mega_gdn_decode, mega_gdn_mtp_decode
+    from xllm_kernel.ops.attention.gdn.mega import mega_gdn_decode, mega_gdn_mtp_decode
 
     torch.manual_seed(23)
     device = torch.device("npu:0")

@@ -27,11 +27,11 @@ import torch.nn.functional as F
 import torch_npu
 from torch import nn
 from xllm_kernel.ops.attention.dsa.indexer import lightning_indexer
+from xllm_kernel.ops.quantization import dynamic_mx_quant, quant_matmul_mx
 
 from scripts.logger import logger
 from xllm.python import distributed
 from xllm.python.attention.backend import AttentionMetadata, LayerCache
-from xllm.python.kernels_npu.mxfp import E8M0, dynamic_mx_quant, quant_matmul_mx
 from xllm.python.layers.attention import Attention
 from xllm.python.layers.embedding import HiddenParallelEmbedding
 from xllm.python.layers.linear import ColumnParallelLinear
@@ -45,6 +45,8 @@ from xllm.python.model_executor.forward_context import (
 from xllm.python.model_loader import ScopedWeightLoader, StateDictLike
 from xllm.python.models.base import PyModelBase
 from xllm.python.platform import current_platform
+
+E8M0 = getattr(torch_npu, "float8_e8m0fnu", None)
 
 
 class Glm54WeightLoader(ScopedWeightLoader):
@@ -761,7 +763,7 @@ class Glm54DecoderLayer(nn.Module):
         attn, topk = self.attn(
             self.input_norm(x), cos, sin, slots, cache, source, requests, topk, pcp, mtp_topk_indices
         )
-        from xllm.python.kernels_npu.triton.rms_norm import tp_add_rms_norm
+        from xllm_kernel.ops.normalization import tp_add_rms_norm
 
         partials = distributed.tp_all_gather(attn, dim=0, world_size=self.size)
         normalized, x = tp_add_rms_norm(partials, x, self.post_norm.weight, self.post_norm.eps)

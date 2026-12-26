@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "core/kernels/npu/tilelang/mtp_prepare_next_draft.h"
+#include "csrc/npu/tilelang/mtp_prepare_next_draft.h"
 
 #include <gtest/gtest.h>
 #include <torch/torch.h>

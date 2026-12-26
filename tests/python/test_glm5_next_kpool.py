@@ -289,7 +289,7 @@ def test_compressed_kpool_completes_pool_across_forward_boundary() -> None:
 def test_compact_kpool_triton_matches_torch_reference(query_len: int, position_offset: int) -> None:
     runtime = pytest.importorskip("torch_npu")
     pytest.importorskip("triton")
-    from xllm.python.kernels_npu.triton.kpool_compress import (
+    from xllm_kernel.ops.attention.dsa.indexer import (
         update_compact_kpool_fast,
     )
 

@@ -1,7 +1,9 @@
 # Copyright 2026 The xLLM Authors. Licensed under Apache-2.0.
 """Prepare the migrated NPU operators directly from the kernel package."""
 
+import gc
 import os
+from collections.abc import Iterator
 from importlib.util import find_spec
 
 import pytest
@@ -14,6 +16,7 @@ from xllm_kernel import (
     initialize,
 )
 from xllm_kernel.ops.attention import configure_mindiesd_ops
+from xllm_kernel.ops.attention.dsv4 import SWA_OPERATIONS, supports_sparse_flash_mla_swa
 from xllm_kernel.ops.attention.dsv41 import ASCENDC_OPERATIONS as V41_ASCENDC_OPERATIONS
 from xllm_kernel.ops.attention.dsv41 import TILELANG_OPERATIONS as V41_TILELANG_OPERATIONS
 from xllm_kernel.ops.attention.dsv41 import TRITON_OPERATIONS as V41_TRITON_OPERATIONS
@@ -25,10 +28,19 @@ from xllm_kernel.ops.gemm import has_grouped_matmul_out
 from xllm_kernel.ops.hyper_connection import has_hc_pre_delayed
 from xllm_kernel.ops.moe import FUSED_MOE_GMM1_OPERATIONS, has_fused_moe_gmm1
 from xllm_kernel.ops.normalization import has_rms_norm_cast
+from xllm_kernel.ops.quantization import MXFP_OPERATIONS
 
 _HAS_MINDIESD = find_spec("mindiesd") is not None
 if _HAS_MINDIESD:
     configure_mindiesd_ops()
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _release_module_graphs() -> Iterator[None]:
+    yield
+    # A live NPUGraph retains the generator's capture tensors. Release cycles
+    # before the next module captures outside the previous inference mode.
+    gc.collect()
 
 
 @pytest.fixture
@@ -52,6 +64,22 @@ def _prepare_kernels() -> None:
             "fused_add_gemma_rms_norm",
             "gemma_rms_norm",
             "rms_norm_gated",
+            "clipped_swiglu",
+            "fused_sigmoid_mul",
+            "fused_add_rms_norm_dynamic_quant",
+            "rms_norm_sigmoid_gated",
+            "fused_eh_norm",
+            "tp_add_rms_norm",
+            "interleaved_rotary_embedding",
+            "pack_dcp_output_lse",
+            "fused_dcp_lse_combine",
+            "update_compact_kpool_fast",
+            *((op.contract.operation for op in SWA_OPERATIONS) if supports_sparse_flash_mla_swa() else ()),
+            *(
+                (op.contract.operation for op in MXFP_OPERATIONS)
+                if torch_npu.npu.get_device_name().startswith("Ascend950")
+                else ()
+            ),
             *(("rms_norm_cast",) if has_rms_norm_cast() else ()),
             "inplace_partial_rotary_mul",
             "apply_rotary_embedding",

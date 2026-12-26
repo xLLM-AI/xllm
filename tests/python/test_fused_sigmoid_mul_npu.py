@@ -172,13 +172,18 @@ def test_large_packed_buffer_uses_final_rounding() -> None:
     _assert_close(actual, (x.float() * torch.sigmoid(gate.float())).to(x.dtype))
 
 
-def test_internal_storage_format_is_converted_to_nd() -> None:
+def test_internal_storage_format_is_converted_to_nd(request: pytest.FixtureRequest) -> None:
     import torch_npu
 
+    previous = torch_npu._C._npu_getOption("ALLOW_INTERNAL_FORMAT") == b"enable"
+    request.addfinalizer(lambda: setattr(torch.npu.config, "allow_internal_format", previous))
+    torch.npu.config.allow_internal_format = True
     x = torch.randn(32, 256, device="npu", dtype=torch.float16)
     gate = torch.randn_like(x)
-    x_nz = torch_npu.npu_format_cast(x, 29)
-    gate_nz = torch_npu.npu_format_cast(gate, 29)
+    x_nz = torch_npu.npu_format_cast(x, torch_npu.Format.FRACTAL_NZ)
+    gate_nz = torch_npu.npu_format_cast(gate, torch_npu.Format.FRACTAL_NZ)
+    assert torch_npu.get_npu_format(x_nz) == torch_npu.Format.FRACTAL_NZ
+    assert torch_npu.get_npu_format(gate_nz) == torch_npu.Format.FRACTAL_NZ
     _assert_close(kernels.fused_sigmoid_mul(x_nz, gate_nz), x * torch.sigmoid(gate))
 
 
@@ -196,7 +201,7 @@ def test_large_strided_gate_uses_fp32_intermediates(heads: int) -> None:
 def test_every_gate_batch_calls_triton_kernel(
     monkeypatch: pytest.MonkeyPatch, dtype: torch.dtype, tokens: int, gate_rank: int
 ) -> None:
-    from xllm.python.kernels_npu.triton import fused_sigmoid_mul as implementation
+    from xllm_kernel.ops.activation._triton import fused_sigmoid_mul as implementation
 
     x = torch.randn(tokens, 3072, device="npu", dtype=dtype)
     backing = torch.randn(tokens, 6656, device="npu", dtype=dtype)
