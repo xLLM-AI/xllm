@@ -113,15 +113,11 @@ def mrope(
     q: torch.Tensor,
     k: torch.Tensor,
     cos_sin_cache: torch.Tensor,
-    head_dim: int,
     *,
     mrope_section: list[int],
-    rotary_mode: str = "half",
-    cache_mode: str = "interleave",
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Apply multi-dimensional RoPE (mRoPE) to query and key tensors."""
-    del positions, q, k, cos_sin_cache, head_dim, mrope_section
-    del rotary_mode, cache_mode
+    del positions, q, k, cos_sin_cache, mrope_section
     raise NotImplementedError("mrope has no CUDA kernel; models on CUDA use the standard RoPE path")
 
 

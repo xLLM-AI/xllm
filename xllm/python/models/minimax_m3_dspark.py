@@ -29,13 +29,12 @@ from xllm_kernel.ops.kv_cache import reshape_paged_cache
 from xllm_kernel.ops.positional_encoding import partial_rotary_embedding
 
 from xllm.python.layers import (
-    Attention,
     ColumnParallelLinear,
     GatedMLP,
     HiddenParallelEmbedding,
     RotaryEmbedding,
-    RowParallelLinear,
 )
+from xllm.python.layers.attention import GqaAttention
 from xllm.python.layers.layernorm import GemmaRMSNorm
 from xllm.python.layers.rotary_embedding import gather_half_rope_cos_sin
 from xllm.python.model_executor.forward_context import record_layer_event
@@ -43,9 +42,7 @@ from xllm.python.model_loader import (
     ParallelLoadContext,
     ScopedWeightLoader,
     StateDictLike,
-    gqa_head_split,
     load_causal_lm_weights,
-    load_gqa_fused_attention,
 )
 from xllm.python.models.dspark import DSparkForCausalLMBase
 from xllm.python.models.qwen3_dflash import DFlashContextProjection
@@ -135,25 +132,9 @@ class MiniMaxM3DSparkMLP(GatedMLP):
         return self.down_proj(activated)
 
 
-class MiniMaxM3DSparkAttention(nn.Module):
+class MiniMaxM3DSparkAttention(GqaAttention):
     def __init__(self, cfg: MiniMaxM3DSparkConfig, layer_id: int, device: torch.device) -> None:
-        super().__init__()
-        self.cfg = cfg
-        num_heads, num_kv_heads = gqa_head_split(cfg.n_heads, cfg.n_kv_heads, cfg.tp_size)
-        self.q_size = num_heads * cfg.head_dim
-        self.kv_size = num_kv_heads * cfg.head_dim
-        self.attn = Attention(
-            num_heads=num_heads,
-            num_kv_heads=num_kv_heads,
-            head_dim=cfg.head_dim,
-            sliding_window=cfg.sliding_window,
-            layer_id=layer_id,
-            causal=cfg.causal,
-        )
-        self.qkv_proj = ColumnParallelLinear(
-            cfg.hidden_size, self.q_size + 2 * self.kv_size, cfg.tp_size, dtype=cfg.dtype, device=device
-        )
-        self.o_proj = RowParallelLinear(self.q_size, cfg.hidden_size, cfg.tp_size, dtype=cfg.dtype, device=device)
+        super().__init__(cfg, layer_id, device)
         self.q_norm = GemmaRMSNorm(cfg.head_dim, cfg.rms_norm_eps, device=device)
         self.k_norm = GemmaRMSNorm(cfg.head_dim, cfg.rms_norm_eps, device=device)
 
@@ -161,15 +142,11 @@ class MiniMaxM3DSparkAttention(nn.Module):
         return partial_rotary_embedding(self.k_norm(key), cos, sin)
 
     def forward(self, hidden: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
-        q, k, v = self.qkv_proj(hidden).split((self.q_size, self.kv_size, self.kv_size), dim=-1)
-        q = partial_rotary_embedding(self.q_norm(q.unflatten(-1, (-1, self.cfg.head_dim))), cos, sin)
-        k = self.prepare_key(k.unflatten(-1, (-1, self.cfg.head_dim)), cos, sin)
+        q, k, v = self.qkv_proj(hidden).split(self.qkv_split, dim=-1)
+        q = partial_rotary_embedding(self.q_norm(q.unflatten(-1, (-1, self.head_dim))), cos, sin)
+        k = self.prepare_key(k.unflatten(-1, (-1, self.head_dim)), cos, sin)
         output = self.attn(q.flatten(-2), k.flatten(-2), v.contiguous())
         return self.o_proj(output)
-
-    def load_weights(self, weights: ScopedWeightLoader, context: ParallelLoadContext) -> None:
-        load_gqa_fused_attention(self, weights, context, self.cfg.n_kv_heads)
-        self.o_proj.process_weights_after_loading()
 
 
 class MiniMaxM3DSparkDecoderLayer(nn.Module):

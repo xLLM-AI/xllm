@@ -22,7 +22,7 @@ submodule structure, so multiple model families load the same layout once.
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import Protocol, TypeGuard
+from typing import Protocol
 
 import torch
 
@@ -38,13 +38,6 @@ class _WeightModule(Protocol):
     def weight(self) -> torch.Tensor: ...
 
 
-class _LinearModule(_WeightModule, Protocol):
-    """A projection exposing ``weight`` and an optional ``bias``."""
-
-    @property
-    def bias(self) -> torch.nn.Parameter | None: ...
-
-
 class _DynamicW8A8WeightLoader(Protocol):
     """Loader operations needed by :func:`load_w8a8_dynamic_projection`."""
 
@@ -57,22 +50,18 @@ class _DynamicW8A8WeightLoader(Protocol):
     def copy_in(self, param_name: str, tensor: torch.Tensor) -> None: ...
 
 
+class _GqaConfig(Protocol):
+    @property
+    def n_kv_heads(self) -> int: ...
+
+
 class _GqaAttentionModule(Protocol):
-    """Shared QKV and output projections."""
-
     @property
-    def qkv_proj(self) -> _LinearModule: ...
+    def cfg(self) -> _GqaConfig: ...
     @property
-    def o_proj(self) -> _LinearModule: ...
-
-
-class _GqaNorms(_GqaAttentionModule, Protocol):
-    """Per-head normalization required only when Q/K norms are enabled."""
-
+    def qkv_proj(self) -> _WeightModule: ...
     @property
-    def q_norm(self) -> _WeightModule: ...
-    @property
-    def k_norm(self) -> _WeightModule: ...
+    def o_proj(self) -> _WeightModule: ...
 
 
 def load_w8a8_dynamic_projection(
@@ -135,47 +124,27 @@ class _CausalLMBackbone(Protocol):
     def layers(self) -> Sequence[_BackboneLayer]: ...
 
 
-def _has_gqa_norms(module: _GqaAttentionModule) -> TypeGuard[_GqaNorms]:
-    # Registered nn.Module children are resolved through __getattr__.
-    return hasattr(module, "q_norm") and hasattr(module, "k_norm")
-
-
 def load_gqa_fused_attention(
     module: _GqaAttentionModule,
     state: ScopedWeightLoader,
     context: ParallelLoadContext,
-    n_kv_heads: int,
-    qk_norm: bool = True,
 ) -> None:
-    """Load a fused-QKV GQA attention block's shared weights.
-
-    Backend-specific finalization (e.g. row-parallel weight prep) differs by
-    caller and stays with the caller after this returns. ``qk_norm=False``
-    fits Qwen2-family towers, which carry no per-head q/k RMSNorm.
-    """
-    norms: _GqaNorms | None = None
-    if qk_norm:
-        if not _has_gqa_norms(module):
-            raise TypeError("qk_norm=True requires q_norm and k_norm modules")
-        norms = module
-    state.load_fused(
-        module.qkv_proj.weight,
-        gqa_qkv_shards(".weight", n_kv_heads, context.tp_rank, context.tp_size),
-        "qkv_proj.weight",
-    )
-    state.load_tensor(module.o_proj.weight, "o_proj.weight", dim=1, rank=context.tp_rank, world_size=context.tp_size)
-    if module.qkv_proj.bias is not None:
-        state.load_fused(
-            module.qkv_proj.bias,
-            gqa_qkv_shards(".bias", n_kv_heads, context.tp_rank, context.tp_size),
-            "qkv_proj.bias",
-        )
-    # o_proj bias is replicated (added after the all-reduce), so load unsharded.
-    if module.o_proj.bias is not None:
-        state.load_tensor(module.o_proj.bias, "o_proj.bias")
-    if norms is not None:
-        state.load_tensor(norms.q_norm.weight, "q_norm.weight")
-        state.load_tensor(norms.k_norm.weight, "k_norm.weight")
+    q_norm = getattr(module, "q_norm", None)
+    k_norm = getattr(module, "k_norm", None)
+    if (q_norm is None) != (k_norm is None):
+        raise ValueError("GQA requires both Q and K norms or neither")
+    rank, tp = context.tp_rank, context.tp_size
+    kv_heads = module.cfg.n_kv_heads
+    qkv, proj = module.qkv_proj, module.o_proj
+    state.load_fused(qkv.weight, gqa_qkv_shards(".weight", kv_heads, rank, tp), "qkv_proj.weight")
+    state.load_tensor(proj.weight, "o_proj.weight", dim=1, rank=rank, world_size=tp)
+    if (bias := getattr(qkv, "bias", None)) is not None:
+        state.load_fused(bias, gqa_qkv_shards(".bias", kv_heads, rank, tp), "qkv_proj.bias")
+    if (bias := getattr(proj, "bias", None)) is not None:
+        state.load_tensor(bias, "o_proj.bias")
+    for norm, name in ((q_norm, "q_norm.weight"), (k_norm, "k_norm.weight")):
+        if norm is not None:
+            state.load_tensor(norm.weight, name)
 
 
 def load_causal_lm_weights(

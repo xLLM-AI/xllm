@@ -73,6 +73,7 @@ _PAGE_SIZE = 128
 
 @dataclass(frozen=True)
 class MiniMaxM3Config:
+    n_kv_heads = _NUM_KV_HEADS
     hidden_size: int
     moe_intermediate_size: int
     dense_intermediate_size: int
@@ -285,9 +286,6 @@ class MiniMaxM3Attention(nn.Module):
         self.kv_size = self.attn.num_kv_heads * self.attn.head_dim
         self.qkv_proj = W8A8DynamicLinear(cfg.hidden_size, self.q_size + 2 * self.kv_size, device)
         self.o_proj = W8A8DynamicLinear(self.q_size, cfg.hidden_size, device)
-        # The shared GQA loader reads both projections' optional bias.
-        self.qkv_proj.register_parameter("bias", None)
-        self.o_proj.register_parameter("bias", None)
         self.q_norm = GemmaRMSNorm(_HEAD_DIM, cfg.rms_norm_eps, device=device)
         self.k_norm = GemmaRMSNorm(_HEAD_DIM, cfg.rms_norm_eps, device=device)
         if sparse_attention is not None:
@@ -401,7 +399,7 @@ class MiniMaxM3Attention(nn.Module):
     def load_weights(self, weights: ScopedWeightLoader, context: ParallelLoadContext) -> None:
         # Validate each source before fusion can hide mismatched Q/K/V widths
         # or copy a floating-point checkpoint into an INT8 destination.
-        shards = gqa_qkv_shards("", _NUM_KV_HEADS, context.tp_rank, context.tp_size)
+        shards = gqa_qkv_shards("", self.cfg.n_kv_heads, context.tp_rank, context.tp_size)
         scales = []
         for (name, rank, size), width in zip(shards, (self.q_size, self.kv_size, self.kv_size), strict=True):
             weight, scale = read_symmetric_w8a8_projection(weights, name)
@@ -409,7 +407,7 @@ class MiniMaxM3Attention(nn.Module):
                 raise ValueError(f"MiniMax-M3 {name} has unexpected shape {tuple(weight.shape)}")
             scales.append(weights.shard_value(scale, f"{name}.weight_scale", 0, rank, size))
         _, output_scale = read_symmetric_w8a8_projection(weights, "o_proj")
-        load_gqa_fused_attention(self, weights, context, _NUM_KV_HEADS)
+        load_gqa_fused_attention(self, weights, context)
         weights.copy(self.qkv_proj.weight_scale, torch.cat(scales).unsqueeze(-1), "qkv_proj.weight_scale")
         weights.copy(self.o_proj.weight_scale, output_scale.unsqueeze(-1), "o_proj.weight_scale")
         self.qkv_proj.weight_offset.zero_()

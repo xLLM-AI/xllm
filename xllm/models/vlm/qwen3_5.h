@@ -380,6 +380,24 @@ REGISTER_MODEL_ARGS(qwen3_5_moe_text, [&] {
 });
 #endif  // !defined(USE_NPU)
 
+#if defined(USE_NPU)
+REGISTER_MODEL_BACKEND(qwen4_moe, /*Backend=*/"vlm");
+REGISTER_MPOSITION_GENERATOR(qwen4_moe, Qwen3VLMPositionGenerator);
+REGISTER_MULTIMODAL_PROCESSOR(qwen4_moe, Qwen35MultimodalProcessor);
+REGISTER_MODEL_ARGS(qwen4_moe, [&] {
+  args->rope_scaling_mrope_section() =
+      std::vector<int64_t>(/*init=*/{11, 11, 10});
+  args->rope_scaling_mrope_interleaved() = true;
+  load_qwen4_args(json, args, /*model_type=*/"qwen4_moe");
+  LOAD_ARG_OR(
+      rope_scaling_rope_type, "text_config.rope_parameters.rope_type", "mrope");
+  if (args->rope_scaling_rope_type() == "default") {
+    args->rope_scaling_rope_type() = "mrope";
+  }
+  LOAD_QWEN3_5_VISION_ARGS();
+});
+#endif
+
 #undef LOAD_QWEN3_5_MOE_ARGS
 #undef LOAD_QWEN3_5_VISION_ARGS
 #undef LOAD_QWEN3_5_COMMON_ARGS

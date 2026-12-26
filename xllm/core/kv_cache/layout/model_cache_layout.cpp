@@ -257,11 +257,6 @@ ModelCacheLayout::ModelCacheLayout(const ModelArgs& args,
       dtype_(options.dtype),
       kv_dtype_(options.dtype),
       index_dtype_(options.dtype),
-#if defined(USE_NPU)
-      index_scale_dtype_(torch::kFloat16),
-#else
-      index_scale_dtype_(torch::kFloat32),
-#endif
       ssm_dtype_(args.linear_num_value_heads() > 0
                      ? resolve_ssm_dtype(args.mamba_ssm_dtype(), options.dtype)
                      : options.dtype),
@@ -334,10 +329,6 @@ ModelCacheLayout::ModelCacheLayout(const ModelArgs& args,
   if (enable_indexer_cache_quant_) {
     index_dtype_ = torch::kChar;
   }
-  if (grouped_kv_reuse_) {
-    // C1/C2 indices carry FP16 scales on every backend.
-    index_scale_dtype_ = torch::kFloat16;
-  }
   if (options.kv_cache_dtype == "fp8_e4m3") {
     full_kv_dtype_ = CacheScalarType::FLOAT8_E4M3FN;
 #if defined(USE_CUDA)
@@ -395,6 +386,30 @@ ModelCacheLayout::ModelCacheLayout(const ModelArgs& args,
   initialize_allocation_rows(args);
   if (geometry_only) {
     return;
+  }
+  if (is_qwen4_moe_family(args.model_type())) {
+    const auto& cache = args.kv_cache_args();
+    const int64_t ratio = cache.indexer_compress_ratio();
+    const int64_t ngram = cache.ngram_size();
+    CHECK_GT(cache.indexer_head_dim(), 0);
+    CHECK_GT(cache.hc_count(), 0);
+    CHECK_GT(ngram, 1);
+    CHECK_GT(cache.ple_conv_kernel_size(), 1);
+    CHECK_GT(ratio, 0);
+    CHECK_EQ(block_size_ % ratio, 0)
+        << "QSA compression groups must fit within a page";
+    const int64_t index_width =
+        static_cast<int64_t>(full_layers().size()) * cache.indexer_head_dim();
+    const int64_t groups = block_size_ / ratio;
+    qsa_block_bytes_ =
+        index_width * (sizeof(float) + groups * sizeof(at::BFloat16));
+    if (!cache.ple_layer_ids().empty()) {
+      const int64_t history = (cache.ple_conv_kernel_size() - 1) * ngram;
+      ple_slot_bytes_ = (ngram - 1) * sizeof(int64_t) +
+                        cache.ple_layer_ids().size() * history *
+                            args.hidden_size() * cache.hc_count() *
+                            sizeof(at::BFloat16);
+    }
   }
   initialize_costs();
   paged_partition_ = make_paged_partition(args, options, *this);
@@ -528,7 +543,7 @@ void ModelCacheLayout::initialize_allocation_rows(const ModelArgs& args) {
                                     Role::INDEX_SCALE,
                                     indexer_ids,
                                     std::move(shape),
-                                    index_scale_dtype_,
+                                    index_scale_dtype(),
                                     multiplier);
     }
     if (compressed) {
@@ -600,7 +615,7 @@ void ModelCacheLayout::initialize_grouped_rows() {
           Role::INDEX_SCALE,
           layers,
           Shape{block_size_, 1},
-          grouped_kv_reuse_ ? index_scale_dtype_ : policy.scale_dtype);
+          grouped_kv_reuse_ ? index_scale_dtype() : policy.scale_dtype);
     }
     // The history partition identifies owners and widths. Accumulators
     // themselves grow with the window, even for C128 history.

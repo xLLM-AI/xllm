@@ -151,6 +151,7 @@ class DecodeAclGraphRunner(AclGraphRunner):
         self.dp_rank = dp_rank
         self.max_batch = max_batch
         self.max_model_len = max_model_len
+        self._graph_kv_limit: int | None = getattr(model, "graph_max_kv_tokens", None)
         self.num_speculative_tokens = num_speculative_tokens
         self._group_infos = getattr(attention_backend, "group_infos", ())
         self._private_swa_window = getattr(attention_backend, "private_swa_window", False)
@@ -429,13 +430,17 @@ class DecodeAclGraphRunner(AclGraphRunner):
                 self._reject_layout("decode requires one block table and KV length per request")
             return None
         host_lengths = None
-        if request_layout or (
-            not full_tables and (not backend.is_mla or getattr(backend, "requires_host_kv_lengths", False))
+        if (
+            self._graph_kv_limit is not None
+            or request_layout
+            or (not full_tables and (not backend.is_mla or getattr(backend, "requires_host_kv_lengths", False)))
         ):
             host_lengths = getattr(metadata, "kv_seq_lens_host_values", None)
             if host_lengths is None or len(host_lengths) != num_requests or min(host_lengths) <= 0:
                 if not request_layout:
                     self._reject_layout("decode requires one positive host KV length per request")
+                return None
+            if self._graph_kv_limit is not None and max(host_lengths) > self._graph_kv_limit:
                 return None
         if request_layout:
             if not block_table.shape[1] or kv_seq_lens.dtype != torch.int32:
@@ -499,7 +504,10 @@ class DecodeAclGraphRunner(AclGraphRunner):
 
     def _capacity_page_limit(self) -> int:
         page_size = self.attention_backend.logical_page_size
-        return (self.max_model_len + page_size - 1) // page_size + 1
+        pages = (self.max_model_len + page_size - 1) // page_size + 1
+        if self._graph_kv_limit is not None:
+            return min(pages, (self._graph_kv_limit + page_size - 1) // page_size)
+        return pages
 
     @cached_property
     def _capacity_tiers(self) -> tuple[int, ...]:

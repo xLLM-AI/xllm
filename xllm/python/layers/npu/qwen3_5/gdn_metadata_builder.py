@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import math
 from itertools import pairwise
 from typing import TYPE_CHECKING, cast
 
@@ -52,9 +53,16 @@ class Qwen3_5GdnMetadataBuilder:
             raise NotImplementedError("Qwen3.5 MegaGdn requires convolution width 4")
         if cfg.linear_key_head_dim != 128 or cfg.linear_value_head_dim != 128:
             raise NotImplementedError("Qwen3.5 MegaGdn requires K/V head dimension 128")
-        self._layer_ids = tuple(i for i, kind in enumerate(cfg.layer_types) if kind == "linear_attention")
+        if not math.isclose(cfg.rms_norm_eps, 1e-6, rel_tol=1e-6):
+            raise NotImplementedError("MegaGdn requires a fixed epsilon of 1e-6")
+        key_heads = cfg.linear_num_key_heads // cfg.tp_size
+        if key_heads not in (1, 2, 4, 8, 16):
+            raise NotImplementedError("MegaGdn requires a power-of-two local key-head count up to 16")
         self._num_value_heads = cfg.linear_num_value_heads // cfg.tp_size
-        self._conv_dim = (2 * cfg.linear_num_key_heads + cfg.linear_num_value_heads) // cfg.tp_size * 128
+        if not 0 < self._num_value_heads <= 4 * key_heads or self._num_value_heads % key_heads:
+            raise NotImplementedError("MegaGdn requires one to four value heads per key head")
+        self._layer_ids = tuple(i for i, kind in enumerate(cfg.layer_types) if kind == "linear_attention")
+        self._conv_dim = (2 * key_heads + self._num_value_heads) * 128
         self._state_caches: dict[int, GdnStateCache] | None = None
         self._checkpoint_stride: int | None = None
         self._device: torch.device | None = None

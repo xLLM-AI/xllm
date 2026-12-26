@@ -23,17 +23,17 @@ import torch
 
 from xllm.python.model_loader import ParallelLoadContext, ScopedWeightLoader, StateDictLike
 from xllm.python.models.base import MultimodalEmbeddings
-from xllm.python.models.qwen3_5 import Qwen3_5ForCausalLM
+from xllm.python.models.qwen3_5 import Qwen3_5ForCausalLM, QwenHybridForCausalLM
 from xllm.python.models.qwen3_vl import Qwen3VLVisionConfig, Qwen3VLVisionTransformer
 
 
-class Qwen3_5ForConditionalGeneration(Qwen3_5ForCausalLM):
+class QwenVisionMixin(QwenHybridForCausalLM):
     def __init__(self, config: dict[str, Any], parallel_config: dict[str, Any], device: torch.device) -> None:
         vision_config = dict(config)
         vision_config.setdefault("mm_deepstack_visual_indexes", [])
         vision_cfg = Qwen3VLVisionConfig.from_dict(vision_config)
         if vision_cfg.deepstack_visual_indexes:
-            raise ValueError("Qwen3.5 VLM does not support DeepStack visual indexes")
+            raise ValueError("Qwen VLM does not support DeepStack visual indexes")
         if vision_cfg.out_hidden_size != config["hidden_size"]:
             raise ValueError("vision output dimension must match the language model hidden size")
         super().__init__(config, parallel_config, device)
@@ -53,7 +53,7 @@ class Qwen3_5ForConditionalGeneration(Qwen3_5ForCausalLM):
     ) -> MultimodalEmbeddings:
         """Merge the current chunk's visual rows selected by the C++ MM gather."""
         modalities = [(image_embeds, self.image_token_id), (video_embeds, self.video_token_id)]
-        visual_rows = []
+        visual_rows: list[tuple[torch.Tensor, torch.Tensor]] = []
         for embeds, token_id in modalities:
             if embeds is None:
                 continue
@@ -65,7 +65,7 @@ class Qwen3_5ForConditionalGeneration(Qwen3_5ForCausalLM):
                 continue
             visual_rows.append((embeds, indices))
 
-        inputs_embeds = self.model.embed_tokens(input_ids)
+        inputs_embeds: torch.Tensor = cast("torch.nn.Module", self.model.embed_tokens)(input_ids)
         for embeds, indices in visual_rows:
             # Copy whole token rows; elementwise masked_scatter uses AI CPU on Ascend.
             inputs_embeds.index_copy_(0, indices, embeds.to(device=inputs_embeds.device, dtype=inputs_embeds.dtype))
@@ -74,3 +74,7 @@ class Qwen3_5ForConditionalGeneration(Qwen3_5ForCausalLM):
     def load_weights(self, state_dicts: Sequence[StateDictLike]) -> None:
         self.vision_model.load_weights(ScopedWeightLoader(state_dicts, src_prefixes=("model.visual.",)))
         super().load_weights(state_dicts)
+
+
+class Qwen3_5ForConditionalGeneration(QwenVisionMixin, Qwen3_5ForCausalLM):
+    pass

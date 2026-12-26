@@ -33,14 +33,13 @@ from xllm_kernel.ops.normalization import rms_norm
 
 from xllm.python import kernels
 from xllm.python.layers import (
-    Attention,
     ColumnParallelLinear,
     GatedMLP,
     HiddenParallelEmbedding,
     RMSNorm,
     RotaryEmbedding,
-    RowParallelLinear,
 )
+from xllm.python.layers.attention import GqaAttention
 from xllm.python.model_executor.cp_utils import cp_merge_rows, cp_shard_positions, cp_shard_rows
 from xllm.python.model_executor.forward_context import (
     get_forward_context,
@@ -50,9 +49,7 @@ from xllm.python.model_loader import (
     ParallelLoadContext,
     ScopedWeightLoader,
     StateDictLike,
-    gqa_head_split,
     load_causal_lm_weights,
-    load_gqa_fused_attention,
 )
 from xllm.python.models.aux_hidden_capture import AuxHiddenCapture
 from xllm.python.models.base import PyModelBase, pick_config_value
@@ -123,97 +120,46 @@ class Qwen3Config:
             dtype=PyModelBase.resolve_dtype(d),
         )
 
+    @property
+    def vocab_size_per_rank(self) -> int:
+        size, remainder = divmod(self.vocab_size, self.tp_size)
+        if remainder:
+            raise ValueError("vocab_size must be divisible by tp_size")
+        return size
 
-class Qwen3Attention(nn.Module):
-    qkv_proj: ColumnParallelLinear
-    o_proj: RowParallelLinear
-    q_norm: RMSNorm
-    k_norm: RMSNorm
+    def load_context(self) -> ParallelLoadContext:
+        return ParallelLoadContext(self.tp_rank, self.tp_size)
 
-    def __init__(
-        self,
-        cfg: Qwen3Config,
-        layer_id: int,
-        device: torch.device,
-    ) -> None:
-        super().__init__()
-        dtype = cfg.dtype
-        self.layer_id = layer_id
-        self.cfg = cfg
-        num_heads, num_kv_heads = gqa_head_split(cfg.n_heads, cfg.n_kv_heads, cfg.tp_size)
-        tp = cfg.tp_size
-        self.num_heads = num_heads
-        self.num_kv_heads = num_kv_heads
-        self.head_dim = cfg.head_dim
-        self.q_size = num_heads * self.head_dim
-        self.kv_size = num_kv_heads * self.head_dim
 
-        self.qkv_proj = ColumnParallelLinear(
-            cfg.hidden_size,
-            self.q_size + 2 * self.kv_size,
-            tp,
-            bias=cfg.attention_bias,
-            dtype=dtype,
-            device=device,
-        )
-        self.o_proj = RowParallelLinear(
-            self.q_size,
-            cfg.hidden_size,
-            tp,
-            bias=cfg.attention_bias,
-            dtype=dtype,
-            device=device,
-        )
-        self.q_norm = RMSNorm(self.head_dim, cfg.rms_norm_eps, dtype=dtype, device=device)
-        self.k_norm = RMSNorm(self.head_dim, cfg.rms_norm_eps, dtype=dtype, device=device)
-        self.attn = Attention(
-            num_heads=self.num_heads,
-            num_kv_heads=self.num_kv_heads,
-            head_dim=self.head_dim,
-            sliding_window=cfg.sliding_window,
-            causal=cfg.causal,
-            layer_id=layer_id,
-        )
+class Qwen3Attention(GqaAttention):
+    def __init__(self, cfg: Qwen3Config, layer_id: int, device: torch.device) -> None:
+        super().__init__(cfg, layer_id, device)
+        self.q_norm = RMSNorm(self.head_dim, cfg.rms_norm_eps, dtype=cfg.dtype, device=device)
+        self.k_norm = RMSNorm(self.head_dim, cfg.rms_norm_eps, dtype=cfg.dtype, device=device)
 
     def forward(
         self,
         positions: torch.Tensor,
         hidden: torch.Tensor,
         cos_sin_cache: torch.Tensor,
-        cos: torch.Tensor | None,
-        sin: torch.Tensor | None,
         mrope_section: list[int] | None = None,
     ) -> torch.Tensor:
         qkv = self.qkv_proj(hidden)
 
-        if mrope_section is not None and positions.dim() == 2:
-            # mRoPE prefill: per-head Q/K RMSNorm (same math as the fused
-            # kernel) then kernels.mrope, which does the time/height/width
-            # section combination + rotation in one op.
-            # cos_sin_cache here is the [max_pos, head_dim]=[cos_half|sin_half]
-            # table; q/k stay 2D [N, num_heads*head_dim] as npu_mrope requires.
+        if mrope_section is not None:
+            q, k, v = qkv.split(self.qkv_split, dim=-1)
             num_tokens = qkv.size(0)
             q = rms_norm(
-                qkv[:, : self.q_size].reshape(num_tokens * self.num_heads, self.head_dim),
+                q.reshape(-1, self.head_dim),
                 self.q_norm.weight,
                 self.q_norm.eps,
             ).view(num_tokens, self.q_size)
             k = rms_norm(
-                qkv[:, self.q_size : self.q_size + self.kv_size].reshape(num_tokens * self.num_kv_heads, self.head_dim),
+                k.reshape(-1, self.head_dim),
                 self.k_norm.weight,
                 self.k_norm.eps,
             ).view(num_tokens, self.kv_size)
-            v = qkv[:, self.q_size + self.kv_size :]
-            q, k = kernels.mrope(
-                positions,
-                q,
-                k,
-                cos_sin_cache,
-                self.head_dim,
-                mrope_section=list(mrope_section),
-                rotary_mode="half",
-                cache_mode="interleave",
-            )
+            q, k = kernels.mrope(positions, q, k, cos_sin_cache, mrope_section=mrope_section)
         else:
             q, k, v = kernels.fused_qk_norm_rope(
                 qkv,
@@ -229,10 +175,6 @@ class Qwen3Attention(nn.Module):
         attn_out = self.attn(q, k, v)
         return self.o_proj(attn_out)
 
-    def load_weights(self, weights: ScopedWeightLoader, context: ParallelLoadContext) -> None:
-        load_gqa_fused_attention(self, weights, context, self.cfg.n_kv_heads)
-        self.o_proj.process_weights_after_loading()
-
 
 class Qwen3DecoderLayer(nn.Module):
     def __init__(
@@ -240,19 +182,16 @@ class Qwen3DecoderLayer(nn.Module):
         cfg: Qwen3Config,
         layer_id: int,
         device: torch.device,
+        *,
+        mlp: nn.Module | None = None,
     ) -> None:
         super().__init__()
         dtype = cfg.dtype
-        self.layer_id = layer_id
         self.input_layernorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, dtype=dtype, device=device)
         self.self_attn = Qwen3Attention(cfg, layer_id, device)
         self.post_attention_layernorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, dtype=dtype, device=device)
-        self.mlp = GatedMLP(
-            cfg.hidden_size,
-            cfg.intermediate_size,
-            cfg.tp_size,
-            dtype,
-            device,
+        self.mlp = (
+            mlp if mlp is not None else GatedMLP(cfg.hidden_size, cfg.intermediate_size, cfg.tp_size, dtype, device)
         )
 
     def forward(
@@ -261,8 +200,6 @@ class Qwen3DecoderLayer(nn.Module):
         residual: torch.Tensor | None,
         positions: torch.Tensor,
         cos_sin_cache: torch.Tensor,
-        cos: torch.Tensor | None,
-        sin: torch.Tensor | None,
         mrope_section: list[int] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         if residual is None:
@@ -271,7 +208,7 @@ class Qwen3DecoderLayer(nn.Module):
         else:
             hidden, residual = self.input_layernorm(hidden, residual)
 
-        hidden = self.self_attn(positions, hidden, cos_sin_cache, cos, sin, mrope_section)
+        hidden = self.self_attn(positions, hidden, cos_sin_cache, mrope_section)
 
         hidden, residual = self.post_attention_layernorm(hidden, residual)
         hidden = self.mlp(hidden)
@@ -299,7 +236,8 @@ class Qwen3Model(nn.Module):
         super().__init__()
         dtype = cfg.dtype
         tp = cfg.tp_size
-        assert cfg.hidden_size % tp == 0
+        if cfg.hidden_size % tp:
+            raise ValueError("hidden_size must be divisible by tp_size")
         self.embed_tokens: HiddenParallelEmbedding | None = None
         if create_embedding:
             self.embed_tokens = HiddenParallelEmbedding(
@@ -328,7 +266,6 @@ class Qwen3Model(nn.Module):
         self,
         input_ids: torch.Tensor,
         positions: torch.Tensor,
-        mrope_section: list[int] | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         if self.embed_tokens is None:
             raise RuntimeError("input embedding has not been initialized")
@@ -353,16 +290,9 @@ class Qwen3Model(nn.Module):
             positions = cp_shard_positions(positions, cp_context).contiguous()
         residual: torch.Tensor | None = None
         aux_hidden_buffer = self.aux_hidden_capture.create_buffer(hidden)
+        cos_sin_cache = self.rotary.cos_sin_cache
         for i, layer in enumerate(self.layers):
-            hidden, residual = layer(
-                hidden,
-                residual,
-                positions,
-                self.rotary.cos_sin_cache,
-                None,
-                None,
-                mrope_section,
-            )
+            hidden, residual = layer(hidden, residual, positions, cos_sin_cache)
             self.aux_hidden_capture.capture_layer(i, hidden, residual, aux_hidden_buffer)
             record_layer_event(i)
         hidden, _ = self.norm(hidden, residual)
@@ -371,15 +301,15 @@ class Qwen3Model(nn.Module):
         return self.aux_hidden_capture.finalize(hidden, aux_hidden_buffer)
 
 
-class Qwen3ForCausalLM(PyModelBase):
-    """Top-level entry the C++ PyCausalLM drives."""
-
+class Qwen3CausalLMBase(PyModelBase):
+    config_cls: type[Qwen3Config] = Qwen3Config
+    decoder_layer_type: type[Qwen3DecoderLayer] = Qwen3DecoderLayer
     model: Qwen3Model
     lm_head: ColumnParallelLinear | None
 
     def __init__(self, config: dict[str, Any], parallel_config: dict[str, Any], device: torch.device) -> None:
         super().__init__()
-        self.cfg = Qwen3Config.from_dict(config, parallel_config)
+        self.cfg = self.config_cls.from_dict(config, parallel_config)
 
         tp = self.cfg.tp_size
         dp = self.cfg.dp_size
@@ -387,19 +317,33 @@ class Qwen3ForCausalLM(PyModelBase):
             raise ValueError("world_size must equal tp_size * dp_size")
         if not 0 <= self.cfg.dp_rank < dp:
             raise ValueError("dp_rank must be in [0, dp_size)")
-        self.model = Qwen3Model(self.cfg, device)  # pyright: ignore[reportIncompatibleVariableOverride]
+        vocab_size = None if config.get("embedding_mode") else self.cfg.vocab_size_per_rank
+        self.model = Qwen3Model(  # pyright: ignore[reportIncompatibleVariableOverride]
+            self.cfg, device, decoder_layer_type=self.decoder_layer_type
+        )
         self.lm_head = None
-        if not config.get("embedding_mode", False):
-            assert self.cfg.vocab_size % tp == 0
+        if vocab_size is not None:
             self.lm_head = ColumnParallelLinear(  # pyright: ignore[reportIncompatibleVariableOverride]
                 self.cfg.hidden_size,
-                self.cfg.vocab_size // tp,
+                vocab_size,
                 tp,
                 gather_output=True,
                 dtype=self.cfg.dtype,
                 device=device,
             )
 
+    def load_weights(self, state_dicts: Sequence[StateDictLike]) -> None:
+        all_weights = ScopedWeightLoader(state_dicts, src_prefixes=("model.", ""))
+        load_causal_lm_weights(
+            self.model,
+            None if self.lm_head is None else self.lm_head.weight,
+            all_weights,
+            self.cfg.load_context(),
+            tie_word_embeddings=self.cfg.tie_word_embeddings,
+        )
+
+
+class Qwen3ForCausalLM(Qwen3CausalLMBase):
     def pooler(self, hidden_states: torch.Tensor, selected_idxes: torch.Tensor | None) -> torch.Tensor:
         """Pool the scheduler-selected final token rows, matching ATB Qwen3.
 
@@ -409,15 +353,3 @@ class Qwen3ForCausalLM(PyModelBase):
         if selected_idxes is not None:
             hidden_states = hidden_states.index_select(0, selected_idxes)
         return torch.nn.functional.normalize(hidden_states, p=2, dim=1, eps=1e-12)
-
-    # -- weight loading ---------------------------------------------------
-    def load_weights(self, state_dicts: Sequence[StateDictLike]) -> None:
-        all_weights = ScopedWeightLoader(state_dicts, src_prefixes=("model.", ""))
-        ctx = ParallelLoadContext(self.cfg.tp_rank, self.cfg.tp_size)
-        load_causal_lm_weights(
-            self.model,
-            None if self.lm_head is None else self.lm_head.weight,
-            all_weights,
-            ctx,
-            tie_word_embeddings=self.cfg.tie_word_embeddings,
-        )

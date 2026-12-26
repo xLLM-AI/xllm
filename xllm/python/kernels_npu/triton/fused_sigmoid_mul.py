@@ -24,27 +24,27 @@
 # SOFTWARE.
 
 # Upstream implementation revision: 6fba476a4c4387fdbb4aec09f0619415b9495f0d.
-"""Same-shape sigmoid/multiply fusion with FP32 intermediates."""
 
 from __future__ import annotations
-
-from functools import cache
 
 import torch
 import triton
 import triton.language as tl
+
+from .utils import get_vectorcore_num
 
 _ELEM_BLOCK_SIZE = 2048
 
 
 @triton.jit
 def _fused_sigmoid_mul_kernel(
-    x_ptr,
-    gate_ptr,
-    out_ptr,
-    n_elements,
+    x_ptr: tl.tensor,
+    gate_ptr: tl.tensor,
+    out_ptr: tl.tensor,
+    n_elements: int,
+    SCALE: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
-):
+) -> None:
     pid = tl.program_id(0)
     num_programs = tl.num_programs(0)
     block_start = pid * BLOCK_SIZE
@@ -54,49 +54,27 @@ def _fused_sigmoid_mul_kernel(
         mask = idx < n_elements
         x = tl.load(x_ptr + idx, mask=mask).to(tl.float32)
         g = tl.load(gate_ptr + idx, mask=mask).to(tl.float32)
-        out = x * tl.sigmoid(g)
+        out = x * (tl.sigmoid(g) * SCALE)
         tl.store(out_ptr + idx, out.to(x_ptr.dtype.element_ty), mask=mask)
 
 
-def fused_sigmoid_mul(x: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
-    """Compute ``x * sigmoid(gate)`` in one fused AIV kernel (same-shape).
-
-    Args:
-        x: input tensor, any shape.
-        gate: gating tensor, must have the same shape as ``x``.
-
-    Returns:
-        A tensor with the same shape as ``x``.
-    """
-    if x.shape != gate.shape:
-        raise ValueError(f"x and gate must have the same shape, got {x.shape} vs {gate.shape}")
-
-    x = x.contiguous()
-    gate = gate.contiguous()
-    out = torch.empty_like(x)
+def fused_sigmoid_mul(x: torch.Tensor, gate: torch.Tensor, scale: float) -> torch.Tensor:
     n = x.numel()
     if n == 0:
-        return out
+        return x.new_empty(x.shape)
 
-    _, num_vectorcore = _get_device_properties(torch.npu.current_device())
-    num_blocks = min(triton.cdiv(n, _ELEM_BLOCK_SIZE), num_vectorcore)
-    num_blocks = max(num_blocks, 1)
+    cores = get_vectorcore_num(x.device)
+    if cores <= 0:
+        raise RuntimeError("Failed to detect NPU vector core count")
+    num_blocks = min(triton.cdiv(n, _ELEM_BLOCK_SIZE), cores)
+    out = torch.empty_like(x, memory_format=torch.contiguous_format)
 
     _fused_sigmoid_mul_kernel[(num_blocks,)](
-        x,
-        gate,
+        x.contiguous(),
+        gate.contiguous(),
         out,
         n,
+        SCALE=scale,
         BLOCK_SIZE=_ELEM_BLOCK_SIZE,
     )
     return out
-
-
-@cache
-def _get_device_properties(device: int) -> tuple[int, int]:
-    properties = triton.runtime.driver.active.utils.get_device_properties(device)
-    num_aicore = properties.get("num_aicore", -1)
-    num_vectorcore = properties.get("num_vectorcore", -1)
-    if num_aicore <= 0 or num_vectorcore <= 0:
-        raise RuntimeError("Failed to detect NPU device properties")
-    return num_aicore, num_vectorcore

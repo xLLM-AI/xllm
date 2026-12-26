@@ -28,6 +28,7 @@ limitations under the License.
 #include "core/kv_cache/layout/cache_table_layout.h"
 #include "core/kv_cache/layout/paged_cache_partition.h"
 #include "core/kv_cache/layout/recurrent_cache_partition.h"
+#include "core/platform/platform.h"
 #include "framework/model/model_args.h"
 
 namespace xllm {
@@ -117,7 +118,10 @@ class ModelCacheLayout final {
   torch::ScalarType dtype() const { return dtype_; }
   torch::ScalarType kv_dtype() const { return kv_dtype_; }
   torch::ScalarType index_dtype() const { return index_dtype_; }
-  torch::ScalarType index_scale_dtype() const { return index_scale_dtype_; }
+  torch::ScalarType index_scale_dtype() const {
+    return Platform::is_npu() || grouped_kv_reuse_ ? torch::kFloat16
+                                                   : torch::kFloat32;
+  }
   torch::ScalarType ssm_dtype() const { return ssm_dtype_; }
   bool enable_mla() const { return enable_mla_; }
   int64_t linear_key_head_dim() const { return linear_key_head_dim_; }
@@ -179,6 +183,8 @@ class ModelCacheLayout final {
   int64_t scale_slot_size() const { return scale_slot_size_; }
   int64_t index_slot_size() const { return index_slot_size_; }
   int64_t index_block_bytes() const { return index_block_bytes_; }
+  int64_t qsa_block_bytes() const { return qsa_block_bytes_; }
+  int64_t ple_slot_bytes() const { return ple_slot_bytes_; }
   int64_t linear_slot_size() const { return linear_slot_size_; }
   int64_t linear_conv_state_len() const { return linear_conv_state_len_; }
   int64_t linear_ssm_checkpoint_stride() const {
@@ -237,7 +243,6 @@ class ModelCacheLayout final {
   torch::ScalarType dtype_;
   torch::ScalarType kv_dtype_;
   torch::ScalarType index_dtype_;
-  torch::ScalarType index_scale_dtype_;
   torch::ScalarType ssm_dtype_;
   bool enable_mla_;
   int64_t linear_key_head_dim_;
@@ -267,6 +272,8 @@ class ModelCacheLayout final {
   int64_t scale_slot_size_ = 0;
   int64_t index_slot_size_ = 0;
   int64_t index_block_bytes_ = 0;
+  int64_t qsa_block_bytes_ = 0;
+  int64_t ple_slot_bytes_ = 0;
   int64_t linear_slot_size_ = 0;
   int64_t linear_conv_state_len_ = 0;
   int64_t linear_ssm_checkpoint_stride_ = 1;

@@ -18,18 +18,17 @@ from __future__ import annotations
 
 import torch
 import triton
-import triton.language.extra.cann.extension as _cann_ext
 
-insert_slice = _cann_ext.insert_slice
-extract_slice = _cann_ext.extract_slice
-get_element = _cann_ext.get_element
-
-_NUM_VECTORCORE = -1
+_VECTOR_CORES: dict[torch.device, int] = {}
 
 
-def get_vectorcore_num() -> int:
-    global _NUM_VECTORCORE
-    if _NUM_VECTORCORE == -1:
-        props = triton.runtime.driver.active.utils.get_device_properties(torch.npu.current_device())
-        _NUM_VECTORCORE = props.get("num_vectorcore", -1)
-    return _NUM_VECTORCORE
+def get_vectorcore_num(device: torch.device) -> int:
+    cores = _VECTOR_CORES.get(device)
+    if cores is None:
+        if device.type not in ("npu", "privateuseone"):
+            raise RuntimeError("Expected an NPU tensor")
+        props = triton.runtime.driver.active.utils.get_device_properties(device.index)
+        cores = int(props.get("num_vectorcore", -1))
+        if cores > 0:
+            _VECTOR_CORES[device] = cores
+    return cores

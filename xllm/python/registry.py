@@ -121,6 +121,18 @@ def _register_builtin_models() -> None:
         "qwen3_5_moe",
     )
     _register_model_path(
+        "xllm.python.models.qwen4",
+        "Qwen4MoeForCausalLM",
+        "Qwen4MoeForCausalLM",
+        "qwen4_moe_text",
+    )
+    _register_model_path(
+        "xllm.python.models.qwen4",
+        "Qwen4MoeForConditionalGeneration",
+        "Qwen4MoeForConditionalGeneration",
+        "qwen4_moe",
+    )
+    _register_model_path(
         "xllm.python.models.qwen3_dspark",
         "Qwen3DSparkForCausalLM",
         "DSparkDraftModel",

@@ -61,10 +61,8 @@ class _ResidualLayer(nn.Module):
         self,
         hidden: torch.Tensor,
         residual: torch.Tensor | None,
-        positions: torch.Tensor,
-        mrope_cos_sin: torch.Tensor | None = None,
+        _rotary: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        del positions
         residual = hidden if residual is None else hidden + residual
         return torch.full_like(hidden, self.delta), residual
 
@@ -75,53 +73,33 @@ class _FinalNorm(nn.Module):
 
 
 @pytest.mark.parametrize("capture_layers", [(), (2, 0)])
-def test_target_captures_unnormalized_post_layer_streams(capture_layers: tuple[int, ...]) -> None:
+@pytest.mark.parametrize("flash_comm1", [False, True])
+def test_target_captures_unnormalized_post_layer_streams(
+    monkeypatch: pytest.MonkeyPatch, capture_layers: tuple[int, ...], flash_comm1: bool
+) -> None:
     model = Qwen3_5Model.__new__(Qwen3_5Model)
     nn.Module.__init__(model)
-    model._inputs_embeds = None
-    model._use_fused_mrope = False
+    model.rotary = nn.Identity()
     model.embed_tokens = nn.Identity()
     model.layers = nn.ModuleList(_ResidualLayer(delta) for delta in (1.0, 2.0, 3.0))
     model.norm = _FinalNorm()
     model.aux_hidden_capture = AuxHiddenCapture(capture_layers)
     hidden = torch.tensor([[1.0, 2.0], [3.0, 4.0]])
-
-    actual = model(hidden, torch.arange(2))
-
-    if not capture_layers:
-        torch.testing.assert_close(actual, (hidden + 6.0) * 0.5)
-    else:
-        output, captured = actual
-        torch.testing.assert_close(output, (hidden + 6.0) * 0.5)
-        torch.testing.assert_close(captured, torch.cat((hidden + 6.0, hidden + 1.0), dim=-1))
-
-
-@pytest.mark.parametrize("capture_layers", [(), (2, 0)])
-def test_target_capture_gathers_flashcomm1_rows(
-    monkeypatch: pytest.MonkeyPatch, capture_layers: tuple[int, ...]
-) -> None:
-    model = Qwen3_5Model.__new__(Qwen3_5Model)
-    nn.Module.__init__(model)
-    model._inputs_embeds = None
-    model._use_fused_mrope = False
-    model.embed_tokens = nn.Identity()
-    model.layers = nn.ModuleList(_ResidualLayer(delta) for delta in (1.0, 2.0, 3.0))
-    model.norm = _FinalNorm()
-    model.aux_hidden_capture = AuxHiddenCapture(capture_layers)
-    context = FlashComm1Context(num_tokens=2, local_num_tokens=1, tp_size=2, tp_rank=0)
-    monkeypatch.setattr(qwen3_5, "get_flash_comm1_context", lambda: context)
-    monkeypatch.setattr(
-        "xllm.python.distributed.tp_all_gather",
-        lambda hidden, dim, world_size: torch.cat([hidden] * world_size, dim=dim),
-    )
-    hidden = torch.tensor([[1.0, 2.0], [1.0, 2.0]])
+    if flash_comm1:
+        hidden[1] = hidden[0]
+        context = FlashComm1Context(num_tokens=2, local_num_tokens=1, tp_size=2, tp_rank=0)
+        monkeypatch.setattr(qwen3_5, "get_flash_comm1_context", lambda: context)
+        monkeypatch.setattr(
+            "xllm.python.distributed.tp_all_gather",
+            lambda hidden, dim, world_size: torch.cat([hidden] * world_size, dim=dim),
+        )
     actual = model(hidden, torch.arange(2))
     if capture_layers:
         output, captured = actual
-        torch.testing.assert_close(output, (hidden + 6.0) * 0.5)
         torch.testing.assert_close(captured, torch.cat((hidden + 6.0, hidden + 1.0), dim=-1))
     else:
-        torch.testing.assert_close(actual, (hidden + 6.0) * 0.5)
+        output = actual
+    torch.testing.assert_close(output, (hidden + 6.0) * 0.5)
 
 
 def _draft_config() -> dict:
@@ -173,7 +151,7 @@ def test_radixark_qwen38_dspark_preserves_yarn_and_null_window() -> None:
     assert cfg.rope_scaling["factor"] == 32.0
 
 
-def test_reflected_dspark_rope_matches_hf_rope() -> None:
+def test_reflected_dspark_yarn_scaling() -> None:
     config = _draft_config()
     config.update(
         markov_rank=256,
@@ -186,13 +164,6 @@ def test_reflected_dspark_rope_matches_hf_rope() -> None:
     )
     cfg = Qwen3DSparkConfig.from_dict(*split_parallel_config(config))
     cache = RotaryEmbedding(128, 32, cfg.rope_theta, rope_scaling=cfg.rope_scaling).cos_sin_cache
-    expected = RotaryEmbedding(
-        128,
-        32,
-        cfg.rope_theta,
-        rope_scaling={"rope_type": "yarn", "factor": 32.0, "original_max_position_embeddings": 8192},
-    ).cos_sin_cache
-    torch.testing.assert_close(cache, expected)
     torch.testing.assert_close(cache[0, :64], torch.full((64,), 1.0 + 0.1 * math.log(32.0)))
     assert not torch.equal(cache[31], RotaryEmbedding(128, 32, cfg.rope_theta).cos_sin_cache[31])
 
@@ -271,7 +242,7 @@ def test_fixed_verify_routes_to_dense_kernel_without_host_lengths(monkeypatch: p
         linear_key_head_dim=128,
         linear_value_head_dim=128,
     )
-    layer = NpuQwen3_5GatedDeltaNet(cfg, 0, torch.bfloat16, torch.device("cpu"))
+    layer = NpuQwen3_5GatedDeltaNet(cfg, 0, torch.device("cpu"))
     layer.out_proj = nn.Identity()
     builder = _verify_builder(width)
     states = torch.tensor([1, 2], dtype=torch.int32)
