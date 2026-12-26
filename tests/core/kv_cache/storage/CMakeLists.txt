@@ -108,6 +108,7 @@ if(USE_NPU)
   set_tests_properties(
     VmmKVRegistryTest.PrepareRejectsDuplicateAndInvalidOffsetsWithoutAllocation
     VmmKVRegistryTest.PrepareRejectsExistingMappingsWithoutChangingOwnership
+    VmmKVRegistryTest.GraphReplaysAfterRemappingCachePages
     VmmKVRegistryTest.ModelsKeepIndependentMappingsAndMetadata
     VmmKVRegistryTest.ShortageDoesNotPartiallyMapAnotherModel
     VmmKVRegistryTest.TensorAllocatorUsesItsInjectedRegistry

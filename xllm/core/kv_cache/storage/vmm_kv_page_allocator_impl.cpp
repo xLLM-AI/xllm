@@ -53,7 +53,7 @@ int64_t VmmKVPageAllocatorImpl::DpGroupPages::take_free_virt_page(
 }
 
 void VmmKVPageAllocatorImpl::DpGroupPages::restore_free_virt_pages(
-    const std::vector<int64_t>& virtual_page_ids) {
+    std::span<const int64_t> virtual_page_ids) {
   retry_virt_page_list.insert(retry_virt_page_list.begin(),
                               virtual_page_ids.begin(),
                               virtual_page_ids.end());
@@ -238,6 +238,18 @@ void VmmKVPageAllocatorImpl::start_prealloc_thread(
 std::unique_ptr<VmmKVPageState> VmmKVPageAllocatorImpl::alloc_kv_cache_page(
     const std::string& model_id,
     int32_t dp_rank) {
+  auto batch = reserve_kv_cache_pages(model_id, dp_rank, 1);
+  if (!batch) {
+    return nullptr;
+  }
+  commit_kv_cache_pages(model_id, dp_rank);
+  return std::make_unique<VmmKVPageState>(batch->page_ids.front(), page_size_);
+}
+
+std::optional<VmmKVPageBatch> VmmKVPageAllocatorImpl::reserve_kv_cache_pages(
+    const std::string& model_id,
+    int32_t dp_rank,
+    size_t count) {
   std::unique_lock<std::mutex> lock(mtx_);
   CHECK(initialized_) << "VmmKVPageAllocatorImpl not initialized";
   validate_dp_rank(dp_rank);
@@ -246,21 +258,11 @@ std::unique_ptr<VmmKVPageState> VmmKVPageAllocatorImpl::alloc_kv_cache_page(
   CHECK(!state.suspended) << "Cannot allocate from suspended model "
                           << model_id;
   auto& pages = state.dp_group_pages[dp_rank];
-  if (!pages.reserved_virt_page_list.empty()) {
-    int64_t page_id = pages.reserved_virt_page_list.front();
-    pages.reserved_virt_page_list.pop_front();
-    --pages.num_free_virt_pages;
-    pages.allocated_virt_page_list.insert(page_id);
-    if (enable_prealloc_ &&
-        pages.reserved_virt_page_list.size() < state.min_reserved_pages) {
-      prealloc_needed_ = true;
-      cond_.notify_all();
-    }
-    return std::make_unique<VmmKVPageState>(page_id, page_size_);
-  }
+  const size_t prepaid = std::min(count, pages.reserved_virt_page_list.size());
+  const size_t missing = count - prepaid;
   const size_t unmapped_virt_pages =
       pages.num_unmapped_virt_pages(state.num_total_virt_pages);
-  if (unmapped_virt_pages == 0) {
+  if (missing > unmapped_virt_pages) {
     LOG_EVERY_N(WARNING, 1000)
         << "VMM KV page allocation failed: "
            "reason=virtual_capacity_exhausted"
@@ -270,52 +272,96 @@ std::unique_ptr<VmmKVPageState> VmmKVPageAllocatorImpl::alloc_kv_cache_page(
         << " reserved_virtual_pages=" << pages.reserved_virt_page_list.size()
         << " allocated_virtual_pages=" << pages.allocated_virt_page_list.size()
         << " unmapped_virtual_pages=" << unmapped_virt_pages;
-    return nullptr;
+    return std::nullopt;
   }
-  if (!page_budget_.try_reserve_pages(
-          model_id, dp_rank, state.phy_pages_per_virt_page)) {
+  const size_t charge = missing * state.phy_pages_per_virt_page;
+  if (missing > 0 &&
+      !page_budget_.try_reserve_pages(model_id, dp_rank, charge)) {
     LOG_EVERY_N(WARNING, 1000)
         << "VMM KV page allocation failed: "
            "reason=physical_page_budget_rejected"
         << " model_id=" << model_id << " dp_rank=" << dp_rank
-        << " requested_physical_pages=" << state.phy_pages_per_virt_page
+        << " requested_physical_pages=" << charge
         << " total_virtual_pages=" << state.num_total_virt_pages
         << " free_virtual_pages=" << pages.num_free_virt_pages
         << " reserved_virtual_pages=" << pages.reserved_virt_page_list.size()
         << " allocated_virtual_pages=" << pages.allocated_virt_page_list.size()
         << " unmapped_virtual_pages=" << unmapped_virt_pages;
-    return nullptr;
+    return std::nullopt;
   }
-  int64_t page_id = pages.take_free_virt_page(state.num_total_virt_pages);
-  --pages.num_free_virt_pages;
-  ++state.pending_map_ops;
-  lock.unlock();
-  const bool mapped = map_virtual_pages(
-      model_id, dp_rank, {page_id}, MappingSource::ALLOCATION);
-  lock.lock();
-  if (!mapped) {
-    // The mapper confirms rollback on every participating worker before the
-    // virtual ID and shared budget can become available to another request.
-    pages.restore_free_virt_pages({page_id});
-    ++pages.num_free_virt_pages;
-    page_budget_.release_pages(
-        model_id, dp_rank, state.phy_pages_per_virt_page);
+  VmmKVPageBatch batch;
+  batch.num_preallocated = prepaid;
+  batch.page_ids.reserve(count);
+  for (size_t i = 0; i < prepaid; ++i) {
+    batch.page_ids.push_back(pages.reserved_virt_page_list.front());
+    pages.reserved_virt_page_list.pop_front();
+  }
+  pages.num_free_virt_pages -= count;
+  if (missing > 0) {
+    for (size_t i = 0; i < missing; ++i) {
+      batch.page_ids.push_back(
+          pages.take_free_virt_page(state.num_total_virt_pages));
+    }
+    const auto fresh =
+        std::span<const int64_t>(batch.page_ids).subspan(prepaid);
+    ++state.pending_map_ops;
+    lock.unlock();
+    const bool mapped =
+        map_virtual_pages(model_id, dp_rank, fresh, MappingSource::ALLOCATION);
+    lock.lock();
     --state.pending_map_ops;
     cond_.notify_all();
-    return nullptr;
+    if (!mapped) {
+      // The mapper has confirmed rollback on every participating worker.
+      pages.restore_free_virt_pages(fresh);
+      pages.reserved_virt_page_list.insert(
+          pages.reserved_virt_page_list.begin(),
+          batch.page_ids.begin(),
+          batch.page_ids.begin() + prepaid);
+      pages.num_free_virt_pages += count;
+      page_budget_.release_pages(model_id, dp_rank, charge);
+      return std::nullopt;
+    }
   }
-  pages.allocated_virt_page_list.insert(page_id);
-  --state.pending_map_ops;
-  cond_.notify_all();
-  lock.unlock();
-  trigger_preallocation();
-  return std::make_unique<VmmKVPageState>(page_id, page_size_);
+  pages.allocated_virt_page_list.insert(batch.page_ids.begin(),
+                                        batch.page_ids.end());
+  return batch;
+}
+
+void VmmKVPageAllocatorImpl::commit_kv_cache_pages(const std::string& model_id,
+                                                   int32_t dp_rank) {
+  std::lock_guard<std::mutex> lock(mtx_);
+  if (!enable_prealloc_ || shutting_down_) {
+    return;
+  }
+  const ModelState& state = get_model_state(model_id);
+  if (state.dp_group_pages[dp_rank].reserved_virt_page_list.size() <
+      state.min_reserved_pages) {
+    prealloc_needed_ = true;
+    cond_.notify_all();
+  }
+}
+
+void VmmKVPageAllocatorImpl::rollback_kv_cache_pages(
+    const std::string& model_id,
+    int32_t dp_rank,
+    const VmmKVPageBatch& batch) {
+  return_kv_cache_pages(
+      model_id, dp_rank, batch.page_ids, batch.num_preallocated);
 }
 
 void VmmKVPageAllocatorImpl::free_kv_cache_pages(
     const std::string& model_id,
     int32_t dp_rank,
     const std::vector<int64_t>& virtual_page_ids) {
+  return_kv_cache_pages(model_id, dp_rank, virtual_page_ids, std::nullopt);
+}
+
+void VmmKVPageAllocatorImpl::return_kv_cache_pages(
+    const std::string& model_id,
+    int32_t dp_rank,
+    const std::vector<int64_t>& virtual_page_ids,
+    std::optional<size_t> num_preallocated) {
   std::unique_lock<std::mutex> lock(mtx_);
   validate_dp_rank(dp_rank);
   ModelState& state = get_model_state(model_id);
@@ -330,12 +376,14 @@ void VmmKVPageAllocatorImpl::free_kv_cache_pages(
     pages.recycle_free_virt_pages(virtual_page_ids);
     return;
   }
-  size_t reserve_capacity =
+  const size_t reserve_capacity =
       state.max_reserved_pages -
       std::min(state.max_reserved_pages, pages.reserved_virt_page_list.size());
-  size_t num_to_reserve = std::min(reserve_capacity, virtual_page_ids.size());
+  const size_t num_to_reserve = std::min(
+      reserve_capacity, num_preallocated.value_or(virtual_page_ids.size()));
   pages.reserved_virt_page_list.insert(
-      pages.reserved_virt_page_list.end(),
+      num_preallocated ? pages.reserved_virt_page_list.begin()
+                       : pages.reserved_virt_page_list.end(),
       virtual_page_ids.begin(),
       virtual_page_ids.begin() + num_to_reserve);
   std::vector<int64_t> pages_to_unmap(virtual_page_ids.begin() + num_to_reserve,
@@ -347,7 +395,11 @@ void VmmKVPageAllocatorImpl::free_kv_cache_pages(
   lock.unlock();
   unmap_virtual_pages(model_id, dp_rank, pages_to_unmap);
   lock.lock();
-  pages.recycle_free_virt_pages(pages_to_unmap);
+  if (num_preallocated) {
+    pages.restore_free_virt_pages(pages_to_unmap);
+  } else {
+    pages.recycle_free_virt_pages(pages_to_unmap);
+  }
   page_budget_.release_pages(
       model_id, dp_rank, pages_to_unmap.size() * state.phy_pages_per_virt_page);
   --state.pending_map_ops;
@@ -834,7 +886,7 @@ void VmmKVPageAllocatorImpl::validate_dp_rank(int32_t dp_rank) const {
 bool VmmKVPageAllocatorImpl::map_virtual_pages(
     const std::string& model_id,
     int32_t dp_rank,
-    const std::vector<int64_t>& virtual_page_ids,
+    std::span<const int64_t> virtual_page_ids,
     MappingSource source) {
   if (virtual_page_ids.empty()) {
     return true;

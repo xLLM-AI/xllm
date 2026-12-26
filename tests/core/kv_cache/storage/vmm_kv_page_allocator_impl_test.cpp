@@ -387,6 +387,53 @@ TEST(VmmKVPageAllocatorImplTest,
   budget.release_pages("weights", /*dp_rank=*/1, /*physical_pages=*/8);
 }
 
+TEST(VmmKVPageAllocatorImplTest, CancelledGrowthRefundsOnlyNewMappings) {
+  FakeKVCachePageResources backend(/*total_pages=*/20, /*dp_size=*/1);
+  VmmKVPageAllocatorImpl allocator(backend, backend);
+  allocator.init(/*total_pages=*/20,
+                 /*page_size=*/64,
+                 /*dp_size=*/1,
+                 /*enable_prealloc=*/false,
+                 /*max_reserved_pages=*/3);
+  ASSERT_TRUE(allocator.register_model("model", /*num_layers=*/2));
+  auto padding = allocator.alloc_kv_cache_page("model", 0);
+  auto resident = allocator.alloc_kv_cache_page("model", 0);
+  ASSERT_NE(padding, nullptr);
+  ASSERT_NE(resident, nullptr);
+  allocator.free_kv_cache_pages("model", 0, {resident->page_id()});
+  ASSERT_EQ(backend.available_pages("model", 0), 12u);
+
+  // One preallocated page and two fresh pages form a single mapping batch.
+  backend.fail_map_call(3);
+  EXPECT_FALSE(allocator.reserve_kv_cache_pages("model", 0, 3));
+  EXPECT_EQ(backend.available_pages("model", 0), 12u);
+  EXPECT_EQ(allocator.get_num_reserved_virt_pages("model", 0), 1u);
+  const auto batch = allocator.reserve_kv_cache_pages("model", 0, 3);
+  ASSERT_TRUE(batch);
+  EXPECT_EQ(batch->page_ids, (std::vector<int64_t>{1, 2, 3}));
+  EXPECT_EQ(backend.map_dp_ranks().size(), 4u);
+  allocator.trim_kv_cache("model", 0);
+  EXPECT_TRUE(backend.unmapped_offsets().empty());
+  EXPECT_EQ(backend.available_pages("model", 0), 4u);
+  allocator.rollback_kv_cache_pages("model", 0, *batch);
+  EXPECT_EQ(backend.unmapped_offsets(), (std::vector<int64_t>{128, 192}));
+  EXPECT_EQ(backend.available_pages("model", 0), 12u);
+  EXPECT_EQ(allocator.get_num_inuse_virt_pages("model", 0), 1u);
+  EXPECT_EQ(allocator.get_num_reserved_virt_pages("model", 0), 1u);
+
+  const auto retry = allocator.reserve_kv_cache_pages("model", 0, 3);
+  ASSERT_TRUE(retry);
+  EXPECT_EQ(retry->page_ids, batch->page_ids);
+  allocator.free_kv_cache_pages("model", 0, retry->page_ids);
+  EXPECT_EQ(allocator.get_num_reserved_virt_pages("model", 0), 3u);
+  allocator.trim_kv_cache("model", 0);
+  EXPECT_EQ(backend.available_pages("model", 0), 16u);
+  EXPECT_EQ(allocator.get_num_inuse_virt_pages("model", 0), 1u);
+  allocator.free_kv_cache_pages("model", 0, {padding->page_id()});
+  allocator.trim_kv_cache("model", 0);
+  EXPECT_EQ(backend.available_pages("model", 0), 20u);
+}
+
 TEST(VmmKVPageAllocatorImplTest,
      IndependentMappingPlanRollsBackWithoutChangingTheCallersBudget) {
   FakeKVCachePageResources budget(/*total_pages=*/16, /*dp_size=*/2);

@@ -65,6 +65,9 @@ class ConcurrentBlockManagerImpl : public BlockManager {
 
   size_t num_recyclable_window_blocks(const Slice<Block>& expired,
                                       size_t limit) const override;
+  std::optional<CacheGrowthReservation> reserve_history_blocks(
+      size_t count,
+      SlabPlacement* placement = nullptr) override;
   std::optional<CacheGrowthReservation> reserve_window_blocks(
       size_t count,
       const Slice<Block>& expired) override;

@@ -59,6 +59,10 @@ class VmmKVBlockManager final : public BlockManager {
   std::vector<Block> allocate(size_t num_blocks,
                               SlabPlacement* placement = nullptr) override;
 
+  std::optional<CacheGrowthReservation> reserve_history_blocks(
+      size_t count,
+      SlabPlacement* placement = nullptr) override;
+
   // Deallocate blocks
   void deallocate(const Slice<Block>& blocks) override;
   void release(std::span<Block> blocks) override;
@@ -109,8 +113,9 @@ class VmmKVBlockManager final : public BlockManager {
  private:
   DISALLOW_COPY_AND_ASSIGN(VmmKVBlockManager);
 
-  // Internal allocation
-  std::vector<int32_t> alloc_internal(size_t need_size);
+  class PendingPages;
+
+  void allocate_mapped_blocks(size_t count, std::vector<Block>& blocks);
 
   void free_blocks(absl::Span<const int32_t> indices);
 
@@ -139,8 +144,8 @@ class VmmKVBlockManager final : public BlockManager {
   // Pages that are fully allocated (page_id -> VmmKVPageState)
   std::unordered_map<int64_t, std::unique_ptr<VmmKVPageState>> full_pages_;
 
-  // Padding block id (block 0, reserved for padding)
-  std::optional<int32_t> padding_block_;
+  // Keep block zero mapped for padding throughout the manager lifetime.
+  Block padding_block_;
 
   // Logically released blocks remain mapped while the prefix cache owns them.
   // Exclude them from active usage so admission can reach the eviction path.

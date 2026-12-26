@@ -18,11 +18,9 @@ limitations under the License.
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <memory>
+#include <optional>
 #include <string>
 #include <vector>
-
-#include "core/kv_cache/block/vmm_kv_page_state.h"
 
 namespace xllm {
 
@@ -42,6 +40,13 @@ inline size_t available_virtual_pages(const VmmKVPageCapacity& capacity) {
                       capacity.physical_pages_per_virtual_page);
 }
 
+// Already mapped pages precede newly charged pages. Cancellation must return
+// the former to the reserve and unmap only the latter.
+struct VmmKVPageBatch {
+  std::vector<int64_t> page_ids;
+  size_t num_preallocated = 0;
+};
+
 // KV page operations supplied by the runtime. Implementations retain the
 // shared memory budget and mapping coordination; cache block managers do not
 // depend on model lifecycle, weight reservations or distributed RPCs.
@@ -52,16 +57,26 @@ class VmmKVPageAllocator {
   virtual bool is_initialized() const = 0;
   virtual void start_prealloc_thread(const std::string& model_id) = 0;
 
-  virtual std::unique_ptr<VmmKVPageState> alloc_kv_cache_page(
+  virtual std::optional<VmmKVPageBatch> reserve_kv_cache_pages(
       const std::string& model_id,
-      int32_t dp_rank) = 0;
+      int32_t dp_rank,
+      size_t count) = 0;
+  // Refill only after growth commits. A cancelled batch can return its
+  // resident pages directly without triggering speculative mappings.
+  virtual void commit_kv_cache_pages(const std::string& /*model_id*/,
+                                     int32_t /*dp_rank*/) {}
+  virtual void rollback_kv_cache_pages(const std::string& model_id,
+                                       int32_t dp_rank,
+                                       const VmmKVPageBatch& batch) {
+    free_kv_cache_pages(model_id, dp_rank, batch.page_ids);
+  }
   virtual void free_kv_cache_pages(
       const std::string& model_id,
       int32_t dp_rank,
       const std::vector<int64_t>& virtual_page_ids) = 0;
   virtual void trim_kv_cache(const std::string& model_id, int32_t dp_rank) = 0;
 
-  // A scheduling hint only. alloc_kv_cache_page performs the reservation.
+  // A scheduling hint only. reserve_kv_cache_pages performs the reservation.
   virtual VmmKVPageCapacity page_capacity(const std::string& model_id,
                                           int32_t dp_rank) const = 0;
   size_t get_num_available_virt_pages(const std::string& model_id,

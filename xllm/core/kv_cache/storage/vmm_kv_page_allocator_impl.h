@@ -22,6 +22,7 @@ limitations under the License.
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -29,6 +30,7 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "core/kv_cache/block/vmm_kv_page_state.h"
 #include "core/kv_cache/storage/kv_cache_page_budget.h"
 #include "core/kv_cache/storage/kv_cache_page_mapper.h"
 #include "core/kv_cache/storage/vmm_kv_page_allocator.h"
@@ -71,7 +73,16 @@ class VmmKVPageAllocatorImpl final : public VmmKVPageAllocator {
 
   std::unique_ptr<VmmKVPageState> alloc_kv_cache_page(
       const std::string& model_id,
-      int32_t dp_rank) override;
+      int32_t dp_rank);
+  std::optional<VmmKVPageBatch> reserve_kv_cache_pages(
+      const std::string& model_id,
+      int32_t dp_rank,
+      size_t count) override;
+  void commit_kv_cache_pages(const std::string& model_id,
+                             int32_t dp_rank) override;
+  void rollback_kv_cache_pages(const std::string& model_id,
+                               int32_t dp_rank,
+                               const VmmKVPageBatch& batch) override;
   void free_kv_cache_pages(
       const std::string& model_id,
       int32_t dp_rank,
@@ -131,7 +142,7 @@ class VmmKVPageAllocatorImpl final : public VmmKVPageAllocator {
 
     size_t num_unmapped_virt_pages(size_t num_total_virt_pages) const;
     int64_t take_free_virt_page(size_t num_total_virt_pages);
-    void restore_free_virt_pages(const std::vector<int64_t>& virtual_page_ids);
+    void restore_free_virt_pages(std::span<const int64_t> virtual_page_ids);
     void recycle_free_virt_pages(const std::vector<int64_t>& virtual_page_ids);
   };
 
@@ -212,7 +223,7 @@ class VmmKVPageAllocatorImpl final : public VmmKVPageAllocator {
   void validate_dp_rank(int32_t dp_rank) const;
   bool map_virtual_pages(const std::string& model_id,
                          int32_t dp_rank,
-                         const std::vector<int64_t>& virtual_page_ids,
+                         std::span<const int64_t> virtual_page_ids,
                          MappingSource source);
   static const char* mapping_source_name(MappingSource source);
   void unmap_virtual_pages(const std::string& model_id,
@@ -220,6 +231,10 @@ class VmmKVPageAllocatorImpl final : public VmmKVPageAllocator {
                            const std::vector<int64_t>& virtual_page_ids);
   void prealloc_worker();
   void trigger_preallocation();
+  void return_kv_cache_pages(const std::string& model_id,
+                             int32_t dp_rank,
+                             const std::vector<int64_t>& virtual_page_ids,
+                             std::optional<size_t> num_preallocated);
 
   KVCachePageBudget& page_budget_;
   KVCachePageMapper& page_mapper_;

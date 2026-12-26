@@ -18,6 +18,9 @@ limitations under the License.
 #include <acl/acl.h>
 #include <glog/logging.h>
 #include <gtest/gtest.h>
+#include <torch_npu/csrc/core/npu/NPUGraph.h>
+#include <torch_npu/csrc/core/npu/NPUGuard.h>
+#include <torch_npu/csrc/core/npu/NPUStream.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -302,6 +305,52 @@ TEST_F(VmmKVRegistryTest,
   EXPECT_EQ(PhysicalPagePool::get_instance().num_available(), kPoolPages - 2);
   ASSERT_TRUE(registry_.unmap("model", {0}));
   EXPECT_TRUE(registry_.can_prepare_mapping("model", {0}));
+}
+
+TEST_F(VmmKVRegistryTest, GraphReplaysAfterRemappingCachePages) {
+  const std::vector<int64_t> shape{1, static_cast<int64_t>(page_size_)};
+  auto keys = registry_.create_k_tensors(
+      "model", shape, torch::kUInt8, /*num_layers=*/1);
+  auto values = registry_.create_v_tensors(
+      "model", shape, torch::kUInt8, /*num_layers=*/1);
+  ASSERT_TRUE(registry_.map("model", {0}));
+  const auto original = registry_.get_global_offsets_for_block(
+      "model", /*layer_id=*/0, /*block_id=*/0, page_size_);
+
+  const auto stream =
+      c10_npu::getStreamFromPool(/*isHighPriority=*/false, device_.index());
+  c10_npu::NPUStreamGuard stream_guard(stream);
+  c10_npu::NPUGraph graph;
+  graph.capture_begin(
+      c10_npu::graph_pool_handle(),
+      aclmdlRICaptureMode::ACL_MODEL_RI_CAPTURE_MODE_THREAD_LOCAL);
+  const aclError status = aclrtMemcpyAsync(values.front().data_ptr(),
+                                           page_size_,
+                                           keys.front().data_ptr(),
+                                           page_size_,
+                                           ACL_MEMCPY_DEVICE_TO_DEVICE,
+                                           stream.stream());
+  graph.capture_end();
+  ASSERT_EQ(status, ACL_SUCCESS);
+  fill_block_pattern(keys.front(), /*block_id=*/0, /*pattern=*/11);
+  graph.replay();
+  ASSERT_EQ(aclrtSynchronizeStream(stream.stream()), ACL_SUCCESS);
+  expect_block_pattern(values.front(), /*block_id=*/0, /*pattern=*/11);
+
+  // Occupy the original backing so replay must follow both remapped addresses.
+  ASSERT_TRUE(registry_.unmap("model", {0}));
+  create_model("other", /*num_layers=*/1);
+  ASSERT_TRUE(registry_.map("other", {0}));
+  ASSERT_TRUE(registry_.map("model", {0}));
+  const auto remapped = registry_.get_global_offsets_for_block(
+      "model", /*layer_id=*/0, /*block_id=*/0, page_size_);
+  ASSERT_NE(remapped.first, original.first);
+  ASSERT_NE(remapped.second, original.second);
+  fill_block_pattern(keys.front(), /*block_id=*/0, /*pattern=*/22);
+  fill_block_pattern(values.front(), /*block_id=*/0, /*pattern=*/0);
+  graph.replay();
+  ASSERT_EQ(aclrtSynchronizeStream(stream.stream()), ACL_SUCCESS);
+  expect_block_pattern(values.front(), /*block_id=*/0, /*pattern=*/22);
 }
 
 TEST_F(VmmKVRegistryTest, ModelsKeepIndependentMappingsAndMetadata) {

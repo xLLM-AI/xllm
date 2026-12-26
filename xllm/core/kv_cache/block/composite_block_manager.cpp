@@ -844,11 +844,11 @@ bool CompositeBlockManager::allocate_sequence(Sequence* seq,
         }
         return StagedGrowth{std::move(*live), window.skipped_blocks};
       }
-      CacheGrowthReservation reservation(leaf->allocate(count, hint));
-      if (reservation.size() != count) {
+      auto history = leaf->reserve_history_blocks(count, hint);
+      if (!history) {
         return std::nullopt;
       }
-      return StagedGrowth{.reservation = std::move(reservation)};
+      return StagedGrowth{.reservation = std::move(*history)};
     };
     auto growth = reserve();
     if (!growth && shared_block_pool_ && pool == shared_block_pool_) {

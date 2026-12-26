@@ -18,6 +18,7 @@ limitations under the License.
 #include <glog/logging.h>
 
 #include <algorithm>
+#include <utility>
 
 #include "core/common/metrics.h"
 #include "core/kv_cache/prefix/prefix_cache_factory.h"
@@ -49,17 +50,18 @@ VmmKVBlockManager::VmmKVBlockManager(const Options& options,
 
 void VmmKVBlockManager::reserve_virtual_memory_padding_blocks() {
   // Reserve the first block as padding block for padding tokens
-  auto padding_blocks = alloc_internal(1);
-  if (padding_blocks.empty() || padding_blocks[0] != 0) {
+  auto padding_blocks = allocate(1);
+  if (padding_blocks.empty() || padding_blocks.front().id() != 0) {
     LOG(FATAL) << "Failed to reserve padding block, got "
-               << (padding_blocks.empty() ? -1 : padding_blocks[0]);
+               << (padding_blocks.empty() ? -1 : padding_blocks.front().id());
   }
-  padding_block_ = padding_blocks[0];
+  padding_block_ = std::move(padding_blocks.front());
 }
 
 VmmKVBlockManager::~VmmKVBlockManager() {
   // Cached Block destructors call free(), which still needs the page states.
   prefix_cache_.reset();
+  padding_block_ = Block();
   std::vector<int64_t> page_ids;
   {
     std::lock_guard<std::mutex> lock(mtx_);
@@ -80,75 +82,110 @@ VmmKVBlockManager::~VmmKVBlockManager() {
   }
 }
 
-std::vector<int32_t> VmmKVBlockManager::alloc_internal(size_t need_size) {
-  std::unique_lock<std::mutex> lock(mtx_);
+class VmmKVBlockManager::PendingPages final
+    : public CacheGrowthReservation::PageReservation {
+ public:
+  PendingPages(VmmKVBlockManager& leaf, size_t count, VmmKVPageBatch batch)
+      : CacheGrowthReservation::PageReservation(&leaf, count),
+        leaf_(leaf),
+        batch_(std::move(batch)) {}
 
-  std::vector<int32_t> ret_index;
-  ret_index.reserve(need_size);
-
-  const std::string& model_id = options_.model_id();
-  const size_t block_mem_size = options_.virtual_block_bytes();
-  while (ret_index.size() < need_size) {
-    const size_t remaining_need = need_size - ret_index.size();
-    auto page_it = avail_pages_.begin();
-    if (page_it == avail_pages_.end()) {
-      // Mapping can wait for device RPCs or a lifecycle transition. Keep local
-      // block queries and frees available while the allocator owns that work.
-      lock.unlock();
-      auto new_page = page_allocator_.alloc_kv_cache_page(model_id, dp_rank_);
-      if (new_page == nullptr) {
-        // Allocation is the authoritative live-budget check. Cache-only blocks
-        // may be reclaimed without invalidating any active sequence's mapping.
-        if (prefix_cache_) {
-          std::lock_guard<std::mutex> cache_lock(prefix_cache_mtx_);
-          AUTO_COUNTER(prefix_cache_latency_seconds_evict);
-          if (prefix_cache_->evict(remaining_need) > 0) {
-            lock.lock();
-            continue;
-          }
-        }
-        LOG_EVERY_N(ERROR, 1000)
-            << "Failed to allocate new page for dp_rank=" << dp_rank_;
-        // Return what we have allocated so far (caller should handle partial
-        // allocation)
-        return ret_index;
-      }
-      new_page->init(block_mem_size);
-      lock.lock();
-      num_avail_blocks_ += new_page->num_free_blocks();
-      const int64_t page_id = new_page->page_id();
-      page_it = avail_pages_.emplace(page_id, std::move(new_page)).first;
+  ~PendingPages() override {
+    if (!batch_.page_ids.empty()) {
+      leaf_.page_allocator_.rollback_kv_cache_pages(
+          leaf_.options_.model_id(), leaf_.dp_rank_, batch_);
     }
-
-    VmmKVPageState& page = *page_it->second;
-    const std::vector<int64_t> allocated_indices = page.alloc(remaining_need);
-
-    for (int64_t idx : allocated_indices) {
-      ret_index.push_back(static_cast<int32_t>(idx));
-    }
-
-    if (page.full()) {
-      full_pages_.insert(avail_pages_.extract(page_it));
-    }
-    num_avail_blocks_ -= allocated_indices.size();
   }
-  return ret_index;
+
+  void commit(std::vector<Block>& blocks) override {
+    const size_t target = blocks.size() + count_;
+    {
+      std::lock_guard<std::mutex> lock(leaf_.mtx_);
+      for (int64_t id : batch_.page_ids) {
+        auto page = std::make_unique<VmmKVPageState>(
+            id, leaf_.page_allocator_.page_size());
+        page->init(leaf_.options_.virtual_block_bytes());
+        for (int64_t index : page->alloc(target - blocks.size())) {
+          blocks.emplace_back(static_cast<int32_t>(index), manager_);
+        }
+        leaf_.num_avail_blocks_ += page->num_free_blocks();
+        auto& pages = page->full() ? leaf_.full_pages_ : leaf_.avail_pages_;
+        pages.emplace(id, std::move(page));
+      }
+    }
+    batch_.page_ids.clear();
+    leaf_.page_allocator_.commit_kv_cache_pages(leaf_.options_.model_id(),
+                                                leaf_.dp_rank_);
+  }
+
+ private:
+  VmmKVBlockManager& leaf_;
+  VmmKVPageBatch batch_;
+};
+
+void VmmKVBlockManager::allocate_mapped_blocks(size_t count,
+                                               std::vector<Block>& blocks) {
+  std::lock_guard<std::mutex> lock(mtx_);
+  while (blocks.size() < count && !avail_pages_.empty()) {
+    auto it = avail_pages_.begin();
+    VmmKVPageState& page = *it->second;
+    const auto indices = page.alloc(count - blocks.size());
+    for (int64_t index : indices) {
+      blocks.emplace_back(static_cast<int32_t>(index), this);
+    }
+    if (page.full()) {
+      full_pages_.insert(avail_pages_.extract(it));
+    }
+    num_avail_blocks_ -= indices.size();
+  }
+}
+
+std::optional<CacheGrowthReservation> VmmKVBlockManager::reserve_history_blocks(
+    size_t count,
+    SlabPlacement* /*placement*/) {
+  std::vector<Block> blocks;
+  blocks.reserve(count);
+  while (blocks.size() < count) {
+    allocate_mapped_blocks(count, blocks);
+    const size_t missing = count - blocks.size();
+    if (missing == 0) {
+      break;
+    }
+    // Mapping may wait for a worker or a residency transition. Keep local
+    // queries and releases available while the allocator owns the batch.
+    const size_t pages = 1 + (missing - 1) / num_blocks_per_page_;
+    auto batch = page_allocator_.reserve_kv_cache_pages(
+        options_.model_id(), dp_rank_, pages);
+    if (batch) {
+      return CacheGrowthReservation(
+          std::move(blocks),
+          {},
+          std::make_unique<PendingPages>(*this, missing, std::move(*batch)));
+    }
+    if (prefix_cache_) {
+      // A rejected batch can still have enough backing for most of its
+      // blocks. Reclaim only the shortfall before retrying the whole batch.
+      const size_t available = page_allocator_.get_num_available_virt_pages(
+          options_.model_id(), dp_rank_);
+      const size_t shortage =
+          available < pages ? missing - available * num_blocks_per_page_ : 1;
+      if (evict_prefix_cache(shortage) > 0) {
+        continue;
+      }
+    }
+    Block::release(std::move(blocks));
+    return std::nullopt;
+  }
+  return CacheGrowthReservation(std::move(blocks));
 }
 
 std::vector<Block> VmmKVBlockManager::allocate(size_t num_blocks,
-                                               SlabPlacement* /*placement*/) {
-  auto indices = alloc_internal(num_blocks);
-  if (indices.size() != num_blocks) {
-    free_blocks(indices);
+                                               SlabPlacement* placement) {
+  auto growth = reserve_history_blocks(num_blocks, placement);
+  if (!growth) {
     return {};
   }
-
-  std::vector<Block> blocks;
-  blocks.reserve(num_blocks);
-  for (int32_t idx : indices) {
-    blocks.emplace_back(idx, this);
-  }
-  return blocks;
+  return std::move(*growth).take_blocks();
 }
 
 void VmmKVBlockManager::free_blocks(absl::Span<const int32_t> indices) {
@@ -304,7 +341,7 @@ size_t VmmKVBlockManager::num_free_blocks() const {
 size_t VmmKVBlockManager::num_used_blocks() const {
   std::lock_guard<std::mutex> lock(mtx_);
   size_t used_blocks = get_num_allocated_blocks() - inactive_blocks_.size();
-  if (padding_block_.has_value()) {
+  if (padding_block_.is_valid()) {
     --used_blocks;
   }
   return used_blocks;
@@ -314,7 +351,7 @@ double VmmKVBlockManager::kv_cache_utilization() const {
   std::lock_guard<std::mutex> lock(mtx_);
   size_t total = num_total_blocks();
   size_t used_blocks = get_num_allocated_blocks() - inactive_blocks_.size();
-  if (padding_block_.has_value()) {
+  if (padding_block_.is_valid()) {
     --total;
     --used_blocks;
   }
@@ -346,7 +383,7 @@ CacheBlockCapacity VmmKVBlockManager::block_capacity() const {
   size_t pending_padding_blocks;
   {
     std::lock_guard<std::mutex> lock(mtx_);
-    const size_t padding = padding_block_.has_value() ? 1 : 0;
+    const size_t padding = padding_block_.is_valid() ? 1 : 0;
     pending_padding_blocks = 1 - padding;
     occupied_blocks = get_num_allocated_blocks() - padding;
     snapshot.used_blocks = occupied_blocks - inactive_blocks_.size();
