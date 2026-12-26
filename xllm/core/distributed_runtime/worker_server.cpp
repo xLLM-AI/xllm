@@ -65,9 +65,6 @@ limitations under the License.
 extern char** environ;
 
 namespace xllm {
-namespace {
-void handle_signal(int signum) { _exit(0); }
-}  // namespace
 
 void WorkerServer::create_server(const runtime::Options& options,
                                  std::atomic<bool>& done,
@@ -434,8 +431,8 @@ WorkerServer::WorkerServer(int32_t local_worker_idx,
         local_worker_idx, done, parallel_args, d, options, worker_type);
     return;
   }
-  signal(SIGINT, handle_signal);
-  signal(SIGTERM, handle_signal);
+  // Workers created by fork_master must leave the HTTP server's shutdown
+  // handlers intact.
   worker_thread_ = std::make_unique<std::thread>(&WorkerServer::create_server,
                                                  this,
                                                  options,

@@ -252,7 +252,7 @@ void ChatServiceImpl::process_request_from_service(
                                x_request_id,
                                x_request_time,
                                has_tool_call_parser(master->options()));
-  if (!rpc_request.has_routing() && master->options().uses_python_model()) {
+  if (!rpc_request.has_routing()) {
     request_params.response_formatter = make_service_output_formatter(
         request_params,
         master->options().tool_call_parser().value_or(""),
@@ -262,9 +262,22 @@ void ChatServiceImpl::process_request_from_service(
   }
   std::optional<std::vector<int32_t>> prompt_tokens;
   if (rpc_request.has_routing()) {
+    request_params.decode_address = rpc_request.routing().decode_name();
+  }
+  if (!rpc_request.token_ids().empty()) {
     prompt_tokens.emplace(rpc_request.token_ids().begin(),
                           rpc_request.token_ids().end());
-    request_params.decode_address = rpc_request.routing().decode_name();
+    // JSON grammar selection needs the template's reasoning mode. Other
+    // pretokenized requests can bypass the chat template entirely.
+    if (request_params.response_format != ResponseFormatType::JSON_OBJECT ||
+        rpc_request.messages().empty()) {
+      master->handle_request(std::string{},
+                             std::move(prompt_tokens),
+                             std::move(request_params),
+                             std::nullopt,
+                             std::move(callback));
+      return;
+    }
   }
   master->handle_request(mm_service_utils::build_text_messages(rpc_request),
                          std::move(prompt_tokens),

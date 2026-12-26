@@ -67,7 +67,7 @@ class GenerationMaster final {
   }
 
   bool uses_multimodal_processor() const {
-    return std::holds_alternative<std::shared_ptr<VLMMaster>>(master_);
+    return multimodal_chat_master() != nullptr;
   }
 
   std::shared_ptr<VLMMaster> multimodal_chat_master() const {
