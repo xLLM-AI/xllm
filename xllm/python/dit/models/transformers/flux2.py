@@ -183,17 +183,17 @@ class Flux2Transformer(Flux2Transformer2DModel):
 
 @torch.no_grad()
 def load_transformer(
-    path: str, shards: Sequence[StateDictShard], device: torch.device, tp: TensorParallel
+    path: str, shards: Sequence[StateDictShard], device: torch.device, tp: TensorParallel, *, klein: bool = False
 ) -> Flux2Transformer:
     config = Flux2Transformer.load_config(path)
     if (
         config["in_channels"] != 128
         or (config.get("out_channels") or 128) != 128
-        or config["joint_attention_dim"] != 15360
+        or config["joint_attention_dim"] not in ((7680, 12288) if klein else (15360,))
         or config["attention_head_dim"] != 128
-        or not config.get("guidance_embeds", True)
+        or config.get("guidance_embeds", True) == klein
     ):
-        raise ValueError(f"Expected a FLUX.2-dev transformer at {path}")
+        raise ValueError(f"Unexpected FLUX.2 transformer configuration at {path}")
     with torch.device("meta"):
         model = Flux2Transformer.from_config(config)
     shard_transformer(model, tp)
