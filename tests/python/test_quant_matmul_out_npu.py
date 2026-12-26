@@ -133,10 +133,22 @@ def test_static_quant_matmul_respects_nz_projection_contract(
     torch.testing.assert_close(result.cpu(), expected, rtol=0.01, atol=0.015)
 
 
-@pytest.mark.parametrize("projection", [(6144, 2624), (5120, 1280)], ids=["glm", "qwen"])
-def test_static_quant_matmul_nz_graph_replays_live_inputs(projection: tuple[int, int]) -> None:
+@pytest.mark.parametrize(
+    ("token_count", "projection"),
+    [
+        (8, (6144, 2624)),
+        (8, (5120, 1280)),
+        # On A2 the down projection assigns multiple 128-column tiles to a core
+        # for 2 to 4 rows. Each tile has its own bias and scale.
+        (2, (3200, 5120)),
+        (3, (3200, 5120)),
+        (4, (3200, 5120)),
+    ],
+    ids=["glm", "qwen", "down-2", "down-3", "down-4"],
+)
+def test_static_quant_matmul_nz_graph_replays_live_inputs(token_count: int, projection: tuple[int, int]) -> None:
     op = _require_quant_matmul_out()
-    x1, x2, scale, bias, output, weight = _static_inputs(8, *projection)
+    x1, x2, scale, bias, output, weight = _static_inputs(token_count, *projection)
     output_ptr = output.data_ptr()
     stream = torch.npu.Stream(device=x1.device)
     stream.wait_stream(torch.npu.current_stream())

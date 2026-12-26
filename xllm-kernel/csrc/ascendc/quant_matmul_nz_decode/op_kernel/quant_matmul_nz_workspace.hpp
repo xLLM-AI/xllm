@@ -417,6 +417,10 @@ class QuantMatmulNzWorkspace {
                    static_cast<uint8_t>(row_count),
                    broadcast_params);
     }
+    // The next tile reuses the same bias, scale and accumulator buffers.
+    // Its MTE2 loads must wait until this tile has consumed all three.
+    AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
+    AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
     AscendC::PipeBarrier<PIPE_V>();
     AscendC::Cast(ub_d, ub_float, AscendC::RoundMode::CAST_RINT, element_count);
 
