@@ -27,7 +27,7 @@ from xllm.python.attention.backend import (
     LayerCacheInput,
     normalize_layer_caches,
 )
-from xllm.python.layers.attention import Attention
+from xllm.python.layers.attention import AttentionLayer, KdaAttention
 from xllm.python.model_executor.forward_context import (
     EplbRuntimeState,
     KVLoadContext,
@@ -50,7 +50,7 @@ if TYPE_CHECKING:
 
 
 def _create_attention_backend(
-    first_attention: Attention,
+    first_attention: AttentionLayer,
     device: torch.device,
     dtype: torch.dtype,
     config: dict[str, Any],
@@ -231,26 +231,17 @@ class ModelExecutor:
         dp_size = int(parallel_config.get("dp_size", 1))
         self._requires_kpool_tail_cache = bool(config.get("requires_kpool_tail_cache", False))
 
-        attention_layers = [module for module in model.modules() if isinstance(module, Attention)]
+        attention_layers = [module for module in model.modules() if isinstance(module, AttentionLayer)]
         if not attention_layers:
             raise ValueError("Python model does not contain an Attention layer")
 
-        # GLM-Next mixes DSA (MLA) and KDA (linear-attention) layers with
-        # different head/dim configs; the paged backend only serves the DSA
-        # layers, so it is built from the first DSA layer and the "identical
-        # config across all layers" check is skipped. Non-GLM-Next models keep
-        # the upstream behavior: backend from the first layer plus the
-        # identical-config check. DSA layers are tagged with the
-        # ``is_glm_next_mla`` class attribute so this dispatch does not have to
-        # import glm5_next (that import pulls KDA kernel transitive deps and
-        # fails on builds without them).
-        first_attention = next((layer for layer in attention_layers if getattr(layer, "is_glm_next_mla", False)), None)
-        if first_attention is None:
-            first_attention = attention_layers[0]
-            expected_config = self._attention_config(first_attention)
-            for layer in attention_layers[1:]:
-                if self._attention_config(layer) != expected_config:
-                    raise ValueError("Attention backend requires identical attention configuration across all layers")
+        self._required_cache_layers = max(layer.layer_id for layer in attention_layers) + 1
+        paged_layers = [layer for layer in attention_layers if not isinstance(layer, KdaAttention)] or attention_layers
+        first_attention = paged_layers[0]
+        expected_config = self._attention_config(first_attention)
+        for layer in paged_layers[1:]:
+            if self._attention_config(layer) != expected_config:
+                raise ValueError("Attention backend requires identical attention configuration across all layers")
 
         max_seqs_per_batch = int(config["max_seqs_per_batch"])
         first_parameter = next(model.parameters())
@@ -331,7 +322,7 @@ class ModelExecutor:
 
     @staticmethod
     def _attention_config(
-        layer: Attention,
+        layer: AttentionLayer,
     ) -> tuple[int, int, int, float, int, bool]:
         return (
             layer.num_heads,
@@ -346,8 +337,7 @@ class ModelExecutor:
         if self._layer_caches:
             return
         layer_caches = normalize_layer_caches(kv_caches)
-        required_layers = max(layer.layer_id for layer in self.model.modules() if isinstance(layer, Attention)) + 1
-        if len(layer_caches) < required_layers:
+        if len(layer_caches) < self._required_cache_layers:
             raise ValueError("cache layer count does not match the model layer layout")
         if self._requires_kpool_tail_cache:
             indexed_caches = [cache for cache in layer_caches if cache.index is not None]

@@ -16,15 +16,18 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING, Protocol
+
 import torch
 import torch.nn as nn
 
 from xllm.python.model_executor.forward_context import get_forward_context
 
+if TYPE_CHECKING:
+    from xllm.python.layers.kda import KdaForgetGate
 
-class Attention(nn.Module):
-    """Thin attention layer that dispatches to the current backend."""
 
+class AttentionLayer(nn.Module):
     # Specialized graph backends must opt in explicitly; a tensor shape
     # shared by unrelated models is not a model capability.
     supports_cp_nope_prefill: bool = False
@@ -49,6 +52,8 @@ class Attention(nn.Module):
         self.layer_id = layer_id
         self.causal = causal
 
+
+class Attention(AttentionLayer):
     def forward(
         self,
         q: torch.Tensor,
@@ -57,3 +62,35 @@ class Attention(nn.Module):
     ) -> torch.Tensor:
         backend = get_forward_context().attention_backend
         return backend.execute(q, k, v, self)
+
+
+class KdaAttention(AttentionLayer):
+    forget_gate: KdaForgetGate
+    activation: str
+    conv_weight_t: torch.Tensor | None
+
+    def __init__(self, num_heads: int, head_dim: int, layer_id: int) -> None:
+        super().__init__(num_heads, num_heads, head_dim, 0, layer_id)
+        self.qkv_dim = num_heads * head_dim
+        self.register_buffer("conv_weight_t", None, persistent=False)
+
+
+class _MLAConfig(Protocol):
+    kv_lora_rank: int
+    qk_nope_head_dim: int
+    qk_rope_head_dim: int
+    sliding_window: int
+    causal: bool
+
+
+class MLAAttention(AttentionLayer):
+    def __init__(self, cfg: _MLAConfig, num_heads: int, layer_id: int) -> None:
+        super().__init__(
+            num_heads,
+            1,
+            cfg.kv_lora_rank + cfg.qk_rope_head_dim,
+            cfg.sliding_window,
+            layer_id,
+            causal=cfg.causal,
+            scale=(cfg.qk_nope_head_dim + cfg.qk_rope_head_dim) ** -0.5,
+        )

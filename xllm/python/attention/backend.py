@@ -23,8 +23,7 @@ from typing import TYPE_CHECKING, Protocol, TypeGuard
 import torch
 
 if TYPE_CHECKING:
-    from xllm.python.layers.attention import Attention
-    from xllm.python.layers.kda import KdaForgetGate
+    from xllm.python.layers.attention import AttentionLayer, KdaAttention
     from xllm.python.model_executor.cp_utils import CpContext
     from xllm.python.model_executor.forward_context import AclGraphExecutionState
 
@@ -89,6 +88,15 @@ class LayerCache:
     shared_conv_scratch_row: int | None = None
     shared_ssm_scratch_row: int | None = None
     shared_full_read_padding_page: int | None = None
+
+    def fixed_linear_state(self) -> tuple[torch.Tensor, torch.Tensor, int]:
+        conv, ssm = self.conv, self.ssm
+        if conv is None or ssm is None:
+            raise RuntimeError("linear attention requires both Conv and SSM cache views")
+        slots, checkpoint_count = conv.shape[0], ssm.shape[0]
+        if not slots or not checkpoint_count or checkpoint_count % slots:
+            raise RuntimeError("linear SSM cache does not align with state slots")
+        return conv, ssm, checkpoint_count // slots
 
 
 class CacheRowTable:
@@ -715,22 +723,12 @@ def resolve_linear_state_io_indices(
 
 @dataclass(frozen=True)
 class MlaIndexContext:
-    """Public contract handed to an optional LightningIndexer.
-
-    Replaces direct model access to ``backend._metadata`` / ``backend._kv_caches``
-    for MLA layers. The backend owns the paged index cache (``LayerCache.index``)
-    and prepares the paging / sequence-length metadata once per step; the indexer
-    receives this view and produces ``topk``. ``materialize_index_cache`` returns
-    the cache, optional scale, and their single matching block table together.
-    """
-
     index_cache: torch.Tensor
-    slot_mapping: torch.Tensor
-    block_table: torch.Tensor
-    q_cu_seq_lens: torch.Tensor
-    kv_seq_lens: torch.Tensor
     index_cache_scale: torch.Tensor | None
-    get_quant_indexer_metadata: Callable[[int], torch.Tensor]
+    select_topk: Callable[
+        [torch.Tensor, torch.Tensor, int, tuple[torch.Tensor, torch.Tensor | None, torch.Tensor], torch.Tensor],
+        torch.Tensor,
+    ]
     update_index_cache: Callable[[torch.Tensor, torch.Tensor | None], None]
     materialize_index_cache: Callable[
         [],
@@ -808,7 +806,7 @@ class AttentionBackend(ABC):
         q: torch.Tensor,
         k: torch.Tensor,
         v: torch.Tensor,
-        layer: Attention,
+        layer: AttentionLayer,
     ) -> torch.Tensor:
         pass
 
@@ -822,15 +820,25 @@ class AttentionBackend(ABC):
         """Number of global KV tokens represented by one block-table entry."""
         return self.page_size
 
+    def execute_mla_prefill(
+        self,
+        query: torch.Tensor,
+        k_nope: torch.Tensor,
+        value: torch.Tensor,
+        k_latent: torch.Tensor,
+        k_pe: torch.Tensor,
+        layer: AttentionLayer,
+    ) -> torch.Tensor:
+        raise NotImplementedError(f"{type(self).__name__} does not support MLA prefill")
+
     def execute_mla(
         self,
         q_latent: torch.Tensor,
         q_pe: torch.Tensor,
         k_latent: torch.Tensor | None,
         k_pe: torch.Tensor | None,
-        layer: Attention,
+        layer: AttentionLayer,
         topk: torch.Tensor | None = None,
-        cache_is_preprocessed: bool = False,
     ) -> torch.Tensor:
         """Absorbed-MLA attention over paged latent (nope) + rope caches.
 
@@ -843,7 +851,7 @@ class AttentionBackend(ABC):
 
     def mla_preprocess_context(
         self,
-        layer: Attention,
+        layer: AttentionLayer,
     ) -> MlaPreprocessContext | None:
         """Return decode cache tensors for a fused preprocessing region."""
         del layer
@@ -853,11 +861,8 @@ class AttentionBackend(ABC):
         self,
         mixed_qkv: torch.Tensor,
         beta: torch.Tensor,
-        layer_id: int,
-        conv_weight: torch.Tensor,
-        forget_gate: KdaForgetGate,
-        activation: str,
         raw_gate_proj: torch.Tensor,
+        layer: KdaAttention,
     ) -> torch.Tensor:
         """KDA linear attention (conv1d + delta-rule) over framework state.
 
@@ -877,7 +882,7 @@ class AttentionBackend(ABC):
         """
         raise NotImplementedError(f"{type(self).__name__} does not support linear attention (KDA)")
 
-    def mla_index_context(self, layer: Attention) -> MlaIndexContext:
+    def mla_index_context(self, layer: AttentionLayer) -> MlaIndexContext:
         """Public hook for an optional LightningIndexer.
 
         Hands out the paged index cache view (``LayerCache.index``) plus the

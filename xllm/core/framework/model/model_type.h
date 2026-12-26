@@ -57,6 +57,10 @@ inline bool is_glm5_next_target_model_type(std::string_view model_type) {
          model_type == "glm5_next_text";
 }
 
+inline bool is_kimi_k3_family(std::string_view model_type) {
+  return model_type == "kimi_k3" || model_type == "kimi_k31";
+}
+
 inline bool is_npu_python_cp_model_type(std::string_view model_type) {
   return model_type == "qwen3" || model_type == "glm_moe_dsa" ||
          model_type == "deepseek_v4" || model_type == "glm_loop" ||
@@ -91,6 +95,8 @@ inline bool is_mla_model_type(std::string_view model_type) {
       "deepseek_v32_mtp",
       "kimi_k2",
       "kimi_k25",
+      "kimi_k3",
+      "kimi_k31",
       "glm4_moe_lite",
       "glm_moe_dsa",  // glm5 model type
       "glm_moe_dsa_mtp",

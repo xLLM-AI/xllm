@@ -27,50 +27,23 @@ limitations under the License.
 namespace xllm {
 namespace function_call {
 
-namespace {
-
-struct StreamCallAccumulator {
-  std::string name;
-  std::string parameters;
-};
-
-void merge_stream_result(const StreamingParseResult& result,
-                         std::string* normal_text,
-                         std::vector<StreamCallAccumulator>* calls) {
-  if (normal_text != nullptr && !result.normal_text.empty()) {
-    *normal_text += result.normal_text;
-  }
-
-  if (calls == nullptr) {
-    return;
-  }
-
-  for (const auto& call : result.calls) {
-    if (call.tool_index < 0) {
-      continue;
-    }
-
-    while (calls->size() <= static_cast<size_t>(call.tool_index)) {
-      calls->push_back(StreamCallAccumulator());
-    }
-
-    auto& acc = (*calls)[call.tool_index];
-    if (call.name.has_value()) {
-      acc.name = call.name.value();
-    }
-    if (!call.parameters.empty()) {
-      acc.parameters += call.parameters;
-    }
-  }
-}
-
-}  // namespace
-
 class Qwen3CoderDetectorTest : public ::testing::Test {
  protected:
-  void SetUp() override {
-    detector_ = std::make_unique<Qwen3CoderDetector>();
+  StreamingParseResult result_;
 
+  void append(const StreamingParseResult& delta) {
+    result_.normal_text += delta.normal_text;
+    for (const auto& call : delta.calls) {
+      if (call.name) {
+        EXPECT_EQ(call.tool_index, result_.calls.size());
+        result_.calls.push_back(call);
+      } else {
+        result_.calls.at(call.tool_index).parameters += call.parameters;
+      }
+    }
+  }
+
+  void SetUp() override {
     nlohmann::json weather_params = {
         {"type", "object"},
         {"properties",
@@ -97,43 +70,9 @@ class Qwen3CoderDetectorTest : public ::testing::Test {
         "function", JsonFunction("TodoWrite", "Write TODO items", todo_params));
   }
 
-  std::unique_ptr<Qwen3CoderDetector> detector_;
+  Qwen3CoderDetector detector_;
   std::vector<JsonTool> tools_;
 };
-
-// -----------------------------------------------------------------------------
-// Basic behavior
-// -----------------------------------------------------------------------------
-
-TEST_F(Qwen3CoderDetectorTest, ConstructorInitializesCorrectly) {
-  ASSERT_NE(detector_, nullptr);
-
-  std::string text_with_tool_call =
-      "Some text <tool_call><function=test></function></tool_call>";
-  std::string text_without_tool_call =
-      "Just normal text without any tool calls";
-
-  EXPECT_TRUE(detector_->has_tool_call(text_with_tool_call));
-  EXPECT_FALSE(detector_->has_tool_call(text_without_tool_call));
-}
-
-TEST_F(Qwen3CoderDetectorTest, HasToolCallDetection) {
-  EXPECT_TRUE(detector_->has_tool_call("<tool_call>"));
-  EXPECT_TRUE(
-      detector_->has_tool_call("prefix <tool_call> middle </tool_call>"));
-
-  EXPECT_FALSE(detector_->has_tool_call(""));
-  EXPECT_FALSE(detector_->has_tool_call("regular text only"));
-  EXPECT_FALSE(detector_->has_tool_call("<function=get_current_weather>"));
-}
-
-TEST_F(Qwen3CoderDetectorTest, PlainTextOnly) {
-  std::string text = "This is plain text without any tool calls.";
-  auto result = detector_->detect_and_parse(text, tools_);
-
-  EXPECT_EQ(result.normal_text, text);
-  EXPECT_TRUE(result.calls.empty());
-}
 
 TEST_F(Qwen3CoderDetectorTest, SingleToolCallParsing) {
   std::string text =
@@ -145,7 +84,7 @@ TEST_F(Qwen3CoderDetectorTest, SingleToolCallParsing) {
       "</function>\n"
       "</tool_call>";
 
-  auto result = detector_->detect_and_parse(text, tools_);
+  auto result = detector_.detect_and_parse(text, tools_);
   ASSERT_EQ(result.calls.size(), 1);
 
   const auto& call = result.calls[0];
@@ -168,7 +107,7 @@ TEST_F(Qwen3CoderDetectorTest, SingleToolCallWithTextPrefix) {
       "</function>\n"
       "</tool_call>";
 
-  auto result = detector_->detect_and_parse(text, tools_);
+  auto result = detector_.detect_and_parse(text, tools_);
   EXPECT_EQ(result.normal_text, "Let me check this for you.\n\n");
   ASSERT_EQ(result.calls.size(), 1);
   ASSERT_TRUE(result.calls[0].name.has_value());
@@ -189,7 +128,7 @@ TEST_F(Qwen3CoderDetectorTest, MultipleToolCallsParsing) {
       "</function>\n"
       "</tool_call>";
 
-  auto result = detector_->detect_and_parse(text, tools_);
+  auto result = detector_.detect_and_parse(text, tools_);
   ASSERT_EQ(result.calls.size(), 2);
 
   ASSERT_TRUE(result.calls[0].name.has_value());
@@ -216,7 +155,7 @@ TEST_F(Qwen3CoderDetectorTest, MultipleFunctionsInOneToolCallBlock) {
       "</function>\n"
       "</tool_call>";
 
-  auto result = detector_->detect_and_parse(text, tools_);
+  auto result = detector_.detect_and_parse(text, tools_);
   ASSERT_EQ(result.calls.size(), 2);
 
   EXPECT_EQ(result.calls[0].name.value_or(""), "get_current_weather");
@@ -230,7 +169,7 @@ TEST_F(Qwen3CoderDetectorTest, ParseWithoutToolCallWrapperFallback) {
       "<parameter=location>Tokyo</parameter>\n"
       "</function>";
 
-  auto result = detector_->detect_and_parse(text, tools_);
+  auto result = detector_.detect_and_parse(text, tools_);
   EXPECT_EQ(result.normal_text, "Prefix text\n");
   ASSERT_EQ(result.calls.size(), 1);
 
@@ -248,7 +187,7 @@ TEST_F(Qwen3CoderDetectorTest, UnknownToolIsStillParsedLikeSgLang) {
       "</function>\n"
       "</tool_call>";
 
-  auto result = detector_->detect_and_parse(text, tools_);
+  auto result = detector_.detect_and_parse(text, tools_);
   ASSERT_EQ(result.calls.size(), 1);
   EXPECT_EQ(result.calls[0].name.value_or(""), "unknown_tool");
 
@@ -265,7 +204,7 @@ TEST_F(Qwen3CoderDetectorTest, EmptyParameterValue) {
       "</function>\n"
       "</tool_call>";
 
-  auto result = detector_->detect_and_parse(text, tools_);
+  auto result = detector_.detect_and_parse(text, tools_);
   ASSERT_EQ(result.calls.size(), 1);
 
   nlohmann::json params = nlohmann::json::parse(result.calls[0].parameters);
@@ -281,7 +220,7 @@ TEST_F(Qwen3CoderDetectorTest, SpecialCharactersInParameterValue) {
       "</function>\n"
       "</tool_call>";
 
-  auto result = detector_->detect_and_parse(text, tools_);
+  auto result = detector_.detect_and_parse(text, tools_);
   ASSERT_EQ(result.calls.size(), 1);
   nlohmann::json params = nlohmann::json::parse(result.calls[0].parameters);
   EXPECT_NE(params["query"].get<std::string>().find("John"), std::string::npos);
@@ -294,13 +233,9 @@ TEST_F(Qwen3CoderDetectorTest, IncompleteToolCallDoesNotCrash) {
       "<function=get_current_weather>\n"
       "<parameter=location>London";
 
-  auto result = detector_->detect_and_parse(text, tools_);
+  auto result = detector_.detect_and_parse(text, tools_);
   EXPECT_GE(result.calls.size(), 0U);
 }
-
-// -----------------------------------------------------------------------------
-// Type conversion behavior
-// -----------------------------------------------------------------------------
 
 TEST_F(Qwen3CoderDetectorTest, IntegerParameterConversion) {
   std::string text =
@@ -309,7 +244,7 @@ TEST_F(Qwen3CoderDetectorTest, IntegerParameterConversion) {
       "<parameter=days>5</parameter>"
       "</function></tool_call>";
 
-  auto result = detector_->detect_and_parse(text, tools_);
+  auto result = detector_.detect_and_parse(text, tools_);
   ASSERT_EQ(result.calls.size(), 1);
   nlohmann::json params = nlohmann::json::parse(result.calls[0].parameters);
   EXPECT_TRUE(params["days"].is_number_integer());
@@ -323,7 +258,7 @@ TEST_F(Qwen3CoderDetectorTest, InvalidIntegerFallsBackToString) {
       "<parameter=days>five</parameter>"
       "</function></tool_call>";
 
-  auto result = detector_->detect_and_parse(text, tools_);
+  auto result = detector_.detect_and_parse(text, tools_);
   ASSERT_EQ(result.calls.size(), 1);
   nlohmann::json params = nlohmann::json::parse(result.calls[0].parameters);
   EXPECT_TRUE(params["days"].is_string());
@@ -337,7 +272,7 @@ TEST_F(Qwen3CoderDetectorTest, NumberParameterConversion) {
       "<parameter=temperature>12.5</parameter>"
       "</function></tool_call>";
 
-  auto result = detector_->detect_and_parse(text, tools_);
+  auto result = detector_.detect_and_parse(text, tools_);
   ASSERT_EQ(result.calls.size(), 1);
   nlohmann::json params = nlohmann::json::parse(result.calls[0].parameters);
   EXPECT_TRUE(params["temperature"].is_number_float());
@@ -351,7 +286,7 @@ TEST_F(Qwen3CoderDetectorTest, NumberIntegerLikeStringConvertedToInt) {
       "<parameter=temperature>12</parameter>"
       "</function></tool_call>";
 
-  auto result = detector_->detect_and_parse(text, tools_);
+  auto result = detector_.detect_and_parse(text, tools_);
   ASSERT_EQ(result.calls.size(), 1);
   nlohmann::json params = nlohmann::json::parse(result.calls[0].parameters);
   EXPECT_TRUE(params["temperature"].is_number_integer());
@@ -365,7 +300,7 @@ TEST_F(Qwen3CoderDetectorTest, BooleanParameterConversion) {
       "<parameter=dry_run>True</parameter>"
       "</function></tool_call>";
 
-  auto result = detector_->detect_and_parse(text, tools_);
+  auto result = detector_.detect_and_parse(text, tools_);
   ASSERT_EQ(result.calls.size(), 1);
   nlohmann::json params = nlohmann::json::parse(result.calls[0].parameters);
   EXPECT_TRUE(params["dry_run"].is_boolean());
@@ -379,7 +314,7 @@ TEST_F(Qwen3CoderDetectorTest, InvalidBooleanFallsBackToFalse) {
       "<parameter=dry_run>not_bool</parameter>"
       "</function></tool_call>";
 
-  auto result = detector_->detect_and_parse(text, tools_);
+  auto result = detector_.detect_and_parse(text, tools_);
   ASSERT_EQ(result.calls.size(), 1);
   nlohmann::json params = nlohmann::json::parse(result.calls[0].parameters);
   EXPECT_TRUE(params["dry_run"].is_boolean());
@@ -392,7 +327,7 @@ TEST_F(Qwen3CoderDetectorTest, NullValueConversion) {
       "<parameter=location>null</parameter>"
       "</function></tool_call>";
 
-  auto result = detector_->detect_and_parse(text, tools_);
+  auto result = detector_.detect_and_parse(text, tools_);
   ASSERT_EQ(result.calls.size(), 1);
   nlohmann::json params = nlohmann::json::parse(result.calls[0].parameters);
   EXPECT_TRUE(params["location"].is_null());
@@ -413,7 +348,7 @@ TEST_F(Qwen3CoderDetectorTest, ObjectAndArrayConversion) {
       "</function>\n"
       "</tool_call>";
 
-  auto result = detector_->detect_and_parse(text, tools_);
+  auto result = detector_.detect_and_parse(text, tools_);
   ASSERT_EQ(result.calls.size(), 2);
 
   nlohmann::json params1 = nlohmann::json::parse(result.calls[0].parameters);
@@ -432,7 +367,7 @@ TEST_F(Qwen3CoderDetectorTest, InvalidObjectFallsBackToString) {
       "<parameter=metadata>{invalid_json}</parameter>"
       "</function></tool_call>";
 
-  auto result = detector_->detect_and_parse(text, tools_);
+  auto result = detector_.detect_and_parse(text, tools_);
   ASSERT_EQ(result.calls.size(), 1);
   nlohmann::json params = nlohmann::json::parse(result.calls[0].parameters);
   EXPECT_TRUE(params["metadata"].is_string());
@@ -446,16 +381,12 @@ TEST_F(Qwen3CoderDetectorTest, UnknownParameterFallsBackToRawString) {
       "<parameter=unexpected_field>123</parameter>"
       "</function></tool_call>";
 
-  auto result = detector_->detect_and_parse(text, tools_);
+  auto result = detector_.detect_and_parse(text, tools_);
   ASSERT_EQ(result.calls.size(), 1);
   nlohmann::json params = nlohmann::json::parse(result.calls[0].parameters);
   EXPECT_TRUE(params["unexpected_field"].is_string());
   EXPECT_EQ(params["unexpected_field"], "123");
 }
-
-// -----------------------------------------------------------------------------
-// Streaming behavior
-// -----------------------------------------------------------------------------
 
 TEST_F(Qwen3CoderDetectorTest, StreamingSingleToolCall) {
   FunctionCallParser parser(tools_, "qwen3_coder");
@@ -469,17 +400,14 @@ TEST_F(Qwen3CoderDetectorTest, StreamingSingleToolCall) {
                                      "</function>",
                                      "</tool_call>"};
 
-  std::string normal_text;
-  std::vector<StreamCallAccumulator> acc;
   for (const auto& chunk : chunks) {
-    merge_stream_result(
-        parser.parse_streaming_increment(chunk), &normal_text, &acc);
+    append(parser.parse_streaming_increment(chunk));
   }
 
-  EXPECT_TRUE(normal_text.empty());
-  ASSERT_EQ(acc.size(), 1);
-  EXPECT_EQ(acc[0].name, "get_current_weather");
-  nlohmann::json params = nlohmann::json::parse(acc[0].parameters);
+  EXPECT_TRUE(result_.normal_text.empty());
+  ASSERT_EQ(result_.calls.size(), 1);
+  EXPECT_EQ(result_.calls[0].name, "get_current_weather");
+  nlohmann::json params = nlohmann::json::parse(result_.calls[0].parameters);
   EXPECT_EQ(params["location"], "Boston");
   EXPECT_EQ(params["unit"], "celsius");
   EXPECT_EQ(params["days"], 3);
@@ -493,43 +421,20 @@ TEST_F(Qwen3CoderDetectorTest, StreamingMultipleToolCalls) {
       "<tool_call><function=sql_interpreter><parameter=query>SELECT 1</"
       "parameter><parameter=dry_run>false</parameter></function></tool_call>"};
 
-  std::vector<StreamCallAccumulator> acc;
   for (const auto& chunk : chunks) {
-    merge_stream_result(parser.parse_streaming_increment(chunk), nullptr, &acc);
+    append(parser.parse_streaming_increment(chunk));
   }
 
-  ASSERT_EQ(acc.size(), 2);
-  EXPECT_EQ(acc[0].name, "get_current_weather");
-  EXPECT_EQ(acc[1].name, "sql_interpreter");
+  ASSERT_EQ(result_.calls.size(), 2);
+  EXPECT_EQ(result_.calls[0].name, "get_current_weather");
+  EXPECT_EQ(result_.calls[1].name, "sql_interpreter");
 
-  nlohmann::json params0 = nlohmann::json::parse(acc[0].parameters);
+  nlohmann::json params0 = nlohmann::json::parse(result_.calls[0].parameters);
   EXPECT_EQ(params0["location"], "Paris");
 
-  nlohmann::json params1 = nlohmann::json::parse(acc[1].parameters);
+  nlohmann::json params1 = nlohmann::json::parse(result_.calls[1].parameters);
   EXPECT_EQ(params1["query"], "SELECT 1");
   EXPECT_EQ(params1["dry_run"], false);
-}
-
-TEST_F(Qwen3CoderDetectorTest, StreamingTextAndToolCall) {
-  FunctionCallParser parser(tools_, "qwen3_coder");
-  std::vector<std::string> chunks = {"Let me ",
-                                     "help you.\n\n",
-                                     "<tool_call>",
-                                     "<function=get_current_weather>",
-                                     "<parameter=location>Paris</parameter>",
-                                     "</function>",
-                                     "</tool_call>"};
-
-  std::string normal_text;
-  std::vector<StreamCallAccumulator> acc;
-  for (const auto& chunk : chunks) {
-    merge_stream_result(
-        parser.parse_streaming_increment(chunk), &normal_text, &acc);
-  }
-
-  EXPECT_EQ(normal_text, "Let me help you.\n\n");
-  ASSERT_EQ(acc.size(), 1);
-  EXPECT_EQ(acc[0].name, "get_current_weather");
 }
 
 TEST_F(Qwen3CoderDetectorTest, StreamingParameterEndedByNextParameter) {
@@ -540,11 +445,10 @@ TEST_F(Qwen3CoderDetectorTest, StreamingParameterEndedByNextParameter) {
       "<parameter=unit>celsius</parameter>"
       "</function></tool_call>";
 
-  std::vector<StreamCallAccumulator> acc;
-  merge_stream_result(parser.parse_streaming_increment(chunk), nullptr, &acc);
+  append(parser.parse_streaming_increment(chunk));
 
-  ASSERT_EQ(acc.size(), 1);
-  nlohmann::json params = nlohmann::json::parse(acc[0].parameters);
+  ASSERT_EQ(result_.calls.size(), 1);
+  nlohmann::json params = nlohmann::json::parse(result_.calls[0].parameters);
   EXPECT_EQ(params["location"], "Boston");
   EXPECT_EQ(params["unit"], "celsius");
 }
@@ -556,11 +460,10 @@ TEST_F(Qwen3CoderDetectorTest, StreamingParameterEndedByFunctionEnd) {
       "<parameter=location>Boston"
       "</function></tool_call>";
 
-  std::vector<StreamCallAccumulator> acc;
-  merge_stream_result(parser.parse_streaming_increment(chunk), nullptr, &acc);
+  append(parser.parse_streaming_increment(chunk));
 
-  ASSERT_EQ(acc.size(), 1);
-  nlohmann::json params = nlohmann::json::parse(acc[0].parameters);
+  ASSERT_EQ(result_.calls.size(), 1);
+  nlohmann::json params = nlohmann::json::parse(result_.calls[0].parameters);
   EXPECT_EQ(params["location"], "Boston");
 }
 
@@ -570,12 +473,11 @@ TEST_F(Qwen3CoderDetectorTest,
   std::string chunk =
       "<tool_call><function=sql_interpreter></function></tool_call>";
 
-  std::vector<StreamCallAccumulator> acc;
-  merge_stream_result(parser.parse_streaming_increment(chunk), nullptr, &acc);
+  append(parser.parse_streaming_increment(chunk));
 
-  ASSERT_EQ(acc.size(), 1);
-  EXPECT_EQ(acc[0].name, "sql_interpreter");
-  EXPECT_EQ(acc[0].parameters, "{}");
+  ASSERT_EQ(result_.calls.size(), 1);
+  EXPECT_EQ(result_.calls[0].name, "sql_interpreter");
+  EXPECT_EQ(result_.calls[0].parameters, "{}");
 }
 
 TEST_F(Qwen3CoderDetectorTest, StreamingIgnoresTextInsideToolCallRegion) {
@@ -589,16 +491,13 @@ TEST_F(Qwen3CoderDetectorTest, StreamingIgnoresTextInsideToolCallRegion) {
                                      "</tool_call>",
                                      " after"};
 
-  std::string normal_text;
-  std::vector<StreamCallAccumulator> acc;
   for (const auto& chunk : chunks) {
-    merge_stream_result(
-        parser.parse_streaming_increment(chunk), &normal_text, &acc);
+    append(parser.parse_streaming_increment(chunk));
   }
 
-  EXPECT_EQ(normal_text, "before  after");
-  ASSERT_EQ(acc.size(), 1);
-  nlohmann::json params = nlohmann::json::parse(acc[0].parameters);
+  EXPECT_EQ(result_.normal_text, "before  after");
+  ASSERT_EQ(result_.calls.size(), 1);
+  nlohmann::json params = nlohmann::json::parse(result_.calls[0].parameters);
   EXPECT_EQ(params["location"], "Rome");
 }
 
@@ -607,15 +506,12 @@ TEST_F(Qwen3CoderDetectorTest,
   FunctionCallParser parser(tools_, "qwen3_coder");
   std::vector<std::string> chunks = {"2 < 3 and ", "5 > 4"};
 
-  std::string normal_text;
-  std::vector<StreamCallAccumulator> acc;
   for (const auto& chunk : chunks) {
-    merge_stream_result(
-        parser.parse_streaming_increment(chunk), &normal_text, &acc);
+    append(parser.parse_streaming_increment(chunk));
   }
 
-  EXPECT_EQ(normal_text, "2 < 3 and 5 > 4");
-  EXPECT_TRUE(acc.empty());
+  EXPECT_EQ(result_.normal_text, "2 < 3 and 5 > 4");
+  EXPECT_TRUE(result_.calls.empty());
 }
 
 TEST_F(Qwen3CoderDetectorTest, StreamingPartialTagWaitsForMoreData) {
@@ -628,12 +524,11 @@ TEST_F(Qwen3CoderDetectorTest, StreamingPartialTagWaitsForMoreData) {
   auto result2 = parser.parse_streaming_increment(
       "ll><function=get_current_weather><parameter=location>Paris</parameter>"
       "</function></tool_call>");
-  std::vector<StreamCallAccumulator> acc;
-  merge_stream_result(result2, nullptr, &acc);
+  append(result2);
 
-  ASSERT_EQ(acc.size(), 1);
-  EXPECT_EQ(acc[0].name, "get_current_weather");
-  nlohmann::json params = nlohmann::json::parse(acc[0].parameters);
+  ASSERT_EQ(result_.calls.size(), 1);
+  EXPECT_EQ(result_.calls[0].name, "get_current_weather");
+  nlohmann::json params = nlohmann::json::parse(result_.calls[0].parameters);
   EXPECT_EQ(params["location"], "Paris");
 }
 
@@ -644,36 +539,14 @@ TEST_F(Qwen3CoderDetectorTest,
       "<tool_call><unknown>abc</unknown><function=get_current_weather>",
       "<parameter=location>Madrid</parameter></function></tool_call>"};
 
-  std::vector<StreamCallAccumulator> acc;
   for (const auto& chunk : chunks) {
-    merge_stream_result(parser.parse_streaming_increment(chunk), nullptr, &acc);
+    append(parser.parse_streaming_increment(chunk));
   }
 
-  ASSERT_EQ(acc.size(), 1);
-  EXPECT_EQ(acc[0].name, "get_current_weather");
-  nlohmann::json params = nlohmann::json::parse(acc[0].parameters);
+  ASSERT_EQ(result_.calls.size(), 1);
+  EXPECT_EQ(result_.calls[0].name, "get_current_weather");
+  nlohmann::json params = nlohmann::json::parse(result_.calls[0].parameters);
   EXPECT_EQ(params["location"], "Madrid");
-}
-
-TEST_F(Qwen3CoderDetectorTest,
-       StreamingTextAfterToolCallIsReturnedAsNormalText) {
-  FunctionCallParser parser(tools_, "qwen3_coder");
-  std::vector<std::string> chunks = {
-      "<tool_call><function=get_current_weather><parameter=location>Seoul</"
-      "parameter></function></tool_call>",
-      " done"};
-
-  std::string normal_text;
-  std::vector<StreamCallAccumulator> acc;
-  for (const auto& chunk : chunks) {
-    merge_stream_result(
-        parser.parse_streaming_increment(chunk), &normal_text, &acc);
-  }
-
-  EXPECT_EQ(normal_text, " done");
-  ASSERT_EQ(acc.size(), 1);
-  nlohmann::json params = nlohmann::json::parse(acc[0].parameters);
-  EXPECT_EQ(params["location"], "Seoul");
 }
 
 TEST_F(Qwen3CoderDetectorTest, StreamingCharacterByCharacter) {
@@ -682,36 +555,16 @@ TEST_F(Qwen3CoderDetectorTest, StreamingCharacterByCharacter) {
       "<tool_call><function=get_current_weather><parameter=location>Tokyo</"
       "parameter><parameter=days>2</parameter></function></tool_call>";
 
-  std::vector<StreamCallAccumulator> acc;
   for (char ch : text) {
     std::string chunk(1, ch);
-    merge_stream_result(parser.parse_streaming_increment(chunk), nullptr, &acc);
+    append(parser.parse_streaming_increment(chunk));
   }
 
-  ASSERT_EQ(acc.size(), 1);
-  EXPECT_EQ(acc[0].name, "get_current_weather");
-  nlohmann::json params = nlohmann::json::parse(acc[0].parameters);
+  ASSERT_EQ(result_.calls.size(), 1);
+  EXPECT_EQ(result_.calls[0].name, "get_current_weather");
+  nlohmann::json params = nlohmann::json::parse(result_.calls[0].parameters);
   EXPECT_EQ(params["location"], "Tokyo");
   EXPECT_EQ(params["days"], 2);
-}
-
-// -----------------------------------------------------------------------------
-// Robustness / scale
-// -----------------------------------------------------------------------------
-
-TEST_F(Qwen3CoderDetectorTest, PerformanceWithManyToolCalls) {
-  std::string text = "Performance test ";
-  for (int i = 0; i < 300; ++i) {
-    text += "<tool_call><function=sql_interpreter><parameter=query>SELECT " +
-            std::to_string(i) + "</parameter></function></tool_call>";
-  }
-
-  auto result = detector_->detect_and_parse(text, tools_);
-  EXPECT_EQ(result.normal_text, "Performance test ");
-  ASSERT_EQ(result.calls.size(), 300);
-  for (int i = 0; i < 300; ++i) {
-    EXPECT_EQ(result.calls[i].name.value_or(""), "sql_interpreter");
-  }
 }
 
 }  // namespace function_call

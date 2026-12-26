@@ -26,16 +26,16 @@ limitations under the License.
 
 #include "api_service/anthropic_request_utils.h"
 #include "api_service/anthropic_stream_utils.h"
+#include "api_service/chat_response_builder.h"
 #include "api_service/generation_master.h"
 #include "api_service/stream_output_parser.h"
-#include "api_service/tool_call_response.h"
 #include "core/common/types.h"
 #include "core/distributed_runtime/llm_master.h"
 #include "core/distributed_runtime/master_manager.h"
 #include "core/framework/request/request_params.h"
 #include "core/util/scope_guard.h"
 #include "core/util/uuid.h"
-#include "function_call/function_call.h"
+#include "function_call/function_call_parser.h"
 
 namespace xllm {
 namespace {
@@ -76,58 +76,15 @@ void generate_chat_response(proto::ChatResponse& response,
   for (const auto& output : req_output.outputs) {
     auto* choice = response.add_choices();
     choice->set_index(output.index);
-    auto* message = choice->mutable_message();
-    message->set_role("assistant");
-
-    // 1) handle reasoning output
-    std::string cur_text = output.text;
-    if (!reasoning_parser_format.empty()) {
-      auto reasoning_parser = std::make_unique<ReasoningParser>(
-          reasoning_parser_format, false, is_force_reasoning);
-      auto result = reasoning_parser->parse_non_stream(cur_text);
-      if (result.normal_text.has_value()) {
-        cur_text = result.normal_text.value();
-      } else {
-        cur_text = "";
-      }
-      // set reasoning output
-      if (result.reasoning_text.has_value()) {
-        message->set_reasoning_content(result.reasoning_text.value());
-      }
-    }
-
-    // 2) handle tool call output
-    if (!tools.empty() && !tool_call_parser_format.empty() &&
-        !cur_text.empty()) {
-      auto* arena = response.GetArena();
-      auto result =
-          api_service::process_tool_calls(cur_text,
-                                          tools,
-                                          tool_call_parser_format,
-                                          output.finish_reason.value_or(""),
-                                          arena);
-
-      // set tool call output
-      message->mutable_content()->swap(result.text);
-      // set tool calls
-      if (result.tool_calls) {
-        auto& source_tool_calls = *result.tool_calls;
-        message->mutable_tool_calls()->Swap(&source_tool_calls);
-      }
-      // set finish reason
-      if (!result.finish_reason.empty()) {
-        choice->mutable_finish_reason()->swap(result.finish_reason);
-      }
-      if (named_tool_choice ||
-          (required_tool_choice && output.finish_reason != "stop")) {
-        choice->set_finish_reason(output.finish_reason.value_or("stop"));
-      }
-    } else {
-      // 3) handle text output
-      message->set_content(cur_text);
-      if (output.finish_reason.has_value()) {
-        choice->set_finish_reason(output.finish_reason.value());
-      }
+    if (api_service::set_chat_message(*choice,
+                                      output,
+                                      tools,
+                                      tool_call_parser_format,
+                                      reasoning_parser_format,
+                                      is_force_reasoning) &&
+        (named_tool_choice ||
+         (required_tool_choice && output.finish_reason != "stop"))) {
+      choice->set_finish_reason(output.finish_reason.value_or("stop"));
     }
   }
 
@@ -358,7 +315,7 @@ bool send_delta_to_client(std::shared_ptr<AnthropicCall> call,
     // 1) Handle reasoning text
     if (!cur_text.empty() && stream_parser && stream_parser->is_reasoning()) {
       auto parser = stream_parser->get_reasoning_parser(index);
-      auto result = parser->parse_stream_chunk(cur_text);
+      auto result = parser->parse_streaming_increment(cur_text);
       if (result.normal_text.has_value()) {
         cur_text = result.normal_text.value();
       } else {
@@ -575,6 +532,9 @@ void AnthropicServiceImpl::process_async_impl(
   // Build request parameters
   RequestParams request_params(
       rpc_request, call->get_x_request_id(), call->get_x_request_time());
+  if (function_call::parses_response_envelope(tool_call_parser_format_)) {
+    request_params.skip_special_tokens = false;
+  }
 
   // Build messages
   std::vector<Message> messages = api_service::build_anthropic_messages(

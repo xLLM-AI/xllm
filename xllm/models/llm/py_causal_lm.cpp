@@ -105,7 +105,8 @@ PyCausalLM::PyCausalLM(const ModelContext& context,
 
 #if defined(USE_NPU)
   const auto& kernel_config = KernelConfig::get_instance();
-  const auto& quant_method = context.get_quant_args().quant_method();
+  const auto& quant_args = context.get_quant_args();
+  const auto& quant_method = quant_args.quant_method();
   const bool enable_glm_mega_moe =
       kernel_config.enable_mega_moe() && model_type == "glm_moe_dsa" &&
       ep_size > 1 && EPLBConfig::get_instance().expert_parallel_degree() == 2 &&
@@ -260,6 +261,7 @@ PyCausalLM::PyCausalLM(const ModelContext& context,
     }
   }
   py::dict parallel_config;
+  parallel_config["rank"] = parallel_args.rank();
   parallel_config["world_size"] = parallel_args.world_size();
   parallel_config["tp_size"] = tp_size;
   parallel_config["tp_rank"] = tp_rank;
@@ -290,6 +292,10 @@ PyCausalLM::PyCausalLM(const ModelContext& context,
   constructor_config["enable_attn_dp_weight_sharding"] =
       context.enable_attn_dp_weight_sharding();
 #if defined(USE_NPU)
+  constructor_config["quantize_type"] = quant_args.quantize_type();
+  constructor_config["quant_method"] = quant_method;
+  constructor_config["quant_group_size"] = quant_args.group_size();
+  constructor_config["quant_version"] = quant_args.quant_version();
   const auto& flash_comm1_options = context.get_flash_comm1_options();
   constructor_config["enable_flashcomm1"] =
       flash_comm1_options.enable_flashcomm1;

@@ -19,8 +19,10 @@ limitations under the License.
 
 #include <memory>
 #include <nlohmann/json.hpp>
+#include <optional>
 #include <string>
-#include <unordered_map>
+#include <string_view>
+#include <unordered_set>
 #include <vector>
 
 #include "chat.pb.h"
@@ -32,47 +34,49 @@ namespace function_call {
 
 class BaseFormatDetector {
  public:
-  BaseFormatDetector();
+  BaseFormatDetector() = default;
   virtual ~BaseFormatDetector() = default;
 
   BaseFormatDetector(const BaseFormatDetector&) = delete;
   BaseFormatDetector& operator=(const BaseFormatDetector&) = delete;
 
-  std::unordered_map<std::string, int32_t> get_tool_indices(
-      const std::vector<JsonTool>& tools) const;
-
-  std::vector<ToolCallItem> parse_base_json(const nlohmann::json& json_obj,
-                                            const std::vector<JsonTool>& tools);
-
   virtual StreamingParseResult detect_and_parse(
       const std::string& text,
       const std::vector<JsonTool>& tools) = 0;
 
-  virtual bool has_tool_call(const std::string& text) = 0;
+  virtual bool has_tool_call(const std::string& text) {
+    return text.find(bot_token_) != std::string::npos;
+  }
 
   virtual StreamingParseResult parse_streaming_increment(
       const std::string& new_text,
-      const std::vector<JsonTool>& tools);
+      const std::vector<JsonTool>& tools) = 0;
 
-  std::vector<std::unordered_map<std::string, std::string>> prev_tool_call_arr_;
-
-  std::vector<std::string> streamed_args_for_tool_;
+  ToolCallItem unstreamed_arguments() const;
 
  protected:
+  static std::unordered_set<std::string> get_tool_names(
+      const std::vector<JsonTool>& tools);
+  static std::vector<ToolCallItem> parse_base_json(
+      const nlohmann::json& json_obj,
+      const std::vector<JsonTool>& tools);
+  static std::optional<std::string_view> take_until(std::string_view& text,
+                                                    std::string_view token);
+  std::string take_text_before_call(std::string_view begin_token,
+                                    std::string_view end_token);
+  static size_t complete_utf8_size(std::string_view str);
+  static std::string_view trim_whitespace(std::string_view text);
+
   std::string buffer_;
 
-  int32_t current_tool_id_;
+  int32_t current_tool_id_ = 0;
 
-  bool current_tool_name_sent_;
+  bool current_tool_name_sent_ = false;
 
   std::string bot_token_;
   std::string eot_token_;
-  std::string tool_call_separator_;
-
-  int32_t ends_with_partial_token(const std::string& buffer,
-                                  const std::string& bot_token) const;
-
-  std::unordered_map<std::string, int32_t> tool_indices_;
+  std::string arguments_;
+  size_t streamed_bytes_ = 0;
 };
 
 }  // namespace function_call

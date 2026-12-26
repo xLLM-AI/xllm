@@ -24,7 +24,7 @@ import torch
 from xllm.python.model_loader import ParallelLoadContext, ScopedWeightLoader, StateDictLike
 from xllm.python.models.base import MultimodalEmbeddings
 from xllm.python.models.qwen3_5 import Qwen3_5ForCausalLM
-from xllm.python.models.qwen3_vl import Qwen3VLVisionConfig, Qwen3VLVisionTransformer
+from xllm.python.models.qwen3_vl import Qwen3VLVisionConfig, Qwen3VLVisionTransformer, index_visual_embeddings
 
 
 class Qwen3_5ForConditionalGeneration(Qwen3_5ForCausalLM):
@@ -51,24 +51,14 @@ class Qwen3_5ForConditionalGeneration(Qwen3_5ForCausalLM):
         image_embeds: torch.Tensor | None = None,
         video_embeds: torch.Tensor | None = None,
     ) -> MultimodalEmbeddings:
-        """Merge the current chunk's visual rows selected by the C++ MM gather."""
-        modalities = [(image_embeds, self.image_token_id), (video_embeds, self.video_token_id)]
-        visual_rows = []
-        for embeds, token_id in modalities:
-            if embeds is None:
-                continue
-            indices = (input_ids == token_id).nonzero().flatten()
-            expected_shape = (indices.numel(), self.cfg.hidden_size)
-            if tuple(embeds.shape) != expected_shape:
-                raise ValueError(f"visual embedding shape {tuple(embeds.shape)} does not match {expected_shape}")
-            if expected_shape[0] == 0:
-                continue
-            visual_rows.append((embeds, indices))
-
+        visual_embeddings = index_visual_embeddings(
+            input_ids,
+            ((image_embeds, self.image_token_id), (video_embeds, self.video_token_id)),
+            self.cfg.hidden_size,
+        )
         inputs_embeds = self.model.embed_tokens(input_ids)
-        for embeds, indices in visual_rows:
-            # Copy whole token rows; elementwise masked_scatter uses AI CPU on Ascend.
-            inputs_embeds.index_copy_(0, indices, embeds.to(device=inputs_embeds.device, dtype=inputs_embeds.dtype))
+        for embeds, indices in visual_embeddings:
+            inputs_embeds.index_copy_(0, indices, embeds.to(inputs_embeds))
         return MultimodalEmbeddings(inputs_embeds)
 
     def load_weights(self, state_dicts: Sequence[StateDictLike]) -> None:

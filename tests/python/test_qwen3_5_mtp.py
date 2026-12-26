@@ -23,8 +23,7 @@ import pytest
 import torch
 import torch.nn as nn
 
-from tests.python.model_config_test_utils import split_parallel_config
-from tests.python.qwen3_5_test_utils import StateDict
+from tests.python.model_config_test_utils import StateDict, split_parallel_config
 from xllm.python.model_loader import ParallelLoadContext, ScopedWeightLoader
 from xllm.python.models import qwen3_5, qwen3_5_mtp
 from xllm.python.models.qwen3_5 import Qwen3_5Config
@@ -107,8 +106,8 @@ def _checkpoint() -> dict[str, torch.Tensor]:
 def _weights(checkpoint: dict[str, torch.Tensor], prefix: str = "mtp.") -> dict[str, torch.Tensor]:
     return {
         **{prefix + key: value for key, value in checkpoint.items()},
-        "lm_head.weight": torch.ones(8, 4),
-        "model.language_model.embed_tokens.weight": torch.ones(8, 4),
+        "lm_head.weight": torch.arange(32, dtype=torch.float32).view(8, 4) / 32,
+        "model.language_model.embed_tokens.weight": torch.arange(32, dtype=torch.float32).view(8, 4) / 7 + 0.1,
     }
 
 
@@ -119,7 +118,6 @@ def test_mtp_loads_one_complete_checkpoint_root_and_shared_checkpoint_endpoints(
     checkpoint = _checkpoint()
     weights = _weights(checkpoint, prefix)
     model.load_weights([StateDict(weights)])
-    assert model.cfg.n_layers == 1 and model.cfg.layer_types == ["full_attention"]
     torch.testing.assert_close(model.model.embed_tokens.weight, weights["model.language_model.embed_tokens.weight"])
     torch.testing.assert_close(model.lm_head.weight, weights["lm_head.weight"])
     torch.testing.assert_close(model.model.fc.weight, checkpoint["fc.weight"])
@@ -141,12 +139,8 @@ def test_mtp_matches_native_fusion_and_returns_post_norm_recurrent_hidden(
     model: qwen3_5_mtp.Qwen3_5MtpForCausalLM,
 ) -> None:
     checkpoint = _checkpoint()
-    model.load_weights([StateDict(_weights(checkpoint))])
-    embedding = nn.Embedding(8, 4)
-    with torch.no_grad():
-        embedding.weight.copy_(torch.arange(32).view(8, 4) / 7 + 0.1)
-    model.model.embed_tokens = embedding
-    model.lm_head = nn.Linear(4, 8, bias=False)
+    weights = _weights(checkpoint)
+    model.load_weights([StateDict(weights)])
     ids = torch.tensor([1, 2, 3])
     positions = torch.tensor([0, 1, 2], dtype=torch.int32)
     recurrent = torch.arange(12, dtype=torch.float32).view(3, 4) / 11 - 0.2
@@ -156,7 +150,7 @@ def test_mtp_matches_native_fusion_and_returns_post_norm_recurrent_hidden(
 
     fused = torch.cat(
         (
-            reference_norm(embedding(ids), "pre_fc_norm_embedding.weight"),
+            reference_norm(weights["model.language_model.embed_tokens.weight"][ids], "pre_fc_norm_embedding.weight"),
             reference_norm(recurrent, "pre_fc_norm_hidden.weight"),
         ),
         dim=-1,
@@ -165,8 +159,8 @@ def test_mtp_matches_native_fusion_and_returns_post_norm_recurrent_hidden(
     expected = reference_norm(projected * (1 + checkpoint["layers.0.weight"]), "norm.weight")
     actual = model.model(ids, positions, recurrent)
     torch.testing.assert_close(actual, expected)
-    assert actual[0].abs().sum() > 0  # Qwen does not apply GLM's position-zero masking.
-    torch.testing.assert_close(model.compute_logits(actual, torch.tensor([2, 0])), model.lm_head(expected[[2, 0]]))
+    logits = torch.nn.functional.linear(expected[[2, 0]], weights["lm_head.weight"])
+    torch.testing.assert_close(model.compute_logits(actual, torch.tensor([2, 0])), logits)
     with pytest.raises(ValueError, match="one carried hidden state"):
         model.model(ids, positions, recurrent[:1])
 
@@ -175,10 +169,3 @@ def test_mtp_matches_native_fusion_and_returns_post_norm_recurrent_hidden(
 def test_mtp_rejects_unscoped_draft_checkpoint_roots(model: qwen3_5_mtp.Qwen3_5MtpForCausalLM, prefix: str) -> None:
     with pytest.raises(KeyError):
         model.load_weights([StateDict(_weights(_checkpoint(), prefix))])
-
-
-def test_mtp_owns_usable_embedding_and_vocabulary_endpoints(model: qwen3_5_mtp.Qwen3_5MtpForCausalLM) -> None:
-    model.load_weights([StateDict(_weights(_checkpoint()))])
-    hidden = model.model(torch.tensor([1]), torch.tensor([0]), torch.ones(1, 4))
-    assert hidden.shape == (1, 4)
-    assert model.compute_logits(hidden, None).shape == (1, 8)

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from functools import partial
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import torch
@@ -32,6 +33,8 @@ from xllm.python.models.qwen3_dflash import (
 
 if TYPE_CHECKING:
     from typing_extensions import Self
+
+    from xllm.python.models.minimax_m3_dspark import MiniMaxM3DSparkModel
 
 
 @dataclass
@@ -53,8 +56,12 @@ class Qwen3DSparkConfig(DFlashQwen3Config):
 
 
 class Qwen3DSparkForCausalLM(DSparkForCausalLMBase):
+    config_cls: type[Qwen3DSparkConfig] = Qwen3DSparkConfig
+    model_cls: type[torch.nn.Module] = DFlashQwen3Model
+    weight_loader = partial(ScopedWeightLoader, src_prefixes=("", "model."))
+
     def __init__(self, config: dict[str, Any], parallel_config: dict[str, Any], device: torch.device) -> None:
-        cfg = Qwen3DSparkConfig.from_dict(config, parallel_config)
+        cfg = self.config_cls.from_dict(config, parallel_config)
         cfg.validate()
         super().__init__(
             vocab_size=cfg.vocab_size,
@@ -64,15 +71,15 @@ class Qwen3DSparkForCausalLM(DSparkForCausalLMBase):
             device=device,
         )
         self.cfg = cfg
-        self.model = DFlashQwen3Model(cfg, device)
+        self.model = self.model_cls(cfg, device)
         self.lm_head = None
 
     def load_weights(self, state_dicts: Sequence[StateDictLike]) -> None:
-        weights = ScopedWeightLoader(state_dicts, src_prefixes=("", "model."))
-        model = cast("DFlashQwen3Model", self.model)
+        weights = self.weight_loader(state_dicts)
+        model = cast("DFlashQwen3Model | MiniMaxM3DSparkModel", self.model)
         model.load_weights(weights)
-        head = load_draft_lm_head(weights, self.cfg, model.norm.weight)
+        head = load_draft_lm_head(model, weights)
         if head is not None:
             self.lm_head = head
-        weights.load_tensor(self.markov_head.markov_w1.weight, "markov_head.markov_w1.weight")
-        weights.load_tensor(self.markov_head.markov_w2.weight, "markov_head.markov_w2.weight")
+        for name in ("markov_w1", "markov_w2"):
+            weights.load_tensor(getattr(self.markov_head, name).weight, f"markov_head.{name}.weight")

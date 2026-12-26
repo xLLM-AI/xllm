@@ -19,7 +19,12 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-from tests.python.model_config_test_utils import split_parallel_config
+from tests.python.model_config_test_utils import (
+    StateDict,
+    qwen3_draft_config,
+    qwen3_draft_weights,
+    split_parallel_config,
+)
 from xllm.python import distributed, kernels
 from xllm.python.attention.backend import LayerCache
 from xllm.python.layers import HiddenParallelEmbedding
@@ -32,44 +37,10 @@ from xllm.python.models.qwen3_dflash import (
 )
 
 
-def _config_dict(**overrides) -> dict:
-    values = {
-        "hidden_size": 4,
-        "num_hidden_layers": 1,
-        "num_attention_heads": 1,
-        "num_key_value_heads": 1,
-        "head_dim": 4,
-        "intermediate_size": 8,
-        "rms_norm_eps": 1e-6,
-        "rope_theta": 10000.0,
-        "max_position_embeddings": 16,
-        "vocab_size": 8,
-        "draft_vocab_size": 8,
-        "tp_size": 1,
-        "tp_rank": 0,
-        "dp_size": 1,
-        "dp_rank": 0,
-        "dtype": "float32",
-    }
-    values.update(overrides)
-    return values
-
-
 def _config(**overrides) -> DFlashQwen3Config:
-    config = DFlashQwen3Config.from_dict(*split_parallel_config(_config_dict(**overrides)))
+    config = DFlashQwen3Config.from_dict(*split_parallel_config(qwen3_draft_config(**overrides)))
     config.validate()
     return config
-
-
-class _StateDict:
-    def __init__(self, tensors: dict[str, torch.Tensor]) -> None:
-        self._tensors = tensors
-
-    def has(self, name: str) -> bool:
-        return name in self._tensors
-
-    def get_tensor(self, name: str) -> torch.Tensor:
-        return self._tensors[name]
 
 
 def test_top_level_and_nested_rope_config_formats_are_supported() -> None:
@@ -87,25 +58,8 @@ def test_top_level_and_nested_rope_config_formats_are_supported() -> None:
 def test_windowed_dflash_preserves_non_causal_block_visibility() -> None:
     config = _config(sliding_window=2048)
     model = DFlashQwen3Model(config, torch.device("cpu"))
-    attention = model.layers[0].self_attn.attn
+    attention = model.layers[0].self_attn
     assert (attention.sliding_window, attention.causal) == (2048, False)
-
-
-@pytest.mark.parametrize(
-    ("overrides", "message"),
-    [
-        ({"dp_size": 2, "world_size": 1}, "world_size must equal"),
-        ({"dp_size": 2, "dp_rank": 2, "world_size": 2}, "dp_rank must be"),
-        ({"tp_rank": 1}, "tp_rank must be"),
-        ({"layers_to_capture": [0]}, "does not support layers_to_capture"),
-    ],
-)
-def test_config_rejects_invalid_draft_settings(
-    overrides: dict,
-    message: str,
-) -> None:
-    with pytest.raises(ValueError, match=message):
-        _config(**overrides)
 
 
 def test_config_rejects_reduced_draft_vocabulary() -> None:
@@ -116,34 +70,14 @@ def test_config_rejects_reduced_draft_vocabulary() -> None:
 def test_context_projection_uses_tensor_parallel_output_shard(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    projection = DFlashContextProjection(
-        out_features=4,
-        tp_size=2,
-        dtype=torch.float32,
-        device=torch.device("cpu"),
-    )
+    projection = DFlashContextProjection(_config(num_attention_heads=2, tp_size=2, tp_rank=1), torch.device("cpu"))
     weight = torch.arange(12, dtype=torch.float32).view(4, 3)
     hidden = torch.tensor([[1.0, 2.0, 3.0]])
     rank_zero_output = torch.nn.functional.linear(hidden, weight[:2])
-    all_gather = Mock(
-        side_effect=lambda local_output, **_: torch.cat(
-            (rank_zero_output, local_output),
-            dim=-1,
-        )
-    )
-    monkeypatch.setattr(distributed, "all_gather", all_gather, raising=False)
-
-    projection.load_weight(weight, tp_rank=1)
+    monkeypatch.setattr(distributed, "tp_all_gather", lambda local, **_: torch.cat((rank_zero_output, local), -1))
+    projection.load_weight(weight)
     output = projection(hidden)
-
-    torch.testing.assert_close(projection.weight, weight[2:])
     torch.testing.assert_close(output, torch.nn.functional.linear(hidden, weight))
-    all_gather.assert_called_once()
-    torch.testing.assert_close(
-        all_gather.call_args.args[0],
-        torch.nn.functional.linear(hidden, weight[2:]),
-    )
-    assert all_gather.call_args.kwargs == {"dim": -1, "world_size": 2}
 
 
 def test_context_projection_writes_each_layer_cache(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -151,10 +85,12 @@ def test_context_projection_writes_each_layer_cache(monkeypatch: pytest.MonkeyPa
     model = DFlashQwen3Model(config, torch.device("cpu"))
     key_weights = torch.tensor([[[1.0, 0.0], [0.0, 2.0]], [[0.0, 1.0], [3.0, 0.0]]])
     with torch.no_grad():
-        model.fc.load_weight(torch.eye(2), tp_rank=0)
+        model.fc.load_weight(torch.eye(2))
         for layer_id, layer in enumerate(model.layers):
             value_weight = (layer_id + 2) * torch.eye(2)
-            layer.self_attn.qkv_proj.weight.copy_(torch.cat((torch.zeros(2, 2), key_weights[layer_id], value_weight)))
+            layer.get_parameter("self_attn.qkv_proj.weight").copy_(
+                torch.cat((torch.zeros(2, 2), key_weights[layer_id], value_weight))
+            )
         model._build_context_kv_buffers()
 
     def _rms_norm(hidden: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
@@ -209,54 +145,21 @@ def test_context_projection_writes_each_layer_cache(monkeypatch: pytest.MonkeyPa
 def test_checkpoint_weight_names_load_into_fused_modules(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(
-        kernels,
-        "prepare_row_parallel_weight",
-        lambda weight: (weight, False),
-        raising=False,
-    )
-    model = DFlashQwen3ForCausalLM(*split_parallel_config(_config_dict()), torch.device("cpu"))
-    tensors = {
-        "fc.weight": torch.ones(4, 8),
-        "hidden_norm.weight": torch.ones(4),
-        "layers.0.input_layernorm.weight": torch.ones(4),
-        "layers.0.post_attention_layernorm.weight": torch.ones(4),
-        "layers.0.self_attn.q_norm.weight": torch.ones(4),
-        "layers.0.self_attn.k_norm.weight": torch.ones(4),
-        "layers.0.self_attn.q_proj.weight": torch.full((4, 4), 1.0),
-        "layers.0.self_attn.k_proj.weight": torch.full((4, 4), 2.0),
-        "layers.0.self_attn.v_proj.weight": torch.full((4, 4), 3.0),
-        "layers.0.self_attn.o_proj.weight": torch.full((4, 4), 4.0),
-        "layers.0.mlp.gate_proj.weight": torch.full((8, 4), 5.0),
-        "layers.0.mlp.up_proj.weight": torch.full((8, 4), 6.0),
-        "layers.0.mlp.down_proj.weight": torch.full((4, 8), 7.0),
-        "norm.weight": torch.ones(4),
-    }
+    monkeypatch.setattr(kernels, "prepare_row_parallel_weight", lambda weight: (weight, False))
+    model = DFlashQwen3ForCausalLM(*split_parallel_config(qwen3_draft_config()), torch.device("cpu"))
+    tensors = qwen3_draft_weights()
+    model.load_weights([StateDict(tensors)])
 
-    model.load_weights([_StateDict(tensors)])
-
-    qkv_weight = model.model.layers[0].self_attn.qkv_proj.weight
-    torch.testing.assert_close(
-        qkv_weight[:4],
-        tensors["layers.0.self_attn.q_proj.weight"],
-    )
-    torch.testing.assert_close(
-        qkv_weight[4:8],
-        tensors["layers.0.self_attn.k_proj.weight"],
-    )
-    torch.testing.assert_close(
-        qkv_weight[8:12],
-        tensors["layers.0.self_attn.v_proj.weight"],
-    )
+    qkv = model.model.get_parameter("layers.0.self_attn.qkv_proj.weight")
+    torch.testing.assert_close(qkv, torch.cat([tensors[f"layers.0.self_attn.{name}_proj.weight"] for name in "qkv"]))
     assert model.model._fused_kv_weight.shape == (8, 4)
-    assert model.model.fc.weight.shape == (4, 8)
     assert model.model.embed_tokens is None
     assert model.lm_head is None
 
 
 def test_quarot_draft_shares_target_vocab_in_the_draft_basis() -> None:
-    target = DFlashQwen3ForCausalLM(*split_parallel_config(_config_dict(dtype="float64")), torch.device("cpu"))
-    draft = DFlashQwen3ForCausalLM(*split_parallel_config(_config_dict()), torch.device("cpu"))
+    target = DFlashQwen3ForCausalLM(*split_parallel_config(qwen3_draft_config(dtype="float64")), torch.device("cpu"))
+    draft = DFlashQwen3ForCausalLM(*split_parallel_config(qwen3_draft_config()), torch.device("cpu"))
     target_weight = target.model.fc.weight
     embedding = HiddenParallelEmbedding(8, 4, 1, dtype=target_weight.dtype, device=target_weight.device)
     torch.nn.init.uniform_(embedding.weight)

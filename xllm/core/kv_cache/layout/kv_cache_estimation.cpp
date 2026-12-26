@@ -82,7 +82,8 @@ CacheLayoutOptions cache_layout_options(const ModelArgs& model_args,
     // prefill.
     if (options.instance_role == InstanceRole::PREFILL
             ? qwen_target && Platform::is_npu() && !Platform::is_ascend950()
-            : qwen_target || is_glm5_next_target_model_type(model_type)) {
+            : qwen_target || is_glm5_next_target_model_type(model_type) ||
+                  is_kimi_k3_family(model_type)) {
       layout.linear_ssm_checkpoint_stride = options.num_speculative_tokens + 1;
     }
   }

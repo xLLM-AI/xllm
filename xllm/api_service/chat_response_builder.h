@@ -21,6 +21,7 @@ limitations under the License.
 #include <optional>
 #include <string>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "api_service/openai_json.h"
@@ -197,35 +198,6 @@ bool process_tool_call_stream(proto::ChatResponse& response,
   return true;
 }
 
-inline bool get_enable_thinking_from_request(
-    const nlohmann::json& chat_template_kwargs,
-    const std::string& reasoning_parser_format) {
-  // Default to true if reasoning_parser is configured
-  // This matches chat template defaults for models like glm47 that enable
-  // thinking by default
-  bool default_value = !reasoning_parser_format.empty();
-
-  if (chat_template_kwargs.empty()) {
-    return default_value;
-  }
-
-  // Check for explicit enable_thinking or thinking setting
-  // qwen3 and glm45/glm47 use enable_thinking and deepseek-v3 uses thinking
-  if (chat_template_kwargs.contains("enable_thinking") ||
-      chat_template_kwargs.contains("thinking")) {
-    auto get_bool_val = [&](const char* key) {
-      auto it = chat_template_kwargs.find(key);
-      if (it != chat_template_kwargs.end() && it->is_boolean()) {
-        return it->get<bool>();
-      }
-      return false;
-    };
-    return get_bool_val("enable_thinking") || get_bool_val("thinking");
-  }
-
-  return default_value;
-}
-
 // Emit each constructed protobuf frame without retaining a connection or a
 // frame list.
 template <typename Emit>
@@ -268,7 +240,7 @@ bool build_chat_delta(proto::ChatResponse& response,
     if (!cur_text.empty()) {
       if (stream_parser && stream_parser->is_reasoning()) {
         auto parser = stream_parser->get_reasoning_parser(index);
-        auto result = parser->parse_stream_chunk(cur_text);
+        auto result = parser->parse_streaming_increment(cur_text);
         if (result.normal_text.has_value()) {
           cur_text = result.normal_text.value();
         } else {
@@ -400,6 +372,40 @@ bool build_chat_delta(proto::ChatResponse& response,
   return true;
 }
 
+inline bool set_chat_message(proto::ChatChoice& choice,
+                             const SequenceOutput& output,
+                             const std::vector<JsonTool>& tools,
+                             const std::string& tool_call_parser_format,
+                             const std::string& reasoning_parser_format,
+                             bool is_force_reasoning) {
+  auto* message = choice.mutable_message();
+  message->set_role(/*value=*/"assistant");
+  if (reasoning_parser_format.empty()) {
+    message->set_content(output.text);
+  } else {
+    auto detector = DetectorRegistry::get_instance().get_detector(
+        reasoning_parser_format,
+        /*stream_reasoning=*/false,
+        is_force_reasoning);
+    auto result = detector->detect_and_parse(output.text);
+    message->set_content(std::move(result.normal_text).value_or(""));
+    if (result.reasoning_text) {
+      message->set_reasoning_content(std::move(*result.reasoning_text));
+    }
+  }
+  const bool parse_tools =
+      !message->content().empty() &&
+      should_run_tool_call_parser(tools, tool_call_parser_format);
+  if (output.finish_reason &&
+      (!parse_tools || !output.finish_reason->empty())) {
+    choice.set_finish_reason(*output.finish_reason);
+  }
+  if (parse_tools) {
+    process_tool_calls(choice, tools, tool_call_parser_format);
+  }
+  return parse_tools;
+}
+
 inline void build_chat_result(proto::ChatResponse& response,
                               const std::string& request_id,
                               int64_t created_time,
@@ -422,52 +428,12 @@ inline void build_chat_result(proto::ChatResponse& response,
     api_service::set_proto_stop_reason(output.stop_reason,
                                        choice->mutable_stop_reason());
     set_logprobs(choice, output.logprobs);
-    auto* message = choice->mutable_message();
-    message->set_role("assistant");
-
-    // handle reasoning output
-    std::string cur_text = output.text;
-    if (!reasoning_parser_format.empty()) {
-      auto reasoning_parser = std::make_unique<ReasoningParser>(
-          reasoning_parser_format, false, is_force_reasoning);
-      auto result = reasoning_parser->parse_non_stream(cur_text);
-      if (result.normal_text.has_value()) {
-        cur_text = result.normal_text.value();
-      } else {
-        cur_text = "";
-      }
-      if (result.reasoning_text.has_value()) {
-        message->set_reasoning_content(result.reasoning_text.value());
-      }
-    }
-
-    // handle tool call output
-    if (!tools.empty() && !tool_call_parser_format.empty() &&
-        !cur_text.empty()) {
-      auto* arena = response.GetArena();
-      auto result =
-          api_service::process_tool_calls(cur_text,
-                                          tools,
-                                          tool_call_parser_format,
-                                          output.finish_reason.value_or(""),
-                                          arena);
-
-      message->mutable_content()->swap(result.text);
-
-      if (result.tool_calls) {
-        auto& source_tool_calls = *result.tool_calls;
-        message->mutable_tool_calls()->Swap(&source_tool_calls);
-      }
-
-      if (!result.finish_reason.empty()) {
-        choice->mutable_finish_reason()->swap(result.finish_reason);
-      }
-    } else {
-      message->set_content(cur_text);
-      if (output.finish_reason.has_value()) {
-        choice->set_finish_reason(output.finish_reason.value());
-      }
-    }
+    set_chat_message(*choice,
+                     output,
+                     tools,
+                     tool_call_parser_format,
+                     reasoning_parser_format,
+                     is_force_reasoning);
   }
 
   if (req_output.usage.has_value()) {

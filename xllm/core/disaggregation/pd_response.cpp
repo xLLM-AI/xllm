@@ -40,8 +40,6 @@ limitations under the License.
 namespace xllm {
 namespace {
 
-using api_service::get_enable_thinking_from_request;
-
 // Own only response construction/encoding state; service delivery stays in
 // XServiceClient.
 template <typename Request, typename Response, typename Build>
@@ -218,8 +216,7 @@ std::shared_ptr<ServiceOutputFormatter> make_chat_output_formatter(
   *response.mutable_chat_template_kwargs() = request.chat_template_kwargs();
   *response.mutable_stream_options() = request.stream_options();
   RequestParams params(response, /*x_rid=*/"", /*x_rtime=*/"");
-  const bool force_reasoning = get_enable_thinking_from_request(
-      params.chat_template_kwargs, reasoning_parser_format);
+  const bool force_reasoning = params.thinking_enabled(reasoning_parser_format);
   std::shared_ptr<StreamOutputParser> parser;
   if (stream &&
       (!tool_parser_format.empty() || !reasoning_parser_format.empty())) {

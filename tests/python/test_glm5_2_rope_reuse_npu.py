@@ -105,7 +105,7 @@ def test_indexer_query_and_cache_equal_raw_cache_reference(
     quantized: bool,
     rows: int,
 ) -> None:
-    glm, ds = runtime
+    glm, _ = runtime
     cfg = glm.Glm52Config(
         hidden_size=128,
         q_lora_rank=128,
@@ -121,7 +121,7 @@ def test_indexer_query_and_cache_equal_raw_cache_reference(
     positions = _positions(rows, 1)
     coefficients = rotary(positions.contiguous())
     reference_coefficients = _reference_coefficients(raw_cache, positions, coefficients)
-    cos_sin = ds._select_indexer_query_cos_sin(interleaved, *coefficients, None)
+    cos_sin = coefficients[2:] if interleaved else coefficients[:2]
     q = indexer.wq_b(hidden).view(rows, 4, 128)
     projected_k = indexer.wk(hidden)
     k = indexer.k_norm(projected_k)
@@ -165,7 +165,7 @@ def test_indexer_query_and_cache_equal_raw_cache_reference(
 def test_aclgraph_changed_positions_and_alternating_target_draft_buckets(
     runtime: tuple[Any, Any], rotary: torch.nn.Module, raw_cache: torch.Tensor, interleaved: bool
 ) -> None:
-    glm, ds = runtime
+    glm, _ = runtime
     # Separate graph allocations; target and each draft step own their coefficients.
     entries = []
     for rows, consumers in ((4, 3), (1, 1), (2, 3), (8, 1)):
@@ -199,7 +199,7 @@ def test_aclgraph_changed_positions_and_alternating_target_draft_buckets(
             consumers: int = consumers,
         ) -> tuple[torch.Tensor, ...]:
             coefficients = rotary(positions)
-            cos_sin = ds._select_indexer_query_cos_sin(interleaved, *coefficients, None)
+            cos_sin = coefficients[2:] if interleaved else coefficients[:2]
             value = query.clone()
             for _ in range(consumers):
                 attention_q = kernels.interleaved_rotary_embedding(value[..., :64], *coefficients[2:])

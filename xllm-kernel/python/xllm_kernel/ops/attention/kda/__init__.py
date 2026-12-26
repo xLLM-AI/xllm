@@ -70,7 +70,7 @@ def causal_conv1d(
     input: torch.Tensor,
     weight: torch.Tensor,
     conv_state: torch.Tensor,
-    query_start_loc: list[int],
+    q_cu_seq_lens: list[int],
     activation_mode: int,
     run_mode: int,
 ) -> torch.Tensor:
@@ -83,7 +83,7 @@ def causal_conv1d(
     decode history. The output has the input's shape and owns fresh storage.
     """
     return CAUSAL_CONV1D_OPERATION.get_prepared().function(
-        input, weight, conv_state, query_start_loc, activation_mode, run_mode
+        input, weight, conv_state, q_cu_seq_lens, activation_mode, run_mode
     )
 
 
@@ -92,7 +92,7 @@ def causal_conv1d_update_v2(
     weight: torch.Tensor,
     conv_state: torch.Tensor,
     state_indices: torch.Tensor | None = None,
-    query_start_loc: torch.Tensor | None = None,
+    q_cu_seq_lens: torch.Tensor | None = None,
     max_query_len: int = 1,
     num_accepted_tokens: torch.Tensor | None = None,
     bias: torch.Tensor | None = None,
@@ -133,7 +133,7 @@ def causal_conv1d_update_v2(
         weight,
         conv_state,
         state_indices,
-        query_start_loc,
+        q_cu_seq_lens,
         max_query_len,
         num_accepted_tokens,
         bias,
@@ -148,10 +148,10 @@ def chunk_kda_fwd(
     v: torch.Tensor,
     g: torch.Tensor,
     beta: torch.Tensor,
-    scale: float,
+    scale: float | None = None,
     *,
     initial_state: torch.Tensor,
-    cu_seqlens: list[int],
+    q_cu_seq_lens: list[int],
     a_log: torch.Tensor | None = None,
     dt_bias: torch.Tensor | None = None,
     use_gate_in_kernel: bool = False,
@@ -176,9 +176,9 @@ def chunk_kda_fwd(
         v,
         g,
         beta,
-        scale,
+        q.shape[-1] ** -0.5 if scale is None else scale,
         initial_state,
-        cu_seqlens,
+        q_cu_seq_lens,
         a_log,
         dt_bias,
         use_gate_in_kernel,
@@ -196,7 +196,7 @@ def recurrent_kda(
     beta: torch.Tensor,
     *,
     initial_state: torch.Tensor,
-    cu_seqlens: torch.Tensor,
+    q_cu_seq_lens: torch.Tensor,
     ssm_state_indices: torch.Tensor | None = None,
     num_accepted_tokens: torch.Tensor | None = None,
     a_log: torch.Tensor | None = None,
@@ -232,7 +232,7 @@ def recurrent_kda(
         g,
         beta,
         initial_state,
-        cu_seqlens,
+        q_cu_seq_lens,
         ssm_state_indices,
         num_accepted_tokens,
         a_log,

@@ -21,6 +21,7 @@ limitations under the License.
 #include "core/framework/chat_template/deepseek_v41_chat_template.h"
 #include "core/framework/chat_template/deepseek_v4_chat_template.h"
 #include "core/framework/chat_template/glm53_chat_template.h"
+#include "core/framework/chat_template/kimi_k3_chat_template.h"
 #include "core/framework/model/model_type.h"
 #include "core/framework/tokenizer/tokenizer_args.h"
 
@@ -40,6 +41,9 @@ bool is_glm53_template(std::string_view source) {
 std::unique_ptr<ChatTemplate> ChatTemplateFactory::create_native(
     const TokenizerArgs& tokenizer_args,
     const std::string& model_type) {
+  if (is_kimi_k3_family(model_type)) {
+    return std::make_unique<KimiK3ChatTemplate>(tokenizer_args);
+  }
   const bool flash = is_glm5_next_target_model_type(model_type);
   if (flash || (model_type == "glm_moe_dsa" &&
                 is_glm53_template(tokenizer_args.chat_template()))) {

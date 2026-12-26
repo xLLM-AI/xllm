@@ -18,24 +18,9 @@ limitations under the License.
 
 #include <glog/logging.h>
 
+#include "parser/detector_registry.h"
+
 namespace xllm {
-
-ReasoningParser::ReasoningParser(const std::string& model_type,
-                                 bool stream_reasoning,
-                                 bool force_reasoning) {
-  detector_ = DetectorRegistry::get_instance().get_detector(
-      model_type, stream_reasoning, force_reasoning);
-}
-
-ReasoningResult ReasoningParser::parse_non_stream(const std::string& text) {
-  return detector_->detect_and_parse(const_cast<std::string&>(text));
-}
-
-ReasoningResult ReasoningParser::parse_stream_chunk(
-    const std::string& chunk_text) {
-  return detector_->parse_streaming_increment(
-      const_cast<std::string&>(chunk_text));
-}
 
 std::string ReasoningParser::get_parser_auto(const std::string& parser,
                                              const std::string& model_type) {

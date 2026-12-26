@@ -28,7 +28,6 @@ from xllm.python.layers.qwen3_5.common import (
     PartialRotaryEmbedding,
     Qwen3_5AttentionConfig,
 )
-from xllm.python.model_loader import ParallelLoadContext, ScopedWeightLoader
 
 
 class NpuQwen3_5Attention(Qwen3_5Attention):
@@ -46,47 +45,16 @@ class NpuQwen3_5Attention(Qwen3_5Attention):
         rotary: PartialRotaryEmbedding,
     ) -> None:
         super().__init__(cfg, layer_id, dtype, device, rotary)
-        rotary_dim = int(self.head_dim * cfg.partial_rotary_factor)
-        is_npu = device.type in ("npu", "privateuseone")
-        self.use_fused_qkv = (
-            is_npu
-            and dtype == torch.bfloat16
-            and self.attn_output_gate
-            and len(cfg.rope_scaling_mrope_section) == 3
-            and rotary_dim == 64
-            and kernels.has_split_qkv_rmsnorm_mrope_specialization(
-                self.num_heads,
-                self.num_kv_heads,
-                self.head_dim,
+        gather_pattern = None
+        if self.attn_output_gate and dtype == torch.bfloat16 and device.type in ("npu", "privateuseone"):
+            gather_pattern = prepare_split_qkv_rmsnorm_mrope(
+                self.q_norm.weight, self.num_heads, self.num_kv_heads, rotary.mrope_section, rotary.mrope_interleaved
             )
-        )
-        self._weights_reordered = False
-        if self.use_fused_qkv:
-            prepare_split_qkv_rmsnorm_mrope(self.num_heads, self.num_kv_heads, self.head_dim)
-            gather_pattern = kernels.build_split_qkv_rmsnorm_mrope_gather_pattern(
-                rotary_dim,
-                cfg.rope_scaling_mrope_section,
-                cfg.rope_scaling_mrope_interleaved,
-                device,
-            )
-        else:
-            gather_pattern = None
-        self.register_buffer(
-            "_mrope_gather_pattern",
-            gather_pattern,
-            persistent=False,
-        )
-
-    def load_weights(
-        self,
-        state: ScopedWeightLoader,
-        context: ParallelLoadContext,
-    ) -> None:
-        self._weights_reordered = False
-        super().load_weights(state, context)
+        self.use_fused_qkv = gather_pattern is not None
+        self.register_buffer("_mrope_gather_pattern", gather_pattern, persistent=False)
 
     def _finish_loading(self) -> None:
-        if not self.use_fused_qkv or self._weights_reordered:
+        if not self.use_fused_qkv:
             return
 
         with torch.no_grad():
@@ -96,7 +64,6 @@ class NpuQwen3_5Attention(Qwen3_5Attention):
                     qg_rows.copy_(qg_rows.view(self.num_heads, 2, -1).transpose(0, 1).reshape_as(qg_rows))
             self.q_norm.weight.add_(1.0)
             self.k_norm.weight.add_(1.0)
-        self._weights_reordered = True
 
     def forward(
         self,
@@ -107,12 +74,8 @@ class NpuQwen3_5Attention(Qwen3_5Attention):
         flash_comm1 = get_flash_comm1_context()
         if flash_comm1 is not None:
             hidden = flash_comm1.gather(hidden)
-        if not self.use_fused_qkv:
-            return super().forward(positions, hidden)
         if self._mrope_gather_pattern is None:
-            raise RuntimeError("fused QKV mRoPE gather pattern is unavailable")
-
-        # Standalone layer callers do not have a model-level rotary input.
+            return super().forward(positions, hidden)
         if mrope_cos_sin is None:
             mrope_cos_sin = self.rotary.build_mrope_cos_sin(positions)
         qkvg = self.qkv_proj(hidden)
@@ -125,7 +88,6 @@ class NpuQwen3_5Attention(Qwen3_5Attention):
             self.cfg.rms_norm_eps,
             self.num_heads,
             self.num_kv_heads,
-            self.head_dim,
         )
         num_tokens = qkvg.shape[0]
         output = self.attn(

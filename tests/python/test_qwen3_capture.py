@@ -40,13 +40,8 @@ class _ResidualLayer(nn.Module):
         self,
         hidden: torch.Tensor,
         residual: torch.Tensor | None,
-        positions: torch.Tensor,
-        cos_sin_cache: torch.Tensor,
-        cos: torch.Tensor | None,
-        sin: torch.Tensor | None,
-        mrope_section: list[int] | None,
+        *_: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        del positions, cos_sin_cache, cos, sin, mrope_section
         residual = hidden if residual is None else hidden + residual
         return torch.full_like(hidden, self.delta), residual
 

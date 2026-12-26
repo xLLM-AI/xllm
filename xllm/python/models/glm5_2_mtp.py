@@ -74,12 +74,9 @@ class Glm52MtpModel(DeepseekV32MtpModel):
     def _cp_context(self) -> CpContext | None:
         return get_forward_context().cp_context
 
-    def _indexer_interleaved(self) -> bool:
-        return self.cfg.indexer_rope_interleave
-
     def _prepare_layer_inputs(
         self, hidden: torch.Tensor, positions: torch.Tensor, cp_context: CpContext | None
-    ) -> tuple[torch.Tensor, tuple[torch.Tensor, ...], tuple[torch.Tensor, torch.Tensor]]:
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, ...], tuple[torch.Tensor, torch.Tensor] | None]:
         if self.cfg.enable_attn_dp_weight_sharding:
             if cp_context is not None:
                 raise ValueError("attention DP sharding does not support CP")

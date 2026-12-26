@@ -37,7 +37,7 @@ from xllm.python.model_executor.forward_context import (
 )
 
 if TYPE_CHECKING:
-    from xllm.python.layers.attention import Attention
+    from xllm.python.layers.attention import AttentionLayer
 
 
 class _DcpMetadata(NamedTuple):
@@ -51,7 +51,7 @@ class _DcpMetadata(NamedTuple):
 class SfaDcpAttentionBackend(NpuPagedAttentionBackend):
     def __init__(
         self,
-        layer: Attention,
+        layer: AttentionLayer,
         device: torch.device,
         dtype: torch.dtype,
         dcp_group: ProcessGroup,
@@ -150,7 +150,7 @@ class SfaDcpAttentionBackend(NpuPagedAttentionBackend):
             raise RuntimeError("SFA DCP requires prepare()")
         return self._sfa_metadata
 
-    def mla_preprocess_context(self, layer: Attention) -> MlaPreprocessContext | None:
+    def mla_preprocess_context(self, layer: AttentionLayer) -> MlaPreprocessContext | None:
         context = super().mla_preprocess_context(layer)
         if context is None:
             return None
@@ -166,9 +166,8 @@ class SfaDcpAttentionBackend(NpuPagedAttentionBackend):
         q_pe: torch.Tensor | None,
         k_latent_3d: torch.Tensor | None,
         k_pe_3d: torch.Tensor | None,
-        layer: Attention,
+        layer: AttentionLayer,
         topk: torch.Tensor | None = None,
-        cache_is_preprocessed: bool = False,
     ) -> torch.Tensor:
         """Run sparse MLA, optionally reusing cache data prepared by the fused path."""
         if topk is None:
@@ -186,11 +185,9 @@ class SfaDcpAttentionBackend(NpuPagedAttentionBackend):
 
         cp_context = get_forward_context().cp_context
         cache = nope_cache, rope_cache
-        if cp_context is not None and (cache_is_preprocessed or block_ids is None):
+        if cp_context is not None and (k_latent_3d is None or block_ids is None):
             raise RuntimeError("CP prefill requires unfused MLA cache inputs and DCP KV gather metadata")
-        if not cache_is_preprocessed:
-            if k_latent_3d is None:
-                raise RuntimeError("SFA DCP requires K tensors unless MLA preprocessing wrote the cache")
+        if k_latent_3d is not None:
             if cp_context is not None:
                 # Restore global token order before each owner writes its slots.
                 k_latent_3d = cp_gather_kv(k_latent_3d, cp_context).contiguous()

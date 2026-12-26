@@ -41,6 +41,10 @@ class KPoolIndexContext:
 
 @dataclass(frozen=True, kw_only=True)
 class KPoolMlaIndexContext(MlaIndexContext):
+    slot_mapping: torch.Tensor
+    block_table: torch.Tensor
+    q_cu_seq_lens: torch.Tensor
+    kv_seq_lens: torch.Tensor
     max_history_tokens: int
     q_cu_seq_lens_host_values: list[int]
     kpool: KPoolIndexContext | None = None

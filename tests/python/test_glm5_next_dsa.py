@@ -77,7 +77,7 @@ def test_qkv_a_merged_forward_matches_separate_projections(
         mla_inputs.append((query, key, topk))
         return query + key
 
-    context = SimpleNamespace(attention_backend=SimpleNamespace(execute_mla=_execute_mla))
+    context = SimpleNamespace(cp_context=None, attention_backend=SimpleNamespace(execute_mla=_execute_mla))
     monkeypatch.setattr(glm5_next, "get_forward_context", lambda: context)
     attention.process_weights_after_loading()
     attention._qkv_a_weight = None
@@ -175,11 +175,11 @@ def test_qkv_a_loader_keeps_replicated_weights(tp_size: int, tp_rank: int) -> No
     layer.self_attn = attention
     model.model.layers = torch.nn.ModuleList([layer])
     loader = QLinearWeightLoader(model, [state_dict], tp_size, tp_rank)
-    model._load_dsa_attn(loader, prefix, 0)
+    model._load_dsa_attn(loader, 0)
     expected = torch.cat((source.q_a_proj.weight, source.kv_a_proj_with_mqa.weight))
     torch.testing.assert_close(attention._qkv_a_weight, expected, rtol=0, atol=0)
     tensors[prefix + "q_a_proj.weight"].add_(1)
-    model._load_dsa_attn(loader, prefix, 0)
+    model._load_dsa_attn(loader, 0)
     torch.testing.assert_close(attention._qkv_a_weight[: attention.q_lora_rank], tensors[prefix + "q_a_proj.weight"])
 
 

@@ -54,7 +54,7 @@ if TYPE_CHECKING:
 
     from xllm.python.attention.backend import AttentionMetadata
     from xllm.python.attention.dsa_metadata import DSACacheInfo
-    from xllm.python.layers.attention import Attention
+    from xllm.python.layers.attention import AttentionLayer
     from xllm.python.model_executor.v4_cp_context import DeepseekV4CpContext
 
 _PACKED_FIELDS = ("kv_seq_lens", "q_cu_seq_lens", "c4_cos", "c4_sin", "c128_cos", "c128_sin")
@@ -454,7 +454,7 @@ class DsaAttentionBackend(AttentionBackend):
         q: torch.Tensor,
         k: torch.Tensor,
         v: torch.Tensor,
-        layer: Attention,
+        layer: AttentionLayer,
         *,
         compressor: Callable[[LayerCache, DsaMetadata, torch.Tensor | None], torch.Tensor | None] | None = None,
         indexer: Callable[

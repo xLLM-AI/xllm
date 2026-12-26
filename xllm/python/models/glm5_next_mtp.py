@@ -232,8 +232,8 @@ class Glm5NextMtpForCausalLM(Glm5NextForCausalLM):
         p = "model.layers.0."
         L.copy_replicated(p + "input_layernorm.weight")
         L.copy_replicated(p + "post_attention_layernorm.weight")
-        self._load_dsa_attn(L, p + "self_attn.", 0)
-        self._load_mlp(L, p + "mlp.", 0)
+        self._load_dsa_attn(L, 0)
+        self._load_mlp(L, 0)
         L.copy_replicated("model.norm.weight")
         # lm_head: ColumnParallelLinear — shard the vocab dim.
         L.copy_shard("lm_head.weight", dim=0)

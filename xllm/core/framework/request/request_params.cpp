@@ -21,6 +21,7 @@ limitations under the License.
 
 #include "core/common/global_flags.h"
 #include "core/common/instance_name.h"
+#include "core/framework/chat_template/chat_template.h"
 #include "core/framework/config/model_config.h"
 #include "core/framework/request/request.h"
 #include "core/framework/tokenizer/tokenizer.h"
@@ -500,6 +501,9 @@ void init_from_chat_request(RequestParams& params,
     params.chat_template_kwargs =
         proto_struct_to_json(request.chat_template_kwargs());
   }
+  if (request.has_tool_choice()) {
+    params.chat_template_kwargs["tool_choice"] = request.tool_choice();
+  }
 }
 }  // namespace
 
@@ -624,6 +628,9 @@ RequestParams::RequestParams(const proto::AnthropicMessagesRequest& request,
   tools = handle_tools(request);
   if (request.has_chat_template_kwargs()) {
     chat_template_kwargs = proto_struct_to_json(request.chat_template_kwargs());
+  }
+  if (request.has_tool_choice()) {
+    chat_template_kwargs["tool_choice"] = tool_choice;
   }
   if (request.has_output_config() && request.output_config().has_effort()) {
     chat_template_kwargs["reasoning_effort"] = request.output_config().effort();
@@ -793,18 +800,8 @@ bool RequestParams::verify_params(OutputCallback callback) const {
 
 bool RequestParams::thinking_enabled(
     const std::optional<std::string>& reasoning_parser) const {
-  if (!chat_template_kwargs.contains("enable_thinking") &&
-      !chat_template_kwargs.contains("thinking")) {
-    return reasoning_parser && !reasoning_parser->empty();
-  }
-  bool enabled = false;
-  for (const char* key : {"enable_thinking", "thinking"}) {
-    const auto it = chat_template_kwargs.find(key);
-    if (it != chat_template_kwargs.end() && it->is_boolean()) {
-      enabled = enabled || it->get<bool>();
-    }
-  }
-  return enabled;
+  return xllm::thinking_enabled(chat_template_kwargs,
+                                reasoning_parser && !reasoning_parser->empty());
 }
 
 RequestSamplingParam RequestParams::to_sampling_param(size_t best_of) const {

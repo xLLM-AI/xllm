@@ -246,20 +246,30 @@ ModelArgsAdapter build_draft_model_args_adapter(std::string_view algorithm,
     if (is_block_diffusion) {
       args.layers_to_capture({});
       args.attention_args().causal(config.value_or<bool>(
-          /*key=*/"causal", /*default_value=*/false));
+          std::vector<std::string>{"dflash_config.causal", "causal"}, false));
     }
     if (is_mtp) {
       adapt_mtp_args(args, is_python_model, target_args);
     } else if (is_dspark) {
       adapt_dspark_args(args, config);
     } else if (is_dflash2) {
+      args.model_type(/*value=*/"DFlash2DraftModel");
       CHECK_GT(args.dflash2_conv_group_size(), 0);
       CHECK_EQ(args.hidden_size() % args.dflash2_conv_group_size(), 0);
       CHECK_GT(args.dflash2_conv_kernel_size(), 0);
       CHECK_GT(args.dflash2_selector_rank(), 0);
       CHECK_GT(args.dflash2_selector_top_k(), 0);
       CHECK_LE(args.dflash2_selector_top_k(), args.vocab_size());
-      args.model_type(/*value=*/"DFlash2DraftModel");
+      if (config.value_or<std::string>("dflash_config.attention_mode", "") ==
+          "mla") {
+        args.enable_mla(/*enable_mla=*/true);
+        args.kv_lora_rank(config.value_or<int32_t>("kv_lora_rank", 0));
+        args.q_lora_rank(config.value_or<int32_t>("q_lora_rank", 0));
+        args.qk_nope_head_dim(config.value_or<int32_t>("qk_nope_head_dim", 0));
+        args.qk_rope_head_dim(config.value_or<int32_t>("qk_rope_head_dim", 0));
+        args.v_head_dim(config.value_or<int32_t>("v_head_dim", 0));
+        args.sliding_window(config.value_or<int32_t>("sliding_window", 0));
+      }
     } else if (is_block_diffusion) {
       args.model_type(/*value=*/"DFlashDraftModel");
     }

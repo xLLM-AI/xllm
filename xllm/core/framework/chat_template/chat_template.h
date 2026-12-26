@@ -34,6 +34,19 @@ namespace xllm {
 void append_template_json(const nlohmann::ordered_json& value,
                           std::string& out);
 
+inline bool thinking_enabled(const auto& kwargs, bool default_enabled) {
+  for (const char* key : {"enable_thinking", "thinking"}) {
+    const auto it = kwargs.find(key);
+    if (it != kwargs.end()) {
+      if (it->is_boolean() && it->template get<bool>()) {
+        return true;
+      }
+      default_enabled = false;
+    }
+  }
+  return default_enabled;
+}
+
 enum class ChatTemplateGenerationMode : uint8_t {
   CHAT = 0,
   REASONING = 1,

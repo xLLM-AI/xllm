@@ -15,28 +15,39 @@ limitations under the License.
 
 #pragma once
 
+#include <cstddef>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
 #include "function_call/base_format_detector.h"
-#include "function_call/deepseekv3_detector.h"
-#include "function_call/function_call_parser.h"
-#include "function_call/glm45_detector.h"
-#include "function_call/kimik2_detector.h"
-#include "function_call/qwen25_detector.h"
-#include "function_call/qwen3_coder_detector.h"
-#include "function_call/tool_call.h"
 
 namespace xllm {
 namespace function_call {
 
-inline std::vector<ToolCallItem> parse(const std::string& text,
-                                       const std::vector<JsonTool>& tools,
-                                       const std::string& format = "qwen25") {
-  return utils::parse_function_calls(text, tools, format);
-}
+class KimiK3Detector final : public BaseFormatDetector {
+ public:
+  StreamingParseResult detect_and_parse(
+      const std::string& text,
+      const std::vector<JsonTool>& tools) override;
 
-inline bool has_calls(const std::string& text,
-                      const std::string& format = "qwen25") {
-  return utils::has_function_calls(text, format);
-}
+  bool has_tool_call(const std::string& text) override;
+
+  StreamingParseResult parse_streaming_increment(
+      const std::string& new_text,
+      const std::vector<JsonTool>& tools) override;
+
+ private:
+  enum class StreamState { RESPONSE_START, RESPONSE, TAIL, DONE };
+
+  static std::optional<std::vector<ToolCallItem>> parse_response_tail(
+      std::string_view text,
+      const std::vector<JsonTool>& tools);
+
+  StreamState stream_state_ = StreamState::RESPONSE_START;
+  size_t tail_search_offset_ = 0;
+};
 
 }  // namespace function_call
 }  // namespace xllm

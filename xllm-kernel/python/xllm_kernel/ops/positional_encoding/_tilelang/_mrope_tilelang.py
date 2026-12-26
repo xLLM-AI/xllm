@@ -63,24 +63,6 @@ KERNEL_PASS_CONFIGS = {
 }
 
 
-def _select_task_num(*, max_num_tokens: int, vec_core_num: int) -> int:
-    raw = min(max_num_tokens, vec_core_num)
-    aligned = ((raw + VEC_NUM - 1) // VEC_NUM) * VEC_NUM
-    return min(aligned, vec_core_num)
-
-
-def _validate_head_spec(head_size: int, rope_dim: int) -> None:
-    if (head_size, rope_dim) not in SUPPORTED_HEAD_SPECS:
-        raise ValueError(
-            "split_qkv_rmsnorm_mrope only supports "
-            f"{SUPPORTED_HEAD_SPECS}, got head_size={head_size}, rope_dim={rope_dim}"
-        )
-    if rope_dim % 2 != 0:
-        raise ValueError(f"rope_dim({rope_dim}) must be even")
-    if rope_dim > head_size:
-        raise ValueError(f"rope_dim({rope_dim}) must be <= head_size({head_size})")
-
-
 def build_split_qkv_rmsnorm_mrope_kernel(
     *,
     head_size: int,
@@ -91,7 +73,11 @@ def build_split_qkv_rmsnorm_mrope_kernel(
     max_num_tokens: int = COMPILE_MAX_TOKENS,
     dynamic_launch: bool = False,
 ) -> tvm.tir.PrimFunc:
-    _validate_head_spec(head_size=head_size, rope_dim=rope_dim)
+    if (head_size, rope_dim) not in SUPPORTED_HEAD_SPECS:
+        raise ValueError(
+            "split_qkv_rmsnorm_mrope only supports "
+            f"{SUPPORTED_HEAD_SPECS}, got head_size={head_size}, rope_dim={rope_dim}"
+        )
     if vec_core_num <= 0:
         raise ValueError(f"vec_core_num({vec_core_num}) must be > 0")
     if vec_core_num % VEC_NUM != 0:
@@ -104,13 +90,12 @@ def build_split_qkv_rmsnorm_mrope_kernel(
     half_rope_dim = rope_dim // 2
     q_size = num_q_heads * head_size
     kv_size = num_kv_heads * head_size
-    qkv_stride = q_size * 2 + kv_size * 2
     qkv_head_slots = num_q_heads * 2 + num_kv_heads * 2
 
     acc_dtype = "float32"
     input_dtype = "bfloat16"
-    task_num = _select_task_num(max_num_tokens=max_num_tokens, vec_core_num=vec_core_num)
-    m_num = task_num // VEC_NUM
+    m_num = min((max_num_tokens + VEC_NUM - 1) // VEC_NUM, vec_core_num // VEC_NUM)
+    task_num = m_num * VEC_NUM
     gather_pad_dim = ((3 * rope_dim + 127) // 128) * 128
     E = SyncEvent
 

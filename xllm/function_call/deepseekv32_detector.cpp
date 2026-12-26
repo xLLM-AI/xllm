@@ -40,47 +40,6 @@ DeepSeekV32Detector::DeepSeekV32Detector(
 DeepSeekV4Detector::DeepSeekV4Detector()
     : DeepSeekV32Detector("<｜DSML｜tool_calls>", "</｜DSML｜tool_calls>") {}
 
-std::pair<std::string, std::string> DeepSeekV32Detector::split_incomplete_utf8(
-    const std::string& str) const {
-  if (str.empty()) {
-    return {"", ""};
-  }
-
-  size_t len = str.length();
-  size_t start_pos = len;
-  for (size_t i = 1; i <= len && i <= 4; ++i) {
-    if ((static_cast<unsigned char>(str[len - i]) & 0xC0) != 0x80) {
-      start_pos = len - i;
-      break;
-    }
-  }
-
-  if (start_pos == len) {
-    return {str, ""};
-  }
-
-  const unsigned char start_byte = str[start_pos];
-  size_t needed = 0;
-  if ((start_byte & 0x80) == 0) {
-    needed = 1;
-  } else if ((start_byte & 0xE0) == 0xC0) {
-    needed = 2;
-  } else if ((start_byte & 0xF0) == 0xE0) {
-    needed = 3;
-  } else if ((start_byte & 0xF8) == 0xF0) {
-    needed = 4;
-  } else {
-    return {str, ""};
-  }
-
-  const size_t available = len - start_pos;
-  if (available == needed) {
-    return {str, ""};
-  }
-
-  return {str.substr(0, start_pos), str.substr(start_pos)};
-}
-
 namespace {
 
 std::string strip_trailing_markdown_fence(const std::string& text) {
@@ -752,13 +711,13 @@ StreamingParseResult DeepSeekV32Detector::detect_and_parse(
       }
       DsmlStream parser;
       auto events = parser.consume(body, /*flush=*/false);
-      const auto indices = get_tool_indices(tools);
+      const auto names = get_tool_names(tools);
       // A single feed yields one name and one complete JSON value per
       // closed invoke. An unfinished final invoke is not a tool call.
       calls.reserve(parser.completed_calls());
       for (int32_t i = 0; i < parser.completed_calls(); ++i) {
         auto& name = events[2 * i].name;
-        if (indices.contains(*name)) {
+        if (names.contains(*name)) {
           calls.emplace_back(/*index=*/-1,
                              std::move(name),
                              std::move(events[2 * i + 1].parameters));
@@ -801,11 +760,10 @@ StreamingParseResult DeepSeekV32Detector::parse_streaming_increment(
              static_cast<unsigned char>(new_text.back()) < 0x80) {
     buffer_ += new_text;
   } else {
-    std::string merged_text = utf8_buffer_ + new_text;
-    auto [complete_new_text, incomplete_tail] =
-        split_incomplete_utf8(merged_text);
-    utf8_buffer_ = incomplete_tail;
-    buffer_ += complete_new_text;
+    utf8_buffer_ += new_text;
+    const auto size = complete_utf8_size(utf8_buffer_);
+    buffer_.append(utf8_buffer_.data(), size);
+    utf8_buffer_.erase(/*pos=*/0, size);
   }
   if (stream_.in_invoke() ||
       find_dsml_tag(buffer_, kDsmlStart, "invoke") != std::string::npos) {

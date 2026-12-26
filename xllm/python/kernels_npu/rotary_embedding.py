@@ -21,9 +21,7 @@ import torch_npu
 from xllm_kernel.ops.positional_encoding import (
     apply_qk_rotary,
     apply_rotary_embedding,
-    build_split_qkv_rmsnorm_mrope_gather_pattern,
     fused_qk_norm_rope,
-    has_split_qkv_rmsnorm_mrope_specialization,
     mrope,
     split_qkv_rmsnorm_mrope,
     vision_rotary_mul,
@@ -90,10 +88,8 @@ def npu_inplace_partial_rotary_mul(
 __all__ = [
     "apply_qk_rotary",
     "apply_rotary_embedding",
-    "build_split_qkv_rmsnorm_mrope_gather_pattern",
     "fused_qk_norm_rope",
     "has_fused_qk_rotary",
-    "has_split_qkv_rmsnorm_mrope_specialization",
     "inplace_partial_rotary_mul",
     "interleaved_rotary_embedding",
     "mrope",

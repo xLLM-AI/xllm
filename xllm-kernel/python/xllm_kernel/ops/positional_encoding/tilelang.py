@@ -16,18 +16,20 @@ if TYPE_CHECKING:
 if current_platform.is_npu():
     from xllm_kernel.ops._tilelang import VECTOR_CORES
     from xllm_kernel.ops.positional_encoding import SPLIT_QKV_RMSNORM_MROPE_CONTRACT
-    from xllm_kernel.ops.positional_encoding._tilelang._mrope_geometry import COMPILE_MAX_TOKENS
+    from xllm_kernel.ops.positional_encoding._tilelang._mrope_geometry import COMPILE_MAX_TOKENS, SUPPORTED_HEAD_SPECS
     from xllm_kernel.ops.positional_encoding._tilelang._mrope_tilelang import (
         KERNEL_PASS_CONFIGS,
         build_split_qkv_rmsnorm_mrope_kernel,
     )
 
+    _HEAD_SIZE, _ROPE_DIM = SUPPORTED_HEAD_SPECS[0]
+
     @cache
-    def prepare_mrope(num_q_heads: int, num_kv_heads: int, head_size: int) -> "JITKernel":
+    def prepare_mrope(num_q_heads: int, num_kv_heads: int) -> "JITKernel":
         return tilelang.compile(
             build_split_qkv_rmsnorm_mrope_kernel(
-                head_size=head_size,
-                rope_dim=64,
+                head_size=_HEAD_SIZE,
+                rope_dim=_ROPE_DIM,
                 num_q_heads=num_q_heads,
                 num_kv_heads=num_kv_heads,
                 vec_core_num=VECTOR_CORES,
@@ -54,11 +56,14 @@ if current_platform.is_npu():
         eps: float,
         num_q_heads: int,
         num_kv_heads: int,
-        head_size: int,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         device = qkvg.device
-        if device.type != "npu" or any(
-            tensor.device != device or tensor.dtype != torch.bfloat16 for tensor in (qkvg, q_weight, k_weight, cos_sin)
+        if (
+            device.type != "npu"
+            or qkvg.dtype != torch.bfloat16
+            or any(
+                tensor.device != device or tensor.dtype != torch.bfloat16 for tensor in (q_weight, k_weight, cos_sin)
+            )
         ):
             raise ValueError("fused QKV mRoPE requires BF16 tensors on one NPU")
         if gather_pattern.device != device or gather_pattern.dtype != torch.uint32 or gather_pattern.shape != (256,):
@@ -68,15 +73,15 @@ if current_platform.is_npu():
         num_tokens, width = qkvg.shape
         if not 0 < num_tokens <= COMPILE_MAX_TOKENS or eps <= 0:
             raise ValueError("fused QKV mRoPE requires positive epsilon and a supported token count")
-        if width != 2 * (num_q_heads + num_kv_heads) * head_size:
+        if width != 2 * (num_q_heads + num_kv_heads) * _HEAD_SIZE:
             raise ValueError("fused QKV mRoPE input width does not match its head geometry")
-        if q_weight.shape != (head_size,) or k_weight.shape != (head_size,) or cos_sin.shape != (num_tokens, 192):
+        if q_weight.shape != (_HEAD_SIZE,) or k_weight.shape != (_HEAD_SIZE,) or cos_sin.shape != (num_tokens, 192):
             raise ValueError("fused QKV mRoPE expects per-head weights and three packed rotary tables")
 
         with torch.npu.device(device):
-            kernel = prepare_mrope(num_q_heads, num_kv_heads, head_size)
-            q = qkvg.new_empty((num_tokens, num_q_heads, head_size))
-            k = qkvg.new_empty((num_tokens, num_kv_heads, head_size))
+            kernel = prepare_mrope(num_q_heads, num_kv_heads)
+            q = qkvg.new_empty((num_tokens, num_q_heads, _HEAD_SIZE))
+            k = qkvg.new_empty((num_tokens, num_kv_heads, _HEAD_SIZE))
             v = torch.empty_like(k)
             gate = torch.empty_like(q)
             kernel(

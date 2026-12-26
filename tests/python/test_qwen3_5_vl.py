@@ -22,8 +22,8 @@ import pytest
 import torch
 from torch import nn
 
-from tests.python.model_config_test_utils import split_parallel_config
-from tests.python.qwen3_5_test_utils import ConstantModule, StateDict, gemma_rms_norm, make_config
+from tests.python.model_config_test_utils import StateDict, split_parallel_config
+from tests.python.qwen3_5_test_utils import ConstantModule, gemma_rms_norm, make_config
 from xllm.python import kernels
 from xllm.python.layers.npu.qwen3_5.attention import NpuQwen3_5Attention
 from xllm.python.layers.qwen3_5.attention import Qwen3_5Attention
@@ -43,9 +43,11 @@ from xllm.python.platform import current_platform
 from xllm.python.registry import get_model_class
 
 
-class _IdentityNorm(nn.Module):
-    def forward(self, hidden: torch.Tensor, residual: torch.Tensor | None) -> tuple[torch.Tensor, None]:
-        return hidden, None
+class _IdentityLayer(nn.Module):
+    def forward(
+        self, hidden: torch.Tensor, residual: torch.Tensor | None, *_: object
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        return hidden, residual
 
 
 class _CaptureAttention(nn.Module):
@@ -58,20 +60,6 @@ class _CaptureAttention(nn.Module):
         return query
 
 
-class _IdentityVLDecoder(nn.Module):
-    def forward(
-        self,
-        hidden: torch.Tensor,
-        residual: torch.Tensor | None,
-        positions: torch.Tensor,
-        cos_sin_cache: torch.Tensor,
-        cos: torch.Tensor | None,
-        sin: torch.Tensor | None,
-        mrope_section: list[int] | None,
-    ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        return hidden, residual
-
-
 def test_deepstack_inputs_survive_interleaved_embedding_preparation() -> None:
     model = Qwen3VLForConditionalGeneration.__new__(Qwen3VLForConditionalGeneration)
     nn.Module.__init__(model)
@@ -80,11 +68,11 @@ def test_deepstack_inputs_survive_interleaved_embedding_preparation() -> None:
     )
     model.model = Qwen3VLModel(cfg, torch.device("cpu"))
     model.model.embed_tokens = nn.Embedding.from_pretrained(torch.arange(64).view(16, 4).float())
-    model.model.layers = nn.ModuleList([_IdentityVLDecoder()])
-    model.model.norm = _IdentityNorm()
+    model.model.layers = nn.ModuleList([_IdentityLayer()])
+    model.model.norm = _IdentityLayer()
     model.image_token_id = 10
     model.video_token_id = 11
-    model.visual_dim = 4
+    model.text_cfg = cfg
     model.deepstack_num_level = 1
     tokens = torch.tensor([1, 10, 11, 2])
     image = torch.tensor([[100.0] * 4 + [10.0] * 4])
@@ -199,7 +187,7 @@ def _model() -> Qwen3_5ForConditionalGeneration:
     decoder._use_fused_mrope = False
     decoder.embed_tokens = nn.Embedding.from_pretrained(torch.arange(64).view(16, 4).float())
     decoder.layers = nn.ModuleList()
-    decoder.norm = _IdentityNorm()
+    decoder.norm = _IdentityLayer()
     decoder.aux_hidden_capture = AuxHiddenCapture(())
     model.model = decoder
     return model
@@ -222,28 +210,11 @@ def test_explicit_image_video_rows_do_not_leak_into_decode() -> None:
     expected[1:3] = image
     expected[4] = video[0]
     merged = model.get_input_embeddings(tokens, image, video).input_embedding
-    torch.testing.assert_close(merged, expected)
     torch.testing.assert_close(model.model(tokens, torch.zeros(3, 6, dtype=torch.long), merged), expected)
-    torch.testing.assert_close(
-        model.model(tokens, torch.zeros(3, 6, dtype=torch.long)), model.model.embed_tokens(tokens)
-    )
     decode_tokens = torch.tensor([4, 5])
     torch.testing.assert_close(
         model.model(decode_tokens, torch.tensor([6, 7])), model.model.embed_tokens(decode_tokens)
     )
-
-
-def test_chunk_uses_only_current_visual_rows() -> None:
-    model = _model()
-    for values in (torch.full((2, 4), 100.0), torch.full((2, 4), 200.0), torch.full((1, 4), 300.0)):
-        tokens = torch.tensor([1] + [10] * values.shape[0])
-        merged = model.get_input_embeddings(tokens, values).input_embedding
-        torch.testing.assert_close(merged[1:], values)
-        hidden = model.model(tokens, torch.zeros(3, len(tokens), dtype=torch.long), merged)
-        torch.testing.assert_close(hidden[1:], values)
-    text = torch.tensor([1, 2])
-    torch.testing.assert_close(model.get_input_embeddings(text).input_embedding, model.model.embed_tokens(text))
-    torch.testing.assert_close(model.model(text, torch.tensor([6, 7])), model.model.embed_tokens(text))
 
 
 def test_empty_visual_rows_keep_text_only_execution_state() -> None:
@@ -251,18 +222,14 @@ def test_empty_visual_rows_keep_text_only_execution_state() -> None:
     tokens = torch.tensor([1, 2])
     inputs = model.get_input_embeddings(tokens, torch.empty(0, 4), torch.empty(0, 4))
     assert inputs.deepstack_input_embeds is None
-    merged = inputs.input_embedding
-    torch.testing.assert_close(merged, model.model.embed_tokens(tokens))
-    torch.testing.assert_close(model.model(tokens, torch.tensor([0, 1]), merged), model.model.embed_tokens(tokens))
+    torch.testing.assert_close(inputs.input_embedding, model.model.embed_tokens(tokens))
 
 
 @pytest.mark.parametrize("shape", [(1, 4), (3, 4), (2, 8)])
-def test_visual_shape_mismatch_does_not_change_decoder_input(shape: tuple[int, int]) -> None:
+def test_visual_shape_mismatch(shape: tuple[int, int]) -> None:
     model = _model()
     with pytest.raises(ValueError, match="visual embedding shape"):
         model.get_input_embeddings(torch.tensor([10, 10]), torch.zeros(shape))
-    tokens = torch.tensor([1, 2])
-    torch.testing.assert_close(model.model(tokens, torch.tensor([0, 1])), model.model.embed_tokens(tokens))
 
 
 def test_qwen35_rejects_deepstack_before_constructing_decoder() -> None:

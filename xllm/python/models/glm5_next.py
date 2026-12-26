@@ -52,7 +52,7 @@ from xllm.python.attention.mla_index_context import (
     KPoolMlaIndexContext,
     is_compact_kpool_tail,
 )
-from xllm.python.layers.attention import Attention
+from xllm.python.layers.attention import AttentionLayer, KdaAttention
 from xllm.python.layers.embedding import HiddenParallelEmbedding
 from xllm.python.layers.kda import KdaForgetGate
 from xllm.python.layers.layernorm import RMSNorm
@@ -67,7 +67,6 @@ from xllm.python.layers.moe_parallel import (
 from xllm.python.layers.qlinear import QLinear
 from xllm.python.model_executor.cp_utils import (
     cp_merge_rows,
-    cp_shard_positions,
     cp_shard_rows,
     cp_zero_fill_local_rows,
 )
@@ -78,7 +77,7 @@ from xllm.python.model_executor.forward_context import (
     in_acl_graph,
     record_layer_event,
 )
-from xllm.python.model_loader import QLinearWeightLoader, StateDictLike
+from xllm.python.model_loader import QLinearWeightLoader, StateDictLike, W8A8WeightLoader, mla_head_split
 from xllm.python.models.aux_hidden_capture import AuxHiddenCapture
 from xllm.python.models.base import PyModelBase, pick_config_value
 from xllm.python.models.glm5_next_kpool import (
@@ -409,15 +408,6 @@ class Glm5NextConfig:
 # ---------------------------------------------------------------------------
 _KDA_FG_BMM_MAX_TOKENS = 32
 
-_KDA_IN_PROJ = (
-    ("q_proj", "qkv_dim", 0),
-    ("k_proj", "qkv_dim", 0),
-    ("v_proj", "qkv_dim", 0),
-    ("b_proj", "num_heads_local", 0),
-    ("forget_gate.f_a_proj", "head_dim", None),
-    ("g_a_proj", "head_dim", None),
-)
-
 
 def _stable_pack(dst: torch.Tensor | None, packed: torch.Tensor) -> torch.Tensor:
     """Keep a packed weight buffer at a stable storage address across reloads.
@@ -433,76 +423,26 @@ def _stable_pack(dst: torch.Tensor | None, packed: torch.Tensor) -> torch.Tensor
     return dst
 
 
-class Glm5NextKdaAttention(Attention):
-    """KDA linear-attention layer (conv1d + delta-rule + gated norm + o_proj).
-
-    Subclasses xllm ``Attention`` (reports num_heads/head_dim/scale for the
-    executor's bookkeeping) but overrides forward to dispatch the conv1d +
-    delta-rule through the attention backend
-    (``NpuPagedAttentionBackend.execute_linear``), which owns the per-layer
-    conv/ssm state slots (conv_cache: ``[num_slots, conv_state_len, conv_dim]``,
-    ssm_cache: ``[num_slots, nh, k_hd, v_hd]`` fp32) and the per-sequence
-    slot/cold-start view (``linear_state_indices`` / ``has_initial_state``).
-
-    KDA math is dispatched through ``NpuPagedAttentionBackend`` to fused
-    ``xllm_kernel`` operators.
-    """
-
+class Glm5NextKdaAttention(KdaAttention):
     def __init__(self, cfg: Glm5NextConfig, layer_id: int, device: torch.device) -> None:
-        dtype = cfg.dtype
-        super().__init__(
-            num_heads=cfg.kda_num_heads,
-            num_kv_heads=cfg.kda_num_heads,
-            head_dim=cfg.kda_head_dim,
-            sliding_window=0,
-            layer_id=layer_id,
-        )
+        if cfg.kda_num_heads <= 0 or cfg.kda_num_heads % cfg.tp_size:
+            raise ValueError("KDA heads must be positive and divisible by TP size")
+        if cfg.hidden_act not in ("identity", "silu"):
+            raise ValueError(f"Unsupported KDA convolution activation: {cfg.hidden_act}")
+        super().__init__(cfg.kda_num_heads // cfg.tp_size, cfg.kda_head_dim, layer_id)
         self.cfg = cfg
-        self.hidden_size = cfg.hidden_size
-        # Head-sharded TP (mirrors DSA). super().__init__ reports the FULL
-        # kda_num_heads (the executor's C++ cache shape divides it by tp via
-        # linear_num_key_heads/world_size — see kv_cache_shape.cpp), so the
-        # framework conv/ssm slots are already this rank's head-subset
-        # ([slots, conv_dim/tp, len] / [slots, nh/tp, k_hd, v_hd]). The model
-        # therefore computes ONLY its local heads so mixed_qkv ([B, conv_dim/tp,
-        # S]) matches the framework conv_state ([B, conv_dim/tp, len]) — without
-        # this the cat at the conv window mismatches ([conv_dim/tp] vs
-        # [conv_dim]) at tp>1. At tp==1 num_heads_local==num_heads (no-op), so
-        # the standalone align path is unchanged.
-        self.tp = cfg.tp_size
-        self.num_heads_local = cfg.kda_num_heads // cfg.tp_size
-        self.qkv_dim = self.head_dim * self.num_heads_local  # local per-rank
-        self.conv_kernel_size = cfg.short_conv_kernel_size
-        self.conv_dim = self.qkv_dim * 3  # local conv_dim = 3 * qkv_dim_local
         self.activation = cfg.hidden_act
-        if self.activation not in ("identity", "silu"):
-            raise ValueError(f"Unsupported KDA convolution activation: {self.activation}")
-        self.eps = cfg.rms_norm_eps
-
-        projection_sizes = tuple(getattr(self, size_attr) for _, size_attr, _ in _KDA_IN_PROJ)
-        # Follow checkpoint row order; equal-sized f_a/g_a blocks must not be exchanged.
-        self.input_projection_sizes = (sum(projection_sizes[:3]), projection_sizes[3], sum(projection_sizes[4:]))
-        self.in_proj_qkvbfg_a = nn.Linear(self.hidden_size, sum(self.input_projection_sizes), bias=False)
-        # conv1d: depthwise over the LOCAL conv_dim (groups=conv_dim_local); the
-        # loader shards each of q/k/v_conv1d by head then cats so the channel
-        # order [q_loc|k_loc|v_loc] matches mixed_qkv. fp32 in transformers.
-        self.conv_weight = nn.Parameter(torch.empty(self.conv_dim, 1, self.conv_kernel_size, dtype=torch.float32))
-        self.register_buffer("conv_weight_t", None, persistent=False)
-        self.forget_gate = KdaForgetGate(cfg.kda_head_dim, self.num_heads_local, cfg.linear_lower_bound)
+        self.input_projection_sizes = (3 * self.qkv_dim, self.num_heads, 2 * self.head_dim)
+        self.in_proj_qkvbfg_a = nn.Linear(cfg.hidden_size, sum(self.input_projection_sizes), bias=False)
+        self.conv_weight = nn.Parameter(
+            torch.empty(3 * self.qkv_dim, 1, cfg.short_conv_kernel_size, dtype=torch.float32)
+        )
+        self.forget_gate = KdaForgetGate(self.head_dim, self.num_heads, cfg.linear_lower_bound)
         self.g_b_proj = nn.Linear(self.head_dim, self.qkv_dim, bias=False)
         self.register_buffer("_fg_b_weight", None, persistent=False)
-        self.o_norm = _RMSNormGated(self.head_dim, self.eps, dtype, device)
-        # o_proj: row-parallel + all_reduce. With KDA now head-sharded, each
-        # rank's attention output is its head-subset's partial sum over
-        # qkv_dim_local; o_proj ([hidden, qkv_dim_local]) produces a partial
-        # hidden that must be all-reduced across ranks (mirrors DSA o_proj).
+        self.o_norm = _RMSNormGated(self.head_dim, cfg.rms_norm_eps, cfg.dtype, device)
         self.o_proj = QLinear(
-            self.qkv_dim,
-            self.hidden_size,
-            device=device,
-            dtype=dtype,
-            kind="static",
-            row_parallel=True,
+            self.qkv_dim, cfg.hidden_size, device=device, dtype=cfg.dtype, kind="static", row_parallel=True
         )
 
     def process_weights_after_loading(self) -> None:
@@ -515,7 +455,7 @@ class Glm5NextKdaAttention(Attention):
 
     def _project_fg(self, latents: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Batch the two distinct F/G inputs as in SGLang's batched linear."""
-        hidden_shape = (*latents.shape[:2], self.num_heads_local, self.head_dim)
+        hidden_shape = (*latents.shape[:2], self.num_heads, self.head_dim)
         # Keep batched projection to small matrices; larger batches retain the
         # separate GEMMs to avoid prefill and captured-graph regressions.
         if self._fg_b_weight is None or hidden_shape[0] * hidden_shape[1] > _KDA_FG_BMM_MAX_TOKENS:
@@ -527,73 +467,39 @@ class Glm5NextKdaAttention(Attention):
     def forward(
         self,
         hidden_states: torch.Tensor,
-        position_ids: torch.Tensor,
-        attention_mask: Optional[torch.Tensor] = None,
-        prev_topk_indices: Optional[torch.Tensor] = None,
         *,
         output_layout: TokenParallelLayout | None = None,
     ) -> torch.Tensor:
+        ctx = get_forward_context()
         batch_size, seq_len = hidden_states.shape[:2]
         projected = self.in_proj_qkvbfg_a(hidden_states)
         mixed_qkv, beta_raw, fg_latents = projected.split(self.input_projection_sizes, dim=-1)
-        mixed_qkv = mixed_qkv.transpose(1, 2)
 
         g_raw, gate = self._project_fg(fg_latents)
         beta = torch.sigmoid(beta_raw.float())
 
-        # KDA conv1d + delta-rule + conv/ssm state is owned by the backend
-        # (NpuPagedAttentionBackend.execute_linear). No self-contained fallback
-        # — KDA must run inside the engine with a bound backend.
-        ctx = get_forward_context_or_none()
-        backend = ctx.attention_backend if ctx is not None else None
-        if backend is None:
-            raise RuntimeError(
-                "Glm5NextKdaAttention requires an attention backend with execute_linear; run inside the engine."
-            )
-        cp_context = getattr(ctx, "cp_context", None)
+        cp_context = ctx.cp_context
         if cp_context is not None:
-            mixed_qkv = cp_merge_rows(mixed_qkv.transpose(1, 2).reshape(-1, self.conv_dim), cp_context)
-            mixed_qkv = mixed_qkv.unsqueeze(0).transpose(1, 2).contiguous()
-            g_raw = cp_merge_rows(
-                g_raw.reshape(-1, self.num_heads_local, self.head_dim),
-                cp_context,
-            ).unsqueeze(0)
-            beta = cp_merge_rows(beta.reshape(-1, self.num_heads_local), cp_context).unsqueeze(0)
-
-        core_attn_out = backend.execute_linear(
-            mixed_qkv,
-            beta,
-            self.layer_id,
-            self.conv_weight_t,
-            self.forget_gate,
-            self.activation,
-            raw_gate_proj=g_raw,
-        )
+            mixed_qkv = cp_merge_rows(mixed_qkv.flatten(0, 1), cp_context).T.unsqueeze(0).contiguous()
+            g_raw = cp_merge_rows(g_raw.flatten(0, 1), cp_context).unsqueeze(0)
+            beta = cp_merge_rows(beta.flatten(0, 1), cp_context).unsqueeze(0)
+        else:
+            mixed_qkv = mixed_qkv.transpose(1, 2)
+        core_attn_out = ctx.attention_backend.execute_linear(mixed_qkv, beta, g_raw, self)
 
         if cp_context is not None:
-            core_attn_out = cp_shard_rows(
-                core_attn_out.reshape(-1, self.num_heads_local, self.head_dim),
-                cp_context,
-            ).unsqueeze(0)
+            core_attn_out = cp_shard_rows(core_attn_out.flatten(0, 1), cp_context).unsqueeze(0)
         output = self.o_norm(core_attn_out, gate).reshape(batch_size, seq_len, -1)
-        # KDA is head-sharded: each rank's o_proj (row-parallel, input
-        # qkv_dim_local) yields a partial hidden summed over its head-subset;
-        # all-reduce across ranks to assemble the full hidden (mirrors DSA
-        # o_proj). At tp==1 this is a no-op.
         o = self.o_proj(output)
         if output_layout is not None:
             if cp_context is not None:
                 o = cp_zero_fill_local_rows(o, cp_context, leading_seq_dim=True)
             return output_layout.reduce_scatter(o.reshape(-1, self.cfg.hidden_size)).unsqueeze(0)
-        if self.tp > 1:
+        if self.cfg.tp_size > 1:
             distributed.all_reduce_(o)
         if cp_context is not None:
             o = cp_zero_fill_local_rows(o, cp_context, leading_seq_dim=True)
         return o
-
-
-_CP_MERGED_POSITIONS_KEY = (__name__, "cp_merged_positions")
-_CP_ATTENTION_MASK_KEY = (__name__, "cp_attention_mask")
 
 
 # ---------------------------------------------------------------------------
@@ -869,7 +775,7 @@ class Glm5NextIndexer(nn.Module):
 # ---------------------------------------------------------------------------
 # MLA (absorbed, NoPE) + DSA sparse attention via the SFA op
 # ---------------------------------------------------------------------------
-class Glm5NextMlaAttention(Attention):
+class Glm5NextMlaAttention(AttentionLayer):
     """Absorbed MLA (NoPE, qk_rope=0) + DSA sparse attention via SFA op.
 
     Mirrors ``DeepseekV3MlaAttention``'s forward: q_latent = bmm(q_nope,
@@ -880,27 +786,15 @@ class Glm5NextMlaAttention(Attention):
     fallback. NoPE uses rope_dim=0 and q_pe/k_pe=None.
     """
 
-    # Marker so the Python executor can identify GLM-Next DSA layers without
-    # importing this module (the import would pull KDA kernel transitive deps
-    # and fail on builds without them).
-    is_glm_next_mla: bool = True
-    supports_cp_nope_prefill: bool = True
     uses_kpool = True
+    supports_cp_nope_prefill = True
 
     def __init__(self, cfg: Glm5NextConfig, layer_id: int, device: torch.device) -> None:
+        super().__init__(cfg.n_heads, cfg.n_kv_heads, cfg.qk_nope_head_dim + cfg.qk_rope_head_dim, 0, layer_id)
         dtype = cfg.dtype
-        super().__init__(
-            num_heads=cfg.n_heads,
-            num_kv_heads=cfg.n_kv_heads,
-            head_dim=cfg.qk_nope_head_dim + cfg.qk_rope_head_dim,
-            sliding_window=0,
-            layer_id=layer_id,
-        )
         self.cfg = cfg
         self.hidden_size = cfg.hidden_size
-        tp = self.cfg.tp_size
-        assert self.cfg.n_heads % tp == 0, f"n_heads {self.cfg.n_heads} not divisible by tp_size {tp}"
-        self.num_heads_local = self.cfg.n_heads // tp
+        self.num_heads_local, _ = mla_head_split(cfg.n_heads, cfg.tp_size)
         self.q_lora_rank = cfg.q_lora_rank
         self.kv_lora_rank = cfg.kv_lora_rank
         self.qk_nope_head_dim = cfg.qk_nope_head_dim
@@ -936,7 +830,7 @@ class Glm5NextMlaAttention(Attention):
         self.kv_b_proj = ColumnParallelLinear(
             self.kv_lora_rank,
             self.num_heads_local * (self.qk_nope_head_dim + self.v_head_dim),
-            tp,
+            cfg.tp_size,
             dtype=dtype,
             device=device,
         )
@@ -950,11 +844,6 @@ class Glm5NextMlaAttention(Attention):
             row_parallel=True,
             bias=cfg.attention_bias,
         )
-        # Absorbed-MLA: kv_b_proj weight = [num_heads*(qk_nope+v_hd), kv_lora].
-        # Split into W_UK [H, qk_nope, kv_lora] and W_UV [H, kv_lora, v_hd]
-        # (W_UV stored transposed, matching deepseek_v32 / glm5_2: bmm with the
-        # [H, T, kv_lora] attn_out yields [H, T, v_hd]). Dead until Task 7
-        # routes DSA through backend.execute_mla.
         self.register_buffer(
             "W_UK",
             torch.zeros(
@@ -1024,63 +913,26 @@ class Glm5NextMlaAttention(Attention):
         prev_topk_indices: Optional[torch.Tensor] = None,
         *,
         output_layout: TokenParallelLayout | None = None,
-    ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
-        """Absorbed MLA forward (mirrors DeepseekV3MlaAttention.forward).
-
-        NoPE (qk_rope_head_dim=0): q_pe/k_pe are None and rope is skipped. The
-        kPool indexer updates the selected cache layout, runs ``select_topk``,
-        and adapts the result to the SFA op's ``sparse_indices`` contract.
-        """
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         forward_context = get_forward_context()
-        cp_context = getattr(forward_context, "cp_context", None)
+        cp_context = forward_context.cp_context
+        if self.indexer is None and prev_topk_indices is None:
+            raise ValueError("Shared DSA layers require top-k indices from a previous full indexer layer.")
         if cp_context is not None:
-            hidden_states = cp_merge_rows(
-                hidden_states.reshape(-1, self.hidden_size),
-                cp_context,
-            ).unsqueeze(0)
-            # Merged positions and the all-ones mask are identical for every
-            # MLA layer of one forward; cache them to avoid a per-layer
-            # all-gather over the CP group.
-            merged_positions = cast(
-                "torch.Tensor | None", forward_context.layer_shared_cache.get(_CP_MERGED_POSITIONS_KEY)
-            )
-            if merged_positions is None:
-                merged_positions = cp_merge_rows(
-                    position_ids.reshape(-1, 1),
-                    cp_context,
-                ).reshape(1, -1)
-                forward_context.layer_shared_cache[_CP_MERGED_POSITIONS_KEY] = merged_positions
-            position_ids = merged_positions
-            attention_mask = forward_context.layer_shared_cache.get(_CP_ATTENTION_MASK_KEY)
-            if attention_mask is None:
-                attention_mask = torch.ones(
-                    1,
-                    position_ids.shape[1],
-                    dtype=torch.bool,
-                    device=hidden_states.device,
-                )
-                forward_context.layer_shared_cache[_CP_ATTENTION_MASK_KEY] = attention_mask
-            # Only shared-indexer layers consume top-k rows produced on the
-            # preceding CP-sharded layer; full indexers compute their own rows.
-            if self.indexer is None and prev_topk_indices is not None:
-                prev_topk_indices = cp_merge_rows(
-                    prev_topk_indices.reshape(prev_topk_indices.shape[0], -1),
-                    cp_context,
-                )
+            hidden_states = cp_merge_rows(hidden_states.reshape(-1, self.hidden_size), cp_context).unsqueeze(0)
 
         num_tokens = hidden_states.shape[0] * hidden_states.shape[1]
         hidden = hidden_states.view(num_tokens, -1)
         q_a, kv = self._project_qkv_a(hidden)
         q_c = self.q_a_layernorm(q_a)
         backend = forward_context.attention_backend
-        topk = None
         if self.indexer is not None:
             ctx = cast("KPoolMlaIndexContext", backend.mla_index_context(self))
             topk = self.indexer.select_qli(hidden_states, q_c, position_ids, attention_mask, ctx)
         else:
-            if prev_topk_indices is None:
-                raise ValueError("Shared DSA layers require top-k indices from a previous full indexer layer.")
-            topk = prev_topk_indices.reshape(num_tokens, 1, -1).to(torch.int32)
+            topk = cast("torch.Tensor", prev_topk_indices)
+            if cp_context is not None:
+                topk = cp_merge_rows(topk.flatten(1), cp_context).unsqueeze(1)
 
         q = self.q_b_proj(q_c).view(num_tokens, self.num_heads_local, self.head_dim)
         q_nope = q.narrow(-1, 0, self.qk_nope_head_dim)
@@ -1159,33 +1011,16 @@ class Glm5NextMLP(nn.Module):
         return out
 
 
-def _local_expert_range(cfg: Glm5NextConfig) -> tuple[int, int, int]:
-    """Return (num_local, start, end) for this EP rank's routed experts."""
-    num_local = cfg.n_routed_experts // cfg.ep_size
-    start = cfg.ep_rank * num_local
-    return num_local, start, start + num_local
-
-
 class Glm5NextExperts(nn.Module):
-    """Local EP experts with MoE-TP-sharded SwiGLU intermediates.
-
-    Global routing IDs select the rank-local expert range. The parent MoE
-    combines the partial down-projection outputs across the expert axes.
-    """
-
     def __init__(self, cfg: Glm5NextConfig, dtype: torch.dtype, device: torch.device) -> None:
         super().__init__()
-        self.num_experts = cfg.n_routed_experts
-        self.num_local_experts, self.local_expert_start, self.local_expert_end = _local_expert_range(cfg)
         self.swiglu_limit = cfg.swiglu_limit
-        # Local shard of the expert intermediate (inter // tp).
-        self.intermediate_dim = cfg.moe_intermediate_size // cfg.moe_tp_size
-        self.hidden_dim = cfg.hidden_size
+        intermediate = cfg.moe_intermediate_size // cfg.tp_size
         self.gate_up_proj = nn.Parameter(
-            torch.empty(self.num_local_experts, 2 * self.intermediate_dim, self.hidden_dim, dtype=dtype, device=device)
+            torch.empty(cfg.n_routed_experts, 2 * intermediate, cfg.hidden_size, dtype=dtype, device=device)
         )
         self.down_proj = nn.Parameter(
-            torch.empty(self.num_local_experts, self.hidden_dim, self.intermediate_dim, dtype=dtype, device=device)
+            torch.empty(cfg.n_routed_experts, cfg.hidden_size, intermediate, dtype=dtype, device=device)
         )
 
     def forward(
@@ -1217,9 +1052,7 @@ class Glm5NextExperts(nn.Module):
         hidden = hidden_states.shape[-1]
         final_f32 = torch.zeros(n_tokens, topk, hidden, dtype=torch.float32, device=hidden_states.device)
         with torch.no_grad():
-            mask = F.one_hot(top_k_index, num_classes=self.num_experts).permute(2, 1, 0)
-            if self.num_local_experts != self.num_experts:
-                mask = mask[self.local_expert_start : self.local_expert_end]
+            mask = F.one_hot(top_k_index, num_classes=self.gate_up_proj.size(0)).permute(2, 1, 0)
             hit = torch.greater(mask.sum(dim=(-1, -2)), 0).nonzero()
         for expert_idx in hit:
             expert_idx = expert_idx[0]
@@ -1250,13 +1083,8 @@ class Glm5NextExperts(nn.Module):
         n_tokens, topk = top_k_index.shape
         hidden = hidden_states.shape[-1]
 
-        flat_indices = top_k_index.flatten()  # [N]
-        flat_weights = top_k_weights.flatten()  # [N]
-        if self.num_local_experts != self.num_experts:
-            flat_indices = flat_indices - self.local_expert_start
-            local_mask = (flat_indices >= 0) & (flat_indices < self.num_local_experts)
-            flat_indices = flat_indices.clamp(0, self.num_local_experts - 1)
-            flat_weights = flat_weights * local_mask
+        flat_indices = top_k_index.flatten()
+        flat_weights = top_k_weights.flatten()
 
         # Repeat each token's hidden state for every expert slot it has.
         h = hidden_states.repeat_interleave(topk, dim=0)  # [N, hidden]
@@ -1439,19 +1267,16 @@ class Glm5NextMoE(nn.Module):
         if cfg.expert_parallel_degree == 2 and comm_policy is None:
             raise ValueError("GLM EPLv2 requires the model-owned communication policy")
         self._comm_policy = comm_policy
-        tp = cfg.moe_tp_size
         self.num_experts = cfg.n_routed_experts
-        self.num_local_experts, self.local_expert_start, self.local_expert_end = _local_expert_range(cfg)
+        self.num_local_experts = self.num_experts // cfg.ep_size
+        self.local_expert_start = cfg.ep_rank * self.num_local_experts
         self._ep_dispatch_group_info: tuple[str, int, int] | None = None
         self._shared_stream: torch.npu.Stream | None = None
         self.topk = cfg.num_experts_per_tok
         self.n_group = cfg.n_group
         self.topk_group = cfg.topk_group
         self.routed_scaling = cfg.routed_scaling_factor
-        self.moe_inter = cfg.moe_intermediate_size
         self.hidden = cfg.hidden_size
-        assert self.moe_inter % tp == 0, f"moe_intermediate_size {self.moe_inter} not divisible by tp {tp}"
-        self.inter_local = self.moe_inter // tp
         self.use_w8a8: bool = False  # set in load_weights via probe_quant
 
         # Router stays fp32: bf16 logits flip near-tie expert choices.
@@ -1462,24 +1287,74 @@ class Glm5NextMoE(nn.Module):
             persistent=False,
         )
 
-        # --- W8A8 int8 experts (ported from DeepseekV3MoE, deepseek_v32.py:755-796) ---
-        # LAZY: the int8 params are registered in _load_experts_w8a8 (the
-        # per-layer loader probes the checkpoint first). Eager allocation here
-        # costs ~17GB/card at TP16 of idle int8 on the bf16 path, which together
-        # with the bf16 experts OOMs the card (KV-cache estimation aborts with
-        # 0 available bytes).
-        # --- bf16 experts branch: LAZY too (built only in _load_experts_bf16).
-        # Eagerly building Glm5NextExperts' 3D bf16 params (~38GB/card at TP8)
-        # alongside the int8 experts OOMs the 60GB card.
         self.experts: Optional[Glm5NextExperts] = None
 
         self.shared_experts = Glm5NextMLP(cfg, device, shared=True)
 
+    def load_experts_w8a8(self, L: W8A8WeightLoader, prefix: str) -> None:
+        if not hasattr(self, "experts_w13"):
+            ref = self.gate.weight
+            num_local = self.num_local_experts
+            inter_local = self.cfg.moe_intermediate_size // self.cfg.moe_tp_size
+            hidden = self.hidden
+            self.experts_w13 = nn.Parameter(
+                torch.empty(num_local, 2 * inter_local, hidden, dtype=torch.int8, device=ref.device),
+                requires_grad=False,
+            )
+            self.register_buffer(
+                "experts_w13_scale",
+                torch.empty(num_local, 2 * inter_local, 1, dtype=torch.float32, device=ref.device),
+            )
+            self.register_buffer(
+                "experts_w13_offset",
+                torch.zeros(num_local, 2 * inter_local, 1, dtype=torch.float32, device=ref.device),
+            )
+            self.experts_w2 = nn.Parameter(
+                torch.empty(num_local, hidden, inter_local, dtype=torch.int8, device=ref.device),
+                requires_grad=False,
+            )
+            # npu_grouped_matmul pairs BF16 activations with BF16 w2 scales and
+            # FP16 activations with FP32 w2 scales.
+            w2_scale_dtype = torch.bfloat16 if self.cfg.dtype == torch.bfloat16 else torch.float32
+            self.register_buffer(
+                "experts_w2_scale", torch.empty(num_local, hidden, 1, dtype=w2_scale_dtype, device=ref.device)
+            )
+            self.register_buffer(
+                "experts_w2_offset", torch.zeros(num_local, hidden, 1, dtype=torch.float32, device=ref.device)
+            )
+        world = self.cfg.moe_tp_size
+        rank = self.cfg.moe_tp_rank
+        for local_index in range(self.num_local_experts):
+            name = f"{prefix}{self.local_expert_start + local_index}."
+            self.experts_w13.data[local_index].copy_(L.pack_gate_up(name, world=world, rank=rank))
+            self.experts_w13_scale.data[local_index].copy_(L.pack_gate_up(name, "weight_scale", world=world, rank=rank))
+            self.experts_w13_offset.data[local_index].copy_(
+                L.pack_gate_up(name, "weight_offset", world=world, rank=rank)
+            )
+            down, scale = L.load_w8a8_down(name, world=world, rank=rank)
+            self.experts_w2.data[local_index].copy_(down.contiguous())
+            self.experts_w2_scale.data[local_index].copy_(scale.contiguous())
+            self.experts_w2_offset.data[local_index].copy_(L.get_tensor(name + "down_proj.weight_offset").contiguous())
+
+    def load_experts_bf16(self, L: QLinearWeightLoader, prefix: str) -> None:
+        if self.experts is None:
+            ref = self.shared_experts.gate_up_proj.weight
+            self.experts = Glm5NextExperts(self.cfg, ref.dtype, ref.device)
+        experts = range(self.cfg.n_routed_experts)
+        if L.has(prefix + "gate_up_proj"):
+            packed = L.get_tensor(prefix + "gate_up_proj").unflatten(1, (2, -1))
+            gate_up = L.shard(packed, dim=2).flatten(1, 2)
+        else:
+            gate_up = torch.stack([L.pack_gate_up(f"{prefix}{expert}.") for expert in experts])
+        L.copy_in(prefix + "gate_up_proj", gate_up)
+        if L.has(prefix + "down_proj"):
+            L.copy_shard(prefix + "down_proj", dim=2)
+        else:
+            down = torch.stack([L.load_shard(f"{prefix}{expert}.down_proj.weight", dim=1) for expert in experts])
+            L.copy_in(prefix + "down_proj", down)
+
     def process_weights_after_loading(self) -> None:
-        """W8A8: transpose + NZ-format expert weights (ported from DeepseekV3MoE).
-        bf16: no-op on int8 expert weights, only shared experts processed."""
         if not self.use_w8a8:
-            # bf16 branch: int8 experts not loaded, leave untouched; shared goes through its own process
             self.shared_experts.process_weights_after_loading()
             return
         assert torch.all(self.experts_w13_offset == 0), (
@@ -1512,31 +1387,6 @@ class Glm5NextMoE(nn.Module):
             if self.cfg.eplv2_shared_overlap and self.gate.weight.device.type in ("npu", "privateuseone"):
                 self._shared_stream = shared_expert_stream(self.gate.weight.device)
 
-    def _topk(self, hidden_states: torch.Tensor):
-        cfg = self.cfg
-        hidden_states = hidden_states.view(-1, cfg.hidden_size)
-        router_logits = F.linear(hidden_states.float(), self.gate.weight.float())
-        scores = router_logits.sigmoid()
-        scores_for_choice = scores + self.e_score_correction_bias
-        group_scores = (
-            scores_for_choice.view(-1, cfg.n_group, cfg.n_routed_experts // cfg.n_group).topk(2, dim=-1)[0].sum(dim=-1)
-        )
-        group_idx = torch.topk(group_scores, k=cfg.topk_group, dim=-1, sorted=False)[1]
-        group_mask = torch.zeros_like(group_scores)
-        group_mask.scatter_(1, group_idx, 1)
-        score_mask = (
-            group_mask.unsqueeze(-1)
-            .expand(-1, cfg.n_group, cfg.n_routed_experts // cfg.n_group)
-            .reshape(-1, cfg.n_routed_experts)
-        )
-        scores_for_choice = scores_for_choice.masked_fill(~score_mask.bool(), float("-inf"))
-        topk_indices = torch.topk(scores_for_choice, k=cfg.num_experts_per_tok, dim=-1, sorted=False)[1]
-        topk_weights = scores.gather(1, topk_indices)
-        if cfg.norm_topk_prob:
-            topk_weights = topk_weights / (topk_weights.sum(dim=-1, keepdim=True) + 1e-20)
-        topk_weights = topk_weights * cfg.routed_scaling_factor
-        return router_logits, topk_weights, topk_indices
-
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -1555,16 +1405,31 @@ class Glm5NextMoE(nn.Module):
             return layout.gather(local).reshape(hidden_states.shape)
         if self.use_w8a8:
             return self._forward_w8a8(hidden_states)
-        if self.cfg.ep_size > 1 or self.cfg.dp_size > 1:
-            raise NotImplementedError("GLM-5.3-Flash ordinary EP/DP supports W8A8 expert weights only, not BF16")
         return self._forward_bf16_tp(hidden_states)
 
     def _forward_bf16_tp(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        """Retain the established BF16 TP-only expert and reduction path."""
-        orig_shape = hidden_states.shape
+        cfg = self.cfg
         flat = hidden_states.view(-1, self.hidden)
-        _, topk_weights, topk_indices = self._topk(hidden_states)
-        out = self.experts(flat, topk_indices, topk_weights).view(*orig_shape)
+        scores = self.gate(flat.float()).sigmoid()
+        scores_for_choice = scores + self.e_score_correction_bias
+        group_scores = (
+            scores_for_choice.view(-1, cfg.n_group, cfg.n_routed_experts // cfg.n_group).topk(2, dim=-1)[0].sum(dim=-1)
+        )
+        group_idx = torch.topk(group_scores, k=cfg.topk_group, dim=-1, sorted=False)[1]
+        group_mask = torch.zeros_like(group_scores)
+        group_mask.scatter_(1, group_idx, 1)
+        score_mask = (
+            group_mask.unsqueeze(-1)
+            .expand(-1, cfg.n_group, cfg.n_routed_experts // cfg.n_group)
+            .reshape(-1, cfg.n_routed_experts)
+        )
+        scores_for_choice = scores_for_choice.masked_fill(~score_mask.bool(), float("-inf"))
+        topk_indices = torch.topk(scores_for_choice, k=cfg.num_experts_per_tok, dim=-1, sorted=False)[1]
+        topk_weights = scores.gather(1, topk_indices)
+        if cfg.norm_topk_prob:
+            topk_weights = topk_weights / (topk_weights.sum(dim=-1, keepdim=True) + 1e-20)
+        topk_weights = topk_weights * cfg.routed_scaling_factor
+        out = self.experts(flat, topk_indices, topk_weights).view_as(hidden_states)
         final = out + self.shared_experts(hidden_states)
         if self.cfg.tp_size > 1:
             distributed.all_reduce_(final)
@@ -1866,7 +1731,31 @@ class Glm5NextDecoderLayer(nn.Module):
             # explicit boundary rather than silently summing distinct tokens.
             shape = hidden_states.shape
             hidden_states = input_layout.gather(hidden_states.reshape(-1, *shape[2:])).unsqueeze(0)
-        return self._forward_fused(hidden_states, position_ids, attention_mask, prev_topk_indices)
+        residual = hidden_states
+        post, comb, hidden_states = self.attn_hc(hidden_states)
+        hidden_states = self.input_layernorm(hidden_states)
+        hidden_states, topk = self._attention(hidden_states, position_ids, attention_mask, prev_topk_indices)
+        hidden_states = kernels.hc_post(hidden_states, residual, post, comb)
+
+        residual = hidden_states
+        post, comb, hidden_states = self.ffn_hc(hidden_states)
+        hidden_states = self.post_attention_layernorm(hidden_states)
+        hidden_states = self.mlp(hidden_states)
+        hidden_states = kernels.hc_post(hidden_states, residual, post, comb)
+        return hidden_states, topk
+
+    def _attention(
+        self,
+        hidden: torch.Tensor,
+        position_ids: torch.Tensor,
+        attention_mask: torch.Tensor,
+        prev_topk: torch.Tensor | None,
+        output_layout: TokenParallelLayout | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        if isinstance(self.self_attn, Glm5NextKdaAttention):
+            return self.self_attn(hidden, output_layout=output_layout), None
+        output, topk = self.self_attn(hidden, position_ids, attention_mask, prev_topk, output_layout=output_layout)
+        return (output.view_as(hidden) if output_layout is None else output), topk
 
     def _forward_sp(
         self,
@@ -1902,13 +1791,9 @@ class Glm5NextDecoderLayer(nn.Module):
             # heads and participate in routed EP for remotely owned tokens.
             local = hidden_states.new_zeros((output_layout.shard_tokens, self.cfg.hidden_size))
             attention_input = output_layout.gather(local).unsqueeze(0)
-            attention_output = self.self_attn(
-                attention_input, position_ids, attention_mask, prev_topk_indices, output_layout=output_layout
+            local, topk = self._attention(
+                attention_input, position_ids, attention_mask, prev_topk_indices, output_layout
             )
-            if isinstance(attention_output, tuple):
-                local, topk = attention_output
-            else:
-                local, topk = attention_output, None
             # RS padding is zero; retain the Attention/RS dependency instead
             # of replacing its result with an unrelated zero allocation.
             local = local.reshape(output_layout.shard_tokens, self.cfg.hidden_size)
@@ -1922,16 +1807,8 @@ class Glm5NextDecoderLayer(nn.Module):
         # Only the collapsed, normalized H vector is gathered, not the four
         # residual streams or their row-local mHC mixing matrices.
         attention_input = output_layout.gather(hidden.reshape(-1, hidden.shape[-1])).unsqueeze(0)
-        attention_output = self.self_attn(
-            attention_input, position_ids, attention_mask, prev_topk_indices, output_layout=output_layout
-        )
-        if isinstance(attention_output, tuple):
-            hidden, topk = attention_output
-        else:
-            hidden, topk = attention_output, None
-        if hidden.numel() != output_layout.shard_tokens * self.cfg.hidden_size:
-            raise ValueError("Attention must return reduced local SP rows")
-        hidden = hidden.reshape(1, output_layout.shard_tokens, -1)
+        hidden, topk = self._attention(attention_input, position_ids, attention_mask, prev_topk_indices, output_layout)
+        hidden = hidden.reshape(1, output_layout.shard_tokens, self.cfg.hidden_size)
         hidden_states = kernels.hc_post(hidden, residual, post, comb)
 
         residual = hidden_states
@@ -1939,33 +1816,6 @@ class Glm5NextDecoderLayer(nn.Module):
         hidden = self.post_attention_layernorm(hidden)
         hidden = self.mlp(hidden, token_layout=output_layout, token_mask=token_mask)
         return kernels.hc_post(hidden, residual, post, comb), topk
-
-    def _forward_fused(
-        self,
-        hidden_states: torch.Tensor,
-        position_ids: torch.Tensor,
-        attention_mask: torch.Tensor,
-        prev_topk_indices: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        residual = hidden_states
-        post, comb, hidden_states = self.attn_hc(hidden_states)
-        hidden_states = self.input_layernorm(hidden_states)
-        attn_out = self.self_attn(hidden_states, position_ids, attention_mask, prev_topk_indices)
-        if isinstance(attn_out, tuple):
-            hidden_states, topk = attn_out
-        else:
-            hidden_states, topk = attn_out, None
-        # MLA returns [B*S, D]; mHC post expects [B, S, D].
-        if hidden_states.dim() == 2:
-            hidden_states = hidden_states.view(residual.shape[0], residual.shape[1], -1)
-        hidden_states = kernels.hc_post(hidden_states, residual, post, comb)
-
-        residual = hidden_states
-        post, comb, hidden_states = self.ffn_hc(hidden_states)
-        hidden_states = self.post_attention_layernorm(hidden_states)
-        hidden_states = self.mlp(hidden_states)
-        hidden_states = kernels.hc_post(hidden_states, residual, post, comb)
-        return hidden_states, topk
 
 
 class Glm5NextModel(nn.Module):
@@ -2029,18 +1879,15 @@ class Glm5NextModel(nn.Module):
         hidden = self.embed_tokens(input_ids) if input_embedding is None else input_embedding
         if hidden.dim() == 2:
             hidden = hidden.unsqueeze(0)
-        batch_size, seq_len = hidden.shape[:2]
-        if attention_mask is None:
-            attention_mask = torch.ones(batch_size, seq_len, dtype=torch.bool, device=hidden.device)
-
         is_eplv2 = getattr(self.cfg, "expert_parallel_degree", 0) == 2
         forward_context = get_forward_context_or_none() if is_eplv2 else get_forward_context()
         cp_context = getattr(forward_context, "cp_context", None)
         if cp_context is not None:
             hidden = cp_shard_rows(hidden.view(-1, self.cfg.hidden_size), cp_context).unsqueeze(0)
-            position_ids = cp_shard_positions(position_ids.reshape(-1), cp_context).unsqueeze(0).contiguous()
-            attention_mask = cp_context.shard_valid_mask.unsqueeze(0)
-            batch_size, seq_len = hidden.shape[:2]
+            position_ids = position_ids.reshape(1, -1)[:, : cp_context.restore_index.numel()]
+            attention_mask = torch.ones(position_ids.shape, dtype=torch.bool, device=hidden.device)
+        elif attention_mask is None:
+            attention_mask = torch.ones(hidden.shape[:2], dtype=torch.bool, device=hidden.device)
 
         token_layout = token_mask = None
         if is_eplv2:
@@ -2207,12 +2054,11 @@ class Glm5NextForCausalLM(PyModelBase):
             p = f"model.layers.{i}."
             L.copy_replicated(p + "input_layernorm.weight")
             L.copy_replicated(p + "post_attention_layernorm.weight")
-            attn = p + "self_attn."
             if self.cfg.is_dsa(i):
-                self._load_dsa_attn(L, attn, i)
+                self._load_dsa_attn(L, i)
             else:
-                self._load_kda_attn(L, attn, i)
-            self._load_mlp(L, p + "mlp.", i)
+                self._load_kda_attn(L, i)
+            self._load_mlp(L, i)
             # mHC residual sites (always on, replicated).
             for hc in ("attn_hc", "ffn_hc"):
                 for w in ("fn", "base", "scale"):
@@ -2257,19 +2103,17 @@ class Glm5NextForCausalLM(PyModelBase):
             else:
                 L.copy_shard(name + ".weight", dim=fp_dim)
 
-    def _load_dsa_attn(self, L, attn: str, i: int) -> None:
-        # q_a_proj / kv_a_proj_with_mqa: replicated QLinear (no shard).
+    def _load_dsa_attn(self, L: QLinearWeightLoader, i: int) -> None:
+        attn = f"model.layers.{i}.self_attn."
+        layer = self.model.layers[i].self_attn
         self._load_qlinear(L, attn, "q_a_proj", None)
         self._load_qlinear(L, attn, "kv_a_proj_with_mqa", None)
-        # q_b_proj: column-parallel QLinear (shard dim 0).
         self._load_qlinear(L, attn, "q_b_proj", 0)
-        # o_proj: row-parallel QLinear (shard dim 1).
         self._load_qlinear(L, attn, "o_proj", 1)
-        # kv_b_proj: fp ColumnParallelLinear (NOT a QLinear) — column-parallel.
         L.copy_shard(attn + "kv_b_proj.weight", dim=0)
         L.copy_replicated(attn + "q_a_layernorm.weight")
         L.copy_replicated(attn + "kv_a_layernorm.weight")
-        if not self.cfg.indexer_shared(i):
+        if layer.indexer is not None:
             idx = attn + "indexer."
             # Indexer projections are plain nn.Linear and stay replicated: the
             # sparse kPool mask is shared across TP ranks (each rank attends its
@@ -2281,23 +2125,29 @@ class Glm5NextForCausalLM(PyModelBase):
             L.copy_replicated(idx + "k_norm.weight")
             L.copy_replicated(idx + "k_norm.bias")
             L.copy_replicated(idx + "index_kpool_compress_ape")
-        # Splits kv_b_proj.weight into absorbed W_UK / W_UV (NoPE path).
-        self.model.layers[i].self_attn.process_weights_after_loading()
+        layer.process_weights_after_loading()
 
-    def _load_kda_attn(self, L, attn: str, i: int) -> None:
-        """Load floating-point KDA inputs; per-projection W8A8 is not supported here."""
-        layer = self.get_submodule(attn.rstrip("."))
+    def _load_kda_attn(self, L: QLinearWeightLoader, i: int) -> None:
+        attn = f"model.layers.{i}.self_attn."
+        layer = cast("Glm5NextKdaAttention", self.model.layers[i].self_attn)
         input_weights = []
-        for projection, size_attr, shard_dim in _KDA_IN_PROJ:
+        for projection, output_dim, sharded in (
+            ("q_proj", layer.qkv_dim, True),
+            ("k_proj", layer.qkv_dim, True),
+            ("v_proj", layer.qkv_dim, True),
+            ("b_proj", layer.num_heads, True),
+            ("forget_gate.f_a_proj", layer.head_dim, False),
+            ("g_a_proj", layer.head_dim, False),
+        ):
             weight = L.get_tensor(attn + projection + ".weight")
             if not weight.is_floating_point() or L.probe_quant(attn, projection):
                 raise ValueError(
                     f"KDA input projection {attn}{projection} requires floating-point weights "
                     f"without W8A8 metadata, got {weight.dtype}"
                 )
-            if shard_dim is not None:
-                weight = L.shard(weight, dim=shard_dim)
-            expected_shape = (getattr(layer, size_attr), layer.hidden_size)
+            if sharded:
+                weight = L.shard(weight, dim=0, contiguous=False)
+            expected_shape = (output_dim, self.cfg.hidden_size)
             if weight.shape != expected_shape:
                 raise ValueError(
                     f"checkpoint tensor {attn}{projection}.weight has shape {tuple(weight.shape)}, expected {expected_shape}"
@@ -2305,32 +2155,18 @@ class Glm5NextForCausalLM(PyModelBase):
             input_weights.append(weight)
         L.copy_in(attn + "in_proj_qkvbfg_a.weight", torch.cat(input_weights, dim=0))
         L.copy_shard(attn + "g_b_proj.weight", dim=0)
-        # conv1d: depthwise over [q|k|v] (conv_dim = 3*qkv_dim). The model holds
-        # the LOCAL conv_dim (3*qkv_dim_local); to shard by head each of q/k/v
-        # must be narrowed on dim 0 (its head block) BEFORE cat, so the channel
-        # order [q_loc|k_loc|v_loc] matches mixed_qkv. (A single contiguous
-        # narrow of the cat'd tensor would cross the q/k boundary.) Fake
-        # single-key checkpoint is only run at tp==1, where the shard is a no-op.
-        if L.find(attn + "conv1d.weight") is not None:
-            conv = L.get_tensor(attn + "conv1d.weight")
-            if L.tp_size > 1:
-                conv = L.shard(conv, dim=0)
+        if L.has(attn + "conv1d.weight"):
+            packed = L.get_tensor(attn + "conv1d.weight").unflatten(0, (3, -1))
+            conv = L.shard(packed, dim=1).flatten(0, 1)
         else:
-            parts = [L.get_tensor(attn + n + "_conv1d.weight") for n in ("q", "k", "v")]
-            conv = torch.cat([L.shard(p, dim=0) for p in parts] if L.tp_size > 1 else parts, dim=0)
+            conv = torch.cat([L.load_shard(attn + n + "_conv1d.weight", dim=0) for n in "qkv"])
         L.copy_in(attn + "conv_weight", conv)
-        # o_proj: row-parallel QLinear — shard the INPUT dim (dim 1, qkv_dim) so
-        # each rank's [hidden, qkv_dim_local] weight consumes its head-subset's
-        # partial output; the forward all-reduces the partials.
         self._load_qlinear(L, attn, "o_proj", 1)
-        # forget_gate: model nests under forget_gate.*, real ckpt is flat
-        # (self_attn.f_a_proj / f_b_proj / dt_bias / A_log). load_tensor goes
-        # through the alias wrapper, so the bare name resolves to the flat key.
         L.copy_shard(attn + "forget_gate.f_b_proj.weight", dim=0)
         L.copy_shard(attn + "forget_gate.dt_bias", dim=0)
         L.copy_shard(attn + "forget_gate.A_log", dim=0)
         L.copy_replicated(attn + "o_norm.weight")
-        self.model.layers[i].self_attn.process_weights_after_loading()
+        layer.process_weights_after_loading()
 
     def _load_mlp_fp_or_w8a8(
         self, L: QLinearWeightLoader, mlp_pfx: str, *, world: int | None = None, rank: int | None = None
@@ -2372,123 +2208,31 @@ class Glm5NextForCausalLM(PyModelBase):
                 L.load_shard(mlp_pfx + "down_proj.weight", 1, world=world, rank=rank),
             )
 
-    def _load_experts_w8a8(self, L, mlp: str, moe_mod: Glm5NextMoE) -> None:
-        """Load local W8A8 experts with separate EP and MoE-TP sharding."""
-        se = mlp + "experts."
-        ref = moe_mod.gate.weight
-        num_local = moe_mod.num_local_experts
-        inter_local = moe_mod.inter_local
-        hidden = moe_mod.hidden
-        if not hasattr(moe_mod, "experts_w13"):
-            moe_mod.experts_w13 = nn.Parameter(
-                torch.empty(num_local, 2 * inter_local, hidden, dtype=torch.int8, device=ref.device),
-                requires_grad=False,
-            )
-            moe_mod.register_buffer(
-                "experts_w13_scale",
-                torch.empty(num_local, 2 * inter_local, 1, dtype=torch.float32, device=ref.device),
-            )
-            moe_mod.register_buffer(
-                "experts_w13_offset",
-                torch.zeros(num_local, 2 * inter_local, 1, dtype=torch.float32, device=ref.device),
-            )
-            moe_mod.experts_w2 = nn.Parameter(
-                torch.empty(num_local, hidden, inter_local, dtype=torch.int8, device=ref.device),
-                requires_grad=False,
-            )
-            # npu_grouped_matmul pairs BF16 activations with BF16 w2 scales and
-            # FP16 activations with FP32 w2 scales.
-            w2_scale_dtype = torch.bfloat16 if self.cfg.dtype == torch.bfloat16 else torch.float32
-            moe_mod.register_buffer(
-                "experts_w2_scale", torch.empty(num_local, hidden, 1, dtype=w2_scale_dtype, device=ref.device)
-            )
-            moe_mod.register_buffer(
-                "experts_w2_offset", torch.zeros(num_local, hidden, 1, dtype=torch.float32, device=ref.device)
-            )
-        w13 = self.get_parameter(mlp + "experts_w13")
-        w2 = self.get_parameter(mlp + "experts_w2")
-        w13s = self.get_buffer(mlp + "experts_w13_scale")
-        w13o = self.get_buffer(mlp + "experts_w13_offset")
-        w2s = self.get_buffer(mlp + "experts_w2_scale")
-        w2o = self.get_buffer(mlp + "experts_w2_offset")
-        world = self.cfg.moe_tp_size
-        rank = self.cfg.moe_tp_rank
-        for local_index, expert in enumerate(range(moe_mod.local_expert_start, moe_mod.local_expert_end)):
-            prefix = se + f"{expert}."
-            w13.data[local_index].copy_(L.pack_gate_up(prefix, world=world, rank=rank))
-            w13s.data[local_index].copy_(L.pack_gate_up(prefix, "weight_scale", world=world, rank=rank))
-            w13o.data[local_index].copy_(L.pack_gate_up(prefix, "weight_offset", world=world, rank=rank))
-            down, scale = L.load_w8a8_down(prefix, world=world, rank=rank)
-            w2.data[local_index].copy_(down.contiguous())
-            w2s.data[local_index].copy_(scale.contiguous())
-            w2o.data[local_index].copy_(L.get_tensor(prefix + "down_proj.weight_offset").contiguous())
-
-    def _load_experts_bf16(self, L, mlp: str, moe_mod: Glm5NextMoE) -> None:
-        """Load local BF16 experts with separate EP and MoE-TP sharding."""
-        if self.cfg.expert_parallel_degree == 2:
-            raise ValueError("GLM EPLv2 requires a W8A8 expert checkpoint")
-        start, end = moe_mod.local_expert_start, moe_mod.local_expert_end
-        if moe_mod.experts is None:
-            ref = moe_mod.shared_experts.gate_up_proj.weight
-            moe_mod.experts = Glm5NextExperts(self.cfg, ref.dtype, ref.device)
-        if L.find(mlp + "experts.gate_up_proj") is not None:
-            gu = L.get_tensor(mlp + "experts.gate_up_proj")[start:end]
-            gate_full, up_full = gu.split([gu.size(1) // 2, gu.size(1) // 2], dim=1)
-        else:
-            gate_full = torch.stack(
-                [L.get_tensor(mlp + f"experts.{expert}.gate_proj.weight") for expert in range(start, end)]
-            )
-            up_full = torch.stack(
-                [L.get_tensor(mlp + f"experts.{expert}.up_proj.weight") for expert in range(start, end)]
-            )
-        gate = L.shard(gate_full, dim=1, world=self.cfg.moe_tp_size, rank=self.cfg.moe_tp_rank)
-        up = L.shard(up_full, dim=1, world=self.cfg.moe_tp_size, rank=self.cfg.moe_tp_rank)
-        L.copy_in(mlp + "experts.gate_up_proj", torch.cat([gate, up], dim=1))
-        if L.find(mlp + "experts.down_proj") is not None:
-            down = L.get_tensor(mlp + "experts.down_proj")[start:end]
-        else:
-            down = torch.stack(
-                [L.get_tensor(mlp + f"experts.{expert}.down_proj.weight") for expert in range(start, end)]
-            )
-        L.copy_in(
-            mlp + "experts.down_proj",
-            L.shard(down, dim=2, world=self.cfg.moe_tp_size, rank=self.cfg.moe_tp_rank),
-        )
-
-    def _load_mlp(self, L, mlp: str, i: int) -> None:
-        if self.cfg.is_moe(i):
-            moe = self.model.layers[i].mlp
+    def _load_mlp(self, L: QLinearWeightLoader, i: int) -> None:
+        cfg = self.cfg
+        mlp = f"model.layers.{i}.mlp."
+        layer = self.model.layers[i].mlp
+        if isinstance(layer, Glm5NextMoE):
+            quantized = L.has(mlp + "experts.0.gate_proj.weight_scale")
+            if not quantized and max(cfg.ep_size, cfg.dp_size, cfg.cp_size) > 1:
+                raise NotImplementedError("GLM-5.3-Flash EP/DP/CP supports W8A8 expert weights only")
+            layer.use_w8a8 = quantized
             # A whole-model dtype cast must not narrow the fp32 router.
-            moe.gate.weight.data = moe.gate.weight.data.float()
-            moe.e_score_correction_bias.data = moe.e_score_correction_bias.data.float()
-            # Router (FLOAT, shared by both branches).
+            layer.gate.weight.data = layer.gate.weight.data.float()
+            layer.e_score_correction_bias.data = layer.e_score_correction_bias.data.float()
             L.copy_replicated(mlp + "gate.weight")
-            # e_score_correction_bias quirk: checkpoint key lives under
-            # ``gate.e_score_correction_bias`` but the buffer is ``e_score_...``.
-            e = L.get_tensor(mlp + "gate.e_score_correction_bias")
-            L.copy_in(mlp + "e_score_correction_bias", e)
-            # Expert branch: probe exp0's gate_proj for a weight_scale tensor.
-            # Real W8A8 checkpoints carry weight_scale; bf16 checkpoints do not.
-            is_w8a8 = L.find(mlp + "experts.0.gate_proj.weight_scale") is not None
-            if not is_w8a8 and self.cfg.cp_size > 1:
-                raise NotImplementedError("GLM-5.3-Flash CP supports W8A8 expert weights only, not BF16")
-            if not is_w8a8 and (self.cfg.ep_size > 1 or self.cfg.dp_size > 1):
-                raise NotImplementedError("GLM-5.3-Flash ordinary EP/DP supports W8A8 expert weights only, not BF16")
-            moe.use_w8a8 = is_w8a8
-            if is_w8a8:
-                self._load_experts_w8a8(L, mlp, moe)
+            L.copy_in(mlp + "e_score_correction_bias", L.get_tensor(mlp + "gate.e_score_correction_bias"))
+            if quantized:
+                layer.load_experts_w8a8(L, mlp + "experts.")
             else:
-                self._load_experts_bf16(L, mlp, moe)
-            if self.cfg.expert_parallel_degree == 2:
-                self._load_mlp_fp_or_w8a8(
-                    L, mlp + "shared_experts.", world=self.cfg.moe_tp_size, rank=self.cfg.moe_tp_rank
-                )
+                layer.load_experts_bf16(L, mlp + "experts.")
+            if cfg.expert_parallel_degree == 2:
+                self._load_mlp_fp_or_w8a8(L, mlp + "shared_experts.", world=cfg.moe_tp_size, rank=cfg.moe_tp_rank)
             else:
                 self._load_mlp_fp_or_w8a8(L, mlp + "shared_experts.")
-            moe.process_weights_after_loading()
         else:
             self._load_mlp_fp_or_w8a8(L, mlp)
-            self.model.layers[i].mlp.process_weights_after_loading()
+        layer.process_weights_after_loading()
 
 
 # Registration is centralised in xllm.python.registry; import there.

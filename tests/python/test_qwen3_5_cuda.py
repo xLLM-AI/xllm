@@ -25,10 +25,8 @@ import torch
 if torch.version.cuda is None:
     pytest.skip("CUDA kernels are unavailable in this build", allow_module_level=True)
 
+from tests.python.model_config_test_utils import StateDict as _StateDict
 from tests.python.model_config_test_utils import split_parallel_config
-from tests.python.qwen3_5_test_utils import (
-    StateDict as _StateDict,
-)
 from tests.python.qwen3_5_test_utils import (
     gemma_rms_norm as _gemma_rms_norm,
 )

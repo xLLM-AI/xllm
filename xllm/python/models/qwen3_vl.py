@@ -37,9 +37,6 @@ import torch.nn as nn
 from xllm.python import kernels
 from xllm.python.layers import (
     ColumnParallelLinear,
-    HiddenParallelEmbedding,
-    RMSNorm,
-    RotaryEmbedding,
     RowParallelLinear,
 )
 from xllm.python.model_executor.runners.vision_acl_graph import (
@@ -59,10 +56,7 @@ from xllm.python.models.base import (
     vision_grid_dimensions,
     vision_spatial_position_ids,
 )
-from xllm.python.models.qwen3 import (
-    Qwen3Config,
-    Qwen3DecoderLayer,
-)
+from xllm.python.models.qwen3 import Qwen3Config, Qwen3Model
 
 # ---------------------------------------------------------------------------
 # Vision config
@@ -165,36 +159,6 @@ class Qwen3VLVisionRotaryEmbedding(nn.Module):
         return cos, sin
 
 
-def _apply_vision_rotary(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    cos_full: torch.Tensor,
-    sin_full: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Apply the 2-D vision rotary to Q and K over the FULL head_dim (fused).
-
-    ``cos_full``/``sin_full`` are the pre-expanded ``(1, T, 1, head_dim)`` neox
-    tables — the half-width cos/sin (``[h || w]`` frequencies) duplicated via
-    ``cat((cos, cos))`` exactly as HF ``Qwen3VLVisionTransformer`` builds
-    ``emb = cat((rotary_pos_emb, rotary_pos_emb))`` (modeling_qwen3_vl.py:790),
-    then a full ``head_dim`` rotation. Expansion is done ONCE for all 27 layers
-    in :meth:`Qwen3VLVisionTransformer.forward` (the table is identical across
-    layers), avoiding a per-layer ``cat``+``reshape`` on the same inputs.
-
-    One fused ``torch_npu.npu_rotary_mul`` call per tensor (``rotary_mode``
-    defaults to ``'half'`` = neox), mirroring vllm-ascend's
-    ``AscendApplyRotaryEmb``. Bit-identical to HF
-    ``apply_rotary_pos_emb_vision`` (CPU-verified, maxdiff 0.0).
-
-    Args:
-        q, k: ``(total_tokens, num_heads, head_dim)``.
-        cos_full, sin_full: ``(1, total_tokens, 1, head_dim)``.
-    """
-    q_embed = kernels.vision_rotary_mul(q, cos_full, sin_full)
-    k_embed = kernels.vision_rotary_mul(k, cos_full, sin_full)
-    return q_embed, k_embed
-
-
 # ---------------------------------------------------------------------------
 # Vision building blocks
 # ---------------------------------------------------------------------------
@@ -271,10 +235,9 @@ class Qwen3VLVisionAttention(nn.Module):
     ) -> torch.Tensor:
         seq_length = x.shape[0]
         qkv = self.qkv(x).reshape(seq_length, 3, self.num_heads, self.head_dim)
-        q, k, v = qkv.unbind(dim=1)  # each (seq_length, num_heads, head_dim)
-
-        q, k = _apply_vision_rotary(q, k, rotary_cos_full, rotary_sin_full)
-
+        q, k, v = qkv.unbind(dim=1)
+        q = kernels.vision_rotary_mul(q, rotary_cos_full, rotary_sin_full)
+        k = kernels.vision_rotary_mul(k, rotary_cos_full, rotary_sin_full)
         attn_output = kernels.vision_fusion_attention(q, k, v, q_cu_seq_lens=q_cu_seq_lens)
         attn_output = attn_output.reshape(seq_length, -1).contiguous()
         return self.proj(attn_output)
@@ -593,95 +556,12 @@ class Qwen3VLVisionTransformer(nn.Module):
                 _copy(f"deepstack_merger_list.{i}.{t}")
 
 
-# ---------------------------------------------------------------------------
-# mRoPE cos/sin cache (LLM)
-# ---------------------------------------------------------------------------
-
-
-def build_mrope_table(
-    head_dim: int,
-    max_position_embeddings: int,
-    rope_theta: float,
-    dtype: torch.dtype,
-    device: torch.device | str,
-) -> torch.Tensor:
-    """Build the ``[max_pos, head_dim]`` = ``[cos_half | sin_half]`` cache.
-
-    Consumed by ``torch_npu.npu_mrope`` (``cache_mode='default'``): the
-    time/height/width section combination and the rotation are done by
-    ``npu_mrope`` from ``positions [3, N]`` + ``mrope_section``, so — unlike a
-    hand-rolled apply — no Python-side section slicing is needed. Mirrors
-    Mirrors vllm-ascend's ``AscendMRotaryEmbedding`` usage. The caller passes
-    ``rotary_mode='half'`` (NeoX ``rotate_half``) and ``cache_mode='interleave'``
-    (interleaved cos/sin layout): ``mrope_interleaved`` governs how the T/H/W
-    frequencies are arranged, which ``npu_mrope`` applies via ``mrope_section``
-    + the interleaved cache; the Q/K rotation itself stays NeoX. Verified
-    bit-identical to HF ``apply_rotary_pos_emb`` by
-    ``tests/python/verify_qwen3_vl_mrope_vs_hf.py`` (maxdiff 0).
-    """
-    inv_freq = 1.0 / (rope_theta ** (torch.arange(0, head_dim, 2, dtype=torch.float32, device=device) / head_dim))
-    t = torch.arange(max_position_embeddings, dtype=torch.float32, device=device)
-    freqs = torch.outer(t, inv_freq)  # [max_pos, head_dim/2]
-    cos_half = freqs.cos().to(dtype)
-    sin_half = freqs.sin().to(dtype)
-    return torch.cat([cos_half, sin_half], dim=-1).contiguous()
-
-
-# ---------------------------------------------------------------------------
-# LLM with deepstack injection
-# ---------------------------------------------------------------------------
-
-
-class Qwen3VLModel(nn.Module):
+class Qwen3VLModel(Qwen3Model):
     """Qwen3 LLM extended with deepstack residual injection.
 
     After each of the first ``num_deepstacks`` decoder layers, the
     corresponding deepstack embedding is added to the hidden states.
     """
-
-    def __init__(self, cfg: Qwen3Config, device: torch.device) -> None:
-        super().__init__()
-        dtype = cfg.dtype
-        self.cfg = cfg
-        tp = cfg.tp_size
-        assert cfg.hidden_size % tp == 0
-        self.embed_tokens = HiddenParallelEmbedding(
-            cfg.vocab_size,
-            cfg.hidden_size // tp,
-            tp,
-            dtype=dtype,
-            device=device,
-        )
-        self.rotary = RotaryEmbedding(
-            cfg.head_dim,
-            cfg.max_position_embeddings,
-            cfg.rope_theta,
-            dtype=dtype,
-            device=device,
-        )
-        self.head_dim = cfg.head_dim
-        # mRoPE: build the concat [cos|sin] table when configured. Layout is
-        # [max_pos, 2*head_dim] = [cos(freqs),cos(freqs) | sin(freqs),sin(freqs)],
-        # matching C++ get_concat_rotary_embedding(head_dim, ...)
-        # (rotary_embedding_util.cpp) so apply_sliced_mrope indexing is in-bounds.
-        self.mrope_section = list(getattr(cfg, "mrope_section", []) or [])
-        if self.mrope_section:
-            self.register_buffer(
-                "_mrope_cos_sin",
-                build_mrope_table(
-                    cfg.head_dim,
-                    cfg.max_position_embeddings,
-                    cfg.rope_theta,
-                    dtype,
-                    device,
-                ),
-                persistent=False,
-            )
-        self.layers = cast(
-            Sequence[Qwen3DecoderLayer],
-            nn.ModuleList([Qwen3DecoderLayer(cfg, i, device) for i in range(cfg.n_layers)]),
-        )
-        self.norm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, dtype=dtype, device=device)
 
     def forward(
         self,
@@ -691,25 +571,14 @@ class Qwen3VLModel(nn.Module):
         *,
         deepstack_input_embeds: tuple[torch.Tensor, ...] = (),
     ) -> torch.Tensor:
-        hidden = self.embed_tokens(input_ids) if input_embedding is None else input_embedding
+        hidden = self.embed_input_ids(input_ids) if input_embedding is None else input_embedding
 
         positions = positions.to(torch.int64).contiguous()
-        cos, sin = None, None
-        mrope_sec: list[int] | None = None
         cos_sin_cache = self.rotary.cos_sin_cache
-        # Prefill carries mRoPE positions [3, N] (time/height/width): the
-        # attention applies torch_npu.npu_mrope with the [cos_half|sin_half]
-        # table + mrope_section. Decode positions are collapsed to 1-D by
-        # PyExecutorImpl (mRoPE == standard RoPE then) -> fused qk_norm+rope.
-        if positions.dim() == 2 and self.mrope_section:
-            cos_sin_cache = self._mrope_cos_sin
-            mrope_sec = self.mrope_section
-        else:
-            cos, sin = self.rotary(positions)
 
         residual: torch.Tensor | None = None
         for i, layer in enumerate(self.layers):
-            hidden, residual = layer(hidden, residual, positions, cos_sin_cache, cos, sin, mrope_sec)
+            hidden, residual = layer(hidden, residual, positions, cos_sin_cache)
             # Deepstack injection: add deepstack embeds after the first
             # N layers.
             if i < len(deepstack_input_embeds):
@@ -724,36 +593,22 @@ class Qwen3VLModel(nn.Module):
 # ---------------------------------------------------------------------------
 
 
-def _scatter_multimodal(
-    inputs_embeds: torch.Tensor,
-    deepstack_acc: torch.Tensor | None,
-    embeds: torch.Tensor,
-    mask: torch.Tensor,
-    visual_dim: int,
-    num_level: int,
-) -> None:
-    """Scatter one modality's embeddings into ``inputs_embeds`` + deepstack buffer.
-
-    Splits ``embeds`` (last dim = ``visual_dim * (1 + num_level)``) into the main
-    projection (``visual_dim``) and the multiscale / deepstack part
-    (``num_level * visual_dim``). The main part overwrites the ``inputs_embeds``
-    rows selected by ``mask``; the multiscale part is written into ``deepstack_acc``
-    at the same rows. ``mask`` is a boolean over the flattened batch selecting one
-    modality's placeholder-token positions; image and video masks are disjoint, so
-    accumulation across modalities never collides.
-
-    Assumes every multimodal token of the modality is in the current batch (i.e.
-    enable_chunked_prefill=False). In-place: both tensors are mutated.
-    """
-    if num_level > 0:
-        main, multiscale = torch.split(embeds, [visual_dim, visual_dim * num_level], dim=-1)
-    else:
-        main = embeds
-        multiscale = None
-    inputs_embeds[mask] = main.to(inputs_embeds.dtype)
-    if multiscale is not None:
-        assert deepstack_acc is not None
-        deepstack_acc[mask] = multiscale.to(deepstack_acc.dtype)
+def index_visual_embeddings(
+    input_ids: torch.Tensor,
+    modalities: Sequence[tuple[torch.Tensor | None, int]],
+    embedding_dim: int,
+) -> list[tuple[torch.Tensor, torch.Tensor]]:
+    indexed: list[tuple[torch.Tensor, torch.Tensor]] = []
+    for embeds, token_id in modalities:
+        if embeds is None:
+            continue
+        indices = (input_ids == token_id).nonzero().flatten()
+        expected = (indices.numel(), embedding_dim)
+        if embeds.shape != expected:
+            raise ValueError(f"visual embedding shape {tuple(embeds.shape)} does not match {expected}")
+        if indices.numel():
+            indexed.append((embeds, indices))
+    return indexed
 
 
 class Qwen3VLForConditionalGeneration(PyModelBase):
@@ -773,27 +628,21 @@ class Qwen3VLForConditionalGeneration(PyModelBase):
 
         vision_cfg = Qwen3VLVisionConfig.from_dict(config)
         text_cfg = Qwen3Config.from_dict(config, parallel_config)
-        # Qwen3-VL uses multimodal RoPE (mRoPE): positions arrive as [3, N]
-        # (time/height/width). Propagate mrope_section so the LLM can build the
-        # mRoPE cos/sin table for prefill.
+        if vision_cfg.out_hidden_size != text_cfg.hidden_size:
+            raise ValueError("vision output dimension must match the language model hidden size")
+        if text_cfg.vocab_size % text_cfg.tp_size:
+            raise ValueError("vocab_size must be divisible by tp_size")
+        text_cfg.rope_scaling = {}
         rope_scaling = config.get("text_config", {}).get("rope_scaling", {}) or {}
-        mrope_section = config.get("rope_scaling_mrope_section") or rope_scaling.get("mrope_section") or []
-        text_cfg.mrope_section = list(mrope_section)
+        text_cfg.mrope_section = list(
+            config.get("rope_scaling_mrope_section") or rope_scaling.get("mrope_section") or ()
+        )
 
         self.text_cfg = text_cfg
         self.image_token_id = int(config.get("image_token_id", 151655))
         self.video_token_id = int(config.get("video_token_id", 151656))
-        self.vision_start_token_id = int(config.get("vision_start_token_id", 151652))
-        self.vision_end_token_id = int(config.get("vision_end_token_id", 151653))
-
-        # Deepstack parameters
         self.deepstack_num_level = len(vision_cfg.deepstack_visual_indexes)
-        self.visual_dim = vision_cfg.out_hidden_size
-
-        # Vision tower
-        self.vision_model = Qwen3VLVisionTransformer(
-            vision_cfg, device, ParallelLoadContext(text_cfg.tp_rank, text_cfg.tp_size)
-        )
+        self.vision_model = Qwen3VLVisionTransformer(vision_cfg, device, text_cfg.load_context)
         # Armed by configure_runtime when the worker runs graph execution.
         self._vision_graph_runner: VisionAclGraphRunner | None = None
 
@@ -802,7 +651,6 @@ class Qwen3VLForConditionalGeneration(PyModelBase):
 
         # LM head
         tp = text_cfg.tp_size
-        assert text_cfg.vocab_size % tp == 0
         self.lm_head = ColumnParallelLinear(  # pyright: ignore[reportIncompatibleVariableOverride]
             text_cfg.hidden_size,
             text_cfg.vocab_size // tp,
@@ -853,52 +701,24 @@ class Qwen3VLForConditionalGeneration(PyModelBase):
         image_embeds: torch.Tensor | None = None,
         video_embeds: torch.Tensor | None = None,
     ) -> MultimodalEmbeddings:
-        """Stage 2: merge text + multimodal embeddings.
-
-        Each present modality's embedding is scattered at its placeholder-token
-        positions (``image_token_id`` for still images, ``video_token_id`` for
-        video) into ``inputs_embeds``; the multiscale part is accumulated into a
-        shared deepstack buffer. The two masks are disjoint, so image and video
-        coexist in one batch.
-
-        The C++ gather selects the current chunk's visual rows. Return both
-        decoder inputs explicitly so a later request cannot overwrite them.
-        """
-        inputs_embeds = self.model.embed_tokens(input_ids)
-
-        modalities: list[tuple[torch.Tensor, int]] = []
-        if image_embeds is not None:
-            modalities.append((image_embeds, self.image_token_id))
-        if video_embeds is not None:
-            modalities.append((video_embeds, self.video_token_id))
-
-        if not modalities:
-            return MultimodalEmbeddings(inputs_embeds, deepstack_input_embeds=())
-
-        visual_dim = self.visual_dim
-        num_level = self.deepstack_num_level
-        seq_len = input_ids.shape[0]
-
-        deepstack_acc: torch.Tensor | None = None
-        if num_level > 0:
-            deepstack_acc = torch.zeros(
-                seq_len,
-                num_level * visual_dim,
-                dtype=inputs_embeds.dtype,
-                device=inputs_embeds.device,
-            )
-
-        for embeds, token_id in modalities:
-            mask = input_ids == token_id
-            if not mask.any():
-                continue
-            _scatter_multimodal(inputs_embeds, deepstack_acc, embeds, mask, visual_dim, num_level)
-
-        deepstack_inputs: tuple[torch.Tensor, ...] = ()
-        if deepstack_acc is not None:
-            deepstack_acc = deepstack_acc.view(seq_len, num_level, visual_dim)
-            deepstack_inputs = tuple(deepstack_acc[:, i, :].contiguous() for i in range(num_level))
-        return MultimodalEmbeddings(inputs_embeds, deepstack_input_embeds=deepstack_inputs)
+        hidden_size = self.text_cfg.hidden_size
+        levels = self.deepstack_num_level
+        visual_embeddings = index_visual_embeddings(
+            input_ids,
+            ((image_embeds, self.image_token_id), (video_embeds, self.video_token_id)),
+            hidden_size * (1 + levels),
+        )
+        inputs = self.model.embed_input_ids(input_ids)
+        deepstack = (
+            inputs.new_zeros((input_ids.size(0), levels * hidden_size)) if levels and visual_embeddings else None
+        )
+        for features, indices in visual_embeddings:
+            embeds = features.to(inputs)
+            inputs.index_copy_(0, indices, embeds[:, :hidden_size])
+            if deepstack is not None:
+                deepstack.index_copy_(0, indices, embeds[:, hidden_size:])
+        layers = () if deepstack is None else tuple(x.contiguous() for x in torch.chunk(deepstack, levels, dim=-1))
+        return MultimodalEmbeddings(inputs, deepstack_input_embeds=layers)
 
     # ------------------------------------------------------------------
     # Weight loading
@@ -912,10 +732,11 @@ class Qwen3VLForConditionalGeneration(PyModelBase):
         """
         self.vision_model.load_weights(ScopedWeightLoader(state_dicts, src_prefixes=("model.visual.",)))
         all_weights = ScopedWeightLoader(state_dicts, src_prefixes=("model.language_model.", "model.", ""))
+        cfg = self.text_cfg
         load_causal_lm_weights(
             self.model,
             self.lm_head.weight,
             all_weights,
-            ParallelLoadContext(self.text_cfg.tp_rank, self.text_cfg.tp_size),
-            tie_word_embeddings=self.text_cfg.tie_word_embeddings,
+            cfg.load_context,
+            tie_word_embeddings=cfg.tie_word_embeddings,
         )
