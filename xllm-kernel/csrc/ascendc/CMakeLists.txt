@@ -105,6 +105,18 @@ if(NOT EXISTS "${ASCEND_CANN_PACKAGE_PATH}/include/pto/pto-inst.hpp")
     message(FATAL_ERROR "GDN kernels require the PTO-ISA headers from CANN. "
         "Missing ${ASCEND_CANN_PACKAGE_PATH}/include/pto/pto-inst.hpp")
 endif()
+# Keep CANN's private CATLASS copy out of the search path. Use -isystem
+# below so vendor warnings do not break the MC2 kernels' -Werror builds.
+find_path(CATLASS_INCLUDE_DIR catlass/catlass.hpp
+    HINTS ENV CATLASS_INCLUDE_DIR
+    PATHS /opt/xllm/catlass/include
+    NO_DEFAULT_PATH)
+# The Python wheel includes catlass.hpp but omits the block-level templates.
+if(NOT EXISTS "${CATLASS_INCLUDE_DIR}/catlass/epilogue/block/block_epilogue.hpp")
+    message(FATAL_ERROR "AscendC kernels require the full CATLASS v2.3.0 headers. "
+        "Use the xLLM Ascend development image or set CATLASS_INCLUDE_DIR "
+        "to the include directory of the CATLASS source tree.")
+endif()
 list(APPEND op_definitions
     "${moe_hash_host}/moe_gating_top_k_hash_def.cpp"
     "${moe_gmm_host}/moe_grouped_matmul_swiglu_quant_def.cpp"
@@ -155,11 +167,6 @@ if("ascend910b" IN_LIST ASCEND_COMPUTE_UNIT OR "ascend910_93" IN_LIST ASCEND_COM
     set(router_norm_host "${CMAKE_CURRENT_SOURCE_DIR}/rms_norm_cast_va/op_host")
     set(quant_gemm_host "${CMAKE_CURRENT_SOURCE_DIR}/quant_matmul_nz_decode/op_host")
     set(mla_host "${CMAKE_CURRENT_SOURCE_DIR}/mla_preprocess_v2/op_host")
-    set(catlass_include "${xllm_kernel_root}/third_party/catlass/include")
-    if(NOT EXISTS "${catlass_include}/catlass/catlass.hpp")
-        message(FATAL_ERROR "QuantMatmulNzDecode needs the CATLASS headers. "
-            "In a Git checkout run git submodule update --init xllm-kernel/third_party/catlass.")
-    endif()
     list(APPEND op_definitions
         "${cache_host}/reshape_paged_cache_def.cpp"
         "${router_norm_host}/rms_norm_cast_va_def.cpp"
@@ -475,7 +482,7 @@ if(a2_aclnn_sources)
         KERNEL_DIR mla_preprocess_v2/op_kernel KERNEL_FILE xllm_kernel_mla_preprocess_v2.cpp)
     npu_op_kernel_options(ascendc_kernels XllmKernelQuantMatmulNzDecode
         OPTIONS --cce-auto-sync=off -DCATLASS_ARCH=2201 -Wno-deprecated-declarations -Wno-error
-        "-I${catlass_include}")
+        "-isystem${CATLASS_INCLUDE_DIR}")
     npu_op_kernel_options(ascendc_kernels XllmKernelMlaPreprocessV2
         OPTIONS --cce-auto-sync=off -Wno-deprecated-declarations -Werror)
 endif()
@@ -527,16 +534,11 @@ npu_op_kernel_sources(ascendc_kernels OP_TYPE XllmKernelReplaceToken
 npu_op_kernel_options(ascendc_kernels XllmKernelReplaceToken
     OPTIONS --cce-auto-sync=on -Wno-deprecated-declarations -Wno-error)
 
-set(mc2_catlass "${xllm_kernel_root}/third_party/catlass/include")
-if(NOT EXISTS "${mc2_catlass}/catlass/catlass.hpp")
-    message(FATAL_ERROR "The MC2 kernels need CATLASS headers. "
-        "In a Git checkout run git submodule update --init xllm-kernel/third_party/catlass.")
-endif()
 npu_op_kernel_sources(ascendc_kernels OP_TYPE XllmKernelDispatchFFNCombineOp
     KERNEL_DIR dispatch_ffn_combine/op_kernel KERNEL_FILE xllm_kernel_dispatch_ffn_combine_op.cpp)
 npu_op_kernel_options(ascendc_kernels XllmKernelDispatchFFNCombineOp
     OPTIONS --cce-auto-sync=on -Wno-deprecated-declarations -Werror -DHCCL_COMM
-    "-I${mc2_catlass}")
+    "-isystem${CATLASS_INCLUDE_DIR}")
 npu_op_kernel_options(ascendc_kernels XllmKernelDispatchFFNCombineOp
     SOC_SERIES ascend910b OPTIONS -DXLLM_DISPATCH_FFN_A2)
 if("dispatch_gmm_combine_decode" IN_LIST native_components)
@@ -545,7 +547,7 @@ if("dispatch_gmm_combine_decode" IN_LIST native_components)
         KERNEL_FILE xllm_kernel_dispatch_gmm_combine_decode_op.cpp)
     npu_op_kernel_options(ascendc_kernels XllmKernelDispatchGmmCombineDecodeOp
         OPTIONS --cce-auto-sync=off -Wno-deprecated-declarations -Werror -DASCENDC_DUMP=0
-        "-I${mc2_catlass}")
+        "-isystem${CATLASS_INCLUDE_DIR}")
 endif()
 npu_op_kernel_library(ascendc_kernels SRC_BASE "${CMAKE_CURRENT_SOURCE_DIR}" TILING_LIBRARY cust_optiling)
 
