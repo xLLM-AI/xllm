@@ -2,12 +2,10 @@
 
 # xLLM Kernel
 
-xLLM Kernel is the operator component for Python-defined models in xLLM. It
+xLLM Kernel is the operator component for xLLM model executors. It
 provides public operator APIs, implementation registration and preparation,
-and standalone numerical validation and benchmarking. The package starts
-with Ascend NPU support and is organized to accommodate more operator
-families and backend implementations.
-
+and standalone numerical validation and benchmarking. The package provides
+NPU and CUDA entry points for Python models.
 
 It features:
 
@@ -24,6 +22,34 @@ See the development guide
 ([English](../docs/src/content/docs/en/dev_guide/xllm_kernel_dev.md) |
 [简体中文](../docs/src/content/docs/zh/dev_guide/xllm_kernel_dev.md))
 for architecture, public APIs, operator development, and validation.
+
+## NPU entry points
+
+The worker calls `xllm_kernel.initialize_model_ops()` after registering native
+operators and setting up the device. Models then use `import xllm_kernel`
+and call functions such as `xllm_kernel.rms_norm(hidden, weight, eps)`.
+A standalone caller can select just the operators it needs and import the
+public API by family.
+
+```python
+import torch
+import torch_npu
+import xllm_kernel
+from xllm_kernel.ops.normalization import rms_norm
+
+torch.npu.init()
+xllm_kernel.initialize(device="npu", operations=("rms_norm",))
+value = torch.ones((2, 128), dtype=torch.bfloat16, device="npu")
+normalized = rms_norm(value, torch.ones_like(value[0]), 1e-6)
+```
+
+The native worker builds `torch.ops.xllm_ops` from
+`xllm/core/kernels/npu/CMakeLists.txt` in the parent project. Operators used
+only by LibTorch and the TileLang AOT wrappers stay there. The worker builds
+shared kernels from `csrc/npu/`. The standalone package builds `_npu.so`
+from the sources in `setup.py` and registers `torch.ops.xllm_kernel`.
+TileLang AOT descriptors and JIT implementations share the DSL builders in
+`python/xllm_kernel/ops/`.
 
 ## Installation
 

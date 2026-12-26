@@ -2,7 +2,7 @@
 title: "xLLM-Kernel 算子开发指南"
 ---
 
-`xllm-kernel/` 负责 Python 模型使用的算子接口、实现注册与准备，以及独立的数值验证和性能测量。
+`xllm-kernel/` 提供 Python 模型的算子接口、实现注册与准备、原生 NPU 算子，以及独立的数值验证和性能测量。
 本文说明新增算子、扩展实现、模型接入与验证的通用流程。RMSNorm 仅作为示例，其他算子沿用相同接口。
 安装方法见
 [组件 README](https://github.com/xLLM-AI/xllm/blob/main/xllm-kernel/README.md)。
@@ -20,11 +20,14 @@ alias、支持设备与输入域；实现既可以复用厂商算子，也可以
 
 | 位置 | 职责与接入点 |
 | --- | --- |
+| `python/xllm_kernel/{__init__,_model_ops}.py` | 在启动时选择算子并向 `xllm_kernel` 导出模型接口 |
+| `python/xllm_kernel/npu.py`、`python/xllm_kernel/cuda/` | 各后端在 `__all__` 中声明公开函数 |
 | `python/xllm_kernel/ops/<operation>/` | 算子契约、公共 API、实现与注册 |
 | `python/xllm_kernel/registry.py` | `OpContract`、`KernelSpec`、`PreparedKernel` 与注册表 |
 | `python/xllm_kernel/{catalog,runtime,selection}.py` | 发现算子、加载依赖、选择实现并发布绑定 |
 | `python/xllm_kernel/custom_ops.py` | 本包 Torch schema 与真实设备实现注册 |
-| `csrc/<solution>/` | 原生扩展源文件与设备 launcher bridge 的目录约定 |
+| `csrc/npu/` | NPU 原生实现、ACLNN 辅助代码与注册入口 |
+| `csrc/npu/xllm_ops/` | Python 模型复用的原生算子，由主工程的 `xllm_ops` 编译 |
 | `pyproject.toml`、`setup.py`、`MANIFEST.in` | 包元数据、扩展构建与分发产物 |
 | `python/xllm_kernel/numerics/<operation>.py` | 算子专属参数、输入、reference、容差与 suite |
 | `python/xllm_kernel/numerics/catalog.py` | 在 `_BUILTINS` 中登记 suite 模块 |
@@ -35,6 +38,16 @@ alias、支持设备与输入域；实现既可以复用厂商算子，也可以
 
 以上路径均相对于 `xllm-kernel/`。模型结构、batch metadata、KV cache 管理和请求调度仍属于
 xLLM runtime。算子接收准备好的输入，不在 solution 内另建请求调度或 cache 生命周期。
+
+模型使用 `import xllm_kernel`。worker 在注册原生算子并初始化设备后调用
+`xllm_kernel.initialize_model_ops()`。模型随后可以调用 `xllm_kernel.rms_norm(hidden, weight, eps)`，
+也可以从 `xllm_kernel.ops` 下的算子族导入公开接口。
+
+主工程通过 `xllm/core/kernels/npu/CMakeLists.txt` 构建 `npu_kernels`、`xllm_ops` 和
+`tilelang_kernels`。仅供 LibTorch 组图的算子、Torch 注册入口和 TileLang AOT 封装留在主工程。
+Python 模型使用的原生实现位于 `xllm-kernel/csrc/npu/`。主工程的 `xllm_ops` 从这里编译共享源码。
+组件的 `setup.py` 列出独立扩展 `_npu.so` 的源文件。两侧分别注册到 `torch.ops.xllm_ops`
+和 `torch.ops.xllm_kernel`，各自的 schema 由对应入口维护。扩展 SDK 安装两侧需要的头文件。
 
 算子的输入、shape、reference、容差和支持域由对应模块定义；公共注册表、runner 和报告通过接口复用。
 公共 API 导出、catalog 模块名单和扩展源文件名单是新增算子的接入点。

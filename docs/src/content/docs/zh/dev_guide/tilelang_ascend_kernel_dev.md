@@ -10,8 +10,8 @@ title: "Ascend NPU 上的 TileLang Kernel 开发"
 
 | 层次 | 文件 |
 | --- | --- |
-| TileLang DSL | `xllm/python/kernels_npu/tilelang/pack_uniform_decode_tokens.py` |
-| 支持的查询宽度和编译配置 | `xllm/python/kernels_npu/tilelang/utils.py` |
+| TileLang DSL | `xllm-kernel/python/xllm_kernel/ops/speculative/_tilelang/_pack_uniform_decode_tokens.py` |
+| 支持的查询宽度和编译配置 | `xllm-kernel/python/xllm_kernel/_tilelang_config.py` |
 | AOT 描述 | `xllm/compiler/tilelang/targets/ascend/aot/pack_uniform_decode_tokens.py` |
 | C++ runtime wrapper | `xllm/core/kernels/npu/tilelang/pack_uniform_decode_tokens_wrapper.cpp` |
 
@@ -110,7 +110,7 @@ CMake 读取 `manifest.json`、链接目标文件并定义 registry include 宏�
 
 ```bash
 python -m py_compile \
-  xllm/python/kernels_npu/tilelang/pack_uniform_decode_tokens.py \
+  xllm-kernel/python/xllm_kernel/ops/speculative/_tilelang/_pack_uniform_decode_tokens.py \
   xllm/compiler/tilelang/targets/ascend/aot/pack_uniform_decode_tokens.py
 ```
 

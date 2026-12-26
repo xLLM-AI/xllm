@@ -3,7 +3,7 @@ title: "xLLM-Kernel Development Guide"
 ---
 
 `xllm-kernel/` provides operator APIs, implementation registration and preparation,
-and independent numerical validation and benchmarking for Python models.
+native NPU operators, and independent numerical validation and benchmarking.
 This guide covers the common workflow for adding operators, extending implementations,
 and integrating and validating model call sites. RMSNorm is only an example;
 other operators use the same interfaces. See the
@@ -28,11 +28,14 @@ Directories are organized by responsibility:
 
 | Location | Responsibility and integration point |
 | --- | --- |
+| `python/xllm_kernel/{__init__,_model_ops}.py` | Select operations and export the model API on `xllm_kernel` at startup |
+| `python/xllm_kernel/npu.py`, `python/xllm_kernel/cuda/` | Each backend defines its public functions in `__all__` |
 | `python/xllm_kernel/ops/<operation>/` | Operator contracts, public APIs, implementations, and registration |
 | `python/xllm_kernel/registry.py` | `OpContract`, `KernelSpec`, `PreparedKernel`, and the registry |
 | `python/xllm_kernel/{catalog,runtime,selection}.py` | Discover operators, load dependencies, select implementations, and publish bindings |
 | `python/xllm_kernel/custom_ops.py` | Register package-owned Torch schemas and real device implementations |
-| `csrc/<solution>/` | Directory convention for native extension sources and device launcher bridges |
+| `csrc/npu/` | Native NPU implementations, ACLNN utilities and operator registration |
+| `csrc/npu/xllm_ops/` | Native paths used by Python models and built into the worker's `xllm_ops` |
 | `pyproject.toml`, `setup.py`, `MANIFEST.in` | Package metadata, extension builds, and distribution artifacts |
 | `python/xllm_kernel/numerics/<operation>.py` | Operator-specific arguments, inputs, references, tolerances, and suite |
 | `python/xllm_kernel/numerics/catalog.py` | Register suite modules in `_BUILTINS` |
@@ -45,6 +48,20 @@ All paths above are relative to `xllm-kernel/`. Model structure, batch metadata,
 KV cache management, and request scheduling belong to the xLLM runtime. Operators
 consume prepared inputs; a solution must not introduce its own request scheduler
 or cache lifecycle.
+
+Models use `import xllm_kernel`. After native registration and device setup,
+the worker calls `xllm_kernel.initialize_model_ops()`. Models can then call
+`xllm_kernel.rms_norm(hidden, weight, eps)` or import a public operator from
+a family under `xllm_kernel.ops`.
+
+The parent project builds `npu_kernels`, `xllm_ops` and `tilelang_kernels`
+through `xllm/core/kernels/npu/CMakeLists.txt`. LibTorch-only operators, worker
+registration and TileLang AOT wrappers stay there. Native implementations
+used by Python models live under `xllm-kernel/csrc/npu/`. The worker builds
+shared sources from this directory into `xllm_ops`. The component's `setup.py`
+lists the sources for the standalone `_npu.so`. The two builds register schemas
+in `torch.ops.xllm_ops` and `torch.ops.xllm_kernel`, respectively. The extension
+SDK installs headers from both locations.
 
 Each operator module defines its inputs, shapes, reference, tolerances, and supported
 domain. The shared registry, runners, and reports reuse these through interfaces.

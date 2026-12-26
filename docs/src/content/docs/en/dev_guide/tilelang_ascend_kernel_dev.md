@@ -10,8 +10,8 @@ The implementation spans four layers:
 
 | Layer | File |
 | --- | --- |
-| TileLang DSL | `xllm/python/kernels_npu/tilelang/pack_uniform_decode_tokens.py` |
-| Supported query widths and compiler settings | `xllm/python/kernels_npu/tilelang/utils.py` |
+| TileLang DSL | `xllm-kernel/python/xllm_kernel/ops/speculative/_tilelang/_pack_uniform_decode_tokens.py` |
+| Supported query widths and compiler settings | `xllm-kernel/python/xllm_kernel/_tilelang_config.py` |
 | AOT descriptor | `xllm/compiler/tilelang/targets/ascend/aot/pack_uniform_decode_tokens.py` |
 | C++ runtime wrapper | `xllm/core/kernels/npu/tilelang/pack_uniform_decode_tokens_wrapper.cpp` |
 
@@ -110,7 +110,7 @@ Start with syntax checks:
 
 ```bash
 python -m py_compile \
-  xllm/python/kernels_npu/tilelang/pack_uniform_decode_tokens.py \
+  xllm-kernel/python/xllm_kernel/ops/speculative/_tilelang/_pack_uniform_decode_tokens.py \
   xllm/compiler/tilelang/targets/ascend/aot/pack_uniform_decode_tokens.py
 ```
 
