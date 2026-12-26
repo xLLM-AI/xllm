@@ -89,11 +89,19 @@ std::string get_model_type(const JsonReader& reader,
   return "qwen3_5_text";
 }
 
+std::filesystem::path dit_model_index_path(
+    const std::filesystem::path& model_path) {
+  const auto index = model_path / "model_index.json";
+  if (std::filesystem::exists(index)) {
+    return index;
+  }
+  return model_path / "modular_model_index.json";
+}
+
 std::string get_model_type(const std::filesystem::path& model_path,
                            std::string_view backend) {
   JsonReader reader;
-  const std::filesystem::path model_index_path =
-      model_path / "model_index.json";
+  const auto model_index_path = dit_model_index_path(model_path);
   if (std::filesystem::exists(model_index_path)) {
     if (reader.parse(model_index_path.string())) {
       if (auto value = reader.value<std::string>("_class_name")) {
@@ -118,16 +126,15 @@ std::string get_model_type(const std::filesystem::path& model_path,
 
 std::string get_model_backend(const std::filesystem::path& model_path) {
   JsonReader reader;
-  const std::filesystem::path model_index_json_path =
-      model_path / "model_index.json";
+  const auto model_index_json_path = dit_model_index_path(model_path);
 
   if (std::filesystem::exists(model_index_json_path)) {
     reader.parse(model_index_json_path);
     if (reader.value<std::string>("_diffusers_version").has_value()) {
       return "dit";
     }
-    LOG(FATAL) << "Please check model_index.json file in model path: "
-               << model_path << ", it should contain _diffusers_version key.";
+    LOG(FATAL) << "Please check " << model_index_json_path
+               << ", it should contain _diffusers_version key.";
   }
 
   return ModelRegistry::get_model_backend(get_model_type(model_path));

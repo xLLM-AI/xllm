@@ -83,6 +83,8 @@ def _get_model_backend(model_type: str) -> str:
 
 def _infer_backend(model_path: str) -> str:
     model_index_path = os.path.join(model_path, "model_index.json")
+    if not os.path.exists(model_index_path):
+        model_index_path = os.path.join(model_path, "modular_model_index.json")
     if os.path.exists(model_index_path):
         data = _read_json(model_index_path)
         if "_diffusers_version" in data:

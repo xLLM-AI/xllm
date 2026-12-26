@@ -34,8 +34,11 @@ std::string get_model_type(const JsonReader& reader,
                            const std::filesystem::path& model_path,
                            ModelLoadMode mode = ModelLoadMode::TEXT_ONLY);
 
-// Resolves the model type of a checkpoint from its config.json, falling back to
-// model_index.json and the DiT layout discovery for non-HF checkpoints.
+// Prefer the standard Diffusers index when both layouts are present.
+std::filesystem::path dit_model_index_path(
+    const std::filesystem::path& model_path);
+
+// Resolve a DiT pipeline class before consulting the root config.json.
 std::string get_model_type(const std::filesystem::path& model_path,
                            std::string_view backend = {});
 
