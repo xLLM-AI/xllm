@@ -76,7 +76,6 @@ class KVCache final {
   bool empty() const;
 
   bool is_static_shared() const noexcept { return static_layout_ != nullptr; }
-  int64_t cache_row_stride(KVCacheTensorRole role) const;
   int64_t linear_state_slot_count() const;
   int64_t linear_checkpoint_stride() const;
   // Resolve a logical block/state ID to this layer and role's physical row.
@@ -96,8 +95,6 @@ class KVCache final {
   int64_t shared_conv_scratch_row() const;
   int64_t shared_ssm_scratch_row() const;
   int64_t shared_full_read_padding_page() const;
-  torch::Tensor physical_token_slots(const torch::Tensor& token_slots,
-                                     int64_t block_size) const;
 
  private:
   [[nodiscard]] KVCache create_shared_view() const;

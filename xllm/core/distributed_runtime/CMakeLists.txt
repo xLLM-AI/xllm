@@ -49,6 +49,7 @@ cc_library(
     kv_transfer_coordinator.h
     xservice_client.h
     model_residency_coordinator.h
+    kv_cache_init.h
     kv_capacity_planner.h
     worker_step_dispatch.h
   SRCS
@@ -62,6 +63,7 @@ cc_library(
     worker_server.cpp
     xservice_client.cpp
     model_residency_coordinator.cpp
+    kv_cache_init.cpp
     kv_capacity_planner.cpp
   DEPS
     :common

@@ -70,11 +70,11 @@ class VmmHierarchyKVTransferTest : public ::testing::Test {
     layout_options.block_size = kBlockSize;
     capacity.model_layout(
         std::make_shared<const ModelCacheLayout>(model_args, layout_options));
-    const VmmKVLayout layout(capacity);
+    const auto layout = VmmKVLayout(capacity).page_layout(page_size_);
     const int64_t blocks_per_page =
-        static_cast<int64_t>(layout.page_layout(page_size_).blocks_per_page());
+        static_cast<int64_t>(layout.blocks_per_page());
     ASSERT_GT(blocks_per_page, 2);
-    pool_pages_ = layout.physical_pages(page_size_);
+    pool_pages_ = layout.physical_pages();
     auto& pool = PhysicalPagePool::get_instance();
     pool.init(device_.unwrap(), pool_pages_, page_size_);
     pool_initialized_ = true;

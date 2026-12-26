@@ -682,7 +682,6 @@ TEST_F(HFModelLoaderBackendTest,
   cache_options.cache_size_in_bytes = 1024 * 1024;
   cache_options.block_size = 128;
   cache_options.world_size = 8;
-  cache_options.n_local_kv_heads = 8;
   cache_options.max_seqs_per_batch = 16;
   const KVCacheCapacity exported_capacity =
       estimate_kv_cache_capacity(exported_args, cache_options);

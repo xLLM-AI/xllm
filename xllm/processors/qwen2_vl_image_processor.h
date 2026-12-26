@@ -40,6 +40,7 @@ class Qwen2VLImageProcessor final : public ImageProcessor {
 
  private:
   std::string model_path_;
+  const bool use_python_image_processor_;
   bool do_convert_rgb_ = true;
   bool do_normalize_ = true;
   bool do_rescale_ = true;

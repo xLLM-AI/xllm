@@ -21,7 +21,6 @@ limitations under the License.
 #include <cstdint>
 #include <limits>
 #include <numeric>
-#include <utility>
 #include <vector>
 
 namespace xllm {
@@ -32,41 +31,32 @@ namespace xllm {
 // RoPE page, rather than treating the two tensors as equally wide.
 class VmmKVPageLayout final {
  public:
-  VmmKVPageLayout(std::vector<size_t> block_bytes, size_t page_size)
-      : tensor_block_bytes_(std::move(block_bytes)), page_size_(page_size) {
-    CHECK(!tensor_block_bytes_.empty());
+  VmmKVPageLayout(const std::vector<size_t>& block_bytes,
+                  const std::vector<size_t>& tensor_counts,
+                  size_t page_size)
+      : page_size_(page_size) {
+    CHECK(!block_bytes.empty());
+    CHECK_EQ(tensor_counts.size(), block_bytes.size());
     CHECK_GT(page_size_, 0);
-    for (size_t bytes : tensor_block_bytes_) {
+    for (size_t bytes : block_bytes) {
       CHECK_GT(bytes, 0);
       block_bytes_ = std::gcd(block_bytes_, bytes);
     }
     CHECK_EQ(page_size_ % block_bytes_, 0)
         << "Virtual KV page size must be divisible by the common block size";
+    for (size_t i = 0; i < tensor_counts.size(); ++i) {
+      const size_t pages = block_bytes[i] / block_bytes_;
+      CHECK_LE(tensor_counts[i],
+               (std::numeric_limits<size_t>::max() - physical_pages_) / pages);
+      physical_pages_ += tensor_counts[i] * pages;
+    }
+    CHECK_GT(physical_pages_, 0);
   }
-
   size_t block_bytes() const { return block_bytes_; }
   size_t blocks_per_page() const { return page_size_ / block_bytes_; }
-  size_t pages_per_tensor(size_t index) const {
-    return tensor_block_bytes_.at(index) / block_bytes_;
-  }
-
-  size_t physical_pages(const std::vector<size_t>& tensor_counts) const {
-    CHECK_EQ(tensor_counts.size(), tensor_block_bytes_.size());
-    size_t pages = 0;
-    for (size_t index = 0; index < tensor_counts.size(); ++index) {
-      const size_t per_tensor = pages_per_tensor(index);
-      CHECK_LE(tensor_counts[index],
-               (std::numeric_limits<size_t>::max() - pages) / per_tensor);
-      pages += tensor_counts[index] * per_tensor;
-    }
-    return pages;
-  }
-
-  size_t block_capacity(size_t physical_page_budget,
-                        const std::vector<size_t>& tensor_counts) const {
-    const size_t pages_per_group = physical_pages(tensor_counts);
-    const size_t groups = physical_page_budget / pages_per_group;
-    return groups * blocks_per_page();
+  size_t physical_pages() const { return physical_pages_; }
+  size_t block_capacity(size_t budget) const {
+    return budget / physical_pages_ * blocks_per_page();
   }
 
   // The first dimension is the block ID; ND and NPU NZ layouts both keep
@@ -87,7 +77,7 @@ class VmmKVPageLayout final {
   }
 
  private:
-  std::vector<size_t> tensor_block_bytes_;
+  size_t physical_pages_ = 0;
   size_t page_size_;
   size_t block_bytes_ = 0;
 };

@@ -65,7 +65,6 @@ class DistributedVmmCoordinator final : public KVCachePageBudget,
   // Prepare the shared KV page pool after persistent target/draft state
   // budgets are known, then register the model's parallel strategy.
   void prepare_kv_cache_pool(const runtime::Options& options,
-                             int64_t world_size,
                              size_t worker_count,
                              int64_t reserved_state_bytes,
                              int64_t encoder_cache_reserved_bytes);

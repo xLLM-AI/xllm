@@ -126,9 +126,6 @@ std::optional<std::string> validate_host_cache_options(
         "quantized KV cache scales are not transferred to host memory; set "
         "--kv_cache_dtype=auto");
   }
-  if (!options.has_key_cache_shape) {
-    violations.emplace_back("KV cache has no key-cache tensor to offload");
-  }
 #if defined(USE_NPU)
   if (options.requires_indexer_row_folding && options.use_npu_nz_layout) {
     violations.emplace_back(

@@ -19,11 +19,12 @@ limitations under the License.
 
 #include <algorithm>
 #include <limits>
-#include <tuple>
 #include <utility>
 
 #include "core/common/metrics.h"
 #include "core/distributed_runtime/distributed_vmm_coordinator.h"
+#include "core/distributed_runtime/distributed_worker_manager.h"
+#include "core/distributed_runtime/worker_step_dispatch.h"
 #include "core/framework/allocator/virtual_memory/physical_page_pool.h"
 #include "core/framework/allocator/vmm_arena_capacity.h"
 #include "core/framework/config/kv_cache_config.h"
@@ -32,7 +33,6 @@ limitations under the License.
 #include "core/kv_cache/layout/vmm_kv_layout.h"
 #include "core/platform/platform.h"
 #include "core/runtime/options.h"
-#include "core/runtime/worker_client.h"
 #include "models/model_registry.h"
 
 namespace xllm {
@@ -61,24 +61,23 @@ KVCacheAllocation KVCachePlan::bind(KVCacheShape shape) const {
   return allocation;
 }
 
-KVCapacityPlanner::KVCapacityPlanner(
-    const ModelArgs& model_args,
-    const runtime::Options& options,
-    torch::ScalarType dtype,
-    int64_t world_size,
-    const std::vector<std::shared_ptr<WorkerClient>>& worker_clients,
-    int64_t reserved_memory_bytes)
+KVCapacityPlanner::KVCapacityPlanner(const ModelArgs& model_args,
+                                     const runtime::Options& options,
+                                     torch::ScalarType dtype,
+                                     const DistributedWorkerManager& workers,
+                                     int64_t reserved_memory_bytes)
     : model_args_(model_args),
       options_(options),
-      worker_clients_(worker_clients),
+      workers_(workers),
       dtype_(dtype),
-      world_size_(world_size),
       reserved_memory_bytes_(reserved_memory_bytes) {}
 
 KVCacheEstimateContext KVCapacityPlanner::observe_memory() const {
   KVCacheEstimateContext context;
   context.dtype = dtype_;
-  context.world_size = world_size_;
+  context.world_size =
+      get_workers_per_dp_rank(workers_.num_workers(), options_.dp_size()) /
+      options_.cp_size();
   context.reserved_memory_bytes = reserved_memory_bytes_;
   context.linear_state_cache_block_limit =
       get_npu_linear_state_cache_block_limit(model_args_.model_type());
@@ -89,21 +88,7 @@ KVCacheEstimateContext KVCapacityPlanner::observe_memory() const {
         static_cast<int64_t>(phy_pool.num_total()) *
         config.phy_page_granularity_size();
   } else {
-    CHECK(!worker_clients_.empty()) << "KV cache estimation requires workers";
-    std::vector<folly::SemiFuture<std::tuple<int64_t, int64_t>>> futures;
-    futures.reserve(worker_clients_.size());
-    for (const auto& worker : worker_clients_) {
-      futures.emplace_back(worker->estimate_kv_cache_capacity_async());
-    }
-    auto results = folly::collectAll(futures).get();
-    context.worker_memory.reserve(results.size());
-    for (size_t i = 0; i < results.size(); ++i) {
-      CHECK(results[i].hasValue())
-          << "Failed to estimate KV cache capacity for worker: " << i;
-      const auto& [available_memory, total_memory] = results[i].value();
-      context.worker_memory.emplace_back(
-          KVCacheMemorySnapshot{available_memory, total_memory});
-    }
+    context.worker_memory = workers_.query_worker_memory();
     if (config.enable_vmm_kvcache()) {
       const int64_t encoder_bytes =
           options_.encoder_cache_size_bytes(model_args_);
@@ -126,95 +111,81 @@ KVCacheEstimateContext KVCapacityPlanner::observe_memory() const {
   return context;
 }
 
-std::optional<VmmKVLayout> KVCapacityPlanner::prepare_virtual_memory(
-    const runtime::Options& options,
-    KVCacheCapacity& target,
-    const KVCacheCapacity* draft,
-    const std::function<size_t(int64_t)>& prepare_pool) {
-  const auto& config = KVCacheConfig::get_instance();
-  if (!config.enable_vmm_kvcache()) {
-    return std::nullopt;
-  }
-
-  CHECK(Platform::is_npu() && !options.devices().empty() &&
-        std::all_of(options.devices().begin(),
-                    options.devices().end(),
-                    [](const torch::Device& device) {
-                      return device.is_privateuseone();
-                    }))
-      << "Virtual KV cache requires NPU devices";
-  CHECK(!options.model_id().empty()) << "Virtual KV cache requires a model ID";
-  CHECK_EQ(options.layerwise_split_size(), 1)
-      << "Virtual KV cache does not support layerwise split";
-  CHECK(!config.enable_shared_kv_cache())
-      << "Virtual memory cannot use static shared KV cache slabs";
-
-  VmmKVLayout layout(target);
-  const bool virtual_weights = LoadConfig::get_instance().enable_vmm_weights();
-  if (draft != nullptr) {
-    CHECK(!virtual_weights &&
-          SpeculativeConfig::is_mtp_algorithm(options.speculative_algorithm()))
-        << "Virtual KV cache requires co-located MTP without virtual weights";
-    layout.append(VmmKVLayout(*draft));
-  }
-  const int64_t resident_bytes = layout.resident_bytes();
-  CHECK(!virtual_weights || resident_bytes == 0)
-      << "Virtual weight memory does not support hybrid linear-state caches.";
-
-  const size_t page_size = config.phy_page_granularity_size();
-  if (options.enable_disagg_pd() ||
-      options.instance_role() != InstanceRole::DEFAULT) {
-    CHECK(draft == nullptr && options.cache_namespace() == CacheNamespace::MAIN)
-        << "Virtual memory PD requires the main cache namespace only";
-    CHECK(!config.vmm_elastic())
-        << "Virtual memory PD requires a fixed pool (--vmm_elastic=false)";
-    CHECK_EQ(resident_bytes, 0)
-        << "Virtual memory PD supports only K/V/INDEX tensors";
-    layout.validate_pd_page_size(page_size);
-  }
-
-  // Page alignment depends on the combined target and draft tensor widths.
-  const size_t pages_per_group = layout.physical_pages(page_size);
-  const size_t blocks_per_group =
-      layout.page_layout(page_size).blocks_per_page();
-  const size_t total_pages = prepare_pool(resident_bytes);
-  target
-      .n_blocks(static_cast<int64_t>(total_pages / pages_per_group *
-                                     blocks_per_group))
-      .cache_size_in_bytes(static_cast<int64_t>(total_pages) * page_size +
-                           resident_bytes);
-  return layout;
-}
-
 KVCacheCapacity KVCapacityPlanner::estimate(
     int64_t shared_kpool_tail_len) const {
   auto context = observe_memory();
   context.shared_kpool_tail_len = shared_kpool_tail_len;
-  return KVCacheEstimator(model_args_).estimate(options_, context);
+  return estimate_kv_cache_capacity(model_args_, options_, context);
 }
 
 KVCachePlan KVCapacityPlanner::plan(
     const KVCapacityPlanner* draft_planner) const {
+  const auto& config = KVCacheConfig::get_instance();
+  const bool vmm = config.enable_vmm_kvcache();
+  const bool pd = options_.enable_disagg_pd() ||
+                  options_.instance_role() != InstanceRole::DEFAULT;
+  if (vmm) {
+    CHECK(Platform::is_npu() && !options_.devices().empty() &&
+          std::all_of(options_.devices().begin(),
+                      options_.devices().end(),
+                      [](const torch::Device& device) {
+                        return device.is_privateuseone();
+                      }))
+        << "Virtual KV cache requires NPU devices";
+    CHECK(!config.enable_shared_kv_cache())
+        << "Virtual memory cannot use static shared KV cache slabs";
+
+    if (pd) {
+      CHECK(!draft_planner &&
+            options_.cache_namespace() == CacheNamespace::MAIN)
+          << "Virtual memory PD requires the main cache namespace only";
+    }
+    if (draft_planner) {
+      CHECK(
+          !LoadConfig::get_instance().enable_vmm_weights() &&
+          SpeculativeConfig::is_mtp_algorithm(options_.speculative_algorithm()))
+          << "Virtual KV cache requires co-located MTP without virtual weights";
+    }
+  }
   KVCachePlan plan;
   plan.capacity = estimate();
   if (draft_planner) {
     plan.draft_capacity =
         draft_planner->estimate(plan.capacity.kpool_tail_len());
   }
-  plan.vmm_layout = prepare_virtual_memory(
-      options_,
-      plan.capacity,
-      plan.draft_capacity ? &*plan.draft_capacity : nullptr,
-      [this](int64_t resident_bytes) {
-        auto& coordinator = DistributedVmmCoordinator::get_instance();
-        coordinator.prepare_kv_cache_pool(
-            options_,
-            world_size_,
-            worker_clients_.size(),
-            resident_bytes,
-            options_.encoder_cache_size_bytes(model_args_));
-        return coordinator.get_num_total_phy_pages();
-      });
+  const auto& draft = plan.draft_capacity;
+  if (vmm) {
+    auto& target = plan.capacity;
+    VmmKVLayout layout(target);
+    if (draft) {
+      layout.append(VmmKVLayout(*draft));
+    }
+    const int64_t resident_bytes = layout.resident_bytes();
+    if (resident_bytes) {
+      CHECK(!LoadConfig::get_instance().enable_vmm_weights())
+          << "Virtual weight memory does not support hybrid linear-state "
+             "caches.";
+      CHECK(!pd) << "Virtual memory PD supports only K/V/INDEX tensors";
+    }
+    const auto page_size = config.phy_page_granularity_size();
+    if (pd) {
+      layout.validate_pd_page_size(page_size);
+    }
+    plan.vmm_layout = layout.page_layout(page_size);
+    auto& coordinator = DistributedVmmCoordinator::get_instance();
+    coordinator.prepare_kv_cache_pool(
+        options_,
+        workers_.num_workers(),
+        resident_bytes,
+        options_.encoder_cache_size_bytes(model_args_));
+    const auto total_pages = coordinator.get_num_total_phy_pages();
+    target.n_blocks(plan.vmm_layout->block_capacity(total_pages))
+        .cache_size_in_bytes(static_cast<int64_t>(total_pages) * page_size +
+                             resident_bytes);
+  } else if (draft && !plan.capacity.model_layout()->is_grouped()) {
+    plan.capacity = estimate_speculative_kv_cache_capacity(
+        std::move(plan.capacity), *draft);
+  }
   GAUGE_SET(total_kv_cache_size_in_kilobytes,
             plan.capacity.cache_size_in_bytes() / 1024);
   return plan;

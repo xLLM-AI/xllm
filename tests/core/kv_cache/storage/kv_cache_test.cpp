@@ -296,11 +296,10 @@ TEST(NativeKVCacheTest, FP8PagesMatchBudgetAndKeepLinearStateDtypes) {
   estimate.block_size = 16;
   estimate.cache_size_in_bytes = 1024 * 1024;
   estimate.max_seqs_per_batch = 4;
-  const KVCacheCapacity capacity = KVCacheEstimator(args).estimate(estimate);
+  const KVCacheCapacity capacity = estimate_kv_cache_capacity(args, estimate);
   const KVCacheShape shape(capacity, args, /*world_size=*/1);
   const auto paged = build_paged_cache_partition("",
                                                  *capacity.model_layout(),
-                                                 estimate.block_size,
                                                  /*enable_prefix_cache=*/true);
   ASSERT_TRUE(paged.has_value());
   ASSERT_EQ(paged->components().size(), 2U);
@@ -1171,7 +1170,8 @@ TEST(KVCacheTest, DeepSeekV41IndexScaleMatchesHistoryBudget) {
   const KVCacheCreateOptions storage(layout);
   ASSERT_EQ(layout.grouped_partitions().size(), 3u);
   for (const auto& partition : layout.grouped_partitions()) {
-    if (partition.is_sliding_window()) {
+    const auto pool = layout.cache_tables().pool(partition.id());
+    if (pool == BlockType::SWA) {
       continue;
     }
     const auto& owners =
@@ -1185,9 +1185,8 @@ TEST(KVCacheTest, DeepSeekV41IndexScaleMatchesHistoryBudget) {
     const int64_t bytes = tensors.key_cache.nbytes() +
                           tensors.index_cache.nbytes() +
                           tensors.indexer_cache_scale.nbytes();
-    EXPECT_EQ(
-        bytes,
-        layout.grouped_block_bytes(partition) * tensors.key_cache.size(0));
+    EXPECT_EQ(bytes,
+              layout.bytes_per_unit(pool) * tensors.key_cache.size(/*dim=*/0));
   }
 }
 
@@ -1590,7 +1589,6 @@ TEST(KVCacheTest, IndexerInt8ShapeUsesCapacityDecisionWhenGlobalIsAuto) {
   options.indexer_cache_dtype = "int8";
   options.cache_size_in_bytes = 1024 * 1024;
   options.block_size = 16;
-  options.n_local_kv_heads = 2;
 
   const KVCacheCapacity capacity =
       estimate_kv_cache_capacity(model_args, options);
@@ -1617,7 +1615,6 @@ TEST(KVCacheTest, IndexerAutoShapeUsesCapacityDecisionWhenGlobalIsInt8) {
   options.indexer_cache_dtype = "auto";
   options.cache_size_in_bytes = 1024 * 1024;
   options.block_size = 16;
-  options.n_local_kv_heads = 2;
 
   const KVCacheCapacity capacity =
       estimate_kv_cache_capacity(model_args, options);
@@ -1922,7 +1919,6 @@ TEST_F(HostKVCacheTest, HostLinearKPoolOnlyPreservesTailRoleAndAllowsStore) {
   estimate_options.kpool_layout = KPoolCacheLayout::COMPRESSED_WITH_TAIL;
   estimate_options.cache_size_in_bytes = 1024 * 1024;
   estimate_options.block_size = 16;
-  estimate_options.n_local_kv_heads = 1;
   estimate_options.max_seqs_per_batch = 3;
   estimate_options.num_speculative_tokens = 5;
   const KVCacheCapacity capacity =
@@ -1957,27 +1953,6 @@ TEST_F(HostKVCacheTest, HostLinearKPoolOnlyPreservesTailRoleAndAllowsStore) {
   for (size_t i = 1; i < device_tail_shape.size(); ++i) {
     EXPECT_EQ(tail.size(static_cast<int64_t>(i) + 1), device_tail_shape[i]);
   }
-
-  HostCacheValidationOptions validation;
-  validation.host_blocks_factor = 2.0;
-  validation.device_block_count = 128;
-  validation.supports_host_kv_offload = true;
-  validation.enable_kvcache_store = true;
-  validation.has_kpool_tail_shape = true;
-  validation.model_type = "glm5_next";
-  EXPECT_FALSE(validate_host_cache_options(validation).has_value());
-  validation.enable_kvcache_store = false;
-  EXPECT_FALSE(validate_host_cache_options(validation).has_value());
-}
-
-TEST_F(HostKVCacheConfigTest, AcceptsQuantizedIndexerCache) {
-  HostCacheValidationOptions options;
-  options.host_blocks_factor = 2.0;
-  options.device_block_count = 128;
-  options.supports_host_kv_offload = true;
-  options.indexer_cache_dtype = "int8";
-
-  EXPECT_FALSE(validate_host_cache_options(options).has_value());
 }
 
 TEST_F(HostKVCacheConfigTest, AcceptsDisaggregatedPrefillInstance) {
@@ -2247,7 +2222,6 @@ TEST(KVCacheTest, KPoolShapeRoundTripKeepsRequestTailSeparateFromPages) {
   options.kpool_layout = KPoolCacheLayout::COMPRESSED_WITH_TAIL;
   options.cache_size_in_bytes = 1024 * 1024;
   options.block_size = 16;
-  options.n_local_kv_heads = 1;
   options.max_seqs_per_batch = 3;
   options.num_speculative_tokens = 5;
   const KVCacheCapacity capacity = estimate_kv_cache_capacity(args, options);
@@ -2317,7 +2291,6 @@ TEST(KVCacheTest, SharedKPoolBudgetCoversBothModelsWithoutDoubleCounting) {
   options.kpool_layout = KPoolCacheLayout::COMPRESSED_WITH_TAIL;
   options.cache_size_in_bytes = 64 * 1024;
   options.block_size = 32;
-  options.n_local_kv_heads = 1;
   options.max_seqs_per_batch = 2;
   options.num_speculative_tokens = 5;
   KVCacheEstimateOptions draft_options = options;
@@ -2340,7 +2313,7 @@ TEST(KVCacheTest, SharedKPoolBudgetCoversBothModelsWithoutDoubleCounting) {
       ASSERT_NE(target_cap.num_linear_state_blocks(),
                 draft_cap.num_linear_state_blocks());
       const KVCacheCapacity plan =
-          plan_shared_kpool(target_cap, draft_cap, draft_args);
+          estimate_speculative_kv_cache_capacity(target_cap, draft_cap);
       const int64_t budget = std::min(target_cap.cache_size_in_bytes(),
                                       draft_cap.cache_size_in_bytes());
       const auto measure = [&](const KVCacheCapacity& target_capacity) {
@@ -2394,7 +2367,6 @@ TEST_P(DcpIndexerShapeTest, MatchesCapacityBudget) {
   options.cache_size_in_bytes = 1024 * 1024;
   options.block_size = 16;
   options.world_size = 1;
-  options.n_local_kv_heads = 2;
   options.kv_split_size = effective_kv_split_size();
 
   const auto element_count = [](const std::vector<int64_t>& dims) {

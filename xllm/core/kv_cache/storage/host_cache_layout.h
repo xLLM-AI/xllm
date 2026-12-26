@@ -40,16 +40,13 @@ struct HostCacheValidationOptions {
   bool enable_disagg_pd = false;
   bool enable_kvcache_store = false;
   InstanceRole instance_role = InstanceRole::DEFAULT;
-  bool has_key_cache_shape = true;
   bool has_grouped_cache_layout = false;
   bool supports_grouped_cache_offload = false;
   bool has_conv_cache_shape = false;
   bool has_ssm_cache_shape = false;
-  bool has_kpool_tail_shape = false;
   bool requires_indexer_row_folding = false;
   bool use_npu_nz_layout = false;
   std::string kv_cache_dtype = "auto";
-  std::string indexer_cache_dtype = "auto";
   std::string model_type;
 };
 

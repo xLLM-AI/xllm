@@ -26,6 +26,7 @@ limitations under the License.
 #include <json2pb/pb_to_json.h>
 
 #include <charconv>
+#include <filesystem>
 #include <limits>
 #include <type_traits>
 #include <utility>
@@ -34,11 +35,10 @@ limitations under the License.
 #include "api_service/chat_json_parser.h"
 #include "api_service/chat_request_decoder.h"
 #include "api_service/openai_http.h"
+#include "api_service/openai_json.h"
 #include "api_service/openai_request.h"
 #include "api_service/request_id.h"
 #include "api_service/rpc_request_metrics.h"
-#include "api_service/service_impl_factory.h"
-#include "api_service/serving_mode.h"
 #include "call.h"
 #include "chat.pb.h"
 #include "common.pb.h"
@@ -46,8 +46,11 @@ limitations under the License.
 #include "core/common/constants.h"
 #include "core/common/metrics.h"
 #include "core/common/types.h"
+#include "core/distributed_runtime/dit_master.h"
+#include "core/distributed_runtime/vlm_master.h"
 #include "core/distributed_runtime/xservice_client.h"
-#include "core/framework/config/distributed_config.h"
+#include "core/framework/config/model_config.h"
+#include "core/framework/model/model_path.h"
 #include "core/util/closure_guard.h"
 #include "embedding.pb.h"
 #include "image_generation.pb.h"
@@ -152,26 +155,69 @@ void write_control_http_status(brpc::Controller* controller,
 
 }  // namespace
 
-APIService::APIService(Master* master,
-                       const std::vector<std::string>& model_names,
-                       const std::vector<std::string>& model_repository_names,
-                       const std::vector<std::string>& model_versions)
-    : master_manager_(std::make_shared<MasterManager>()),
-      control_service_impl_(
-          std::make_unique<ControlServiceImpl>(master_manager_)) {
-  CHECK(master != nullptr);
-  CHECK(!model_names.empty());
-  default_model_ = model_names.front();
-  for (const auto& model_name : model_names) {
-    CHECK(master_manager_->register_external_master(model_name, master));
-  }
-  if (::xllm::DistributedConfig::get_instance().node_rank() != 0) {
+APIService::APIService(const std::shared_ptr<Master>& master)
+    : master_manager_(std::make_shared<MasterManager>(master)),
+      default_model_(master->options().model_id()) {
+  control_service_impl_ = std::make_unique<ControlServiceImpl>(master_manager_);
+  const Options& options = master->options();
+  if (options.node_rank() != 0) {
     return;
   }
-  system_fingerprint_ = api_service::openai_system_fingerprint(
-      master->options(), master->model_args());
-  ServiceImplFactory::create(
-      this, master, model_names, model_repository_names, model_versions);
+  const ModelArgs* model_args = master->model_args();
+  system_fingerprint_ =
+      api_service::openai_system_fingerprint(options, model_args);
+  init_model_services(master.get());
+  const auto path =
+      std::filesystem::path(options.model_path()).lexically_normal();
+  models_service_impl_ = std::make_unique<ModelsServiceImpl>(
+      std::vector<std::string>{default_model_},
+      std::vector<std::string>{util::get_model_repository_name(path)},
+      std::vector<std::string>{util::get_model_name(path)},
+      options.model_path(),
+      model_args ? model_args->max_position_embeddings() : 0,
+      master_manager_);
+}
+
+void APIService::init_model_services(Master* master) {
+  const std::vector<std::string> model_names{default_model_};
+  if (auto* dit_master = dynamic_cast<DiTMaster*>(master)) {
+    image_generation_service_impl_ =
+        std::make_unique<ImageGenerationServiceImpl>(dit_master, model_names);
+    video_generation_service_impl_ =
+        std::make_unique<VideoGenerationServiceImpl>(dit_master, model_names);
+    return;
+  }
+
+  anthropic_service_impl_ = std::make_unique<AnthropicServiceImpl>(
+      master, model_names, master_manager_);
+  completion_service_impl_ = std::make_unique<CompletionServiceImpl>(
+      master, model_names, master_manager_);
+  sample_service_impl_ =
+      std::make_unique<SampleServiceImpl>(master, model_names, master_manager_);
+  chat_service_impl_ = std::make_unique<ChatServiceImpl>(master_manager_);
+
+  auto* vlm_master = dynamic_cast<VLMMaster*>(master);
+  if (vlm_master) {
+    mm_embedding_service_impl_ =
+        std::make_unique<MMEmbeddingServiceImpl>(vlm_master, model_names);
+    audio_transcription_service_impl_ =
+        std::make_unique<SpeechToTextServiceImpl>(
+            vlm_master, model_names, /*task=*/SpeechToTextTask::TRANSCRIBE);
+    audio_translation_service_impl_ = std::make_unique<SpeechToTextServiceImpl>(
+        vlm_master, model_names, /*task=*/SpeechToTextTask::TRANSLATE);
+    if (!master->options().uses_python_model()) {
+      return;
+    }
+  }
+  if (!vlm_master || master->options().task_type() == "embed") {
+    embedding_service_impl_ = std::make_unique<EmbeddingServiceImpl>(
+        master, model_names, master_manager_);
+  }
+  rerank_service_impl_ = ModelConfig::get_instance().enable_qwen3_reranker()
+                             ? std::make_unique<Qwen3RerankServiceImpl>(
+                                   master, model_names, master_manager_)
+                             : std::make_unique<RerankServiceImpl>(
+                                   master, model_names, master_manager_);
 }
 
 void APIService::Completions(::google::protobuf::RpcController* controller,
@@ -188,8 +234,6 @@ void APIService::Completions(::google::protobuf::RpcController* controller,
     LOG(ERROR) << "brpc request | response | controller is null.";
     return;
   }
-  auto ctrl = reinterpret_cast<brpc::Controller*>(controller);
-
   if (completion_service_impl_) {
     completion_service_impl_->process_async_rpc_impl(request);
   }
@@ -443,11 +487,10 @@ void chat_completions_http_impl(ChatServiceImpl& service,
                                 std::string normalized,
                                 SelectedMaster master,
                                 const std::string& system_fingerprint) {
-  constexpr ServingMode mode = std::is_same_v<ChatCall, MMChatCall>
-                                   ? ServingMode::VLM
-                                   : ServingMode::LLM;
+  constexpr EngineType engine_type =
+      std::is_same_v<ChatCall, MMChatCall> ? EngineType::VLM : EngineType::LLM;
   auto [preprocess_status, processed_json] =
-      ChatJsonParser::get(mode).preprocess(std::move(normalized));
+      ChatJsonParser::get(engine_type).preprocess(std::move(normalized));
   if (!preprocess_status.ok()) {
     api_service::write_openai_error(
         ctrl, preprocess_status.code(), preprocess_status.message());

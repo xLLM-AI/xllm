@@ -36,24 +36,6 @@ class ProfileTestMaster final : public Master {
   const ModelArgs* model_args() const override { return nullptr; }
 };
 
-TEST(ControlProfileTest, MissingMasterPreservesErrorsRegardlessOfGlobalGate) {
-  ProfileConfig& config = ProfileConfig::get_instance();
-  const bool previous_enabled = config.enable_online_profile();
-  ScopeGuard restore([&] { config.enable_online_profile(previous_enabled); });
-  auto manager = std::make_shared<MasterManager>();
-  ControlServiceImpl service(manager);
-
-  for (const bool enabled : {false, true}) {
-    config.enable_online_profile(enabled);
-    const Status start = service.start_profile();
-    EXPECT_EQ(start.code(), StatusCode::UNKNOWN);
-    EXPECT_EQ(start.message(), "No master available to start profiling");
-    const Status stop = service.stop_profile();
-    EXPECT_EQ(stop.code(), StatusCode::UNKNOWN);
-    EXPECT_EQ(stop.message(), "No master available to stop profiling");
-  }
-}
-
 TEST(ControlProfileTest, GateFollowsDefaultInstanceInsteadOfGlobalConfig) {
   if (Platform::device_count() < 1) {
     GTEST_SKIP() << "Master construction requires a visible device.";
@@ -67,59 +49,30 @@ TEST(ControlProfileTest, GateFollowsDefaultInstanceInsteadOfGlobalConfig) {
     parallel = previous_parallel;
   });
 
-  Options disabled_options;
-  disabled_options.backend(/*value=*/"llm")
-      .enable_online_profile(/*value=*/false);
-  Options enabled_options;
-  enabled_options.backend(/*value=*/"llm")
-      .enable_online_profile(/*value=*/true);
-  auto manager = std::make_shared<MasterManager>();
-  ASSERT_TRUE(manager->register_master(
-      /*model_id=*/"disabled",
-      std::make_unique<ProfileTestMaster>(disabled_options)));
-  ASSERT_TRUE(manager->register_master(
-      /*model_id=*/"enabled",
-      std::make_unique<ProfileTestMaster>(enabled_options)));
-  ControlServiceImpl service(manager);
-
-  struct ProfileCase {
-    const char* model_id;
-    bool global_enabled;
-    StatusCode expected_code;
-    const char* start_message;
-    const char* stop_message;
-  };
+  Options options;
+  options.backend(/*value=*/"llm").model_id(/*value=*/"default");
   constexpr char kDisabledMessage[] =
       "Profiling is disabled. Start the server with "
       "--enable_online_profile=true.";
-  const ProfileCase cases[] = {{"disabled",
-                                true,
-                                StatusCode::UNAVAILABLE,
-                                kDisabledMessage,
-                                kDisabledMessage},
-                               {"enabled",
-                                false,
-                                StatusCode::UNKNOWN,
-                                "Failed to start profiler",
-                                "Failed to stop profiler"},
-                               {"disabled",
-                                true,
-                                StatusCode::UNAVAILABLE,
-                                kDisabledMessage,
-                                kDisabledMessage}};
 
-  // The stub has no profiling backend, so passing the gate reaches the
-  // existing unsupported-master failure without starting a profiler.
-  for (const ProfileCase& test_case : cases) {
-    SCOPED_TRACE(test_case.model_id);
-    ASSERT_TRUE(manager->set_default_model(test_case.model_id));
-    config.enable_online_profile(test_case.global_enabled);
+  for (const bool instance_enabled : {false, true}) {
+    SCOPED_TRACE(instance_enabled);
+    config.enable_online_profile(!instance_enabled);
+    auto manager =
+        std::make_shared<MasterManager>(std::make_shared<ProfileTestMaster>(
+            options.enable_online_profile(instance_enabled)));
+    ControlServiceImpl service(manager);
+
+    const StatusCode code =
+        instance_enabled ? StatusCode::UNKNOWN : StatusCode::UNAVAILABLE;
     const Status start = service.start_profile();
+    EXPECT_EQ(start.code(), code);
+    EXPECT_EQ(start.message(),
+              instance_enabled ? "Failed to start profiler" : kDisabledMessage);
     const Status stop = service.stop_profile();
-    EXPECT_EQ(start.code(), test_case.expected_code);
-    EXPECT_EQ(start.message(), test_case.start_message);
-    EXPECT_EQ(stop.code(), test_case.expected_code);
-    EXPECT_EQ(stop.message(), test_case.stop_message);
+    EXPECT_EQ(stop.code(), code);
+    EXPECT_EQ(stop.message(),
+              instance_enabled ? "Failed to stop profiler" : kDisabledMessage);
   }
 }
 

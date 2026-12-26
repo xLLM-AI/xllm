@@ -21,7 +21,6 @@ limitations under the License.
 #include <memory>
 #include <optional>
 #include <string>
-#include <thread>
 #include <vector>
 
 #include "common/options.h"
@@ -80,12 +79,6 @@ class LLMMaster : public Master {
                             std::vector<RequestParams> sp,
                             BatchOutputCallback callback);
 
-  // handle rpc response, send stream generations to xllm service
-  bool handle_rpc_response(const RequestOutput& output);
-
-  std::vector<bool> handle_rpc_responses(
-      const std::vector<RequestOutput>& outputs);
-
   const Tokenizer& tokenizer() const {
     CHECK(tokenizer_ != nullptr)
         << "tokenizer() is only available on the leader rank (node_rank == 0).";
@@ -123,8 +116,8 @@ class LLMMaster : public Master {
 
   bool unlink_p2p(const std::vector<std::string>& remote_addrs);
 
-  bool start_profile();
-  bool stop_profile();
+  bool start_profile() override;
+  bool stop_profile() override;
 
  private:
   template <typename Input>
@@ -135,7 +128,6 @@ class LLMMaster : public Master {
   std::shared_ptr<KVTransferCoordinator> kv_transfer_coordinator_;
 
   MasterStatus master_status_;
-  XServiceClient* xservice_client_ = nullptr;
 
   // Shared workers outlive the scheduler and every engine using them.
   std::shared_ptr<DistributedWorkerManager> distributed_worker_manager_;
@@ -154,9 +146,6 @@ class LLMMaster : public Master {
   // model args
   ModelArgs model_args_;
 
-  // thread pool for handling requests
-  std::unique_ptr<ThreadPool> threadpool_;
-
   // we don't know if tokenizer is thread safe, so we create one for each thread
   // for now
   std::unique_ptr<Tokenizer> tokenizer_;
@@ -166,12 +155,6 @@ class LLMMaster : public Master {
 
   // builds Request aggregates from prompts/messages + RequestParams
   std::unique_ptr<LLMRequestFactory> request_factory_;
-
-  // thread for moving forward the scheduler
-  std::thread loop_thread_;
-
-  // flag to stop the loop
-  std::atomic_bool stoped_{false};
 
   // flag to indicate if the handler is running
   std::atomic_bool running_{false};

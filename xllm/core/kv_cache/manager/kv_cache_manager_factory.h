@@ -15,8 +15,6 @@ limitations under the License.
 
 #pragma once
 
-#include <torch/types.h>
-
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -32,7 +30,7 @@ namespace xllm {
 class KVTransferCoordinatorBase;
 class ModelArgs;
 class PrefillPolicy;
-class VmmKVLayout;
+class VmmKVPageLayout;
 
 struct KVCacheManagerFactoryResult final {
   std::unique_ptr<KVCacheManager> manager;
@@ -44,15 +42,13 @@ class KVCacheManagerFactory final {
   static KVCacheManagerFactoryResult create(
       const KVCacheCapacity& kv_cache_capacity,
       const ModelArgs& model_args,
-      int64_t world_size,
-      torch::ScalarType dtype,
       KVCacheManagerOptions options,
       const PrefillPolicy& prefill_policy,
       std::shared_ptr<KVTransferCoordinatorBase> transfer_coordinator,
       int32_t dp_size = 1,
       std::optional<HostCacheValidationOptions> host_validation_options =
           std::nullopt,
-      const VmmKVLayout* shared_vmm_layout = nullptr);
+      const VmmKVPageLayout* vmm_layout = nullptr);
 };
 
 }  // namespace xllm

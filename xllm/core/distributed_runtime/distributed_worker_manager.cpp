@@ -18,9 +18,11 @@ limitations under the License.
 #include <folly/futures/Future.h>
 #include <glog/logging.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <thread>
+#include <tuple>
 #include <unordered_set>
 #include <utility>
 
@@ -30,8 +32,7 @@ limitations under the License.
 #include "core/distributed_runtime/worker_server.h"
 #include "core/framework/config/service_config.h"
 #include "core/framework/parallel_state/parallel_args.h"
-#include "core/kv_cache/manager/kv_cache_manager.h"
-#include "core/kv_cache/transfer/kv_store_backend.h"
+#include "core/kv_cache/layout/kv_cache_estimation.h"
 #include "core/transport/worker_transport.h"
 #include "kv_cache.pb.h"
 #if defined(USE_CUDA) || defined(USE_MLU) || defined(USE_DCU)
@@ -42,6 +43,14 @@ limitations under the License.
 #include "server/xllm_server_registry.h"
 
 namespace xllm {
+namespace {
+bool all_workers_succeeded(std::vector<folly::SemiFuture<bool>>& futures) {
+  const auto results = folly::collectAll(futures).get();
+  return std::all_of(results.begin(), results.end(), [](const auto& result) {
+    return result.value();
+  });
+}
+}  // namespace
 
 bool DistributedWorkerManager::init_model(const std::string& model_path,
                                           int32_t random_seed,
@@ -52,22 +61,53 @@ bool DistributedWorkerManager::init_model(const std::string& model_path,
     futures.push_back(
         worker->init_model_async(model_path, random_seed, master_status));
   }
-  const auto results = folly::collectAll(futures).get();
-  for (const auto& result : results) {
-    if (!result.value()) {
-      return false;
-    }
-  }
-  return true;
+  return all_workers_succeeded(futures);
 }
 
-void DistributedWorkerManager::connect_global_kv_store(
-    KVCacheManager& manager,
-    const runtime::Options& options) const {
-  CHECK(!worker_clients_.empty() &&
-        worker_clients_.size() % options.dp_size() == 0);
-  const size_t workers_per_dp = worker_clients_.size() / options.dp_size();
-  std::vector<StoreKeyPrefixes> layouts(options.dp_size());
+std::vector<KVCacheMemorySnapshot>
+DistributedWorkerManager::query_worker_memory() const {
+  std::vector<KVCacheMemorySnapshot> snapshots;
+  CHECK(!worker_clients_.empty()) << "KV cache estimation requires workers";
+  std::vector<folly::SemiFuture<std::tuple<int64_t, int64_t>>> futures;
+  futures.reserve(worker_clients_.size());
+  for (const auto& worker : worker_clients_) {
+    futures.emplace_back(worker->estimate_kv_cache_capacity_async());
+  }
+  auto results = folly::collectAll(futures).get();
+  snapshots.reserve(results.size());
+  for (size_t i = 0; i < results.size(); ++i) {
+    CHECK(results[i].hasValue())
+        << "Failed to estimate KV cache capacity for worker: " << i;
+    const auto& [available_memory, total_memory] = results[i].value();
+    snapshots.emplace_back(
+        KVCacheMemorySnapshot{available_memory, total_memory});
+  }
+  return snapshots;
+}
+
+bool DistributedWorkerManager::allocate_kv_cache(
+    const KVCacheAllocation& allocation,
+    InstanceRole instance_role) const {
+  std::vector<folly::SemiFuture<bool>> futures;
+  futures.reserve(worker_clients_.size());
+  if (instance_role == InstanceRole::DEFAULT) {
+    for (const auto& worker : worker_clients_) {
+      futures.emplace_back(worker->allocate_kv_cache_async(allocation));
+    }
+  } else {
+    for (const auto& worker : worker_clients_) {
+      futures.emplace_back(
+          worker->allocate_kv_cache_with_transfer_async(allocation));
+    }
+  }
+  return all_workers_succeeded(futures);
+}
+
+std::vector<StoreKeyPrefixes> DistributedWorkerManager::get_store_key_layouts(
+    int32_t dp_size) const {
+  CHECK(!worker_clients_.empty() && worker_clients_.size() % dp_size == 0);
+  const size_t workers_per_dp = worker_clients_.size() / dp_size;
+  std::vector<StoreKeyPrefixes> layouts(dp_size);
   for (size_t rank = 0; rank < worker_clients_.size(); ++rank) {
     proto::StoreKeyLayout layout;
     worker_clients_[rank]->get_store_key_layout(&layout);
@@ -77,21 +117,7 @@ void DistributedWorkerManager::connect_global_kv_store(
           entry.key_prefix());
     }
   }
-  KVStoreConnectionConfig config;
-  config.localhost_name = make_store_local_hostname(
-      options.store_local_hostname(), worker_clients_.size());
-  config.metadata_server = options.store_metadata_server();
-  config.backend = options.store_backend();
-  config.protocol = options.store_protocol();
-  if (config.protocol == "rdma") {
-    config.rdma_devices = options.store_rdma_devices();
-  }
-  config.timeout_ms = options.prefetch_timeout();
-  config.max_inflight_lookups = options.max_inflight_lookups();
-  config.master_server_address = options.store_master_server_address();
-  manager.configure_store(
-      {KVStoreBackend::create_metadata(config, std::move(layouts)),
-       options.prefetch_timeout()});
+  return layouts;
 }
 
 DistributedWorkerManager::DistributedWorkerManager(
@@ -221,12 +247,9 @@ bool DistributedWorkerManager::link_cluster(
     futures.emplace_back(std::move(future));
   }
 
-  auto results = folly::collectAll(futures).get();
-  for (const auto& result : results) {
-    if (!result.value()) {
-      LOG(ERROR) << "Link cluster failed.";
-      return false;
-    }
+  if (!all_workers_succeeded(futures)) {
+    LOG(ERROR) << "Link cluster failed.";
+    return false;
   }
   return true;
 }
@@ -272,12 +295,9 @@ bool DistributedWorkerManager::unlink_cluster(
     futures.emplace_back(std::move(future));
   }
 
-  auto results = folly::collectAll(futures).get();
-  for (const auto& result : results) {
-    if (!result.value()) {
-      LOG(ERROR) << "Unlink cluster failed.";
-      return false;
-    }
+  if (!all_workers_succeeded(futures)) {
+    LOG(ERROR) << "Unlink cluster failed.";
+    return false;
   }
   return true;
 }
@@ -312,12 +332,9 @@ bool DistributedWorkerManager::link_p2p(
     futures.emplace_back(std::move(future));
   }
 
-  auto results = folly::collectAll(futures).get();
-  for (const auto& result : results) {
-    if (!result.value()) {
-      LOG(ERROR) << "Link P2P failed.";
-      return false;
-    }
+  if (!all_workers_succeeded(futures)) {
+    LOG(ERROR) << "Link P2P failed.";
+    return false;
   }
   return true;
 }
@@ -352,12 +369,9 @@ bool DistributedWorkerManager::unlink_p2p(
     futures.emplace_back(std::move(future));
   }
 
-  auto results = folly::collectAll(futures).get();
-  for (const auto& result : results) {
-    if (!result.value()) {
-      LOG(ERROR) << "Unlink P2P failed.";
-      return false;
-    }
+  if (!all_workers_succeeded(futures)) {
+    LOG(ERROR) << "Unlink P2P failed.";
+    return false;
   }
   return true;
 }

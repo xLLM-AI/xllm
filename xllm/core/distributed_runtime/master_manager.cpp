@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <glog/logging.h>
 
+#include <atomic>
 #include <mutex>
 #include <utility>
 
@@ -24,107 +25,43 @@ limitations under the License.
 #include "core/distributed_runtime/master.h"
 #include "core/distributed_runtime/master_factory.h"
 #include "core/distributed_runtime/vlm_master.h"
+#include "core/framework/config/load_config.h"
 
 namespace xllm {
 
-namespace {
-
-MasterManager::MasterHandle make_external_master_handle(Master* master) {
-  return MasterManager::MasterHandle(master, [](Master* /*unused*/) {});
-}
-
 template <typename Function>
-bool dispatch_generation_master(Master* master,
-                                const char* unsupported_message,
-                                std::string* error_message,
-                                Function&& function) {
-  if (auto* llm = dynamic_cast<LLMMaster*>(master)) {
+Status MasterManager::dispatch_generation_master(
+    const std::string& model_id,
+    StatusCode missing_code,
+    const char* unsupported_message,
+    Function&& function) {
+  const auto master = find_master(model_id);
+  if (!master) {
+    LOG(ERROR) << "Master for model " << model_id << " not found";
+    return {missing_code, "Master for model not found"};
+  }
+  if (auto* llm = dynamic_cast<LLMMaster*>(master.get())) {
     return function(llm);
   }
-  if (auto* vlm = dynamic_cast<VLMMaster*>(master)) {
+  if (auto* vlm = dynamic_cast<VLMMaster*>(master.get())) {
     return function(vlm);
   }
-  if (error_message != nullptr) {
-    *error_message = unsupported_message;
-  }
-  return false;
+  return {StatusCode::UNKNOWN, unsupported_message};
 }
 
-}  // namespace
-
-MasterManager::~MasterManager() { shutdown(); }
-
-bool MasterManager::register_master(std::string model_id,
-                                    std::unique_ptr<Master> master) {
-  if (model_id.empty() || master == nullptr) {
-    return false;
-  }
-
-  MasterHandle handle(std::move(master));
-  bool registered = false;
-  {
-    std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
-    std::unique_lock<std::shared_mutex> lock(mutex_);
-    if (!shutdown_started_ && !masters_.contains(model_id)) {
-      const bool is_default = default_model_.empty();
-      masters_.emplace(std::move(model_id), std::move(handle));
-      if (is_default) {
-        default_model_ = masters_.begin()->first;
-      }
-      registered = true;
-    }
-  }
-  return registered;
-}
-
-bool MasterManager::register_external_master(const std::string& model_id,
-                                             Master* master) {
-  if (model_id.empty() || master == nullptr) {
-    return false;
-  }
-
-  MasterHandle handle = make_external_master_handle(master);
-  bool registered = false;
-  {
-    std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
-    std::unique_lock<std::shared_mutex> lock(mutex_);
-    if (!shutdown_started_ && !masters_.contains(model_id)) {
-      const bool is_default = default_model_.empty();
-      masters_.emplace(model_id, std::move(handle));
-      if (is_default) {
-        default_model_ = model_id;
-      }
-      registered = true;
-    }
-  }
-  return registered;
-}
-
-bool MasterManager::has_master(const std::string& model_id) const {
-  std::shared_lock<std::shared_mutex> lock(mutex_);
-  return masters_.contains(model_id);
+MasterManager::MasterManager(MasterHandle primary_master)
+    : primary_master_(std::move(primary_master)) {
+  CHECK(primary_master_);
+  const auto& model_id = primary_master_->options().model_id();
+  CHECK(!model_id.empty());
+  masters_.emplace(model_id, primary_master_);
 }
 
 MasterManager::MasterHandle MasterManager::find_master(
     const std::string& model_id) const {
   std::shared_lock<std::shared_mutex> lock(mutex_);
   auto it = masters_.find(model_id);
-  if (it == masters_.end()) {
-    return nullptr;
-  }
-  return it->second;
-}
-
-MasterManager::MasterHandle MasterManager::default_master() const {
-  std::shared_lock<std::shared_mutex> lock(mutex_);
-  if (default_model_.empty()) {
-    return nullptr;
-  }
-  auto it = masters_.find(default_model_);
-  if (it == masters_.end()) {
-    return nullptr;
-  }
-  return it->second;
+  return it == masters_.end() ? nullptr : it->second;
 }
 
 std::vector<std::string> MasterManager::model_ids() const {
@@ -137,145 +74,99 @@ std::vector<std::string> MasterManager::model_ids() const {
   return ids;
 }
 
-bool MasterManager::set_default_model(const std::string& model_id) {
-  std::unique_lock<std::shared_mutex> lock(mutex_);
-  if (!masters_.contains(model_id)) {
-    return false;
-  }
-  default_model_ = model_id;
-  return true;
-}
-
-bool MasterManager::fork_master(const Options& options,
-                                std::string* error_message) {
+Status MasterManager::fork_master(const Options& options) {
   if (options.model_id().empty()) {
-    if (error_message != nullptr) {
-      *error_message = "Forked master model id is empty";
-    }
-    return false;
+    return {StatusCode::UNKNOWN, "Forked master model id is empty"};
   }
 
-  std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
-  const MasterHandle primary_master = default_master();
+  std::lock_guard lifecycle_lock(lifecycle_mutex_);
   const bool is_python_vlm =
-      dynamic_cast<VLMMaster*>(primary_master.get()) != nullptr &&
-      primary_master->options().uses_python_model();
-  if (dynamic_cast<LLMMaster*>(primary_master.get()) == nullptr &&
+      dynamic_cast<VLMMaster*>(primary_master_.get()) != nullptr &&
+      primary_master_->options().uses_python_model();
+  if (dynamic_cast<LLMMaster*>(primary_master_.get()) == nullptr &&
       !is_python_vlm) {
-    if (error_message != nullptr) {
-      *error_message = "fork master requires an LLM or Python VLM master";
-    }
-    return false;
+    return {StatusCode::UNKNOWN,
+            "fork master requires an LLM or Python VLM master"};
   }
 
-  {
-    std::shared_lock<std::shared_mutex> lock(mutex_);
-    if (shutdown_started_) {
-      if (error_message != nullptr) {
-        *error_message = "Master manager has been shut down";
-      }
-      return false;
-    }
-    if (masters_.contains(options.model_id())) {
-      LOG(INFO) << "Master for model " << options.model_id()
-                << " already exists";
-      return true;
-    }
+  if (find_master(options.model_id())) {
+    return {};
   }
 
-  auto master = fork_generation_master(*primary_master, options);
-  if (master == nullptr) {
-    if (error_message != nullptr) {
-      *error_message = "Failed to fork master: " + options.model_id();
-    }
-    return false;
+  if (!LoadConfig::get_instance().enable_vmm_weights()) {
+    return {StatusCode::UNKNOWN,
+            "fork master requires --enable_vmm_weights=true"};
   }
+  static std::atomic<int64_t> server_idx{1};
+  Options new_options = primary_master_->options();
+
+  new_options.model_id() = options.model_id();
+  new_options.model_path() = options.model_path();
+  new_options.master_node_addr() = options.master_node_addr();
+  new_options.master_status() = options.master_status();
+  if (options.nnodes() > 0 && new_options.nnodes() >= options.nnodes()) {
+    new_options.nnodes() = options.nnodes();
+  }
+  if (options.dp_size() > 0 && new_options.dp_size() >= options.dp_size()) {
+    new_options.dp_size() = options.dp_size();
+  }
+  new_options.validate();
+  new_options.server_idx() =
+      server_idx.fetch_add(/*arg=*/1, std::memory_order_relaxed);
+  MasterHandle master = create_master(new_options);
+  master->run();
 
   // A forked master may start in a sleeping state. Reserve the sleeping
   // sentinel before publishing it so requests cannot race initialization.
-  const bool is_sleeping = dispatch_generation_master(
-      master.get(),
-      "Forked master does not support generation",
-      error_message,
-      [](auto* generation_master) { return generation_master->is_sleeping(); });
-  if (is_sleeping && !master->get_rate_limiter()->try_set_sleeping()) {
+  if (options.master_status() != MasterStatus::WAKEUP &&
+      !master->get_rate_limiter()->try_set_sleeping()) {
     const int32_t num_requests =
         master->get_rate_limiter()->get_num_concurrent_requests();
     LOG(ERROR) << "Cannot sleep model " << options.model_id() << " with "
                << num_requests << " in-flight requests";
-    if (error_message != nullptr) {
-      *error_message = "Cannot sleep model with in-flight requests";
-    }
-    return false;
+    return {StatusCode::UNKNOWN, "Cannot sleep model with in-flight requests"};
   }
 
-  MasterHandle handle(std::move(master));
   std::unique_lock<std::shared_mutex> lock(mutex_);
-  if (shutdown_started_) {
-    if (error_message != nullptr) {
-      *error_message = "Master manager has been shut down";
-    }
-    return false;
-  }
-  if (!masters_.emplace(options.model_id(), std::move(handle)).second) {
-    LOG(INFO) << "Master for model " << options.model_id() << " already exists";
-  }
-  return true;
+  masters_.emplace(options.model_id(), std::move(master));
+  return {};
 }
 
-bool MasterManager::sleep(const std::string& model_id,
-                          MasterStatus master_status,
-                          std::string* error_message) {
+Status MasterManager::sleep(const std::string& model_id,
+                            MasterStatus master_status) {
   if (master_status != MasterStatus::LIGHT_SLEEP &&
       master_status != MasterStatus::DEEP_SLEEP) {
     LOG(ERROR) << "Invalid sleep status: " << master_status.to_proto();
-    if (error_message != nullptr) {
-      *error_message = "Invalid sleep status";
-    }
-    return false;
+    return {StatusCode::UNKNOWN, "Invalid sleep status"};
   }
 
-  std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
-  const MasterHandle master = find_master(model_id);
-  if (master == nullptr) {
-    LOG(ERROR) << "Master for model " << model_id << " not found";
-    if (error_message != nullptr) {
-      *error_message = "Master for model not found";
-    }
-    return false;
-  }
-
+  std::lock_guard lifecycle_lock(lifecycle_mutex_);
   return dispatch_generation_master(
-      master.get(),
+      model_id,
+      /*missing_code=*/StatusCode::UNKNOWN,
       "Sleep is only supported for text generation masters",
-      error_message,
-      [&](auto* generation_master) {
+      [&](auto* generation_master) -> Status {
         if (generation_master->is_sleeping()) {
           LOG(INFO) << "Master for model " << model_id
                     << " is already sleeping";
-          if (error_message != nullptr) {
-            *error_message = "Master for model is already sleeping";
-          }
-          return false;
+          return {StatusCode::UNKNOWN, "Master for model is already sleeping"};
         }
 
-        RateLimiter* rate_limiter = master->get_rate_limiter();
+        RateLimiter* rate_limiter = generation_master->get_rate_limiter();
         if (!rate_limiter->try_set_sleeping()) {
           const int32_t num_requests =
               rate_limiter->get_num_concurrent_requests();
           LOG(ERROR) << "Cannot sleep model " << model_id << " with "
                      << num_requests << " in-flight requests";
-          if (error_message != nullptr) {
-            *error_message = "Cannot sleep model with in-flight requests";
-          }
-          return false;
+          return {StatusCode::UNKNOWN,
+                  "Cannot sleep model with in-flight requests"};
         }
 
         const MasterStatus previous_status =
             generation_master->get_master_status();
         generation_master->set_master_status(master_status);
         if (generation_master->sleep()) {
-          return true;
+          return {};
         }
 
         // Worker RPC failure cannot undo released mappings. Keep admission
@@ -284,11 +175,9 @@ bool MasterManager::sleep(const std::string& model_id,
         if (generation_master->requires_wakeup()) {
           LOG(ERROR) << "Failed to sleep model " << model_id
                      << "; memory remains suspended and admission is blocked";
-          if (error_message != nullptr) {
-            *error_message =
-                "Failed to sleep model; memory remains suspended, retry wakeup";
-          }
-          return false;
+          return {
+              StatusCode::UNKNOWN,
+              "Failed to sleep model; memory remains suspended, retry wakeup"};
         }
 
         generation_master->set_master_status(previous_status);
@@ -298,200 +187,108 @@ bool MasterManager::sleep(const std::string& model_id,
         }
         LOG(ERROR) << "Failed to sleep model " << model_id << " from status "
                    << previous_status.to_proto();
-        if (error_message != nullptr) {
-          *error_message = "Failed to sleep model";
-        }
-        return false;
+        return {StatusCode::UNKNOWN, "Failed to sleep model"};
       });
 }
 
-bool MasterManager::wakeup(const std::string& model_id,
-                           const WakeupOptions& options,
-                           std::string* error_message) {
-  std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
-  const MasterHandle master = find_master(model_id);
-  if (master == nullptr) {
-    LOG(ERROR) << "Master for model " << model_id << " not found";
-    if (error_message != nullptr) {
-      *error_message = "Master for model not found";
-    }
-    return false;
-  }
-
+Status MasterManager::wakeup(const std::string& model_id,
+                             const WakeupOptions& options) {
+  std::lock_guard lifecycle_lock(lifecycle_mutex_);
   return dispatch_generation_master(
-      master.get(),
+      model_id,
+      /*missing_code=*/StatusCode::UNKNOWN,
       "Wakeup is only supported for text generation masters",
-      error_message,
-      [&](auto* generation_master) {
+      [&](auto* generation_master) -> Status {
         if (!generation_master->is_sleeping()) {
           LOG(INFO) << "Master for model " << model_id << " is already awake";
-          if (error_message != nullptr) {
-            *error_message = "Master for model is already awake";
-          }
-          return false;
+          return {StatusCode::UNKNOWN, "Master for model is already awake"};
         }
 
-        RateLimiter* rate_limiter = master->get_rate_limiter();
+        RateLimiter* rate_limiter = generation_master->get_rate_limiter();
         if (!rate_limiter->is_sleeping()) {
           LOG(ERROR) << "Cannot wakeup model " << model_id
                      << " because its rate limiter is not sleeping";
-          if (error_message != nullptr) {
-            *error_message =
-                "Cannot wakeup model with an inconsistent rate limiter";
-          }
-          return false;
+          return {StatusCode::UNKNOWN,
+                  "Cannot wakeup model with an inconsistent rate limiter"};
         }
 
-        const bool has_remote_weights = !options.remote_addrs.empty();
-        const bool wakeup_succeeded = has_remote_weights
-                                          ? generation_master->wakeup(options)
-                                          : generation_master->wakeup();
-        if (!wakeup_succeeded) {
+        if (!generation_master->wakeup(options)) {
+          const bool has_remote_weights = !options.remote_addrs.empty();
           LOG(ERROR) << "Failed to wakeup model " << model_id
                      << (has_remote_weights ? " with remote weight transfer"
                                             : "");
-          if (error_message != nullptr) {
-            *error_message =
-                has_remote_weights
-                    ? "Failed to wakeup model with remote weight transfer"
-                    : "Failed to wakeup model";
-          }
-          return false;
+          return {StatusCode::UNKNOWN,
+                  has_remote_weights
+                      ? "Failed to wakeup model with remote weight transfer"
+                      : "Failed to wakeup model"};
         }
 
         if (!rate_limiter->try_wakeup()) {
           LOG(ERROR) << "Failed to restore rate limiter for model " << model_id;
-          if (error_message != nullptr) {
-            *error_message = "Failed to restore rate limiter";
-          }
-          return false;
+          return {StatusCode::UNKNOWN, "Failed to restore rate limiter"};
         }
 
         generation_master->set_master_status(MasterStatus::WAKEUP);
-        return true;
+        return {};
       });
 }
 
-bool MasterManager::link_p2p(const std::string& model_id,
-                             const std::vector<std::string>& remote_addrs,
-                             std::string* error_message) {
-  std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
-  const MasterHandle master = find_master(model_id);
-  if (master == nullptr) {
-    if (error_message != nullptr) {
-      *error_message = "Master for model not found";
-    }
-    return false;
-  }
-
+Status MasterManager::link_p2p(const std::string& model_id,
+                               const std::vector<std::string>& remote_addrs) {
+  std::lock_guard lifecycle_lock(lifecycle_mutex_);
   return dispatch_generation_master(
-      master.get(),
+      model_id,
+      /*missing_code=*/StatusCode::NOT_FOUND,
       "P2P linking is only supported for text generation masters",
-      error_message,
-      [&](auto* generation_master) {
+      [&](auto* generation_master) -> Status {
         if (!generation_master->link_p2p(remote_addrs)) {
-          if (error_message != nullptr) {
-            *error_message = "Failed to link P2P peers";
-          }
-          return false;
+          return {StatusCode::UNKNOWN, "Failed to link P2P peers"};
         }
-        return true;
+        return {};
       });
 }
 
-bool MasterManager::unlink_p2p(const std::string& model_id,
-                               const std::vector<std::string>& remote_addrs,
-                               std::string* error_message) {
-  std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
-  const MasterHandle master = find_master(model_id);
-  if (master == nullptr) {
-    if (error_message != nullptr) {
-      *error_message = "Master for model not found";
-    }
-    return false;
-  }
-
+Status MasterManager::unlink_p2p(const std::string& model_id,
+                                 const std::vector<std::string>& remote_addrs) {
+  std::lock_guard lifecycle_lock(lifecycle_mutex_);
   return dispatch_generation_master(
-      master.get(),
+      model_id,
+      /*missing_code=*/StatusCode::NOT_FOUND,
       "P2P unlinking is only supported for text generation masters",
-      error_message,
-      [&](auto* generation_master) {
+      [&](auto* generation_master) -> Status {
         if (!generation_master->unlink_p2p(remote_addrs)) {
-          if (error_message != nullptr) {
-            *error_message = "Failed to unlink P2P peers";
-          }
-          return false;
+          return {StatusCode::UNKNOWN, "Failed to unlink P2P peers"};
         }
-        return true;
+        return {};
       });
 }
 
 Status MasterManager::start_profile() {
-  std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
-  const MasterHandle master = default_master();
-  if (master == nullptr) {
-    return {StatusCode::UNKNOWN, "No master available to start profiling"};
-  }
-  if (!master->options().enable_online_profile()) {
+  std::lock_guard lifecycle_lock(lifecycle_mutex_);
+  if (!primary_master_->options().enable_online_profile()) {
     return {StatusCode::UNAVAILABLE,
             "Profiling is disabled. Start the server with "
             "--enable_online_profile=true."};
   }
 
-  bool started = false;
-  if (auto* llm_master = dynamic_cast<LLMMaster*>(master.get())) {
-    started = llm_master->start_profile();
-  } else if (auto* vlm_master = dynamic_cast<VLMMaster*>(master.get())) {
-    started = vlm_master->start_profile();
-  }
-  if (!started) {
+  if (!primary_master_->start_profile()) {
     return {StatusCode::UNKNOWN, "Failed to start profiler"};
   }
   return {};
 }
 
 Status MasterManager::stop_profile() {
-  std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
-  const MasterHandle master = default_master();
-  if (master == nullptr) {
-    return {StatusCode::UNKNOWN, "No master available to stop profiling"};
-  }
-  if (!master->options().enable_online_profile()) {
+  std::lock_guard lifecycle_lock(lifecycle_mutex_);
+  if (!primary_master_->options().enable_online_profile()) {
     return {StatusCode::UNAVAILABLE,
             "Profiling is disabled. Start the server with "
             "--enable_online_profile=true."};
   }
 
-  bool stopped = false;
-  if (auto* llm_master = dynamic_cast<LLMMaster*>(master.get())) {
-    stopped = llm_master->stop_profile();
-  } else if (auto* vlm_master = dynamic_cast<VLMMaster*>(master.get())) {
-    stopped = vlm_master->stop_profile();
-  }
-  if (!stopped) {
+  if (!primary_master_->stop_profile()) {
     return {StatusCode::UNKNOWN, "Failed to stop profiler"};
   }
   return {};
-}
-
-void MasterManager::shutdown() {
-  std::vector<MasterHandle> masters;
-  {
-    std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
-    {
-      std::unique_lock<std::shared_mutex> lock(mutex_);
-      if (shutdown_started_) {
-        return;
-      }
-      shutdown_started_ = true;
-      masters.reserve(masters_.size());
-      for (const auto& entry : masters_) {
-        masters.push_back(entry.second);
-      }
-      masters_.clear();
-      default_model_.clear();
-    }
-  }
 }
 
 }  // namespace xllm

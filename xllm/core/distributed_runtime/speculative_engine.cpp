@@ -22,13 +22,11 @@ limitations under the License.
 #include <type_traits>
 #include <utility>
 
-#include "common/metrics.h"
 #include "core/common/types.h"
 #include "core/distributed_runtime/kv_capacity_planner.h"
 #include "core/framework/eplb/eplb_controller.h"
 #include "core/framework/model_loader/model_loader.h"
 #include "core/framework/speculative/draft_config.h"
-#include "core/kv_cache/layout/kv_cache_estimation.h"
 #include "core/util/tensor_options.h"
 #include "llm_engine.h"
 #include "util/utils.h"
@@ -122,109 +120,15 @@ bool SpeculativeEngineBase<TargetEngine>::init(
   const KVCapacityPlanner draft_planner(draft_model_args,
                                         draft_options,
                                         draft_dtype,
-                                        engine_->dp_local_tp_size_,
-                                        engine_->worker_clients_);
-  return allocate_kv_cache(
-      draft_model_args, draft_planner, std::move(transfer_coordinator));
-}
-
-template <typename TargetEngine>
-bool SpeculativeEngineBase<TargetEngine>::allocate_kv_cache(
-    const ModelArgs& draft_model_args,
-    const KVCapacityPlanner& draft_planner,
-    std::shared_ptr<KVTransferCoordinatorBase> transfer_coordinator) {
-  KVCachePlan plan = engine_->plan_kv_cache(&draft_planner);
-  const auto& draft_kv_cache_cap = *plan.draft_capacity;
-  const auto allocate_target_cache = [&] {
-    return engine_->allocate_kv_cache(plan, std::move(transfer_coordinator));
-  };
-  if (plan.vmm_layout) {
-    return allocate_target_cache();
-  }
-
-  auto& target_kv_cache_cap = plan.capacity;
-  if (target_kv_cache_cap.shared_slot_bytes() > 0) {
-    target_kv_cache_cap = plan_shared_static_kv_cache(
-        std::move(target_kv_cache_cap), draft_kv_cache_cap);
-    return allocate_target_cache();
-  }
-
-  // Keep the grouped KV page counts and the block managers in sync.
-  if (target_kv_cache_cap.c1_count() > 0 ||
-      target_kv_cache_cap.c2_count() > 0 ||
-      target_kv_cache_cap.c4_count() > 0 ||
-      target_kv_cache_cap.c128_count() > 0) {
-    return allocate_target_cache();
-  }
-
-  if (target_kv_cache_cap.kpool_tail_slot_size() > 0 &&
-      draft_kv_cache_cap.kpool_tail_slot_size() > 0) {
-    target_kv_cache_cap = plan_shared_kpool(
-        std::move(target_kv_cache_cap), draft_kv_cache_cap, draft_model_args);
-    return allocate_target_cache();
-  }
-
-  const int64_t kv_cache_size =
-      std::min(target_kv_cache_cap.cache_size_in_bytes(),
-               draft_kv_cache_cap.cache_size_in_bytes());
-
-  // Target and draft run on the same device list, so they share a common KV
-  // cache budget.
-  const int64_t n_blocks =
-      calculate_kv_cache(target_kv_cache_cap, draft_kv_cache_cap);
-  CHECK_GT(n_blocks, 0) << "no memory for kv cache";
-
-  target_kv_cache_cap.n_blocks(n_blocks).cache_size_in_bytes(kv_cache_size);
-  return allocate_target_cache();
+                                        *distributed_worker_manager_);
+  return engine_->allocate_kv_cache(std::move(transfer_coordinator),
+                                    &draft_planner);
 }
 
 // TODO: support dp batches later
 template <typename TargetEngine>
 ForwardOutput SpeculativeEngineBase<TargetEngine>::step(BatchGroup& batches) {
   return engine_->step(batches);
-}
-
-template <typename TargetEngine>
-int64_t SpeculativeEngineBase<TargetEngine>::calculate_kv_cache(
-    const KVCacheCapacity& target_kv_cache_cap,
-    const KVCacheCapacity& draft_kv_cache_cap) const {
-  const int64_t block_size = target_kv_cache_cap.block_size();
-  CHECK_EQ(block_size, draft_kv_cache_cap.block_size())
-      << "target and draft kv cache block size must be the same";
-
-  const int64_t cache_size_in_bytes =
-      std::min(target_kv_cache_cap.cache_size_in_bytes(),
-               draft_kv_cache_cap.cache_size_in_bytes());
-  const int64_t linear_cache_size_in_bytes =
-      target_kv_cache_cap.linear_cache_size_in_bytes() +
-      draft_kv_cache_cap.linear_cache_size_in_bytes();
-  CHECK_GT(cache_size_in_bytes, linear_cache_size_in_bytes)
-      << "no memory left for speculative full-attention kv cache after "
-         "reserving target and draft state caches, cache_size: "
-      << cache_size_in_bytes
-      << ", linear_cache_size: " << linear_cache_size_in_bytes;
-
-  const int64_t target_full_attention_block_size_in_bytes =
-      standard_block_bytes(target_kv_cache_cap);
-  const int64_t draft_full_attention_block_size_in_bytes =
-      standard_block_bytes(draft_kv_cache_cap);
-  CHECK_GT(target_full_attention_block_size_in_bytes, 0);
-  CHECK_GT(draft_full_attention_block_size_in_bytes, 0);
-  const auto& target_layout = target_kv_cache_cap.model_layout();
-  if (target_layout && target_layout->layerwise_split_size() > 1) {
-    return estimate_layerwise_split_block_count(
-        *target_layout,
-        cache_size_in_bytes - linear_cache_size_in_bytes,
-        draft_full_attention_block_size_in_bytes);
-  }
-  const int64_t full_attention_block_size_in_bytes =
-      target_full_attention_block_size_in_bytes +
-      draft_full_attention_block_size_in_bytes;
-  CHECK_GT(full_attention_block_size_in_bytes, 0)
-      << "speculative kv cache block size in bytes must be greater than 0";
-
-  return (cache_size_in_bytes - linear_cache_size_in_bytes) /
-         full_attention_block_size_in_bytes;
 }
 
 template <typename TargetEngine>

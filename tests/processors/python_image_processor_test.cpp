@@ -73,10 +73,11 @@ sys.modules[module.__name__] = module
     config.model_impl() = original_impl;
   });
   config.model().clear();
-  config.model_impl() = "python";
+  config.model_impl() = "cpp";
 
   ModelArgs args;
-  args.mm_image_normalize_mean({0.0F, 0.0F, 0.0F})
+  args.vision_args().use_python_image_processor(/*value=*/true);
+  args.mm_image_normalize_mean(/*value=*/{0.0F, 0.0F, 0.0F})
       .mm_image_normalize_std({1.0F, 1.0F, 1.0F});
   using Pipeline =
       MultimodalProcessor<TextPromptProcessor, Qwen2VLImageProcessor>;

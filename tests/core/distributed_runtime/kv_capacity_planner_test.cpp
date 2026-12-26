@@ -19,12 +19,9 @@ limitations under the License.
 
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 
-#include "core/framework/config/kv_cache_config.h"
-#include "core/framework/config/load_config.h"
 #include "core/framework/model/model_args.h"
-#include "core/runtime/options.h"
+#include "core/kv_cache/layout/vmm_kv_layout.h"
 
 namespace xllm {
 namespace {
@@ -34,13 +31,6 @@ constexpr int64_t kPageSize = 2 * 1024 * 1024;
 class KVCapacityPlannerTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    config_.enable_vmm_kvcache(true)
-        .vmm_elastic(true)
-        .enable_shared_kv_cache(false)
-        .phy_page_granularity_size(kPageSize);
-    LoadConfig::get_instance().enable_vmm_weights(false);
-    options_.model_id("target").devices(
-        {torch::Device(torch::kPrivateUse1, 0)});
     args_.n_layers(2).head_dim(128).n_heads(4).n_kv_heads(4);
     estimate_.block_size = 128;
     estimate_.cache_size_in_bytes = 64 * kPageSize;
@@ -48,66 +38,18 @@ class KVCapacityPlannerTest : public ::testing::Test {
     estimate_.max_tokens_per_batch = 256;
   }
 
-  void TearDown() override {
-    config_ = saved_config_;
-    LoadConfig::get_instance().enable_vmm_weights(saved_weights_);
-  }
-
-  KVCacheCapacity capacity() const {
-    return KVCacheEstimator(args_).estimate(estimate_);
-  }
-
-  void expect_rejection(KVCacheCapacity target,
-                        const char* reason,
-                        const KVCacheCapacity* draft = nullptr) {
-    // Reaching the pool exits successfully, which fails the death assertion.
-    EXPECT_DEATH(KVCapacityPlanner::prepare_virtual_memory(
-                     options_,
-                     target,
-                     draft,
-                     [](int64_t) -> size_t { std::_Exit(EXIT_SUCCESS); }),
-                 reason);
-  }
-
-  KVCacheConfig& config_ = KVCacheConfig::get_instance();
-  runtime::Options options_;
   ModelArgs args_;
   KVCacheEstimateOptions estimate_;
-
- private:
-  KVCacheConfig saved_config_ = config_;
-  bool saved_weights_ = LoadConfig::get_instance().enable_vmm_weights();
 };
 
-TEST_F(KVCapacityPlannerTest, PhysicalCacheSkipsVirtualPoolAndRestrictions) {
-  config_.enable_vmm_kvcache(false);
-  options_.layerwise_split_size(2);
-  KVCacheCapacity target = capacity();
-  const int64_t blocks = target.n_blocks();
-  const auto layout = KVCapacityPlanner::prepare_virtual_memory(
-      options_, target, nullptr, [](int64_t) -> size_t {
-        ADD_FAILURE() << "Unexpected virtual pool initialization";
-        return 0;
-      });
-  EXPECT_FALSE(layout);
-  EXPECT_EQ(target.n_blocks(), blocks);
-}
-
-TEST_F(KVCapacityPlannerTest, RejectsUnsupportedDeviceBeforePool) {
-  options_.devices({torch::Device(torch::kCPU)});
-  expect_rejection(capacity(), "requires NPU devices");
-}
-
-#if defined(USE_NPU)
 TEST_F(KVCapacityPlannerTest, RejectsGroupedTargetAndKPoolDraftBeforePool) {
-  const auto target = capacity();
   args_.model_type("glm5_next")
       .index_n_heads(1)
       .index_head_dim(16)
       .index_kpool(4)
       .index_kpool_compress(true);
-  const auto draft = capacity();
-  expect_rejection(target, "KPool", &draft);
+  const auto draft = estimate_kv_cache_capacity(args_, estimate_);
+  EXPECT_DEATH((void)VmmKVLayout(draft), "KPool");
 
   ModelArgs grouped;
   grouped.model_type("deepseek_v4")
@@ -116,147 +58,44 @@ TEST_F(KVCapacityPlannerTest, RejectsGroupedTargetAndKPoolDraftBeforePool) {
       .index_head_dim(8)
       .sliding_window(128)
       .compress_ratios({1, 4, 128});
-  expect_rejection(KVCacheEstimator(grouped).estimate(estimate_), "grouped");
+  EXPECT_DEATH(
+      (void)VmmKVLayout(estimate_kv_cache_capacity(grouped, estimate_)),
+      "grouped");
 }
 
 TEST_F(KVCapacityPlannerTest, RejectsUnsupportedStorageFormatsBeforePool) {
   estimate_.kv_cache_dtype = "fp8_e4m3";
-  expect_rejection(capacity(), "FP8");
+  EXPECT_DEATH((void)VmmKVLayout(estimate_kv_cache_capacity(args_, estimate_)),
+               "FP8");
   estimate_.kv_cache_dtype = "auto";
   estimate_.use_npu_nz_layout = true;
   args_.model_type("deepseek_v3")
       .enable_mla(true)
       .kv_lora_rank(512)
       .qk_rope_head_dim(64);
-  expect_rejection(capacity(), "NPU NZ");
-}
-
-TEST_F(KVCapacityPlannerTest, RejectsInvalidIndexerBlocksBeforePool) {
-  config_.vmm_elastic(false);
-  options_.enable_disagg_pd(true);
-  args_.index_n_heads(1).index_head_dim(0);
-  expect_rejection(capacity(), "positive size for index");
-  args_.index_head_dim(64);
-  estimate_.kv_split_size = 2;
-  expect_rejection(capacity(), "sharded indexer");
-}
-
-TEST_F(KVCapacityPlannerTest, RejectsIncompatiblePlacementBeforePool) {
-  const auto target = capacity();
-  options_.layerwise_split_size(2);
-  expect_rejection(target, "layerwise split");
-  options_.layerwise_split_size(1);
-  config_.enable_shared_kv_cache(true);
-  expect_rejection(target, "static shared");
+  EXPECT_DEATH((void)VmmKVLayout(estimate_kv_cache_capacity(args_, estimate_)),
+               "NPU NZ");
 }
 
 TEST_F(KVCapacityPlannerTest, ChecksPageAlignmentAfterCombiningDraft) {
   args_.n_kv_heads(3);
-  auto target = capacity();
-  expect_rejection(target, "common block size");
+  auto target = estimate_kv_cache_capacity(args_, estimate_);
+  VmmKVLayout layout(target);
+  EXPECT_DEATH(layout.page_layout(kPageSize), "common block size");
   args_.n_layers(1).n_kv_heads(1);
-  const auto draft = capacity();
-  int32_t calls = 0;
-  const auto layout = KVCapacityPlanner::prepare_virtual_memory(
-      options_, target, &draft, [&](int64_t reserved) -> size_t {
-        ++calls;
-        EXPECT_EQ(reserved, 0);
-        return 27;
-      });
-  ASSERT_TRUE(layout);
-  EXPECT_EQ(calls, 1);
-  EXPECT_EQ(layout->physical_pages(kPageSize), 14u);
-  EXPECT_EQ(target.n_blocks(), 64);
-  EXPECT_EQ(target.cache_size_in_bytes(), 27 * kPageSize);
-}
-
-TEST_F(KVCapacityPlannerTest, ReservesHybridStateOnlyWithIndependentKVPool) {
-  args_.model_type("qwen3_5_text")
-      .full_attention_interval(2)
-      .linear_num_key_heads(2)
-      .linear_num_value_heads(2)
-      .linear_key_head_dim(4)
-      .linear_value_head_dim(8)
-      .linear_conv_kernel_dim(3);
-  auto target = capacity();
-  const int64_t state = target.linear_cache_size_in_bytes();
-  ASSERT_GT(state, 0);
-  LoadConfig::get_instance().enable_vmm_weights(true);
-  expect_rejection(target, "hybrid linear-state");
-  LoadConfig::get_instance().enable_vmm_weights(false);
-  config_.vmm_elastic(false);
-  options_.enable_disagg_pd(true);
-  expect_rejection(target, "only K/V/INDEX");
-  options_.enable_disagg_pd(false);
-  const auto layout = KVCapacityPlanner::prepare_virtual_memory(
-      options_, target, nullptr, [state](int64_t reserved) -> size_t {
-        EXPECT_EQ(reserved, state);
-        return 16;
-      });
-  ASSERT_TRUE(layout);
-  EXPECT_EQ(target.cache_size_in_bytes(), 16 * kPageSize + state);
-  EXPECT_EQ(target.n_blocks(), 128);
-}
-
-TEST_F(KVCapacityPlannerTest, ReservesTargetAndDraftStateOutsideVirtualPages) {
-  args_.model_type("qwen3_5_text")
-      .n_layers(4)
-      .full_attention_interval(2)
-      .linear_num_key_heads(2)
-      .linear_num_value_heads(2)
-      .linear_key_head_dim(4)
-      .linear_value_head_dim(8)
-      .linear_conv_kernel_dim(3)
-      .mamba_ssm_dtype("float32");
-  estimate_.num_speculative_tokens = 2;
-  auto target = capacity();
-  args_.n_layers(2);
-  estimate_.num_speculative_tokens = 0;
-  estimate_.cache_namespace = CacheNamespace::SPEC_DRAFT;
-  const auto draft = capacity();
-
-  // The two target state layers each keep three FP32 checkpoints and four
-  // BF16 Conv steps. The single draft state layer keeps one and two.
-  const int64_t expected =
-      target.num_linear_state_blocks() * 2 * (3 * 256 + 4 * 64) +
-      draft.num_linear_state_blocks() * (256 + 2 * 64);
-  const auto layout = KVCapacityPlanner::prepare_virtual_memory(
-      options_, target, &draft, [expected](int64_t reserved) -> size_t {
-        EXPECT_EQ(reserved, expected);
-        return 7;
-      });
-  ASSERT_TRUE(layout);
-  EXPECT_EQ(layout->resident_bytes(), expected);
-  EXPECT_EQ(layout->physical_pages(kPageSize), 6u);
-  EXPECT_EQ(target.n_blocks(), 16);
-  EXPECT_EQ(target.cache_size_in_bytes(), 7 * kPageSize + expected);
-}
-
-TEST_F(KVCapacityPlannerTest, RequiresFixedMainCacheForTransfer) {
-  auto target = capacity();
-  options_.instance_role(InstanceRole::PREFILL);
-  expect_rejection(target, "fixed pool");
-  config_.vmm_elastic(false);
-  expect_rejection(target, "main cache namespace", &target);
-  const auto layout = KVCapacityPlanner::prepare_virtual_memory(
-      options_, target, nullptr, [](int64_t) -> size_t { return 16; });
-  ASSERT_TRUE(layout);
-  EXPECT_EQ(target.n_blocks(), 64);
+  const auto draft = estimate_kv_cache_capacity(args_, estimate_);
+  layout.append(VmmKVLayout(draft));
+  EXPECT_EQ(layout.page_layout(kPageSize).block_capacity(/*budget=*/27), 64);
 }
 
 TEST_F(KVCapacityPlannerTest, OnlyPDRequiresEachTensorToDivideThePage) {
   args_.enable_mla(true).kv_lora_rank(384).qk_rope_head_dim(64);
-  auto target = capacity();
-  config_.vmm_elastic(false);
-  options_.enable_disagg_pd(true);
-  expect_rejection(target, "tensor blocks must divide");
-  options_.enable_disagg_pd(false);
-  const auto layout = KVCapacityPlanner::prepare_virtual_memory(
-      options_, target, nullptr, [](int64_t) -> size_t { return 14; });
-  ASSERT_TRUE(layout);
-  EXPECT_EQ(target.n_blocks(), 128);
+  auto target = estimate_kv_cache_capacity(args_, estimate_);
+  const VmmKVLayout layout(target);
+  EXPECT_DEATH(layout.validate_pd_page_size(kPageSize),
+               "tensor blocks must divide");
+  EXPECT_EQ(layout.page_layout(kPageSize).block_capacity(/*budget=*/14), 128);
 }
-#endif
 
 }  // namespace
 }  // namespace xllm

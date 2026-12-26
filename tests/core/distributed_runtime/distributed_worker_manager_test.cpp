@@ -21,14 +21,43 @@ limitations under the License.
 #include <memory>
 #include <mutex>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
+
+#include "core/distributed_runtime/kv_capacity_planner.h"
+#include "core/framework/config/kv_cache_config.h"
+#include "core/framework/model/model_args.h"
 
 namespace xllm {
 namespace {
 
 class RecordingWorkerClient final : public WorkerClient {
  public:
+  folly::SemiFuture<std::tuple<int64_t, int64_t>>
+  estimate_kv_cache_capacity_async() override {
+    return folly::makeSemiFuture(
+        std::make_tuple(available_memory_, total_memory_));
+  }
+
+  folly::SemiFuture<bool> allocate_kv_cache_async(
+      const KVCacheAllocation& /*allocation*/) override {
+    ++local_allocations_;
+    return folly::makeSemiFuture(bool{allocation_result_});
+  }
+
+  folly::SemiFuture<bool> allocate_kv_cache_with_transfer_async(
+      const KVCacheAllocation& /*allocation*/) override {
+    ++transfer_allocations_;
+    return folly::makeSemiFuture(bool{allocation_result_});
+  }
+
+  int64_t available_memory_ = 0;
+  int64_t total_memory_ = 0;
+  int32_t local_allocations_ = 0;
+  int32_t transfer_allocations_ = 0;
+  bool allocation_result_ = true;
+
   void get_cache_info(uint64_t& cluster_id,
                       std::string& addr,
                       uint16_t& port) override {
@@ -121,6 +150,62 @@ class DistributedWorkerManagerTest : public ::testing::Test {
   }
   static std::vector<uint16_t> ports() { return {1001, 1002}; }
 };
+
+TEST_F(DistributedWorkerManagerTest,
+       RejectsIncompatiblePlacementBeforeWorkerQuery) {
+  auto& config = KVCacheConfig::get_instance();
+  const auto saved = config;
+  config.enable_vmm_kvcache() = true;
+  runtime::Options options;
+  const auto workers = make_manager({});
+  ModelArgs args;
+  const KVCapacityPlanner planner(args, options, torch::kBFloat16, *workers);
+  options.devices({torch::Device{torch::kCPU}});
+  EXPECT_DEATH(planner.plan(), "requires NPU devices");
+#if defined(USE_NPU)
+  options.devices({torch::Device{torch::kPrivateUse1, 0}});
+  config.enable_shared_kv_cache() = true;
+  EXPECT_DEATH(planner.plan(), "static shared");
+  config.enable_shared_kv_cache() = false;
+  options.instance_role() = InstanceRole::PREFILL;
+  EXPECT_DEATH(planner.plan(&planner), "main cache namespace");
+#endif
+  config = saved;
+}
+
+TEST_F(DistributedWorkerManagerTest, QueriesMemoryInWorkerRankOrder) {
+  auto first = std::make_shared<RecordingWorkerClient>();
+  auto second = std::make_shared<RecordingWorkerClient>();
+  first->available_memory_ = 80;
+  first->total_memory_ = 128;
+  second->available_memory_ = 32;
+  second->total_memory_ = 64;
+  const auto workers = make_manager({first, second});
+  const auto memory = workers->query_worker_memory();
+  ASSERT_EQ(memory.size(), 2u);
+  EXPECT_EQ(memory[0].available_memory, 80);
+  EXPECT_EQ(memory[0].total_memory, 128);
+  EXPECT_EQ(memory[1].available_memory, 32);
+  EXPECT_EQ(memory[1].total_memory, 64);
+}
+
+TEST_F(DistributedWorkerManagerTest, DispatchesCacheAllocationToEveryWorker) {
+  auto first = std::make_shared<RecordingWorkerClient>();
+  auto second = std::make_shared<RecordingWorkerClient>();
+  const auto workers = make_manager({first, second});
+  const KVCacheAllocation allocation{};
+  EXPECT_TRUE(workers->allocate_kv_cache(
+      allocation, /*instance_role=*/InstanceRole::DEFAULT));
+  first->allocation_result_ = false;
+  EXPECT_FALSE(workers->allocate_kv_cache(
+      allocation, /*instance_role=*/InstanceRole::PREFILL));
+  EXPECT_FALSE(workers->allocate_kv_cache(
+      allocation, /*instance_role=*/InstanceRole::DECODE));
+  for (const auto& worker : {first, second}) {
+    EXPECT_EQ(worker->local_allocations_, 1);
+    EXPECT_EQ(worker->transfer_allocations_, 2);
+  }
+}
 
 TEST_F(DistributedWorkerManagerTest, AppendsCacheEndpointsInWorkerRankOrder) {
   auto first = std::make_shared<RecordingWorkerClient>();

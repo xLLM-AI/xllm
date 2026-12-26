@@ -17,7 +17,6 @@ limitations under the License.
 
 #include <memory>
 #include <string>
-#include <vector>
 
 #include "anthropic_service_impl.h"
 #include "api_service/control_service_impl.h"
@@ -36,16 +35,9 @@ limitations under the License.
 
 namespace xllm {
 
-class ServiceImplFactory;
-
 class APIService : public proto::XllmAPIService {
-  friend class ServiceImplFactory;
-
  public:
-  APIService(Master* master,
-             const std::vector<std::string>& model_names,
-             const std::vector<std::string>& model_repository_names,
-             const std::vector<std::string>& model_versions);
+  explicit APIService(const std::shared_ptr<Master>& master);
   ~APIService() = default;
   void prepare_for_shutdown();
 
@@ -230,6 +222,8 @@ class APIService : public proto::XllmAPIService {
                      ::google::protobuf::Closure* done) override;
 
  private:
+  void init_model_services(Master* master);
+
   std::shared_ptr<MasterManager> master_manager_;
   std::unique_ptr<ControlServiceImpl> control_service_impl_;
   std::string default_model_;

@@ -18,19 +18,17 @@ limitations under the License.
 #include <torch/types.h>
 
 #include <cstdint>
-#include <functional>
 #include <memory>
 #include <optional>
-#include <vector>
 
 #include "core/kv_cache/layout/kv_cache_allocation.h"
 #include "core/kv_cache/layout/kv_cache_estimation.h"
-#include "core/kv_cache/layout/vmm_kv_layout.h"
+#include "core/kv_cache/layout/vmm_kv_page_layout.h"
 
 namespace xllm {
 
 class ModelArgs;
-class WorkerClient;
+class DistributedWorkerManager;
 namespace runtime {
 class Options;
 }
@@ -41,31 +39,18 @@ class KVCachePlan final {
 
   KVCacheCapacity capacity;
   std::optional<KVCacheCapacity> draft_capacity;
-  std::optional<VmmKVLayout> vmm_layout;
+  std::optional<VmmKVPageLayout> vmm_layout;
 };
 
-// Plans one engine's cache against its workers' memory. Model capacity rules
-// stay in KVCacheEstimator; this runtime boundary supplies memory observations
-// and prepares the shared VMM resources before manager construction.
 class KVCapacityPlanner final {
  public:
-  KVCapacityPlanner(
-      const ModelArgs& model_args,
-      const runtime::Options& options,
-      torch::ScalarType dtype,
-      int64_t world_size,
-      const std::vector<std::shared_ptr<WorkerClient>>& worker_clients,
-      int64_t reserved_memory_bytes = 0);
+  KVCapacityPlanner(const ModelArgs& model_args,
+                    const runtime::Options& options,
+                    torch::ScalarType dtype,
+                    const DistributedWorkerManager& workers,
+                    int64_t reserved_memory_bytes = 0);
 
   KVCachePlan plan(const KVCapacityPlanner* draft_planner = nullptr) const;
-
-  // The pool reserves resident state bytes and returns the available page
-  // count.
-  static std::optional<VmmKVLayout> prepare_virtual_memory(
-      const runtime::Options& options,
-      KVCacheCapacity& target,
-      const KVCacheCapacity* draft,
-      const std::function<size_t(int64_t)>& prepare_pool);
 
  private:
   KVCacheEstimateContext observe_memory() const;
@@ -73,9 +58,8 @@ class KVCapacityPlanner final {
 
   const ModelArgs& model_args_;
   const runtime::Options& options_;
-  const std::vector<std::shared_ptr<WorkerClient>>& worker_clients_;
+  const DistributedWorkerManager& workers_;
   torch::ScalarType dtype_;
-  int64_t world_size_;
   int64_t reserved_memory_bytes_;
 };
 

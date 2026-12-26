@@ -16,7 +16,6 @@ limitations under the License.
 #pragma once
 
 #include <cstddef>
-#include <cstdint>
 #include <vector>
 
 #include "core/kv_cache/layout/cache_layout_types.h"
@@ -40,8 +39,6 @@ class VmmKVLayout final {
   int64_t resident_bytes() const { return resident_bytes_; }
 
   VmmKVPageLayout page_layout(size_t page_size) const;
-  size_t physical_pages(size_t page_size) const;
-  size_t block_capacity(size_t physical_page_budget, size_t page_size) const;
   void validate_pd_page_size(size_t page_size) const;
 
  private:

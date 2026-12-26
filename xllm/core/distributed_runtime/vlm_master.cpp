@@ -32,20 +32,17 @@ limitations under the License.
 #include "core/common/message.h"
 #include "core/disaggregation/pd_service_impl.h"
 #include "core/distributed_runtime/engine_dispatch.h"
+#include "core/distributed_runtime/kv_cache_init.h"
 #include "core/distributed_runtime/kv_transfer_coordinator.h"
 #include "core/distributed_runtime/model_residency_coordinator.h"
 #include "core/distributed_runtime/runtime_options_creator.h"
 #include "core/framework/config/kv_cache_config.h"
-#include "core/framework/config/kv_cache_store_config.h"
 #include "core/framework/config/load_config.h"
 #include "core/framework/config/parallel_config.h"
 #include "core/framework/config/parallel_config_validation.h"
-#include "core/framework/config/service_config.h"
-#include "core/framework/config/speculative_config.h"
 #include "core/framework/model_loader/hf_model_config.h"
 #include "core/framework/multimodal/mm_codec.h"
 #include "core/framework/multimodal/mm_data.h"
-#include "core/platform/platform.h"
 #include "framework/chat_template/chat_template_factory.h"
 #include "framework/model/model_args.h"
 #include "framework/request/request.h"
@@ -136,6 +133,8 @@ std::optional<std::string> join_message_texts(
 
 VLMMaster::VLMMaster(const Options& options)
     : Master(options), master_status_(options.master_status()) {
+  const bool is_python_model = options_.uses_python_model();
+  const bool use_speculative_engine = options_.use_speculative_engine();
   const std::string model_type =
       get_model_type(options_.model_path(), options_.backend());
 #if defined(USE_NPU)
@@ -146,24 +145,9 @@ VLMMaster::VLMMaster(const Options& options)
 #endif
   options_.validate(model_type);
   options_.enable_mla(should_enable_mla(model_type, options_.backend()));
-  const bool is_python_model = options_.uses_python_model();
-  CHECK(!options_.enable_disagg_pd() ||
-        options_.kv_cache_transfer_mode() == "PUSH" ||
-        (is_python_model && options_.kv_cache_transfer_mode() == "PULL"))
-      << "Disaggregated VLM PULL requires a Python model implementation.";
-  const bool use_speculative_engine =
-      options_.num_speculative_tokens() > 0 &&
-      !SpeculativeConfig::is_suffix_algorithm(options_.speculative_algorithm());
-  const std::optional<std::string> cp_error = validate_context_parallel_config(
-      options_,
-      use_speculative_engine ? EngineType::VLMSSM : EngineType::VLM,
-      model_type);
+  const std::optional<std::string> cp_error =
+      validate_context_parallel_config(options_, model_type);
   CHECK(!cp_error.has_value()) << cp_error.value();
-  CHECK(options_.host_blocks_factor() <= 1.0 || !use_speculative_engine ||
-        SpeculativeConfig::supports_host_kv_cache(
-            options_.speculative_algorithm()))
-      << "Host KV cache requires ordinary generation or model-based "
-         "speculative decoding.";
 
   if (is_python_model && !use_speculative_engine &&
       (options_.task_type() == "embed" || options_.task_type() == "mm_embed")) {
@@ -176,23 +160,6 @@ VLMMaster::VLMMaster(const Options& options)
       .max_processor_cache_items(options_.max_processor_cache_items());
 
   if (use_speculative_engine) {
-    CHECK(
-        !options_.enable_disagg_pd() ||
-        (Platform::is_npu() && is_python_model &&
-         SpeculativeConfig::is_mtp_algorithm(options_.speculative_algorithm())))
-        << "Disaggregated speculative VLM requires Python NPU MTP.";
-    CHECK(!options_.enable_service_routing() || options_.enable_disagg_pd() ||
-          is_python_model)
-        << "Co-located speculative VLM routing requires a Python model.";
-    engine_options.draft_model_path(options_.draft_model_path())
-        .num_speculative_tokens(options_.num_speculative_tokens())
-        .speculative_algorithm(options_.speculative_algorithm())
-        .enable_probabilistic_draft(options_.enable_probabilistic_draft())
-        .enable_mtp_draft_body_tp1(options_.enable_mtp_draft_body_tp1())
-        .speculative_suffix_cache_max_depth(
-            options_.speculative_suffix_cache_max_depth())
-        .speculative_suffix_max_cached_requests(
-            options_.speculative_suffix_max_cached_requests());
     speculative_engine_ =
         std::make_unique<SpeculativeEngineBase<VLMEngine>>(engine_options);
     draft_model_residency_coordinator_ =
@@ -231,17 +198,12 @@ VLMMaster::VLMMaster(const Options& options)
   auto finish_engine_initialization = [this, &engine_options](auto* engine) {
     if (auto* manager = engine->kv_cache_manager();
         manager && manager->has_storage_prefetch()) {
-      distributed_worker_manager_->connect_global_kv_store(*manager,
-                                                           engine_options);
+      connect_global_kv_store(
+          *manager, engine_options, *distributed_worker_manager_);
     }
     model_args_ = engine->model_args();
-    if (options_.enable_service_routing()) {
-      xservice_client_ = XServiceClient::get_instance();
-      CHECK(xservice_client_->init(options_.etcd_addr().value_or(""),
-                                   options_.instance_name().value_or(""),
-                                   options_.etcd_namespace().value_or("")))
-          << "XServiceClient init fail!";
-    }
+    model_args_.vision_args().use_python_image_processor(
+        options_.uses_python_model());
   };
   if (use_speculative_engine) {
     const LLMEngine::ModelInitCallback prepare_draft =
@@ -272,58 +234,8 @@ VLMMaster::VLMMaster(const Options& options)
     finish_engine_initialization(vlm_engine_.get());
   }
 
-  SchedulerOptions scheduler_options;
-  scheduler_options.model_id(engine_options.model_id())
-      .model_impl(engine_options.model_impl())
-      .enable_graph(options_.enable_graph())
-      .disable_graph_warmup(options_.disable_graph_warmup())
-      .enable_fia_decode(engine_options.enable_fia_decode())
-      .enable_prefix_cache(options_.enable_prefix_cache())
-      .enable_in_batch_prefix_cache(
-          KVCacheConfig::get_instance().enable_in_batch_prefix_cache())
-      .max_tokens_per_batch(options_.max_tokens_per_batch())
-      .max_seqs_per_batch(options_.max_seqs_per_batch())
-      .max_concurrent_requests(options_.max_concurrent_requests())
-      .num_response_handling_threads(
-          ServiceConfig::get_instance().num_response_handling_threads())
-      .request_queue_size(options_.request_queue_size())
-      .max_tokens_per_chunk_for_prefill(
-          options_.max_tokens_per_chunk_for_prefill())
-      .num_speculative_tokens(options_.num_speculative_tokens())
-      .speculative_algorithm(options_.speculative_algorithm())
-      .decode_graph_warmup_config(options_.decode_graph_warmup_config())
-      .nnodes(options_.nnodes())
-      .dp_size(options_.dp_size())
-      .cp_size(options_.cp_size())
-      .kv_split_size(options_.kv_split_size_effective())
-      .enable_mix_batch(options_.enable_mix_batch())
-      .prefill_scheduling_memory_usage_threshold(
-          options_.prefill_scheduling_memory_usage_threshold())
-      .chunked_match_frequency(options_.chunked_match_frequency())
-      .aggressive_coeff(options_.aggressive_coeff())
-      .enable_starve_prevent(options_.enable_starve_prevent())
-      .starve_threshold(options_.starve_threshold())
-      .enable_disagg_pd(options_.enable_disagg_pd())
-      .enable_chunked_prefill(options_.enable_chunked_prefill())
-      .enable_dp_fair_token_budget(options_.enable_dp_fair_token_budget())
-      .instance_name(options_.instance_name())
-      .instance_role(options_.instance_role())
-      .kv_cache_transfer_mode(options_.kv_cache_transfer_mode())
-      .enable_service_routing(options_.enable_service_routing())
-      .disable_log_stats(options_.disable_log_stats())
-      .priority_strategy(options_.priority_strategy())
-      .enable_profile_step_time(options_.enable_profile_step_time())
-      .enable_profile_token_budget(options_.enable_profile_token_budget())
-      .enable_latency_aware_schedule(options_.enable_latency_aware_schedule())
-      .enable_control_h2d_block_num(
-          KVCacheStoreConfig::get_instance().enable_control_h2d_block_num())
-      .profile_max_prompt_length(options_.profile_max_prompt_length())
-      .enable_profile_kv_blocks(options_.enable_profile_kv_blocks())
-      .disable_ttft_profiling(options_.disable_ttft_profiling())
-      .max_global_ttft_ms(options_.max_global_ttft_ms())
-      .max_global_tpot_ms(options_.max_global_tpot_ms())
-      .enable_schedule_overlap(options_.enable_schedule_overlap())
-      .server_idx(options_.server_idx());
+  auto* client = init_service_routing();
+  const SchedulerOptions scheduler_options = create_scheduler_options();
   dispatch_engine(
       [&](auto* engine) {
         scheduler_ = create_continuous_scheduler(
@@ -337,9 +249,8 @@ VLMMaster::VLMMaster(const Options& options)
       vlm_engine_.get(),
       speculative_engine_.get());
 
-  if (options_.enable_service_routing()) {
-    auto& instance_info = scheduler_->get_instance_info();
-    XServiceClient::get_instance()->register_instance(instance_info);
+  if (client != nullptr) {
+    client->register_instance(scheduler_->get_instance_info());
   }
 
   dispatch_engine(
@@ -364,8 +275,8 @@ VLMMaster::VLMMaster(const Options& options)
       &model_args_,
       &options_,
       get_rate_limiter(),
-      [this](const std::vector<RequestOutput>& outputs) {
-        return handle_rpc_responses(outputs);
+      [client](const std::vector<RequestOutput>& outputs) {
+        return client->generations(outputs);
       });
 
   Tokenizer* request_tokenizer = tokenizer_.get();
@@ -376,25 +287,7 @@ VLMMaster::VLMMaster(const Options& options)
       /*pool_name=*/"VLMMaster.request");
 }
 
-VLMMaster::~VLMMaster() {
-  stoped_.store(true, std::memory_order_release);
-
-  // Drain and join the request thread pool before any of the members its
-  // worker lambdas touch are destroyed. Those lambdas dereference
-  // request_factory_ (as well as scheduler_ and the rate limiter), but
-  // request_factory_ is declared after threadpool_ in the header, so member
-  // destruction would otherwise free the factory while pool workers are still
-  // in flight. ~ThreadPool only signals/joins its workers when the pool is
-  // destroyed, so reset it here explicitly while all dependencies are alive.
-  // Done before joining loop_thread_ so the scheduler keeps advancing while the
-  // pool drains.
-  threadpool_.reset();
-
-  // wait for the loop thread to finish
-  if (loop_thread_.joinable()) {
-    loop_thread_.join();
-  }
-}
+VLMMaster::~VLMMaster() { shutdown(); }
 
 void VLMMaster::handle_request(
     std::string prompt,
@@ -775,23 +668,6 @@ void VLMMaster::count_chat_tokens(
   });
 }
 
-bool VLMMaster::handle_rpc_response(const RequestOutput& output) {
-  if (xservice_client_ == nullptr) {
-    return false;
-  }
-  auto accepted = xservice_client_->generations({output});
-  CHECK_EQ(accepted.size(), 1);
-  return accepted.front();
-}
-
-std::vector<bool> VLMMaster::handle_rpc_responses(
-    const std::vector<RequestOutput>& outputs) {
-  if (xservice_client_ == nullptr) {
-    return std::vector<bool>(outputs.size(), false);
-  }
-  return xservice_client_->generations(outputs);
-}
-
 bool VLMMaster::sleep() {
   if (vlm_engine_ == nullptr) {
     LOG(ERROR) << "Sleep is not supported for speculative engines.";
@@ -840,7 +716,7 @@ void VLMMaster::run() {
   loop_thread_ = std::thread([this]() {
     running_.store(true, std::memory_order_relaxed);
     const auto timeout = absl::Milliseconds(500);
-    while (!stoped_.load(std::memory_order_acquire) ||
+    while (!stopped_.load(std::memory_order_acquire) ||
            scheduler_->has_pending_prefetch()) {
       scheduler_->step(timeout);
     }

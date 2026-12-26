@@ -16,6 +16,7 @@ limitations under the License.
 #pragma once
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -24,12 +25,14 @@ limitations under the License.
 #include <vector>
 
 #include "core/common/macros.h"
+#include "core/kv_cache/transfer/kv_store_backend.h"
 #include "core/runtime/options.h"
 #include "core/runtime/worker_client.h"
 
 namespace xllm {
 
-class KVCacheManager;
+class KVCacheAllocation;
+struct KVCacheMemorySnapshot;
 class WorkerServer;
 class CollectiveService;
 class ThreadPool;
@@ -55,20 +58,19 @@ class DistributedWorkerManager final {
                   int32_t random_seed,
                   MasterStatus master_status) const;
 
-  void connect_global_kv_store(KVCacheManager& manager,
-                               const runtime::Options& options) const;
-
+  size_t num_workers() const { return worker_clients_.size(); }
   bool shares_fabric_host_storage() const {
     return shares_fabric_host_storage_;
   }
+  std::vector<KVCacheMemorySnapshot> query_worker_memory() const;
+  bool allocate_kv_cache(const KVCacheAllocation& allocation,
+                         InstanceRole instance_role) const;
+  std::vector<StoreKeyPrefixes> get_store_key_layouts(int32_t dp_size) const;
 
   // Appends the transport endpoints in global worker rank order.
   void get_cache_info(std::vector<uint64_t>& cluster_ids,
                       std::vector<std::string>& addrs,
                       std::vector<uint16_t>& ports) const;
-
-  // Queries every worker before waiting, then returns bytes in worker rank
-  // order.
 
   bool link_cluster(const std::vector<uint64_t>& cluster_ids,
                     const std::vector<std::string>& addrs,
