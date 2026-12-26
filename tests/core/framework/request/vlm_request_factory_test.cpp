@@ -1136,6 +1136,14 @@ class BatchTextTokenizer final : public Tokenizer {
     }
     return true;
   }
+  bool encode_prompt(const PromptText& prompt,
+                     std::vector<int32_t>* ids,
+                     bool add_special_tokens) const override {
+    validated_prompt_ = prompt.has_validated_utf8();
+    return encode(prompt.text(), ids, add_special_tokens);
+  }
+  bool validated_prompt() const { return validated_prompt_; }
+
   bool batch_encode(const std::vector<std::string>& texts,
                     std::vector<std::vector<int32_t>>* ids,
                     bool add_special_tokens = true) const override {
@@ -1165,6 +1173,7 @@ class BatchTextTokenizer final : public Tokenizer {
 
  private:
   FakeTokenizer fallback_{1000};
+  mutable bool validated_prompt_ = false;
   mutable std::vector<std::string> attempted_texts_;
   mutable std::vector<std::vector<std::string>> batch_texts_;
   mutable std::vector<bool> batch_special_;
@@ -1217,6 +1226,88 @@ class VLMTextBatchTest : public ::testing::Test {
   std::vector<std::optional<RequestOutput>> outputs_;
   std::vector<int32_t> calls_;
 };
+
+TEST_F(VLMTextBatchTest, RenderedTextKeepsUtf8ValidationAndPadding) {
+  auto factory = make_factory(/*max_context=*/128, /*pad_length=*/32);
+  acquire_slots(1);
+  CallbackCapture capture;
+  const ChatMessages messages{Message("user", "hello")};
+  RequestParams params;
+  params.add_special_tokens = false;
+  auto request = factory->create(
+      messages, params, MMInput{}, make_capture_callback(&capture));
+  ASSERT_NE(request, nullptr);
+  EXPECT_FALSE(capture.called);
+  EXPECT_TRUE(tokenizer_->validated_prompt());
+  EXPECT_EQ(tokenizer_->attempted_texts(),
+            (std::vector<std::string>{request->state().prompt}));
+  ASSERT_EQ(request->state().prompt_tokens.size(), 32u);
+  EXPECT_EQ(request->state().prompt_tokens.front(), 0);
+  int32_t count = 0;
+  ASSERT_TRUE(
+      factory->count_chat_tokens(messages, params, MMInput{}, count).ok());
+  EXPECT_EQ(count, 32);
+}
+
+TEST_F(VLMTextBatchTest, RejectsImageUrlBeforeTryingToReadIt) {
+  auto factory = make_factory();
+  ChatMessages messages;
+  messages.emplace_back(
+      "user",
+      MMContentVec{
+          MMContent("image_url", ImageURL{.url = "invalid://unreadable"})});
+  int32_t count = 0;
+  const auto status = factory->count_chat_tokens(
+      std::move(messages), RequestParams{}, MMInput{}, count);
+  EXPECT_EQ(status.code(), StatusCode::INVALID_ARGUMENT);
+  EXPECT_EQ(status.message(), "Media input requires a multimodal model.");
+  EXPECT_TRUE(tokenizer_->attempted_texts().empty());
+}
+
+TEST_F(VLMTextBatchTest, LlmBackendPreservesPromptEncodingErrors) {
+  options_.backend("llm");
+  auto factory = make_factory();
+  acquire_slots(/*count=*/1);
+  CallbackCapture capture;
+  auto request = factory->create(
+      "FAIL", MMData{}, RequestParams{}, make_capture_callback(&capture));
+  EXPECT_EQ(request, nullptr);
+  ASSERT_TRUE(capture.status.has_value());
+  EXPECT_EQ(capture.status->code(), StatusCode::INVALID_ARGUMENT);
+  EXPECT_EQ(capture.status->message(), "Failed to encode prompt");
+  EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
+
+  int32_t count = 0;
+  const auto status = factory->count_chat_tokens(
+      {Message("user", "FAIL")}, RequestParams{}, MMInput{}, count);
+  EXPECT_EQ(status.code(), StatusCode::INVALID_ARGUMENT);
+  EXPECT_EQ(status.message(), "Failed to encode prompt");
+}
+
+TEST_F(VLMTextBatchTest, LlmBackendPreservesErrorsAndSlotsInMixedBatch) {
+  options_.backend("llm");
+  auto factory = make_factory();
+  acquire_slots(/*count=*/3);
+  auto requests =
+      factory->create_batch(std::vector<std::string>{"", "ok", "FAIL"},
+                            std::vector<MMData>(3),
+                            {RequestParams{}},
+                            capture(/*size=*/3));
+  ASSERT_EQ(requests.size(), 3u);
+  EXPECT_NE(requests[1], nullptr);
+  EXPECT_EQ(calls_, (std::vector<int32_t>{1, 0, 1}));
+  for (const size_t i : {0U, 2U}) {
+    EXPECT_EQ(requests[i], nullptr);
+    ASSERT_TRUE(outputs_[i].has_value());
+    ASSERT_TRUE(outputs_[i]->status.has_value());
+    EXPECT_EQ(outputs_[i]->status->code(), StatusCode::INVALID_ARGUMENT);
+  }
+  EXPECT_EQ(outputs_[0]->status->message(), "Prompt is empty");
+  EXPECT_EQ(outputs_[2]->status->message(), "Failed to encode prompt");
+  EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 1);
+  requests.clear();
+  EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
+}
 
 TEST_F(VLMTextBatchTest, RejectsOnlyMediaRowsOnATextDecoder) {
   auto factory = make_factory();

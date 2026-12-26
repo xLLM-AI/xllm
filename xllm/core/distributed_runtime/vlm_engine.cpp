@@ -102,7 +102,7 @@ void VLMEngine::attach_embedding_output_metadata(
 }
 
 VLMEngine::VLMEngine(const runtime::Options& options)
-    : DecoderEngine(options, /*use_vlm_transport=*/true) {}
+    : DecoderEngine(options, options.backend() == "vlm") {}
 
 bool VLMEngine::init_model(MasterStatus master_status,
                            const ModelInitCallback& prepare_model) {
@@ -184,6 +184,7 @@ bool VLMEngine::allocate_kv_cache(
     const KVCachePlan& plan,
     std::shared_ptr<KVTransferCoordinatorBase> transfer_coordinator) {
   const auto& kv_cache_cap = plan.capacity;
+  CHECK_GT(kv_cache_cap.n_blocks(), 0) << "no memory for kv cache";
   const bool enable_state_cache = has_linear_attention_layers(args_) ||
                                   kv_cache_cap.kpool_tail_slot_size() > 0;
 
@@ -253,8 +254,8 @@ bool VLMEngine::allocate_kv_cache(
       .max_seqs_per_batch(options_.max_seqs_per_batch())
       .num_speculative_tokens(num_speculative_tokens)
       // DECODE-side prefix cache participation is per-leaf and gated by the
-      // predicate in composite_block_manager.cpp; mirror llm_engine so a
-      // linear-attention VLM decode instance disables the LINEAR prefix cache.
+      // predicate in composite_block_manager.cpp; a linear-attention
+      // decode instance disables the LINEAR prefix cache.
       .instance_is_decode(instance_role == InstanceRole::DECODE);
   if (enable_state_cache) {
     // The unified state slot pool spans all physical slots [0, N); it can
@@ -369,13 +370,17 @@ std::vector<RawForwardOutput> VLMEngine::collect_step_outputs(
   std::vector<RawForwardOutput> raw_forward_outputs;
   raw_forward_outputs.reserve(dp_size_);
 
-  // NOTE: We only need to get the output from the driver worker,
-  // cause the output on other workers is the same as that on driver.
-  // Under data parallelism (DP), we need to get dp_size outputs.
-  // The `stride` means the workers num we can skip.
-  const uint32_t stride = eplb_controller_ ? 1 : dp_local_size_;
-  auto last_step_results = collect_worker_step_results(
-      worker_clients_, stride, &WorkerClient::get_last_vlm_step_result_async);
+  // Non-drivers publish no result unless EPLB collects every expert shard.
+  const uint32_t stride =
+      eplb_controller_ != nullptr &&
+              eplb_controller_->requires_all_worker_results()
+          ? 1
+          : dp_local_size_;
+  const auto get_result = options_.backend() == "vlm"
+                              ? &WorkerClient::get_last_vlm_step_result_async
+                              : &WorkerClient::get_last_llm_step_result_async;
+  auto last_step_results =
+      collect_worker_step_results(worker_clients_, stride, get_result);
 
   if (eplb_controller_ != nullptr) {
     eplb_controller_->on_step_completed(last_step_results, is_graph_warmup);
