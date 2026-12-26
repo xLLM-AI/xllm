@@ -36,17 +36,20 @@ encoder returns, bit for bit.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 from contextlib import nullcontext
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import torch
 import torch.nn as nn
 
 from scripts.logger import logger
 from xllm.python.model_executor.runners.acl_graph import _get_graph_pool, device_capture_lock
-from xllm.python.model_executor.runners.decode_cuda_graph import _CAPTURE_WARMUP_STEPS
+from xllm.python.model_executor.runners.base import CAPTURE_WARMUP_STEPS
 from xllm.python.platform import current_platform
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Mapping
 
 # The layout of one encode: every image's (t, h, w) in order, plus the
 # patch-embedding input width. Together they fix every shape and every Host
@@ -62,7 +65,7 @@ _EAGER_LOG_INTERVAL = 1024
 class _VisionGraph:
     static_pixels: torch.Tensor
     static_output: torch.Tensor
-    graph: object
+    replay: Callable[[], None]
 
 
 class VisionAclGraphRunner:
@@ -82,34 +85,13 @@ class VisionAclGraphRunner:
         self.replayed_encodes = 0
         self.eager_encodes = 0
 
-    @staticmethod
-    def _patches(row: tuple[int, int, int]) -> int:
-        return row[0] * row[1] * row[2]
-
-    def _has_capture_budget(self) -> bool:
-        """Capture only while the operator's graph budget allows it.
-
-        The budget is a count, not free memory: the encoder's parallel ranks
-        must reach the same admission decision, and they see the same sequence
-        of geometries but not the same free memory. A rank that captured while
-        a peer went eager would diverge inside the encoder's tensor-parallel
-        collectives.
-        """
-        return len(self._graphs) < self._max_graphs
-
     def execute(self, pixel_values: torch.Tensor, grid_thw_list: list[list[int]]) -> torch.Tensor:
         """Return the encoder output for the images in ``pixel_values``."""
         rows = tuple((int(t), int(h), int(w)) for t, h, w in grid_thw_list)
         key = (rows, int(pixel_values.shape[1]))
         entry = self._graphs.get(key)
         if entry is None:
-            if not rows or not self._has_capture_budget():
-                # Declared eager path, selected before the encoder runs. No
-                # per-layout state is kept: the budget never frees up, so a
-                # layout that misses it now misses it again, and remembering
-                # the keys would grow with the traffic's variety. The sampled
-                # line below is what an operator sizing the budget reads, so
-                # its volume cannot grow that way either.
+            if not rows or len(self._graphs) >= self._max_graphs:
                 self.eager_encodes += 1
                 if rows and self.eager_encodes % _EAGER_LOG_INTERVAL == 1:
                     logger.info(
@@ -121,20 +103,14 @@ class VisionAclGraphRunner:
                         self.eager_encodes,
                     )
                 return self.vision_model(pixel_values, list(grid_thw_list))
-            # The captured graph owns a pixel buffer of this exact size, so the
-            # grid it was keyed on has to describe these pixels.
-            if pixel_values.shape[0] != sum(self._patches(row) for row in rows):
+            if pixel_values.shape[0] != sum(t * h * w for t, h, w in rows):
                 raise ValueError("vision graph pixel rows must match the grid patch count")
             entry = self._capture(key, pixel_values)
-        # Capture records the encoder without running it, so the first values
-        # come from this replay, exactly like every later call's.
-        self._replay(entry, pixel_values)
+        with torch.inference_mode():
+            entry.static_pixels.copy_(pixel_values)
+            entry.replay()
         self.replayed_encodes += 1
-        # Cloned outside inference mode, where capture and replay have to run,
-        # so the framework receives an ordinary tensor as it does from the
-        # eager encoder -- it keeps this output across prefill chunks and in
-        # its encoder cache, while the next replay overwrites the captured
-        # buffer.
+        # Clone outside inference_mode so cached outputs survive the next replay's buffer overwrite.
         return entry.static_output.clone()
 
     @torch.inference_mode()
@@ -151,7 +127,7 @@ class VisionAclGraphRunner:
         stream.wait_stream(caller_stream)
         capture_lock = device_capture_lock(self.device)
         with torch.npu.stream(stream):
-            for _ in range(_CAPTURE_WARMUP_STEPS):
+            for _ in range(CAPTURE_WARMUP_STEPS):
                 self.vision_model(static_pixels, grid_rows)
             stream.synchronize()
             graph = torch.npu.NPUGraph()
@@ -171,7 +147,7 @@ class VisionAclGraphRunner:
         entry = _VisionGraph(
             static_pixels=static_pixels,
             static_output=static_output,
-            graph=graph,
+            replay=graph.replay,
         )
         self._graphs[key] = entry
         free_bytes, _ = torch.npu.mem_get_info(self.device)
@@ -187,15 +163,6 @@ class VisionAclGraphRunner:
             not isinstance(capture_lock, nullcontext),
         )
         return entry
-
-    @torch.inference_mode()
-    def _replay(self, entry: _VisionGraph, pixels: torch.Tensor) -> None:
-        # Inference mode: the pixel buffer and the graph's own bookkeeping were
-        # allocated inside it during capture, and updating them in place from
-        # outside is rejected. The layout is part of the key and the dtype comes
-        # from the caller's cast, so the copy is checked by construction.
-        entry.static_pixels.copy_(pixels)
-        entry.graph.replay()
 
 
 def build_vision_graph_runner(

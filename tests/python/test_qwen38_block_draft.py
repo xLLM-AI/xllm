@@ -228,7 +228,6 @@ def _gdn_input_batch(scheduled: tuple[int, ...]) -> InputBatch:
         positions=torch.zeros(total, dtype=torch.long),
         num_tokens=total,
         query_start_loc=tuple(boundaries),
-        is_prefilling=(True,) * len(scheduled),
         is_padding=None,
     )
 
@@ -237,8 +236,7 @@ def test_verify_metadata_keeps_previous_accepted_checkpoint() -> None:
     states = torch.tensor([1, 2], dtype=torch.int32)
     counts = torch.tensor([1, 5], dtype=torch.int32)
     metadata = SimpleNamespace(
-        is_prefill=False,
-        is_chunked_prefill=False,
+        has_initial_state=None,
         q_cu_seq_lens=torch.tensor([0, 8, 16], dtype=torch.int32),
         q_cu_seq_lens_host_values=[0, 8, 16],
         linear_state_indices=states,
@@ -254,8 +252,7 @@ def test_verify_metadata_keeps_previous_accepted_checkpoint() -> None:
 
 def test_verify_rejects_query_width_exceeding_checkpoint_stride() -> None:
     metadata = SimpleNamespace(
-        is_prefill=False,
-        is_chunked_prefill=False,
+        has_initial_state=None,
         q_cu_seq_lens=torch.tensor([0, 9, 18], dtype=torch.int32),
         q_cu_seq_lens_host_values=[0, 9, 18],
         linear_state_indices=torch.tensor([1, 2], dtype=torch.int32),
@@ -281,13 +278,10 @@ def test_fixed_verify_routes_to_dense_kernel_without_host_lengths(monkeypatch: p
     metadata = builder.build(
         _gdn_input_batch((width, width)),
         SimpleNamespace(
-            is_prefill=False,
-            is_chunked_prefill=False,
+            has_initial_state=None,
             q_cu_seq_lens=torch.tensor([0, width, 2 * width], dtype=torch.int32),
-            q_cu_seq_lens_host_values=[0, width, 2 * width],
             linear_state_indices=states,
             num_accepted_tokens=torch.tensor([1, width], dtype=torch.int32),
-            num_accepted_tokens_host_values=(),
         ),
     )
     verify = MagicMock(return_value=torch.ones(2, width, 1, 128, dtype=torch.bfloat16))

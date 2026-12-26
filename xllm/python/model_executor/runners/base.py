@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from typing import TYPE_CHECKING
 
 import torch
 import torch.nn as nn
@@ -24,12 +25,42 @@ from xllm.python.attention.backend import (
     AttentionMetadata,
     LayerCache,
 )
-from xllm.python.model_executor.forward_context import EplbRuntimeState, ExecutionMetadataBuilder, LayerSynchronizer
 from xllm.python.model_executor.input_batch import InputBatch
+
+if TYPE_CHECKING:
+    from xllm.python.model_executor.forward_context import ExecutionMetadataBuilder
 
 ModelExecutionOutput = (
     torch.Tensor | tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]
 )
+
+
+CAPTURE_WARMUP_STEPS = 2
+
+
+def decode_bucket(batch_size: int) -> int:
+    if batch_size <= 8:
+        return 1 << max(batch_size - 1, 0).bit_length()
+    return ((batch_size + 15) // 16) * 16
+
+
+def max_decode_tokens(metadata: AttentionMetadata, dp_size: int, dp_rank: int, num_tokens: int) -> int | None:
+    if dp_size == 1:
+        return num_tokens
+    counts = metadata.dp_execution_token_counts
+    if len(counts) != dp_size or min(counts) <= 0 or counts[dp_rank] != num_tokens:
+        raise RuntimeError(f"Invalid DP counts {counts} for rank {dp_rank}/{dp_size} with {num_tokens} rows")
+    offsets = metadata.q_cu_seq_lens_host_values
+    query_width = offsets[1] if len(offsets) > 1 else num_tokens
+    sequences = getattr(metadata, "dp_sequence_counts", ())
+    if sequences:
+        if len(sequences) != dp_size or any(
+            rows != max(1, requests) * query_width for rows, requests in zip(counts, sequences, strict=True)
+        ):
+            return None
+    elif query_width > 1 and any(count % query_width for count in counts):
+        return None
+    return max(counts)
 
 
 class BaseRunner(ABC):
@@ -96,16 +127,12 @@ class BaseRunner(ABC):
         hidden, aux_hidden = output[:2]
         hidden = _trim(hidden)
         if aux_hidden is not None:
-            aux_hidden = aux_hidden[:batch_size]
-            if detach:
-                aux_hidden = aux_hidden.clone()
+            aux_hidden = _trim(aux_hidden)
         if len(output) == 2:
             return hidden, aux_hidden
         topk = output[2]
         if topk is not None:
-            topk = topk[:batch_size]
-            if detach:
-                topk = topk.clone()
+            topk = _trim(topk)
         return hidden, aux_hidden, topk
 
     @abstractmethod
@@ -114,9 +141,5 @@ class BaseRunner(ABC):
         input_ids: torch.Tensor,
         positions: torch.Tensor,
         metadata: AttentionMetadata,
-        input_embedding: torch.Tensor | None = None,
-        layer_synchronizer: LayerSynchronizer | None = None,
-        eplb: EplbRuntimeState | None = None,
-        input_batch: InputBatch | None = None,
-    ) -> ModelExecutionOutput:
+    ) -> ModelExecutionOutput | None:
         pass

@@ -147,8 +147,6 @@ def make_gdn_forward_context(*, is_prefill: bool) -> ForwardContext:
         has_initial_state=(torch.tensor([True, False]) if is_prefill else None),
         q_cu_seq_lens=torch.arange(3, dtype=torch.int32),
         q_cu_seq_lens_host_values=[0, 1, 2],
-        is_prefill=is_prefill,
-        is_chunked_prefill=False,
     )
     cache = LayerCache(
         key=None,

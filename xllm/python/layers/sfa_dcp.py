@@ -183,7 +183,7 @@ class AscendSFADCPImpl:
             pack_dcp_output_lse,
         )
 
-        softmax_lse = normalize_attention_lse(softmax_lse, *sfa_output.shape[:2])
+        softmax_lse = normalize_attention_lse(softmax_lse, sfa_output)
         send = pack_dcp_output_lse(sfa_output, softmax_lse, self.layout.dcp_size)
         recv = torch.empty_like(send)
         dist.all_to_all_single(recv, send, group=self.dcp_group)

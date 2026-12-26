@@ -315,8 +315,6 @@ def _capture_test_model(
     *,
     layers_to_capture: tuple[int, ...],
     capture_pre_hc_head: bool = False,
-    cp_size: int = 1,
-    cp_rank: int = 0,
 ) -> tuple[DeepseekV4Model, SimpleNamespace]:
     class Embedding(torch.nn.Module):
         def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
@@ -339,24 +337,13 @@ def _capture_test_model(
         reset_forward=MagicMock(),
         prepare_dsa_metadata_for_forward=MagicMock(),
     )
-    metadata = SimpleNamespace(
-        dsa_graph_mode=False,
-        dsa_metadata=SimpleNamespace(input_rope_by_ratio={}),
-        is_prefill=False,
-        is_chunked_prefill=False,
-        q_cu_seq_lens_host_values=[0],
-        kv_seq_lens_host=torch.empty(0, dtype=torch.int32),
+    context = SimpleNamespace(
+        attention_backend=backend, metadata=SimpleNamespace(dsa_graph_mode=False), v4_cp_context=None
     )
-    monkeypatch.setattr(
-        deepseek_v4,
-        "get_forward_context",
-        lambda: SimpleNamespace(attention_backend=backend, metadata=metadata),
-    )
+    monkeypatch.setattr(deepseek_v4, "get_forward_context", lambda: context)
     model = DeepseekV4Model.__new__(DeepseekV4Model)
     torch.nn.Module.__init__(model)
     model.cfg = SimpleNamespace(
-        cp_size=cp_size,
-        cp_rank=cp_rank,
         hc_mult=2,
         rms_norm_eps=1e-6,
         hc_eps=0.0,
@@ -376,7 +363,7 @@ def _capture_test_model(
     model.hc_head_fn = torch.nn.Parameter(torch.zeros((2, 4)))
     model.hc_head_base = torch.nn.Parameter(torch.zeros(2))
     model.hc_head_scale = torch.nn.Parameter(torch.ones(1))
-    return model, metadata
+    return model, context
 
 
 @pytest.mark.parametrize("capture_pre_hc_head", [False, True])
@@ -436,17 +423,12 @@ def test_layer_capture_restores_global_rows_with_context_parallelism(
     cp_rank: int,
     cp_enabled: bool,
 ) -> None:
-    model, metadata = _capture_test_model(
+    model, context = _capture_test_model(
         monkeypatch,
         layers_to_capture=(0,),
-        cp_size=2,
-        cp_rank=cp_rank,
     )
     input_ids = torch.arange(1, token_count + 1)
     positions = torch.arange(token_count)
-    metadata.is_prefill = True
-    metadata.q_cu_seq_lens_host_values = [0, token_count]
-    metadata.kv_seq_lens_host = torch.tensor([token_count])
     for rotary in (model.rotary, model.compress_rotary):
         rotary.cos_sin_cache = torch.zeros((token_count, 2))
 
@@ -471,6 +453,7 @@ def test_layer_capture_restores_global_rows_with_context_parallelism(
     from xllm.python.model_executor import v4_cp_context
 
     monkeypatch.setattr(v4_cp_context, "distributed", _FakeDistributed())
+    context.v4_cp_context = v4_cp_context.build_deepseek_v4_cp_context(2, cp_rank, [0, token_count], [token_count])
 
     output = model(input_ids, positions)
 
@@ -602,7 +585,7 @@ def test_moe_loader_prepares_down_scales_for_each_quantization(
     monkeypatch.setattr(moe.shared_experts.down_proj, "process_weights_after_loading", MagicMock())
     monkeypatch.setattr(deepseek_v4, "pack_fractal_nz", lambda value: value)
 
-    DeepseekV4ForCausalLM._load_dsv4_moe(moe, cast("W8A8WeightLoader", loader), "layers.0.", 0)
+    DeepseekV4ForCausalLM._load_dsv4_moe(moe, cast("W8A8WeightLoader", loader), "layers.0.")
 
     assert moe.experts_w2_scale.dtype == (torch.float32 if quantization == "w4a8" else torch.bfloat16)
     moe.process_weights_after_loading()

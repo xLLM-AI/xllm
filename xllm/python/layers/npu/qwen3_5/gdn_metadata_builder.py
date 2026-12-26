@@ -182,14 +182,14 @@ class Qwen3_5GdnMetadataBuilder:
         device = input_batch.input_ids.device
         if device != self._device:
             raise ValueError("Qwen3.5 GDN input and state caches must use one device")
-        is_prefill = metadata.is_prefill or metadata.is_chunked_prefill
+        has_initial_state = metadata.has_initial_state
         width = self._checkpoint_stride
-        if not is_prefill and width > 17:
+        if has_initial_state is None and width > 17:
             raise ValueError("Qwen3.5 MegaGdnMtpDecode requires 2 to 17 checkpoints per state slot")
         read_indices, write_indices = resolve_linear_state_io_indices(metadata)
         if write_indices is None:
             raise RuntimeError("Qwen3.5 GDN requires state indices")
-        if not is_prefill:
+        if has_initial_state is None:
             tokens = input_batch.num_tokens_after_padding
             if width > 1:
                 batch_size = metadata.q_cu_seq_lens.numel() - 1
@@ -208,9 +208,7 @@ class Qwen3_5GdnMetadataBuilder:
                         and (len(counts) != batch_size or any(count < 1 or count > width for count in counts))
                     ):
                         raise ValueError("Qwen3.5 MTP accepted counts must be in [1, checkpoint stride]")
-                    offsets = (
-                        getattr(metadata, "graph_q_cu_seq_lens_host_values", None) or metadata.q_cu_seq_lens_host_values
-                    )
+                    offsets = metadata.q_cu_seq_lens_host_values
                     if len(offsets) != batch_size + 1 or offsets[0] != 0 or offsets[-1] != tokens:
                         raise ValueError("Qwen3.5 MTP offsets must describe every request and packed token")
                     lengths = [end - start for start, end in pairwise(offsets)]
@@ -268,9 +266,6 @@ class Qwen3_5GdnMetadataBuilder:
         cu_seqlens = metadata.q_cu_seq_lens
         if cu_seqlens.shape != (len(q_cu_seq_lens),):
             raise ValueError("Qwen3.5 cu_seqlens must match the execution batch")
-        has_initial_state = metadata.has_initial_state
-        if has_initial_state is None:
-            raise RuntimeError("has_initial_state is required by Qwen3.5 prefill")
         if has_initial_state.shape != write_indices.shape:
             raise ValueError("Qwen3.5 state validity must be sequence-scoped")
         indices = write_indices.to(device=device, dtype=torch.int32).contiguous()

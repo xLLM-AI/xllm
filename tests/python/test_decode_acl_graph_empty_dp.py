@@ -21,142 +21,81 @@ import pytest
 import torch
 import torch.nn as nn
 
-from xllm.python.attention.dsa_metadata import build_cache_specs
+from xllm.python.attention.csa_attention import DsaAttentionBackend
 from xllm.python.model_executor.runners.decode_acl_graph import DecodeAclGraphRunner
 
 
-def _dsa_metadata(tables: tuple = (), *, dummy: bool = True) -> SimpleNamespace:
+def _dsa_metadata(query_width: int = 0) -> SimpleNamespace:
     return SimpleNamespace(
-        slot_mapping=torch.empty(0, dtype=torch.int32),
-        paged_kv_indptr=torch.tensor([0, 1], dtype=torch.int32),
-        paged_kv_indices=torch.tensor([0], dtype=torch.int32),
-        paged_kv_last_page_len=torch.ones(1, dtype=torch.int32),
-        block_table=None,
         kv_seq_lens=torch.ones(1, dtype=torch.int32),
         kv_seq_lens_host_values=[1],
-        q_cu_seq_lens=torch.tensor([0, 1], dtype=torch.int32),
-        q_cu_seq_lens_host_values=[0] if dummy else [0, 1],
-        linear_state_indices=None,
-        multi_block_tables=tables,
-        new_cache_slots_host_values=[] if dummy else [301],
-        is_prefill=False,
-        is_chunked_prefill=False,
-        dp_execution_token_counts=(1, 1),
-        dp_is_decode=(1, 1),
+        q_cu_seq_lens_host_values=[0, query_width] if query_width else [0],
         dp_global_kv_max_seq_lens=(1, 1),
     )
 
 
-def _graph_block_tables(
-    batch_size: int,
-    max_model_len: int,
-    max_block_columns: int,
-) -> tuple[torch.Tensor, ...]:
-    return tuple(torch.zeros((batch_size, max_block_columns), dtype=torch.int32) for _ in range(3))
-
-
-def _dsa_runner(**backend_overrides: object) -> DecodeAclGraphRunner:
-    _, group_infos = build_cache_specs([1, 4, 128], 128, 3)
-    backend = SimpleNamespace(
-        page_size=128,
-        is_mla=False,
-        group_infos=group_infos,
-        create_graph_block_tables=_graph_block_tables,
-        **backend_overrides,
+def _dsa_runner() -> DecodeAclGraphRunner:
+    backend = DsaAttentionBackend(
+        compress_ratios=[1, 4, 128],
+        sliding_window=128,
+        n_layers=3,
+        num_heads=16,
+        index_topk=512,
+        index_n_heads=32,
+        rope_head_dim=64,
+        device=torch.device("cpu"),
     )
     return DecodeAclGraphRunner(
-        nn.Identity(),
-        backend,
-        torch.device("cpu"),
-        max_batch=8,
-        max_model_len=512,
-        dp_size=2,
-        dp_rank=1,
+        nn.Identity(), backend, backend.device, 4, 32768, dp_size=2, dp_rank=1, enable_mega_moe_token_mask=True
     )
 
 
-def test_empty_dp_shard_normalized_entry_fills_and_keeps_table_zero() -> None:
+def test_idle_rank_clears_tables_and_slots() -> None:
     runner = _dsa_runner()
     input_ids = torch.tensor([1], dtype=torch.int32)
-    positions = torch.zeros_like(input_ids)
     metadata = _dsa_metadata()
-    metadata.dp_execution_token_counts = (4, 1)
+    metadata.dp_execution_token_counts = (3, 1)
+    metadata.raw_dp_execution_token_counts = (3, 0)
     preparation = runner.prepare_execution(input_ids, metadata)
     assert preparation is not None
     entry = runner._allocate_entry(input_ids, preparation)
     entry.static_metadata.new_cache_slots_host_values = [99]
+    for table in entry.static_metadata.multi_block_tables:
+        table.fill_(99)
     with patch("xllm.python.model_executor.runners.decode_acl_graph.kernels.update_decode_graph_metadata", create=True):
-        runner._fill_entry(
-            entry,
-            input_ids,
-            positions,
-            preparation.metadata,
-            input_embedding=None,
-            decode_metadata=preparation.decode_metadata,
-        )
+        runner._fill_entry(entry, input_ids, input_ids, preparation)
 
+    assert entry.static_metadata.mega_moe_token_mask.tolist() == [1, 1, 1, 0, 0, 0, 0, 0]
     assert entry.static_metadata.new_cache_slots_host_values == []
     for table in entry.static_metadata.multi_block_tables:
         assert torch.all(table == 0)
 
 
-def test_token_capacity_bucket_uses_group_maximum() -> None:
-    runner = _dsa_runner(graph_token_capacity_granularity=128)
-
-    input_ids = torch.ones(1, dtype=torch.int32)
-    metadata = _dsa_metadata()
-    metadata.dp_global_kv_max_seq_lens = (1, 200)
-    preparation = runner.prepare_execution(input_ids, metadata)
-    assert preparation is not None
-    assert preparation.decode_metadata is not None
-    assert preparation.decode_metadata.token_capacity_bucket == 2
-
-    metadata.dp_global_kv_max_seq_lens = (1, 100000)
-    assert runner.prepare_execution(input_ids, metadata) is None
-
-
-def test_busy_dsa_rank_fills_graph_without_flat_scheduler_slots() -> None:
+def test_dsa_verify_refreshes_manager_tables_and_scheduler_slots() -> None:
     runner = _dsa_runner()
     input_ids = torch.arange(4, dtype=torch.int32)
     manager_table = torch.tensor([[3]], dtype=torch.int32)
-    metadata = _dsa_metadata((manager_table, torch.full_like(manager_table, -1), manager_table + 1), dummy=False)
-    metadata.new_cache_slots_host_values = []
-    metadata.q_cu_seq_lens_host_values = [0, 4]
+    metadata = _dsa_metadata(4)
+    metadata.multi_block_tables = (manager_table, torch.full_like(manager_table, -1), manager_table + 1)
+    runner.num_speculative_tokens = 3
     metadata.dp_execution_token_counts = (4, 4)
+    metadata.dp_sequence_counts = (1, 1)
 
     preparation = runner.prepare_execution(input_ids, metadata)
     assert preparation is not None
-    positions = torch.zeros_like(input_ids)
-    decode_metadata = preparation.decode_metadata
     entry = runner._allocate_entry(input_ids, preparation)
-    with patch("xllm.python.model_executor.runners.decode_acl_graph.kernels.update_decode_graph_metadata", create=True):
-        runner._fill_entry(
-            entry,
-            input_ids,
-            positions,
-            preparation.metadata,
-            input_embedding=None,
-            decode_metadata=decode_metadata,
-        )
-    assert entry.static_metadata.new_cache_slots_host_values == []
+    with patch(
+        "xllm.python.model_executor.runners.decode_acl_graph.kernels.update_decode_graph_metadata", create=True
+    ) as update:
+        for slots in ([301, 302, 401, 402], []):
+            metadata.new_cache_slots_host_values = slots
+            runner._fill_entry(entry, input_ids, input_ids, preparation)
+            assert update.call_args.args[2].tolist() == (slots or [0] * 4)
+            assert entry.static_metadata.new_cache_slots_host_values == slots
+    torch.testing.assert_close(entry.static_metadata.dsa_positions, input_ids.long())
     swa, c4, c128 = entry.static_metadata.multi_block_tables
-    assert swa.tolist() == [[3, -1, -1, -1, -1]]
+    assert (swa.shape[1], c4.shape[1], c128.shape[1]) == (257, 64, 2)
+    torch.testing.assert_close(swa[:, :1], manager_table)
+    assert torch.all(swa[:, 1:] == -1)
     assert torch.all(c4 == -1)
-    assert c128.tolist() == [[4, -1, -1, -1, -1]]
-
-
-@pytest.mark.parametrize("has_manager_tables", [False, True])
-def test_non_dsa_rank_still_requires_a_flat_slot_source(has_manager_tables: bool) -> None:
-    runner = DecodeAclGraphRunner(
-        nn.Identity(),
-        SimpleNamespace(page_size=4, is_mla=False),
-        torch.device("cpu"),
-        max_batch=8,
-        max_model_len=8,
-    )
-    metadata = _dsa_metadata(dummy=False)
-    metadata.block_table = torch.ones((1, 1), dtype=torch.int32)
-    metadata.multi_block_tables = (metadata.block_table,) if has_manager_tables else ()
-    metadata.new_cache_slots_host_values = []
-
-    assert runner.prepare_execution(torch.ones(1, dtype=torch.int32), metadata) is None
+    assert c128.tolist() == [[4, -1]]

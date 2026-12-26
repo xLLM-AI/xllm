@@ -24,8 +24,7 @@ class DenseDcpMetadata:
     """Layer-shared attention inputs, independent of eager/graph execution.
 
     Graph entries own their instances. The builder updates host lists in place;
-    captured FIA tasks read those lists again during task update. The execution
-    adapter binds the runner's existing persistent block-table view before capture.
+    captured FIA tasks read those lists again during task update.
     """
 
     local_slot_mapping: torch.Tensor
@@ -33,7 +32,5 @@ class DenseDcpMetadata:
     local_kv_lengths: list[int]
     empty_kv_shards: torch.Tensor
     block_table: torch.Tensor | None
-    is_prefill: bool
     merge_current_chunk: bool
-    has_context: bool
-    has_local_context: bool
+    exchange_context: bool = True

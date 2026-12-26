@@ -3,11 +3,11 @@
 
 from __future__ import annotations
 
+from itertools import pairwise
 from typing import TYPE_CHECKING, cast
 
 import torch
 
-from xllm_kernel.ops.attention import max_query_length
 from xllm_kernel.ops.attention.dsv41 import _INDEXER_METADATA, _INDEXER_V3, _SPARSE_INDEXER_METADATA
 
 if TYPE_CHECKING:
@@ -24,7 +24,7 @@ class CompressedAttentionMetadata:
         self.offsets = offsets
         self.ratio = ratio
         self.topk = topk
-        self.host_offsets = host_offsets
+        self.host_offsets = host_offsets if len(host_offsets) > 1 else ()
         self.committed = lengths if ratio == 1 else torch.div(lengths, ratio, rounding_mode="floor")
         self.residual = None if ratio == 1 else lengths.remainder(ratio)
         self._tiling: dict[bool, torch.Tensor] = {}
@@ -37,19 +37,20 @@ class CompressedAttentionMetadata:
 
     def indexer_tiling(
         self, heads: int, key: torch.Tensor, table: torch.Tensor, counts: torch.Tensor | None = None
-    ) -> torch.Tensor:
+    ) -> tuple[torch.Tensor, int]:
+        cu_q = self.host_offsets
+        max_q = cu_q.step if isinstance(cu_q, range) else max((b - a for a, b in pairwise(cu_q)), default=0)
         sparse = counts is not None
         if sparse not in self._tiling:
             op = _SPARSE_INDEXER_METADATA if sparse else _INDEXER_METADATA
             args: tuple[torch.Tensor | None, ...] = (self.offsets, self.committed, self.residual)
             if counts is not None:
                 args = (*args, counts)
-            max_q = max_query_length(self.host_offsets)
             capacity = table.size(1) * key.size(1)
             self._tiling[sparse] = op.get_prepared().function(
                 *args, heads, key.size(-1), self.topk, max_q, capacity, self.ratio
             )
-        return self._tiling[sparse]
+        return self._tiling[sparse], max_q
 
 
 def quant_lightning_indexer_v3(
@@ -66,11 +67,13 @@ def quant_lightning_indexer_v3(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Return selected tokens, source candidate blocks and their device-resident counts."""
     candidate_blocks, candidate_lengths = candidates if candidates is not None else (None, None)
-    tiling = metadata.indexer_tiling(query.size(1), key, block_table, candidate_lengths)
-    candidate_mode = 2 if candidate_blocks is not None else 1 if source_count is not None else 3
-    candidate_count = CANDIDATE_TOPK_BLOCKS_FIX if source_count is None else source_count
+    tiling, max_q = metadata.indexer_tiling(query.size(1), key, block_table, candidate_lengths)
     if candidate_blocks is not None:
-        candidate_count = candidate_blocks.size(-1)
+        candidate_mode, candidate_count = 2, candidate_blocks.size(-1)
+    elif source_count is not None:
+        candidate_mode, candidate_count = 1, source_count
+    else:
+        candidate_mode, candidate_count = 3, CANDIDATE_TOPK_BLOCKS_FIX
     result = _INDEXER_V3.get_prepared().function(
         query,
         key,
@@ -85,7 +88,7 @@ def quant_lightning_indexer_v3(
         candidate_blocks,
         candidate_lengths,
         metadata.topk,
-        max_query_length(metadata.host_offsets),
+        max_q,
         metadata.ratio,
         candidate_mode,
         candidate_count,

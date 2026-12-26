@@ -24,6 +24,7 @@ import torch
 
 from tests.python.model_config_test_utils import split_parallel_config
 from xllm.python import distributed, kernels
+from xllm.python.distributed import collectives
 from xllm.python.model_executor.forward_context import (  # noqa: E402
     AclGraphExecutionState,
     ForwardContext,
@@ -39,7 +40,7 @@ from xllm.python.models.deepseek_v32 import (  # noqa: E402
 @pytest.fixture(autouse=True)
 def _mock_parallel_ops(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(kernels, "grouped_moe", MagicMock(), raising=False)
-    monkeypatch.setattr(distributed, "all_gather_variable", MagicMock())
+    monkeypatch.setattr(collectives, "all_gather_variable", MagicMock())
     monkeypatch.setattr(distributed, "all_reduce_", MagicMock())
     monkeypatch.setattr(
         distributed,
@@ -78,7 +79,6 @@ def _config(**overrides) -> DeepseekV3Config:
         "n_group": 4,
         "topk_group": 2,
         "routed_scaling_factor": 2.5,
-        "topk_method": "noaux_tc",
         "norm_topk_prob": True,
         "moe_intermediate_size": 32,
         "tp_size": 1,
@@ -144,10 +144,8 @@ def _make_moe(
     dp_size: int = 1,
     dp_rank: int = 0,
     moe_tp_size: int = 1,
-    n_experts: int = 16,
 ) -> DeepseekV3MoE:
     cfg = _config(
-        n_routed_experts=n_experts,
         ep_size=ep_size,
         ep_rank=ep_rank,
         dp_size=dp_size,
@@ -192,26 +190,21 @@ class TestDeepseekV3MoEConstruction:
 
 
 def _mock_forward_context(
-    dp_execution_token_counts=(4,),
-    is_graph=False,
-    dp_is_decode=None,
-):
+    dp_execution_token_counts: tuple[int, ...] = (4,),
+    is_graph: bool = False,
+) -> ForwardContext:
     metadata = SimpleNamespace(
         dp_execution_token_counts=dp_execution_token_counts,
-        is_prefill=False,
-        is_chunked_prefill=False,
+        dp_sequence_counts=dp_execution_token_counts,
     )
-    if dp_is_decode is not None:
-        metadata.dp_is_decode = dp_is_decode
     execution_state = AclGraphExecutionState(persistent_buffers={}) if is_graph else None
-    ctx = ForwardContext(
+    return ForwardContext(
         attention_backend=MagicMock(),
         device=torch.device("cpu"),
         metadata=metadata,
         layer_caches=[],
         execution_state=execution_state,
     )
-    return ctx
 
 
 class TestDeepseekV3MoEForward:
@@ -247,11 +240,10 @@ class TestDeepseekV3MoEForward:
         gathered = torch.arange(rows, dtype=torch.float32).view(-1, 1).expand(-1, 64)
         distributed.all_gather.side_effect = None
         distributed.all_gather.return_value = gathered
-        distributed.all_gather_variable.return_value = gathered
+        collectives.all_gather_variable.return_value = gathered
         kernels.grouped_moe.return_value = gathered + 10
         moe.shared_experts.forward = MagicMock(return_value=torch.zeros_like(gathered))
-        ctx = _mock_forward_context((3, 4), is_graph=is_graph, dp_is_decode=(1, 1))
-        with forward_context(ctx):
+        with forward_context(_mock_forward_context((3, 4), is_graph=is_graph)):
             result = moe.forward(hidden)
         expected_rows = torch.arange(offset + 10, offset + local_tokens + 10, dtype=torch.float32)
         expected = expected_rows.view(-1, 1).expand(-1, 64)
@@ -262,12 +254,10 @@ class TestDeepseekV3MoEForward:
             assert distributed.all_gather.call_args.kwargs == {"dim": 0, "world_size": 2, "group_name": "dp"}
             expected_input = torch.nn.functional.pad(hidden, (0, 0, 0, 4 - local_tokens))
             torch.testing.assert_close(distributed.all_gather.call_args.args[0], expected_input)
-            distributed.all_gather_variable.assert_not_called()
+            collectives.all_gather_variable.assert_not_called()
         else:
-            distributed.all_gather_variable.assert_called_once_with(hidden, [3, 4], dp_rank, "dp")
+            collectives.all_gather_variable.assert_called_once_with(hidden, [3, 4], dp_rank, "dp")
             distributed.all_gather.assert_not_called()
-        # The local output has one row per rank-owned token.
-        assert result.shape[0] == local_tokens
 
 
 def test_static_attention_projection_writes_to_caller_buffer(

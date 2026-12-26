@@ -74,12 +74,8 @@ class DenseDcpFia:
         if dcp_metadata is None:
             raise RuntimeError("Dense DCP FIA requires builder metadata before graph preparation")
         table = metadata.block_table
-        if table is None or table.dtype != torch.int32:
-            raise RuntimeError("Dense DCP graph FIA requires the runner's persistent int32 block table")
-        if dcp_metadata.block_table is not None and dcp_metadata.block_table.data_ptr() != table.data_ptr():
-            raise RuntimeError("Dense DCP graph block-table address changed after preparation")
-        if table.shape[0] + 1 != len(dcp_metadata.q_cu_seq_lens):
-            raise RuntimeError("Dense DCP graph block-table rows must match the decode capacity")
+        if table is None or dcp_metadata.block_table is not table:
+            raise RuntimeError("Dense DCP graph block table changed after allocation")
         if self._cache is None:
             raise RuntimeError("Dense DCP FIA requires bound layer caches")
         key_cache, value_cache = self._cache
@@ -102,7 +98,6 @@ class DenseDcpFia:
                 output, key_cache, value_cache, block_table=table, **self._kwargs(dcp_metadata)
             ),
         )
-        dcp_metadata.block_table = table
         self._buffers = _FiaBuffers(workspace, output, lse, table)
 
     def _kwargs(self, metadata: DenseDcpMetadata) -> dict[str, object]:
@@ -118,8 +113,6 @@ class DenseDcpFia:
     ) -> tuple[torch.Tensor, torch.Tensor]:
         graph_context = get_forward_context().acl_graph
         if graph_context is None:
-            if metadata.block_table is None:
-                raise RuntimeError("Dense DCP cached FIA requires a block table")
             return self._fia.run(
                 query, key_cache, value_cache, block_table=metadata.block_table, **self._kwargs(metadata)
             )

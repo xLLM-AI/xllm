@@ -62,8 +62,8 @@ def build_deepseek_v4_cp_context(
     device: torch.device | None = None,
 ) -> DeepseekV4CpContext | None:
     """Build a contiguous DeepSeek-V4 CP plan for one prefill forward."""
-    if cp_size <= 1:
-        return None
+    if not 0 <= cp_rank < cp_size:
+        raise ValueError(f"DeepSeek-V4 CP rank {cp_rank} is outside [0, {cp_size})")
     if not global_q_cu_seq_lens:
         raise ValueError("DeepSeek-V4 CP requires a leading query offset")
 

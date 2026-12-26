@@ -157,7 +157,6 @@ def test_empty_dp_metadata_uses_safe_lengths_and_cache_tables(
     dsa = backend._build_dsa_metadata_for_forward(metadata)
 
     assert dsa.kv_seq_lens.tolist() == [index_topk]
-    assert dsa.max_seq_len == index_topk
     assert tuple(dsa.block_tables[1][0].shape) == (1, expected_c4_columns)
     assert dsa.slot_mappings[0][0].tolist() == [127]
     assert dsa.slot_mappings[1][0].tolist() == [127]
@@ -264,7 +263,6 @@ def test_cp_localization_keeps_runtime_metadata_read_only(monkeypatch) -> None:
     backend.bind_kv_caches([LayerCache(None, None, swa=torch.empty(1, 128, 1, 512))])
 
     class _ReadOnlyMetadata:
-        is_prefill = True
         q_cu_seq_lens_host_values = (0, 4)
 
         def __init__(self) -> None:
@@ -278,10 +276,6 @@ def test_cp_localization_keeps_runtime_metadata_read_only(monkeypatch) -> None:
         @property
         def kv_seq_lens_host(self) -> torch.Tensor:
             return torch.tensor([8], dtype=torch.int32)
-
-        @property
-        def max_seq_len(self) -> int:
-            return 8
 
     capture_precomputed = Mock(return_value=torch.empty(0, dtype=torch.int32))
 
@@ -323,7 +317,6 @@ def test_graph_dsa_refresh_preserves_tensor_addresses() -> None:
             c4_cos=torch.full((seq_rows, 2), value, dtype=torch.float32),
             ori_sparse_indices=torch.full((seq_rows, 1, 128), value, dtype=torch.int32),
             ori_topk_length=torch.full((seq_rows, 1), value, dtype=torch.int32),
-            max_seq_len=value,
             is_acl_graph=True,
             graph_token_capacity=seq_rows,
             precomputed_metadata_inputs=(),
@@ -354,7 +347,6 @@ def test_graph_dsa_refresh_preserves_tensor_addresses() -> None:
     assert persistent.ori_sparse_indices[:, 0, 0].tolist() == [7, 7, -1, -1]
     assert persistent.ori_topk_length.data_ptr() == topk_length_ptr
     assert persistent.ori_topk_length.flatten().tolist() == [7, 7, 0, 0]
-    assert persistent.max_seq_len == 7
 
 
 def test_prefill_and_decode_share_swa_cache(
@@ -379,9 +371,6 @@ def test_prefill_and_decode_share_swa_cache(
             kv_seq_lens_host_values=[kv_len],
             q_cu_seq_lens_host_values=[0, q_len],
             dsa_positions=torch.arange(kv_len - q_len, kv_len),
-            is_prefill=kv_len == q_len,
-            is_chunked_prefill=False,
-            max_seq_len=kv_len,
         )
         backend.prepare_dsa_metadata_for_forward(metadata)
         monkeypatch.setattr(csa_attention_module, "get_forward_context", lambda: SimpleNamespace(metadata=metadata))

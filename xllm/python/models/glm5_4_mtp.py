@@ -33,8 +33,6 @@ from xllm.python.models.glm5_4 import Glm54DecoderLayer, Glm54WeightLoader, _loo
 
 
 class Glm54MtpModel(nn.Module):
-    uses_paged_indexer = True
-
     def __init__(self, cfg: dict, device: torch.device, rank: int, size: int) -> None:
         super().__init__()
         self.embed_tokens: nn.Module | None = None

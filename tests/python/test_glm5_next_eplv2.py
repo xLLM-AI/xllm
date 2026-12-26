@@ -13,12 +13,14 @@
 # limitations under the License.
 
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
 
 from xllm.python.layers.moe_parallel import Eplv2CommPolicy, TokenParallelLayout
-from xllm.python.models.glm5_next import Glm5NextEplv2MetadataBuilder
+from xllm.python.model_executor.runners.eager import EagerRunner
+from xllm.python.models.glm5_next import Glm5NextEplv2MetadataBuilder, _eplv2_token_layout
 
 
 def test_tp_shards_reconstruct_uneven_dp_batches_with_common_dispatch_capacity() -> None:
@@ -55,7 +57,33 @@ def test_persistent_metadata_reuses_storage_and_clears_previous_activity() -> No
 
 def test_comm_policy_admits_graph_only_within_mc2_capacity() -> None:
     policy = Eplv2CommPolicy.from_geometry(4096, 8, 4, 2, buffer_mb=64)
-    assert policy.select(policy.mc2_capacity, graph=True) == "mc2"
     assert policy.select(policy.mc2_capacity + 1) == "alltoall"
-    with pytest.raises(ValueError, match="requires eager execution"):
-        policy.select(policy.mc2_capacity + 1, graph=True)
+    with patch("xllm.python.layers.moe_parallel.in_acl_graph", return_value=True):
+        assert policy.select(policy.mc2_capacity) == "mc2"
+        with pytest.raises(ValueError, match="requires eager execution"):
+            policy.select(policy.mc2_capacity + 1)
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_single_token_pcp_tail_and_idle_rank_share_dispatch_capacity(rank: int) -> None:
+    policy = Eplv2CommPolicy(mc2_capacity=1)
+    backend = SimpleNamespace(is_mla=True, prepare=lambda _: None)
+    tokens = torch.zeros(1, dtype=torch.long)
+    cfg = SimpleNamespace(cp_size=2, cp_rank=0, dp_size=2, dp_rank=rank, tp_size=1, tp_rank=0)
+    metadata = SimpleNamespace(
+        q_cu_seq_lens_host_values=[0, 1] if rank == 0 else [0],
+        kv_seq_lens_host_values=[9] if rank == 0 else [],
+        dp_execution_token_counts=(1, 1),
+        raw_dp_execution_token_counts=(1, 0),
+        dp_sequence_counts=(1, 0),
+    )
+
+    def model(ids: torch.Tensor, positions: torch.Tensor) -> None:
+        hidden = torch.zeros(2 if rank == 0 else 1, 8)
+        layout, mask = _eplv2_token_layout(cfg, hidden, policy)
+        assert (layout.dispatch_tokens, layout.routed_backend) == (2, "alltoall")
+        assert mask.sum().item() == 1 - rank
+
+    runner = EagerRunner(model, backend, tokens.device)
+    runner.cp_size = 2
+    runner.execute(tokens, tokens, metadata, use_cp=True)

@@ -113,8 +113,6 @@ def test_mla_index_cache_update_replays_dynamic_valid_rows(
             kv_seq_lens_host_values=[1] * 4,
             q_cu_seq_lens=torch.arange(5, dtype=torch.int32, device=npu_device),
             q_cu_seq_lens_host_values=list(range(5)),
-            is_prefill=False,
-            is_chunked_prefill=False,
             has_kv_shard=False,
         )
         context = ForwardContext(backend, npu_device, metadata, [layer_cache])

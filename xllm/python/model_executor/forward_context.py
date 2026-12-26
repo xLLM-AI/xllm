@@ -25,6 +25,8 @@ from typing import TYPE_CHECKING, Protocol, TypeVar, cast
 import torch
 
 if TYPE_CHECKING:
+    from torch_npu.npu import ExternalEvent
+
     from xllm.python.attention.backend import (
         AttentionBackend,
         AttentionMetadata,
@@ -33,6 +35,7 @@ if TYPE_CHECKING:
     from xllm.python.attention.npu_paged_attention import PagedAttentionGraphState
     from xllm.python.model_executor.cp_utils import CpContext
     from xllm.python.model_executor.input_batch import InputBatch
+    from xllm.python.model_executor.v4_cp_context import DeepseekV4CpContext
 
 
 class ExecutionMetadataBuilder(Protocol):
@@ -156,7 +159,7 @@ class FIARebindInputs:
 
 @dataclass(frozen=True, slots=True)
 class AclGraphTask:
-    event: object
+    event: ExternalEvent
     handle: object
     update: Callable[[], object]
     rebind: FIARebindInputs | None = None
@@ -253,15 +256,15 @@ class ForwardContext:
     acl_graph: AclGraphCaptureContext | None = None
     layer_synchronizer: LayerSynchronizer | None = None
     execution_state: AclGraphExecutionState | None = None
-    # Context-Parallel sharding plan for this forward, or None when CP is off
-    # (cp_size <= 1) or the step is decode (CP is prefill-only).
     cp_context: CpContext | None = None
+    v4_cp_context: DeepseekV4CpContext | None = None
     eplb: EplbRuntimeState | None = None
     # Values derived from per-forward metadata that are shared by multiple
     # layers. A new ForwardContext gets a new cache, so entries never leak
     # across requests or graph executions.
     layer_shared_cache: dict[object, object] = field(default_factory=dict)
     kv_load: KVLoadContext | None = None
+    idle_cp_rank: bool = False
 
 
 _current_context: ContextVar[ForwardContext | None] = ContextVar("_current_context", default=None)

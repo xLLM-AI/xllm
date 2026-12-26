@@ -783,8 +783,6 @@ class Glm54DecoderLayer(nn.Module):
 
 
 class Glm54Model(nn.Module):
-    uses_paged_indexer = True
-
     def __init__(self, cfg: dict, device: torch.device, rank: int, size: int) -> None:
         super().__init__()
         self.layout = Glm54ParallelLayout(

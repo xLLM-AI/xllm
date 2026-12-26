@@ -29,19 +29,13 @@ if TYPE_CHECKING:
     from xllm.python.model_executor.forward_context import AclGraphExecutionState
 
 
-def normalize_attention_lse(
-    softmax_lse: torch.Tensor,
-    num_tokens: int,
-    num_heads: int,
-) -> torch.Tensor:
-    lse = softmax_lse
-    if lse.ndim >= 3 and lse.shape[-1] == 1:
-        lse = lse.squeeze(-1)
-    if lse.ndim >= 3 and lse.shape[0] == 1:
-        lse = lse.squeeze(0)
-    if tuple(lse.shape) != (num_tokens, num_heads):
-        raise RuntimeError(f"softmax_lse must be [T, H]=[{num_tokens}, {num_heads}], got {tuple(softmax_lse.shape)}")
-    return lse
+def normalize_attention_lse(lse: torch.Tensor, output: torch.Tensor) -> torch.Tensor:
+    shape = output.shape[:2]
+    if lse.shape == shape:
+        return lse
+    if lse.shape in ((*shape, 1), (1, *shape), (1, *shape, 1)):
+        return lse.view(shape)
+    raise RuntimeError(f"softmax_lse must match output tokens and heads {tuple(shape)}, got {tuple(lse.shape)}")
 
 
 def has_rope_dim(tensor: torch.Tensor | None) -> TypeGuard[torch.Tensor]:
@@ -653,14 +647,11 @@ class ExecutionMetadataSource(Protocol):
     num_accepted_tokens_host_values: Sequence[int]
     has_initial_state: torch.Tensor | None
     dp_execution_token_counts: Sequence[int]
-    is_prefill: bool
-    is_chunked_prefill: bool
-    is_mixed: bool
 
 
 class AttentionMetadata(ExecutionMetadataSource, Protocol):
+    batch_id: int
     is_causal: bool
-    prepared_attention_state: object | None
     # Shared Full addresses are relative to the bound mirrored-bank K/V views.
     # Draft executors continue to consume the logical table and token slots.
     shared_full_block_table: torch.Tensor | None
@@ -676,7 +667,6 @@ class AttentionMetadata(ExecutionMetadataSource, Protocol):
     paged_kv_last_page_len_host: torch.Tensor | None
     block_table: torch.Tensor | None
     kv_seq_lens: torch.Tensor | None
-    max_seq_len: int
     multi_block_tables: Sequence[torch.Tensor | None]
     # Legacy C++/pybind DSAMetadata field names retained for ABI compatibility.
     dsa_metadata: object | None
@@ -689,7 +679,7 @@ class AttentionMetadata(ExecutionMetadataSource, Protocol):
     raw_dp_execution_token_counts: Sequence[int]
     # Host-planned logical KV lengths, including the query; empty ranks keep zero.
     dp_global_kv_max_seq_lens: Sequence[int]
-    dp_is_decode: Sequence[int]
+    dp_sequence_counts: Sequence[int]
     local_slot_mapping: torch.Tensor | None
     kv_split_size: int
     kv_split_rank: int
@@ -706,7 +696,7 @@ def resolve_linear_state_io_indices(
         return write_indices, write_indices
     if write_indices is None or read_indices.shape != write_indices.shape:
         raise RuntimeError("linear-state read and write indices must have matching shapes")
-    if not (metadata.is_prefill or metadata.is_chunked_prefill):
+    if metadata.has_initial_state is None:
         if not torch.equal(read_indices, write_indices):
             raise RuntimeError("linear-state read/write separation is only supported when extending the prefix")
         return write_indices, write_indices
@@ -750,10 +740,6 @@ class MlaPreprocessContext:
 
 
 class AttentionBackend(ABC):
-    @property
-    def uses_executor_cp_context(self) -> bool:
-        return True
-
     def create_graph_block_tables(
         self,
         batch_size: int,

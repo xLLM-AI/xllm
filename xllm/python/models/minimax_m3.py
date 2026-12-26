@@ -202,7 +202,10 @@ def _prefill_block_table(metadata: AttentionMetadata) -> torch.Tensor:
     if indptr.numel() == 2:
         return pages.view(1, -1)
 
-    width = (metadata.max_seq_len + _PAGE_SIZE - 1) // _PAGE_SIZE
+    lengths = metadata.kv_seq_lens_host_values
+    if not lengths:
+        raise ValueError("MiniMax-M3 requires host KV lengths for batched prefill")
+    width = (max(lengths) + _PAGE_SIZE - 1) // _PAGE_SIZE
     positions = indptr[:-1, None] + torch.arange(width, dtype=indptr.dtype, device=indptr.device)
     padding = positions >= indptr[1:, None]
     positions.masked_fill_(padding, 0)

@@ -24,6 +24,7 @@ from torch.distributed import ProcessGroup
 from xllm_kernel.ops.kv_cache import reshape_paged_cache
 
 from xllm.python.attention.backend import (
+    AttentionBackend,
     AttentionMetadata,
     LayerCache,
     normalize_attention_lse,
@@ -37,7 +38,7 @@ from xllm.python.kernels_npu.triton.dcp_packed_a2a import (
     pack_dcp_output_lse,
     packed_send_shape,
 )
-from xllm.python.model_executor.forward_context import get_execution_buffer, get_execution_context, in_acl_graph
+from xllm.python.model_executor.forward_context import get_execution_buffer, get_execution_context
 
 if TYPE_CHECKING:
     from xllm.python.layers.attention import Attention
@@ -55,7 +56,7 @@ class DenseDcpAttentionBackend(NpuPagedAttentionBackend):
     ) -> None:
         super().__init__(layer, device, dtype)
         self._dcp_group = dcp_group
-        self._fia = DenseDcpFia(layer.num_heads * dcp_group.size(), layer.scale, dtype)
+        self._fia = DenseDcpFia(self.num_heads * dcp_group.size(), self.scale, dtype)
 
     @property
     def supports_device_kv_lengths(self) -> bool:
@@ -73,6 +74,8 @@ class DenseDcpAttentionBackend(NpuPagedAttentionBackend):
         graph_mode: bool = False,
     ) -> None:
         self._fia.prepare(metadata, graph_mode=graph_mode)
+
+    prepare_graph_replay = AttentionBackend.prepare_graph_replay
 
     @property
     def prepares_graph_step(self) -> bool:
@@ -101,7 +104,7 @@ class DenseDcpAttentionBackend(NpuPagedAttentionBackend):
         value = v.view(num_tokens, self.num_kv_heads, self.head_dim).contiguous()
 
         query_gather: AllGatherContext | None = None
-        if dcp_metadata.merge_current_chunk or not dcp_metadata.is_prefill:
+        if dcp_metadata.local_kv_lengths:
             query_gather = start_all_gather(query, dim=1, group=self._dcp_group)
 
         reshape_paged_cache(
@@ -124,16 +127,12 @@ class DenseDcpAttentionBackend(NpuPagedAttentionBackend):
             current_output, current_lse = self._run_current_chunk_attention(gathered_query, key, value, dcp_metadata)
             local_head_start = self._dcp_group.rank() * self.num_heads
             local_head_end = local_head_start + self.num_heads
+            current_lse = normalize_attention_lse(current_lse, current_output)[:, local_head_start:local_head_end]
             current_output = current_output[:, local_head_start:local_head_end]
-            current_lse = normalize_attention_lse(
-                current_lse,
-                num_tokens,
-                self.num_heads * self._dcp_group.size(),
-            )[:, local_head_start:local_head_end]
-            if not dcp_metadata.has_context and not in_acl_graph():
+            if not dcp_metadata.exchange_context:
                 return current_output.reshape(num_tokens, self.num_heads * self.head_dim)
 
-        if dcp_metadata.has_local_context or not dcp_metadata.merge_current_chunk or in_acl_graph():
+        if dcp_metadata.block_table is not None:
             context_output, context_lse = self._fia.run(
                 gathered_query,
                 key_cache,
@@ -154,10 +153,9 @@ class DenseDcpAttentionBackend(NpuPagedAttentionBackend):
                     device=gathered_query.device,
                 ),
             )
-        num_heads = int(context_output.shape[1])
-        head_dim = self.head_dim
+        _, num_heads, head_dim = context_output.shape
         dcp_size = self._dcp_group.size()
-        lse = normalize_attention_lse(context_lse, num_tokens, num_heads)
+        lse = normalize_attention_lse(context_lse, context_output)
         lse.masked_fill_(dcp_metadata.empty_kv_shards[:num_tokens], -torch.inf)
 
         send_shape = packed_send_shape(context_output, dcp_size)

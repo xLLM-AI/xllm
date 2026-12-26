@@ -18,58 +18,24 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 
-from xllm.python.attention.backend import LayerCache
-from xllm.python.model_executor.executor import ModelExecutor
 from xllm.python.model_executor.forward_context import EplbRuntimeState
 from xllm.python.model_executor.runners.acl_graph import AclGraphEntry
 from xllm.python.model_executor.runners.decode_acl_graph import DecodeAclGraphRunner
 
 
-def _decode_runner(max_batch: int, dp_size: int) -> DecodeAclGraphRunner:
+def _decode_runner(dp_size: int) -> DecodeAclGraphRunner:
     return DecodeAclGraphRunner(
         torch.nn.Identity(),
-        SimpleNamespace(page_size=4, is_mla=False),
+        SimpleNamespace(logical_page_size=4, is_mla=False),
         torch.device("cpu"),
-        max_batch=max_batch,
+        max_batch=4,
         max_model_len=8,
         dp_size=dp_size,
     )
 
 
-def test_executor_forwards_worker_eplb_state_to_eager_runner() -> None:
-    executor = object.__new__(ModelExecutor)
-    executor._layer_caches = [LayerCache(None, None)]
-    executor.layerwise_split_size = 1
-    executor.decode_graph_runner = None
-    executor.inductor_runner = None
-    executor.eager_runner = MagicMock()
-    executor.eager_runner.execute.return_value = torch.ones(1)
-    executor.requires_input_batch_metadata = False
-    executor._eager_multimodal_prefill = False
-
-    metadata = SimpleNamespace(is_prefill=False, is_chunked_prefill=False)
-    expert_load_data = torch.zeros((2, 4), dtype=torch.int64)
-    decode_token_mask = torch.tensor([True, False])
-
-    output = executor.execute(
-        torch.zeros(2, dtype=torch.int64),
-        torch.arange(2),
-        metadata,
-        expert_load_data=expert_load_data,
-        eplb_decode_token_mask=decode_token_mask,
-        is_graph_warmup=True,
-    )
-
-    state = executor.eager_runner.execute.call_args.kwargs["eplb"]
-    assert isinstance(state, EplbRuntimeState)
-    assert state.expert_load_data is expert_load_data
-    assert state.decode_token_mask is decode_token_mask
-    assert state.is_graph_warmup
-    torch.testing.assert_close(output, torch.ones(1))
-
-
 def test_acl_graph_eplb_decode_mask_updates_persistent_storage() -> None:
-    runner = _decode_runner(max_batch=8, dp_size=2)
+    runner = _decode_runner(dp_size=2)
     expert_load_data = torch.zeros((2, 4), dtype=torch.int64)
     first = EplbRuntimeState(
         expert_load_data=expert_load_data,
@@ -100,7 +66,7 @@ def test_acl_graph_eplb_decode_mask_updates_persistent_storage() -> None:
 
 
 def test_acl_graph_eplb_decode_mask_ignores_empty_rank_dummy_rows() -> None:
-    runner = _decode_runner(max_batch=8, dp_size=2)
+    runner = _decode_runner(dp_size=2)
     expert_load_data = torch.zeros((2, 4), dtype=torch.int64)
     state = EplbRuntimeState(
         expert_load_data=expert_load_data,
@@ -124,7 +90,7 @@ def test_acl_graph_eplb_decode_mask_ignores_empty_rank_dummy_rows() -> None:
 
 
 def test_acl_graph_eplb_decode_mask_supports_non_dp_padding() -> None:
-    runner = _decode_runner(max_batch=4, dp_size=1)
+    runner = _decode_runner(dp_size=1)
     state = EplbRuntimeState(
         expert_load_data=torch.zeros((1, 4), dtype=torch.int64),
         decode_token_mask=torch.tensor([True, False]),
@@ -160,7 +126,7 @@ def test_acl_graph_eplb_decode_mask_rejects_invalid_dp_layout(
     raw_counts: tuple[int, ...],
     message: str,
 ) -> None:
-    runner = _decode_runner(max_batch=8, dp_size=2)
+    runner = _decode_runner(dp_size=2)
     state = EplbRuntimeState(
         expert_load_data=torch.zeros((2, 4), dtype=torch.int64),
         decode_token_mask=source,

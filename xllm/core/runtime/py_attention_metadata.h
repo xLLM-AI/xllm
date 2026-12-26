@@ -70,10 +70,7 @@ class PyAttentionMetadataView final {
   const std::vector<int32_t>& dp_execution_token_counts() const;
   const std::vector<int32_t>& raw_dp_execution_token_counts() const;
   const std::vector<int32_t>& dp_global_kv_max_seq_lens() const;
-  const std::vector<int32_t>& dp_is_decode() const;
-  int64_t max_seq_len() const;
-  pybind11::object prepared_attention_state() const;
-  void set_prepared_attention_state(pybind11::object value);
+  const std::vector<int32_t>& dp_sequence_counts() const;
   pybind11::object dsa_metadata() const;
   void set_dsa_metadata(pybind11::object value);
   pybind11::object dsa_positions() const;
@@ -88,9 +85,6 @@ class PyAttentionMetadataView final {
   void set_dsa_graph_block_table_cols(int64_t value);
   bool dsa_graph_mode() const;
   void set_dsa_graph_mode(bool value);
-  bool is_prefill() const;
-  bool is_chunked_prefill() const;
-  bool is_mixed() const;
   bool is_causal() const;
 
  private:
@@ -98,8 +92,6 @@ class PyAttentionMetadataView final {
   mutable std::shared_ptr<void> q_cu_seq_lens_host_values_;
   int64_t batch_id_ = -1;
   torch::Tensor kv_seq_lens_host_;
-  bool mixed_ = false;
-  bool chunked_prefill_ = false;
   std::vector<int32_t> new_cache_slots_host_values_;
   std::vector<torch::Tensor> multi_block_tables_;
   torch::Tensor shared_full_block_table_;
@@ -113,9 +105,8 @@ class PyAttentionMetadataView final {
   std::vector<int32_t> raw_dp_execution_token_counts_;
   std::vector<int32_t> decoder_replay_dp_token_counts_;
   std::vector<int32_t> dp_global_kv_max_seq_lens_;
-  std::vector<int32_t> dp_is_decode_;
+  std::vector<int32_t> dp_sequence_counts_;
   SwaReplayInput swa_replay_;
-  std::shared_ptr<void> prepared_attention_holder_;
   std::shared_ptr<void> dsa_metadata_holder_;
   torch::Tensor dsa_positions_;
   torch::Tensor dsa_cos_sin_;

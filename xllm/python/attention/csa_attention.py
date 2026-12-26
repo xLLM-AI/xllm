@@ -35,7 +35,7 @@ from itertools import pairwise
 from typing import TYPE_CHECKING, cast
 
 import torch
-from xllm_kernel.ops.attention import dsv4, max_query_length
+from xllm_kernel.ops.attention import dsv4
 from xllm_kernel.ops.attention.dsa import indexer as dsa_indexer
 
 from xllm.python.attention.backend import AttentionBackend, LayerCache
@@ -112,10 +112,6 @@ class DsaAttentionBackend(AttentionBackend):
 
     # -- AttentionBackend interface -----------------------------------------
 
-    @property
-    def uses_executor_cp_context(self) -> bool:
-        return False
-
     def create_graph_block_tables(
         self,
         batch_size: int,
@@ -123,13 +119,13 @@ class DsaAttentionBackend(AttentionBackend):
         max_block_columns: int,
     ) -> tuple[torch.Tensor, ...]:
         tables: list[torch.Tensor] = []
+        native = getattr(self, "uses_full_kv_graph_tables", False)
+        device = self.device if native else "cpu"
         for group in self.group_infos:
             columns = max_block_columns
-            if group.cache_type == DSA_CACHE_TOKEN:
+            if native or group.cache_type == DSA_CACHE_TOKEN:
                 tokens_per_block = group.ratio * group.block_size
                 columns = max((max_model_len + tokens_per_block - 1) // tokens_per_block, 1)
-            # Only native CSA2 consumes the grouped tables directly on device.
-            device = self.device if getattr(self, "uses_full_kv_graph_tables", False) else "cpu"
             tables.append(torch.zeros((batch_size, columns), dtype=torch.int32, device=device))
         return tuple(tables)
 
@@ -196,7 +192,6 @@ class DsaAttentionBackend(AttentionBackend):
             local_kv = cp_context.local_kv_seq_lens
             dsa.q_cu_seq_lens = torch.tensor(cp_context.local_q_cu_seq_lens, dtype=torch.int32, device=self.device)
             dsa.kv_seq_lens = torch.tensor(local_kv, dtype=torch.int32, device=self.device)
-            dsa.max_seq_len = max(local_kv, default=0)
         self._build_inverse_input_sin(dsa)
         self._build_precomputed_metadata(dsa)
         metadata.dsa_metadata = dsa
@@ -205,12 +200,11 @@ class DsaAttentionBackend(AttentionBackend):
         self,
         metadata: AttentionMetadata,
     ) -> DsaMetadata:
-        q_cu_seq_lens = getattr(metadata, "graph_q_cu_seq_lens_host_values", None) or metadata.q_cu_seq_lens_host_values
+        q_cu_seq_lens = metadata.q_cu_seq_lens_host_values
         multi_block_tables = metadata.multi_block_tables
         if len(self.group_infos) == 1:
             # SWA-only layers never consume compressed tables.
             multi_block_tables = multi_block_tables[:1]
-        max_seq_len = int(getattr(metadata, "max_seq_len", 0))
         kv_seq_lens_host = getattr(metadata, "kv_seq_lens_host", None)
         if kv_seq_lens_host is not None and kv_seq_lens_host.numel() > 0:
             kv_seq_lens = kv_seq_lens_host.cpu().tolist()
@@ -224,13 +218,15 @@ class DsaAttentionBackend(AttentionBackend):
             positions = torch.empty(0, dtype=torch.int64)
         enable_graph = bool(getattr(metadata, "dsa_graph_mode", False))
         graph_capacity_cols = int(getattr(metadata, "dsa_graph_block_table_cols", 0))
-        if len(metadata.q_cu_seq_lens_host_values) == 1:
-            if kv_seq_lens_host is not None and kv_seq_lens_host.numel():
-                max_seq_len = max(max_seq_len, *kv_seq_lens)
+        if getattr(metadata, "num_actual_requests", None) == 0 or len(q_cu_seq_lens) == 1:
             row_count = max(len(kv_seq_lens), len(q_cu_seq_lens) - 1, 1)
             if len(q_cu_seq_lens) == 1:
                 q_cu_seq_lens = range(row_count + 1)
-            dummy_kv_len = max(self.index_topk, self.sliding_window, max_query_length(q_cu_seq_lens))
+            if isinstance(q_cu_seq_lens, range):
+                width = q_cu_seq_lens.step
+            else:
+                width = max((b - a for a, b in pairwise(q_cu_seq_lens)), default=0)
+            dummy_kv_len = max(self.index_topk, self.sliding_window, width)
             kv_seq_lens = [dummy_kv_len] * row_count
             host_device = kv_seq_lens_host.device if kv_seq_lens_host is not None else torch.device("cpu")
             multi_block_tables = self._build_empty_dp_block_tables(
@@ -249,10 +245,6 @@ class DsaAttentionBackend(AttentionBackend):
             new_cache_slots=new_cache_slots,
             enable_graph=enable_graph,
             graph_block_table_capacity_cols=graph_capacity_cols,
-            max_seq_len=max_seq_len,
-        )
-        compressed_metadata.uses_packed_queries = getattr(metadata, "is_chunked_prefill", False) or (
-            getattr(metadata, "is_prefill", False) and len(metadata.q_cu_seq_lens_host_values) > 1
         )
         compressed_metadata.graph_token_capacity = int(getattr(metadata, "dsa_graph_token_capacity", 0) or 0)
         if getattr(metadata, "dsa_cos_sin", None) is not None:
@@ -374,7 +366,6 @@ class DsaAttentionBackend(AttentionBackend):
 
         persistent.q_cu_seq_lens_host_values = refreshed.q_cu_seq_lens_host_values
         persistent.kv_seq_lens_host_values = refreshed.kv_seq_lens_host_values
-        persistent.max_seq_len = refreshed.max_seq_len
         persistent.is_acl_graph = refreshed.is_acl_graph
         persistent.graph_token_capacity = refreshed.graph_token_capacity
         persistent.precomputed_metadata_inputs = refreshed.precomputed_metadata_inputs
@@ -492,7 +483,13 @@ class DsaAttentionBackend(AttentionBackend):
             raise RuntimeError(message)
         elif cmp_block_table is None:
             raise RuntimeError("missing index block table")
-        use_workspace = compressed_metadata.uses_packed_queries and not metadata.is_chunked_prefill
+        offsets = compressed_metadata.q_cu_seq_lens_host_values
+        lengths = compressed_metadata.kv_seq_lens_host_values
+        use_workspace = compressed_metadata.swa_workspace is not None or (
+            not compressed_metadata.is_acl_graph
+            and (offsets.step > 1 if isinstance(offsets, range) else any(b - a > 1 for a, b in pairwise(offsets)))
+            and all(b - a == length for (a, b), length in zip(pairwise(offsets), lengths, strict=True))
+        )
         ori_kv = layer_cache.swa
         ori_slot = _get_layer_cache_tensor(compressed_metadata.slot_mappings, layer_id, mapping.ori_cache_idx)
         ori_block_table = _get_layer_cache_tensor(compressed_metadata.block_tables, layer_id, mapping.ori_cache_idx)
@@ -500,7 +497,7 @@ class DsaAttentionBackend(AttentionBackend):
         if use_workspace:
             # A full prompt can overwrite its earlier tokens in the persistent SWA ring.
             if compressed_metadata.swa_workspace is None:
-                dst_lens = compressed_metadata.kv_seq_lens_host_values if cp_ctx is None else cp_ctx.local_kv_seq_lens
+                dst_lens = lengths if cp_ctx is None else cp_ctx.local_kv_seq_lens
                 block_size = self.page_size
                 block_counts = [(length + block_size - 1) // block_size for length in dst_lens]
                 table_cols = max(
@@ -511,7 +508,7 @@ class DsaAttentionBackend(AttentionBackend):
                 source_token_indices = None
                 next_block = 1
                 for (source_offset, end), dst_len, blocks in zip(
-                    pairwise(compressed_metadata.q_cu_seq_lens_host_values), dst_lens, block_counts, strict=True
+                    pairwise(offsets), dst_lens, block_counts, strict=True
                 ):
                     block_table.append(list(range(next_block, next_block + blocks)) + [0] * (table_cols - blocks))
                     copy_len = min(end - source_offset, dst_len)
@@ -603,14 +600,14 @@ class DsaAttentionBackend(AttentionBackend):
         seq_q = compressed_metadata.q_cu_seq_lens
         seq_kv = compressed_metadata.kv_seq_lens
         cp = compressed_metadata.v4_cp_context
-        query_offsets = cp.local_q_cu_seq_lens if cp is not None else compressed_metadata.q_cu_seq_lens_host_values
-        max_q = max_query_length(query_offsets)
-        max_kv = compressed_metadata.max_seq_len
+        offsets = compressed_metadata.q_cu_seq_lens_host_values if cp is None else cp.local_q_cu_seq_lens
+        max_q = offsets.step if isinstance(offsets, range) else max((b - a for a, b in pairwise(offsets)), default=0)
+        max_kv = max(compressed_metadata.kv_seq_lens_host_values if cp is None else cp.local_kv_seq_lens, default=0)
         swa_cache = cast("torch.Tensor", self._kv_caches[0].swa)
         if (
             self._max_swa_kv_len is not None
             and self._layer_ratios == (1,)
-            and not compressed_metadata.uses_packed_queries
+            and cp is None
             and seq_q.device.type == "npu"
             and max_q == 1
             and swa_cache.size(-1) == 512
@@ -631,7 +628,7 @@ class DsaAttentionBackend(AttentionBackend):
             )
             return
         empty_int32 = seq_kv.new_empty(0)
-        cu_seqlens_ori_kv = seq_q if compressed_metadata.uses_packed_queries else None
+        cu_seqlens_ori_kv = seq_q if max_q > 1 else None
         if cp is not None:
             cu_seqlens_ori_kv = dsv4.cp_kv_offsets(seq_kv, cp.local_kv_seq_lens)
         compressed_metadata.precomputed_metadata_inputs = (

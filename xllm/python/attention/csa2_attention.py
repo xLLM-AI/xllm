@@ -24,7 +24,7 @@ from itertools import pairwise
 from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 import torch
-from xllm_kernel.ops.attention import dsv41, max_query_length, mla
+from xllm_kernel.ops.attention import dsv41, mla
 from xllm_kernel.ops.attention.dsa.npu import quantize_indexer_query, quantize_indexer_query_torch
 from xllm_kernel.ops.attention.dsv41.indexer import CompressedAttentionMetadata, quant_lightning_indexer_v3
 
@@ -49,8 +49,7 @@ from xllm.python.model_executor.forward_context import get_forward_context_or_no
 from xllm.python.models.deepseek_v41 import (
     V41_QUANT_ASCEND,
     V41_QUANT_NONE,
-    fp4_act_qdq_e4m3_scale,
-    fp4_act_qdq_e8m0,
+    act_qdq,
 )
 
 if TYPE_CHECKING:
@@ -71,13 +70,6 @@ class _SwaGroupMetadata:
     slot_mapping: torch.Tensor
     block_table: torch.Tensor
     cache: torch.Tensor
-
-
-@dataclass(frozen=True)
-class _PreparedCsa2Attention:
-    q_cu_seq_lens_host_values: range
-    device_block_tables: tuple[torch.Tensor, ...]
-    q_cu_seq_lens: torch.Tensor
 
 
 @dataclass
@@ -379,7 +371,6 @@ class Csa2AttentionBackend(DsaAttentionBackend):
             )
 
         self._kv_caches: list[LayerCache] = []
-        self.uses_device_length_indexer = False
         self.uses_full_kv_graph_tables = False
         # Draft queries share committed SWA pages. Candidate KV stays private
         # until verification selects which tokens to commit.
@@ -395,15 +386,13 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         self.dp_rank = dp_rank
         self._metadata: Any | None = None
         self._v41_shared: CSA2SharedRuntime | None = None
-        self._decode_group_ratios = (1, *(group.ratio for group in self.group_infos[1:]))
-        blocks = tuple(group.block_size for group in self.group_infos)
+        for group in self.group_infos:
+            for size in (group.block_size, group.ratio):
+                if size <= 0 or size & (size - 1):
+                    raise ValueError("CSA2 decode slots require power-of-two block sizes and ratios")
         self._decode_slot_shifts = (
-            (
-                tuple(block.bit_length() - 1 for block in blocks),
-                tuple(ratio.bit_length() - 1 for ratio in self._decode_group_ratios),
-            )
-            if all(block > 0 and block.bit_count() == 1 for block in blocks)
-            else None
+            tuple(group.block_size.bit_length() - 1 for group in self.group_infos),
+            tuple(group.ratio.bit_length() - 1 for group in self.group_infos),
         )
 
     def bind_kv_caches(self, kv_caches: list[LayerCache]) -> None:
@@ -426,11 +415,10 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         elif any(cache.indexer_scale is not None for cache in indexed):
             raise ValueError("DeepSeek-V4.1 index scales require INT8 index caches")
         super().bind_kv_caches(kv_caches)
-        self.uses_device_length_indexer = bool(quantized)
         # Only the native QLI + sparse MLA path bounds work by Device lengths.
         # Its C1 table covers every live token, including pending verify rows.
         self.uses_full_kv_graph_tables = (
-            self.uses_device_length_indexer
+            bool(quantized)
             and self.native_mla_full_topk
             and self.sliding_window == 128
             and self.dtype in (torch.bfloat16, torch.float16)
@@ -443,16 +431,15 @@ class Csa2AttentionBackend(DsaAttentionBackend):
             and self.group_infos[1].ratio == 1
         )
 
-    def reset_forward(self, metadata: AttentionMetadata, *, preserve_dsa_metadata: bool = False) -> None:
-        if not preserve_dsa_metadata:
-            super().reset_forward(metadata)
+    def reset_forward(self, metadata: AttentionMetadata) -> None:
         self._v41_shared = None
+        graph_mode = getattr(metadata, "dsa_graph_mode", False)
+        if not graph_mode or self.private_swa_window or self.uses_full_kv_graph_tables:
+            super().reset_forward(metadata)
+            metadata.dsa_graph_mode = graph_mode
 
     def prepare_graph_replay(self, metadata: Any) -> None:
-        if isinstance(getattr(metadata, "prepared_attention_state", None), _PreparedCsa2Attention):
-            # Prepared graphs derive lengths, tables and slots inside capture.
-            # The inherited Host refresh would overwrite graph-pool scratch
-            # whose lifetime overlaps other intermediates in that graph.
+        if self.private_swa_window or self.uses_full_kv_graph_tables:
             self.prepare(metadata, graph_mode=True)
         else:
             super().prepare_graph_replay(metadata)
@@ -517,98 +504,40 @@ class Csa2AttentionBackend(DsaAttentionBackend):
                 shared.indexer_metadata[ratio] = compressed
                 shared.target_tiling_ready[ratio] = side.record_event()
 
-    def prepare_metadata(self, metadata: Any, *, device_kv_lengths: bool = False) -> _PreparedCsa2Attention:
-        """Bind the decode graph's persistent grouped tables."""
-        del device_kv_lengths
-        tables = (metadata.block_table,) if self.private_swa_window else tuple(metadata.multi_block_tables)
-        width = 1
+    def _build_graph_metadata(self, metadata: Any) -> DsaMetadata:
+        offsets = metadata.q_cu_seq_lens_host_values
+        dsa = DsaMetadata(metadata.q_cu_seq_lens, metadata.kv_seq_lens, offsets, is_acl_graph=True)
         if self.private_swa_window:
-            offsets = getattr(metadata, "graph_q_cu_seq_lens_host_values", None) or metadata.q_cu_seq_lens_host_values
-            width = offsets[1] if len(offsets) > 1 else int(metadata.q_cu_seq_lens.numel() == 2)
-            if width <= 0 or any(offset != i * width for i, offset in enumerate(offsets)):
-                raise ValueError("private SWA pages require a uniform positive query width")
-        if len(tables) != len(self.group_infos) or any(
-            table.dtype != torch.int32
-            or table.device != self.device
-            or table.ndim != 2
-            or table.shape[0] != tables[0].size(0)
-            or not table.is_contiguous()
-            for table in tables
-        ):
-            raise ValueError("prepared CSA2 requires final row-aligned int32 Device tables for every cache group")
-        rows = tables[0].size(0)
-        return _PreparedCsa2Attention(
-            q_cu_seq_lens_host_values=range(0, (rows + 1) * width, width),
-            device_block_tables=tables,
-            q_cu_seq_lens=torch.arange(0, (rows + 1) * width, width, device=self.device, dtype=torch.int32),
-        )
-
-    def _build_prepared_graph_metadata(self, metadata: Any, prepared: _PreparedCsa2Attention) -> DsaMetadata:
-        offsets = prepared.q_cu_seq_lens_host_values
-        capacity = self.sliding_window + offsets.step if self.private_swa_window else metadata.dsa_graph_token_capacity
-        if capacity <= 0:
-            raise ValueError("prepared CSA2 graphs require a positive KV capacity")
-        dsa = DsaMetadata(prepared.q_cu_seq_lens, metadata.kv_seq_lens, capacity, offsets, is_acl_graph=True)
-        if self.private_swa_window:
-            dsa.block_tables = [[prepared.device_block_tables[0]] for _ in self.caches_info]
+            dsa.block_tables = [[metadata.block_table] for _ in self.caches_info]
             return dsa
 
-        positions = metadata.dsa_positions
-        swa_group, *token_groups = self.group_infos
-        tables = [
-            source[:, : (capacity + ratio * group.block_size - 1) // (ratio * group.block_size)].contiguous()
-            for group, source, ratio in zip(
-                self.group_infos, prepared.device_block_tables, self._decode_group_ratios, strict=True
-            )
-        ]
-        if (
-            self.uses_device_length_indexer
-            and positions.device.type == "npu"
-            and positions.is_contiguous()
-            and metadata.kv_seq_lens.is_contiguous()
-            and self._decode_slot_shifts is not None
-        ):
-            lengths, slots = dsv41.target_slots(positions, metadata.kv_seq_lens, tables, *self._decode_slot_shifts)
-        else:
-            swa_table, *token_tables = tables
-            swa_column = torch.div(positions, swa_group.block_size, rounding_mode="floor")
-            swa_block = swa_table.gather(1, swa_column.reshape(-1, 1)).flatten()
-            active = swa_block > 0
-            swa_slot = swa_block.to(torch.int64) * swa_group.block_size + positions % swa_group.block_size
-            slots = [torch.where(active, swa_slot, -1).to(torch.int32)]
-            for group, table in zip(token_groups, token_tables, strict=True):
-                ratio = group.ratio
-                index = torch.div(positions + 1, ratio, rounding_mode="floor") - 1
-                column = torch.div(index.clamp_min(0), group.block_size, rounding_mode="floor")
-                block = table.gather(1, column.reshape(-1, 1)).flatten()
-                committed = active & ((positions + 1) % ratio == 0) & (block > 0)
-                slot = block.to(torch.int64) * group.block_size + index % group.block_size
-                slots.append(torch.where(committed, slot, -1).to(torch.int32))
-            lengths = torch.where(active, metadata.kv_seq_lens, 0).to(torch.int32)
-        dsa.kv_seq_lens = lengths
-        dsa.graph_token_capacity = capacity
+        tables = metadata.multi_block_tables
+        dsa.kv_seq_lens, slots = dsv41.target_slots(
+            metadata.dsa_positions, metadata.kv_seq_lens, tables, *self._decode_slot_shifts
+        )
+        dsa.graph_token_capacity = metadata.dsa_graph_token_capacity
         dsa.query_aligned_token_slots = True
         dsa.block_tables = [[tables[cache.group_id] for cache in layer] for layer in self.caches_info]
         dsa.slot_mappings = [[slots[cache.group_id] for cache in layer] for layer in self.caches_info]
         return dsa
 
     def _build_dsa_metadata_for_forward(self, metadata: Any) -> DsaMetadata:
-        prepared = getattr(metadata, "prepared_attention_state", None)
-        if isinstance(prepared, _PreparedCsa2Attention) and (
-            self.private_swa_window or getattr(metadata, "dsa_graph_mode", False)
-        ):
-            return self._build_prepared_graph_metadata(metadata, prepared)
+        if getattr(metadata, "dsa_graph_mode", False) and (self.private_swa_window or self.uses_full_kv_graph_tables):
+            return self._build_graph_metadata(metadata)
         dsa = super()._build_dsa_metadata_for_forward(metadata)
         if self.private_swa_window:
             offsets = dsa.q_cu_seq_lens_host_values
-            if len(offsets) < 2 or offsets[1] <= 0 or any(x != i * offsets[1] for i, x in enumerate(offsets)):
+            if not isinstance(offsets, range) or offsets.start or offsets.step <= 0 or len(offsets) < 2:
                 raise ValueError("private SWA windows require equally sized query blocks")
         raw_counts = getattr(metadata, "raw_dp_execution_token_counts", ())
-        if len(metadata.q_cu_seq_lens_host_values) == 1 or (raw_counts and raw_counts[self.dp_rank] == 0):
+        if (
+            getattr(metadata, "num_actual_requests", None) == 0
+            or len(metadata.q_cu_seq_lens_host_values) == 1
+            or (raw_counts and raw_counts[self.dp_rank] == 0)
+        ):
             # V4's synthetic tiling context is not initialized history for tensor attention.
             dsa.kv_seq_lens.zero_()
             dsa.kv_seq_lens_host_values = [0] * len(dsa.kv_seq_lens_host_values)
-            dsa.max_seq_len = 0
             for layer_slots in dsa.slot_mappings:
                 for slots in layer_slots:
                     slots.fill_(-1)
@@ -817,11 +746,10 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         dsa = getattr(metadata, "dsa_metadata", None)
         if dsa is None:
             raise RuntimeError("DeepSeek-V4.1 requires prepared DSA metadata before attention")
-        if not dsa.is_acl_graph and dsa.max_seq_len == 0:
+        if not dsa.is_acl_graph and not any(dsa.kv_seq_lens_host_values):
             # An idle DP shard still runs the layer's EP collectives. Its
             # synthetic query rows have no paged KV to read or update.
             return torch.zeros_like(q)
-        mode = layer.mode
         layer_id = layer.layer_id
         shared = self._shared_runtime()
         if self.private_swa_window:
@@ -832,31 +760,31 @@ class Csa2AttentionBackend(DsaAttentionBackend):
             and self.sliding_window == 128
             and q.dtype in (torch.bfloat16, torch.float16)
         )
-        if fused and mode.compress_ratio == 0:
+        if fused and layer.compress_ratio == 0:
             return self._fused_swa(q, kv, layer, dsa, shared, cache_written=ctx.swa_cache_written)
 
         layer_cache = self._kv_caches[layer_id]
         _, mapping = self._cache_mappings[layer_id]
-        if mode.is_full and shared.prewritten_kv_layer != layer_id:
-            self._run_compressor(layer, ctx, dsa, shared)
-        if mode.is_full or mode.is_reindex:
+        if layer.indexer is not None:
+            if layer.indexer.owns_k and shared.prewritten_kv_layer != layer_id:
+                self._run_compressor(layer, ctx, dsa, shared)
             self._run_indexer(layer, ctx, dsa, shared)
-        cmp_indices = shared.compressed_indices
-        if mode.is_reuse and cmp_indices is None and dsa.block_tables:
+        elif layer.compress_ratio and shared.compressed_indices is None and dsa.block_tables:
             raise RuntimeError(
                 f"DeepSeek-V4.1 reuse layer {layer_id} has no shared top-k; its group source must run first"
             )
+        cmp_indices = shared.compressed_indices
         swa_slot = _get_layer_cache_tensor(dsa.slot_mappings, layer_id, mapping.ori_cache_idx)
         if layer_cache.swa is None or swa_slot is None or not swa_slot.numel():
             return self._csa2_attention(q, kv, layer, dsa, shared)
         offsets = dsa.q_cu_seq_lens_host_values
-        flat_graph = dsa.is_acl_graph and mode.compress_ratio > 0 and offsets == range(len(offsets))
+        flat_graph = dsa.is_acl_graph and layer.compress_ratio > 0 and offsets == range(len(offsets))
         if flat_graph and not ctx.swa_cache_written:
             # Verification flattens a request's consecutive queries into
             # separate rows. Later rows gather preceding queries from SWA.
             self._write_cache_slots(layer_cache.swa, swa_slot, kv, direct=True)
         if (
-            mode.compress_ratio in (1, 2)
+            layer.compress_ratio in (1, 2)
             and shared.index_scale is not None
             and cmp_indices is not None
             and cmp_indices.numel()
@@ -909,7 +837,6 @@ class Csa2AttentionBackend(DsaAttentionBackend):
                 kv_lens = [dsa.kv_seq_lens_host_values[seq] for seq in active]
                 tail.kv_seq_lens_host_values = kv_lens
                 tail.kv_seq_lens = dsa.kv_seq_lens.new_tensor(kv_lens)
-                tail.max_seq_len = max(kv_lens)
                 tail.block_tables = [[plan.select_table(table) for table in tables] for tables in dsa.block_tables]
 
             tail.q_cu_seq_lens_host_values = offsets if all_requests else [0, *(offsets[seq + 1] for seq in active)]
@@ -973,10 +900,11 @@ class Csa2AttentionBackend(DsaAttentionBackend):
             raise RuntimeError("DeepSeek-V4.1 fused SWA requires a paged cache and slot mapping")
 
         cache = cache.view(-1, cache.size(1), 1, q.size(-1))
-        width = 1
         if shared.swa_metadata is None:
+            cu = dsa.q_cu_seq_lens_host_values
+            width = 1
             if not dsa.is_acl_graph:
-                width = max_query_length(dsa.q_cu_seq_lens_host_values)
+                width = cu.step if isinstance(cu, range) else max((b - a for a, b in pairwise(cu)), default=0)
             shared.pack_swa = width > 1 or bool(dsa.swa_history_floors)
         if shared.pack_swa:
             # A prefill chunk can reuse a ring page before its earliest
@@ -986,7 +914,8 @@ class Csa2AttentionBackend(DsaAttentionBackend):
             if not cache_written:
                 self._write_cache_slots(cache, slots, kv, direct=dsa.is_acl_graph)
             attention_kv, attention_table, seq_lens = cache, table, dsa.kv_seq_lens
-            max_kv_len = table.size(1) * cache.size(1) if dsa.is_acl_graph else dsa.max_seq_len
+            if shared.swa_metadata is None:
+                max_kv_len = table.size(1) * cache.size(1) if dsa.is_acl_graph else max(dsa.kv_seq_lens_host_values)
         cu_seqlens_q = dsa.q_cu_seq_lens
         if shared.swa_metadata is None:
             shared.swa_metadata = mla.sparse_swa_mla_metadata(
@@ -1094,7 +1023,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
             raise RuntimeError("Fused compressed attention requires paged SWA and compressed KV")
         swa = swa.view(-1, swa.size(1), 1, q.size(-1))
         cmp_kv = cmp_kv.view(-1, cmp_kv.size(1), 1, q.size(-1))
-        ratio = layer.mode.compress_ratio
+        ratio = layer.compress_ratio
         if dsa.is_acl_graph:
             swa_lens = dsa.kv_seq_lens
             max_swa_len = swa_table.size(1) * swa.size(1)
@@ -1197,9 +1126,9 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         shared: CSA2SharedRuntime,
     ) -> None:
         offsets = dsa.q_cu_seq_lens_host_values
-        ratio = layer.mode.compress_ratio
+        ratio = layer.compress_ratio
         layer_id = layer.layer_id
-        layer_cache = self._kv_caches[layer_id]
+        layer_cache: LayerCache = self._kv_caches[layer_id]
         _, mapping = self._cache_mappings[layer_id]
         swa_slot = _get_layer_cache_tensor(dsa.slot_mappings, layer_id, mapping.ori_cache_idx)
         kv_state = layer_cache.compress_kv_state
@@ -1280,7 +1209,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         if latent is not None:
             direct = decode is not None or prefill_slots is not None
             key_slots = None
-            if layer.indexer is not None and layer.indexer.owns_k:
+            if layer_cache.index is not None:
                 if (
                     self.uses_a3_cache_precision
                     and layer.indexer.head_dim == 128
@@ -1304,25 +1233,24 @@ class Csa2AttentionBackend(DsaAttentionBackend):
                         index_k = codes
                         index_scale = scale.half().unsqueeze(-1)
                 else:
-                    index_k = fp4_act_qdq_e8m0(index_k, 32)
-                if layer_cache.index is not None:
-                    index_slots = cache_slots(layer_cache.index)
-                    if layer_cache.key is not None and layer_cache.index.size(1) == layer_cache.key.size(1):
-                        key_slots = index_slots
-                    if index_scale is None:
-                        self._write_cache_slots(layer_cache.index, index_slots, index_k, direct=direct)
-                    else:
-                        self._write_cache_pair(
-                            index_slots,
-                            index_k,
-                            index_scale,
-                            layer_cache.index,
-                            layer_cache.indexer_scale,
-                            direct=direct,
-                        )
+                    index_k = act_qdq(index_k, "fp4_e8m0")
+                index_slots = cache_slots(layer_cache.index)
+                if layer_cache.key is not None and layer_cache.index.size(1) == layer_cache.key.size(1):
+                    key_slots = index_slots
+                if index_scale is None:
+                    self._write_cache_slots(layer_cache.index, index_slots, index_k, direct=direct)
+                else:
+                    self._write_cache_pair(
+                        index_slots,
+                        index_k,
+                        index_scale,
+                        layer_cache.index,
+                        layer_cache.indexer_scale,
+                        direct=direct,
+                    )
             rotated = self._apply_rope(latent, all_starts, ctx.cos_sin_cache, dsa, shared)
             if not self.uses_a3_cache_precision:
-                rotated = fp4_act_qdq_e4m3_scale(rotated, 16)
+                rotated = act_qdq(rotated, "fp4_e4m3")
             if layer_cache.key is not None:
                 if key_slots is None:
                     key_slots = cache_slots(layer_cache.key)
@@ -1442,7 +1370,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         kv_state_flat: torch.Tensor | None,
         score_state_flat: torch.Tensor | None,
     ) -> tuple[torch.Tensor | None, _Csa2CompressorMetadata | None]:
-        ratio = layer.mode.compress_ratio
+        ratio = layer.compress_ratio
         layer_id = layer.layer_id
         _, mapping = self._cache_mappings[layer_id]
         table = _get_layer_cache_tensor(dsa.block_tables, layer_id, mapping.ori_cache_idx)
@@ -1602,7 +1530,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
             q_idx = codes.float() * scale.float().unsqueeze(-1)
             weights = weights.half()
         else:
-            q_idx = fp4_act_qdq_e8m0(q_idx, 32)
+            q_idx = act_qdq(q_idx, "fp4_e8m0")
 
         compressed_indices = torch.arange(capacity, device=q_idx.device)
         visible = ctx.positions.to(torch.int64) + 1
@@ -1686,7 +1614,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
     ) -> torch.Tensor:
         offsets = dsa.q_cu_seq_lens_host_values
         layer_id = layer.layer_id
-        ratio = layer.mode.compress_ratio
+        ratio = layer.compress_ratio
         topk = shared.compressed_indices if ratio else None
         scale = layer.scale
         # An absent sink must add zero to the normalizer, not exp(0).

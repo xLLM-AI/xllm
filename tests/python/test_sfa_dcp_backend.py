@@ -73,8 +73,6 @@ def _prepared_metadata() -> SimpleNamespace:
         q_cu_seq_lens=torch.arange(5, dtype=torch.int32),
         q_cu_seq_lens_host_values=[0, 1, 2, 3, 4],
         has_kv_shard=False,
-        is_prefill=False,
-        is_chunked_prefill=False,
     )
 
 
@@ -90,15 +88,11 @@ def test_prepare_metadata_preserves_active_dcp_forward(
     with monkeypatch.context() as patch:
         for method in ("to", "clone", "item", "tolist"):
             patch.setattr(torch.Tensor, method, MagicMock(side_effect=AssertionError("Device work in Prepare")))
-        prepared = backend.prepare_metadata(candidate, device_kv_lengths=True)
+        prepared = backend.prepare_metadata(candidate)
 
     assert backend._metadata is active.prepared_attention_state
     assert backend._sfa_metadata is active_context
-    assert prepared.slot_mapping is candidate.slot_mapping
     assert prepared.block_table is candidate.block_table
-    assert prepared.kv_seq_lens is candidate.kv_seq_lens
-    candidate.kv_seq_lens_host_values[0] = 999
-    assert prepared.kv_lengths == [128, 129, 512, 513]
 
 
 @pytest.mark.parametrize("graph_mode", [False, True])
@@ -107,18 +101,17 @@ def test_prepared_dcp_uses_live_device_lengths_and_slots(backend: SfaDcpAttentio
     # Native MTP Prepare supplies an upper bound for every invocation, which
     # remains safe as Launch updates the Device lengths after acceptance.
     metadata.kv_seq_lens_host_values = [641] * 4
-    metadata.prepared_attention_state = backend.prepare_metadata(metadata, device_kv_lengths=True)
+    metadata.prepared_attention_state = backend.prepare_metadata(metadata)
+    metadata.kv_seq_lens_host_values[0] = 999
     with forward_context(_cpu_context(AclGraphExecutionState({}))):
         metadata.kv_seq_lens.copy_(torch.tensor([512, 513, 640, 641], dtype=torch.int32))
         metadata.slot_mapping.copy_(torch.tensor([511, 512, 639, 640], dtype=torch.int32))
         backend.prepare(metadata, graph_mode=graph_mode)
         next_context = backend._dcp_context
 
-    assert metadata.kv_seq_lens_host_values == [641] * 4
     assert next_context.kv_seq_lens.tolist() == [128, 129, 256, 256]
     assert next_context.slot_mapping.tolist() == [-1, 128, 255, -1]
     assert backend._mla_kv_seq_lens is metadata.kv_seq_lens
-    assert backend._mla_max_seqlen_k == (1024 if graph_mode else 641)
 
 
 def test_ordinary_dcp_graph_replay_updates_static_metadata(backend: SfaDcpAttentionBackend) -> None:
@@ -190,7 +183,6 @@ def test_dcp_graph_replay_reuses_isolated_entry_buffers(
                 backend.prepare_graph_replay(metadata)
                 assert backend._metadata is metadata.prepared_attention_state
                 assert backend._dcp_context is context
-                assert backend._mla_max_seqlen_k == 1024
 
     # The replay hook binds only. Captured operators will refresh the first
     # entry from its changed inputs when the actual graph runs.
@@ -227,12 +219,12 @@ def test_fused_dcp_preprocess_uses_local_slots_and_indexer_uses_logical_slots(
     assert block_table[0].tolist() == list(range(8))
 
 
-@pytest.mark.parametrize("prefill_field", ["is_prefill", "is_chunked_prefill"])
-def test_prepared_prefill_keeps_compact_kv_gather(backend: SfaDcpAttentionBackend, prefill_field: str) -> None:
+def test_prepared_prefill_keeps_compact_kv_gather(backend: SfaDcpAttentionBackend) -> None:
     metadata = _prepared_metadata()
-    setattr(metadata, prefill_field, True)
+    metadata.q_cu_seq_lens_host_values = [0, 2, 3, 4, 5]
+    metadata.q_cu_seq_lens = torch.tensor(metadata.q_cu_seq_lens_host_values, dtype=torch.int32)
+    metadata.slot_mapping = torch.tensor([126, 127, 128, 511, 512], dtype=torch.int32)
     metadata.prepared_attention_state = backend.prepare_metadata(metadata)
-    setattr(metadata, prefill_field, False)
     backend.prepare(metadata)
 
     context = backend._dcp_context
@@ -288,8 +280,6 @@ def test_dcp_verify_uses_request_block_tables(backend: SfaDcpAttentionBackend, g
         kv_seq_lens_host_values=lengths,
         q_cu_seq_lens=torch.tensor([0, 4, 8], dtype=torch.int32),
         q_cu_seq_lens_host_values=[0, 4, 8],
-        is_prefill=False,
-        is_chunked_prefill=False,
         has_kv_shard=False,
     )
 
@@ -340,11 +330,8 @@ def test_cp_prefill_writes_global_rows_to_kv2_owners(
         kv_seq_lens_host_values=kv_lengths,
         q_cu_seq_lens=torch.tensor(q_cu_seq_lens, dtype=torch.int32),
         q_cu_seq_lens_host_values=q_cu_seq_lens,
-        is_prefill=False,
-        is_chunked_prefill=True,
         has_kv_shard=False,
     )
-    backend.prepare(metadata)
     global_key = torch.arange(sum(query_lengths) * 4, dtype=torch.float32).view(-1, 1, 4)
     global_rope = global_key[..., :2].contiguous()
     local_key = cp_shard_rows(global_key, cp)
@@ -360,6 +347,7 @@ def test_cp_prefill_writes_global_rows_to_kv2_owners(
         patch.object(backend._impl, "start_gather") as gather,
         patch.object(backend._impl, "execute", side_effect=lambda q, *_: q + 10) as attention,
     ):
+        backend.prepare(metadata)
         index_context = backend.mla_index_context(layer)
         assert index_context.slot_mapping is global_slots
         expected_index_pages = (table.unsqueeze(-1) * 2 + torch.arange(2, dtype=torch.int32)).flatten(1)

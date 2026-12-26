@@ -2,16 +2,8 @@
 """Attention operator families."""
 
 import os
-from collections.abc import Sequence
 from importlib.util import find_spec
-from itertools import pairwise
 from pathlib import Path
-
-
-def max_query_length(offsets: Sequence[int]) -> int:
-    if isinstance(offsets, range):
-        return offsets.step
-    return max((end - start for start, end in pairwise(offsets)), default=0)
 
 
 def configure_mindiesd_ops() -> None:

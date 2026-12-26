@@ -106,7 +106,7 @@ class SfaDcpAttentionBackend(NpuPagedAttentionBackend):
             )
 
         seq_lens = kv_seq_lens[: block_table.size(0)]
-        if not graph_mode and (source.is_prefill or source.is_chunked_prefill):
+        if not graph_mode and self._mla_preprocess_slots is None:
             ids, table = self._impl.compact_kv_gather_metadata(block_table, seq_lens)
             self._sfa_metadata = _DcpMetadata(local_slots, table, kv_seq_lens, expanded, ids)
             return

@@ -4,10 +4,10 @@
 from __future__ import annotations
 
 from functools import cache
+from itertools import pairwise
 from typing import TYPE_CHECKING, Optional
 
 from xllm_kernel.catalog import BackendModule, Operation
-from xllm_kernel.ops.attention import max_query_length
 from xllm_kernel.platform import PlatformEnum
 from xllm_kernel.registry import OpContract
 
@@ -288,7 +288,9 @@ def sparse_swa_mla_metadata(
         cmp_ratio = cmp_topk = 0
         seqused_cmp_kv = cmp_residual_kv = None
     else:
-        cu_seqlens_q, max_seqlen_q = query.offsets, max_query_length(query.host_offsets)
+        cu_seqlens_q = query.offsets
+        cu_q = query.host_offsets
+        max_seqlen_q = cu_q.step if isinstance(cu_q, range) else max((b - a for a, b in pairwise(cu_q)), default=0)
         cmp_ratio, cmp_topk = query.ratio, query.topk
         seqused_cmp_kv, cmp_residual_kv = query.committed, query.residual
     ori_topk = ori_sparse_indices.size(-1) if ori_sparse_indices is not None else 0

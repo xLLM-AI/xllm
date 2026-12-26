@@ -368,7 +368,7 @@ class Glm5NextConfig:
         for name in ("tp", "ep", "dp", "cp", "moe_tp"):
             size = getattr(self, f"{name}_size")
             rank = getattr(self, f"{name}_rank")
-            if size <= 0 or not 0 <= rank < size:
+            if not 0 <= rank < size:
                 raise ValueError(f"invalid {name} parallel size/rank: {size}/{rank}")
         if self.n_routed_experts % self.ep_size:
             raise ValueError("n_routed_experts must be divisible by ep_size")
@@ -880,10 +880,6 @@ class Glm5NextMlaAttention(Attention):
     fallback. NoPE uses rope_dim=0 and q_pe/k_pe=None.
     """
 
-    # Marker so the Python executor can identify GLM-Next DSA layers without
-    # importing this module (the import would pull KDA kernel transitive deps
-    # and fail on builds without them).
-    is_glm_next_mla: bool = True
     supports_cp_nope_prefill: bool = True
     uses_kpool = True
 
@@ -1298,7 +1294,7 @@ class Glm5NextEplv2MetadataBuilder:
     metadata_type = Glm5NextEplv2Metadata
 
     def __init__(self, dp_size: int, dp_rank: int) -> None:
-        if dp_size <= 0 or not 0 <= dp_rank < dp_size:
+        if not 0 <= dp_rank < dp_size:
             raise ValueError(f"invalid GLM EPLv2 DP geometry: size={dp_size}, rank={dp_rank}")
         self._dp_size = dp_size
         self._dp_rank = dp_rank
@@ -1379,25 +1375,16 @@ def _eplv2_token_layout(
     counts = getattr(metadata, "dp_execution_token_counts", None)
     rows = hidden.numel() // hidden.shape[-1]
     cp_context = getattr(context, "cp_context", None)
-    is_pcp_prefill = metadata is not None and (
-        getattr(metadata, "is_prefill", False) or getattr(metadata, "is_chunked_prefill", False)
-    )
-    is_dummy_pcp_rank = (
-        cp_context is None
-        and is_pcp_prefill
-        and cfg.cp_size > 1
-        and cfg.dp_size > 1
-        and len(metadata.q_cu_seq_lens_host_values) == 1
-    )
+    use_pcp = cp_context is not None or getattr(context, "idle_cp_rank", False)
     # InputBatch counts describe global (pre-PCP) rows while zigzag padding can
     # make one local shard twice that size, so every DP rank must dispatch with
     # one EP capacity.
     dispatch_rows = None
-    if cfg.dp_size > 1 and (cp_context is not None or is_dummy_pcp_rank):
+    if cfg.dp_size > 1 and use_pcp:
         if counts is None or len(counts) != cfg.dp_size or any(count <= 0 for count in counts):
             raise ValueError("DP/PCP EPLv2 requires positive global execution counts")
         dispatch_rows = (2 * max(counts) + cfg.tp_size - 1) // cfg.tp_size
-    if cp_context is not None or is_dummy_pcp_rank:
+    if use_pcp:
         if cp_context is not None and (
             getattr(cp_context, "cp_size", None),
             getattr(cp_context, "cp_rank", None),
@@ -1410,17 +1397,12 @@ def _eplv2_token_layout(
             else torch.zeros(rows, dtype=torch.bool, device=hidden.device)
         )
     else:
-        if is_pcp_prefill and cfg.cp_size > 1:
-            # A real prefill without a PCP shard would dispatch global rows that
-            # no other PCP rank agrees on.
-            raise ValueError("GLM EPLv2 PCP prefill requires a matching PCP shard")
         layout = TokenParallelLayout.from_dp(rows, cfg.tp_size, cfg.tp_rank, cfg.dp_size, cfg.dp_rank, counts)
         execution_metadata = get_execution_context(Glm5NextEplv2Metadata) if context is not None else None
         if not isinstance(execution_metadata, Glm5NextEplv2Metadata):
             raise ValueError("GLM EPLv2 requires typed execution metadata with a stable active-token mask")
         mask = execution_metadata.local_token_mask
-    graph = in_acl_graph() or getattr(context, "execution_state", None) is not None
-    backend = policy.select(layout.dispatch_tokens, graph=graph)
+    backend = policy.select(layout.dispatch_tokens)
     if mask.shape != (rows,) or mask.dtype != torch.bool or mask.device != hidden.device:
         raise ValueError("GLM EPLv2 active-token mask must be a bool tensor over local execution rows")
     return replace(layout, routed_backend=backend), layout.shard(mask)
@@ -1546,11 +1528,12 @@ class Glm5NextMoE(nn.Module):
     ) -> torch.Tensor:
         if token_layout is not None:
             return self._forward_sp(hidden_states, token_layout, token_mask)
-        if token_mask is not None:
-            raise ValueError("A local source mask requires an explicit SP token layout")
-        if self.cfg.expert_parallel_degree == 2:
+        if self._comm_policy is not None:
             flat = hidden_states.reshape(-1, self.hidden)
-            layout, mask = _eplv2_token_layout(self.cfg, flat, self._comm_policy)
+            cache = get_forward_context().layer_shared_cache
+            if Glm5NextMoE not in cache:
+                cache[Glm5NextMoE] = _eplv2_token_layout(self.cfg, flat, self._comm_policy)
+            layout, mask = cast("tuple[TokenParallelLayout, torch.Tensor]", cache[Glm5NextMoE])
             local = self._forward_sp(layout.shard(flat), layout, mask)
             return layout.gather(local).reshape(hidden_states.shape)
         if self.use_w8a8:
@@ -1634,9 +1617,6 @@ class Glm5NextMoE(nn.Module):
         layout: TokenParallelLayout,
         mask: torch.Tensor,
     ) -> torch.Tensor:
-        backend = layout.routed_backend
-        if backend not in ("mc2", "alltoall"):
-            raise ValueError(f"Unknown EPLv2 routed backend: {backend}")
         if layout.valid_tokens:
             # Match the FP32 router in _forward_w8a8 without changing expert
             # inputs. Apply routed_scaling once after expert computation.
@@ -1652,7 +1632,7 @@ class Glm5NextMoE(nn.Module):
         else:
             weights = hidden.new_zeros((layout.shard_tokens, self.topk), dtype=torch.float32)
             indices = hidden.new_zeros((layout.shard_tokens, self.topk), dtype=torch.int32)
-        use_all_to_all = backend == "alltoall"
+        use_all_to_all = layout.routed_backend == "alltoall"
         if not use_all_to_all:
             group_info = self._ep_dispatch_group_info
             if group_info is None:
@@ -1686,33 +1666,13 @@ class Glm5NextMoE(nn.Module):
         self,
         hidden_states: torch.Tensor,
         layout: TokenParallelLayout,
-        token_mask: torch.Tensor | None,
+        token_mask: torch.Tensor,
     ) -> torch.Tensor:
-        if not self.use_w8a8 or self.cfg.expert_parallel_degree != 2 or self.cfg.moe_tp_size != 1:
-            raise ValueError("GLM EPLv2 SP requires W8A8 EP experts with MoE-TP1")
         flat = hidden_states.reshape(-1, self.hidden)
-        if (layout.tp_size, layout.tp_rank) != (self.cfg.tp_size, self.cfg.tp_rank):
-            raise ValueError("GLM EPLv2 SP ownership must match the attention TP ranks")
-        if self.cfg.dp_size > 1 and layout.dispatch_rows is None:
-            raise ValueError("DP EPLv2 SP requires an EP-wide dispatch capacity")
-        if flat.shape[0] != layout.shard_tokens:
-            raise ValueError("GLM EPLv2 SP input must contain this rank's local token rows")
-        if (
-            token_mask is None
-            or token_mask.shape != (layout.shard_tokens,)
-            or token_mask.dtype != torch.bool
-            or token_mask.device != flat.device
-        ):
-            raise ValueError("GLM EPLv2 SP requires a bool source mask matching the local rows")
-        if layout.routed_backend is None:
-            # Direct layer calls need the same admission as model execution,
-            # before launching shared work on either stream.
-            graph = in_acl_graph() or getattr(get_forward_context_or_none(), "execution_state", None) is not None
-            layout = replace(layout, routed_backend=self._comm_policy.select(layout.dispatch_tokens, graph=graph))
         if not layout.valid_tokens:
             shared = torch.zeros_like(flat)
             routed = self._run_routed_sp(flat, layout, token_mask)
-        elif self._shared_stream is None or not self.cfg.eplv2_shared_overlap:
+        elif self._shared_stream is None:
             shared = self.shared_experts(flat)
             routed = self._run_routed_sp(flat, layout, token_mask)
         else:
@@ -1859,8 +1819,6 @@ class Glm5NextDecoderLayer(nn.Module):
                 output_layout,
                 token_mask,
             )
-        if token_mask is not None:
-            raise ValueError("A local token mask requires an SP decoder output")
         if input_layout is not None:
             # A dense FFN still uses attention-TP weights. Restore at this
             # explicit boundary rather than silently summing distinct tokens.
@@ -1878,18 +1836,6 @@ class Glm5NextDecoderLayer(nn.Module):
         output_layout: TokenParallelLayout,
         token_mask: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        if not isinstance(self.mlp, Glm5NextMoE) or self.cfg.expert_parallel_degree != 2:
-            raise ValueError("SP decoder output requires an EPLv2 MoE layer")
-        if (output_layout.tp_size, output_layout.tp_rank) != (self.cfg.tp_size, self.cfg.tp_rank):
-            raise ValueError("SP decoder ownership must match the attention TP group")
-        if input_layout is not None and input_layout != output_layout:
-            raise ValueError("Consecutive SP layers must preserve token ownership")
-        if (
-            hidden_states.ndim != 4
-            or hidden_states.shape[0] != 1
-            or hidden_states.shape[2:] != (self.cfg.hc_mult, self.cfg.hidden_size)
-        ):
-            raise ValueError("GLM EPLv2 SP expects the engine's flattened [1, tokens, streams, hidden] input")
         if input_layout is None:
             # These residuals are replicas, not TP partials: slice, never SUM.
             hidden_states = output_layout.shard(hidden_states.reshape(-1, *hidden_states.shape[2:])).unsqueeze(0)
@@ -2043,12 +1989,10 @@ class Glm5NextModel(nn.Module):
             batch_size, seq_len = hidden.shape[:2]
 
         token_layout = token_mask = None
-        if is_eplv2:
-            if self.cfg.eplv2_sequence_parallel and hidden.shape[0] != 1:
+        if is_eplv2 and self.cfg.eplv2_sequence_parallel:
+            if hidden.shape[0] != 1:
                 raise ValueError("GLM EPLv2 SP requires flattened engine input with batch dimension one")
             token_layout, token_mask = _eplv2_token_layout(self.cfg, hidden, self._comm_policy)
-            if not self.cfg.eplv2_sequence_parallel:
-                token_layout = token_mask = None
         # 2-D [num_tokens, hidden_size * k] to match the C++ context-hidden
         # contract; capture CP-local rows and restore global order at the end.
         aux_hidden_buffer = self.aux_hidden_capture.create_buffer(hidden.reshape(-1, self.cfg.hidden_size))

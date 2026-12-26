@@ -34,8 +34,7 @@ from xllm.python.model_executor.forward_context import (
     borrow_acl_graph_tensor,
     forward_context,
 )
-from xllm.python.model_executor.runners.base import BaseRunner, ModelExecutionOutput
-from xllm.python.model_executor.runners.decode_cuda_graph import _CAPTURE_WARMUP_STEPS
+from xllm.python.model_executor.runners.base import CAPTURE_WARMUP_STEPS, BaseRunner, ModelExecutionOutput
 
 _GRAPH_POOL: tuple[int, int] | None = None
 
@@ -74,10 +73,8 @@ class StaticGraphAttentionMetadata:
     slot_mapping: torch.Tensor
     q_cu_seq_lens: torch.Tensor
     q_cu_seq_lens_host_values: Sequence[int]
-    graph_q_cu_seq_lens_host_values: Sequence[int] = ()
-    kv_seq_lens_host: torch.Tensor | None = None
+    num_actual_requests: int | None = None
     kv_seq_lens_host_values: list[int] | None = None
-    fia_workspace_kv_length: int | None = None
     fixed_graph_kv_bound: bool = False
     new_cache_slots_host_values: list[int] | None = None
     block_table: torch.Tensor | None = None
@@ -90,11 +87,8 @@ class StaticGraphAttentionMetadata:
     num_accepted_tokens_host_values: Sequence[int] = ()
     has_initial_state: torch.Tensor | None = None
     dp_execution_token_counts: Sequence[int] = ()
-    dp_is_decode: tuple[int, ...] = ()
-    is_prefill: bool = False
-    is_chunked_prefill: bool = False
+    dp_sequence_counts: tuple[int, ...] = ()
     mega_moe_token_mask: torch.Tensor | None = None
-    is_mixed: bool = False
     is_causal: bool = True
     local_slot_mapping: torch.Tensor | None = None
     kv_split_size: int = 1
@@ -128,7 +122,6 @@ class AclGraphEntry:
 
     __slots__ = (
         "batch_size",
-        "slot",
         "mega_moe_token_counts",
         "graph",
         "static_output",
@@ -149,37 +142,18 @@ class AclGraphEntry:
 
     def __init__(self) -> None:
         self.graph = None
+        self.graph_tasks = []
         self.replay_logged = False
-        # Index of the runner slot whose static input storage this entry reads.
-        self.slot = 0
+        self.mega_moe_token_counts: tuple[int, ...] | None = None
         self.eplb: EplbRuntimeState | None = None
         self.is_padding: torch.Tensor | None = None
         self.layer_shared_cache: dict[object, object] = {}
 
 
-def _prepared_rebind(graph_tasks: list[AclGraphTask]) -> int | None:
-    """Prepare one executor for this step, or None when a task cannot rebind.
-
-    Refreshing a captured task runs the operator's host-side preparation, and
-    every layer of a step passes the same lengths, workspace and block table, so
-    one preparation serves all of them.
-    """
-    shared = graph_tasks[0].rebind if graph_tasks else None
-    if shared is None or any(task.rebind is None for task in graph_tasks):
-        return None
-    # Zero means the operator refused a reusable executor for this step.
-    return shared.prepare() or None
-
-
-def _refresh_task(token: int | None, task: AclGraphTask) -> None:
-    if token is None:
-        task.update()
-        return
-    task.rebind.launch(token)
-
-
 class AclGraphRunner(BaseRunner):
     """Shared device operations; subclasses own input storage and cache policy."""
+
+    dp_size: int
 
     def __init__(self, model: nn.Module, attention_backend: AttentionBackend, device: torch.device) -> None:
         super().__init__(model, attention_backend, device)
@@ -218,22 +192,20 @@ class AclGraphRunner(BaseRunner):
             builder.update_persistent(
                 execution_contexts[builder.metadata_type], graph_input_batch, entry.static_metadata
             )
+        entry.static_metadata.local_slot_mapping = None
 
-    @staticmethod
-    def _fill_mega_moe_token_mask(entry: AclGraphEntry, token_counts: Sequence[int]) -> None:
-        mask = entry.static_metadata.mega_moe_token_mask
-        if mask is None:
-            return
+    def _fill_mega_moe_token_mask(self, entry: AclGraphEntry, token_counts: Sequence[int]) -> None:
         token_counts = tuple(token_counts)
+        if token_counts == entry.mega_moe_token_counts:
+            return
         padded_batch_size = entry.batch_size
-        dp_size = mask.numel() // padded_batch_size
+        dp_size = self.dp_size
         if len(token_counts) != dp_size or any(count < 0 or count > padded_batch_size for count in token_counts):
             raise RuntimeError(
                 f"MegaMoe token counts must fit {dp_size} ACL graph batch buckets: "
                 f"counts={token_counts}, bucket={padded_batch_size}"
             )
-        if token_counts == getattr(entry, "mega_moe_token_counts", None):
-            return
+        mask = cast("torch.Tensor", entry.static_metadata.mega_moe_token_mask)
         mask.zero_()
         for rank, count in enumerate(token_counts):
             if count:
@@ -279,11 +251,11 @@ class AclGraphRunner(BaseRunner):
             return
         source = cast("torch.Tensor", source_mask).reshape(-1)
         source_size = source.numel()
-        destination.zero_()
         if self.dp_size == 1:
             if source_size > entry.batch_size:
                 raise RuntimeError("EPLB decode mask exceeds graph bucket capacity")
             destination[:source_size].copy_(source)
+            destination[source_size:].zero_()
             return
 
         raw_counts = tuple(metadata.raw_dp_execution_token_counts)
@@ -295,6 +267,7 @@ class AclGraphRunner(BaseRunner):
             )
         if source_size != sum(raw_counts):
             raise RuntimeError("EPLB decode mask does not match DP token counts")
+        destination.zero_()
         source_begin = 0
         for rank, count in enumerate(raw_counts):
             destination_begin = rank * entry.batch_size
@@ -376,16 +349,15 @@ class AclGraphRunner(BaseRunner):
             nullcontext() if context is None else forward_context(context),
             capture_scope(entry.static_input_ids) if capture_scope is not None else nullcontext(),
         ):
-            for _ in range(_CAPTURE_WARMUP_STEPS):
+            for _ in range(CAPTURE_WARMUP_STEPS):
                 forward(entry)
 
             if context is None:
                 stream.synchronize()
             else:
                 torch.npu.synchronize()
-                capture_context = AclGraphCaptureContext(stream, [])
+                capture_context = AclGraphCaptureContext(stream, entry.graph_tasks)
                 context = replace(context, acl_graph=capture_context, layer_shared_cache=entry.layer_shared_cache)
-                entry.graph_tasks = capture_context.tasks
             entry.graph = torch.npu.NPUGraph()
             with (
                 nullcontext() if context is None else forward_context(context),
@@ -425,16 +397,9 @@ class AclGraphRunner(BaseRunner):
             # Quant-indexer metadata must be computed inside capture against
             # the Slot length tensors, not reused from capture warmup.
             self.attention_backend.prepare(entry.static_metadata, graph_mode=True)
-        if entry.static_input_embedding is None:
-            if entry.static_mtp_topk_indices is None:
-                return self.model(entry.static_input_ids, entry.static_positions)
-            return self.model(
-                entry.static_input_ids,
-                entry.static_positions,
-                None,
-                entry.static_mtp_topk_indices,
-            )
         if entry.static_mtp_topk_indices is None:
+            if entry.static_input_embedding is None:
+                return self.model(entry.static_input_ids, entry.static_positions)
             return self.model(
                 entry.static_input_ids,
                 entry.static_positions,
@@ -454,19 +419,15 @@ class AclGraphRunner(BaseRunner):
         *,
         ahead: bool = False,
     ) -> None:
-        """Write new parameters into captured tasks; written ahead, their replay waits for `_release_graph_tasks`."""
-        token = _prepared_rebind(graph_tasks) if ahead else None
+        token = 0
+        if ahead and graph_tasks and all(task.rebind is not None for task in graph_tasks):
+            token = graph_tasks[0].rebind.prepare()
         for task in graph_tasks:
             torch.npu.graph_task_update_begin(stream, task.handle)
-            _refresh_task(token, task)
+            if token:
+                task.rebind.launch(token)
+            else:
+                task.update()
             torch.npu.graph_task_update_end(stream)
             if not ahead:
                 task.event.record(stream)
-
-    @staticmethod
-    def _release_graph_tasks(
-        stream: torch.npu.Stream,
-        graph_tasks: list[AclGraphTask],
-    ) -> None:
-        for task in graph_tasks:
-            task.event.record(stream)

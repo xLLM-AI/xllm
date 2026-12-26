@@ -45,29 +45,11 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 from operator import index
-from typing import TYPE_CHECKING, cast
 
 import torch
 from xllm_kernel.ops.attention.cp import build_cp_context as _build_cp_indices
 
 from xllm.python import distributed
-
-if TYPE_CHECKING:
-    from xllm.python.attention.backend import AttentionMetadata
-
-
-def cp_host_seq_lens(
-    metadata: AttentionMetadata,
-    *,
-    include_prefix: bool,
-) -> tuple[Sequence[int], list[int] | None]:
-    q_cu_seq_lens = metadata.q_cu_seq_lens_host_values
-    if not include_prefix:
-        return q_cu_seq_lens, None
-    kv_lens = metadata.kv_seq_lens_host
-    if kv_lens is None:
-        raise RuntimeError("Python Context-Parallel requires host KV sequence lengths")
-    return q_cu_seq_lens, cast("list[int]", kv_lens.tolist())  # pyright: ignore[reportUnknownMemberType]
 
 
 @dataclass(frozen=True)
