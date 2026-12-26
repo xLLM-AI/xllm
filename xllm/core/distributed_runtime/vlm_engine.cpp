@@ -53,9 +53,7 @@ limitations under the License.
 #include "framework/parallel_state/parallel_state.h"
 #include "platform/platform.h"
 #include "runtime/forward_params.h"
-#include "runtime/llm_worker_impl.h"
 #include "runtime/worker.h"
-#include "util/env_var.h"
 #include "util/pretty_print.h"
 #include "util/utils.h"
 
@@ -104,115 +102,8 @@ void VLMEngine::attach_embedding_output_metadata(
   }
 }
 
-VLMEngine::VLMEngine(
-    const runtime::Options& options,
-    std::shared_ptr<DistributedWorkerManager> distributed_worker_manager)
-    : options_(options),
-      distributed_worker_manager_(std::move(distributed_worker_manager)) {
-  options_.validate_startup();
-  auto master_node_addr = options.master_node_addr().value_or("");
-  CHECK(!master_node_addr.empty())
-      << " VLM need to set master node addr, Please set --master_node_addr.";
-  const auto& devices = options_.devices();
-  CHECK_GT(devices.size(), 0) << "At least one device is required";
-
-  CHECK(!devices[0].is_cpu()) << "CPU device is not supported";
-  const auto device_type = devices[0].type();
-  for (const auto device : devices) {
-    CHECK_EQ(device.type(), device_type)
-        << "All devices should be the same type";
-  }
-
-  // setup all workers and create worker clients in nnode_rank=0 engine side.
-  setup_workers(options);
-
-  dp_size_ = options_.dp_size();
-  worker_clients_num_ = worker_clients_.size();
-  dp_local_size_ = get_workers_per_dp_rank(worker_clients_num_, dp_size_);
-  dp_local_tp_size_ = dp_local_size_ / options_.cp_size();
-
-  process_group_test();
-
-  forward_input_factory_ =
-      std::make_unique<ForwardInputFactory>(ForwardInputFactoryOptions{
-          .dp_size = dp_size_,
-          .cp_size = static_cast<uint32_t>(options_.cp_size()),
-          .input_options = {.kv_split_size = options_.kv_split_size(),
-                            .build_execution_batch =
-                                ModelConfig::is_python_model_impl(
-                                    options_.model_impl()),
-                            .enable_json_object_output =
-                                options_.enable_json_object_output(),
-                            .build_eplb_decode_token_mask =
-                                options_.eplb_worker_config().enabled,
-                            .use_vlm_transport = true},
-          .max_tokens_per_batch =
-              static_cast<int64_t>(options_.max_tokens_per_batch()),
-          .enable_graph = options_.enable_graph(),
-
-          .enable_shared_kv_cache_deltas =
-              KVCacheConfig::get_instance().enable_shared_kv_cache()});
-}
-
-void VLMEngine::process_group_test() {
-#if !defined(USE_NPU)
-  // In multi-node serving mode, only driver engine
-  // create worker_clients_.
-  if (worker_clients_num_ > 1) {
-    // test process group
-    std::vector<folly::SemiFuture<folly::Unit>> futures;
-    futures.reserve(worker_clients_num_);
-    for (auto& worker : worker_clients_) {
-      futures.emplace_back(worker->process_group_test_async());
-    }
-    // Wait for all futures to complete with a configurable timeout.
-    // The timeout can be adjusted via the
-    // XLLM_PROCESS_GROUP_ASYNC_TIMEOUT_SECONDS environment variable (default: 4
-    // seconds). This is particularly important in multi-node multi-device
-    // communication scenarios where network latency may require a longer
-    // timeout period.
-    const int timeout_seconds = util::get_process_group_test_timeout_seconds();
-    folly::collectAll(futures)
-        .within(std::chrono::seconds(timeout_seconds))
-        .get();
-  }
-#endif
-}
-
-bool VLMEngine::init(MasterStatus master_status) {
-  return init(master_status, /*transfer_coordinator=*/nullptr);
-}
-
-bool VLMEngine::init(
-    MasterStatus master_status,
-    std::shared_ptr<KVTransferCoordinatorBase> transfer_coordinator) {
-  return init(
-      master_status, /*prepare_model=*/{}, std::move(transfer_coordinator));
-}
-
-bool VLMEngine::init(
-    MasterStatus master_status,
-    const ModelInitCallback& prepare_model,
-    std::shared_ptr<KVTransferCoordinatorBase> transfer_coordinator) {
-  if (!init_model(master_status, prepare_model)) {
-    LOG(ERROR) << "Failed to init model from: " << options_.model_path();
-    return false;
-  }
-
-  eplb_controller_ =
-      EplbController::create(args_,
-                             static_cast<int32_t>(worker_clients_num_),
-                             options_.ep_size(),
-                             options_.eplb_controller_config());
-  forward_input_factory_->set_eplb_controller(eplb_controller_.get());
-
-  if (!allocate_kv_cache(plan_kv_cache(), std::move(transfer_coordinator))) {
-    LOG(ERROR) << "Failed to allocate kv cache";
-    return false;
-  }
-
-  return true;
-}
+VLMEngine::VLMEngine(const runtime::Options& options)
+    : DecoderEngine(options, /*use_vlm_transport=*/true) {}
 
 bool VLMEngine::init_model(MasterStatus master_status,
                            const ModelInitCallback& prepare_model) {
@@ -287,16 +178,6 @@ bool VLMEngine::init_model(MasterStatus master_status,
 
   return distributed_worker_manager_->init_model(
       model_path, options_.random_seed(), master_status);
-}
-
-KVCachePlan VLMEngine::plan_kv_cache(const KVCapacityPlanner* draft_planner) {
-  return KVCapacityPlanner(args_,
-                           options_,
-                           dtype_,
-                           dp_local_tp_size_,
-                           worker_clients_,
-                           initial_weight_reservation_bytes_)
-      .plan(draft_planner);
 }
 
 bool VLMEngine::allocate_kv_cache(
@@ -511,14 +392,6 @@ std::vector<RawForwardOutput> VLMEngine::collect_step_outputs(
                                      raw_forward_outputs[dp_rank]);
   }
   return raw_forward_outputs;
-}
-
-void VLMEngine::setup_workers(const runtime::Options& options) {
-  if (!distributed_worker_manager_) {
-    distributed_worker_manager_ =
-        std::make_shared<DistributedWorkerManager>(options);
-  }
-  worker_clients_ = distributed_worker_manager_->get_worker_clients();
 }
 
 bool VLMEngine::start_profile() {

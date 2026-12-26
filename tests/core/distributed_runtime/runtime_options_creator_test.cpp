@@ -75,6 +75,48 @@ TEST_P(RuntimeOptionsCreatorTest,
   EXPECT_FALSE(actual.enable_disagg_pd());
 }
 
+TEST_P(RuntimeOptionsCreatorTest, SuffixUsesTargetOnlyAndPreservesCacheLimits) {
+  options_.num_speculative_tokens(/*value=*/3)
+      .speculative_algorithm(/*value=*/"sUfFiX")
+      .draft_model_path(/*value=*/"unused")
+      .speculative_suffix_cache_max_depth(/*value=*/17)
+      .speculative_suffix_max_cached_requests(/*value=*/0);
+  const runtime::Options actual = create_runtime_options(options_, {});
+
+  EXPECT_EQ(actual.num_speculative_tokens(), 3);
+  EXPECT_EQ(actual.speculative_algorithm(), "sUfFiX");
+  EXPECT_EQ(actual.speculative_suffix_cache_max_depth(), 17);
+  EXPECT_EQ(actual.speculative_suffix_max_cached_requests(), 0);
+  EXPECT_FALSE(actual.draft_model_path().has_value());
+}
+
+TEST_P(RuntimeOptionsCreatorTest,
+       DisabledSpeculationDoesNotLoadConfiguredDraft) {
+  options_.num_speculative_tokens(/*value=*/0)
+      .draft_model_path(/*value=*/"unused")
+      .speculative_algorithm(/*value=*/"DFlash2")
+      .enable_probabilistic_draft(/*value=*/true);
+  const runtime::Options actual = create_runtime_options(options_, {});
+
+  EXPECT_EQ(actual.num_speculative_tokens(), 0);
+  EXPECT_FALSE(actual.draft_model_path().has_value());
+  EXPECT_FALSE(actual.enable_probabilistic_draft());
+}
+
+TEST_P(RuntimeOptionsCreatorTest, ModelBasedSpeculationPreservesDraftSettings) {
+  options_.num_speculative_tokens(/*value=*/4)
+      .draft_model_path(/*value=*/"draft")
+      .enable_probabilistic_draft(/*value=*/true)
+      .enable_mtp_draft_body_tp1(/*value=*/true);
+  const runtime::Options actual = create_runtime_options(options_, {});
+
+  EXPECT_EQ(actual.num_speculative_tokens(), 4);
+  EXPECT_EQ(actual.speculative_algorithm(), "MTP");
+  EXPECT_EQ(actual.draft_model_path(), "draft");
+  EXPECT_TRUE(actual.enable_probabilistic_draft());
+  EXPECT_TRUE(actual.enable_mtp_draft_body_tp1());
+}
+
 TEST_P(RuntimeOptionsCreatorTest, CopiesResolvedEplbPolicyAndWorkerSettings) {
   EPLBConfig& config = EPLBConfig::get_instance();
   config.enable_eplb(true)

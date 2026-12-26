@@ -28,6 +28,8 @@ limitations under the License.
 
 #include "common/options.h"
 #include "common/types.h"
+#include "core/distributed_runtime/speculative_engine.h"
+#include "core/distributed_runtime/vlm_engine.h"
 #include "core/framework/multimodal/mm_input.h"
 #include "framework/chat_template/chat_template.h"
 #include "framework/request/request_output.h"
@@ -36,7 +38,6 @@ limitations under the License.
 #include "framework/tokenizer/tokenizer.h"
 #include "master.h"
 #include "scheduler/continuous_scheduler.h"
-#include "speculative_engine.h"
 #include "xllm/processors/multimodal_processor.h"
 
 namespace xllm {
@@ -183,7 +184,7 @@ class VLMMaster : public Master {
   // Exactly one of these owners is populated for VLM and VLM speculative
   // execution respectively.
   std::unique_ptr<VLMEngine> vlm_engine_;
-  std::unique_ptr<SpeculativeEngineBase<VLMEngine>> speculative_engine_;
+  std::unique_ptr<SpeculativeEngine> speculative_engine_;
 
   // Scheduler must be destroyed before the engine it references.
   std::unique_ptr<Scheduler> scheduler_;

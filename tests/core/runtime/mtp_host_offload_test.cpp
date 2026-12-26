@@ -20,6 +20,7 @@ limitations under the License.
 #include <cstdint>
 #include <future>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -38,6 +39,7 @@ limitations under the License.
 #include "core/runtime/mtp_worker_impl.h"
 #include "core/runtime/options.h"
 #include "core/runtime/speculative_worker_impl.h"
+#include "core/runtime/suffix_worker_impl.h"
 #include "core/runtime/worker_cache_layout_creator.h"
 #include "core/util/slice.h"
 
@@ -80,6 +82,7 @@ KVCacheShape make_dsv4_cache_shape(const ModelArgs& model_args,
 runtime::Options make_runtime_options(double host_blocks_factor) {
   runtime::Options options;
   options.model_id("test_target")
+      .draft_model_path(/*value=*/"test_draft")
       .block_size(kBlockSize)
       .num_speculative_tokens(1)
       .host_blocks_factor(host_blocks_factor)
@@ -441,6 +444,64 @@ TEST_F(MTPHostOffloadTest, DFlashUsesSpeculativeHierarchyTransferLifecycle) {
   }
 
   EXPECT_TRUE(transfer_lifetime.expired());
+}
+
+class TestSuffixWorker final : public SuffixWorkerImpl {
+ public:
+  using SuffixWorkerImpl::SuffixWorkerImpl;
+
+  void replace_target(std::unique_ptr<HierarchyTransferTestWorker> target) {
+    impl_ = std::move(target);
+  }
+};
+
+TEST_F(MTPHostOffloadTest, SuffixRestoresTheTargetWithoutADraftCache) {
+  constexpr uint64_t kBatchId = 93;
+  Device device(/*device_index=*/0);
+  device.set_device();
+  device.init_device_context();
+  const ParallelArgs parallel_args(
+      /*rank=*/0, /*world_size=*/1, /*process_group=*/nullptr);
+  auto options = make_runtime_options(2.0);
+  options.speculative_algorithm("Suffix").draft_model_path(std::nullopt);
+  const auto args =
+      make_model_args("test_target", /*layer_count=*/2, /*head_dim=*/8);
+  const auto shape = make_cache_shape(args);
+  const auto layout = try_create_worker_cache_layout(
+      args, options, parallel_args, shape, torch::kFloat32);
+  ASSERT_TRUE(layout);
+
+  TestSuffixWorker worker(parallel_args, device.unwrap(), options);
+  auto target = std::make_unique<HierarchyTransferTestWorker>(
+      parallel_args, device.unwrap(), options, args);
+  auto* cache = target.get();
+  target->mark_loaded();
+  worker.replace_target(std::move(target));
+  ASSERT_TRUE(worker.allocate_kv_cache({shape, layout}));
+  cache->fill_block(/*block_id=*/0, /*value=*/7.0);
+  cache->zero_block(/*block_id=*/1);
+  ASSERT_EQ(device.synchronize_default_stream(), 0);
+
+  BlockTransferInfo offload(/*src_block_id=*/0, /*dst_block_id=*/0);
+  offload.block_type = BlockType::KV;
+  offload.transfer_type = TransferType::D2H;
+  ASSERT_EQ(worker.transfer_kv_blocks(kBatchId, {offload}), 1U);
+  BlockTransferInfo load(/*src_block_id=*/0, /*dst_block_id=*/1);
+  load.block_type = BlockType::KV;
+  load.transfer_type = TransferType::H2D;
+  ASSERT_EQ(worker.transfer_kv_blocks(kBatchId, {load}), 1U);
+
+  ModelParams params;
+  params.meta.batch_id = kBatchId;
+  params.meta.requires_host_restore = true;
+  worker.set_hierarchy_layer_synchronizer(params);
+  EXPECT_FALSE(params.meta.requires_host_restore);
+  ASSERT_NE(params.parallel.layer_wise_load_synchronizer, nullptr);
+  for (uint32_t layer = 0; layer < 2; ++layer) {
+    ASSERT_TRUE(params.parallel.synchronize_layer(layer));
+  }
+  EXPECT_TRUE(cache->blocks_equal(/*source_block_id=*/0,
+                                  /*destination_block_id=*/1));
 }
 
 TEST_F(MTPHostOffloadTest, UnifiedTransferRoundTripUsesSharedSynchronizer) {

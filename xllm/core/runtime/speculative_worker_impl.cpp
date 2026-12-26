@@ -28,8 +28,6 @@ limitations under the License.
 #include "core/util/tensor_helper.h"
 #include "core/util/utils.h"
 #include "runtime/decode_graph_bucket.h"
-#include "runtime/llm_worker_impl.h"
-#include "runtime/vlm_worker_impl.h"
 
 namespace xllm {
 
@@ -151,24 +149,13 @@ SpeculativeWorkerImpl::SpeculativeWorkerImpl(const ParallelArgs& parallel_args,
     impl_->prepare_dp_ep_padding(params);
 #endif
   };
-  auto make_impl = [&]<typename BaseWorker>() {
-    return std::make_unique<
-        SpeculativeModelWorkerImpl<BaseWorker, decltype(prepare_input)>>(
-        std::move(prepare_input),
-        /*target_context=*/nullptr,
-        parallel_args,
-        device,
-        target_options,
-        parallel_args.dp_size() > 1);
-  };
-  if (worker_type == WorkerType::LLM) {
-    impl_ = make_impl.template operator()<LLMWorkerImpl>();
-  } else if (worker_type == WorkerType::VLM) {
-    impl_ = make_impl.template operator()<VLMWorkerImpl>();
-  } else {
-    LOG(FATAL) << "Unsupported speculative worker type: "
-               << worker_type.to_string();
-  }
+  impl_ = DecoderWorkerImpl::create_for_speculation(worker_type,
+                                                    parallel_args,
+                                                    device,
+                                                    target_options,
+                                                    parallel_args.dp_size() > 1,
+                                                    std::move(prepare_input),
+                                                    /*target_context=*/nullptr);
 }
 
 SpeculativeWorkerImpl::~SpeculativeWorkerImpl() {
@@ -201,17 +188,59 @@ bool SpeculativeWorkerImpl::init_model(const std::string& model_weights_path,
 
 bool SpeculativeWorkerImpl::allocate_kv_cache(
     const KVCacheAllocation& allocation) {
-  return impl_->allocate_kv_cache(allocation);
+  return allocate_target_kv_cache(allocation, /*with_transfer=*/false);
 }
 
 bool SpeculativeWorkerImpl::allocate_kv_cache_with_transfer(
     const KVCacheAllocation& allocation) {
-#if defined(USE_NPU) || defined(USE_MLU) || defined(USE_DCU)
-  if (kv_transfer_) {
-    return impl_->allocate_kv_cache_with_transfer(kv_transfer_, allocation);
+  return allocate_target_kv_cache(allocation, /*with_transfer=*/true);
+}
+
+void SpeculativeWorkerImpl::prepare_target_hierarchy_kv_transfer(
+    std::shared_ptr<HierarchyKVTransfer> draft_transfer) {
+  const auto target_transfer = impl_->get_hierarchy_kv_transfer();
+  if (!hierarchy_kv_transfer_) {
+    auto transfer = target_transfer ? target_transfer : draft_transfer;
+    if (!transfer) {
+      transfer = impl_->create_hierarchy_kv_transfer(*compute_stream_);
+    }
+    set_hierarchy_kv_transfer(std::move(transfer));
   }
+  if (target_transfer) {
+    CHECK_EQ(target_transfer.get(), hierarchy_kv_transfer_.get())
+        << "Speculative target worker hierarchy KV cache transfer changed "
+           "unexpectedly.";
+  } else {
+    impl_->bind_hierarchy_kv_transfer(hierarchy_kv_transfer_,
+                                      HierarchyKVTransfer::CacheRole::TARGET);
+  }
+}
+
+bool SpeculativeWorkerImpl::allocate_target_kv_cache(
+    const KVCacheAllocation& allocation,
+    bool with_transfer) {
+  // A model-based draft pre-binds both caches and finalizes them together.
+  // Suffix receives transfer RPCs here, but only its target owns KV tensors.
+  const bool target_only_host_cache =
+      options_.host_blocks_factor() > 1.0 && !hierarchy_kv_transfer_;
+  if (target_only_host_cache) {
+    prepare_target_hierarchy_kv_transfer(/*draft_transfer=*/nullptr);
+  }
+  bool allocated;
+  if (!with_transfer) {
+    allocated = impl_->allocate_kv_cache(allocation);
+#if defined(USE_NPU) || defined(USE_MLU) || defined(USE_DCU)
+  } else if (kv_transfer_) {
+    allocated =
+        impl_->allocate_kv_cache_with_transfer(kv_transfer_, allocation);
 #endif
-  return impl_->allocate_kv_cache_with_transfer(allocation);
+  } else {
+    allocated = impl_->allocate_kv_cache_with_transfer(allocation);
+  }
+  if (allocated && target_only_host_cache) {
+    hierarchy_kv_transfer_->finalize_registration();
+  }
+  return allocated;
 }
 
 std::shared_ptr<const JsonObjectGrammar>

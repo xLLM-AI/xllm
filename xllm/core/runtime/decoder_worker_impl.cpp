@@ -30,10 +30,48 @@ limitations under the License.
 #include "core/framework/sampling/sampler.h"
 #include "core/kv_cache/transfer/kv_transfer_completion.h"
 #include "core/runtime/executor.h"
+#include "core/runtime/llm_worker_impl.h"
+#include "core/runtime/vlm_worker_impl.h"
 #include "core/util/timer.h"
 
 namespace xllm {
 namespace {
+
+template <typename BaseWorker>
+class SpeculativeModelWorkerImpl final : public BaseWorker {
+ public:
+  template <typename... Args>
+  explicit SpeculativeModelWorkerImpl(
+      std::function<void(ForwardInput&)> prepare_input,
+      const ModelContext* target_context,
+      Args&&... args)
+      : BaseWorker(std::forward<Args>(args)...),
+        prepare_input_(std::move(prepare_input)),
+        target_context_(target_context) {}
+
+  bool init_model(ModelContext& context) override {
+    if (target_context_ != nullptr) {
+      context.inherit_cache_tables(*target_context_);
+    }
+    return BaseWorker::init_model(context);
+  }
+
+ protected:
+  using BaseWorker::prepare_model_input;
+
+  void prepare_model_input(ForwardInput& input) override {
+    prepare_input_(input);
+  }
+
+  bool owns_npu_parallel_input_prepare() const override { return false; }
+  bool can_prepare_without_compute_stream_wait() const override {
+    return false;
+  }
+
+ private:
+  std::function<void(ForwardInput&)> prepare_input_;
+  const ModelContext* target_context_;
+};
 
 void wait_input_ready_events(const ForwardInput& input, const Stream& stream) {
   CHECK(stream.wait_event(input.runtime.metadata_ready_event))
@@ -70,6 +108,53 @@ SampleOutput sample_decoder_tokens(torch::Tensor& logits,
 }
 
 }  // namespace
+
+std::unique_ptr<DecoderWorkerImpl> DecoderWorkerImpl::create_for_speculation(
+    WorkerType target_type,
+    const ParallelArgs& parallel_args,
+    const torch::Device& device,
+    const runtime::Options& options,
+    bool defer_input_release,
+    std::function<void(ForwardInput&)> prepare_input,
+    const ModelContext* target_context) {
+  // Drafts consume token IDs and target embeddings even for a visual target.
+  if (options.is_draft_engine() || target_type == WorkerType::LLM) {
+    return std::make_unique<SpeculativeModelWorkerImpl<LLMWorkerImpl>>(
+        std::move(prepare_input),
+        target_context,
+        parallel_args,
+        device,
+        options,
+        defer_input_release);
+  }
+  CHECK(target_type == WorkerType::VLM)
+      << "Unsupported speculative target: " << target_type.to_string();
+  return std::make_unique<SpeculativeModelWorkerImpl<VLMWorkerImpl>>(
+      std::move(prepare_input),
+      target_context,
+      parallel_args,
+      device,
+      options,
+      defer_input_release);
+}
+
+#if defined(USE_NPU)
+void DecoderWorkerImpl::prepare_decode_graph_tasks(
+    const DecodeGraphTaskSignal& signal,
+    const Stream& signal_stream) {
+  if (model_executor_ != nullptr) {
+    model_executor_->prepare_decode_graph_tasks(signal, signal_stream);
+  }
+}
+#endif
+
+void DecoderWorkerImpl::write_context_kv(const torch::Tensor& target_hidden,
+                                         const torch::Tensor& positions,
+                                         const torch::Tensor& slots,
+                                         const ModelParams& params) {
+  model_executor_->write_context_kv(
+      target_hidden, positions, slots, kv_caches_, params);
+}
 
 bool DecoderWorkerImpl::init_decoder(
     ModelContext& context,

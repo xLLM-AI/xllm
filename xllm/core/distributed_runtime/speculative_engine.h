@@ -15,32 +15,24 @@ limitations under the License.
 
 #pragma once
 
-#include "common/macros.h"
-#include "core/kv_cache/layout/kv_cache_capacity.h"
-#include "engine.h"
-#include "framework/batch/batch_group.h"
-#include "framework/model/model_args.h"
-#include "framework/tokenizer/tokenizer.h"
-#include "framework/tokenizer/tokenizer_args.h"
-#include "llm_engine.h"
-#include "vlm_engine.h"
+#include <memory>
+#include <vector>
+
+#include "core/distributed_runtime/decoder_engine.h"
 
 namespace xllm {
 
-class KVCapacityPlanner;
+class KVCacheCapacity;
 
-template <typename TargetEngine>
-class SpeculativeEngineBase : public Engine {
+class SpeculativeEngine final : public Engine {
  public:
-  // create an engine with the given devices
-  explicit SpeculativeEngineBase(const runtime::Options& options);
-
-  ~SpeculativeEngineBase() override;
+  explicit SpeculativeEngine(std::unique_ptr<DecoderEngine> target);
 
   bool init(MasterStatus master_status) override;
 
   bool init(MasterStatus master_status,
-            const LLMEngine::ModelInitCallback& prepare_model,
+            const DecoderEngine::ModelInitCallback& prepare_target,
+            const DecoderEngine::ModelInitCallback& prepare_draft,
             std::shared_ptr<KVTransferCoordinatorBase> transfer_coordinator =
                 nullptr);
 
@@ -60,7 +52,7 @@ class SpeculativeEngineBase : public Engine {
 
   std::shared_ptr<DistributedWorkerManager> get_distributed_worker_manager()
       const {
-    return distributed_worker_manager_;
+    return engine_->get_distributed_worker_manager();
   }
 
   const TokenizerArgs& tokenizer_args() const override {
@@ -83,8 +75,7 @@ class SpeculativeEngineBase : public Engine {
   int64_t calculate_kv_cache(const KVCacheCapacity& target_kv_cache_cap,
                              const KVCacheCapacity& draft_kv_cache_cap) const;
 
-  std::shared_ptr<DistributedWorkerManager> distributed_worker_manager_;
-  std::unique_ptr<TargetEngine> engine_;
+  std::unique_ptr<DecoderEngine> engine_;
   ModelArgs model_args_;
 };
 

@@ -25,9 +25,9 @@ limitations under the License.
 
 #include "common/macros.h"
 #include "core/framework/model/model_input_types.h"
+#include "core/runtime/decoder_worker_impl.h"
 #include "framework/sampling/sampling_params.h"
 #include "runtime/options.h"
-#include "runtime/worker_impl.h"
 
 namespace xllm {
 
@@ -42,41 +42,6 @@ ForwardOutput finalize_verify_output(
     ForwardOutput target_output,
     SampleOutput val_output,
     const std::vector<JsonObjectGrammarState>& json_object_states);
-
-template <typename BaseWorker, typename PrepareInput>
-class SpeculativeModelWorkerImpl final : public BaseWorker {
- public:
-  template <typename... Args>
-  explicit SpeculativeModelWorkerImpl(PrepareInput prepare_input,
-                                      const ModelContext* target_context,
-                                      Args&&... args)
-      : BaseWorker(std::forward<Args>(args)...),
-        prepare_input_(std::move(prepare_input)),
-        target_context_(target_context) {}
-
-  bool init_model(ModelContext& context) override {
-    if (target_context_ != nullptr) {
-      context.inherit_cache_tables(*target_context_);
-    }
-    return BaseWorker::init_model(context);
-  }
-
- protected:
-  using BaseWorker::prepare_model_input;
-
-  void prepare_model_input(ForwardInput& input) override {
-    prepare_input_(input);
-  }
-
-  bool owns_npu_parallel_input_prepare() const override { return false; }
-  bool can_prepare_without_compute_stream_wait() const override {
-    return false;
-  }
-
- private:
-  PrepareInput prepare_input_;
-  const ModelContext* target_context_;
-};
 
 // Base class for all speculative decoding workers.
 // Provides common logic: target model management, step dispatch, and
@@ -188,7 +153,14 @@ class SpeculativeWorkerImpl : public WorkerImpl {
                                std::span<const int32_t> host_draft_tokens = {});
 
  protected:
+  void prepare_target_hierarchy_kv_transfer(
+      std::shared_ptr<HierarchyKVTransfer> draft_transfer);
+
   // Target model worker
-  std::unique_ptr<WorkerImpl> impl_;
+  std::unique_ptr<DecoderWorkerImpl> impl_;
+
+ private:
+  bool allocate_target_kv_cache(const KVCacheAllocation& allocation,
+                                bool with_transfer);
 };
 }  // namespace xllm

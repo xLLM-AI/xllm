@@ -226,8 +226,17 @@ std::optional<ForwardOutput> SuffixWorkerImpl::step_decode(
   SampleOutput val_output;
   {
     AUTO_COUNTER(speculative_execution_latency_seconds_validation);
+    SamplingParameters verify_params = input.sampling_params;
+    if (verify_params.min_token_positions().defined()) {
+      // The previous overlap step may have accepted multiple proposals.
+      // KV lengths count logical tokens even when mRoPE compresses positions.
+      verify_params.min_tokens_remaining() =
+          verify_params.min_token_positions() -
+          (validate_input.input_params.attention.device.kv_seq_lens -
+           num_val_tokens);
+    }
     val_output = xllm::rejection_sample(
-        input.sampling_params, draft_token_ids, {}, target_output.logits);
+        verify_params, draft_token_ids, {}, target_output.logits);
   }
 
   const bool return_output = enable_schedule_overlap() || this->is_driver() ||

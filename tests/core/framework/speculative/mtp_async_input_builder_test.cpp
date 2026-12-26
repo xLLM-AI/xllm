@@ -78,7 +78,7 @@ TEST_F(MtpAsyncInputBuilderTest, PybindViewOwnsGlobalDpKvMaxSequenceLengths) {
 }
 
 TEST_F(MtpAsyncInputBuilderTest,
-       PybindViewExposesLinearStateReadAndWriteSlots) {
+       PybindViewExposesLinearSlotsAndPaddedDraftRows) {
   py::gil_scoped_acquire gil;
   auto metadata = std::make_shared<layer::AttentionMetadata>();
 
@@ -86,7 +86,9 @@ TEST_F(MtpAsyncInputBuilderTest,
   params.embedding.linear_state_ids = {3, 7};
   params.embedding.linear_state_indices = torch::tensor({3, 7}, torch::kInt);
   params.embedding.linear_state_read_ids = {2, 6};
-  params.meta.batch_forward_type = BatchForwardType::PREFILL;
+  metadata->has_initial_states = torch::ones({2}, torch::kBool);
+  params.meta.num_speculative_tokens = 2;
+  params.parallel.dp_global_token_nums = {2, 0};
 
   py::object py_metadata = py::cast(PyAttentionMetadataView(metadata, params));
   EXPECT_TRUE(torch::equal(
@@ -95,6 +97,13 @@ TEST_F(MtpAsyncInputBuilderTest,
   EXPECT_TRUE(torch::equal(
       py_metadata.attr("linear_state_read_indices").cast<torch::Tensor>(),
       torch::tensor({2, 6}, torch::kInt)));
+  // An idle rank executes a full verification block without committing tokens.
+  EXPECT_EQ(py_metadata.attr("raw_dp_execution_token_counts")
+                .cast<std::vector<int32_t>>(),
+            (std::vector<int32_t>{2, 0}));
+  EXPECT_EQ(py_metadata.attr("dp_execution_token_counts")
+                .cast<std::vector<int32_t>>(),
+            (std::vector<int32_t>{2, 3}));
 }
 
 TEST_F(MtpAsyncInputBuilderTest, PybindViewsPreserveGraphMetadataStorage) {
