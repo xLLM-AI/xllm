@@ -684,7 +684,7 @@ void VmmKVPageAllocatorImpl::unmap_pages(const std::string& model_id,
   }
 }
 
-size_t VmmKVPageAllocatorImpl::get_num_available_virt_pages(
+VmmKVPageCapacity VmmKVPageAllocatorImpl::page_capacity(
     const std::string& model_id,
     int32_t dp_rank) const {
   std::lock_guard<std::mutex> lock(mtx_);
@@ -692,14 +692,15 @@ size_t VmmKVPageAllocatorImpl::get_num_available_virt_pages(
   const ModelState& state = get_model_state(model_id);
   if (shutting_down_ || state.unregistering || state.suspended ||
       state.transition != ModelTransition::IDLE) {
-    return 0;
+    return {.physical_pages_per_virtual_page = state.phy_pages_per_virt_page};
   }
   const auto& pages = state.dp_group_pages[dp_rank];
-  const size_t growth =
-      std::min(pages.num_unmapped_virt_pages(state.num_total_virt_pages),
-               page_budget_.available_pages(model_id, dp_rank) /
-                   state.phy_pages_per_virt_page);
-  return pages.reserved_virt_page_list.size() + growth;
+  return {.unmapped_virtual_pages =
+              pages.num_unmapped_virt_pages(state.num_total_virt_pages),
+          .reserved_virtual_pages = pages.reserved_virt_page_list.size(),
+          .available_physical_pages =
+              page_budget_.available_pages(model_id, dp_rank),
+          .physical_pages_per_virtual_page = state.phy_pages_per_virt_page};
 }
 
 size_t VmmKVPageAllocatorImpl::get_num_free_virt_pages(

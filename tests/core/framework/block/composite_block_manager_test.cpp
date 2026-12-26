@@ -245,14 +245,17 @@ class TestVmmKVPageAllocator final : public VmmKVPageAllocator {
   void trim_kv_cache(const std::string& /*model_id*/,
                      int32_t /*dp_rank*/) override {}
 
-  size_t get_num_available_virt_pages(const std::string& /*model_id*/,
-                                      int32_t dp_rank) const override {
+  VmmKVPageCapacity page_capacity(const std::string& /*model_id*/,
+                                  int32_t dp_rank) const override {
     if (before_available) {
       before_available();
     }
     const size_t inuse_pages = allocated_pages_.at(dp_rank).size();
     const size_t page_limit = admission_page_limits_.at(dp_rank);
-    return page_limit > inuse_pages ? page_limit - inuse_pages : 0;
+    const size_t available = page_limit - std::min(page_limit, inuse_pages);
+    return {.unmapped_virtual_pages = max_pages_per_dp_ - inuse_pages,
+            .available_physical_pages = available * 4,
+            .physical_pages_per_virtual_page = 4};
   }
 
   size_t get_num_inuse_virt_pages(const std::string& /*model_id*/,
@@ -1919,7 +1922,7 @@ TEST(CompositeBlockManagerTest, VirtualPrefixRetainsPagesAndReusesBlockIds) {
 
     EXPECT_EQ(leaf.num_blocks_in_prefix_cache(), 2u);
     EXPECT_EQ(leaf.num_used_blocks(), 0u);
-    EXPECT_EQ(leaf.num_free_blocks(), 4u);
+    EXPECT_EQ(leaf.num_free_blocks(), 3u);
     EXPECT_EQ(
         allocator.get_num_inuse_virt_pages(kPrefixCacheModel, /*dp_rank=*/0),
         1u);
@@ -2220,6 +2223,118 @@ TEST(CompositeBlockManagerTest, CacheCapacityCheckKeepsReservationsRankLocal) {
 }
 
 TEST(CompositeBlockManagerTest,
+     CacheCapacitySharesPhysicalPagesAcrossPartitionsPerRank) {
+  // Supply only the mapping geometry and worker budgets. Both history
+  // partitions use the actual growth plans and block occupancy.
+  class PartitionedCache final : public KVCacheManager {
+   public:
+    using KVCacheManager::KVCacheManager;
+    std::optional<CacheCapacitySnapshot> capacity_snapshot(
+        int32_t dp_rank) const override {
+      auto snapshot = KVCacheManager::capacity_snapshot(dp_rank);
+      for (auto& partition : snapshot->partitions) {
+        const bool fine = partition.token_stride == 4;
+        partition.blocks.virtual_pages = CacheVirtualPageCapacity{
+            .blocks_per_virtual_page = fine ? 4u : 2u,
+            .physical_pages_per_virtual_page = fine ? 3u : 2u,
+            .mapped_blocks = fine ? mapped_blocks : 0,
+            .reserved_virtual_pages = fine ? 0 : reserved_pages,
+            .available_physical_pages = available_pages.at(dp_rank)};
+      }
+      return snapshot;
+    }
+    std::vector<size_t> available_pages = {4, 5};
+    size_t mapped_blocks = 0;
+    size_t reserved_pages = 0;
+  };
+
+  const std::vector<CacheComponent> components = {
+      {CacheComponentRole::KEY, CacheScalarType::BFLOAT16, {0}}};
+  KVCacheManager::Options options;
+  options.num_blocks(16)
+      .block_size(4)
+      .enable_prefix_cache(false)
+      .grouped_partitions(
+          {PagedCachePartition({"shared", 0}, 4, false, components),
+           PagedCachePartition({"shared", 1}, 8, false, components)});
+  PartitionedCache pool(options, /*dp_size=*/2);
+  Sequence first = MakeTestSequence(0, std::vector<int32_t>(8, 1));
+  Sequence second = MakeTestSequence(1, std::vector<int32_t>(8, 2));
+  first.set_dp_rank(0);
+  second.set_dp_rank(0);
+  const std::vector<KVCacheManager::KVCacheReservation> rows = {{&first, 8},
+                                                                {&second, 8}};
+  constexpr auto live = CacheCapacityCheck::AVAILABLE_CAPACITY;
+  // Four fine blocks and two coarse blocks each fill one virtual page.
+  // Each partition alone fits four physical pages, together they need five.
+  EXPECT_EQ(pool.check_cache_capacity(rows, CacheCapacityCheck::TOTAL_CAPACITY),
+            CacheCapacityStatus::CAN_ATTEMPT);
+  EXPECT_EQ(pool.check_cache_capacity(rows, live),
+            CacheCapacityStatus::WAIT_FOR_CAPACITY);
+  pool.available_pages[0] = 5;
+  EXPECT_EQ(pool.check_cache_capacity(rows, live),
+            CacheCapacityStatus::CAN_ATTEMPT);
+  second.set_dp_rank(1);
+  EXPECT_EQ(pool.check_cache_capacity(rows, live),
+            CacheCapacityStatus::CAN_ATTEMPT);
+  pool.available_pages[0] = 4;
+  EXPECT_EQ(pool.check_cache_capacity(rows, live),
+            CacheCapacityStatus::WAIT_FOR_CAPACITY);
+
+  // The fine page is already mapped and the coarse page is prepaid.
+  second.set_dp_rank(0);
+  pool.mapped_blocks = 4;
+  pool.available_pages[0] = 0;
+  EXPECT_EQ(pool.check_cache_capacity(rows, live),
+            CacheCapacityStatus::WAIT_FOR_CAPACITY);
+  pool.reserved_pages = 1;
+  EXPECT_EQ(pool.check_cache_capacity(rows, live),
+            CacheCapacityStatus::CAN_ATTEMPT);
+  EXPECT_FALSE(first.has_any_blocks());
+  EXPECT_FALSE(second.has_any_blocks());
+}
+
+TEST(CompositeBlockManagerTest, SharedPrefixProtectsUnrelatedDecodeCapacity) {
+  TestVmmKVPageAllocator allocator(/*dp_size=*/1, /*max_pages_per_dp=*/6);
+  allocator.set_admission_page_limit(/*dp_rank=*/0, 6);
+  KVCacheManager::Options options;
+  options.num_blocks(24)
+      .block_size(1)
+      .enable_prefix_cache(true)
+      .enable_vmm_kvcache(true)
+      .virtual_block_bytes(kVmmBlockBytes)
+      .model_id(kPrefixCacheModel);
+  KVCacheManager pool(options, /*dp_size=*/1, &allocator);
+  pool.reserve_virtual_memory_padding_blocks();
+  Sequence decode = MakeTestSequence(0, std::vector<int32_t>(23, 2));
+  Sequence first = MakeTestSequence(1, std::vector<int32_t>(11, 1));
+  Sequence second = MakeTestSequence(2, std::vector<int32_t>(12, 1));
+  ASSERT_TRUE(pool.allocate(&decode, 10));
+  ASSERT_TRUE(pool.allocate(&first, 10));
+  first.kv_state().set_kv_cache_tokens_num(10);
+  pool.publish_prefix(&first);
+  pool.allocate_shared(&second);
+  ASSERT_EQ(second.kv_state().shared_blocks_num(BlockType::KV), 10u);
+  const std::vector<KVCacheManager::KVCacheReservation> rows = {{&first, 11},
+                                                                {&second, 12}};
+  // Both tails fit, but the ten unrelated decode blocks need one spare.
+  EXPECT_EQ(
+      pool.check_cache_capacity(rows, CacheCapacityCheck::AVAILABLE_CAPACITY),
+      CacheCapacityStatus::CAN_ATTEMPT);
+  EXPECT_EQ(pool.check_cache_capacity(
+                rows, CacheCapacityCheck::PRESERVE_DECODE_HEADROOM),
+            CacheCapacityStatus::WAIT_FOR_CAPACITY);
+  pool.release_prefill_match(&second);
+  EXPECT_FALSE(second.has_any_blocks());
+  EXPECT_EQ(first.kv_cache_tokens_num(), 10u);
+  pool.deallocate_without_cache(&first);
+  EXPECT_EQ(pool.num_used_blocks().front(), 10u);
+  // Decode can now reclaim all ten aliases within the same page budget.
+  ASSERT_TRUE(pool.allocate(&decode, 23));
+  pool.deallocate_without_cache(&decode);
+}
+
+TEST(CompositeBlockManagerTest,
      CacheCapacityCheckWaitsForRequiredRecurrentState) {
   KVCacheManager::Options options;
   options.num_blocks(16)
@@ -2294,9 +2409,25 @@ TEST(CompositeBlockManagerTest,
   EXPECT_EQ(pool.check_cache_capacity({{&sequence, 64}},
                                       CacheCapacityCheck::AVAILABLE_CAPACITY),
             CacheCapacityStatus::CAN_ATTEMPT);
+  constexpr auto live = CacheCapacityCheck::AVAILABLE_CAPACITY;
+  EXPECT_EQ(pool.check_cache_capacity({{&sequence, 64, 8}}, live),
+            CacheCapacityStatus::CAN_ATTEMPT);
+  EXPECT_EQ(pool.check_cache_capacity({{&sequence, 64, 12}}, live),
+            CacheCapacityStatus::WAIT_FOR_CAPACITY);
   ASSERT_TRUE(pool.allocate(&sequence, /*num_tokens=*/4));
   sequence.kv_state().set_kv_cache_tokens_num(4);
   ASSERT_TRUE(pool.allocate(&sequence, /*num_tokens=*/8));
+  sequence.kv_state().set_kv_cache_tokens_num(8);
+  {
+    const Block pinned = sequence.kv_state().blocks(BlockType::SWA).front();
+    EXPECT_EQ(pool.check_cache_capacity({{&sequence, 64, 12}}, live),
+              CacheCapacityStatus::WAIT_FOR_CAPACITY);
+  }
+  EXPECT_EQ(pool.check_cache_capacity({{&sequence, 64, 12}}, live),
+            CacheCapacityStatus::CAN_ATTEMPT);
+  EXPECT_TRUE(sequence.kv_state().blocks(BlockType::SWA).front().is_valid());
+  ASSERT_TRUE(pool.allocate(&sequence, /*num_tokens=*/12));
+  EXPECT_FALSE(sequence.kv_state().blocks(BlockType::SWA).front().is_valid());
   pool.deallocate_without_cache(&sequence);
 }
 
@@ -2314,18 +2445,18 @@ TEST(CompositeBlockManagerTest,
   EXPECT_EQ(pool.admission_capacity(/*dp_rank=*/0), 0u);
   EXPECT_EQ(pool.admission_capacity(/*dp_rank=*/1), 0u);
   allocator.set_admission_page_limit(/*dp_rank=*/0, 1);
-  EXPECT_EQ(pool.admission_capacity(/*dp_rank=*/0), 4u);
+  EXPECT_EQ(pool.admission_capacity(/*dp_rank=*/0), 3u);
   EXPECT_EQ(pool.admission_capacity(/*dp_rank=*/1), 0u);
 
   // Live growth is capped by the logical arena and remains specific to a DP
   // group. Losing headroom must lower admission before another allocation.
   allocator.set_admission_page_limit(/*dp_rank=*/0, 3);
   allocator.set_admission_page_limit(/*dp_rank=*/1, 1);
-  EXPECT_EQ(pool.admission_capacity(/*dp_rank=*/0), 8u);
-  EXPECT_EQ(pool.admission_capacity(/*dp_rank=*/1), 4u);
+  EXPECT_EQ(pool.admission_capacity(/*dp_rank=*/0), 7u);
+  EXPECT_EQ(pool.admission_capacity(/*dp_rank=*/1), 3u);
   allocator.set_admission_page_limit(/*dp_rank=*/0, 0);
   EXPECT_EQ(pool.admission_capacity(/*dp_rank=*/0), 0u);
-  EXPECT_EQ(pool.admission_capacity(/*dp_rank=*/1), 4u);
+  EXPECT_EQ(pool.admission_capacity(/*dp_rank=*/1), 3u);
   // Route to a rank with real headroom even though both virtual arenas have
   // the same logical size and neither owns blocks yet.
   EXPECT_EQ(pool.select_dp_rank(), 1);
@@ -2353,7 +2484,7 @@ TEST(CompositeBlockManagerTest, ConcurrentAdapterPreservesVirtualAdmission) {
 
   EXPECT_EQ(manager.admission_capacity(), 0u);
   allocator.set_admission_page_limit(/*dp_rank=*/0, 1);
-  EXPECT_EQ(manager.admission_capacity(), 4u);
+  EXPECT_EQ(manager.admission_capacity(), 3u);
   allocator.set_admission_page_limit(/*dp_rank=*/0, 0);
   EXPECT_EQ(manager.admission_capacity(), 0u);
 }
@@ -2495,7 +2626,7 @@ TEST(CompositeBlockManagerTest,
   EXPECT_TRUE(allocator.released_pages.empty());
   transfer_lease.reset();
   EXPECT_EQ(manager->num_used_blocks(), 0u);
-  EXPECT_EQ(manager->num_free_blocks(), 4u);
+  EXPECT_EQ(manager->num_free_blocks(), 3u);
   EXPECT_EQ(manager->allocate(/*num_blocks=*/1).size(), 1u);
 }
 
@@ -2514,7 +2645,7 @@ TEST(CompositeBlockManagerTest, SequenceResetReleasesCachedVirtualBlocks) {
 
   EXPECT_FALSE(sequence.kv_state().has_any_blocks());
   EXPECT_EQ(manager->num_used_blocks(), 0u);
-  EXPECT_EQ(manager->num_free_blocks(), 4u);
+  EXPECT_EQ(manager->num_free_blocks(), 3u);
   EXPECT_EQ(manager->num_blocks_in_prefix_cache(), 4u);
   EXPECT_TRUE(allocator.released_pages.empty());
   std::vector<Block> pressure = manager->allocate(/*num_blocks=*/4);
@@ -5064,7 +5195,9 @@ TEST(CompositeBlockManagerTest, VirtualSnapshotSeparatesLogicalAndLiveBounds) {
   ASSERT_TRUE(before.has_value());
   EXPECT_EQ(before->partitions[0].blocks.configured_blocks, 7u);
   EXPECT_EQ(before->partitions[0].blocks.admission_blocks, 0u);
-  EXPECT_TRUE(before->partitions[0].blocks.uses_virtual_memory);
+  ASSERT_TRUE(before->partitions[0].blocks.virtual_pages);
+  EXPECT_EQ(before->partitions[0].blocks.virtual_pages->pending_padding_blocks,
+            1u);
   Sequence candidate = MakeTestSequence(0, std::vector<int32_t>(8, 1));
   candidate.set_dp_rank(0);
   EXPECT_EQ(cache.check_cache_capacity({{&candidate, 8}},
@@ -5077,7 +5210,10 @@ TEST(CompositeBlockManagerTest, VirtualSnapshotSeparatesLogicalAndLiveBounds) {
   const auto backed = cache.capacity_snapshot(/*dp_rank=*/0);
   ASSERT_TRUE(backed.has_value());
   EXPECT_EQ(backed->partitions[0].blocks.configured_blocks, 7u);
-  EXPECT_EQ(backed->partitions[0].blocks.admission_blocks, 4u);
+  EXPECT_EQ(backed->partitions[0].blocks.admission_blocks, 3u);
+  EXPECT_EQ(cache.check_cache_capacity({{&candidate, 16}},
+                                       CacheCapacityCheck::AVAILABLE_CAPACITY),
+            CacheCapacityStatus::WAIT_FOR_CAPACITY);
   EXPECT_EQ(cache.check_cache_capacity({{&candidate, 8}},
                                        CacheCapacityCheck::AVAILABLE_CAPACITY),
             CacheCapacityStatus::CAN_ATTEMPT);
@@ -5094,6 +5230,10 @@ TEST(CompositeBlockManagerTest, VirtualSnapshotSeparatesLogicalAndLiveBounds) {
   ASSERT_TRUE(pool.allocate(&producer, /*num_tokens=*/8));
   const auto active = cache.capacity_snapshot(/*dp_rank=*/0);
   ASSERT_TRUE(active.has_value());
+  ASSERT_TRUE(active->partitions[0].blocks.virtual_pages);
+  EXPECT_EQ(active->partitions[0].blocks.virtual_pages->mapped_blocks, 3u);
+  EXPECT_EQ(active->partitions[0].blocks.virtual_pages->pending_padding_blocks,
+            0u);
   EXPECT_EQ(active->partitions[0].blocks.used_blocks, 2u);
   EXPECT_EQ(active->partitions[0].blocks.free_blocks, 1u);
   EXPECT_EQ(active->partitions[0].blocks.admission_blocks, 3u);
@@ -5107,6 +5247,9 @@ TEST(CompositeBlockManagerTest, VirtualSnapshotSeparatesLogicalAndLiveBounds) {
   EXPECT_EQ(cached->partitions[0].blocks.free_blocks, 1u);
   EXPECT_EQ(cached->partitions[0].blocks.prefix_cached_blocks, 2u);
   EXPECT_EQ(cached->partitions[0].blocks.admission_blocks, 3u);
+  EXPECT_EQ(cache.check_cache_capacity({{&candidate, 12}},
+                                       CacheCapacityCheck::AVAILABLE_CAPACITY),
+            CacheCapacityStatus::CAN_ATTEMPT);
   EXPECT_EQ(allocator.allocation_requests.size(), mapping_calls);
   EXPECT_EQ(pool.num_blocks_in_prefix_cache()[0], 2u);
 }

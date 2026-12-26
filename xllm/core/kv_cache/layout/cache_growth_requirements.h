@@ -31,6 +31,8 @@ namespace xllm {
 struct CacheBlockGrowthRequirements {
   size_t additional_blocks = 0;
   size_t optional_blocks = 0;
+  // Expired handles the window allocator can reuse in this chunk.
+  size_t recyclable_blocks = 0;
 };
 
 struct CachePartitionGrowthRequirements {

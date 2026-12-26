@@ -46,6 +46,7 @@ limitations under the License.
 #include "core/scheduler/request_output_dispatcher.h"
 #include "distributed_runtime/engine.h"
 #include "framework/model/model_args.h"
+#include "tests/core/framework/block/grouped_cache_test_utils.h"
 #include "tests/core/kv_cache/prefix_copy_recorder.h"
 #include "util/utils.h"
 
@@ -135,8 +136,9 @@ class FakeEngine : public Engine {
 
 class StaleCapacityKVCacheManager final : public KVCacheManager {
  public:
-  explicit StaleCapacityKVCacheManager(size_t advisory_capacity)
-      : KVCacheManager(make_options(), /*dp_size=*/1),
+  explicit StaleCapacityKVCacheManager(size_t advisory_capacity,
+                                       const Options& options = make_options())
+      : KVCacheManager(options, /*dp_size=*/1),
         advisory_capacity_(advisory_capacity) {}
 
   size_t admission_capacity(int32_t /*dp_rank*/) const override {
@@ -1487,9 +1489,20 @@ TEST(SchedulerPolicyTest, KvlessCompositeReprobesAfterPartialAllocation) {
 }
 
 TEST(SchedulerPolicyTest, AdmitsTwoHostRestoresWithFourDevicePages) {
+  constexpr size_t kChunkTokens = 4;
   class ObservedPool final : public KVCacheManager {
    public:
     using KVCacheManager::KVCacheManager;
+    CacheCapacityStatus check_cache_capacity(
+        const std::vector<KVCacheReservation>& reservations,
+        CacheCapacityCheck check) const override {
+      if (check != CacheCapacityCheck::TOTAL_CAPACITY &&
+          reservations.size() == 2) {
+        EXPECT_FALSE(reservations.front().chunk_end_tokens.has_value());
+        second_chunk_end = reservations.back().chunk_end_tokens;
+      }
+      return KVCacheManager::check_cache_capacity(reservations, check);
+    }
     HostCacheRestorePoint select_host_cache_restore(
         Sequence* seq,
         size_t budget,
@@ -1500,12 +1513,15 @@ TEST(SchedulerPolicyTest, AdmitsTwoHostRestoresWithFourDevicePages) {
       return KVCacheManager::select_host_cache_restore(seq, budget, sources);
     }
     std::vector<size_t> admission_budgets;
+    mutable std::optional<size_t> second_chunk_end;
   };
-  for (const bool limit_copies : {false, true}) {
+  for (const auto& [limit_copies, device_pages] :
+       {std::pair{false, 4u}, std::pair{true, 4u}, std::pair{true, 3u}}) {
     SCOPED_TRACE(limit_copies);
+    SCOPED_TRACE(device_pages);
     auto copies = std::make_shared<test::PrefixCopyRecorder>();
     KVCacheManager::Options cache;
-    cache.num_blocks(5)
+    cache.num_blocks(device_pages + 1)
         .host_num_blocks(12)
         .block_size(128)
         .max_seqs_per_batch(2)
@@ -1529,10 +1545,10 @@ TEST(SchedulerPolicyTest, AdmitsTwoHostRestoresWithFourDevicePages) {
     ASSERT_EQ(copies->writes().size(), 2u);
 
     SchedulerOptions options =
-        create_scheduler_options(4,
+        create_scheduler_options(kChunkTokens,
                                  2,
                                  0,
-                                 4,
+                                 kChunkTokens,
                                  2,
                                  limit_copies ? "multi_slo_and_prio" : "fcfs",
                                  /*enable_profile_kv_blocks=*/false);
@@ -1559,7 +1575,29 @@ TEST(SchedulerPolicyTest, AdmitsTwoHostRestoresWithFourDevicePages) {
       ASSERT_TRUE(scheduler.add_request(requests[i]));
     }
     auto batch = scheduler.prepare_batch_test();
+    if (device_pages == 3) {
+      // The first row takes both restored pages and the only suffix block.
+      // The deferred row must rematch without this batch's copy discount.
+      ASSERT_EQ(batch[0].size(), 1u);
+      ASSERT_TRUE(pool->second_chunk_end.has_value());
+      auto* deferred = requests[1]->sequences().front().get();
+      if (deferred == batch[0][0]) {
+        deferred = requests[2]->sequences().front().get();
+      }
+      EXPECT_FALSE(deferred->host_kv_state().prefix_cache_matched());
+      EXPECT_EQ(deferred->kv_cache_tokens_num(), 0u);
+      pool->scheduler_tasks()->run_ready();
+      pool->allocate_shared(deferred);
+      EXPECT_EQ(deferred->host_cache_copy_units(), 2u);
+      pool->deallocate_without_cache(deferred);
+      continue;
+    }
     ASSERT_EQ(batch[0].size(), 2u);
+    // Both suffixes fit. The second reservation must include the restored
+    // prefix, clipped at the actual prompt end.
+    EXPECT_EQ(pool->second_chunk_end,
+              std::min(batch[0][1]->kv_cache_tokens_num() + kChunkTokens,
+                       batch[0][1]->num_tokens()));
     EXPECT_TRUE(batch[1].empty());
     EXPECT_EQ(scheduler.get_waiting_requests_num(), 0u);
     EXPECT_EQ(copies->loads().size(), 2u);
@@ -3294,6 +3332,64 @@ TEST(SchedulerPolicyTest, SharedSlabPreservesByteUnitsAboveFourGiB) {
     // Only mappings are allocated; no multi-GiB backing tensor is needed.
     EXPECT_EQ(pool.sequence_resource_units(4), 4 * kGiB + kGiB / 2);
     EXPECT_EQ(pool.admission_capacity(0), num_allocatable_slabs * 2 * kGiB);
+  }
+}
+
+TEST(SchedulerPolicyTest,
+     ChunkAdmissionBudgetsWindowsAndFullHistorySeparately) {
+  ScopedConfigValue<bool> prefix_cache_guard(
+      KVCacheConfig::get_instance().enable_prefix_cache(), false);
+  KVCacheManager::Options cache;
+  cache.num_blocks(32)
+      .block_size(4)
+      .swa_num_blocks(3)
+      .swa_blocks_per_seq(2)
+      .max_tokens_per_batch(12)
+      .max_seqs_per_batch(3)
+      .enable_prefix_cache(false)
+      .grouped_partitions(test::grouped_cache_partitions(
+          /*block_size=*/4, /*window_size=*/8, /*histories=*/{{4, true}}));
+
+  // Each 32-token prompt reserves two history blocks, and its first chunk
+  // needs one of the two usable window blocks. An idle scheduler can still
+  // probe a chunk when the history estimate is stale.
+  for (const bool unified : {false, true}) {
+    SCOPED_TRACE(unified);
+    for (const size_t history_capacity : {0u, 3u, 7u}) {
+      SCOPED_TRACE(history_capacity);
+      auto manager = std::make_unique<StaleCapacityKVCacheManager>(
+          history_capacity, cache);
+      const auto* pool = manager.get();
+      FakeEngine engine(std::move(manager));
+      SchedulerOptions options = create_scheduler_options(
+          /*max_tokens_per_batch=*/12,
+          /*max_seqs_per_batch=*/3,
+          /*num_speculative_tokens=*/0,
+          /*max_tokens_per_chunk_for_prefill=*/4,
+          /*dp_size=*/1,
+          unified ? "multi_slo_and_prio" : "fcfs");
+      options.enable_mix_batch(unified)
+          .enable_chunked_prefill(true)
+          .enable_schedule_overlap(false)
+          .disable_log_stats(true);
+      TestableContinuousScheduler scheduler(&engine, options);
+      auto requests = generate_request(
+          {32, 32, 32}, {2, 2, 2}, std::nullopt, std::nullopt, 64);
+      for (auto& request : requests) {
+        ASSERT_TRUE(scheduler.add_request(request));
+      }
+
+      const BatchGroup batches = scheduler.prepare_batch_test();
+
+      const size_t admitted = history_capacity == 7 ? 2 : 1;
+      ASSERT_EQ(batches.size(), 1u);
+      EXPECT_EQ(batches.front().size(), admitted);
+      // Capacity must block the next candidate before an allocation attempt.
+      EXPECT_EQ(pool->allocate_targets(), std::vector<size_t>(admitted, 4));
+      for (const auto& request : requests) {
+        engine.kv_cache_manager()->deallocate(request.get());
+      }
+    }
   }
 }
 
