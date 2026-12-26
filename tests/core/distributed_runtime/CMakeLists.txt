@@ -155,6 +155,25 @@ cc_test(
 )
 
 if(USE_NPU)
+  cc_test(
+    NAME
+      vmm_cache_execution_test
+    SRCS
+      vmm_cache_execution_test.cpp
+    DEPS
+      :distributed_runtime
+      :kv_cache_manager
+      :kv_cache
+      :linear_state_restore
+      :vmm_kv_cache_storage
+      GTest::gtest_main
+  )
+  set_tests_properties(
+    VmmCacheExecutionTest.Glm53SharesIndexAndMapsMtpTogether
+    VmmCacheExecutionTest.Qwen38KeepsRecurrentStateResident
+    PROPERTIES TIMEOUT 90 RUN_SERIAL TRUE
+  )
+
   # Bootstrap validation runs before device initialization or server startup.
   cc_test(
     NAME
