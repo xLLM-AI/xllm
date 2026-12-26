@@ -145,10 +145,10 @@ runtime::Options MTPWorkerImpl::draft_options(const runtime::Options& options) {
   if (KVCacheConfig::get_instance().enable_vmm_kvcache()) {
     draft_options.model_id(options.model_id() + "::mtp_draft");
   }
-  draft_options.backend("llm")
-      .enable_schedule_overlap(false)
-      .is_draft_engine(true)
-      .enable_graph_aux_hidden_states(true);
+  draft_options.backend(/*backend=*/"llm")
+      .enable_schedule_overlap(/*value=*/false)
+      .is_draft_engine(
+          /*value=*/true);
   return draft_options;
 }
 
@@ -212,6 +212,11 @@ bool MTPWorkerImpl::init_model(const std::string& model_weights_path,
 
   if (draft_impl_->get_status() == WorkerImpl::Status::LOADED) {
     const auto& target_args = context_.get_model_args();
+    draft_vocab_ = DraftVocabMapping(
+        draft_impl_->get_causal_lm()->d2t(),
+        draft_impl_->context_.get_model_args().draft_vocab_size(),
+        target_args.vocab_size(),
+        device_);
     if (draft_impl_->options().enable_graph() && Platform::is_npu() &&
         device_.unwrap().is_privateuseone() &&
         options_.npu_kernel_backend() == "TORCH" &&
@@ -398,8 +403,11 @@ std::optional<ForwardOutput> MTPWorkerImpl::step_prefill(
   CHECK_LE(static_cast<size_t>(num_tokens), token_ids.size())
       << "MTP prefill query lengths exceed the input token count";
 
-  const bool has_sampled_requests = input.sampling_params.num_sample_seqs() > 0;
+  const auto num_samples = input.sampling_params.num_sample_seqs();
+  const bool has_sampled_requests = num_samples > 0;
   if (has_sampled_requests) {
+    CHECK_EQ(embedding.embedding_ids.size(), static_cast<size_t>(num_samples));
+    CHECK_EQ(embedding.request_ids.size(), embedding.embedding_ids.size());
     CHECK_EQ(
         static_cast<size_t>(std::ranges::count(extra_token_ids, /*value=*/-1)),
         embedding.embedding_ids.size())
@@ -414,7 +422,18 @@ std::optional<ForwardOutput> MTPWorkerImpl::step_prefill(
 
   ForwardInputs forward_inputs;
   forward_inputs.draft_forward_inputs.resize(/*count=*/1);
-  auto output = run_target_prefill(input, forward_inputs.target_forward_input);
+  ForwardOutput output;
+  {
+    AUTO_COUNTER(speculative_execution_latency_seconds_target);
+    output =
+        step_target_async(
+            input, forward_inputs.target_forward_input, prepare_stream_.get())
+            .value();
+    if (has_sampled_requests) {
+      CHECK(output.sample_output.next_tokens.sizes().equals({num_samples}))
+          << "prefill requires one target token per sampled row";
+    }
+  }
 
   const auto& embeddings = output.sample_output.embeddings;
   if (embeddings.defined()) {
@@ -829,12 +848,16 @@ std::optional<ForwardOutput> MTPWorkerImpl::run_validate(
           target_decode_input.token_ids;
 #endif
     } else {
-      this->prepare_verify_token_ids(target_decode_input, draft_token_ids);
+      this->set_target_tokens(target_decode_input, draft_token_ids);
     }
   }
-  auto target_output = this->run_target_forward(
-      target_decode_input, forward_inputs.target_forward_input);
-  const auto& target_hidden_states = target_output.sample_output.embeddings;
+  auto target_output = step_target_async(target_decode_input,
+                                         forward_inputs.target_forward_input,
+                                         /*prepare_stream=*/nullptr)
+                           .value();
+  const auto target_hidden_states =
+      target_output.sample_output.embeddings.unflatten(/*dim=*/0,
+                                                       {-1, num_val_tokens});
   CHECK_EQ(target_hidden_states.size(/*dim=*/-1),
            embedding_placeholder_.numel())
       << "Target hidden-state width does not match draft extend input";

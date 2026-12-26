@@ -28,6 +28,7 @@ limitations under the License.
 #include "core/framework/config/execution_config.h"
 #include "core/framework/config/kernel_config.h"
 #include "core/framework/config/model_config.h"
+#include "core/framework/config/speculative_config.h"
 #include "core/framework/model/model_args.h"
 #include "core/framework/model/model_output.h"
 #include "core/framework/model/model_type.h"
@@ -162,18 +163,20 @@ PyCausalLM::PyCausalLM(const ModelContext& context,
   py::gil_scoped_acquire gil;
   const bool is_v41 = is_deepseek_v41_family(model_type);
   const bool is_deepseek_v4 = model_type == "deepseek_v4" || is_v41;
-  const bool needs_decode_tp_group =
-      is_v41 && tp_size == 4 && Platform::is_npu() &&
-      ExecutionConfig::get_instance().enable_graph();
+  const bool needs_tp_group =
+      tp_size > 1 && (!is_deepseek_v4 ||
+                      (is_v41 && tp_size == 4 && Platform::is_npu() &&
+                       ExecutionConfig::get_instance().enable_graph()) ||
+                      (context.num_speculative_tokens() > 0 &&
+                       SpeculativeConfig::is_block_diffusion_algorithm(
+                           context.speculative_algorithm())));
   const bool needs_engram_tp =
       tp_size > 1 && model_type == "deepseek_v41" &&
       model_device.is_privateuseone() &&
       !model_args.engram_layer_ids().empty() &&
       ModelConfig::get_instance().enable_engram_host_offload();
-  const bool needs_python_process_group =
-      !is_deepseek_v4 || needs_decode_tp_group || dp_size > 1 || cp_size > 1 ||
-      needs_engram_tp;
-  if (needs_python_process_group) {
+  if (!is_deepseek_v4 || needs_tp_group || dp_size > 1 || cp_size > 1 ||
+      needs_engram_tp) {
     const py::object init_group =
         py::module_::import(/*name=*/"xllm.python.distributed")
             .attr(/*key=*/"init_process_group");
@@ -197,7 +200,7 @@ PyCausalLM::PyCausalLM(const ModelContext& context,
                  global_world_size,
                  stride);
     };
-    if ((!is_deepseek_v4 && tp_size > 1) || needs_decode_tp_group) {
+    if (needs_tp_group) {
       init_process_group(/*group_name=*/"tp", tp_rank, tp_size);
     }
     if (needs_engram_tp) {
@@ -362,6 +365,7 @@ void PyCausalLM::load_model(std::unique_ptr<ModelLoader> loader) {
   }
 
   py_model_.attr(/*key=*/"load_weights")(py_state_dicts);
+  py_model_.attr(/*key=*/"d2t") = optional_tensor(d2t());
 }
 
 ModelOutput PyCausalLM::forward(const torch::Tensor& tokens,
@@ -408,26 +412,6 @@ torch::Tensor PyCausalLM::logits(const torch::Tensor& hidden_states,
   }
   out_hidden = hidden_states;
   return logits(hidden_states, seleted_idxes);
-}
-
-std::pair<torch::Tensor, torch::Tensor> PyCausalLM::dflash2_candidates(
-    const torch::Tensor& hidden_states,
-    const torch::Tensor& unary_logits,
-    const torch::Tensor& anchor_token_ids) {
-  torch::NoGradGuard no_grad;
-  py::gil_scoped_acquire gil;
-  return py_model_
-      .attr(/*key=*/"dflash2_candidates")(
-          hidden_states, unary_logits, anchor_token_ids)
-      .cast<std::pair<torch::Tensor, torch::Tensor>>();
-}
-
-torch::Tensor PyCausalLM::dspark_markov_bias(
-    const torch::Tensor& previous_token_ids) {
-  torch::NoGradGuard no_grad;
-  py::gil_scoped_acquire gil;
-  return py_model_.attr("dspark_markov_bias")(previous_token_ids)
-      .cast<torch::Tensor>();
 }
 
 bool PyCausalLM::supports_eplb() const {

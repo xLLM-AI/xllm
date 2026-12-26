@@ -258,7 +258,7 @@ ModelArgsAdapter build_draft_model_args_adapter(std::string_view algorithm,
       CHECK_GT(args.dflash2_conv_kernel_size(), 0);
       CHECK_GT(args.dflash2_selector_rank(), 0);
       CHECK_GT(args.dflash2_selector_top_k(), 0);
-      CHECK_LE(args.dflash2_selector_top_k(), args.vocab_size());
+      CHECK_LE(args.dflash2_selector_top_k(), args.draft_vocab_size());
       args.model_type(/*value=*/"DFlash2DraftModel");
     } else if (is_block_diffusion) {
       args.model_type(/*value=*/"DFlashDraftModel");

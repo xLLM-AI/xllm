@@ -15,7 +15,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 import torch
 import torch.nn as nn
@@ -33,6 +33,14 @@ if TYPE_CHECKING:
 ModelExecutionOutput = (
     torch.Tensor | tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]
 )
+
+
+class ForwardOutput(NamedTuple):
+    next_tokens: torch.Tensor | None = None
+    logprobs: torch.Tensor | None = None
+    top_logprobs: torch.Tensor | None = None
+    top_tokens: torch.Tensor | None = None
+    prefill_hidden: torch.Tensor | None = None
 
 
 CAPTURE_WARMUP_STEPS = 2

@@ -17,19 +17,17 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from functools import cached_property, partialmethod
 from typing import Any, Sequence
 
 import torch
 import torch.nn.functional as F
 from torch import nn
 
-from xllm.python import kernels
 from xllm.python.attention.backend import LayerCacheInput, normalize_layer_caches
 from xllm.python.layers.layernorm import RMSNorm
 from xllm.python.layers.linear import ColumnParallelLinear
+from xllm.python.layers.markov_head import MarkovHead
 from xllm.python.model_executor.forward_context import LayerSynchronizer
-from xllm.python.model_executor.runners.dspark_markov import DSparkMarkovSampler
 from xllm.python.model_loader import StateDictLike, W8A8WeightLoader
 from xllm.python.models.base import PyModelBase
 from xllm.python.models.deepseek_v41 import (
@@ -39,7 +37,6 @@ from xllm.python.models.deepseek_v41 import (
     DeepseekV41Model,
     _detect_v41_quant_mode,
 )
-from xllm.python.models.dspark import DSparkForCausalLMBase
 
 
 @dataclass
@@ -107,8 +104,6 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
         cache_slots: torch.Tensor,
         kv_caches: Sequence[LayerCacheInput],
         layer_synchronizer: LayerSynchronizer | None,
-        *,
-        graph_mode: bool = False,
     ) -> torch.Tensor | None:
         from xllm_kernel.ops.attention import dsv41
 
@@ -122,7 +117,7 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
             # RMSNorm and cache scatter consume contiguous rows for one layer.
             all_kv = all_kv.transpose(0, 1).contiguous()
         rotation = None
-        if graph_mode and self._context_rope_offsets is not None and 0 < positions.numel() <= 4096:
+        if self._context_rope_offsets is not None and 0 < positions.numel() <= 4096:
             rotation = (*rotary_coefficients(positions, self.rotary.cos_sin_cache), self._context_rope_offsets)
         for layer_id, (layer, cache) in enumerate(zip(self.layers, normalize_layer_caches(kv_caches), strict=True)):
             if cache.swa is None:
@@ -132,13 +127,6 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
             kv = attention.kv_a_layernorm(kv)
             if rotation is not None:
                 dsv41.v41_swa_rope_cache_(kv, *rotation, cache_slots.view(-1), cache.swa.view(-1, kv.size(-1)))
-            elif graph_mode:
-                kv = apply_interleaved_rope(kv, positions, self.rotary.cos_sin_cache)
-                # The A3 scatter skips negative slots, including all warmup
-                # rows and the unused tail of a replay bucket.
-                kernels.scatter_nd_update(
-                    cache.swa.view(-1, kv.shape[-1]), cache_slots.view(-1, 1), kv.to(cache.swa.dtype)
-                )
             else:
                 kv = apply_interleaved_rope(kv, positions, self.rotary.cos_sin_cache)
                 scatter_by_slot(cache.swa, cache_slots, kv)
@@ -146,34 +134,21 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
                 return None
         return projected
 
-    # Decode uses fixed-width slots, including -1 padding, even on an eager step.
-    write_decode_context_kv = partialmethod(write_context_kv, graph_mode=True)
 
-
-class DeepseekV41DSparkForCausalLM(DeepseekV41ForCausalLM, DSparkForCausalLMBase):
+class DeepseekV41DSparkForCausalLM(DeepseekV41ForCausalLM):
     def __init__(self, config: dict[str, Any], parallel_config: dict[str, Any], device: torch.device) -> None:
         cfg = DeepseekV41DSparkConfig.from_dict(config, parallel_config)
         if _detect_v41_quant_mode(cfg.model_path) != V41_QUANT_ASCEND:
             raise ValueError("DeepSeek-V4.1 DSpark requires an Ascend ModelSlim checkpoint")
         dtype = cfg.dtype
-        DSparkForCausalLMBase.__init__(
-            self,
-            vocab_size=cfg.vocab_size,
-            draft_vocab_size=cfg.vocab_size,
-            markov_rank=cfg.markov_rank,
-            dtype=dtype,
-            device=device,
-        )
+        PyModelBase.__init__(self)
+        self.markov_head = MarkovHead(cfg, device)
         self.cfg = cfg
         self.quant_mode = V41_QUANT_ASCEND
         self.model = DeepseekV41DSparkModel(cfg, device, config)
         self.lm_head = ColumnParallelLinear(
             cfg.hidden_size, cfg.vocab_size // cfg.tp_size, cfg.tp_size, gather_output=True, dtype=dtype, device=device
         )
-
-    @cached_property
-    def markov_sampler(self) -> DSparkMarkovSampler | None:
-        return DSparkMarkovSampler.for_device(self.markov_head, self.markov_head.markov_w1.weight.device)
 
     def rotate_context_projection(self, target: PyModelBase) -> None:
         """The embedded mtp.0.main_proj already consumes the checkpoint's target residuals."""

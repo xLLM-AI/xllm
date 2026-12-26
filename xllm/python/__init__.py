@@ -189,6 +189,7 @@ def initialize_runtime() -> None:
                 "vision_rotary_mul",
                 "reshape_paged_cache",
                 "update_decode_graph_metadata",
+                "top_k_top_p",
                 *(
                     (
                         "shared_full_indices_out",
@@ -197,6 +198,7 @@ def initialize_runtime() -> None:
                         "split_qkv_rmsnorm_mrope",
                         "fused_gdn_gating",
                         "causal_conv1d_decode",
+                        "greedy_prefix_verify",
                     )
                     if find_spec("tilelang") is not None
                     else ()

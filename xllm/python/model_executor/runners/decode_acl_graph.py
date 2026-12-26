@@ -155,7 +155,7 @@ class DecodeAclGraphRunner(AclGraphRunner):
         self._group_infos = getattr(attention_backend, "group_infos", ())
         self._private_swa_window = getattr(attention_backend, "private_swa_window", False)
         self._fixed_dp_graph_layout = self._private_swa_window or fixed_dp_graph_layout
-        self._graph_context_kv_writer: Callable[..., torch.Tensor] | None = None
+        self._captures_kv_writes = False
         self._max_capture_tokens: int | None = getattr(model, "graph_capture_token_limit", None)
         self._enable_decode_no_padding = enable_graph_mode_decode_no_padding
         # New exact shapes can arrive while native input preparation copies
@@ -215,19 +215,13 @@ class DecodeAclGraphRunner(AclGraphRunner):
             ),
             None,
         )
-        self._graph_context_kv_writer = getattr(self.model, "write_decode_context_kv", None)
-        if (
-            self._graph_context_kv_writer is None
-            and getattr(self.model, "context_projection_weight", None) is not None
-            and all(cache.key is not None and cache.value is not None and cache.swa is None for cache in layer_caches)
-        ):
-            self._graph_context_kv_writer = self.model.write_context_kv
+        self._captures_kv_writes = getattr(self.model, "context_projection_weight", None) is not None and (
+            all(cache.swa is not None for cache in layer_caches)
+            or all(cache.key is not None and cache.value is not None and cache.swa is None for cache in layer_caches)
+        )
 
     @torch.inference_mode()
     def _capture_kv_write_variants(self, metadata: AttentionMetadata) -> None:
-        write_context_kv = self._graph_context_kv_writer
-        if write_context_kv is None:
-            return
         max_rows = (metadata.q_cu_seq_lens.numel() - 1) * (self.num_speculative_tokens + 1)
         missing_rows = [
             1 << power for power in reversed(range((max_rows - 1).bit_length() + 1)) if (1 << power) not in self._graphs
@@ -235,6 +229,7 @@ class DecodeAclGraphRunner(AclGraphRunner):
         if not missing_rows:
             return
         weight = cast("torch.Tensor", self.model.context_projection_weight)
+        write_context_kv = cast("Callable[..., torch.Tensor]", self.model.write_context_kv)
 
         def write(entry: AclGraphEntry) -> torch.Tensor:
             return write_context_kv(*entry.static_tensor_inputs, self.layer_caches, None)
@@ -255,6 +250,32 @@ class DecodeAclGraphRunner(AclGraphRunner):
                 self._graphs[rows] = entry
                 logger.info("Python context KV ACL graph captured: model=%s rows=%d", type(self.model).__name__, rows)
         caller_stream.wait_stream(stream)
+
+    def replay_proposal(
+        self,
+        logits: torch.Tensor,
+        anchors: torch.Tensor,
+        propose: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
+    ) -> torch.Tensor:
+        batch_size, steps, vocab = logits.shape
+        bucket = 1 << (batch_size - 1).bit_length()
+        key = ("proposal", bucket, steps, vocab)
+        entry = self._graphs.get(key)
+        if entry is None:
+            with device_capture_lock(self.device):
+                caller = torch.npu.current_stream(self.device)
+                self._stream.wait_stream(caller)
+                entry = AclGraphEntry()
+                with torch.npu.stream(self._stream):
+                    entry.static_tensor_inputs = (logits.new_zeros((bucket, steps, vocab)), anchors.new_zeros(bucket))
+                    self._capture(entry, lambda batch: propose(*batch.static_tensor_inputs), private_pool=True)
+                caller.wait_stream(self._stream)
+                self._graphs[key] = entry
+        static_logits, static_anchors = entry.static_tensor_inputs
+        static_logits[:batch_size].copy_(logits)
+        static_anchors[:batch_size].copy_(anchors)
+        entry.graph.replay()
+        return cast("torch.Tensor", entry.static_output)[:batch_size]
 
     @torch.inference_mode()
     def replay_context_kv(
@@ -324,7 +345,7 @@ class DecodeAclGraphRunner(AclGraphRunner):
         token_only = input_embedding is None and mtp_topk_indices is None
         if self._fixed_dp_graph_layout and not token_only:
             raise ValueError("Fixed DP graphs require token-only decode inputs")
-        if is_graph_warmup:
+        if is_graph_warmup and self._captures_kv_writes:
             self._capture_kv_write_variants(metadata)
         backend = self.attention_backend
         if not batch_size or not getattr(backend, "moe_graph_capturable", True):

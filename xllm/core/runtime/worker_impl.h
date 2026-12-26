@@ -117,6 +117,7 @@ class WorkerImpl {
                          const KVCacheCreateOptions& layout,
                          std::shared_ptr<KVTransfer> transfer = nullptr);
   CausalLM* get_causal_lm() const { return model_.get(); }
+  Executor& model_executor();
   std::vector<KVCache>& kv_caches() { return kv_caches_; }
 
   virtual bool allocate_kv_cache_with_transfer(
@@ -295,7 +296,7 @@ class WorkerImpl {
                                      const ModelOutput& model_output,
                                      const torch::Tensor& logits_indices,
                                      const torch::Tensor& lm_head_hidden,
-                                     const BatchInputMeta& meta) const;
+                                     const ModelParams& params) const;
 
   void initialize_eplb(const ModelContext& context);
 
@@ -357,8 +358,8 @@ class WorkerImpl {
       const KVCacheCreateOptions& kv_cache_create_options);
 
   virtual bool can_prepare_without_compute_stream_wait() const;
-  bool can_prepare_npu_graph_decode_input(const BatchInputMeta& meta) const;
-  bool can_skip_npu_graph_decode_sync(const BatchInputMeta& meta) const;
+  bool can_prepare_npu_graph_decode_input(const ModelParams& params) const;
+  bool can_skip_npu_graph_decode_sync(const ModelParams& params) const;
 
   void allocate_kv_cache_storage(const KVCacheAllocation& allocation,
                                  bool use_huge_page_allocator = false,

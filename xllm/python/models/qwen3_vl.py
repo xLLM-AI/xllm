@@ -52,6 +52,7 @@ from xllm.python.model_loader import (
     StateDictLike,
     load_causal_lm_weights,
 )
+from xllm.python.models.aux_hidden_capture import AuxHiddenCapture
 from xllm.python.models.base import (
     MultimodalEmbeddings,
     PyModelBase,
@@ -643,6 +644,7 @@ class Qwen3VLModel(nn.Module):
         super().__init__()
         dtype = cfg.dtype
         self.cfg = cfg
+        self.aux_hidden_capture = AuxHiddenCapture(cfg.layers_to_capture)
         tp = cfg.tp_size
         assert cfg.hidden_size % tp == 0
         self.embed_tokens = HiddenParallelEmbedding(
@@ -690,7 +692,7 @@ class Qwen3VLModel(nn.Module):
         input_embedding: torch.Tensor | None = None,
         *,
         deepstack_input_embeds: tuple[torch.Tensor, ...] = (),
-    ) -> torch.Tensor:
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         hidden = self.embed_tokens(input_ids) if input_embedding is None else input_embedding
 
         positions = positions.to(torch.int64).contiguous()
@@ -707,6 +709,7 @@ class Qwen3VLModel(nn.Module):
         else:
             cos, sin = self.rotary(positions)
 
+        aux = self.aux_hidden_capture.create_buffer(hidden)
         residual: torch.Tensor | None = None
         for i, layer in enumerate(self.layers):
             hidden, residual = layer(hidden, residual, positions, cos_sin_cache, cos, sin, mrope_sec)
@@ -714,9 +717,10 @@ class Qwen3VLModel(nn.Module):
             # N layers.
             if i < len(deepstack_input_embeds):
                 hidden = hidden + deepstack_input_embeds[i]
+            self.aux_hidden_capture.capture_layer(i, hidden, residual, aux)
 
         hidden, _ = self.norm(hidden, residual)
-        return hidden
+        return self.aux_hidden_capture.finalize(hidden, aux)
 
 
 # ---------------------------------------------------------------------------

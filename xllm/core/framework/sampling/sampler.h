@@ -21,6 +21,9 @@ limitations under the License.
 
 namespace xllm {
 
+inline constexpr int64_t kNoTokenId = 2152;
+inline constexpr int64_t kYesTokenId = 9693;
+
 SampleOutput sample(torch::Tensor& logits, const SamplingParameters& params);
 
 torch::Tensor gumbel_sample(const SamplingParameters& params,

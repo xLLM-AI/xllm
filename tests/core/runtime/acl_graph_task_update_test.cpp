@@ -599,7 +599,6 @@ class AclGraphTaskUpdateTest : public ::testing::Test {
     int32_t total_tokens = num_sequences * num_spec_tokens;
 
     fi.input_params.meta.batch_forward_type = BatchForwardType::DECODE;
-    fi.input_params.meta.q_max_seq_len = num_spec_tokens;
     fi.input_params.meta.num_sequences = num_sequences;
 
     util::fill_query_start_loc(

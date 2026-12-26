@@ -70,17 +70,17 @@ class DecodeCudaGraphRunner(base.BaseRunner):
         max_model_len: int,
         dp_size: int = 1,
         dp_rank: int = 0,
-        num_decode_tokens_per_req: int = 1,
+        query_width: int = 1,
     ) -> None:
         if not 0 <= dp_rank < dp_size:
             raise ValueError("dp_rank must be in [0, dp_size)")
-        if not 0 < num_decode_tokens_per_req <= max_model_len:
+        if not 0 < query_width <= max_model_len:
             raise ValueError("decode width must be in [1, max_model_len]")
         super().__init__(model, attention_backend, device)
         self.max_model_len = max_model_len
         self.dp_size = dp_size
         self.dp_rank = dp_rank
-        self.num_decode_tokens_per_req = num_decode_tokens_per_req
+        self._capture_widths = (query_width, 1) if query_width > 1 else (1,)
         max_local_requests = (max_batch + dp_size - 1) // dp_size
         max_capture_requests = min(base.decode_bucket(max_local_requests), max_batch)
         self._capture_request_buckets = tuple(size for size in (1, 2, 4, 8) if size <= max_capture_requests) + tuple(
@@ -101,7 +101,7 @@ class DecodeCudaGraphRunner(base.BaseRunner):
         indices = torch.zeros(self._capture_request_buckets[-1] * max_blocks, dtype=torch.int32, device=device)
         current_stream = torch.cuda.current_stream(device)
         graphs = {}
-        for query_width in sorted({1, self.num_decode_tokens_per_req}, reverse=True):
+        for query_width in self._capture_widths:
             pages = (query_width + page_size - 1) // page_size
             last_page = (query_width - 1) % page_size + 1
             for num_requests in reversed(self._capture_request_buckets):
@@ -169,7 +169,7 @@ class DecodeCudaGraphRunner(base.BaseRunner):
         num_requests = metadata.paged_kv_last_page_len.numel()
         token_count = input_ids.numel()
         offsets = metadata.q_cu_seq_lens_host_values
-        if not token_count or token_count > num_requests * self.num_decode_tokens_per_req:
+        if not token_count or token_count > num_requests * self._capture_widths[0]:
             return None
         if len(offsets) == 1:
             offsets = (0, 1)

@@ -44,11 +44,13 @@ from xllm.python.attention.dsa_metadata import (
     build_deepseek_v41_cache_config,
 )
 from xllm.python.layers import moe_parallel
+from xllm.python.layers.markov_head import MarkovHead
 from xllm.python.model_executor import executor as executor_module
 from xllm.python.model_executor.executor import ModelExecutor
 from xllm.python.model_executor.forward_context import AclGraphCaptureContext, ForwardContext, forward_context
 from xllm.python.model_executor.runners.decode_acl_graph import DecodeAclGraphRunner
-from xllm.python.model_executor.runners.dspark_markov import DSparkMarkovSampler
+from xllm.python.model_executor.spec_decode.draft_vocab_mapping import DraftVocabMapping
+from xllm.python.model_executor.spec_decode.dspark import DSparkProposer
 from xllm.python.models import deepseek_v41 as dq
 from xllm.python.models.base import PyModelBase
 from xllm.python.models.deepseek_v41 import (
@@ -72,8 +74,8 @@ from xllm.python.models.deepseek_v41_engram import (
     normalize_token_text,
 )
 from xllm.python.models.deepseek_v41_vl import DeepseekV41Vision, VisionConfig
-from xllm.python.models.dspark import DSparkMarkovHead
 from xllm.python.platform import current_platform
+from xllm.python.sampling.sampler import SamplingBatch
 
 if TYPE_CHECKING:
     from xllm.python.models.deepseek_v41_dspark import DeepseekV41DSparkModel
@@ -202,28 +204,33 @@ def _engram_tokenizer(tmp_path_factory: pytest.TempPathFactory) -> None:
 
 
 @torch.inference_mode()
-def test_dspark_greedy_target_respects_min_tokens_through_bonus() -> None:
+def test_greedy_sample_respects_min_tokens_through_bonus() -> None:
     config = {**_DSV41_TINY_CONFIG, "dtype": "float32"}
     lm = DeepseekV41ForCausalLM(*split_parallel_config(config), torch.device("cpu"))
     lm.lm_head.weight.zero_()
     lm.lm_head.weight[3, 0] = 2
     lm.lm_head.weight[5, 0] = 1
-    hidden = torch.ones(12, lm.cfg.hidden_size)
-    tokens = lm.greedy_target_tokens(hidden, torch.tensor([[3], [3]]), torch.tensor([2, 6]), width=6)
-    assert tokens.view(2, 6).tolist() == [[5, 5, 3, 3, 3, 3], [5, 5, 5, 5, 5, 5]]
+
+    tokens = SamplingBatch(
+        lm,
+        torch.ones(2, 6, lm.cfg.hidden_size),
+        {"min_token_ids": torch.tensor([[3], [3]]), "min_tokens_remaining": torch.tensor([2, 6])},
+    ).greedy_sample()
+    assert tokens.tolist() == [[5, 5, 3, 3, 3, 3], [5, 5, 5, 5, 5, 5]]
 
 
 @npu_only
 @torch.inference_mode()
 def test_dspark_markov_graph_refreshes_anchors_and_logits() -> None:
     device = torch.device("npu:0")
-    head = DSparkMarkovHead(8192, 8192, 16, torch.bfloat16, device)
-    sampler = DSparkMarkovSampler.for_device(head, device)
-    if sampler is None:
+    if not torch.npu.get_device_name(device).startswith("Ascend910_93"):
         pytest.skip("requires Ascend A3")
-
-    # The two anchor embeddings have opposite signs and select the other token.
-    # Each winner reverses the sign for the next step.
+    cfg = SimpleNamespace(vocab_size=8192, markov_rank=16, dtype=torch.bfloat16)
+    head = MarkovHead(cfg, device)
+    runner = DecodeAclGraphRunner(head, SimpleNamespace(), device, max_batch=4, max_model_len=128)
+    model = SimpleNamespace(cfg=cfg, markov_head=head, compute_logits=lambda hidden, _: hidden)
+    executor = SimpleNamespace(model=model, decode_graph_runner=runner)
+    proposer = DSparkProposer(executor, DraftVocabMapping(executor.model, cfg.vocab_size))
     head.markov_w1.weight.zero_()
     head.markov_w1.weight[1, 0] = 1
     head.markov_w1.weight[4097, 0] = -1
@@ -233,8 +240,9 @@ def test_dspark_markov_graph_refreshes_anchors_and_logits() -> None:
     for anchors in ([1, 4097, 1], [4097, 1, 4097, 1]):
         logits = torch.zeros(len(anchors), 5, 8192, dtype=torch.bfloat16, device=device)
         logits[:, -1, len(anchors)] = 2
-        tokens = sampler(logits, torch.tensor(anchors, device=device))
-        assert tokens is not None
+        (tokens,) = proposer.propose(
+            torch.tensor(anchors, device=device), SamplingBatch(model, logits, {}), retain=False
+        )
         assert tokens.tolist() == [[4098 - a, a, 4098 - a, a, len(anchors)] for a in anchors]
 
 
@@ -259,7 +267,6 @@ def test_dspark_swa_context_graph_preserves_padding_and_matches_eager(
         "dtype": "bfloat16",
     }
     model = DeepseekV41DSparkForCausalLM(*split_parallel_config(config), device)
-    assert isinstance(model.markov_sampler, DSparkMarkovSampler)
     assert len(model.model.layers) == 2
     assert model.model.main_proj.in_features == 2 * model.cfg.hidden_size
     target = PyModelBase()

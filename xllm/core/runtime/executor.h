@@ -29,6 +29,8 @@ limitations under the License.
 
 namespace xllm {
 
+class PyExecutorImpl;
+
 class Executor final {
  public:
   Executor(CausalLM* model,
@@ -37,6 +39,7 @@ class Executor final {
 
   virtual ~Executor() = default;
 
+  PyExecutorImpl& python();
   void set_dp_process_group(ProcessGroup* group);
   void clear_multimodal_cache();
 
@@ -45,11 +48,9 @@ class Executor final {
                       std::vector<KVCache>& kv_caches,
                       ModelParams& params);
 
-  void write_context_kv(const torch::Tensor& target_hidden,
-                        const torch::Tensor& positions,
-                        const torch::Tensor& slots,
-                        const std::vector<KVCache>& kv_caches,
-                        const ModelParams& params);
+  SampleOutput forward(const ForwardInput& target,
+                       std::vector<KVCache>& target_cache,
+                       const ForwardInput* draft = nullptr);
 
   void prepare_graph_input(const torch::Tensor& tokens,
                            const torch::Tensor& positions,

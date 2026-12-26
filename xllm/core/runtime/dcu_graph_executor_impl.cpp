@@ -265,14 +265,6 @@ uint32_t DcuGraphPersistentParam::copy_input_buffers(
         block_table_.slice(0, 0, actual_rows).slice(1, 0, actual_cols);
     block_table_slice.copy_(params.attention.device.block_tables,
                             /*non_blocking=*/true);
-
-    const int64_t padded_num_requests =
-        params.meta.batch_forward_type.is_decode()
-            ? padded_num_tokens / std::max(params.meta.q_max_seq_len, /*b=*/1)
-            : actual_rows;
-    if (actual_rows < padded_num_requests) {
-      block_table_.slice(/*dim=*/0, actual_rows, padded_num_requests).zero_();
-    }
   }
 
   if (params.embedding.input_embedding.defined()) {
@@ -293,17 +285,24 @@ uint32_t DcuGraphPersistentParam::copy_input_buffers(
   return padding_needed;
 }
 
-void DcuGraphPersistentParam::update_decode_input_buffer(
+uint32_t DcuGraphPersistentParam::update_decode_input_buffer(
     const torch::Tensor& tokens,
     const torch::Tensor& positions,
     const ModelParams& params,
     uint32_t padded_num_tokens) {
   const uint32_t padding_needed =
       copy_input_buffers(tokens, positions, params, padded_num_tokens);
-  const int32_t query_width = std::max(params.meta.q_max_seq_len, /*b=*/1);
+  const int32_t query_width = std::max(
+      util::max_query_len(params.attention.host.q_cu_seq_lens), /*b=*/1);
 
+  const uint32_t padded_requests = padded_num_tokens / query_width;
+  const auto& tables = params.attention.device.block_tables;
+  if (tables.defined() && tables.size(/*dim=*/0) < padded_requests) {
+    block_table_.slice(/*dim=*/0, tables.size(/*dim=*/0), padded_requests)
+        .zero_();
+  }
   auto q_cu_seq_lens = params.attention.host.q_cu_seq_lens;
-  const auto num_extra_requests = padding_needed / query_width;
+  const uint32_t num_extra_requests = padding_needed / query_width;
   util::append_indptr(q_cu_seq_lens, query_width, num_extra_requests);
   q_seq_lens_.narrow(/*dim=*/0, /*start=*/0, q_cu_seq_lens.size())
       .copy_(make_pinned_cpu_tensor(q_cu_seq_lens), /*non_blocking=*/true);
@@ -313,6 +312,7 @@ void DcuGraphPersistentParam::update_decode_input_buffer(
                  params.attention.device.kv_seq_lens,
                  kv_seq_lens_values_,
                  kv_seq_lens_);
+  return padded_requests;
 }
 
 ModelParams DcuGraphPersistentParam::init_decode_params(
@@ -321,12 +321,11 @@ ModelParams DcuGraphPersistentParam::init_decode_params(
     const ModelParams& params,
     uint32_t padded_num_tokens,
     uint32_t graph_max_seq_len) {
-  update_decode_input_buffer(tokens, positions, params, padded_num_tokens);
+  const uint32_t padded_requests =
+      update_decode_input_buffer(tokens, positions, params, padded_num_tokens);
 
   auto decode_params = params.clone();
   decode_params.enable_graph = true;
-  const uint32_t padded_requests =
-      padded_num_tokens / std::max(params.meta.q_max_seq_len, /*b=*/1);
   decode_params.attention.device.q_cu_seq_lens =
       q_seq_lens_.slice(/*dim=*/0, /*start=*/0, /*end=*/padded_requests + 1);
   decode_params.attention.device.kv_seq_lens =
@@ -640,7 +639,11 @@ ModelOutput DcuGraphExecutorImpl::run(const torch::Tensor& tokens,
       static_cast<uint32_t>(tokens.size(/*dim=*/0));
   uint32_t actual_num_tokens = local_actual_tokens;
 
-  const uint32_t query_width = std::max(params.meta.q_max_seq_len, /*b=*/1);
+  const uint32_t query_width =
+      is_decode
+          ? std::max(util::max_query_len(params.attention.host.q_cu_seq_lens),
+                     /*b=*/1)
+          : 1;
   bool graph_mode =
       is_decode && options_.enable_graph() &&
       local_actual_tokens == params.meta.num_sequences * query_width;

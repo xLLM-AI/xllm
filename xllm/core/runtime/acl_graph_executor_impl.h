@@ -181,10 +181,13 @@ class AclGraphExecutorImpl final : public ExecutorImpl {
   int32_t next_replay_slot_ = 0;
   int32_t last_started_replay_slot_ = -1;
 
-  bool supports_graph_input(const ModelParams& params) const;
-
-  uint64_t get_graph_key(uint32_t bucket_num_tokens,
-                         const ModelParams& params) const;
+  class DecodeLayout final {
+   public:
+    uint32_t query_width_ = 1;
+    std::optional<int32_t> mla_kv_bucket_;
+    uint64_t graph_key(uint32_t bucket_num_tokens) const;
+  };
+  std::optional<DecodeLayout> decode_layout(const ModelParams& params) const;
 
   std::optional<uint64_t> find_paged_decode_plan_class(uint64_t lookup_key);
 };

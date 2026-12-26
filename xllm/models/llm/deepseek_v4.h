@@ -427,7 +427,6 @@ class DeepseekV4MetadataBuilder final {
     params.meta.actual_num_sequences = 1;
     params.meta.kv_max_seq_len =
         std::max<int32_t>(params.meta.kv_max_seq_len, min_kv_len_);
-    params.meta.q_max_seq_len = 1;
     params.attention.host.kv_seq_lens = {min_kv_len_};
     params.attention.host.q_cu_seq_lens = {0, 1};
     params.attention.device.kv_seq_lens =

@@ -253,7 +253,6 @@ ModelParams MakeDecodeParams(const torch::Device& device) {
   p.meta.batch_forward_type = BatchForwardType::DECODE;
   p.meta.num_sequences = 1;
   p.meta.kv_max_seq_len = 4;
-  p.meta.q_max_seq_len = 1;
   p.attention.host.q_cu_seq_lens = {0, 1};
   p.enable_graph = false;  // executor will set metadata->enable_cuda_graph
 
@@ -284,7 +283,6 @@ ModelParams MakeBatchDecodeParams(const torch::Device& device,
   p.meta.batch_forward_type = BatchForwardType::DECODE;
   p.meta.num_sequences = num_sequences;
   p.meta.kv_max_seq_len = 1;
-  p.meta.q_max_seq_len = 1;
   p.attention.host.q_cu_seq_lens.resize(num_sequences + 1);
   std::iota(p.attention.host.q_cu_seq_lens.begin(),
             p.attention.host.q_cu_seq_lens.end(),
@@ -315,7 +313,6 @@ ModelParams MakePrefillParams(const torch::Device& device, int32_t num_tokens) {
   p.meta.batch_forward_type = BatchForwardType::PREFILL;
   p.meta.num_sequences = 1;
   p.meta.kv_max_seq_len = num_tokens;
-  p.meta.q_max_seq_len = num_tokens;
   p.attention.host.q_cu_seq_lens = {0, num_tokens};
   p.enable_graph = false;  // executor will set metadata->enable_cuda_graph
 
@@ -398,7 +395,6 @@ ModelParams make_multi_sequence_decode_params(const torch::Device& device) {
   p.meta.batch_forward_type = BatchForwardType::DECODE;
   p.meta.num_sequences = 2;
   p.meta.kv_max_seq_len = 9;
-  p.meta.q_max_seq_len = 1;
   p.attention.host.q_cu_seq_lens = {0, 1, 2};
   p.enable_graph = false;
 

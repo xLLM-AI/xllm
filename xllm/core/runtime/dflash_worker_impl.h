@@ -19,12 +19,12 @@ limitations under the License.
 #include <optional>
 #include <string>
 
-#include "core/framework/speculative/embedding_cache.h"
-#include "core/kv_cache/transfer/kv_transfer.h"
 #include "core/util/tensor_helper.h"
 #include "runtime/draft_model_spec_worker_impl.h"
 
 namespace xllm {
+
+class PyExecutorImpl;
 
 class DFlashWorkerImpl : public DraftModelSpecWorkerImpl {
  public:
@@ -40,53 +40,35 @@ class DFlashWorkerImpl : public DraftModelSpecWorkerImpl {
                   MasterStatus master_status) override;
 
  protected:
-  virtual void init_draft_state();
-
   std::optional<ForwardOutput> step_prefill(const ForwardInput& input) override;
 
   std::optional<ForwardOutput> step_decode(const ForwardInput& input) override;
 
   std::optional<ForwardOutput> step_empty(const ForwardInput& input) override;
 
-  virtual std::optional<ForwardOutput> run_draft_and_verify(
-      const ForwardInput& input);
-
-  ForwardOutput run_target_forward(const torch::Tensor& draft_token_ids,
-                                   ForwardInput& validate_input,
-                                   ForwardInput& target_forward_input,
-                                   bool prepare_on_compute_stream = false);
-  std::optional<ForwardOutput> finalize_verify(const ForwardInput& input,
-                                               ForwardOutput target_output,
-                                               SampleOutput val_output);
-  void commit_accepted_tokens(const ForwardInput& input,
-                              const torch::Tensor& embeddings,
-                              torch::Tensor& accepted_tokens);
-  std::optional<ForwardOutput> finish_verify(const ForwardInput& input,
-                                             ForwardOutput target_output,
-                                             SampleOutput val_output);
-
-  void prepare_decode_input(ForwardInput& input) const;
-  ForwardInput make_draft_query_input(const ForwardInput& input) const;
-  void prepare_query_inputs(ForwardInput& query_input);
-  void prepare_validate_inputs(const ForwardInput& input,
-                               ForwardInput& validate_input);
-
-  void write_context_kv(const ForwardInput& input,
-                        const torch::Tensor& context_hidden,
-                        const torch::Tensor& positions_device,
-                        const torch::Tensor& new_cache_slots_device,
-                        bool wait_for_write = true);
-
-  torch::Tensor anchor_token_ids(const ForwardInput& input) const;
-
-  int64_t expected_context_hidden_size_ = 0;
-  // Whether the target model owns recurrent (linear attention) layers.
-  bool target_is_hybrid_recurrent_ = false;
+  torch::Tensor prepare_decode_input(ForwardInput& input) const;
 
  private:
-  torch::Tensor draft_positions_host(const ForwardInput& input) const;
-  bool prepare_draft_metadata(ForwardInput& query_input);
+  void finish_kv_cache_allocation(int64_t blocks) override;
+  void prepare_query_inputs(ForwardInput& query_input, bool direct);
+  void prepare_target_inputs(const ForwardInput& input,
+                             ForwardInput& target_input,
+                             bool direct);
+
+  void extend_draft(const ForwardInput& input,
+                    const torch::Tensor& hidden,
+                    const torch::Tensor& positions,
+                    const torch::Tensor& accepted = {},
+                    bool concurrent = false);
+
+  bool window_only_ = false;
+  bool target_is_hybrid_recurrent_ = false;
+
+  void prepare_draft_metadata(ForwardInput& query_input);
+  bool can_execute_batch(const ForwardInput& input) const;
+  PyExecutorImpl* executor_ = nullptr;
   CachedDeviceIndices draft_logits_indices_;
+  CachedDeviceIndices target_logits_indices_;
 };
 
 }  // namespace xllm

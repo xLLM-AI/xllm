@@ -176,7 +176,9 @@ void ForwardInputFactory::prepare_rank_inputs(BatchGroup& batches,
              "load, or check chunked-prefill padding. Details: dp_rank="
           << dp_rank << ", actual_scheduled_tokens=" << actual_scheduled_tokens
           << ", max_tokens_per_batch=" << options_.max_tokens_per_batch
-          << ", q_max_seq_len=" << meta.q_max_seq_len
+          << ", q_max_seq_len="
+          << util::max_query_len(
+                 input.input_params.attention.host.q_cu_seq_lens)
           << ", kv_max_seq_len=" << meta.kv_max_seq_len
           << ", batch_forward_type=" << current_forward_type.to_string();
     }
@@ -192,7 +194,9 @@ void ForwardInputFactory::prepare_rank_inputs(BatchGroup& batches,
       state.all_non_empty_batches_are_decode &= is_decode;
     }
     state.is_graph_warmup = state.is_graph_warmup || meta.is_graph_warmup;
-    state.dp_is_decode[dp_rank] = is_decode && meta.q_max_seq_len == 1;
+    state.dp_is_decode[dp_rank] =
+        is_decode && util::max_query_len(
+                         input.input_params.attention.host.q_cu_seq_lens) == 1;
   }
 }
 

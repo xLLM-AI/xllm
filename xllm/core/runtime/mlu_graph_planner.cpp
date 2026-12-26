@@ -89,8 +89,8 @@ bool supports_ordinary_graph(const xllm::runtime::Options& options,
 
 bool supports_grouped_graph(const xllm::runtime::Options& options,
                             const xllm::ModelParams& params) {
-  if (options.cp_size() > 1 || params.meta.q_max_seq_len <= 0 ||
-      params.meta.num_sequences <= 0 || params.prefill_without_cache) {
+  if (options.cp_size() > 1 || params.meta.num_sequences <= 0 ||
+      params.prefill_without_cache) {
     return false;
   }
   const auto& token_nums = params.parallel.dp_global_token_nums;
@@ -253,19 +253,20 @@ GraphDecision MluGraphPlanner::plan(int64_t tokens,
   if (!params.meta.batch_forward_type.is_decode()) {
     return EagerReason::NON_DECODE;
   }
-  const bool is_verify = params.meta.q_max_seq_len > 1;
+  const bool multi_token =
+      util::max_query_len(params.attention.host.q_cu_seq_lens) > 1;
   if (!options.is_draft_engine()) {
-    const bool use_verify_graph =
+    const bool multi_token_graph =
         options.num_speculative_tokens() > 0 &&
         SpeculativeConfig::is_mtp_algorithm(options.speculative_algorithm()) &&
         config_.context_policy_ != GraphContextPolicy::MAX_CONTEXT;
-    if (is_verify != use_verify_graph) {
+    if (multi_token != multi_token_graph) {
       return EagerReason::NON_DECODE;
     }
   }
   const bool grouped =
       config_.context_policy_ != GraphContextPolicy::MAX_CONTEXT &&
-      (config_.state_required || options.is_draft_engine() || is_verify);
+      (config_.state_required || options.is_draft_engine() || multi_token);
   if (params.mtp_topk_state != nullptr ||
       (grouped ? !supports_grouped_graph(options, params)
                : !supports_ordinary_graph(options, params))) {

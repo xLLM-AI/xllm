@@ -21,9 +21,9 @@ import torch
 
 from tests.python.model_config_test_utils import split_parallel_config
 from xllm.python import kernels, registry
-from xllm.python.layers import DFlash2GroupedConv
 from xllm.python.models.qwen3_dflash2 import (
     DFlash2CandidateSelector,
+    DFlash2GroupedConv,
     DFlash2Qwen3Config,
     DFlash2Qwen3ForCausalLM,
 )
@@ -88,7 +88,7 @@ def test_config_accepts_nested_and_reflected_dflash_geometry() -> None:
     ("overrides", "message"),
     [
         ({"dflash2_conv_group_size": 3}, "must divide hidden_size"),
-        ({"dflash2_selector_top_k": 9}, "must not exceed vocab_size"),
+        ({"dflash2_selector_top_k": 9}, "must not exceed draft_vocab_size"),
     ],
 )
 def test_config_rejects_invalid_dflash2_geometry(
@@ -100,14 +100,7 @@ def test_config_rejects_invalid_dflash2_geometry(
 
 
 def test_grouped_convolution_resets_history_at_block_boundaries() -> None:
-    convolution = DFlash2GroupedConv(
-        hidden_size=4,
-        taps=2,
-        group_size=2,
-        num_decode_tokens_per_req=4,
-        dtype=torch.float32,
-        device=torch.device("cpu"),
-    )
+    convolution = DFlash2GroupedConv(_config(), torch.device("cpu"))
     hidden = torch.arange(32, dtype=torch.float32).view(8, 4)
     with torch.no_grad():
         convolution.kernel_projection.weight.zero_()
@@ -124,27 +117,16 @@ def test_grouped_convolution_resets_history_at_block_boundaries() -> None:
     torch.testing.assert_close(coefficients, torch.zeros_like(coefficients))
 
 
-def test_candidate_selector_builds_topk_edge_logits() -> None:
-    selector = DFlash2CandidateSelector(
-        hidden_size=4,
-        vocab_size=4,
-        rank=2,
-        top_k=2,
-        dtype=torch.float32,
-        device=torch.device("cpu"),
-    )
+def test_candidate_selector_scores_predecessor_edges() -> None:
+    selector = DFlash2CandidateSelector(_config(vocab_size=4, draft_vocab_size=4), torch.device("cpu"))
     with torch.no_grad():
         selector.hidden_projection.weight.copy_(torch.tensor([[1.0, 2.0, 0.0, -1.0], [0.0, -1.0, 1.0, 2.0]]))
         selector.predecessor_codebook.copy_(torch.tensor([[1.0, 2.0], [3.0, -1.0], [-2.0, 1.0], [2.0, 4.0]]))
         selector.successor_codebook.copy_(torch.tensor([[2.0, 1.0], [-1.0, 3.0], [4.0, -2.0], [1.0, 2.0]]))
     hidden = torch.tensor([[[1.0, 0.0, 2.0, 0.0], [0.0, 1.0, 0.0, 1.0]]])
-    logits = torch.tensor([[[0.0, 3.0, 1.0, 2.0], [4.0, 1.0, 5.0, 0.0]]])
-    candidate_ids, edge_logits = selector(hidden, logits, torch.tensor([2]))
-
-    # Projections are (1,2), (1,1); edge axes are predecessor/successor.
-    # First edge: unary 3 + (-2*1*-1 + 1*2*3) = 11.
-    expected_edges = torch.tensor([[[[11.0, 4.0], [11.0, 4.0]], [[19.0, 9.0], [5.0, 12.0]]]])
-    torch.testing.assert_close(candidate_ids, torch.tensor([[[1, 3], [2, 0]]]), rtol=0, atol=0)
+    candidate_ids = torch.tensor([[[1, 3], [2, 0]]])
+    edge_logits = selector(hidden, candidate_ids, torch.tensor([2]))
+    expected_edges = torch.tensor([[[[8.0, 2.0], [8.0, 2.0]], [[14.0, 5.0], [0.0, 8.0]]]])
     torch.testing.assert_close(edge_logits, expected_edges, rtol=0, atol=0)
 
 

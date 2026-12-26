@@ -3863,7 +3863,6 @@ TEST(BatchTest, SharedMemoryRoundTripPreservesLinearStateIds) {
   forward_input.input_params.meta.batch_forward_type = BatchForwardType::DECODE;
   forward_input.input_params.meta.num_sequences = 2;
   forward_input.input_params.meta.kv_max_seq_len = 1;
-  forward_input.input_params.meta.q_max_seq_len = 1;
   forward_input.input_params.attention.host.kv_seq_lens = {1, 1};
   forward_input.input_params.attention.host.q_cu_seq_lens = {0, 1, 2};
   forward_input.input_params.attention.host.kv_cache_tokens_nums = {0, 0};
