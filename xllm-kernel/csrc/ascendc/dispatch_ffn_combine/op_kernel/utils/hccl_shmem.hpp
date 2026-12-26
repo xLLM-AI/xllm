@@ -87,17 +87,20 @@ FORCE_INLINE_AICORE void gm_signal_wait_until_ne(__gm__ int32_t* sig_addr,
 class HcclShmem {
  public:
 #ifdef HCCL_COMM  // HCCL needs to initialize the HCCL context
-  __gm__ HcclOpResParamCustom* WinContext_{nullptr};
   Hccl<HCCL_SERVER_TYPE_AICPU> hccl_;
   AscendC::LocalTensor<int32_t> ub;
   FORCE_INLINE_AICORE
   HcclShmem() {
-    auto contextGM0 = AscendC::GetHcclContext<HCCL_GROUP_ID_0>();
-    WinContext_ = (__gm__ HcclOpResParamCustom*)contextGM0;
-
-    m_rank = WinContext_->localUsrRankId;
-    m_rankSize = WinContext_->rankSize;
-    m_segmentSize = WinContext_->winSize;
+    auto context = AscendC::GetHcclContext<HCCL_GROUP_ID_0>();
+    window_context_ = reinterpret_cast<__gm__ WindowContext*>(context);
+#ifdef XLLM_DISPATCH_FFN_A2
+    m_rank = window_context_->rankId;
+    m_rankSize = window_context_->rankNum;
+#else
+    m_rank = window_context_->localUsrRankId;
+    m_rankSize = window_context_->rankSize;
+#endif
+    m_segmentSize = window_context_->winSize;
   }
 #else
   FORCE_INLINE_AICORE
@@ -111,27 +114,26 @@ class HcclShmem {
 #endif
 
   FORCE_INLINE_AICORE
-  GM_ADDR operator()()
-      const {  // No parameters: return pointer to local peermem
-#ifdef HCCL_COMM
-    return (GM_ADDR)(WinContext_->localWindowsIn);
-#else
-    return reinterpret_cast<GM_ADDR>(shmem_ptr(symmetricPtr, m_rank));
-#endif
-  }
+  GM_ADDR operator()() const { return (*this)(m_rank); }
 
   FORCE_INLINE_AICORE
-  GM_ADDR operator()(
-      int32_t index) const {  // With index parameter: return pointer to the
-                              // base address of remote peermem
-#ifdef HCCL_COMM
-    return (
-        GM_ADDR)((index == m_rank)
-                     ? WinContext_->localWindowsIn
-                     : ((HcclRankRelationResV2Custom*)(WinContext_
-                                                           ->remoteRes[index]
-                                                           .nextDevicePtr))
-                           ->windowsIn);
+  GM_ADDR operator()(int32_t index) const {
+#if defined(XLLM_DISPATCH_FFN_A2)
+    // A2 stores local and peer windows by rank, with separate descriptors
+    // for the multi-flag layout used by HCCL.
+    if (window_context_->multiFlag == 0) {
+      return reinterpret_cast<GM_ADDR>(window_context_->windowsIn[index]);
+    }
+    const auto& peer = window_context_->data[index];
+    return reinterpret_cast<GM_ADDR>(index == m_rank ? peer.localInput.addr
+                                                     : peer.remoteInput.addr);
+#elif defined(HCCL_COMM)
+    if (index == m_rank) {
+      return reinterpret_cast<GM_ADDR>(window_context_->localWindowsIn);
+    }
+    const auto* peer = reinterpret_cast<__gm__ HcclRankRelationResV2Custom*>(
+        window_context_->remoteRes[index].nextDevicePtr);
+    return reinterpret_cast<GM_ADDR>(peer->windowsIn);
 #else
     return reinterpret_cast<GM_ADDR>(shmem_ptr(symmetricPtr, index));
 #endif
@@ -146,14 +148,7 @@ class HcclShmem {
     if (rankId < 0 || rankId >= m_rankSize) {
       return nullptr;
     }
-    return (GM_ADDR)((rankId == m_rank)
-                         ? WinContext_->localWindowsIn
-                         : ((HcclRankRelationResV2Custom*)(WinContext_
-                                                               ->remoteRes
-                                                                   [rankId]
-                                                               .nextDevicePtr))
-                               ->windowsIn) +
-           offset;
+    return (*this)(rankId) + offset;
 #else
     return reinterpret_cast<GM_ADDR>(
         shmem_ptr((symmetricPtr + offset), rankId));
@@ -164,7 +159,10 @@ class HcclShmem {
   size_t SegmentSize() const { return m_segmentSize; }
 
   FORCE_INLINE_AICORE
-  int32_t RankSize() const { return m_rankSize; }
+  int32_t rank() const { return m_rank; }
+
+  FORCE_INLINE_AICORE
+  int32_t rank_size() const { return m_rankSize; }
 
   FORCE_INLINE_AICORE
   ~HcclShmem() {}
@@ -338,6 +336,14 @@ class HcclShmem {
   }
 
  private:
+#ifdef HCCL_COMM
+#ifdef XLLM_DISPATCH_FFN_A2
+  using WindowContext = HcclA2CombineOpParam;
+#else
+  using WindowContext = HcclOpResParamCustom;
+#endif
+  __gm__ WindowContext* window_context_{nullptr};
+#endif
   GM_ADDR symmetricPtr;
   int32_t m_rank;
   int32_t m_rankSize;

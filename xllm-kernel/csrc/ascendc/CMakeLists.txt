@@ -537,6 +537,8 @@ npu_op_kernel_sources(ascendc_kernels OP_TYPE XllmKernelDispatchFFNCombineOp
 npu_op_kernel_options(ascendc_kernels XllmKernelDispatchFFNCombineOp
     OPTIONS --cce-auto-sync=on -Wno-deprecated-declarations -Werror -DHCCL_COMM
     "-I${mc2_catlass}")
+npu_op_kernel_options(ascendc_kernels XllmKernelDispatchFFNCombineOp
+    SOC_SERIES ascend910b OPTIONS -DXLLM_DISPATCH_FFN_A2)
 if("dispatch_gmm_combine_decode" IN_LIST native_components)
     npu_op_kernel_sources(ascendc_kernels OP_TYPE XllmKernelDispatchGmmCombineDecodeOp
         KERNEL_DIR dispatch_gmm_combine_decode/op_kernel
