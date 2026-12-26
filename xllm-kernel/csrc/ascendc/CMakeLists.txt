@@ -101,10 +101,9 @@ foreach(component IN LISTS sparse_attention_components)
     list(APPEND sparse_attention_definitions "${host}/${component}_def.cpp")
     list(APPEND sparse_attention_tiling "${host}/${component}_tiling.cpp")
 endforeach()
-set(pto_include "${xllm_kernel_root}/third_party/pto-isa/include")
-if(NOT EXISTS "${pto_include}/pto/pto-inst.hpp")
-    message(FATAL_ERROR "MegaChunkGdn needs PTO headers. "
-        "In a Git checkout run git submodule update --init xllm-kernel/third_party/pto-isa.")
+if(NOT EXISTS "${ASCEND_CANN_PACKAGE_PATH}/include/pto/pto-inst.hpp")
+    message(FATAL_ERROR "GDN kernels require the PTO-ISA headers from CANN. "
+        "Missing ${ASCEND_CANN_PACKAGE_PATH}/include/pto/pto-inst.hpp")
 endif()
 list(APPEND op_definitions
     "${moe_hash_host}/moe_gating_top_k_hash_def.cpp"
@@ -421,7 +420,7 @@ npu_op_kernel_sources(ascendc_kernels OP_TYPE XllmKernelMegaChunkGdn
 npu_op_kernel_options(ascendc_kernels XllmKernelMegaChunkGdn
     OPTIONS --cce-auto-sync=on -Wno-deprecated-declarations -Wno-error
     -DGDN_KERNEL_NAME=xllm_kernel_mega_chunk_gdn -DGDN_D=128 -DGDN_C=128
-    "-I${CMAKE_CURRENT_SOURCE_DIR}" "-I${pto_include}" "-I${ASCEND_CANN_PACKAGE_PATH}/include")
+    "-I${CMAKE_CURRENT_SOURCE_DIR}" "-I${ASCEND_CANN_PACKAGE_PATH}/include")
 if(recurrent_gdn_api)
     npu_op_kernel_sources(ascendc_kernels OP_TYPE XllmKernelRecurrentGatedDeltaRule
         KERNEL_DIR recurrent_gated_delta_rule/op_kernel KERNEL_FILE xllm_kernel_recurrent_gated_delta_rule.cpp)
@@ -443,15 +442,15 @@ endif()
 foreach(op_type IN LISTS mega_kernel_types)
     npu_op_kernel_options(ascendc_kernels ${op_type}
         OPTIONS --cce-auto-sync=on -Wno-deprecated-declarations -Wno-error
-        "-I${CMAKE_CURRENT_SOURCE_DIR}" "-I${pto_include}"
+        "-I${CMAKE_CURRENT_SOURCE_DIR}" "-I${ASCEND_CANN_PACKAGE_PATH}/include"
         "-I${CMAKE_CURRENT_SOURCE_DIR}/mega_gdn_decode/op_kernel"
         "-I${CMAKE_CURRENT_SOURCE_DIR}/mega_gdn_mtp_decode/op_kernel")
 endforeach()
 npu_op_kernel_options(ascendc_kernels XllmKernelMegaGdnPrefillOp
     OPTIONS --cce-auto-sync=on -Wno-deprecated-declarations -Wno-error
     -DGDN_KERNEL_NAME=xllm_kernel_mega_gdn_prefill_op -DGDN_D=128 -DGDN_C=128
-    "-I${CMAKE_CURRENT_SOURCE_DIR}" "-I${pto_include}"
-    "-I${ASCEND_CANN_PACKAGE_PATH}/include" "-I${ASCEND_CANN_PACKAGE_PATH}/pkg_inc"
+    "-I${CMAKE_CURRENT_SOURCE_DIR}" "-I${ASCEND_CANN_PACKAGE_PATH}/include"
+    "-I${ASCEND_CANN_PACKAGE_PATH}/pkg_inc"
     "-I${ASCEND_CANN_PACKAGE_PATH}/pkg_inc/profiling"
     "-I${CMAKE_CURRENT_SOURCE_DIR}/causal_conv1d/op_kernel"
     "-I${CMAKE_CURRENT_SOURCE_DIR}/mega_chunk_gdn/op_kernel")

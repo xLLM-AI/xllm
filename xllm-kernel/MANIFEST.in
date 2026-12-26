@@ -3,6 +3,4 @@ recursive-include csrc *.cpp *.h
 recursive-include csrc/ascendc CMakeLists.txt *.cmake *.txt *.hpp *.inc *.json
 recursive-include third_party/catlass/include *.h *.hpp
 include third_party/catlass/LICENSE
-recursive-include third_party/pto-isa/include *.h *.hpp *.inc
-include third_party/pto-isa/LICENSE
 global-exclude *.so *.pyc
