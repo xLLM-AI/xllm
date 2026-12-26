@@ -116,6 +116,7 @@ install(FILES runtime.txt DESTINATION bin)
                     "include/xllm/proto/example.pb.h",
                     "lib/cmake/XLLMNative/XLLMNativeConfig.cmake",
                     "lib/cmake/XLLMNative/XLLMNativeTargets.cmake",
+                    "lib/cmake/XLLMNative/cc_library.cmake",
                 ]
                 for name in expected:
                     self.assertTrue((self.package / name).is_file(), name)
@@ -141,6 +142,66 @@ install(FILES runtime.txt DESTINATION bin)
         self._stage()
         self.assertFalse((self.package / "include/xllm/core/common/native_library.h").exists())
         self.assertFalse((self.package / "include/xllm/xllm-kernel/csrc/npu").exists())
+
+    def test_installed_library_rules_share_one_runtime_with_a_dlopen_backend(self) -> None:
+        self._configure()
+        self._stage()
+        consumer = self.root / "consumer"
+        consumer.mkdir()
+        (consumer / "CMakeLists.txt").write_text(
+            """cmake_minimum_required(VERSION 3.27)
+project(sdk_consumer LANGUAGES CXX)
+include("${SDK}/lib/cmake/XLLMNative/cc_library.cmake")
+# An enclosing project's BUILD_SHARED_LIBS must not change the default.
+set(BUILD_SHARED_LIBS ON)
+cc_library(NAME value SRCS value.cpp)
+set(BUILD_SHARED_LIBS OFF)
+cc_library(NAME core TYPE SHARED SRCS core.cpp DEPS :value)
+cc_library(NAME registration TYPE OBJECT SRCS registration.cpp DEPS :core)
+add_library(backend MODULE)
+target_link_libraries(backend PRIVATE :registration)
+add_executable(host host.cpp)
+target_link_libraries(host PRIVATE :core ${CMAKE_DL_LIBS})
+enable_testing()
+add_test(NAME shared_registration COMMAND host $<TARGET_FILE:backend>)
+""",
+            encoding="utf-8",
+        )
+        sources = {
+            "value.cpp": "#include <cstdint>\nint32_t value() { return 42; }\n",
+            "core.cpp": """#include <cstdint>
+int32_t value();
+int32_t& registry() {
+  static int32_t state = value();
+  return state;
+}
+""",
+            "registration.cpp": """#include <cstdint>
+int32_t& registry();
+namespace {
+const int32_t registered = ++registry();
+}
+""",
+            "host.cpp": """#include <dlfcn.h>
+
+#include <cstdint>
+
+int main(int argc, char** argv) {
+  extern int32_t& registry();
+  if (argc != 2 || registry() != 42 || !dlopen(argv[1], RTLD_NOW | RTLD_LOCAL)) {
+    return 1;
+  }
+  return registry() != 43;
+}
+""",
+        }
+        for filename, source in sources.items():
+            (consumer / filename).write_text(source, encoding="utf-8")
+        build = consumer / "build"
+        subprocess.check_call(["cmake", "-S", str(consumer), "-B", str(build), f"-DSDK={self.package}"])
+        subprocess.check_call(["cmake", "--build", str(build)])
+        self.assertTrue((build / "libvalue.a").is_file())
+        subprocess.check_call(["ctest", "--test-dir", str(build), "--output-on-failure"])
 
     def test_missing_generated_header_fails_packaging(self) -> None:
         self._configure()

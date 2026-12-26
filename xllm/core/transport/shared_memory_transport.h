@@ -116,13 +116,8 @@ class SharedMemoryTransport final {
     return true;
   };
 
-  bool input_write(const DiTForwardInput& input);
-  bool input_read(DiTForwardInput& input);
-
   // Check transport support and capacity without copying tensor payloads.
   // Every rank in a DP group must select the same transport before execution.
-  static bool can_write_input(const DiTForwardInput& input,
-                              size_t segment_size);
   static bool can_write_input(const ForwardInput& input, size_t segment_size);
 
   bool input_write(const ForwardInput& input);
@@ -137,12 +132,10 @@ class SharedMemoryTransport final {
   bool vlm_output_write(
       const ForwardOutput& output,
       const std::vector<SpeculativeTokenStats>& speculative_token_stats);
-  bool dit_output_write(const DiTForwardOutput& output);
 
   // Read into owned storage and replace the destination only on success.
   bool llm_output_read(RawForwardOutput& output);
   bool vlm_output_read(RawForwardOutput& output);
-  bool dit_output_read(RawForwardOutput& output);
 
   // Permanently cancel input reads on this transport without publishing
   // a synthetic request or changing the shared segment for other readers.
@@ -150,10 +143,17 @@ class SharedMemoryTransport final {
 
   void clear();
 
- private:
+  // Application codecs use the bounded payload region; this transport owns
+  // publication, cancellation and shared-memory lifetime.
+  void* payload_data() const {
+    return static_cast<char*>(base_address()) + sizeof(ControlMetadata);
+  }
+  int64_t payload_capacity() const { return size() - sizeof(ControlMetadata); }
   bool wait_for_input();
   void wait_for_output();
   void publish();
+
+ private:
   PackedForwardCodec codec() const;
 
   SharedMemoryManager segment_;

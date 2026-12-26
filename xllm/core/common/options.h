@@ -216,14 +216,6 @@ class Options {
 
   PROPERTY(int32_t, tp_size) = 1;
 
-  PROPERTY(int32_t, sp_size) = 1;
-
-  PROPERTY(int32_t, cfg_size) = 1;
-
-  PROPERTY(int32_t, vae_size) = 1;
-
-  PROPERTY(int32_t, text_encoder_tp_size) = 1;
-
   PROPERTY(std::optional<std::string>, instance_name);
 
   PROPERTY(bool, enable_disagg_pd) = false;
@@ -319,10 +311,6 @@ class Options {
   PROPERTY(int32_t, max_global_ttft_ms) = std::numeric_limits<int32_t>::max();
   // all requests use single global tpot
   PROPERTY(int32_t, max_global_tpot_ms) = std::numeric_limits<int32_t>::max();
-
-  // dit
-  // max requests per batch
-  PROPERTY(int, max_requests_per_batch) = 0;
 
   // for offline inference: start with offline inference, default is false
   PROPERTY(bool, enable_offline_inference) = false;

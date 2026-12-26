@@ -34,16 +34,9 @@ std::string get_model_type(const JsonReader& reader,
                            const std::filesystem::path& model_path,
                            ModelLoadMode mode = ModelLoadMode::TEXT_ONLY);
 
-// Resolves the model type of a checkpoint from its config.json, falling back to
-// model_index.json and the DiT layout discovery for non-HF checkpoints.
 std::string get_model_type(const std::filesystem::path& model_path,
                            std::string_view backend = {});
 
-// Resolves the backend name ("llm", "vlm", "dit", ...) of a checkpoint. DiT
-// checkpoints are recognized from their model_index.json / component layout,
-// every other checkpoint is mapped through ModelRegistry from its model type.
 std::string get_model_backend(const std::filesystem::path& model_path);
-
-bool should_enable_mla(std::string_view model_type, std::string_view backend);
 
 }  // namespace xllm

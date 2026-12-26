@@ -19,6 +19,11 @@ limitations under the License.
 
 namespace xllm {
 
+ServerRegistry& ServerRegistry::get_instance() {
+  static ServerRegistry instance;
+  return instance;
+}
+
 XllmServer* ServerRegistry::register_server(const std::string& name) {
   {
     LOG(INFO) << "Register server " << name << ".";

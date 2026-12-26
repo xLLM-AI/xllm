@@ -112,14 +112,6 @@ DECLARE_int32(kv_split_size);
 
 DECLARE_int64(tp_size);
 
-DECLARE_int64(sp_size);
-
-DECLARE_int64(cfg_size);
-
-DECLARE_int64(vae_size);
-
-DECLARE_int64(text_encoder_tp_size);
-
 DECLARE_bool(enable_mm_encoder_dp);
 
 DECLARE_bool(enable_multi_stream_parallel);
@@ -258,8 +250,6 @@ DECLARE_int32(max_global_ttft_ms);
 
 DECLARE_int32(max_global_tpot_ms);
 
-DECLARE_int32(max_requests_per_batch);
-
 DECLARE_bool(enable_vmm_kvcache);
 DECLARE_bool(enable_shared_kv_cache);
 
@@ -297,32 +287,6 @@ DECLARE_bool(enable_dsa_multi_stream);
 DECLARE_bool(enable_attn_dp_weight_sharding);
 
 DECLARE_bool(enable_return_mm_full_embeddings);
-
-DECLARE_bool(dit_sp_communication_overlap);
-
-DECLARE_int64(dit_generation_image_area_max);
-
-DECLARE_int64(dit_vae_image_size);
-
-DECLARE_bool(dit_debug_print);
-
-DECLARE_bool(dit_enable_vae_tiling);
-
-DECLARE_bool(dit_sparse_attention_enabled);
-
-DECLARE_double(dit_sparse_attention_sparsity);
-
-DECLARE_int64(dit_sparse_attention_pool_size);
-
-DECLARE_int64(dit_sparse_attention_sparse_start_step);
-
-DECLARE_string(dit_sparse_attention_version);
-
-DECLARE_int64(dit_sparse_attention_mask_refresh_steps);
-
-DECLARE_bool(dit_laser_attention_enabled);
-
-DECLARE_string(dit_h3_task_type);
 
 DECLARE_bool(use_audio_in_video);
 

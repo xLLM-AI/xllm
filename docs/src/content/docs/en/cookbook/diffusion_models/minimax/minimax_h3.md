@@ -231,7 +231,7 @@ Use `video` or `audio` for the corresponding `modality`. Check
 Export from the repository root using CPU PyTorch and safetensors:
 
 ```bash
-python tools/quantize_minimax_h3.py \
+python -m xllm.python.dit.quantize_minimax_h3 \
   --input-dir /path/to/MiniMax-H3 \
   --output-dir /path/to/MiniMax-H3-W8A8 \
   --component transformer

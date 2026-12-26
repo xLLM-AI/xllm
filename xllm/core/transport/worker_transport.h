@@ -16,6 +16,7 @@ limitations under the License.
 #pragma once
 
 #include <folly/futures/Future.h>
+#include <google/protobuf/service.h>
 
 #include <memory>
 #include <optional>
@@ -30,6 +31,7 @@ limitations under the License.
 
 namespace xllm {
 class CommChannel;
+class SharedMemoryTransport;
 class ForwardInput;
 class ForwardInputEncoding;
 
@@ -43,6 +45,10 @@ class WorkerTransport final {
   ~WorkerTransport();
   WorkerTransport(const WorkerTransport&) = delete;
   WorkerTransport& operator=(const WorkerTransport&) = delete;
+
+  google::protobuf::RpcChannel& rpc_channel();
+  SharedMemoryTransport* input_shared_memory() const;
+  SharedMemoryTransport* output_shared_memory() const;
 
   bool hello();
 
@@ -80,10 +86,6 @@ class WorkerTransport final {
       const ForwardInput& input,
       folly::Promise<std::optional<RawForwardOutput>>& promise,
       ForwardInputEncoding* encoding = nullptr);
-
-  void execute_dit_model_async(
-      const DiTForwardInput& input,
-      folly::Promise<std::optional<RawForwardOutput>>& promise);
 
   void execute_vlm_model_async(
       const ForwardInput& input,

@@ -56,14 +56,8 @@ cc_test(
   NO_NPU_RUNTIME
   NAME native_library_integration_test
   SRCS native_library_integration_test.cpp
-  DEPS :runtime models GTest::gtest_main
+  DEPS :xllm_core torch glog::glog GTest::gtest_main
 )
-if(USE_NPU)
-  target_link_libraries(native_library_integration_test PRIVATE
-    ascendcl hccl c_sec nnopbase)
-endif()
 target_compile_definitions(native_library_integration_test PRIVATE
   NATIVE_LIBRARY_FIXTURE="$<TARGET_FILE:native_library_registry_fixture>")
-target_link_options(native_library_integration_test PRIVATE -Wl,--export-dynamic)
-set_target_properties(native_library_integration_test PROPERTIES ENABLE_EXPORTS ON)
 add_dependencies(native_library_integration_test native_library_registry_fixture)

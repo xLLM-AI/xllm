@@ -101,9 +101,6 @@ class RemoteWorker : public WorkerClient {
       const ForwardInput& inputs,
       std::shared_ptr<ForwardInputEncoding> encoding = nullptr) override;
 
-  folly::SemiFuture<std::optional<RawForwardOutput>> step_remote_async(
-      const DiTForwardInput& inputs) override;
-
   folly::SemiFuture<folly::Unit> process_group_test_async() override;
 
   const torch::Device& device() const override;
@@ -119,6 +116,8 @@ class RemoteWorker : public WorkerClient {
 
   // Get worker global rank
   int32_t global_rank() const { return global_rank_; }
+
+  WorkerTransport& transport() const { return *transport_; }
 
   folly::SemiFuture<bool> sleep_async(MasterStatus master_status,
                                       uint64_t transition_id = 0) override;

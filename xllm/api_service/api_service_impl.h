@@ -14,15 +14,16 @@ limitations under the License.
 ==============================================================================*/
 
 #pragma once
+
 #include <absl/container/flat_hash_set.h>
+#include <glog/logging.h>
 
 #include <memory>
+#include <string>
+#include <vector>
 
-#include "call.h"
-#include "chat.pb.h"
-#include "completion.pb.h"
+#include "api_service/call.h"
 #include "core/common/macros.h"
-#include "core/distributed_runtime/llm_master.h"
 
 namespace xllm {
 
@@ -31,7 +32,7 @@ class APIServiceImpl {
  public:
   using RequestType = typename CallType::ReqType;
   using ResponseType = typename CallType::ResType;
-  APIServiceImpl(const std::vector<std::string>& models)
+  explicit APIServiceImpl(const std::vector<std::string>& models)
       : models_(models.begin(), models.end()) {
     CHECK(!models_.empty());
   }

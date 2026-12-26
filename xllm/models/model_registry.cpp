@@ -27,7 +27,6 @@ limitations under the License.
 
 #include "core/common/extension_registry.h"
 #include "core/common/options.h"
-#include "core/framework/config/dit_config.h"
 #include "core/framework/config/kernel_config.h"
 #include "core/framework/config/model_config.h"
 #include "core/framework/model/model_args.h"
@@ -36,8 +35,6 @@ limitations under the License.
 #include "core/platform/platform.h"
 #include "llm/py_causal_lm.h"
 #include "models.h"
-#include "models/dit/dit_model_policy.h"
-#include "models/dit/py_dit_model.h"
 #include "processors/cacheable_multimodal_processor.h"
 #include "processors/multimodal_processor_pipeline.h"
 #include "processors/text_prompt_processor.h"
@@ -382,19 +379,6 @@ bool ModelRegistry::register_causalvlm_factory(std::string name,
   return true;
 }
 
-void ModelRegistry::register_dit_model_factory(const std::string& name,
-                                               DiTModelFactory factory) {
-  ModelRegistry* instance = get_instance();
-
-  if (instance->model_registry_[name].dit_model_factory != nullptr) {
-    SAFE_LOG_WARNING("DiT model factory for " << name
-                                              << " already registered.");
-  } else {
-    instance->model_registry_[name].dit_model_factory = factory;
-    instance->model_backend_[name] = "dit";
-  }
-}
-
 void ModelRegistry::register_model_backend(const std::string& name,
                                            const std::string& backend) {
   ModelRegistry* instance = get_instance();
@@ -486,11 +470,6 @@ CausalVLMFactory ModelRegistry::get_causalvlm_factory(
   return registration->second.factory;
 }
 
-DiTModelFactory ModelRegistry::get_dit_model_factory(const std::string& name) {
-  ModelRegistry* instance = get_instance();
-  return instance->model_registry_[name].dit_model_factory;
-}
-
 MultimodalProcessorFactory ModelRegistry::get_multimodal_processor_factory(
     const std::string& name) {
   ModelRegistry* instance = get_instance();
@@ -529,15 +508,6 @@ TokenizerArgsLoader ModelRegistry::get_tokenizer_args_loader(
   ModelRegistry* instance = get_instance();
 
   return instance->model_registry_[name].tokenizer_args_loader;
-}
-
-bool ModelRegistry::has_dit_model_factory(const std::string& name) {
-  ModelRegistry* instance = get_instance();
-  const auto it = instance->model_registry_.find(name);
-  if (it == instance->model_registry_.end()) {
-    return false;
-  }
-  return it->second.dit_model_factory != nullptr;
 }
 
 void ModelRegistry::register_graph_kv_capacity(const std::string& name,
@@ -730,53 +700,6 @@ std::unique_ptr<CausalVLM> create_vlm_model(const ModelContext& context) {
   LOG(ERROR) << "Unsupported model type: "
              << context.get_model_args().model_type()
              << " for model_impl=" << canonical_model_impl(model_impl);
-
-  return nullptr;
-}
-
-std::unique_ptr<DiTModel> create_dit_model(const DiTModelContext& context) {
-  const auto& config = DiTConfig::get_instance();
-  const bool python_impl =
-      ModelConfig::is_python_model_impl(context.model_impl());
-  const DiTModelPolicy* policy =
-      python_impl ? find_dit_model_policy(context.model_type()) : nullptr;
-  const bool python_npu =
-      python_impl && Platform::is_npu() &&
-      context.get_tensor_options().device().type() == Platform::type_torch();
-  validate_dit_vae_decode_dtype(
-      policy, config.dit_vae_decode_dtype(), python_npu);
-  if (config.w8a8_dynamic_enabled()) {
-    CHECK(python_npu && policy != nullptr && policy->online_quantization)
-        << "dit_online_quantization=w8a8_dynamic requires a Python pipeline "
-           "that implements it on Ascend NPU";
-  }
-  if (config.dit_minimax_h3_rainfusion_enabled()) {
-    CHECK(python_npu && policy != nullptr && policy->minimax_h3)
-        << "RainFusion requires Python MiniMax-H3 on Ascend NPU";
-  }
-  if (config.enable_cache_dit()) {
-    CHECK(policy != nullptr && policy->cache_dit)
-        << "Cache-DiT requires a Python pipeline that implements it";
-  }
-  if (config.dit_minimax_h3_vae_decoder_partition()) {
-    CHECK(policy != nullptr && policy->minimax_h3)
-        << "dit_minimax_h3_vae_decoder_partition requires Python MiniMax-H3";
-  }
-  if (python_impl) {
-    if (policy == nullptr || !python_npu) {
-      LOG(ERROR) << "Python DiT is unavailable for " << context.model_type()
-                 << " on " << context.get_tensor_options().device();
-      return nullptr;
-    }
-    policy->validate(context);
-    return std::make_unique<PyDiTModel>(context);
-  }
-  auto factory = ModelRegistry::get_dit_model_factory(context.model_type());
-  if (factory) {
-    return factory(context);
-  }
-  LOG(INFO) << "DiT Model type: " << context.model_type();
-  LOG(ERROR) << "Unsupported model type: " << context.model_type();
 
   return nullptr;
 }

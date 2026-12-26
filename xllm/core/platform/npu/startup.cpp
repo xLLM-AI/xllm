@@ -42,7 +42,6 @@ limitations under the License.
 #include <vector>
 
 #include "core/framework/config/distributed_config.h"
-#include "core/framework/config/dit_config.h"
 #include "core/framework/config/model_config.h"
 #include "core/platform/device_name_utils.h"
 #include "core/platform/npu/native_host_path.h"
@@ -731,21 +730,6 @@ std::vector<int32_t> default_npu_cpu_affinity(int32_t node_rank,
 
 bool initialize_npu_startup(std::optional<int32_t> device_index) {
   CHECK_GE(device_index.value_or(0), 0);
-  const auto& model_config = ModelConfig::get_instance();
-  const auto& dit_config = DiTConfig::get_instance();
-  const bool rainfusion = dit_config.dit_sparse_attention_enabled() &&
-                          dit_config.dit_sparse_attention_sparsity() > 0.0;
-  if (model_config.backend() == "dit" &&
-      ModelConfig::is_python_model_impl(model_config.model_impl()) &&
-      (dit_config.dit_laser_attention_enabled() || rainfusion)) {
-    try {
-      py::module_::import(/*name=*/"xllm.python")
-          .attr(/*key=*/"configure_mindiesd_ops")();
-    } catch (const py::error_already_set& error) {
-      LOG(ERROR) << error.what();
-      return false;
-    }
-  }
   if (!configure_bundled_npu_ops()) {
     return false;
   }

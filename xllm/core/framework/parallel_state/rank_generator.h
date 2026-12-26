@@ -23,8 +23,6 @@ limitations under the License.
 #include <unordered_map>
 #include <vector>
 
-#include "core/framework/config/dit_config.h"
-
 namespace xllm {
 
 /*
@@ -101,9 +99,6 @@ class RankGenerator final {
 
     for (auto& group_name : group_order) {
       auto sub_group_ranks = get_ranks(group_name, group_ranks, group_order);
-      if (::xllm::DiTConfig::get_instance().dit_debug_print()) {
-        print_ranks(group_name, sub_group_ranks);
-      }
       group_mapping.insert({group_name, sub_group_ranks});
     }
     return group_mapping;
@@ -179,21 +174,6 @@ class RankGenerator final {
     }
 
     return ranks;
-  }
-
-  void print_ranks(const std::string& group_query,
-                   const std::vector<std::vector<int32_t>>& ranks) {
-    std::stringstream ss;
-    ss << "Ranks for query '" << group_query << "':" << std::endl;
-    for (size_t i = 0; i < ranks.size(); i++) {
-      ss << "  Group " << i << ": [";
-      for (size_t j = 0; j < ranks[i].size(); j++) {
-        ss << ranks[i][j];
-        if (j < ranks[i].size() - 1) ss << ", ";
-      }
-      ss << "]" << std::endl;
-    }
-    LOG(INFO) << ss.str();
   }
 
   static std::vector<int32_t> prefix_product(

@@ -32,6 +32,14 @@ class ShmChannel final : public CommChannel {
                       std::unique_ptr<RpcChannel> rpc);
   ~ShmChannel() override;
 
+  google::protobuf::RpcChannel& rpc_channel() override;
+  SharedMemoryTransport* input_shared_memory() const override {
+    return input_shm_manager_.get();
+  }
+  SharedMemoryTransport* output_shared_memory() const override {
+    return output_shm_manager_.get();
+  }
+
   bool hello() override;
 
   bool allocate_kv_cache(const KVCacheAllocation& allocation) override;
@@ -70,10 +78,6 @@ class ShmChannel final : public CommChannel {
       const ForwardInput& input,
       folly::Promise<std::optional<RawForwardOutput>>& promise,
       ForwardInputEncoding* encoding = nullptr) override;
-
-  void execute_dit_model_async(
-      const DiTForwardInput& input,
-      folly::Promise<std::optional<RawForwardOutput>>& promise) override;
 
   void execute_vlm_model_async(
       const ForwardInput& input,

@@ -40,7 +40,6 @@ limitations under the License.
 #include "core/util/tensor_helper.h"
 #include "platform/device.h"
 #include "platform/platform.h"
-#include "runtime/dit_forward_params.h"
 #include "runtime/forward_runtime_state.h"
 
 namespace butil {
@@ -92,7 +91,7 @@ class WorkerType {
     INVALID = 0,
     LLM,         // LLM
     VLM,         // VLM
-    DIT,         // DIT
+    EXTERNAL,    // In-process endpoint supplied by a backend
     ELM,         // Embedding LM
     EVLM,        // Embedding VLM
     MMEVLM = 7,  // Encoder Embedding VLM
@@ -104,8 +103,8 @@ class WorkerType {
       value_ = LLM;
     } else if (str == "VLM") {
       value_ = VLM;
-    } else if (str == "DIT") {
-      value_ = DIT;
+    } else if (str == "EXTERNAL") {
+      value_ = EXTERNAL;
     } else if (str == "ELM") {
       value_ = ELM;
     } else if (str == "EVLM") {
@@ -132,8 +131,8 @@ class WorkerType {
       return "LLM";
     } else if (this->value_ == VLM) {
       return "VLM";
-    } else if (this->value_ == DIT) {
-      return "DIT";
+    } else if (this->value_ == EXTERNAL) {
+      return "EXTERNAL";
     } else if (this->value_ == ELM) {
       return "ELM";
     } else if (this->value_ == EVLM) {
@@ -253,9 +252,6 @@ class ForwardOutput final {
   torch::Tensor expert_load_data;
   // EPLB prepare-attempt token completed by this worker.
   int64_t prepared_token = -1;
-
-  // dit output data
-  DiTForwardOutput dit_forward_output;
 };
 
 struct RawSampleOutput {
@@ -272,8 +268,6 @@ class RawForwardOutput final {
   std::vector<JsonObjectOutputError> json_object_errors;
   std::vector<int64_t> expert_load_data;
   int64_t prepared_token = -1;
-  // dit output data
-  DiTForwardOutput dit_forward_output;
 };
 
 }  // namespace xllm

@@ -25,7 +25,6 @@ limitations under the License.
 #include <string_view>
 #include <vector>
 
-#include "core/framework/model/model_type.h"
 #include "core/util/json_reader.h"
 #include "core/util/utils.h"
 #include "models/model_registry.h"
@@ -92,21 +91,9 @@ std::string get_model_type(const JsonReader& reader,
 std::string get_model_type(const std::filesystem::path& model_path,
                            std::string_view backend) {
   JsonReader reader;
-  const std::filesystem::path model_index_path =
-      model_path / "model_index.json";
-  if (std::filesystem::exists(model_index_path)) {
-    if (reader.parse(model_index_path.string())) {
-      if (auto value = reader.value<std::string>("_class_name")) {
-        return value.value();
-      }
-    }
-  }
-
   const std::filesystem::path config_json_path = model_path / "config.json";
   if (!std::filesystem::exists(config_json_path)) {
-    LOG(FATAL) << "Please check config.json or model_index.json file, one of "
-                  "them should exist in the model path: "
-               << model_path;
+    LOG(FATAL) << "Missing config.json in model path: " << model_path;
   }
   if (!reader.parse(config_json_path.string())) {
     LOG(FATAL) << "Failed to parse config.json file in model path: "
@@ -117,24 +104,7 @@ std::string get_model_type(const std::filesystem::path& model_path,
 }
 
 std::string get_model_backend(const std::filesystem::path& model_path) {
-  JsonReader reader;
-  const std::filesystem::path model_index_json_path =
-      model_path / "model_index.json";
-
-  if (std::filesystem::exists(model_index_json_path)) {
-    reader.parse(model_index_json_path);
-    if (reader.value<std::string>("_diffusers_version").has_value()) {
-      return "dit";
-    }
-    LOG(FATAL) << "Please check model_index.json file in model path: "
-               << model_path << ", it should contain _diffusers_version key.";
-  }
-
   return ModelRegistry::get_model_backend(get_model_type(model_path));
-}
-
-bool should_enable_mla(std::string_view model_type, std::string_view backend) {
-  return backend != "dit" && is_mla_model_type(model_type);
 }
 
 }  // namespace xllm

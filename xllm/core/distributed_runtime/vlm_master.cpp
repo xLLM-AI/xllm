@@ -42,6 +42,7 @@ limitations under the License.
 #include "core/framework/config/parallel_config_validation.h"
 #include "core/framework/config/service_config.h"
 #include "core/framework/config/speculative_config.h"
+#include "core/framework/model/model_type.h"
 #include "core/framework/model_loader/hf_model_config.h"
 #include "core/framework/multimodal/mm_codec.h"
 #include "core/framework/multimodal/mm_data.h"
@@ -145,7 +146,7 @@ VLMMaster::VLMMaster(const Options& options)
                              multimodal ? "causal_vlm" : "causal_lm");
 #endif
   options_.validate(model_type);
-  options_.enable_mla(should_enable_mla(model_type, options_.backend()));
+  options_.enable_mla(is_mla_model_type(model_type));
   const bool is_python_model = options_.uses_python_model();
   CHECK(!options_.enable_disagg_pd() ||
         options_.kv_cache_transfer_mode() == "PUSH" ||

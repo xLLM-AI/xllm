@@ -7,14 +7,9 @@ cc_library(
     model_registry.h
     speech_model.h
     models.h
-    dit/dit_model_policy.h
-    dit/minimax_h3_ref2va_topology.h
-    dit/py_dit_model.h
     py_model_helper.h
   SRCS
     model_registry.cpp
-    dit/dit_model_policy.cpp
-    dit/py_dit_model.cpp
     llm/py_causal_lm.cpp
     py_model_helper.cpp
   DEPS

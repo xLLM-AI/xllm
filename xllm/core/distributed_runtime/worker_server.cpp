@@ -52,9 +52,6 @@ limitations under the License.
 #endif
 #include "core/kv_cache/storage/kv_cache.h"
 #include "framework/model/model_params.h"
-#include "framework/parallel_state/collective_communicator.h"
-#include "framework/parallel_state/dit_collective_communicator.h"
-#include "framework/parallel_state/mapping_npu.h"
 #include "framework/state_dict/state_dict.h"
 #include "runtime/forward_params.h"
 #include "runtime/worker.h"
@@ -78,7 +75,8 @@ void WorkerServer::create_server(const runtime::Options& options,
                                  const torch::Device& d,
                                  ParallelArgs startup_parallel_args,
                                  int32_t local_rank,
-                                 WorkerType worker_type) {
+                                 WorkerType worker_type,
+                                 WorkerEndpointFactory factory) {
   const auto& master_node_addr = options.master_node_addr().value();
   if (options.enable_offline_inference()) {
     ExecutionConfig::get_instance()
@@ -121,7 +119,9 @@ void WorkerServer::create_server(const runtime::Options& options,
 #endif
 
   const int32_t global_rank = startup_parallel_args.rank();
-  auto worker_service = std::make_shared<WorkerService>(options, device);
+  std::shared_ptr<WorkerEndpoint> worker_service =
+      factory ? factory(options, d)
+              : std::make_shared<WorkerService>(options, d);
 
   std::string addr = net::get_route_ip(master_node_addr);
   if (addr.empty()) {
@@ -163,62 +163,10 @@ void WorkerServer::create_server(const runtime::Options& options,
     return;
   }
 
-  const ParallelArgs* parallel_args = nullptr;
-  std::unique_ptr<CollectiveCommunicatorBase> comm;
-  if (worker_type == WorkerType::DIT) {
-    auto dit_comm = std::make_unique<DiTCollectiveCommunicator>(
-        global_rank,
-        startup_parallel_args.world_size(),
-        options.dp_size(),
-        options.tp_size(),
-        options.sp_size(),
-        options.cfg_size(),
-        options.vae_size(),
-        options.text_encoder_tp_size());
-    comm = std::move(dit_comm);
-  } else {
-    auto common_comm = std::make_unique<CollectiveCommunicator>(
-        global_rank,
-        startup_parallel_args.world_size(),
-        startup_parallel_args.dp_size(),
-        startup_parallel_args.ep_size(),
-        startup_parallel_args.cp_size(),
-        options.eplb_worker_config(),
-        CollectiveTopologyOptions{
-            .kv_split_size = options.kv_split_size(),
-            .layerwise_split_size = options.layerwise_split_size(),
-            .enable_mm_encoder_dp = options.enable_mm_encoder_dp(),
-            .model_impl = options.model_impl()});
-    comm = std::move(common_comm);
-  }
-
-  comm->create_process_groups(master_node_addr, device);
-  parallel_args = comm->parallel_args();
-
-  ParallelArgs worker_parallel_args = *parallel_args;
-  const int32_t cp_group_size =
-      worker_parallel_args.cp_group_ == nullptr
-          ? 1
-          : worker_parallel_args.cp_group_->world_size();
-  const char* cp_sharding_stage =
-      options.cp_size() <= 1
-          ? "disabled"
-          : (Platform::uses_model_cp_sharding() ? "model" : "worker");
-  LOG(INFO) << "Worker CP config: cp_size=" << options.cp_size()
-            << ", cp_group_size=" << cp_group_size
-            << ", cp_sharding_stage=" << cp_sharding_stage
-            << ", instance_role=" << options.instance_role().to_string();
-
-  std::unique_ptr<Worker> worker = std::make_unique<Worker>(
-      worker_parallel_args, device, options, worker_type);
-  worker_service->set_worker(std::move(worker));
-  bool create_shm =
-      options.enable_shm() && input_shm_manager && output_shm_manager;
-  if (create_shm) {
-    worker_service->create_polling_shm_thread(std::move(input_shm_manager),
-                                              std::move(output_shm_manager));
-  }
-
+  worker_service->initialize(startup_parallel_args,
+                             worker_type,
+                             std::move(input_shm_manager),
+                             std::move(output_shm_manager));
   done.store(true);
 
   // Wait until Ctrl-C is pressed, then Stop() and Join() the server.
@@ -325,13 +273,6 @@ void WorkerServer::create_spawn_server(int32_t local_rank,
       options.enable_mm_encoder_dp() ? "1" : "0";
   std::string tp_size_str = std::to_string(options.tp_size());
   const char* tp_size_ptr = tp_size_str.c_str();
-  std::string sp_size_str = std::to_string(options.sp_size());
-  const char* sp_size_ptr = sp_size_str.c_str();
-  std::string cfg_size_str = std::to_string(options.cfg_size());
-  const char* cfg_size_ptr = cfg_size_str.c_str();
-  std::string text_encoder_tp_size_str =
-      std::to_string(options.text_encoder_tp_size());
-  const char* text_encoder_tp_size_ptr = text_encoder_tp_size_str.c_str();
   const std::string& indexer_cache_dtype = options.indexer_cache_dtype();
   const char* indexer_cache_dtype_ptr = indexer_cache_dtype.c_str();
   std::string enable_mtp_draft_body_tp1_str =
@@ -352,13 +293,6 @@ void WorkerServer::create_spawn_server(int32_t local_rank,
       options.enable_chunked_prefill() ? "1" : "0";
   const char* dp_fair_token_budget_ptr =
       options.enable_dp_fair_token_budget() ? "1" : "0";
-  const std::string vae_size_str = std::to_string(options.vae_size());
-  // A null entry here would truncate the graph arguments that follow.
-  const char* vae_size_ptr =
-      worker_type == WorkerType::DIT &&
-              ModelConfig::is_python_model_impl(options.model_impl())
-          ? vae_size_str.c_str()
-          : "1";
   const char* worker_type_ptr = worker_type.to_string();
   std::string spawn_worker_bin_path =
       options.spawn_worker_path() + "/spawn_worker";
@@ -400,14 +334,14 @@ void WorkerServer::create_spawn_server(int32_t local_rank,
                         max_encoder_cache_size_ptr,
                         dp_size_ptr,
                         tp_size_ptr,
-                        sp_size_ptr,
-                        cfg_size_ptr,
+                        "1",  // Reserved argv[27]
+                        "1",  // Reserved argv[28]
                         cp_size_ptr,
                         ep_size_ptr,
                         instance_role_ptr,
                         indexer_cache_dtype_ptr,
                         enable_mtp_draft_body_tp1_ptr,
-                        text_encoder_tp_size_ptr,
+                        "1",  // Reserved argv[34]
                         enable_probabilistic_draft_ptr,
                         kv_split_size_ptr,
                         options.model_impl().c_str(),
@@ -418,7 +352,7 @@ void WorkerServer::create_spawn_server(int32_t local_rank,
                         max_prefill_chunk_str.c_str(),
                         chunked_prefill_ptr,
                         dp_fair_token_budget_ptr,
-                        vae_size_ptr,
+                        "1",  // Reserved argv[45]
                         enable_graph_double_buffer_ptr,
                         graph_decode_batch_size_limit_str.c_str(),
                         layerwise_split_size_str.c_str(),
@@ -482,7 +416,8 @@ WorkerServer::WorkerServer(int32_t local_worker_idx,
                            const torch::Device& d,
                            const runtime::Options& options,
                            WorkerType worker_type,
-                           bool use_spawn_worker)
+                           bool use_spawn_worker,
+                           WorkerEndpointFactory factory)
     : server_name_("DistributeWorkerServer") {
   options.validate_startup();
   server_name_.append(std::to_string(options.server_idx()));
@@ -497,34 +432,24 @@ WorkerServer::WorkerServer(int32_t local_worker_idx,
                   "spawn workers or use --speculative_algorithm=MTP.";
   }
 
-  if (worker_type == WorkerType::LLM || worker_type == WorkerType::ELM ||
-      worker_type == WorkerType::VLM || worker_type == WorkerType::EVLM ||
-      worker_type == WorkerType::MMEVLM || worker_type == WorkerType::DIT) {
-    if (use_spawn_worker) {
-      // start worker in a spawn process(for offline inference worker.)
-      create_spawn_server(
-          local_worker_idx, done, parallel_args, d, options, worker_type);
-      return;
-    } else {
-      // worker process should handle SIGTREM and SIGINT signals.
-      signal(SIGINT, handle_signal);
-      signal(SIGTERM, handle_signal);
-
-      // start worker in a thread.
-      worker_thread_ =
-          std::make_unique<std::thread>(&WorkerServer::create_server,
-                                        this,
-                                        options,
-                                        std::ref(done),
-                                        d,
-                                        parallel_args,
-                                        local_worker_idx,
-                                        worker_type);
-    }
-  } else {
-    // TODO: support other model type later.
-    LOG(ERROR) << "Unsupported model type: " << worker_type;
+  if (use_spawn_worker) {
+    CHECK(!factory)
+        << "An external worker endpoint requires in-process workers";
+    create_spawn_server(
+        local_worker_idx, done, parallel_args, d, options, worker_type);
+    return;
   }
+  signal(SIGINT, handle_signal);
+  signal(SIGTERM, handle_signal);
+  worker_thread_ = std::make_unique<std::thread>(&WorkerServer::create_server,
+                                                 this,
+                                                 options,
+                                                 std::ref(done),
+                                                 d,
+                                                 parallel_args,
+                                                 local_worker_idx,
+                                                 worker_type,
+                                                 std::move(factory));
 }
 
 bool WorkerServer::sync_master_node(const std::string& master_node_addr,

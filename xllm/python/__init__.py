@@ -33,6 +33,12 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any
 
+# The wheel merges the two Python trees. A source checkout keeps the
+# backend beside xllm so imports have the same name in either layout.
+_omni_python = Path(__file__).resolve().parents[2] / "xllm-omni" / "python"
+if _omni_python.is_dir():
+    __path__.append(str(_omni_python))
+
 _runtime_kernels: ModuleType | None = None
 
 
@@ -43,14 +49,6 @@ def _load_kernel_package() -> ModuleType:
         if kernel_path not in sys.path:
             sys.path.insert(0, kernel_path)
     return importlib.import_module("xllm_kernel")
-
-
-def configure_mindiesd_ops() -> None:
-    """Register MindIE-SD paths before NPU startup for Laser and RainFusion."""
-    _load_kernel_package()
-    from xllm_kernel.ops import attention
-
-    attention.configure_mindiesd_ops()
 
 
 def initialize_runtime() -> None:

@@ -28,7 +28,7 @@ namespace xllm {
 enum class ServingMode : int8_t {
   LLM = 0,
   VLM = 1,
-  DIT = 2,
+  EXTERNAL = 2,
 };
 
 // Maps an engine-layer EngineType to its corresponding ServingMode.
@@ -40,7 +40,7 @@ inline ServingMode to_serving_mode(EngineType engine_type) {
     case EngineType::VLMSSM:
       return ServingMode::VLM;
     case EngineType::DIT:
-      return ServingMode::DIT;
+      return ServingMode::EXTERNAL;
     default:
       return ServingMode::LLM;
   }

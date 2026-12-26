@@ -18,8 +18,8 @@
 include(CMakePackageConfigHelpers)
 include(GNUInstallDirs)
 
-# Extensions import host registry functions at load time. This interface must
-# never link :models, :runtime, or another archive containing host singletons.
+# Extensions use the host's registry. Keep its static archives out of this
+# interface. Backends can link XLLM::core for explicit runtime dependencies.
 add_library(native_extension INTERFACE)
 add_library(XLLM::native_extension ALIAS native_extension)
 target_compile_features(native_extension INTERFACE cxx_std_20)
@@ -30,6 +30,7 @@ target_include_directories(native_extension INTERFACE
   $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/xllm>
   $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/xllm/core>
   $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/third_party>
+  $<BUILD_INTERFACE:${PROJECT_BINARY_DIR}>
   $<BUILD_INTERFACE:${PROJECT_BINARY_DIR}/xllm>
   $<BUILD_INTERFACE:${PROJECT_BINARY_DIR}/xllm/proto>
   $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
@@ -123,7 +124,9 @@ configure_package_config_file(
   ${PROJECT_SOURCE_DIR}/cmake/XLLMNativeConfig.cmake.in
   ${PROJECT_BINARY_DIR}/XLLMNativeConfig.cmake
   INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/XLLMNative)
-install(FILES ${PROJECT_BINARY_DIR}/XLLMNativeConfig.cmake
+install(FILES
+  ${PROJECT_BINARY_DIR}/XLLMNativeConfig.cmake
+  ${CMAKE_CURRENT_LIST_DIR}/cc_library.cmake
   DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/XLLMNative COMPONENT native_sdk)
 
 function(xllm_export_native_host target)
@@ -134,9 +137,8 @@ function(xllm_export_native_host target)
   if(_type STREQUAL "EXECUTABLE")
     set_target_properties(${target} PROPERTIES ENABLE_EXPORTS ON)
   elseif(_type STREQUAL "SHARED_LIBRARY")
-    # Python imports xllm_export with RTLD_LOCAL.  The loader promotes the
-    # module with RTLD_GLOBAL before opening an extension, so the host registry
-    # symbols must be present in the module's dynamic symbol table.
+    # Python imports xllm_export and its dependencies with RTLD_LOCAL. The
+    # loader promotes the library that owns the registries to RTLD_GLOBAL.
     target_link_options(${target} PRIVATE -Wl,--export-dynamic)
   endif()
 endfunction()

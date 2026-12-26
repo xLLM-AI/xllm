@@ -51,6 +51,12 @@ Neuware SDK and torch_mlu package. For MUSA builds, set `MUSA_HOME` and
 `TORCH_MUSA_PYTHONPATH` to the matching MUSA SDK and TorchMusa CMake package
 prefix. The consumer resolves these headers from its own vendor installation.
 
+The SDK exports `XLLM::core` for backends that use the shared runtime directly.
+It resolves to `libxllm_core.so` in the installed xLLM package. List
+`XLLM::core` before `XLLM::native_extension` in `target_link_libraries` so
+protobuf and Abseil symbols resolve to the host runtime before the linker
+searches Torch's static dependencies.
+
 ## Build an extension
 
 Use the installed interface target for headers, Torch's ABI flags, and backend
@@ -121,8 +127,10 @@ and factory call.
 The descriptor records the xLLM source revision, Torch version, compiler,
 standard library and C++ ABI, architecture, pointer width, enabled device
 support.
-The current descriptor is version 3; rebuild extensions with the matching SDK
-when updating xLLM.
+The current descriptor is version 4. Rebuild extensions with the matching SDK
+when updating xLLM. The NPU server automatically loads the bundled
+`libxllm_omni.so` before parsing command-line flags. Leave it out of
+`XLLM_NATIVE_LIBRARIES`.
 The loader checks these fields after the DSO's static initializers
 run and terminates startup on a mismatch. This check detects accidental ABI
 mismatches; it does not authenticate the extension.

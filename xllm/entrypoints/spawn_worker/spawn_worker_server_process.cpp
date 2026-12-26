@@ -75,15 +75,10 @@ int main(int argc, char* argv[]) {
   const auto parsed_cp_size = protocol::parse_int32(argv[29]);
   const auto kv_split_size =
       protocol::parse_int32(argv[protocol::kKvSplitSizeArgumentIndex]);
-  const int32_t vae_size = atoi(argv[protocol::kVaeSizeArgumentIndex]);
-  const int32_t text_encoder_tp_size =
-      atoi(argv[protocol::kTextEncoderTpSizeArgumentIndex]);
   const xllm::InstanceRole instance_role(argv[31]);
   if (world_size < 1 || global_rank < 0 || global_rank >= world_size ||
-      !parsed_cp_size || *parsed_cp_size < 1 || ep_size < 1 ||
-      text_encoder_tp_size < 1 || !kv_split_size || *kv_split_size < 0 ||
-      vae_size < 1 || world_size % vae_size != 0 ||
-      instance_role == xllm::InstanceRole::INVALID ||
+      !parsed_cp_size || *parsed_cp_size < 1 || ep_size < 1 || !kv_split_size ||
+      *kv_split_size < 0 || instance_role == xllm::InstanceRole::INVALID ||
       instance_role == xllm::InstanceRole::MIX) {
     LOG(ERROR) << "Invalid spawn worker topology: global_rank=" << global_rank
                << ", world_size=" << world_size << ", cp_size=" << argv[29]
@@ -222,8 +217,6 @@ int main(int argc, char* argv[]) {
   int64_t max_encoder_cache_size = static_cast<int64_t>(atoll(argv[24]));
   int32_t dp_size = atoi(argv[25]);
   int32_t tp_size = atoi(argv[26]);
-  int32_t sp_size = atoi(argv[27]);
-  int32_t cfg_size = atoi(argv[28]);
   const bool enable_probabilistic_draft =
       atoi(argv[protocol::kEnableProbabilisticDraftArgumentIndex]) > 0;
   const std::string model_impl(argv[protocol::kModelImplArgumentIndex]);
@@ -231,16 +224,11 @@ int main(int argc, char* argv[]) {
   const bool enable_mtp_draft_body_tp1 =
       atoi(argv[protocol::kEnableMtpDraftBodyTp1ArgumentIndex]) > 0;
   xllm::runtime::Options runner_options;
-  const bool is_dit_backend = worker_type == xllm::WorkerType::DIT;
-  const char* backend = is_dit_backend ? "dit" : "vlm";
+  const char* backend = "vlm";
   if (worker_type == xllm::WorkerType::LLM ||
       worker_type == xllm::WorkerType::ELM) {
     backend = "llm";
   }
-  const int32_t effective_sp_size = is_dit_backend ? sp_size : 1;
-  const int32_t effective_cfg_size = is_dit_backend ? cfg_size : 1;
-  const int32_t effective_text_encoder_tp_size =
-      is_dit_backend ? text_encoder_tp_size : 1;
   const xllm::PrefillPolicy prefill_policy(max_tokens_per_batch,
                                            *prefill_chunk,
                                            *chunked_prefill,
@@ -275,10 +263,6 @@ int main(int argc, char* argv[]) {
       .layerwise_split_size(*layerwise_split)
       .enable_mm_encoder_dp(*encoder_dp)
       .tp_size(tp_size)
-      .sp_size(effective_sp_size)
-      .cfg_size(effective_cfg_size)
-      .vae_size(is_dit_backend ? vae_size : 1)
-      .text_encoder_tp_size(effective_text_encoder_tp_size)
       .enable_shm(enable_shm > 0)
       .input_shm_size(input_shm_size)
       .output_shm_size(output_shm_size)
@@ -339,8 +323,6 @@ int main(int argc, char* argv[]) {
       << ", max_tokens_for_graph_mode = " << max_tokens_for_graph_mode
       << ", max_encoder_cache_size = " << max_encoder_cache_size
       << ", dp_size = " << dp_size << ", tp_size = " << tp_size
-      << ", sp_size = " << sp_size << ", cfg_size = " << cfg_size
-      << ", text_encoder_tp_size = " << text_encoder_tp_size
       << ", indexer_cache_dtype = " << indexer_cache_dtype
       << ", enable_mtp_draft_body_tp1 = " << enable_mtp_draft_body_tp1
       << ", enable_probabilistic_draft = " << enable_probabilistic_draft

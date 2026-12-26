@@ -24,7 +24,7 @@ namespace xllm::spawn_worker_protocol {
 
 inline constexpr int32_t kIndexerCacheDtypeArgumentIndex = 32;
 inline constexpr int32_t kEnableMtpDraftBodyTp1ArgumentIndex = 33;
-inline constexpr int32_t kTextEncoderTpSizeArgumentIndex = 34;
+// Keep the reserved slots for compatibility with existing worker launches.
 inline constexpr int32_t kEnableProbabilisticDraftArgumentIndex = 35;
 inline constexpr int32_t kKvSplitSizeArgumentIndex = 36;
 inline constexpr int32_t kModelImplArgumentIndex = 37;
@@ -35,9 +35,7 @@ inline constexpr int32_t kUseDecodeOnlyLoadArgumentIndex = 41;
 inline constexpr int32_t kPrefillChunkArgumentIndex = 42;
 inline constexpr int32_t kEnableChunkedPrefillArgumentIndex = 43;
 inline constexpr int32_t kEnableDpFairTokenBudgetArgumentIndex = 44;
-inline constexpr int32_t kVaeSizeArgumentIndex = 45;
-inline constexpr int32_t kEnableGraphDoubleBufferArgumentIndex =
-    kVaeSizeArgumentIndex + 1;
+inline constexpr int32_t kEnableGraphDoubleBufferArgumentIndex = 46;
 inline constexpr int32_t kAclGraphDecodeBatchSizeLimitArgumentIndex =
     kEnableGraphDoubleBufferArgumentIndex + 1;
 inline constexpr int32_t kLayerwiseSplitSizeArgumentIndex =

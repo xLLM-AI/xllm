@@ -61,7 +61,7 @@ class BuildCommandsTest(unittest.TestCase):
     def _build_targets(self, command: Command) -> None:
         command.build_cmake_targets(self.ext, [], ["--config", "Release", "-j8"], self.env, str(self.extdir))
 
-    def test_product_build_excludes_tests_and_shares_one_build_invocation(self) -> None:
+    def test_product_build_stages_omni_after_native_host_without_tests(self) -> None:
         command = self._command(self.setup.ExtBuild)
         for export in (True, False):
             with self.subTest(export=export), ExitStack() as stack:
@@ -87,7 +87,7 @@ class BuildCommandsTest(unittest.TestCase):
                     "cmake", str(self.cmake_dir), str(self.extdir), self.env
                 )
 
-                configure, build = call.call_args_list
+                configure, build, omni = call.call_args_list
                 self.assertEqual(configure.args[0][-1], "-DBUILD_TESTING=OFF")
                 targets = build.args[0][build.args[0].index("--target") + 1 :]
                 expected = ["xllm", "mooncake_master", "mooncake_client", "stage_mooncake_ha_runtime"]
@@ -95,6 +95,12 @@ class BuildCommandsTest(unittest.TestCase):
                     expected.append("export_module")
                 self.assertEqual(targets, expected)
                 self.assertEqual(build.kwargs["env"], self.env)
+                self.assertEqual(
+                    omni.args[0],
+                    [sys.executable, "setup.py", "build", "--build-lib", str(self.extdir.parent)],
+                )
+                self.assertEqual(Path(omni.kwargs["cwd"]), self.root / "xllm-omni")
+                self.assertEqual(omni.kwargs["env"]["XLLM_BUILD_DIR"], str(self.cmake_dir))
 
         self.assertFalse((self.root / "build" / "xllm").exists())
 

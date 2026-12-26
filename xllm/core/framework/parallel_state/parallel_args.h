@@ -68,49 +68,6 @@ struct ParallelArgs {
         dp_local_process_group_(dp_local_process_group),
         dp_size_(dp_size) {}
 
-  ParallelArgs(int32_t rank,
-               int32_t world_size,
-               int32_t dp_size,
-               int32_t tp_size,
-               int32_t sp_size,
-               int32_t cfg_size,
-               int32_t vae_size,
-               int32_t text_encoder_tp_size,
-               ProcessGroup* process_group)
-      : rank_(rank),
-        world_size_(world_size),
-        dp_size_(dp_size),
-        tp_size_(tp_size),
-        sp_size_(sp_size),
-        cfg_size_(cfg_size),
-        vae_size_(vae_size),
-        text_encoder_tp_size_(text_encoder_tp_size),
-        process_group_(process_group) {}
-
-  int32_t get_group_size_by_type(const std::string& group_type) const {
-    if (group_type == "tp") {
-      return tp_size();
-    } else if (group_type == "sp") {
-      return sp_size();
-    } else if (group_type == "cfg") {
-      return cfg_size();
-    } else if (group_type == "dp") {
-      return dp_size();
-    } else if (group_type == "ep") {
-      return ep_size();
-    } else if (group_type == "vae") {
-      return vae_size();
-    } else if (group_type == "text_encoder_tp") {
-      return text_encoder_tp_size();
-    } else if (group_type == "cp") {
-      return cp_size();
-    } else {
-      LOG(FATAL) << "get unexpected group_type: " << group_type;
-      return 1;
-    }
-    return 1;
-  }
-
   // rank of current process
   PROPERTY(int32_t, rank) = 0;
 
@@ -138,15 +95,6 @@ struct ParallelArgs {
 
   // sp size
   PROPERTY(int32_t, sp_size) = 1;
-
-  // cfg size
-  PROPERTY(int32_t, cfg_size) = 1;
-
-  // cfg size
-  PROPERTY(int32_t, vae_size) = 1;
-
-  // text encoder tensor parallel size
-  PROPERTY(int32_t, text_encoder_tp_size) = 1;
 
   // Derived PCP rank of the current process within its DP group. The public
   // cp_rank name is retained for compatibility.
@@ -229,14 +177,6 @@ struct ParallelArgs {
   // the bootstrap keys for each logical group independent.
   std::string python_rendezvous_host_;
   int32_t python_rendezvous_port_ = 0;
-
-  // ProcessGroups for DiT models
-  ProcessGroup* dit_tp_group_ = nullptr;
-  ProcessGroup* dit_sp_group_ = nullptr;
-  ProcessGroup* dit_cfg_group_ = nullptr;
-  ProcessGroup* dit_dp_group_ = nullptr;
-  ProcessGroup* dit_vae_group_ = nullptr;
-  ProcessGroup* dit_text_encoder_tp_group_ = nullptr;
 };
 
 }  // namespace xllm

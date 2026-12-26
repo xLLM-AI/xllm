@@ -31,7 +31,6 @@
 #include "core/framework/config/service_config.h"
 #include "core/framework/config/speculative_config.h"
 #include "core/kv_cache/manager/kv_cache_manager.h"
-#include "core/scheduler/dit_scheduler.h"
 #include "core/scheduler/request_output_dispatcher.h"
 #include "core/scheduler/scheduler_notifier_test_peer.h"
 #include "core/util/tensor_helper.h"
@@ -855,101 +854,6 @@ TEST(ContinuousSchedulerTest, ResponseWorkersUseInstanceThreadCount) {
     scheduler.wait_for_responses();
     EXPECT_TRUE(all_responses_started);
   }
-}
-
-TEST(DiTAsyncResponseProcessorTest, CancelledVideoReturnsErrorToWaitingCaller) {
-  int responses = 0;
-  DiTRequestState state(
-      DiTInputParams{},
-      DiTGenerationParams{},
-      [&responses](const DiTRequestOutput& output) {
-        ++responses;
-        EXPECT_TRUE(output.cancelled);
-        EXPECT_TRUE(output.outputs.empty());
-        EXPECT_TRUE(output.status.has_value());
-        if (output.status) {
-          EXPECT_EQ(output.status->code(), StatusCode::CANCELLED);
-        }
-        return true;
-      },
-      DiTRequestKind::kVideo);
-  auto request =
-      std::make_shared<DiTRequest>("video", "", "", std::move(state));
-  DiTAsyncResponseProcessor processor(/*num_response_handling_threads=*/1,
-                                      /*disable_log_stats=*/true);
-  ResponseGate gate;
-  DiTRequestState blocker(
-      DiTInputParams{},
-      DiTGenerationParams{},
-      [&gate](const DiTRequestOutput&) {
-        gate.wait_until_released();
-        return true;
-      },
-      DiTRequestKind::kImage);
-  processor.process_failed_request(
-      std::make_shared<DiTRequest>("blocker", "", "", std::move(blocker)),
-      Status(StatusCode::INVALID_ARGUMENT, "invalid request"));
-  EXPECT_TRUE(gate.wait_for_entries());
-  processor.process_completed_request(request);
-  request->set_cancel();
-  gate.release();
-  processor.wait_completion();
-  EXPECT_EQ(responses, 1);
-}
-
-TEST(DiTAsyncResponseProcessorTest, CancelledCandidatesEachCompleteOnce) {
-  DiTAsyncResponseProcessor processor(/*num_response_handling_threads=*/1,
-                                      /*disable_log_stats=*/true);
-  std::vector<int32_t> responses(2);
-  for (size_t i = 0; i < responses.size(); ++i) {
-    DiTRequestState state(
-        DiTInputParams{},
-        DiTGenerationParams{},
-        [&responses, i](const DiTRequestOutput& output) {
-          EXPECT_TRUE(output.cancelled);
-          EXPECT_EQ(output.request_id, std::to_string(i));
-          EXPECT_TRUE(output.outputs.empty());
-          ++responses[i];
-          return true;
-        },
-        DiTRequestKind::kVideo);
-    state.control = std::make_shared<DiTRequestControl>();
-    state.control->cancelled.store(true);
-    processor.process_completed_request(std::make_shared<DiTRequest>(
-        std::to_string(i), "", "", std::move(state)));
-  }
-  processor.wait_completion();
-  EXPECT_EQ(responses, (std::vector<int32_t>{1, 1}));
-}
-
-TEST(DiTAsyncResponseProcessorTest, ResponseWorkersUseExplicitThreadCount) {
-  ScopedConfigValue<int32_t> global_response_threads(
-      ServiceConfig::get_instance().num_response_handling_threads(), 1);
-  auto gate = std::make_shared<ResponseGate>();
-  DiTAsyncResponseProcessor processor(/*num_response_handling_threads=*/2,
-                                      /*disable_log_stats=*/true);
-  for (int32_t i = 0; i < 2; ++i) {
-    DiTRequestState state(
-        DiTInputParams{},
-        DiTGenerationParams{},
-        [gate](const DiTRequestOutput& /*output*/) {
-          gate->wait_until_released();
-          return true;
-        },
-        DiTRequestKind::kImage);
-    auto request = std::make_shared<DiTRequest>(std::to_string(i),
-                                                /*x_request_id=*/"",
-                                                /*x_request_time=*/"",
-                                                std::move(state));
-    processor.process_failed_request(
-        std::move(request),
-        Status(StatusCode::INVALID_ARGUMENT, "invalid request"));
-  }
-
-  const bool all_responses_started = gate->wait_for_entries(/*count=*/2);
-  gate->release();
-  processor.wait_completion();
-  EXPECT_TRUE(all_responses_started);
 }
 
 TEST(EnginePrefixCacheTest, FullAttentionDecodeStillReusesKvPrefixes) {

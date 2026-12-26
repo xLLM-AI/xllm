@@ -17,7 +17,6 @@ limitations under the License.
 
 #include "core/framework/config/disagg_pd_config.h"
 #include "core/framework/config/distributed_config.h"
-#include "core/framework/config/dit_config.h"
 #include "core/framework/config/eplb_config.h"
 #include "core/framework/config/execution_config.h"
 #include "core/framework/config/kernel_config.h"
@@ -60,7 +59,6 @@ const std::vector<OptionCategory>& HelpFormatter::option_categories() {
       ProfileConfig::option_category(),
       ExecutionConfig::option_category(),
       KernelConfig::option_category(),
-      DiTConfig::option_category(),
   };
   return kOptionCategories;
 }

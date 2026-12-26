@@ -149,9 +149,6 @@ Current support covers ordinary non-PD text inference with prefix caching enable
 | `cp_size` | `int32` | `1` | Context parallel size. Backend and model support is required; `1` disables context parallelism. |
 | `kv_split_size` | `int32` | `1` | KV Cache split width. `0` falls back to `cp_size` (legacy). `1` disables KV split: each CP rank stores the full KV and skips the prefix AllGather. Other K values (K divides `cp_size`) shard KV across K ranks while token-CP still uses `cp_size`. |
 | `tp_size` | `int64` | `1` | Tensor parallelism size. Only used for DiT models. |
-| `sp_size` | `int64` | `1` | Sequence parallelism size. Only used for DiT models. |
-| `cfg_size` | `int64` | `1` | Classifier-free guidance parallelism size. Only used for DiT models. |
-| `vae_size` | `int64` | `1` | VAE patch parallelism size. Only used for DiT models. |
 | `communication_backend` | `string` | `"hccl"` | NPU communication backend, for example `lccl` or `hccl`. Uses `hccl` when DP is enabled. |
 | `enable_mm_encoder_dp` | `bool` | `false` | Whether to enable encoder data parallelism for multimodal models. |
 | `enable_multi_stream_parallel` | `bool` | `false` | Whether to enable computation/communication parallelism with two streams and two micro batches in the prefill stage. See [Multi-Stream Parallelism](/en/features/multi_streams/). |
@@ -257,6 +254,10 @@ Current support covers ordinary non-PD text inference with prefix caching enable
 
 | Parameter | Type | Default | Description |
 |:----------|:-----|:--------|:------------|
+| `sp_size` | `int32` | `1` | Sequence parallelism size. |
+| `cfg_size` | `int32` | `1` | Classifier-free guidance parallelism size. |
+| `vae_size` | `int32` | `1` | VAE patch parallelism size. |
+| `text_encoder_tp_size` | `int32` | `1` | Text encoder tensor parallelism size. |
 | `max_requests_per_batch` | `int32` | `1` | Maximum number of requests per batch. |
 | `enable_cache_dit` | `bool` | `false` | Enable optional Cache-DiT for Python eager FLUX.1-dev, FLUX.1 Fill, FLUX.1 Canny, MiniMax-H3 T2VA, MiniMax-H3 Ref2VA on supported 4- or 8-NPU Ascend 910B2 or 4-, 8-, or 16-NPU Ascend A3 layouts, and Wan2.1 / Wan2.2 I2V. Requires resident weights. |
 | `cache_dit_config` | `string` | `""` | JSON file containing Cache-DiT parameter overrides. Request fields override these values. |

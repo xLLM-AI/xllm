@@ -80,7 +80,7 @@ constexpr NativeLibraryBuildInfo native_library_build_info() {
   constexpr uint64_t kStandardLibraryVersion = 0;
 #endif
 
-  return {3,
+  return {4,
           sizeof(NativeLibraryBuildInfo),
           NATIVE_LIBRARY_BUILD_REVISION,
           NATIVE_LIBRARY_BUILD_VERSION,
@@ -102,6 +102,10 @@ constexpr NativeLibraryBuildInfo native_library_build_info() {
 // existing register_* APIs, but must not query factories. Loaded libraries stay
 // resident until process exit; unloading is unsupported.
 void load_native_libraries();
+
+// Look up a backend shipped next to the server executable. Core-only builds
+// have no bundled library and still support user-provided native extensions.
+void* load_bundled_native_library(const char* name);
 
 }  // namespace xllm
 

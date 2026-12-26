@@ -149,9 +149,6 @@ xLLM 使用 gflags 管理服务启动参数。`--model <PATH>` 是唯一必填�
 | `cp_size` | `int32` | `1` | Context parallel 规模，需要后端和模型支持；设为 `1` 表示禁用 context parallel。|
 | `kv_split_size` | `int32` | `1` | KV Cache split 宽度；`0` 表示沿用 `cp_size`（旧行为），`1` 表示不切分 KV（每个 CP rank 存储完整 KV 并跳过 prefix AllGather），其他可整除 `cp_size` 的 K 表示 KV 在 K 个 rank 间分片，而 token-CP 仍使用 `cp_size`。 |
 | `tp_size` | `int64` | `1` | Tensor parallel 规模，仅 DiT 模型使用。 |
-| `sp_size` | `int64` | `1` | Sequence parallel 规模，仅 DiT 模型使用。 |
-| `cfg_size` | `int64` | `1` | Classifier-free guidance parallel 规模，仅 DiT 模型使用。 |
-| `vae_size` | `int64` | `1` | VAE patch parallel 规模，仅 DiT 模型使用。 |
 | `communication_backend` | `string` | `"hccl"` | NPU 通信后端，例如 `lccl`、`hccl`；启用 DP 时使用 `hccl`。 |
 | `enable_mm_encoder_dp` | `bool` | `false` | 是否为多模态模型启用 encoder data parallel。 |
 | `enable_multi_stream_parallel` | `bool` | `false` | 是否在 prefill 阶段通过双 stream 和双 micro batch 启用计算通信并行；详见 [多流并行](/zh/features/multi_streams/)。 |
@@ -257,6 +254,10 @@ xLLM 使用 gflags 管理服务启动参数。`--model <PATH>` 是唯一必填�
 
 | 参数名称 | 类型 | 默认值 | 参数含义 |
 |:---------|:-----|:-------|:---------|
+| `sp_size` | `int32` | `1` | Sequence parallel 规模。 |
+| `cfg_size` | `int32` | `1` | Classifier-free guidance parallel 规模。 |
+| `vae_size` | `int32` | `1` | VAE patch parallel 规模。 |
+| `text_encoder_tp_size` | `int32` | `1` | 文本编码器的张量并行规模。 |
 | `max_requests_per_batch` | `int32` | `1` | 每个 batch 的最大 request 数。 |
 | `enable_cache_dit` | `bool` | `false` | 为 Python eager 的 FLUX.1-dev、FLUX.1 Fill、FLUX.1 Canny、MiniMax-H3 T2VA、4、8 或 16 张昇腾 A3 NPU 上的 MiniMax-H3 Ref2VA 及 Wan2.1、Wan2.2 I2V 启用可选 Cache-DiT，需要常驻权重。 |
 | `cache_dit_config` | `string` | `""` | Cache-DiT 参数覆盖的 JSON 文件路径，请求中的显式字段优先。 |
