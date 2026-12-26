@@ -131,21 +131,6 @@ class RpcChannel final : public CommChannel {
   bool send_kv_cache_request(const KVCacheAllocation& allocation,
                              bool with_transfer);
 
-  bool execute_llm_model_with_brpc(
-      const ForwardInput& input,
-      folly::Promise<std::optional<RawForwardOutput>>& promise,
-      ForwardInputEncoding* encoding = nullptr);
-
-  bool execute_dit_model_with_brpc(
-      const DiTForwardInput& input,
-      folly::Promise<std::optional<RawForwardOutput>>& promise);
-
-  bool execute_vlm_model_with_brpc(
-      const ForwardInput& input,
-      folly::Promise<std::optional<RawForwardOutput>>& promise,
-      ForwardInputEncoding* encoding = nullptr);
-
- private:
   std::optional<uint32_t> cache_allocation_version_;
   bool supports_draft_cache_allocation_ = false;
   brpc::Channel channel_;
@@ -160,33 +145,6 @@ class InitModelClosure : public google::protobuf::Closure {
   proto::Status response;
   brpc::Controller cntl;
   folly::Promise<bool> promise;
-};
-
-class ExecuteLLMModelClosure final : public google::protobuf::Closure {
- public:
-  void Run() override;
-
-  proto::LLMForwardResponse pb_output;
-  brpc::Controller cntl;
-  folly::Promise<std::optional<RawForwardOutput>> promise;
-};
-
-class ExecuteVLMModelClosure final : public google::protobuf::Closure {
- public:
-  void Run() override;
-
-  proto::VLMForwardResponse pb_output;
-  brpc::Controller cntl;
-  folly::Promise<std::optional<RawForwardOutput>> promise;
-};
-
-class ExecuteDITModelClosure final : public google::protobuf::Closure {
- public:
-  void Run() override;
-
-  proto::DITForwardResponse pb_output;
-  brpc::Controller cntl;
-  folly::Promise<std::optional<RawForwardOutput>> promise;
 };
 
 class TransferBlocksClosure : public google::protobuf::Closure {

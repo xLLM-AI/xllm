@@ -185,15 +185,6 @@ void allocate_prefill(KVCacheManager& pool, Sequence& sequence) {
   CHECK(allocated) << "block manager pool ran out of blocks";
 }
 
-// Moves a prefilled sequence into the decode stage: KV cache covers the prompt
-// and one token has been sampled.
-void advance_to_decode(KVCacheManager& pool, Sequence& sequence) {
-  sequence.kv_state().set_kv_cache_tokens_num(sequence.num_prompt_tokens());
-  sequence.append_token(Token(/*id=*/1));
-  const bool allocated = pool.allocate(&sequence);
-  CHECK(allocated) << "block manager pool ran out of blocks";
-}
-
 // A decode batch of `batch_size` sequences with blocks allocated from a shared
 // pool, ready for prepare_forward_input. Blocks are released on destruction so
 // the pool can be reused across iterations.
@@ -207,9 +198,14 @@ class DecodeBatchFixture final {
     for (size_t i = 0; i < batch_size; ++i) {
       sequences_.emplace_back(
           sequence_fixture.make_sequence(i, kDecodePromptTokens));
-      allocate_prefill(*pool_, *sequences_.back());
-      advance_to_decode(*pool_, *sequences_.back());
-      batch_.add(sequences_.back().get());
+      auto* sequence = sequences_.back().get();
+      allocate_prefill(*pool_, *sequence);
+      sequence->kv_state().set_kv_cache_tokens_num(
+          sequence->num_prompt_tokens());
+      sequence->append_token(Token(/*id=*/1));
+      const bool allocated = pool_->allocate(sequence);
+      CHECK(allocated) << "block manager pool ran out of blocks";
+      batch_.add(sequence);
     }
   }
 
@@ -399,7 +395,7 @@ void BM_ForwardOutput_ToProto(benchmark::State& state) {
 
   for (auto _ : state) {
     pb_output.Clear();
-    CHECK(encode_llm_output(forward_output, /*stats=*/{}, &pb_output));
+    CHECK(encode_output(forward_output, /*stats=*/{}, pb_output));
     do_not_optimize(pb_output.outputs_size());
   }
   state.SetItemsProcessed(static_cast<int64_t>(state.iterations()) *
@@ -422,11 +418,11 @@ void BM_ForwardOutput_FromProto(benchmark::State& state) {
   forward_output.sample_output.next_tokens = next_tokens;
   forward_output.sample_output.logprobs = token_logprobs;
   proto::LLMForwardResponse pb_output;
-  CHECK(encode_llm_output(forward_output, /*stats=*/{}, &pb_output));
+  CHECK(encode_output(forward_output, /*stats=*/{}, pb_output));
 
   for (auto _ : state) {
     RawForwardOutput raw_output;
-    CHECK(decode_llm_output(pb_output, raw_output));
+    CHECK(decode_output(pb_output, raw_output));
     do_not_optimize(raw_output.outputs.data());
   }
   state.SetItemsProcessed(static_cast<int64_t>(state.iterations()) *

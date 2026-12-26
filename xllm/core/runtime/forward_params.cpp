@@ -163,6 +163,7 @@ bool add_attention_to_plan(const Attention& source,
 
 void copy_forward_request_metadata(const ForwardInput& source,
                                    ForwardInput& target) {
+  target.input_host_sample_count = source.input_host_sample_count;
   target.transfer_kv_infos = source.transfer_kv_infos;
   target.skip_sampling_for_logits_only = source.skip_sampling_for_logits_only;
   target.lm_head_output = source.lm_head_output;
@@ -175,7 +176,6 @@ void copy_forward_request_metadata(const ForwardInput& source,
 
 void copy_forward_metadata(const ForwardInput& source, ForwardInput& target) {
   copy_forward_request_metadata(source, target);
-  target.input_host_sample_count = source.input_host_sample_count;
   target.runtime.cache_lease = source.runtime.cache_lease;
   target.runtime.kv_slot_layout = source.runtime.kv_slot_layout;
   target.runtime.metadata_ready_event = source.runtime.metadata_ready_event;
@@ -277,8 +277,7 @@ ForwardInput prepare_forward_input(const ForwardInput& source,
     }
   }
 
-  if (detail::supports_contiguous_input_buffer(device.type()) &&
-      ExecutionConfig::get_instance().use_contiguous_input_buffer()) {
+  if (detail::use_contiguous_input_buffer(device)) {
     ForwardInput target;
     if (materialize_contiguous_input(source, device, target)) {
       return target;
@@ -304,33 +303,28 @@ ForwardInput prepare_forward_input(const ForwardInput& source,
   return target;
 }
 
-void copy_forward_clone_fields(const ForwardInput& source,
-                               ForwardInput& target) {
-  target.runtime = source.runtime;
-  copy_forward_request_metadata(source, target);
-  target.input_host_sample_count = source.input_host_sample_count;
-  target.token_ids = source.token_ids;
-  target.positions = source.positions;
-  target.token_ids_host = source.token_ids_host;
-  target.positions_host = source.positions_host;
-  target.sampling_params = source.sampling_params;
-}
-
-void clear_independent_draft_mapping(AttentionInput& attention,
-                                     bool shared_full_cache) {
-  if (!shared_full_cache) {
-    attention.host.shared_full_block_table = torch::Tensor();
-    attention.host.shared_full_slot_mapping = torch::Tensor();
-    attention.device.shared_full_block_table = torch::Tensor();
-    attention.device.shared_full_slot_mapping = torch::Tensor();
-  }
-}
-
 }  // namespace
+
+bool detail::use_contiguous_input_buffer(
+    [[maybe_unused]] const torch::Device& device) {
+#if defined(USE_CUDA) || defined(USE_NPU) || defined(USE_MLU) || \
+    defined(USE_MUSA)
+  return device.type() == Platform::type_torch() &&
+         ExecutionConfig::get_instance().use_contiguous_input_buffer();
+#else
+  return false;
+#endif
+}
 
 ForwardInput ForwardInput::clone() const {
   ForwardInput target;
-  copy_forward_clone_fields(*this, target);
+  target.runtime = runtime;
+  copy_forward_request_metadata(*this, target);
+  target.token_ids = token_ids;
+  target.positions = positions;
+  target.token_ids_host = token_ids_host;
+  target.positions_host = positions_host;
+  target.sampling_params = sampling_params;
   target.input_params = input_params.clone();
   return target;
 }
@@ -349,14 +343,14 @@ ForwardInput ForwardInput::to(const torch::Device& device,
 
 ForwardInput make_llm_draft_input(const ForwardInput& target,
                                   bool shared_full_cache) {
-  CHECK(!target.uses_vlm_transport() ||
-        !target.runtime.input_host_buffer_has_layout ||
+  const bool is_vlm = target.uses_vlm_transport();
+  CHECK(!is_vlm || !target.runtime.input_host_buffer_has_layout ||
         target.runtime.device_tensors_ready)
       << "Cannot create an LLM draft input from an unmaterialized packed VLM "
          "input.";
   ForwardInput draft = target.clone();
   draft.input_params.multimodal.reset();
-  if (target.uses_vlm_transport()) {
+  if (is_vlm) {
     draft.input_params.embedding.linear_state_slot_rows.clear();
     draft.input_params.embedding.full_block_slot_rows.clear();
     draft.input_params.embedding.full_block_lease_epochs.clear();
@@ -364,8 +358,13 @@ ForwardInput make_llm_draft_input(const ForwardInput& target,
     draft.runtime.input_host_buffer_has_layout = false;
   }
   draft.input_params.clear_linear_attention_state();
-  clear_independent_draft_mapping(draft.input_params.attention,
-                                  shared_full_cache);
+  if (!shared_full_cache) {
+    auto& attention = draft.input_params.attention;
+    attention.host.shared_full_block_table = torch::Tensor();
+    attention.host.shared_full_slot_mapping = torch::Tensor();
+    attention.device.shared_full_block_table = torch::Tensor();
+    attention.device.shared_full_slot_mapping = torch::Tensor();
+  }
   return draft;
 }
 

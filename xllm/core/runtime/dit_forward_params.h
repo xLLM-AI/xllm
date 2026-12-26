@@ -31,7 +31,7 @@ class PackedForwardInput;
 // Execution input transported to DiT workers.
 class DiTForwardInput final {
  public:
-  bool to_packed_proto(proto::PackedForwardInput* packed_forward_input) const;
+  void to_packed_proto(proto::PackedForwardInput* packed_forward_input) const;
   bool from_packed_proto(const proto::PackedForwardInput& packed_forward_input);
   bool to_proto(proto::DiTForwardInput* proto_input) const;
   bool from_proto(const proto::DiTForwardInput& proto_input);

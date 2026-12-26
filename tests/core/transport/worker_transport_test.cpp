@@ -34,7 +34,6 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
-#include "core/framework/config/execution_config.h"
 #include "core/transport/shared_memory_transport.h"
 #include "core/util/tensor_codec.h"
 #include "runtime/forward_params.h"
@@ -95,9 +94,6 @@ class WorkerTransportTest : public ::testing::Test {
   using OutputPromise = folly::Promise<std::optional<RawForwardOutput>>;
 
   void SetUp() override {
-    auto& execution_config = ExecutionConfig::get_instance();
-    previous_contiguous_ = execution_config.use_contiguous_input_buffer();
-    execution_config.use_contiguous_input_buffer(false);
     ASSERT_EQ(server_.AddService(&service_, brpc::SERVER_DOESNT_OWN_SERVICE),
               0);
     ASSERT_EQ(server_.Start("127.0.0.1:0", nullptr), 0);
@@ -108,15 +104,9 @@ class WorkerTransportTest : public ::testing::Test {
         .output_shm_size(kOutputBytes);
     channel_ = std::make_unique<WorkerTransport>(
         address_, /*rank=*/1, /*dp_local_tp_size=*/2, options_);
-    const std::string name = SharedMemoryTransport::create_unique_name(
-        "xllm_" + net::extract_port(address_),
-        /*dp_group=*/0,
-        ForwardType::RAW_OUTPUT,
-        /*rank=*/1);
-    bool is_creator = true;
-    writer_ = std::make_unique<SharedMemoryTransport>(
-        name, kOutputBytes, is_creator, ForwardType::RAW_OUTPUT);
-    ASSERT_FALSE(is_creator);
+    const std::string name = SharedMemoryTransport::output_name(
+        "xllm_" + net::extract_port(address_), /*rank=*/1);
+    writer_ = std::make_unique<SharedMemoryTransport>(name, kOutputBytes);
   }
 
   void TearDown() override {
@@ -124,21 +114,14 @@ class WorkerTransportTest : public ::testing::Test {
     writer_.reset();
     server_.Stop(/*timeout_ms=*/0);
     server_.Join();
-    ExecutionConfig::get_instance().use_contiguous_input_buffer(
-        previous_contiguous_);
   }
 
   void use_driver_channel() {
     channel_.reset();
     writer_.reset();
-    bool is_creator = false;
-    const std::string name = SharedMemoryTransport::create_unique_name(
-        "xllm_" + net::extract_port(address_),
-        /*dp_group=*/0,
-        ForwardType::RAW_OUTPUT,
-        /*rank=*/0);
-    writer_ = std::make_unique<SharedMemoryTransport>(
-        name, kOutputBytes, is_creator, ForwardType::RAW_OUTPUT);
+    const std::string name = SharedMemoryTransport::output_name(
+        "xllm_" + net::extract_port(address_), /*rank=*/0);
+    writer_ = std::make_unique<SharedMemoryTransport>(name, kOutputBytes);
     channel_ = std::make_unique<WorkerTransport>(
         address_, /*rank=*/0, /*dp_local_tp_size=*/2, options_);
   }
@@ -146,19 +129,15 @@ class WorkerTransportTest : public ::testing::Test {
   template <typename Input>
   void expect_input_capacity(const Input& input) {
     proto::PackedForwardInput packed;
-    ASSERT_TRUE(input.to_packed_proto(&packed));
+    input.to_packed_proto(&packed);
     const size_t segment_size =
         sizeof(ControlMetadata) + sizeof(uint64_t) + packed.payload().size();
     EXPECT_TRUE(SharedMemoryTransport::can_write_input(input, segment_size));
     EXPECT_FALSE(
         SharedMemoryTransport::can_write_input(input, segment_size - 1));
     EXPECT_FALSE(SharedMemoryTransport::can_write_input(input, 0));
-    bool is_creator = false;
-    SharedMemoryTransport writer(writer_->name() + "_input_capacity",
-                                 segment_size,
-                                 is_creator,
-                                 ForwardType::RAW_INPUT);
-    ASSERT_TRUE(is_creator);
+    SharedMemoryTransport writer(
+        "xllm_input_capacity_" + net::extract_port(address_), segment_size);
     EXPECT_TRUE(writer.input_write(input));
   }
 
@@ -194,15 +173,9 @@ class WorkerTransportTest : public ::testing::Test {
       }
     }
     EXPECT_EQ(service_.execution_count(), 4);
-    const std::string name = SharedMemoryTransport::create_unique_name(
-        "xllm_" + net::extract_port(address_),
-        /*dp_group=*/0,
-        ForwardType::RAW_INPUT,
-        /*rank=*/0);
-    bool is_creator = true;
-    SharedMemoryTransport input_reader(
-        name, kInputBytes, is_creator, ForwardType::RAW_INPUT);
-    ASSERT_FALSE(is_creator);
+    const std::string name = SharedMemoryTransport::input_name(
+        "xllm_" + net::extract_port(address_), /*dp_group=*/0);
+    SharedMemoryManager input_reader(name, kInputBytes);
     EXPECT_EQ(static_cast<const ControlMetadata*>(input_reader.base_address())
                   ->version,
               0);
@@ -210,7 +183,6 @@ class WorkerTransportTest : public ::testing::Test {
 
   static constexpr uint64_t kInputBytes = 4096;
   static constexpr uint64_t kOutputBytes = 4096;
-  bool previous_contiguous_ = false;
   std::string address_;
   runtime::Options options_;
   ShmFallbackService service_;
@@ -228,7 +200,7 @@ TEST_F(WorkerTransportTest, SharedMemoryChannelUsesRpcForControlMessages) {
 TEST_F(WorkerTransportTest, ReadsLlmOutputWithoutRpcExecution) {
   ForwardOutput source;
   source.sample_output.next_tokens = torch::tensor({7}, torch::kInt32);
-  ASSERT_TRUE(writer_->llm_output_write(source, {}));
+  ASSERT_TRUE(writer_->token_output_write(source, {}));
   OutputPromise promise;
   auto future = promise.getSemiFuture();
   channel_->execute_llm_model_async(ForwardInput(), promise);
@@ -242,7 +214,7 @@ TEST_F(WorkerTransportTest, ReadsLlmOutputWithoutRpcExecution) {
 TEST_F(WorkerTransportTest, ReadsVlmOutputWithoutRpcExecution) {
   ForwardOutput source;
   source.sample_output.mm_embeddings = {{torch::tensor({1.0f, 2.0f})}};
-  ASSERT_TRUE(writer_->vlm_output_write(source, {}));
+  ASSERT_TRUE(writer_->token_output_write(source, {}));
   OutputPromise promise;
   auto future = promise.getSemiFuture();
   channel_->execute_vlm_model_async(ForwardInput(/*is_multimodal=*/true),
@@ -308,15 +280,9 @@ TEST_F(WorkerTransportTest, InputWriteFailureFallsBackBeforePublishingRequest) {
   ASSERT_EQ(output->outputs.size(), 1);
   EXPECT_EQ(output->outputs[0].tokens[0].id, 99);
   EXPECT_EQ(service_.execution_count(), 1);
-  const std::string name = SharedMemoryTransport::create_unique_name(
-      "xllm_" + net::extract_port(address_),
-      /*dp_group=*/0,
-      ForwardType::RAW_INPUT,
-      /*rank=*/0);
-  bool is_creator = true;
-  SharedMemoryTransport input_reader(
-      name, kSmallInputBytes, is_creator, ForwardType::RAW_INPUT);
-  ASSERT_FALSE(is_creator);
+  const std::string name = SharedMemoryTransport::input_name(
+      "xllm_" + net::extract_port(address_), /*dp_group=*/0);
+  SharedMemoryManager input_reader(name, kSmallInputBytes);
   EXPECT_EQ(
       static_cast<const ControlMetadata*>(input_reader.base_address())->version,
       0);
@@ -345,6 +311,10 @@ TEST_F(WorkerTransportTest, DitOverflowFallsBackForEveryRankAndStaysOnBrpc) {
 }
 
 TEST_F(WorkerTransportTest, DecodeFailureDoesNotReexecuteAndNextReadRecovers) {
+  SharedMemoryManager segment(
+      SharedMemoryTransport::output_name("xllm_" + net::extract_port(address_),
+                                         /*rank=*/1),
+      kOutputBytes);
   const std::array<std::function<void(OutputPromise&)>, 3> execute = {
       [this](OutputPromise& promise) {
         channel_->execute_llm_model_async(ForwardInput(), promise);
@@ -357,10 +327,10 @@ TEST_F(WorkerTransportTest, DecodeFailureDoesNotReexecuteAndNextReadRecovers) {
         channel_->execute_dit_model_async(DiTForwardInput(), promise);
       }};
   for (const auto& execute_model : execute) {
-    ASSERT_TRUE(writer_->llm_output_write(ForwardOutput(), {}));
+    ASSERT_TRUE(writer_->token_output_write(ForwardOutput(), {}));
     const uint64_t invalid_count = std::numeric_limits<uint64_t>::max();
     char* payload =
-        static_cast<char*>(writer_->base_address()) + sizeof(ControlMetadata);
+        static_cast<char*>(segment.base_address()) + sizeof(ControlMetadata);
     std::memcpy(payload, &invalid_count, sizeof(invalid_count));
     OutputPromise promise;
     auto future = promise.getSemiFuture();
