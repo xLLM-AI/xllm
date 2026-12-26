@@ -59,6 +59,9 @@ class MiniMaxH3Scheduler final {
   }
 
   const torch::Tensor& timesteps() const { return timesteps_; }
+  const torch::Tensor& sigmas() const { return sigmas_; }
+  int64_t step_index() const { return step_index_; }
+  double shift() const { return shift_; }
 
   torch::Tensor scale_noise(const torch::Tensor& sample,
                             const torch::Tensor& timestep,

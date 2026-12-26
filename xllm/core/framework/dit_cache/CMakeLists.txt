@@ -9,6 +9,8 @@ cc_library(
   dit_cache_impl.h
   dit_cache.h
   dit_non_cache.h
+  diffusion_accel_config.h
+  diffusion_accel_policy.h
   fbcache.h
   fbcache_taylorseer.h
   taylorseer.h
@@ -17,6 +19,7 @@ cc_library(
   dit_cache_impl.cpp
   dit_cache.cpp
   dit_non_cache.cpp
+  diffusion_accel_policy.cpp
   fbcache.cpp
   fbcache_taylorseer.cpp
   taylorseer.cpp
