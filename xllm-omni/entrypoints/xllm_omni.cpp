@@ -21,7 +21,7 @@ limitations under the License.
 #include "xllm-omni/api_service/dit_api_service.h"
 #include "xllm-omni/core/distributed_runtime/dit_master.h"
 #include "xllm-omni/core/framework/config/dit_config.h"
-#include "xllm-omni/core/framework/model_loader/dit_model_loader.h"
+#include "xllm-omni/core/framework/model/dit_model_policy.h"
 #include "xllm/core/common/native_library.h"
 #include "xllm/core/framework/config/model_config.h"
 #include "xllm/server/server_backend.h"
@@ -68,9 +68,8 @@ std::unique_ptr<xllm::BackendService> make_service(
 extern "C" __attribute__((visibility("default"))) const xllm::ServerBackend*
 xllm_server_backend() {
   static const xllm::ServerBackend backend{
-      .name = "dit",
       .options = DiTConfig::option_category(),
-      .supports = is_dit_checkpoint,
+      .detect = detect_dit_checkpoint,
       .initialize_config = [] { DiTConfig::get_instance().initialize(); },
       .append_config =
           [](nlohmann::ordered_json& config) {

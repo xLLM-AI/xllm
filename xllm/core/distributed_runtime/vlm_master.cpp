@@ -136,7 +136,13 @@ std::optional<std::string> join_message_texts(
 }  // namespace
 
 VLMMaster::VLMMaster(const Options& options)
-    : Master(options), master_status_(options.master_status()) {
+    : Master(options,
+             options.num_speculative_tokens() > 0 &&
+                     !SpeculativeConfig::is_suffix_algorithm(
+                         options.speculative_algorithm())
+                 ? EngineType::VLMSSM
+                 : EngineType::VLM),
+      master_status_(options.master_status()) {
   const std::string model_type =
       get_model_type(options_.model_path(), options_.backend());
 #if defined(USE_NPU)
@@ -152,13 +158,9 @@ VLMMaster::VLMMaster(const Options& options)
         options_.kv_cache_transfer_mode() == "PUSH" ||
         (is_python_model && options_.kv_cache_transfer_mode() == "PULL"))
       << "Disaggregated VLM PULL requires a Python model implementation.";
-  const bool use_speculative_engine =
-      options_.num_speculative_tokens() > 0 &&
-      !SpeculativeConfig::is_suffix_algorithm(options_.speculative_algorithm());
-  const std::optional<std::string> cp_error = validate_context_parallel_config(
-      options_,
-      use_speculative_engine ? EngineType::VLMSSM : EngineType::VLM,
-      model_type);
+  const bool use_speculative_engine = engine_type() == EngineType::VLMSSM;
+  const std::optional<std::string> cp_error =
+      validate_context_parallel_config(options_, engine_type(), model_type);
   CHECK(!cp_error.has_value()) << cp_error.value();
   CHECK(options_.host_blocks_factor() <= 1.0 || !use_speculative_engine ||
         SpeculativeConfig::supports_host_kv_cache(

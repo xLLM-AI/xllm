@@ -35,11 +35,12 @@ limitations under the License.
 
 namespace xllm_omni {
 
-DiTMaster::DiTMaster(const xllm::Options& options) : xllm::Master(options) {
+DiTMaster::DiTMaster(const xllm::Options& options)
+    : xllm::Master(options, xllm::EngineType::DIT) {
   options_.validate(/*model_type=*/"");
   const std::optional<std::string> cp_error =
       xllm::validate_context_parallel_config(
-          options_, /*engine_type=*/xllm::EngineType::DIT, /*model_type=*/"");
+          options_, engine_type(), /*model_type=*/"");
   CHECK(!cp_error.has_value()) << cp_error.value();
   CHECK(!options_.enable_disagg_pd())
       << "Disaggregated PD is not supported by the DiT engine.";
@@ -61,7 +62,6 @@ DiTMaster::DiTMaster(const xllm::Options& options) : xllm::Master(options) {
       .random_seed(options_.random_seed())
       .model_impl(options_.model_impl())
       .devices(devices_)
-      .backend(options_.backend())
       .npu_kernel_backend(options_.npu_kernel_backend())
       .master_node_addr(options_.master_node_addr())
       .nnodes(options_.nnodes())

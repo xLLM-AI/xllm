@@ -412,10 +412,18 @@ int run(const ServerBackend* backend) {
     model_config.model_id(default_model_name);
   }
 
-  if (model_config.backend().empty()) {
-    model_config.backend(backend && backend->supports(model_path)
-                             ? backend->name
-                             : xllm::get_model_backend(model_path));
+  const ServerBackend* selected = nullptr;
+  if (model_config.backend().empty() && backend) {
+    const Status status = backend->detect(model_path, model_config.model_id());
+    if (status.ok()) {
+      selected = backend;
+    } else if (status.code() != StatusCode::NOT_FOUND) {
+      LOG(ERROR) << status.message();
+      return 1;
+    }
+  }
+  if (!selected && model_config.backend().empty()) {
+    model_config.backend(xllm::get_model_backend(model_path));
     if (model_config.backend().empty()) {
       LOG(FATAL) << "Model is not supported currently, model type: "
                  << xllm::get_model_type(model_path);
@@ -445,10 +453,7 @@ int run(const ServerBackend* backend) {
       static_cast<int32_t>(prefill_policy.chunk_tokens()));
 
   std::string model_type = "";
-  const bool external = backend && model_config.backend() == backend->name;
-  if (!external) {
-    CHECK(model_config.backend() == "llm" || model_config.backend() == "vlm")
-        << "No server backend installed for " << model_config.backend();
+  if (!selected) {
     model_type = xllm::get_model_type(model_path, model_config.backend());
     model_config.tool_call_parser(
         function_call::FunctionCallParser::get_parser_auto(
@@ -463,7 +468,7 @@ int run(const ServerBackend* backend) {
 #if defined(USE_NPU)
   {
     py::gil_scoped_acquire gil;
-    if (backend && !backend->startup(external)) {
+    if (backend && !backend->startup(selected != nullptr)) {
       return 1;
     }
     if (!initialize_npu_startup()) {
@@ -523,7 +528,7 @@ int run(const ServerBackend* backend) {
   }
 
   std::unique_ptr<Master> master =
-      external ? backend->create_master(options)
+      selected ? selected->create_master(options)
                : create_master(model_config.backend(), options);
   master->run();
 
@@ -537,8 +542,8 @@ int run(const ServerBackend* backend) {
     auto api_service = std::make_unique<APIService>(
         master.get(), model_names, model_repository_names, model_versions);
     auto backend_service =
-        external && distributed_config.node_rank() == 0
-            ? backend->create_service(master.get(), model_names)
+        selected && distributed_config.node_rank() == 0
+            ? selected->create_service(master.get(), model_names)
             : nullptr;
     auto xllm_server =
         ServerRegistry::get_instance().register_server("HttpServer");
@@ -582,6 +587,15 @@ int main(int argc, char** argv) {
   google::ParseCommandLineFlags(&argc, &argv, true);
   google::InitGoogleLogging("xllm");
   initialize_configs(backend);
+
+  const std::string& backend_override = ModelConfig::get_instance().backend();
+  if (!backend_override.empty() && backend_override != "llm" &&
+      backend_override != "vlm") {
+    HelpFormatter::print_error(
+        "Unsupported backend '" + backend_override +
+        "'. Omit backend for automatic detection or specify 'llm' or 'vlm'.");
+    return 1;
+  }
 
   const ServiceConfig& service_config = ServiceConfig::get_instance();
   const DistributedConfig& distributed_config =

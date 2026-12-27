@@ -62,7 +62,10 @@ limitations under the License.
 namespace xllm {
 
 LLMMaster::LLMMaster(const Options& options)
-    : Master(options), master_status_(options.master_status()) {
+    : Master(options,
+             options.num_speculative_tokens() > 0 ? EngineType::SSM
+                                                  : EngineType::LLM),
+      master_status_(options.master_status()) {
 #if defined(USE_NPU)
   resolve_npu_kernel_backend(&options_, /*model_component=*/"causal_lm");
 #endif
@@ -72,18 +75,15 @@ LLMMaster::LLMMaster(const Options& options)
   const std::string& model_type = model_args_.model_type();
   options_.validate(model_type);
   options_.enable_mla(model_args_.enable_mla());
-  const bool use_speculative_engine = options_.num_speculative_tokens() > 0;
-  const EngineType engine_type =
-      use_speculative_engine ? EngineType::SSM : EngineType::LLM;
+  const bool use_speculative_engine = engine_type() == EngineType::SSM;
   const std::optional<std::string> cp_error =
-      validate_context_parallel_config(options_, engine_type, model_type);
+      validate_context_parallel_config(options_, engine_type(), model_type);
   CHECK(!cp_error.has_value()) << cp_error.value();
 
   if (options_.host_blocks_factor() > 1.0) {
     const bool supports_host_offload =
-        engine_type == EngineType::LLM ||
-        SpeculativeConfig::supports_host_kv_cache(
-            options_.speculative_algorithm());
+        !use_speculative_engine || SpeculativeConfig::supports_host_kv_cache(
+                                       options_.speculative_algorithm());
     CHECK(supports_host_offload)
         << "Basic host KV cache offload supports the LLM engine and "
            "model-based speculative engines only.";

@@ -392,8 +392,8 @@ POST /v1/chat/completions
 
 跟踪配置时，请区分三个选择：
 
-- **服务后端**（`llm`、`vlm`、`dit`）决定 master/engine 类型，从
-  `master_factory.cpp` 开始查看。
+- **模型识别**由 `xllm/entrypoints/xllm.cpp` 发起。Omni 先识别扩散模型，
+  未命中时再查询 LLM/VLM 注册表。`--backend` 仅支持手动指定 `llm` 或 `vlm`。
 - **模型实现**（`native` 或 `python`）决定模型执行路径，从
   `core/runtime/executor.cpp` 和
   [`model_config.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/framework/config/model_config.cpp)

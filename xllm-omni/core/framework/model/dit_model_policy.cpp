@@ -691,6 +691,25 @@ std::string resolve_dit_model_type(const std::string& checkpoint_model_type,
              : model_id;
 }
 
+xllm::Status detect_dit_checkpoint(const std::filesystem::path& root,
+                                   const std::string& model_id) {
+  const auto index = read_dit_model_index(root);
+  if (!index.hasValue()) {
+    return index.error();
+  }
+  if (find_dit_model_policy(
+          resolve_dit_model_type(index->model_type, model_id))) {
+    return {};
+  }
+  if (!index->components.contains("_diffusers_version") &&
+      std::filesystem::exists(root / "config.json")) {
+    return xllm::StatusCode::NOT_FOUND;
+  }
+  return {xllm::StatusCode::INVALID_ARGUMENT,
+          "Unsupported diffusion pipeline '" + index->model_type + "' in " +
+              root.string()};
+}
+
 const char* DiTRequestPolicy::validate(const DiTRequestParams& params) const {
   const auto& generation = params.generation_params;
   if (params.request_kind == DiTRequestKind::kImage &&
@@ -712,8 +731,10 @@ const char* DiTRequestPolicy::validate(const DiTRequestParams& params) const {
 DiTRequestPolicy resolve_dit_request_policy(const xllm::Options& options) {
   const DiTModelPolicy* policy = nullptr;
   if (xllm::ModelConfig::is_python_model_impl(options.model_impl())) {
-    policy = find_dit_model_policy(resolve_dit_model_type(
-        get_dit_model_type(options.model_path()), options.model_id()));
+    const auto index = read_dit_model_index(options.model_path());
+    CHECK(index.hasValue()) << index.error().message();
+    policy = find_dit_model_policy(
+        resolve_dit_model_type(index->model_type, options.model_id()));
   }
   const auto& config = DiTConfig::get_instance();
   validate_dit_vae_decode_dtype(

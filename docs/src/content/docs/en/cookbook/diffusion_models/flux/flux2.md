@@ -53,7 +53,7 @@ export OMP_NUM_THREADS=8
 export TASK_QUEUE_ENABLE=2
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 xllm serve \
-  --model="$MODEL_PATH" --model_id=flux2-test --backend=dit --model_impl=python \
+  --model="$MODEL_PATH" --model_id=flux2-test --model_impl=python \
   --nnodes=2 --tp_size=2 --communication_backend=hccl --max_requests_per_batch=1 \
   --enable_graph=false --enable_rolling_load=false --enable_cache_dit=false \
   --master_node_addr=127.0.0.1:19885 --host=127.0.0.1 --port=8000

@@ -32,6 +32,7 @@ limitations under the License.
 #include "core/framework/parallel_state/parallel_args.h"
 #include "core/kv_cache/manager/kv_cache_manager.h"
 #include "core/kv_cache/transfer/kv_store_backend.h"
+#include "core/runtime/forward_params.h"
 #include "core/transport/worker_transport.h"
 #include "kv_cache.pb.h"
 #if defined(USE_CUDA) || defined(USE_MLU) || defined(USE_DCU)
@@ -42,6 +43,33 @@ limitations under the License.
 #include "server/xllm_server_registry.h"
 
 namespace xllm {
+namespace {
+
+WorkerType resolve_worker_type(const runtime::Options& options) {
+  const auto& task = options.task_type();
+  if (options.backend() == "llm") {
+    if (task == "generate") {
+      return WorkerType::LLM;
+    }
+    if (task == "embed") {
+      return WorkerType::ELM;
+    }
+  } else if (options.backend() == "vlm") {
+    if (task == "generate") {
+      return WorkerType::VLM;
+    }
+    if (task == "embed") {
+      return WorkerType::EVLM;
+    }
+    if (task == "mm_embed") {
+      return WorkerType::MMEVLM;
+    }
+  }
+  LOG(FATAL) << "Unsupported task " << task << " for backend "
+             << options.backend();
+}
+
+}  // namespace
 
 WorkerTransport& DistributedWorkerManager::worker_transport(size_t rank) const {
   auto* remote = dynamic_cast<RemoteWorker*>(worker_clients_.at(rank).get());
@@ -101,7 +129,15 @@ void DistributedWorkerManager::connect_global_kv_store(
 }
 
 DistributedWorkerManager::DistributedWorkerManager(
+    const runtime::Options& options)
+    : DistributedWorkerManager(options,
+                               resolve_worker_type(options),
+                               /*factory=*/{},
+                               /*backend_collective=*/nullptr) {}
+
+DistributedWorkerManager::DistributedWorkerManager(
     const runtime::Options& options,
+    WorkerType worker_type,
     WorkerEndpointFactory factory,
     std::shared_ptr<google::protobuf::Service> backend_collective)
     : collective_server_name_("CollectiveServer" +
@@ -124,7 +160,7 @@ DistributedWorkerManager::DistributedWorkerManager(
     ready.store(false, std::memory_order_relaxed);
   }
 
-  start_worker_servers(options, factory);
+  start_worker_servers(options, worker_type, factory);
   if (options.node_rank() == 0) {
     connect_worker_clients(
         options, master_node_addr, std::move(backend_collective));
@@ -427,6 +463,7 @@ void setup_numa_affinity_and_isolation(
 
 void DistributedWorkerManager::start_worker_servers(
     const runtime::Options& options,
+    WorkerType worker_type,
     const WorkerEndpointFactory& factory) {
   const auto& devices = options.devices();
 
@@ -447,7 +484,6 @@ void DistributedWorkerManager::start_worker_servers(
   /* TODO(CP): support smem  + CP */
   const int32_t dp_local_tp_size = world_size / dp_size;
 
-  const std::string& model_backend = options.backend();
   LOG(INFO) << "Multi-node serving world_size = " << world_size
             << ", each_node_ranks = " << each_node_ranks
             << ", current node rank = " << options.node_rank()
@@ -457,33 +493,6 @@ void DistributedWorkerManager::start_worker_servers(
 
   runtime::Options worker_server_options = options;
   worker_server_options.world_size(world_size);
-  WorkerType worker_type("LLM");
-  if (model_backend == "llm") {
-    if (options.task_type() == "generate") {
-      worker_type = WorkerType::LLM;
-    } else if (options.task_type() == "embed") {
-      worker_type = WorkerType::ELM;
-    } else {
-      LOG(FATAL) << "Unsupported " << options.task_type()
-                 << " for llm model backend";
-    }
-  } else if (model_backend == "vlm") {
-    if (options.task_type() == "generate") {
-      worker_type = WorkerType::VLM;
-    } else if (options.task_type() == "embed") {
-      worker_type = WorkerType::EVLM;
-    } else if (options.task_type() == "mm_embed") {
-      worker_type = WorkerType::MMEVLM;
-    } else {
-      LOG(FATAL) << "Unsupported " << options.task_type()
-                 << " for vlm model backend";
-    }
-  } else if (model_backend == "dit") {
-    CHECK(factory) << "The DiT backend requires a worker endpoint factory";
-    worker_type = WorkerType::DIT;
-  } else {
-    LOG(FATAL) << "Unsupported " << model_backend << " in multi-node.";
-  }
   // Launch every local server before waiting for cluster registration.
   worker_servers_.reserve(devices.size());
   for (int32_t i = 0; i < each_node_ranks; ++i) {

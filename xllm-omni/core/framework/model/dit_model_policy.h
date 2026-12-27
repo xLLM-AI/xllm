@@ -16,11 +16,13 @@ limitations under the License.
 #pragma once
 
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <optional>
 #include <string>
 
 #include "xllm/core/common/options.h"
+#include "xllm/core/common/types.h"
 
 namespace xllm_omni {
 
@@ -71,6 +73,9 @@ struct DiTModelPolicy {
   DiTModelValidator validate = nullptr;
   const char* (*validate_request)(const DiTRequestParams&) = nullptr;
 };
+
+xllm::Status detect_dit_checkpoint(const std::filesystem::path& root,
+                                   const std::string& model_id);
 
 // Null when no Python pipeline serves this model type.
 const DiTModelPolicy* find_dit_model_policy(const std::string& model_type);

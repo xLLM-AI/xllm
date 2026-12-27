@@ -21,6 +21,7 @@ limitations under the License.
 #include <algorithm>
 #include <boost/algorithm/string.hpp>
 #include <filesystem>
+#include <fstream>
 #include <utility>
 #include <vector>
 
@@ -338,34 +339,37 @@ bool DiTFolderLoader::load_quant_args(const std::string& model_weights_path) {
   return true;
 }
 
-bool is_dit_checkpoint(const std::filesystem::path& root) {
-  const auto path = root / "model_index.json";
+folly::Expected<DiTModelIndex, xllm::Status> read_dit_model_index(
+    const std::filesystem::path& root) {
+  auto path = root / "model_index.json";
   if (!std::filesystem::exists(path)) {
-    return false;
+    path = root / "modular_model_index.json";
+    if (!std::filesystem::exists(path)) {
+      return folly::makeUnexpected(
+          xllm::Status(xllm::StatusCode::NOT_FOUND,
+                       "No pipeline index in " + root.string()));
+    }
   }
-  xllm::JsonReader index;
-  CHECK(index.parse(path.string()) &&
-        index.value<std::string>("_diffusers_version").has_value())
-      << "Expected _diffusers_version in " << path;
-  return true;
-}
 
-std::string get_dit_model_type(const std::filesystem::path& root) {
-  xllm::JsonReader index;
-  CHECK(index.parse((root / "model_index.json").string()))
-      << "Failed to parse model index in " << root;
-  return index.value_or<std::string>("_class_name", "");
+  std::ifstream file(path);
+  auto index =
+      nlohmann::json::parse(file, /*cb=*/nullptr, /*allow_exceptions=*/false);
+  if (!index.is_object() ||
+      (index.contains("_class_name") && !index.at("_class_name").is_string())) {
+    return folly::makeUnexpected(
+        xllm::Status(xllm::StatusCode::INVALID_ARGUMENT,
+                     "Invalid pipeline index " + path.string()));
+  }
+  return DiTModelIndex{.model_type = index.value("_class_name", ""),
+                       .components = std::move(index)};
 }
 
 DiTModelLoader::DiTModelLoader(const std::string& model_root_path) {
   const std::filesystem::path root(model_root_path);
-  xllm::JsonReader index;
-  CHECK(index.parse((root / "model_index.json").string()))
-      << "Failed to parse model index in " << model_root_path;
-  const auto& components = index.data();
-  CHECK(components.is_object()) << "model_index.json root is not an object";
-  model_type_ = index.value_or<std::string>("_class_name", "");
-  for (const auto& [name, spec] : components.items()) {
+  auto index = read_dit_model_index(root);
+  CHECK(index.hasValue()) << index.error().message();
+  model_type_ = std::move(index->model_type);
+  for (const auto& [name, spec] : index->components.items()) {
     if (!spec.is_array() || spec.size() < 2 || spec[1].is_null()) {
       continue;
     }

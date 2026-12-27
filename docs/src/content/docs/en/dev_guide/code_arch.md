@@ -459,8 +459,9 @@ worker coordination, and sampling remain in C++.
 
 Keep three choices separate when tracing configuration:
 
-- **Serving backend** (`llm`, `vlm`, `dit`) chooses the master/engine
-  family. Start at `master_factory.cpp`.
+- **Model detection** in `xllm/entrypoints/xllm.cpp` lets Omni identify
+  diffusion checkpoints before looking up the LLM or VLM in the model registry.
+  You can explicitly select `llm` or `vlm` with `--backend`.
 - **Model implementation** (`native` or `python`) chooses the model execution
   path. Start at `core/runtime/executor.cpp` and
   [`model_config.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/framework/config/model_config.cpp).

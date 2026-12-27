@@ -31,11 +31,10 @@ DEFINE_string(python_model_path,
               "the 'xllm.python' model executor subpackage. Falls back to the "
               "XLLM_PYTHON_MODEL_PATH env var when empty.");
 
-DEFINE_string(
-    backend,
-    "",
-    "Choose the backend model type. 'llm' for text-only, "
-    "'vlm' for multimodal (text and images), 'dit' for diffusion models.");
+DEFINE_string(backend,
+              "",
+              "Optional model backend override ('llm' or 'vlm'). "
+              "By default, detect the model from its checkpoint.");
 
 DEFINE_string(model_impl,
               "",

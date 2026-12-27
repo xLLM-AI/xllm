@@ -53,10 +53,58 @@ TEST_F(DiTModelLoaderTest, LoadsIndexedDiffusionModelWithoutRootConfig) {
     "_diffusers_version": "0.36.0.dev0"
   })json";
 
-  EXPECT_TRUE(is_dit_checkpoint(model_path_));
-  EXPECT_EQ(get_dit_model_type(model_path_), "MiniMaxH3ModularPipeline");
+  EXPECT_TRUE(detect_dit_checkpoint(model_path_, "minimax-h3").ok());
   DiTModelLoader loader(model_path_.string());
   EXPECT_EQ(loader.get_model_type(), "MiniMaxH3ModularPipeline");
+}
+
+TEST_F(DiTModelLoaderTest, DetectsRegisteredPipelineWithoutVersion) {
+  std::ofstream(model_path_ / "model_index.json")
+      << R"({"_class_name":"FluxPipeline"})";
+  EXPECT_TRUE(detect_dit_checkpoint(model_path_, "custom-name").ok());
+  DiTModelLoader loader(model_path_.string());
+  EXPECT_EQ(loader.get_model_type(), "FluxPipeline");
+}
+
+TEST_F(DiTModelLoaderTest,
+       DetectsAndLoadsModularIndexWhenStandardIndexIsAbsent) {
+  std::ofstream(model_path_ / "modular_model_index.json")
+      << R"({"_class_name":"MiniMaxH3ModularPipeline"})";
+  EXPECT_TRUE(detect_dit_checkpoint(model_path_, "minimax-h3").ok());
+  DiTModelLoader modular(model_path_.string());
+  EXPECT_EQ(modular.get_model_type(), "MiniMaxH3ModularPipeline");
+
+  std::ofstream(model_path_ / "model_index.json")
+      << R"({"_class_name":"WanImageToVideoPipeline"})";
+  EXPECT_TRUE(detect_dit_checkpoint(model_path_, "wan").ok());
+  DiTModelLoader standard(model_path_.string());
+  EXPECT_EQ(standard.get_model_type(), "WanImageToVideoPipeline");
+}
+
+TEST_F(DiTModelLoaderTest, LeavesLanguageCheckpointsToHostRegistry) {
+  std::ofstream(model_path_ / "config.json") << R"({"model_type":"qwen3"})";
+  EXPECT_EQ(detect_dit_checkpoint(model_path_, "FluxPipeline").code(),
+            xllm::StatusCode::NOT_FOUND);
+  std::ofstream(model_path_ / "model_index.json")
+      << R"({"_class_name":"UnrelatedIndex"})";
+  EXPECT_EQ(detect_dit_checkpoint(model_path_, "qwen3").code(),
+            xllm::StatusCode::NOT_FOUND);
+}
+
+TEST_F(DiTModelLoaderTest, RejectsInvalidOrUnsupportedDiffusionIndexes) {
+  const auto path = model_path_ / "model_index.json";
+  std::ofstream(path) << "{";
+  EXPECT_EQ(detect_dit_checkpoint(model_path_, "broken").code(),
+            xllm::StatusCode::INVALID_ARGUMENT);
+  std::ofstream(path) << R"({"_class_name":42})";
+  EXPECT_EQ(detect_dit_checkpoint(model_path_, "broken").code(),
+            xllm::StatusCode::INVALID_ARGUMENT);
+  std::ofstream(path)
+      << R"({"_class_name":"CustomPipeline","_diffusers_version":"0.36.0"})";
+  const auto status = detect_dit_checkpoint(model_path_, "custom");
+  EXPECT_EQ(status.code(), xllm::StatusCode::INVALID_ARGUMENT);
+  EXPECT_NE(status.message().find("CustomPipeline"), std::string::npos);
+  EXPECT_TRUE(detect_dit_checkpoint(model_path_, "FluxPipeline").ok());
 }
 
 #if defined(USE_NPU)
@@ -164,7 +212,7 @@ TEST(DiTModelPolicyTest, RejectsUnsupportedVideoDecodeBeforeWorkerSetup) {
   std::ofstream(model_path / "model_index.json")
       << R"({"_class_name":"MiniMaxH3ModularPipeline"})";
   xllm::Options options;
-  options.model_path(model_path.string()).backend("dit").model_id("minimax-h3");
+  options.model_path(model_path.string()).model_id("minimax-h3");
   const auto resolve = [&](const std::string& impl) {
     DiTConfig::get_instance().dit_vae_decode_dtype("bf16");
     options.model_impl(impl);
@@ -255,7 +303,7 @@ TEST(DiTModelPolicyTest, WanI2VRequiresOneLatentRowPerVaeRank) {
   std::ofstream(model_path / "model_index.json")
       << R"({"_class_name":"WanImageToVideoPipeline"})";
   xllm::Options options;
-  options.model_path(model_path.string()).backend("dit").model_id("wan-i2v");
+  options.model_path(model_path.string()).model_id("wan-i2v");
   auto& config = DiTConfig::get_instance();
   const int32_t saved = config.vae_size();
   xllm::ScopeGuard restore([&] { config.vae_size(saved); });

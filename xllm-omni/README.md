@@ -19,6 +19,11 @@ This module runs diffusion pipelines on Ascend NPUs. The C++ backend handles
 requests, scheduling, distributed execution and device work. Python implements
 the pipelines and their transformer, encoder and VAE components.
 
+When launching a diffusion model with `xllm serve`, omit `--backend` and
+pass `--model_impl=python`. Omni reads `model_index.json` or, if absent,
+`modular_model_index.json`. It matches `_class_name` against the registered
+pipelines. A recognized pipeline does not require `_diffusers_version`.
+
 ## Build the xLLM wheel
 
 From the repository root, in the xLLM NPU build environment, run

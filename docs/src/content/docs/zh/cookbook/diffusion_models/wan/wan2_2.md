@@ -28,7 +28,7 @@ export OMP_NUM_THREADS=8 HCCL_BUFFSIZE=256
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 
 xllm serve \
-  --model="$MODEL_PATH" --model_id=wan22-i2v --backend=dit --model_impl=python \
+  --model="$MODEL_PATH" --model_id=wan22-i2v --model_impl=python \
   --nnodes=4 --tp_size=2 --sp_size=2 --cfg_size=1 --vae_size=4 \
   --text_encoder_tp_size=1 --max_requests_per_batch=1 \
   --enable_graph=false --enable_rolling_load=false --enable_cache_dit=false \

@@ -31,6 +31,10 @@ Omni 将全部扩散模型协议编译进 `libxllm_omni.so`，包括图像和视
 顶层 CMake 在各平台上都会加载 `xllm-omni` 目录。Omni 只在 NPU 构建中注册原生目标和测试。
 单独构建 `xllm` 目标时，不会生成 DiT 协议代码，也不会编译 Omni 后端。
 
+启动扩散模型时省略 `--backend`，保留 `--model_impl=python`。Omni 根据索引中的
+`_class_name` 匹配已注册的 pipeline，即使索引缺少 `_diffusers_version` 也能识别。
+服务按引擎类型选择 API，DiT 引擎直接指定 worker 类型。
+
 DiT 后端在主服务端口上注册 [`xllm.proto.XllmOmniAPIService`](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/proto/xllm_omni_service.proto)。
 原生 brpc 客户端需要重新生成 stub，改用新服务的 `ImageGeneration` 和 `VideoGeneration` 方法。
 HTTP 客户端继续使用 `/v1/image/generation`、`/v1/video/generation`、`/v1/videos` 和各视频任务路径。
@@ -46,7 +50,7 @@ HTTP 客户端继续使用 `/v1/image/generation`、`/v1/video/generation`、`/v
 | 服务入口 | 主程序在解析命令行参数前加载随包分发的模块。[`xllm_omni.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/entrypoints/xllm_omni.cpp) 提供后端描述、模型识别、配置和服务工厂。 |
 | 配置 | [`DiTConfig`](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/core/framework/config/dit_config.h) 管理扩散模型专用参数。[`DiTMaster`](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/core/distributed_runtime/dit_master.cpp) 结合通用运行参数校验模型策略，启动调度器和引擎。 |
 | 分布式执行 | [`DiTEngine`](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/core/distributed_runtime/dit_engine.cpp) 向分布式 worker 管理器提供 DiT worker 服务，以及处理进度和取消请求的 collective 服务。 |
-| 权重 | [`DiTModelLoader`](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/core/framework/model_loader/dit_model_loader.cpp) 读取 `model_index.json` 和各组件配置。索引中声明的组件即使跳过权重加载，也可能需要存在对应的目录。 |
+| 权重 | [`DiTModelLoader`](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/core/framework/model_loader/dit_model_loader.cpp) 优先读取 `model_index.json`，文件不存在时读取 `modular_model_index.json`，再加载各组件配置。索引中声明的组件即使跳过权重加载，也可能需要存在对应的目录。 |
 | 模型构造 | [`DiTWorker::init_model()`](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/core/runtime/dit_worker.cpp) 创建临时的 [`DiTModelContext`](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/core/framework/model_context/dit_model_context.h)。[`PyDiTModel`](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/core/runtime/py_dit_model.cpp) 解析 Python pipeline 并按需加载组件。 |
 
 ## 请求与执行调用链

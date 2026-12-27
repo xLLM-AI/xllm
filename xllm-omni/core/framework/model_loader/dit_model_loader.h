@@ -15,20 +15,29 @@ limitations under the License.
 
 #pragma once
 
+#include <folly/Expected.h>
+
 #include <filesystem>
 #include <memory>
+#include <nlohmann/json.hpp>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
+#include "xllm/core/common/types.h"
 #include "xllm/core/framework/quantization/quant_args.h"
 #include "xllm/core/framework/state_dict/state_dict.h"
 #include "xllm/core/framework/tokenizer/tokenizer_args.h"
 
 namespace xllm_omni {
 
-bool is_dit_checkpoint(const std::filesystem::path& root);
-std::string get_dit_model_type(const std::filesystem::path& root);
+struct DiTModelIndex {
+  std::string model_type;
+  nlohmann::json components;
+};
+
+folly::Expected<DiTModelIndex, xllm::Status> read_dit_model_index(
+    const std::filesystem::path& root);
 
 class DiTFolderLoader final {
  public:

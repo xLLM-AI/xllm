@@ -26,6 +26,7 @@ limitations under the License.
 #include "xllm-omni/core/framework/model/dit_model_policy.h"
 #include "xllm/core/common/metrics.h"
 #include "xllm/core/common/types.h"
+#include "xllm/core/runtime/forward_params.h"
 #include "xllm/core/util/timer.h"
 
 namespace xllm_omni {
@@ -37,6 +38,7 @@ DiTEngine::DiTEngine(const xllm::runtime::Options& options,
   collective_ = std::make_shared<DiTCollectiveService>();
   workers_ = std::make_unique<xllm::DistributedWorkerManager>(
       options,
+      xllm::WorkerType::DIT,
       [sizes](const xllm::runtime::Options& worker_options,
               const torch::Device& device) {
         return std::make_shared<DiTWorkerService>(

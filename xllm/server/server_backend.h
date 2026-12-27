@@ -29,6 +29,7 @@ namespace xllm {
 
 class Master;
 class Options;
+class Status;
 struct OptionCategory;
 
 // The backend registers its own protobuf service and routes on the host port.
@@ -43,9 +44,9 @@ class BackendService {
 // A native backend owns its configuration, model discovery and serving stack.
 // The host retains the interpreter, distributed server and shutdown lifecycle.
 struct ServerBackend {
-  const char* name;
   const OptionCategory& options;
-  bool (*supports)(const std::filesystem::path&);
+  // Only NOT_FOUND delegates detection to the built-in registry.
+  Status (*detect)(const std::filesystem::path&, const std::string& model_id);
   void (*initialize_config)();
   void (*append_config)(nlohmann::ordered_json&);
   bool (*startup)(bool selected);

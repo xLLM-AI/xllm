@@ -34,7 +34,7 @@ namespace {
 
 TEST(DiTWorkerServiceTest, ServesControlAndExecutionOnTheSameConnection) {
   xllm::runtime::Options options;
-  options.backend("dit").enable_shm(false).master_node_addr(
+  options.enable_shm(false).master_node_addr(
       "127.0.0.1:" + std::to_string(xllm::net::get_local_free_port()));
   auto service = std::make_shared<DiTWorkerService>(
       options, torch::Device("npu:0"), DiTParallelSizes{});

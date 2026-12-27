@@ -62,7 +62,7 @@ void configure_disaggregated_pd_options(Options* options) {
 }
 
 void print_startup_banner(const std::filesystem::path& model_path,
-                          const std::string& backend,
+                          EngineType engine_type,
                           int32_t node_rank) {
   if (node_rank != 0) {
     return;
@@ -87,12 +87,13 @@ void print_startup_banner(const std::filesystem::path& model_path,
     LOG(INFO) << kAnsiRed << x_logo[2] << kAnsiReset << llm_logo[2]
               << "  model   " << model_path.string();
     LOG(INFO) << kAnsiRed << x_logo[3] << kAnsiReset << llm_logo[3]
-              << "  backend " << backend;
+              << "  engine  " << engine_type.to_string();
   } else {
     LOG(INFO) << x_logo[1] << llm_logo[1] << "  version " << XLLM_BUILD_VERSION;
     LOG(INFO) << x_logo[2] << llm_logo[2] << "  model   "
               << model_path.string();
-    LOG(INFO) << x_logo[3] << llm_logo[3] << "  backend " << backend;
+    LOG(INFO) << x_logo[3] << llm_logo[3] << "  engine  "
+              << engine_type.to_string();
   }
   LOG(INFO) << "";
 }
@@ -112,8 +113,10 @@ void validate_rank_tablefile_backend() {
 
 }  // namespace
 
-Master::Master(const Options& options)
-    : options_(options), rate_limiter_(options.max_concurrent_requests()) {
+Master::Master(const Options& options, EngineType engine_type)
+    : options_(options),
+      rate_limiter_(options.max_concurrent_requests()),
+      engine_type_(engine_type) {
   options_.model_impl(ModelConfig::get_instance().model_impl());
   options_.validate();
   options_.resolve_prefill_options();
@@ -128,7 +131,7 @@ Master::Master(const Options& options)
   devices_ = {visible_devices[device_idx]};
   print_startup_banner(
       std::filesystem::path(options_.model_path()).lexically_normal(),
-      options_.backend(),
+      engine_type_,
       options_.node_rank());
   configure_disaggregated_pd_options(&options_);
   LOG(INFO) << "Master init options: " << options_.to_string();

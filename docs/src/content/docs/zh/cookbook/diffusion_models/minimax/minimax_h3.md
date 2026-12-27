@@ -36,7 +36,7 @@ export OMP_NUM_THREADS=8 HCCL_BUFFSIZE=256
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 
 xllm serve \
-  --nnodes="$N" --backend=dit --model="$MODEL_PATH" --model_id=minimax-h3 \
+  --nnodes="$N" --model="$MODEL_PATH" --model_id=minimax-h3 \
   --model_impl=python --dit_h3_task_type=fl2va \
   --tp_size="$TP" --sp_size="$SP" --cfg_size=1 \
   --vae_size="$N" --text_encoder_tp_size="$N" \

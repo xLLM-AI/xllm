@@ -83,7 +83,7 @@ class DiTTransportTest : public ::testing::Test {
 
 TEST_F(DiTTransportTest, ExecutesTypedRpcThroughTheSharedClientConnection) {
   xllm::runtime::Options options;
-  options.backend("dit").enable_shm(false);
+  options.enable_shm(false);
   xllm::WorkerTransport control(address_, 0, 1, options);
   DiTWorkerTransport execution(control, options);
   DiTForwardInput input;
@@ -98,8 +98,7 @@ TEST_F(DiTTransportTest, ExecutesTypedRpcThroughTheSharedClientConnection) {
 
 TEST_F(DiTTransportTest, SharedEncoderRpcKeepsSharedMemoryForGeneration) {
   xllm::runtime::Options options;
-  options.backend("dit")
-      .enable_shm(true)
+  options.enable_shm(true)
       .master_node_addr(address_)
       .input_shm_size(4096)
       .output_shm_size(4096);
@@ -155,8 +154,7 @@ TEST_F(DiTTransportTest, SharedEncoderRpcKeepsSharedMemoryForGeneration) {
 TEST_F(DiTTransportTest,
        CapacityOverflowSelectsRpcForEveryRankBeforePublication) {
   xllm::runtime::Options options;
-  options.backend("dit")
-      .enable_shm(true)
+  options.enable_shm(true)
       .master_node_addr(address_)
       .input_shm_size(4096)
       .output_shm_size(4096);
