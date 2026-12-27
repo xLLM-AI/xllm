@@ -410,6 +410,40 @@ DECLARE_bool(dit_laser_attention_enabled);
 
 DECLARE_string(dit_h3_task_type);
 
+DECLARE_bool(dit_h3_accel_enabled);
+
+DECLARE_double(dit_h3_accel_threshold);
+
+DECLARE_double(dit_h3_accel_power);
+
+DECLARE_double(dit_h3_accel_raic_gain);
+
+DECLARE_double(dit_h3_accel_raic_gain_audio);
+
+DECLARE_int64(dit_h3_accel_max_consecutive_reuse);
+
+DECLARE_bool(dit_h3_accel_force_last_step_refresh);
+
+DECLARE_int64(dit_h3_accel_warmup_full_steps);
+
+DECLARE_int64(dit_h3_accel_tail_full_steps);
+
+DECLARE_double(dit_h3_accel_sgve_beta_video);
+
+DECLARE_double(dit_h3_accel_sgve_beta_audio);
+
+DECLARE_bool(dit_h3_accel_use_denoised_x0_extrap);
+
+DECLARE_double(dit_h3_accel_audio_gate_weight);
+
+DECLARE_double(dit_h3_accel_alpha_max);
+
+DECLARE_double(dit_h3_accel_min_secant_norm_sq);
+
+DECLARE_bool(dit_h3_accel_use_3d_fft);
+
+DECLARE_bool(dit_h3_accel_log_steps);
+
 DECLARE_bool(use_audio_in_video);
 
 // --- kernel config ---

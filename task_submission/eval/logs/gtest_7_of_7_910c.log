@@ -1,0 +1,43 @@
+=== Run C++ GTest 7/7 on Ascend 910C (CANN 9.0.0, torch_npu 2.10.0.post7, ASCEND_RT_VISIBLE_DEVICES=0) ===
+Running main() from /opt/xllm/vcpkg/buildtrees/gtest/src/v1.14.0-bcf93537a8.clean/googletest/src/gtest_main.cc
+[==========] Running 7 tests from 1 test suite.
+[----------] Global test environment set-up.
+[----------] 7 tests from DiffusionAccelPolicyTest
+[ RUN      ] DiffusionAccelPolicyTest.DisabledAllocatesZeroCacheAndAlwaysRefreshes
+[       OK ] DiffusionAccelPolicyTest.DisabledAllocatesZeroCacheAndAlwaysRefreshes (87 ms)
+[ RUN      ] DiffusionAccelPolicyTest.ConditionRowsUntouchedAndRaicCorrectsWithoutDoubleApply
+[       OK ] DiffusionAccelPolicyTest.ConditionRowsUntouchedAndRaicCorrectsWithoutDoubleApply (85 ms)
+[ RUN      ] DiffusionAccelPolicyTest.PeerInvalidationForcesSynchronizedRefresh
+[       OK ] DiffusionAccelPolicyTest.PeerInvalidationForcesSynchronizedRefresh (0 ms)
+[ RUN      ] DiffusionAccelPolicyTest.NonFiniteLatentTriggersRefreshAndIsolation
+[       OK ] DiffusionAccelPolicyTest.NonFiniteLatentTriggersRefreshAndIsolation (0 ms)
+[ RUN      ] DiffusionAccelPolicyTest.WarmupTailAndPerModalityBetaAudioGain
+[       OK ] DiffusionAccelPolicyTest.WarmupTailAndPerModalityBetaAudioGain (0 ms)
+[ RUN      ] DiffusionAccelPolicyTest.DenoisedX0ExtrapMatchesFlowMatchingFormulaAndResetsCleanly
+[       OK ] DiffusionAccelPolicyTest.DenoisedX0ExtrapMatchesFlowMatchingFormulaAndResetsCleanly (2 ms)
+[ RUN      ] DiffusionAccelPolicyTest.AudioGateWeightTriggersJointRefreshWhenAudioJumps
+[       OK ] DiffusionAccelPolicyTest.AudioGateWeightTriggersJointRefreshWhenAudioJumps (1 ms)
+[----------] 7 tests from DiffusionAccelPolicyTest (178 ms total)
+
+[----------] Global test environment tear-down
+[==========] 7 tests from 1 test suite ran. (178 ms total)
+[  PASSED  ] 7 tests.
+
+=== Verified CLI Flags (minimax_h3_vbench50_eval --help) ===
+    -eval_accel_alpha_max (Candidate SGVE alpha bound.) type: double default: 4
+    -eval_accel_audio_gate_weight (Candidate audio latent relative L1 weight in
+    -eval_accel_force_last_step_refresh (Candidate force refresh on final joint
+    -eval_accel_log_steps (Emit H3_DENOISE_SUMMARY / H3_DENOISE_STEP logs.)
+    -eval_accel_max_consecutive_reuse (Candidate max consecutive reuse steps (0
+    -eval_accel_min_secant_norm_sq (Candidate SGVE min secant norm squared.)
+    -eval_accel_power (Candidate spectral gate power.) type: double default: 3
+    -eval_accel_raic_gain (Candidate RAIC gain.) type: double default: 1
+    -eval_accel_raic_gain_audio (Candidate audio RAIC gain (<0 inherits
+      eval_accel_raic_gain).) type: double default: -1
+    -eval_accel_sgve_beta_audio (Candidate audio SGVE extrapolation damping
+    -eval_accel_sgve_beta_video (Candidate video SGVE extrapolation damping
+    -eval_accel_tail_full_steps (Candidate trailing full-DiT steps when
+    -eval_accel_threshold (Candidate spectral gate threshold.) type: double
+    -eval_accel_use_3d_fft (Candidate enable 3D FFT spectral gate.) type: bool
+    -eval_accel_use_denoised_x0_extrap (Candidate extrapolate/hold in clean
+    -eval_accel_warmup_full_steps (Candidate leading full-DiT warmup steps.)

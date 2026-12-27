@@ -55,6 +55,23 @@ class DiTConfig final {
          "dit_debug_print",
          "dit_laser_attention_enabled",
          "dit_h3_task_type",
+         "dit_h3_accel_enabled",
+         "dit_h3_accel_threshold",
+         "dit_h3_accel_power",
+         "dit_h3_accel_raic_gain",
+         "dit_h3_accel_raic_gain_audio",
+         "dit_h3_accel_max_consecutive_reuse",
+         "dit_h3_accel_force_last_step_refresh",
+         "dit_h3_accel_warmup_full_steps",
+         "dit_h3_accel_tail_full_steps",
+         "dit_h3_accel_sgve_beta_video",
+         "dit_h3_accel_sgve_beta_audio",
+         "dit_h3_accel_use_denoised_x0_extrap",
+         "dit_h3_accel_audio_gate_weight",
+         "dit_h3_accel_alpha_max",
+         "dit_h3_accel_min_secant_norm_sq",
+         "dit_h3_accel_use_3d_fft",
+         "dit_h3_accel_log_steps",
          "dit_generation_image_area_max",
          "dit_vae_image_size",
          "dit_enable_vae_tiling",
@@ -95,6 +112,40 @@ class DiTConfig final {
   PROPERTY(bool, dit_laser_attention_enabled) = false;
 
   PROPERTY(std::string, dit_h3_task_type) = "fl2va";
+
+  PROPERTY(bool, dit_h3_accel_enabled) = false;
+
+  PROPERTY(double, dit_h3_accel_threshold) = 0.3;
+
+  PROPERTY(double, dit_h3_accel_power) = 3.0;
+
+  PROPERTY(double, dit_h3_accel_raic_gain) = 1.0;
+
+  PROPERTY(double, dit_h3_accel_raic_gain_audio) = -1.0;
+
+  PROPERTY(int64_t, dit_h3_accel_max_consecutive_reuse) = 0;
+
+  PROPERTY(bool, dit_h3_accel_force_last_step_refresh) = true;
+
+  PROPERTY(int64_t, dit_h3_accel_warmup_full_steps) = 1;
+
+  PROPERTY(int64_t, dit_h3_accel_tail_full_steps) = 1;
+
+  PROPERTY(double, dit_h3_accel_sgve_beta_video) = 1.0;
+
+  PROPERTY(double, dit_h3_accel_sgve_beta_audio) = 1.0;
+
+  PROPERTY(bool, dit_h3_accel_use_denoised_x0_extrap) = false;
+
+  PROPERTY(double, dit_h3_accel_audio_gate_weight) = 0.0;
+
+  PROPERTY(double, dit_h3_accel_alpha_max) = 4.0;
+
+  PROPERTY(double, dit_h3_accel_min_secant_norm_sq) = 1e-12;
+
+  PROPERTY(bool, dit_h3_accel_use_3d_fft) = true;
+
+  PROPERTY(bool, dit_h3_accel_log_steps) = false;
 
   PROPERTY(int64_t, dit_generation_image_area_max) = 0;
 

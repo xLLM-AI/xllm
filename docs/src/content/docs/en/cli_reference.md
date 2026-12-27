@@ -404,6 +404,23 @@ flag defaults to false and leaves fixed-width MTP unchanged when disabled.
 | `dit_debug_print` | `bool` | `false` | Whether to print debug information for DiT models. |
 | `dit_generation_image_area_max` | `int64` | `0` | Maximum allowed image area (`width * height`) for image generation requests. `0` means no limit. |
 | `dit_h3_task_type` | `string` | `"fl2va"` | MiniMax-H3 task type: `fl2va` or `ref2va`. |
+| `dit_h3_accel_enabled` | `bool` | `false` | Enable per-request Diffusion Acceleration (SeaCache + SGVE + RAIC) for MiniMax-H3 joint audio-video denoising. |
+| `dit_h3_accel_threshold` | `double` | `0.3` | Spectral gating cumulative relative L1 threshold for MiniMax-H3 Diffusion Acceleration. |
+| `dit_h3_accel_power` | `double` | `3.0` | Power-law spectral prior exponent for MiniMax-H3 SeaCache gating filter. |
+| `dit_h3_accel_raic_gain` | `double` | `1.0` | Gain factor applied to RAIC integral error correction. |
+| `dit_h3_accel_max_consecutive_reuse` | `int64` | `0` | Optional cap on consecutive reuse steps (`0` disables the cap). |
+| `dit_h3_accel_force_last_step_refresh` | `bool` | `true` | Force a full DiT refresh on the final denoising step. |
+| `dit_h3_accel_alpha_max` | `double` | `4.0` | Maximum allowed SGVE secant projection scale relative to step time ratio before falling back to full refresh. |
+| `dit_h3_accel_raic_gain_audio` | `double` | `-1.0` | Optional independent RAIC gain for audio (`< 0` inherits `dit_h3_accel_raic_gain`). |
+| `dit_h3_accel_warmup_full_steps` | `int64` | `1` | Number of leading denoising steps forced to run full DiT. |
+| `dit_h3_accel_tail_full_steps` | `int64` | `1` | Number of trailing denoising steps forced to run full DiT when `dit_h3_accel_force_last_step_refresh` is enabled. |
+| `dit_h3_accel_sgve_beta_video` | `double` | `1.0` | Damping factor for video SGVE extrapolation (`0.0` holds anchor velocity/prediction; `1.0` applies full secant step). |
+| `dit_h3_accel_sgve_beta_audio` | `double` | `1.0` | Damping factor for audio SGVE extrapolation (`0.0` holds anchor velocity/prediction; `1.0` applies full secant step). |
+| `dit_h3_accel_use_denoised_x0_extrap` | `bool` | `false` | Extrapolate/hold in clean denoised prediction space `x1 = x_t + (1 - t) * v_t` before converting back to velocity. |
+| `dit_h3_accel_audio_gate_weight` | `double` | `0.0` | Weight for audio latent relative L1 change added to the video spectral gate score (`0.0` disables audio gating term). |
+| `dit_h3_accel_min_secant_norm_sq` | `double` | `1e-12` | Minimum squared secant norm required for SGVE extrapolation. |
+| `dit_h3_accel_use_3d_fft` | `bool` | `true` | Use 3D `rfftn`/`irfftn` in SeaCache spectral gating. |
+| `dit_h3_accel_log_steps` | `bool` | `false` | Emit per-request denoising timing and per-step branch logs for MiniMax-H3 Diffusion Acceleration. |
 | `dit_enable_vae_tiling` | `bool` | `false` | Whether to enable VAE tiling. Currently only supported for `qwen-image-edit-plus`. |
 | `dit_vae_image_size` | `int64` | `1048576` | Qwen-Image-Edit-Plus VAE image size used to calculate dimensions. |
 | `dit_sparse_attention_enabled` | `bool` | `false` | Whether to enable block-wise sparse attention / RainFusion for WAN. |

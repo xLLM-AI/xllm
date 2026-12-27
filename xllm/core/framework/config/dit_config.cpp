@@ -70,6 +70,85 @@ DEFINE_string(dit_h3_task_type,
               "fl2va",
               "MiniMax-H3 task type: fl2va or ref2va.");
 
+DEFINE_bool(dit_h3_accel_enabled,
+            false,
+            "Enable per-request Diffusion Acceleration (SeaCache + SGVE + "
+            "RAIC) for MiniMax-H3 joint audio-video denoising.");
+
+DEFINE_double(dit_h3_accel_threshold,
+              0.3,
+              "Spectral gating cumulative relative L1 threshold for "
+              "MiniMax-H3 Diffusion Acceleration.");
+
+DEFINE_double(dit_h3_accel_power,
+              3.0,
+              "Power-law spectral prior exponent for MiniMax-H3 SeaCache "
+              "gating filter.");
+
+DEFINE_double(dit_h3_accel_raic_gain,
+              1.0,
+              "Gain factor applied to RAIC integral error correction.");
+
+DEFINE_double(dit_h3_accel_raic_gain_audio,
+              -1.0,
+              "Optional independent RAIC gain for audio (<0 inherits "
+              "dit_h3_accel_raic_gain).");
+
+DEFINE_int64(dit_h3_accel_max_consecutive_reuse,
+             0,
+             "Optional cap on consecutive reuse steps (0 disables the cap).");
+
+DEFINE_bool(dit_h3_accel_force_last_step_refresh,
+            true,
+            "Force a full DiT refresh on the final denoising step(s).");
+
+DEFINE_int64(dit_h3_accel_warmup_full_steps,
+             1,
+             "Number of leading denoising steps forced to run full DiT.");
+
+DEFINE_int64(dit_h3_accel_tail_full_steps,
+             1,
+             "Number of trailing denoising steps forced to run full DiT when "
+             "dit_h3_accel_force_last_step_refresh is enabled.");
+
+DEFINE_double(dit_h3_accel_sgve_beta_video,
+              1.0,
+              "Damping factor for video SGVE extrapolation (0.0 holds the last "
+              "anchor velocity/prediction; 1.0 applies full secant step).");
+
+DEFINE_double(dit_h3_accel_sgve_beta_audio,
+              1.0,
+              "Damping factor for audio SGVE extrapolation (0.0 holds the last "
+              "anchor velocity/prediction; 1.0 applies full secant step).");
+
+DEFINE_bool(dit_h3_accel_use_denoised_x0_extrap,
+            false,
+            "Extrapolate/hold in clean denoised prediction space "
+            "x1 = x_t + (1 - t) * v_t before converting back to velocity.");
+
+DEFINE_double(dit_h3_accel_audio_gate_weight,
+              0.0,
+              "Weight for audio latent relative L1 change added to the video "
+              "spectral gate score (0.0 disables audio gating term).");
+
+DEFINE_double(dit_h3_accel_alpha_max,
+              4.0,
+              "Maximum allowed SGVE secant projection scale relative to step "
+              "time ratio before falling back to full refresh.");
+
+DEFINE_double(dit_h3_accel_min_secant_norm_sq,
+              1e-12,
+              "Minimum squared secant norm required for SGVE extrapolation.");
+
+DEFINE_bool(dit_h3_accel_use_3d_fft,
+            true,
+            "Use 3D rfftn/irfftn in SeaCache spectral gating.");
+
+DEFINE_bool(dit_h3_accel_log_steps,
+            false,
+            "Emit per-request denoising timing and per-step branch logs for "
+            "MiniMax-H3 Diffusion Acceleration.");
+
 DEFINE_int64(dit_generation_image_area_max,
              0,
              "Maximum allowed image area (width * height) for image generation "
@@ -139,6 +218,23 @@ void DiTConfig::from_flags() {
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_debug_print);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_laser_attention_enabled);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_h3_task_type);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_h3_accel_enabled);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_h3_accel_threshold);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_h3_accel_power);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_h3_accel_raic_gain);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_h3_accel_raic_gain_audio);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_h3_accel_max_consecutive_reuse);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_h3_accel_force_last_step_refresh);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_h3_accel_warmup_full_steps);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_h3_accel_tail_full_steps);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_h3_accel_sgve_beta_video);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_h3_accel_sgve_beta_audio);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_h3_accel_use_denoised_x0_extrap);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_h3_accel_audio_gate_weight);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_h3_accel_alpha_max);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_h3_accel_min_secant_norm_sq);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_h3_accel_use_3d_fft);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_h3_accel_log_steps);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_generation_image_area_max);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_vae_image_size);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_enable_vae_tiling);
@@ -166,6 +262,23 @@ void DiTConfig::from_json(const JsonReader& json) {
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_debug_print);
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_laser_attention_enabled);
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_h3_task_type);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(dit_h3_accel_enabled);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(dit_h3_accel_threshold);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(dit_h3_accel_power);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(dit_h3_accel_raic_gain);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(dit_h3_accel_raic_gain_audio);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(dit_h3_accel_max_consecutive_reuse);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(dit_h3_accel_force_last_step_refresh);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(dit_h3_accel_warmup_full_steps);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(dit_h3_accel_tail_full_steps);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(dit_h3_accel_sgve_beta_video);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(dit_h3_accel_sgve_beta_audio);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(dit_h3_accel_use_denoised_x0_extrap);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(dit_h3_accel_audio_gate_weight);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(dit_h3_accel_alpha_max);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(dit_h3_accel_min_secant_norm_sq);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(dit_h3_accel_use_3d_fft);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(dit_h3_accel_log_steps);
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_generation_image_area_max);
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_vae_image_size);
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_enable_vae_tiling);
@@ -208,6 +321,40 @@ void DiTConfig::append_config_json(nlohmann::ordered_json& config_json) const {
       config_json, default_config, dit_laser_attention_enabled);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, dit_h3_task_type);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, dit_h3_accel_enabled);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, dit_h3_accel_threshold);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, dit_h3_accel_power);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, dit_h3_accel_raic_gain);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, dit_h3_accel_raic_gain_audio);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, dit_h3_accel_max_consecutive_reuse);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, dit_h3_accel_force_last_step_refresh);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, dit_h3_accel_warmup_full_steps);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, dit_h3_accel_tail_full_steps);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, dit_h3_accel_sgve_beta_video);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, dit_h3_accel_sgve_beta_audio);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, dit_h3_accel_use_denoised_x0_extrap);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, dit_h3_accel_audio_gate_weight);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, dit_h3_accel_alpha_max);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, dit_h3_accel_min_secant_norm_sq);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, dit_h3_accel_use_3d_fft);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, dit_h3_accel_log_steps);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, dit_generation_image_area_max);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(

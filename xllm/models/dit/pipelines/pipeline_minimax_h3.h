@@ -19,6 +19,8 @@ limitations under the License.
 #include <torch/torch.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <functional>
@@ -30,6 +32,8 @@ limitations under the License.
 
 #include "core/framework/config/dit_config.h"
 #include "core/framework/config/load_config.h"
+#include "core/framework/dit_cache/diffusion_accel_config.h"
+#include "core/framework/dit_cache/diffusion_accel_policy.h"
 #include "core/framework/model/dit_model_output.h"
 #include "core/framework/model/dit_model_params.h"
 #include "core/framework/model_context/dit_model_context.h"
@@ -61,6 +65,8 @@ class MiniMaxH3PipelineImpl final : public torch::nn::Module {
   explicit MiniMaxH3PipelineImpl(const DiTModelContext& context)
       : options_(context.get_tensor_options()),
         tp_group_(context.get_parallel_args().dit_tp_group_),
+        sp_group_(context.get_parallel_args().dit_sp_group_),
+        cfg_group_(context.get_parallel_args().dit_cfg_group_),
         vae_group_(context.get_parallel_args().dit_vae_group_),
         is_tp_driver_(tp_group_ == nullptr || tp_group_->rank() == 0),
         is_vae_parallel_enabled_(vae_group_ != nullptr &&
@@ -312,42 +318,221 @@ class MiniMaxH3PipelineImpl final : public torch::nn::Module {
       };
     }
 #endif
-    for (int64_t step = 0; step < scheduler_.timesteps().numel(); ++step) {
-      torch::Tensor video_timestep = scheduler_.timesteps()[step];
-      torch::Tensor audio_timestep = audio_scheduler_.timesteps()[step];
-      const double video_timestep_value =
-          video_timesteps_cpu[step].item<double>();
-      const double audio_timestep_value =
-          audio_timesteps_cpu[step].item<double>();
-      MiniMaxH3TimestepLayout timestep_layout =
-          build_minimax_h3_timestep_layout(layout,
-                                           video_timestep,
-                                           audio_timestep,
-                                           video_timestep_value,
-                                           audio_timestep_value);
-      MiniMaxH3TransformerOutput prediction =
-          transformer_->forward(video_rows,
-                                audio_rows,
-                                conditioning,
-                                timestep_layout.timesteps,
-                                timestep_layout.indices,
-                                layout.position_ids,
-                                layout.token_tags,
-                                layout.video_indices,
-                                layout.audio_indices,
-                                layout.text_indices,
-                                before_layer_cb,
-                                after_layer_cb);
-      video_rows = step_generated_rows(video_rows,
-                                       prediction.sample,
-                                       layout.num_condition_video_rows,
-                                       scheduler_,
-                                       video_timestep);
-      audio_rows = step_generated_rows(audio_rows,
-                                       prediction.audio_sample,
-                                       layout.num_condition_audio_rows,
-                                       audio_scheduler_,
-                                       audio_timestep);
+    const int64_t num_steps = scheduler_.timesteps().numel();
+    const DiTConfig& dit_config = DiTConfig::get_instance();
+    const DiffusionAccelConfig accel_config =
+        build_diffusion_accel_config(dit_config);
+    static std::atomic<uint64_t> next_request_id{1};
+    const std::string request_id =
+        "h3_" + std::to_string(next_request_id.fetch_add(
+                    1, std::memory_order_relaxed));
+    const int32_t global_rank =
+        sp_group_ != nullptr
+            ? sp_group_->rank()
+            : (tp_group_ != nullptr ? tp_group_->rank() : 0);
+
+    auto sync_device_for_timing = [this]() {
+#if defined(USE_NPU)
+      torch::DeviceGuard guard(options_.device());
+      const aclError sync_res = aclrtSynchronizeDevice();
+      CHECK_EQ(sync_res, ACL_SUCCESS)
+          << "MiniMax-H3 denoising timing sync failed, result=" << sync_res;
+#endif
+    };
+
+    const bool log_denoise_timing = accel_config.log_steps;
+    std::chrono::steady_clock::time_point denoise_start;
+    if (log_denoise_timing) {
+      sync_device_for_timing();
+      denoise_start = std::chrono::steady_clock::now();
+    }
+
+    if (!accel_config.enabled) {
+      // Disabled path allocates zero acceleration cache tensors and runs the
+      // unmodified native joint denoising loop.
+      for (int64_t step = 0; step < num_steps; ++step) {
+        torch::Tensor video_timestep = scheduler_.timesteps()[step];
+        torch::Tensor audio_timestep = audio_scheduler_.timesteps()[step];
+        const double video_timestep_value =
+            video_timesteps_cpu[step].item<double>();
+        const double audio_timestep_value =
+            audio_timesteps_cpu[step].item<double>();
+        MiniMaxH3TimestepLayout timestep_layout =
+            build_minimax_h3_timestep_layout(layout,
+                                             video_timestep,
+                                             audio_timestep,
+                                             video_timestep_value,
+                                             audio_timestep_value);
+        MiniMaxH3TransformerOutput prediction =
+            transformer_->forward(video_rows,
+                                  audio_rows,
+                                  conditioning,
+                                  timestep_layout.timesteps,
+                                  timestep_layout.indices,
+                                  layout.position_ids,
+                                  layout.token_tags,
+                                  layout.video_indices,
+                                  layout.audio_indices,
+                                  layout.text_indices,
+                                  before_layer_cb,
+                                  after_layer_cb);
+        video_rows = step_generated_rows(video_rows,
+                                         prediction.sample,
+                                         layout.num_condition_video_rows,
+                                         scheduler_,
+                                         video_timestep);
+        audio_rows = step_generated_rows(audio_rows,
+                                         prediction.audio_sample,
+                                         layout.num_condition_audio_rows,
+                                         audio_scheduler_,
+                                         audio_timestep);
+      }
+      if (log_denoise_timing) {
+        sync_device_for_timing();
+        const double denoise_ms = std::chrono::duration<double, std::milli>(
+                                      std::chrono::steady_clock::now() -
+                                      denoise_start)
+                                      .count();
+        LOG(INFO) << "H3_DENOISE_SUMMARY request_id=" << request_id
+                  << " enabled=0 rank=" << global_rank
+                  << " denoise_ms=" << denoise_ms
+                  << " total_steps=" << num_steps
+                  << " full_dit_steps=" << num_steps << " reuse_steps=0"
+                  << " correction_count=0 peer_fallback_count=0"
+                  << " peak_cache_bytes=0 active_cache_bytes_after_reset=0";
+      }
+    } else {
+      DiffusionAccelPolicy accel_policy;
+      DiffusionAccelSessionGuard accel_guard(accel_policy);
+      const std::vector<double> t_video =
+          solver_time_grid_from_sigmas(scheduler_.sigmas());
+      const std::vector<double> t_audio =
+          solver_time_grid_from_sigmas(audio_scheduler_.sigmas());
+      const DiffusionGridShape target_spatial_grid{
+          latent_frames, latent_height / patch_h_, latent_width / patch_w_};
+      accel_policy.initialize(request_id,
+                              accel_config,
+                              t_video,
+                              t_audio,
+                              layout.num_condition_video_rows,
+                              layout.num_condition_audio_rows,
+                              target_spatial_grid,
+                              sp_group_,
+                              cfg_group_,
+                              tp_group_);
+
+      for (int64_t step = 0; step < num_steps; ++step) {
+        torch::Tensor video_timestep = scheduler_.timesteps()[step];
+        torch::Tensor audio_timestep = audio_scheduler_.timesteps()[step];
+        const double video_timestep_value =
+            video_timesteps_cpu[step].item<double>();
+        const double audio_timestep_value =
+            audio_timesteps_cpu[step].item<double>();
+        const DiffusionBeforeStepResult before = accel_policy.before_step(
+            step, video_rows, audio_rows, [&]() -> DiffusionVelocityPair {
+              MiniMaxH3TimestepLayout timestep_layout =
+                  build_minimax_h3_timestep_layout(layout,
+                                                   video_timestep,
+                                                   audio_timestep,
+                                                   video_timestep_value,
+                                                   audio_timestep_value);
+              MiniMaxH3TransformerOutput prediction =
+                  transformer_->forward(video_rows,
+                                        audio_rows,
+                                        conditioning,
+                                        timestep_layout.timesteps,
+                                        timestep_layout.indices,
+                                        layout.position_ids,
+                                        layout.token_tags,
+                                        layout.video_indices,
+                                        layout.audio_indices,
+                                        layout.text_indices,
+                                        before_layer_cb,
+                                        after_layer_cb);
+              return {std::move(prediction.sample),
+                      std::move(prediction.audio_sample)};
+            });
+        const DiffusionAfterStepResult after =
+            accel_policy.after_step(step,
+                                    video_rows,
+                                    audio_rows,
+                                    before.video_velocity,
+                                    before.audio_velocity);
+        accel_policy.scheduler_step(
+            video_rows,
+            audio_rows,
+            after.video_velocity,
+            after.audio_velocity,
+            video_timestep,
+            audio_timestep,
+            [this](const torch::Tensor& velocity,
+                   const torch::Tensor& timestep,
+                   const torch::Tensor& suffix_rows) {
+              return scheduler_.step(velocity, timestep, suffix_rows);
+            },
+            [this](const torch::Tensor& velocity,
+                   const torch::Tensor& timestep,
+                   const torch::Tensor& suffix_rows) {
+              return audio_scheduler_.step(velocity, timestep, suffix_rows);
+            });
+        accel_policy.apply_correction(video_rows, audio_rows);
+        accel_policy.verify_step(
+            step, scheduler_.step_index(), audio_scheduler_.step_index());
+      }
+
+      const DiffusionAccelRequestSummary accel_summary = accel_policy.summary();
+      const std::vector<DiffusionStepLogEntry> step_logs =
+          accel_policy.step_logs();
+      accel_policy.reset();
+      const int64_t active_bytes_after_reset =
+          accel_policy.active_cache_bytes();
+
+      if (log_denoise_timing) {
+        sync_device_for_timing();
+        const double denoise_ms = std::chrono::duration<double, std::milli>(
+                                      std::chrono::steady_clock::now() -
+                                      denoise_start)
+                                      .count();
+        for (const DiffusionStepLogEntry& entry : step_logs) {
+          LOG(INFO) << "H3_DENOISE_STEP request_id=" << request_id
+                    << " rank=" << global_rank << " step=" << entry.step
+                    << " branch=" << diffusion_branch_name(entry.branch)
+                    << " reason=" << diffusion_refresh_reason_name(entry.reason)
+                    << " video_t=" << entry.video_t
+                    << " audio_t=" << entry.audio_t
+                    << " gate_score=" << entry.gate_score
+                    << " acc_gate_score=" << entry.accumulated_gate_score
+                    << " video_alpha=" << entry.video_alpha
+                    << " audio_alpha=" << entry.audio_alpha
+                    << " corr_v=" << entry.correction_applied_video
+                    << " corr_a=" << entry.correction_applied_audio
+                    << " gate_ms=" << entry.gate_ms
+                    << " sync_ms=" << entry.sync_ms
+                    << " forward_ms=" << entry.forward_ms
+                    << " estimate_ms=" << entry.estimate_ms
+                    << " scheduler_ms=" << entry.scheduler_ms
+                    << " correction_ms=" << entry.correction_ms
+                    << " active_cache_bytes=" << entry.active_cache_bytes;
+        }
+        LOG(INFO) << "H3_DENOISE_SUMMARY request_id=" << request_id
+                  << " enabled=1 rank=" << global_rank
+                  << " denoise_ms=" << denoise_ms
+                  << " total_steps=" << accel_summary.total_steps
+                  << " full_dit_steps=" << accel_summary.full_dit_steps
+                  << " reuse_steps=" << accel_summary.reuse_steps
+                  << " correction_count=" << accel_summary.correction_count
+                  << " peer_fallback_count="
+                  << accel_summary.peer_fallback_count
+                  << " peak_cache_bytes=" << accel_summary.peak_cache_bytes
+                  << " active_cache_bytes_after_reset="
+                  << active_bytes_after_reset
+                  << " gate_ms=" << accel_summary.gate_ms
+                  << " sync_ms=" << accel_summary.sync_ms
+                  << " forward_ms=" << accel_summary.forward_ms
+                  << " estimate_ms=" << accel_summary.estimate_ms
+                  << " scheduler_ms=" << accel_summary.scheduler_ms
+                  << " correction_ms=" << accel_summary.correction_ms;
+      }
     }
 
     if (!is_video_vae_worker_) {
@@ -1358,7 +1543,47 @@ class MiniMaxH3PipelineImpl final : public torch::nn::Module {
     return torch::TensorOptions().dtype(dtype);
   }
 
+  static DiffusionAccelConfig build_diffusion_accel_config(
+      const DiTConfig& dit_config) {
+    DiffusionAccelConfig config;
+    config.enabled = dit_config.dit_h3_accel_enabled();
+    config.threshold = dit_config.dit_h3_accel_threshold();
+    config.power = dit_config.dit_h3_accel_power();
+    config.raic_gain = dit_config.dit_h3_accel_raic_gain();
+    config.raic_gain_audio = dit_config.dit_h3_accel_raic_gain_audio();
+    config.max_consecutive_reuse =
+        dit_config.dit_h3_accel_max_consecutive_reuse();
+    config.force_last_step_refresh =
+        dit_config.dit_h3_accel_force_last_step_refresh();
+    config.warmup_full_steps = dit_config.dit_h3_accel_warmup_full_steps();
+    config.tail_full_steps = dit_config.dit_h3_accel_tail_full_steps();
+    config.sgve_beta_video = dit_config.dit_h3_accel_sgve_beta_video();
+    config.sgve_beta_audio = dit_config.dit_h3_accel_sgve_beta_audio();
+    config.use_denoised_x0_extrap =
+        dit_config.dit_h3_accel_use_denoised_x0_extrap();
+    config.audio_gate_weight = dit_config.dit_h3_accel_audio_gate_weight();
+    config.alpha_max = dit_config.dit_h3_accel_alpha_max();
+    config.min_secant_norm_sq = dit_config.dit_h3_accel_min_secant_norm_sq();
+    config.use_3d_fft = dit_config.dit_h3_accel_use_3d_fft();
+    config.log_steps = dit_config.dit_h3_accel_log_steps();
+    return config;
+  }
+
+  static std::vector<double> solver_time_grid_from_sigmas(
+      const torch::Tensor& sigmas) {
+    torch::Tensor sigmas_cpu = sigmas.to(torch::kCPU, torch::kFloat64);
+    const int64_t count = sigmas_cpu.numel();
+    std::vector<double> t_grid;
+    t_grid.reserve(static_cast<size_t>(count));
+    for (int64_t i = 0; i < count; ++i) {
+      t_grid.emplace_back(1.0 - sigmas_cpu[i].item<double>());
+    }
+    return t_grid;
+  }
+
   ProcessGroup* tp_group_ = nullptr;
+  ProcessGroup* sp_group_ = nullptr;
+  ProcessGroup* cfg_group_ = nullptr;
   ProcessGroup* vae_group_ = nullptr;
   bool is_tp_driver_ = true;
   bool use_rolling_load_ = false;

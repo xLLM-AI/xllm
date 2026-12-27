@@ -1,0 +1,43 @@
+{
+  "model": "MiniMax-H3 FL2VA",
+  "xllm_version": "v0.12.0",
+  "generation": {
+    "width": 960,
+    "height": 544,
+    "num_frames": 124,
+    "video_fps": 24.0,
+    "sigma_points": 50,
+    "num_inference_steps": 49,
+    "audio_sampling_rate": 32000,
+    "audio_channels": 2,
+    "target_spatial_grid": [37, 17, 30],
+    "video_shift": 12.0,
+    "audio_shift": 3.0,
+    "seed_rule": "42 + vbench_id"
+  },
+  "acceleration": {
+    "dit_h3_accel_enabled": true,
+    "dit_h3_accel_threshold": 0.195,
+    "dit_h3_accel_power": 3.0,
+    "dit_h3_accel_raic_gain": 0.4,
+    "dit_h3_accel_raic_gain_audio": 0.4,
+    "dit_h3_accel_max_consecutive_reuse": 0,
+    "dit_h3_accel_force_last_step_refresh": true,
+    "dit_h3_accel_warmup_full_steps": 12,
+    "dit_h3_accel_tail_full_steps": 1,
+    "dit_h3_accel_sgve_beta_video": 0.0,
+    "dit_h3_accel_sgve_beta_audio": 0.0,
+    "dit_h3_accel_use_denoised_x0_extrap": false,
+    "dit_h3_accel_audio_gate_weight": 0.0,
+    "dit_h3_accel_alpha_max": 4.0,
+    "dit_h3_accel_min_secant_norm_sq": 1e-12,
+    "dit_h3_accel_use_3d_fft": true,
+    "dit_h3_accel_log_steps": true
+  },
+  "acceptance_thresholds": {
+    "joint_denoise_speedup_gt": 2.1,
+    "psnr_db_gt": 25.4,
+    "lpips_lt": 0.12,
+    "ssim_gt": 0.84
+  }
+}

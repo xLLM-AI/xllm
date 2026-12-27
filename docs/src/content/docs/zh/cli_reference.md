@@ -391,6 +391,23 @@ engine 从正常回收的结果统计逐位置前缀接受概率
 | `dit_debug_print` | `bool` | `false` | 是否打印 DiT 模型 debug 信息。 |
 | `dit_generation_image_area_max` | `int64` | `0` | 图像生成请求允许的最大图像面积（宽 * 高）；`0` 表示不限制。 |
 | `dit_h3_task_type` | `string` | `"fl2va"` | MiniMax-H3 任务类型：`fl2va` 或 `ref2va`。 |
+| `dit_h3_accel_enabled` | `bool` | `false` | 为 MiniMax-H3 音视频联合去噪启用按请求隔离的 Diffusion Acceleration（SeaCache + SGVE + RAIC）。 |
+| `dit_h3_accel_threshold` | `double` | `0.3` | MiniMax-H3 Diffusion Acceleration 频谱门控累积相对 L1 阈值。 |
+| `dit_h3_accel_power` | `double` | `3.0` | MiniMax-H3 SeaCache 频谱滤波器的幂律先验指数。 |
+| `dit_h3_accel_raic_gain` | `double` | `1.0` | RAIC 积分误差校正增益系数。 |
+| `dit_h3_accel_max_consecutive_reuse` | `int64` | `0` | 连续复用步数上限（`0` 表示不限制）。 |
+| `dit_h3_accel_force_last_step_refresh` | `bool` | `true` | 最后一个去噪步是否强制完整 DiT 刷新。 |
+| `dit_h3_accel_alpha_max` | `double` | `4.0` | SGVE 割线投影系数相对时间步比值的上限，超出则回退完整刷新。 |
+| `dit_h3_accel_raic_gain_audio` | `double` | `-1.0` | 音频模态独立 RAIC 增益（`< 0` 时继承 `dit_h3_accel_raic_gain`）。 |
+| `dit_h3_accel_warmup_full_steps` | `int64` | `1` | 开头强制执行完整 DiT 的步数。 |
+| `dit_h3_accel_tail_full_steps` | `int64` | `1` | 开启 `dit_h3_accel_force_last_step_refresh` 时，末尾强制执行完整 DiT 的步数。 |
+| `dit_h3_accel_sgve_beta_video` | `double` | `1.0` | 视频模态 SGVE 外推阻尼系数（`0.0` 为零阶保持，`1.0` 为完整割线外推）。 |
+| `dit_h3_accel_sgve_beta_audio` | `double` | `1.0` | 音频模态 SGVE 外推阻尼系数（`0.0` 为零阶保持，`1.0` 为完整割线外推）。 |
+| `dit_h3_accel_use_denoised_x0_extrap` | `bool` | `false` | 是否在干净预测空间 `x1 = x_t + (1 - t) * v_t` 执行外推/保持后再换算回速度。 |
+| `dit_h3_accel_audio_gate_weight` | `double` | `0.0` | 音频潜变量相对 L1 变化融入联合频谱门控的权重（`0.0` 为仅视频频谱门控）。 |
+| `dit_h3_accel_min_secant_norm_sq` | `double` | `1e-12` | SGVE 外推所需的最小割线平方范数。 |
+| `dit_h3_accel_use_3d_fft` | `bool` | `true` | SeaCache 频谱门控是否使用 3D `rfftn`/`irfftn`。 |
+| `dit_h3_accel_log_steps` | `bool` | `false` | 是否输出 MiniMax-H3 Diffusion Acceleration 的逐请求去噪耗时和逐步分支日志。 |
 | `dit_enable_vae_tiling` | `bool` | `false` | 是否启用 VAE tiling，目前仅支持 `qwen-image-edit-plus`。 |
 | `dit_vae_image_size` | `int64` | `1048576` | Qwen-Image-Edit-Plus VAE 用于计算维度的 image size。 |
 | `dit_sparse_attention_enabled` | `bool` | `false` | 是否为 WAN 启用 block-wise sparse attention / RainFusion。 |
