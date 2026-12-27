@@ -158,6 +158,63 @@ TEST_F(KVCapacityPlannerTest, BudgetsDeepSeekV4ProHistoryAfterResidentState) {
   EXPECT_EQ(layout->block_capacity(kPages - 1, kPageSize), 256u);
 }
 
+TEST_F(KVCapacityPlannerTest, BudgetsDeepSeekV41SourceLayersOnly) {
+  args_.model_type("deepseek_v41")
+      .n_layers(6)
+      .head_dim(512)
+      .index_head_dim(128)
+      .sliding_window(128)
+      .compress_ratios({0, 2, 2, 1, 1, 1})
+      .kv_source_layer_ids({1, 3})
+      .index_source_layer_ids({1, 3, 4})
+      .enable_swa_bounded_replay(true);
+  options_.enable_prefix_cache(false);
+  estimate_.indexer_cache_dtype = "int8";
+  auto target = capacity();
+  // Six BF16 windows and two FP32 accumulators for the sole C2 owner.
+  // The decoder SWA table addresses the same tensors.
+  const int64_t resident = target.swa_count() * 128 * 512 * (6 * 2 + 2 * 4);
+  // Three KEY pages cover 32 C1 and 16 C2 blocks. Each source also
+  // pays for its own INT8 index and FP16 scale, including padding.
+  const auto layout = KVCapacityPlanner::prepare_virtual_memory(
+      options_, target, nullptr, [&](int64_t reserved) -> size_t {
+        EXPECT_EQ(reserved, resident);
+        return 7;
+      });
+  ASSERT_TRUE(layout);
+  EXPECT_EQ(target.n_blocks(), 32);
+  EXPECT_EQ(target.c1_count(), 32);
+  EXPECT_EQ(target.c2_count(), 16);
+  EXPECT_EQ(target.c4_count(), 0);
+  EXPECT_EQ(target.c128_count(), 0);
+  EXPECT_EQ(target.cache_size_in_bytes(), resident + 7 * kPageSize);
+  EXPECT_EQ(layout->block_capacity(6, kPageSize), 16u);
+}
+
+TEST_F(KVCapacityPlannerTest, SupportsSingleSourceHistoryWithoutPrefix) {
+  args_.model_type("deepseek_v41")
+      .n_layers(2)
+      .head_dim(512)
+      .index_head_dim(128)
+      .sliding_window(128)
+      .kv_source_layer_ids({0});
+  options_.enable_prefix_cache(false);
+  // A C1 source has no compressed checkpoint. A C2-only source still
+  // uses the second count in the worker shape, even at table slot one.
+  for (const int32_t ratio : {1, 2}) {
+    SCOPED_TRACE(ratio);
+    args_.compress_ratios({ratio, 1});
+    auto target = capacity();
+    const auto layout = KVCapacityPlanner::prepare_virtual_memory(
+        options_, target, nullptr, [](int64_t) -> size_t { return 3; });
+    ASSERT_TRUE(layout);
+    const int64_t blocks = target.enable_indexer_cache_quant() ? 16 : 32;
+    EXPECT_EQ(target.n_blocks(), blocks * ratio);
+    EXPECT_EQ(target.c1_count(), ratio == 1 ? blocks : 0);
+    EXPECT_EQ(target.c2_count(), ratio == 2 ? blocks : 0);
+  }
+}
+
 TEST_F(KVCapacityPlannerTest, RejectsUnsupportedCompressedHistoryBeforePool) {
   args_.model_type("deepseek_v4")
       .n_layers(3)
@@ -185,7 +242,8 @@ TEST_F(KVCapacityPlannerTest, RejectsUnsupportedCompressedHistoryBeforePool) {
   args_.model_type("deepseek_v41")
       .compress_ratios({0, 1, 2})
       .kv_source_layer_ids({1, 2});
-  expect_rejection(capacity(), "DeepSeek V4.1");
+  expect_rejection(capacity(),
+                   "DeepSeek V4.1 history does not support prefix caching");
 }
 
 TEST_F(KVCapacityPlannerTest, RejectsUnsupportedStorageFormatsBeforePool) {

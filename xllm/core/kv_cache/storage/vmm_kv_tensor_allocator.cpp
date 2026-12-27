@@ -91,7 +91,7 @@ class VmmKVTensorAllocator final : public KVTensorAllocator {
   void bind(KVCacheTensorRole role,
             const std::vector<int32_t>& layers,
             std::vector<torch::Tensor> tensors) {
-    // C4 and C128 both own KEY tensors, on disjoint sets of layers.
+    // Distinct history partitions own the same role on disjoint layers.
     const auto [it, inserted] = tensors_.try_emplace(role, std::move(tensors));
     if (inserted) {
       return;
@@ -124,12 +124,12 @@ std::shared_ptr<KVTensorAllocator> create_vmm_kv_tensor_allocator(
         registry, model_id, cache_namespace, layout, counts.at(0));
   }
 
-  CHECK(!layout.grouped_kv_reuse())
-      << "Virtual memory does not support DeepSeek V4.1 history";
   auto allocator = std::make_shared<VmmKVTensorAllocator>(layout.num_layers());
   for (const auto& slot : layout.cache_tables().history()) {
-    // The wire shape always includes both pools, even if only C128 is active.
-    const int64_t blocks = counts.at(slot.pool == BlockType::C4 ? 1 : 2);
+    // The wire shape keeps both counts even if the first history is absent.
+    const bool first_pool =
+        slot.pool == BlockType::C1 || slot.pool == BlockType::C4;
+    const int64_t blocks = counts.at(first_pool ? 1 : 2);
     const VmmKVPartition partition{cache_namespace, slot.partition_id.ordinal};
     for (const auto& row : layout.allocation_rows()) {
       if (row.pool() == slot.pool) {

@@ -68,16 +68,17 @@ VmmKVLayout::VmmKVLayout(const KVCacheCapacity& capacity) {
   const bool grouped = model_layout.is_grouped();
   const auto history = model_layout.cache_tables().history();
   if (grouped) {
-    CHECK(!model_layout.grouped_kv_reuse())
-        << "Virtual memory does not support DeepSeek V4.1 history";
     CHECK_EQ(model_layout.dtype(), torch::kBFloat16)
         << "Virtual DeepSeek V4 history requires BF16 keys";
     CHECK_EQ(model_layout.kv_split_size(), 1)
         << "Virtual DeepSeek V4 history does not support KV split";
     CHECK(!history.empty())
         << "Virtual DeepSeek V4 requires compressed history";
-    blocks_per_unit_ =
-        static_cast<size_t>(model_layout.prefix_checkpoint_ratio());
+    // Only physical history tables determine alignment. A C1-only model
+    // has no compressed checkpoint and reindex layers own no storage.
+    const auto coarsest = std::ranges::max_element(
+        history, {}, &CacheTableSlot::compression_ratio);
+    blocks_per_unit_ = static_cast<size_t>(coarsest->compression_ratio);
     history_.reserve(rows.size());
   } else {
     CHECK(model_layout.find_standard_row(KVCacheTensorRole::VALUE))
