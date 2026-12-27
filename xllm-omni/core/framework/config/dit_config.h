@@ -52,7 +52,6 @@ class DiTConfig final {
          "enable_cache_dit",
          "cache_dit_config",
          "dit_sp_communication_overlap",
-         "dit_debug_print",
          "dit_laser_attention_enabled",
          "dit_h3_task_type",
          "dit_video_max_jobs",
@@ -95,8 +94,6 @@ class DiTConfig final {
   PROPERTY(CacheDiTConfig, cache_dit_params);
 
   PROPERTY(bool, dit_sp_communication_overlap) = true;
-
-  PROPERTY(bool, dit_debug_print) = false;
 
   PROPERTY(bool, dit_laser_attention_enabled) = false;
 

@@ -22,8 +22,6 @@ limitations under the License.
 #include <optional>
 #include <vector>
 
-#include "xllm-omni/core/framework/config/dit_config.h"
-
 namespace {
 
 bool check_tensors_valid(const std::vector<torch::Tensor>& vec) {
@@ -66,9 +64,6 @@ namespace xllm_omni {
 
 DiTForwardInput DiTForwardInputBuilder::build_forward_input() const {
   CHECK(!requests_.empty());
-  if (DiTConfig::get_instance().dit_debug_print()) {
-    LOG(INFO) << "DiT batch_size=" << requests_.size();
-  }
 
   DiTForwardInput input;
   DiTModelParams& model_params = input.model_params;

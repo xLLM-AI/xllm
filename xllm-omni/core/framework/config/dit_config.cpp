@@ -45,10 +45,6 @@ DEFINE_bool(dit_sp_communication_overlap,
             true,
             "Communication & Computation overlap for sequence parallel");
 
-DEFINE_bool(dit_debug_print,
-            false,
-            "whether print the debug info for dit models");
-
 DEFINE_bool(dit_laser_attention_enabled,
             false,
             "whether to use the laser attention kernel (MindIE-SD, tuned for "
@@ -181,7 +177,6 @@ void DiTConfig::from_flags() {
   XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_cache_dit);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(cache_dit_config);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_sp_communication_overlap);
-  XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_debug_print);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_laser_attention_enabled);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_h3_task_type);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_video_max_jobs);
@@ -217,7 +212,6 @@ void DiTConfig::from_json(const xllm::JsonReader& json) {
   XLLM_CONFIG_ASSIGN_FROM_JSON(enable_cache_dit);
   XLLM_CONFIG_ASSIGN_FROM_JSON(cache_dit_config);
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_sp_communication_overlap);
-  XLLM_CONFIG_ASSIGN_FROM_JSON(dit_debug_print);
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_laser_attention_enabled);
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_h3_task_type);
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_video_max_jobs);
@@ -266,8 +260,6 @@ void DiTConfig::append_config_json(nlohmann::ordered_json& config_json) const {
       config_json, default_config, cache_dit_config);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, dit_sp_communication_overlap);
-  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
-      config_json, default_config, dit_debug_print);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, dit_laser_attention_enabled);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(

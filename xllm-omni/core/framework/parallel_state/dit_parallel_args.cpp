@@ -19,7 +19,6 @@ limitations under the License.
 
 #include <vector>
 
-#include "xllm-omni/core/framework/config/dit_config.h"
 #include "xllm/core/framework/parallel_state/rank_generator.h"
 #include "xllm/core/util/net.h"
 
@@ -45,11 +44,6 @@ void DiTParallelArgs::create_process_groups(const std::string& master_addr,
   auto create = [&](const std::string& name, const xllm::RankGroup& group) {
     const int32_t group_port = port + group.index + 1;
     port += group.count;
-    if (DiTConfig::get_instance().dit_debug_print()) {
-      LOG(INFO) << "Creating " << name << " group " << group.index
-                << " for rank " << rank << ", local rank " << group.rank
-                << ", size " << group.ranks.size() << ", port " << group_port;
-    }
     return xllm::create_process_group(rank,
                                       group.rank,
                                       group.ranks,
