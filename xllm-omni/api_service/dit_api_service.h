@@ -19,8 +19,7 @@ limitations under the License.
 #include <string>
 #include <vector>
 
-#include "xllm-omni/api_service/image_generation_service_impl.h"
-#include "xllm-omni/api_service/video_generation_service_impl.h"
+#include "xllm-omni/api_service/generation_service.h"
 #include "xllm-omni/proto/xllm_omni_service.pb.h"
 #include "xllm/server/server_backend.h"
 
@@ -60,8 +59,7 @@ class DiTAPIService final : public xllm::proto::XllmOmniAPIService,
                            ::google::protobuf::Closure* done) override;
 
  private:
-  std::unique_ptr<ImageGenerationServiceImpl> image_generation_service_impl_;
-  std::unique_ptr<VideoGenerationServiceImpl> video_generation_service_impl_;
+  std::unique_ptr<GenerationService> generation_service_;
 };
 
 }  // namespace xllm_omni

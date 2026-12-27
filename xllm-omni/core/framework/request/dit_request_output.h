@@ -16,11 +16,12 @@ limitations under the License.
 
 #pragma once
 
-#include <glog/logging.h>
-#include <torch/types.h>
-
+#include <cstddef>
+#include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "xllm/core/common/types.h"
@@ -63,18 +64,12 @@ class DiTRequestOutput final {
   double output_ms = 0;
   DiTRequestOutput() = default;
 
-  explicit DiTRequestOutput(xllm::Status status,
-                            std::string service_request_id = "")
-      : status(std::move(status)),
-        service_request_id(std::move(service_request_id)) {}
+  explicit DiTRequestOutput(xllm::Status status) : status(std::move(status)) {}
 
   void log_request_status() const;
 
   // the id of the request.
   std::string request_id;
-
-  // the id of the request which generated in xllm service.
-  std::string service_request_id;
 
   // the status of the request.
   std::optional<xllm::Status> status;

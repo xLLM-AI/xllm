@@ -19,14 +19,12 @@ cc_library(
     OBJECT
   HDRS
     dit_api_service.h
-    image_generation_service_impl.h
-    video_generation_service_impl.h
+    generation_service.h
     video_jobs_service.h
     video_request_adapter.h
   SRCS
     dit_api_service.cpp
-    image_generation_service_impl.cpp
-    video_generation_service_impl.cpp
+    generation_service.cpp
     video_jobs_service.cpp
     video_request_adapter.cpp
   DEPS

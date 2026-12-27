@@ -13,18 +13,21 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
+#include <brpc/callback.h>
 #include <brpc/controller.h>
 #include <gtest/gtest.h>
 
+#include <cstdint>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
+#include "xllm-omni/api_service/generation_service.h"
 #include "xllm-omni/api_service/video_jobs_service.h"
 #include "xllm-omni/core/framework/request/dit_request.h"
 #include "xllm-omni/proto/video_generation.pb.h"
-#include "xllm/api_service/non_stream_call.h"
-#include "xllm/api_service/request_id.h"
+#include "xllm/core/common/rate_limiter.h"
 
 namespace xllm_omni {
 namespace {
@@ -34,11 +37,7 @@ class NoopClosure final : public google::protobuf::Closure {
   void Run() override {}
 };
 
-using CompletionCallForTest =
-    xllm::NonStreamCall<xllm::proto::CompletionRequest,
-                        xllm::proto::CompletionResponse>;
-
-TEST(RequestIdTest, VideoAdmissionPreservesIdAndTransfersOneSlot) {
+TEST(RequestIdTest, VideoAdmissionRollsBackFailedSubmissionAndPreservesId) {
   xllm::RateLimiter limiter(/*max_concurrent_requests=*/3);
   ASSERT_TRUE(limiter.acquire(/*num_requests=*/2).ok());
   brpc::Controller controller;
@@ -46,44 +45,63 @@ TEST(RequestIdTest, VideoAdmissionPreservesIdAndTransfersOneSlot) {
   xllm::proto::VideoGenerationRequest request;
   xllm::proto::VideoGenerationResponse response;
   NoopClosure done;
-  xllm::NonStreamCall<xllm::proto::VideoGenerationRequest,
-                      xllm::proto::VideoGenerationResponse>
-      call(&controller,
-           &done,
-           &request,
-           &response,
-           /*use_arena=*/true,
-           /*is_http_request=*/true);
+  VideoGenerationCall call(&controller,
+                           &done,
+                           &request,
+                           &response,
+                           /*use_arena=*/true,
+                           /*is_http_request=*/true);
   auto fail = [] { throw std::runtime_error("submission failed"); };
   EXPECT_THROW(call.submit_with_admission(limiter, fail), std::runtime_error);
   EXPECT_EQ(limiter.get_num_concurrent_requests(), 2);
 
-  for (bool cancel : {false, true}) {
-    std::unique_ptr<DiTRequest> pending;
-    call.submit_with_admission(limiter, [&] {
-      DiTRequestState state({}, {}, {}, DiTRequestKind::kVideo);
-      pending = std::make_unique<DiTRequest>("request",
-                                             call.get_x_request_id(),
-                                             call.get_x_request_time(),
-                                             std::move(state),
-                                             /*service_request_id=*/"",
-                                             /*source_xservice_addr=*/"",
-                                             &limiter);
-    });
-    ASSERT_NE(pending, nullptr);
-    EXPECT_EQ(limiter.get_num_concurrent_requests(), 3);
-    if (cancel) {
-      pending->set_cancel();
-    }
-    pending.reset();
-    EXPECT_EQ(limiter.get_num_concurrent_requests(), 2);
-  }
   ASSERT_TRUE(limiter.acquire().ok());
   call.submit_with_admission(limiter, [] { FAIL() << "over-admitted"; });
   EXPECT_EQ(limiter.get_num_concurrent_requests(), 3);
   EXPECT_EQ(controller.http_response().status_code(), 429);
   ASSERT_NE(controller.http_response().GetHeader("x-request-id"), nullptr);
   EXPECT_EQ(*controller.http_response().GetHeader("x-request-id"), "legacy");
+}
+
+TEST(VideoAdmissionTest, HoldsSlotUntilRpcCompletionEvenOnCancellation) {
+  xllm::RateLimiter limiter(/*max_concurrent_requests=*/1);
+  for (bool cancel : {false, true}) {
+    brpc::Controller controller;
+    xllm::proto::VideoGenerationRequest request;
+    xllm::proto::VideoGenerationResponse response;
+    int32_t slots_at_completion = -1;
+    auto* done = brpc::NewCallback(
+        +[](xllm::RateLimiter* limiter, int32_t* count) {
+          *count = limiter->get_num_concurrent_requests();
+        },
+        &limiter,
+        &slots_at_completion);
+    auto call = std::make_shared<VideoGenerationCall>(
+        &controller, done, &request, &response, /*use_arena=*/true);
+    std::unique_ptr<DiTRequest> pending;
+    call->submit_with_admission(limiter, [&] {
+      DiTRequestState state(
+          {},
+          {},
+          [call](const DiTRequestOutput& /*unused*/) { return true; },
+          DiTRequestKind::kVideo,
+          call.get());
+      pending = std::make_unique<DiTRequest>("request",
+                                             call->get_x_request_id(),
+                                             call->get_x_request_time(),
+                                             std::move(state),
+                                             DiTRequestSlot(limiter));
+    });
+    ASSERT_NE(pending, nullptr);
+    call.reset();
+    if (cancel) {
+      pending->set_cancel();
+    }
+    EXPECT_EQ(limiter.get_num_concurrent_requests(), 1);
+    pending.reset();
+    EXPECT_EQ(slots_at_completion, 1);
+    EXPECT_EQ(limiter.get_num_concurrent_requests(), 0);
+  }
 }
 
 TEST(VideoHttpResponseTest, OnlySyncPostRestrictsOutputCount) {

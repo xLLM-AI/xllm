@@ -1,4 +1,4 @@
-/* Copyright 2025-2026 The xLLM Authors.
+/* Copyright 2026 The xLLM Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -14,34 +14,40 @@ limitations under the License.
 ==============================================================================*/
 
 #pragma once
+
 #include <absl/container/flat_hash_set.h>
 
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "xllm-omni/api_service/video_jobs_service.h"
+#include "xllm-omni/proto/image_generation.pb.h"
 #include "xllm-omni/proto/video_generation.pb.h"
-#include "xllm/api_service/api_service_impl.h"
 #include "xllm/api_service/non_stream_call.h"
 
 namespace xllm_omni {
 
+using ImageGenerationCall =
+    xllm::NonStreamCall<xllm::proto::ImageGenerationRequest,
+                        xllm::proto::ImageGenerationResponse>;
 using VideoGenerationCall =
     xllm::NonStreamCall<xllm::proto::VideoGenerationRequest,
                         xllm::proto::VideoGenerationResponse>;
-class DiTMaster;
-class VideoJobService;
-// Handles /v1/video/generation requests
-class VideoGenerationServiceImpl final
-    : public xllm::APIServiceImpl<VideoGenerationCall> {
- public:
-  VideoGenerationServiceImpl(DiTMaster* master,
-                             const std::vector<std::string>& models);
 
-  void prepare_for_shutdown();
-  void process_async_impl(std::shared_ptr<VideoGenerationCall> call);
+class GenerationService final {
+ public:
+  GenerationService(DiTMaster* master, const std::vector<std::string>& models);
+
+  void process_async(std::shared_ptr<ImageGenerationCall> call);
+  void process_async(std::shared_ptr<VideoGenerationCall> call);
   void process_jobs(brpc::Controller* ctrl, google::protobuf::Closure* done);
+  void prepare_for_shutdown();
 
  private:
-  DISALLOW_COPY_AND_ASSIGN(VideoGenerationServiceImpl);
-  DiTMaster* master_ = nullptr;
-  std::shared_ptr<VideoJobService> video_job_service_;
+  DiTMaster* master_;
+  absl::flat_hash_set<std::string> models_;
+  std::unique_ptr<VideoJobService> video_job_service_;
 };
 
 }  // namespace xllm_omni

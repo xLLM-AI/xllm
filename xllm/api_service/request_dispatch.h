@@ -21,7 +21,6 @@ limitations under the License.
 #include <memory>
 #include <string>
 
-#include "api_service/call.h"
 #include "api_service/rpc_request_metrics.h"
 #include "api_service/stream_call.h"
 #include "core/util/closure_guard.h"
@@ -65,9 +64,8 @@ void process_typed_brpc_request(std::unique_ptr<Service>& service_impl,
   // brpc owns the typed rpc messages and deletes them after done->Run();
   // use_arena=true only suppresses the Call's own delete.
   auto req_pb = const_cast<typename CallT::ReqType*>(request);
-  std::shared_ptr<Call> call = std::make_shared<CallT>(
-      ctrl, done_guard.release(), req_pb, response, /*use_arena=*/true);
-  service_impl->process_async(call);
+  service_impl->process_async(std::make_shared<CallT>(
+      ctrl, done_guard.release(), req_pb, response, /*use_arena=*/true));
 }
 
 }  // namespace xllm

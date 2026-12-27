@@ -120,7 +120,6 @@ void DiTAsyncResponseProcessor::process_completed_request(
     if (request->cancelled()) {
       DiTRequestOutput output;
       output.request_id = request->request_id();
-      output.service_request_id = request->service_request_id();
       output.status =
           xllm::Status{xllm::StatusCode::CANCELLED, "DiT request cancelled"};
       output.finished = request->finished();
@@ -152,7 +151,6 @@ void DiTAsyncResponseProcessor::process_failed_request(
       [request = std::move(request), status = std::move(status)]() mutable {
         DiTRequestOutput output;
         output.request_id = request->request_id();
-        output.service_request_id = request->service_request_id();
         output.status = std::move(status);
         output.finished = request->finished();
         output.cancelled = request->cancelled();

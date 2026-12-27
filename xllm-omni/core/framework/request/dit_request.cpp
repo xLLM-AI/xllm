@@ -54,24 +54,20 @@ void fill_output_identity(DiTGenerationOutput& output,
 
 }  // namespace
 
-DiTRequest::DiTRequest(const std::string& request_id,
-                       const std::string& x_request_id,
-                       const std::string& x_request_time,
+DiTRequest::DiTRequest(std::string request_id,
+                       std::string x_request_id,
+                       std::string x_request_time,
                        DiTRequestState state,
-                       const std::string& service_request_id,
-                       const std::string& source_xservice_addr,
-                       xllm::RateLimiter* rate_limiter)
-    : xllm::RequestBase(request_id,
-                        x_request_id,
-                        x_request_time,
-                        service_request_id,
-                        source_xservice_addr,
-                        rate_limiter),
+                       DiTRequestSlot slot)
+    : request_id_(std::move(request_id)),
+      x_request_id_(std::move(x_request_id)),
+      x_request_time_(std::move(x_request_time)),
+      slot_(std::move(slot)),
       state_(std::move(state)) {}
 
 bool DiTRequest::finished() const { return true; }
 
-void DiTRequest::log_statistic(double total_latency) {
+void DiTRequest::log_statistic(double total_latency) const {
   LOG(INFO) << "x-request-id: " << x_request_id_ << ", "
             << "x-request-time: " << x_request_time_ << ", "
             << "request_id: " << request_id_ << ", "
@@ -164,10 +160,9 @@ std::vector<DiTGenerationOutput> DiTRequest::generate_video_outputs() const {
   return outputs;
 }
 
-const DiTRequestOutput DiTRequest::generate_output() {
+DiTRequestOutput DiTRequest::generate_output() const {
   DiTRequestOutput output;
   output.request_id = request_id_;
-  output.service_request_id = service_request_id_;
   output.status = xllm::Status(xllm::StatusCode::OK);
   output.finished = finished();
   output.cancelled = cancelled();

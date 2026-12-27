@@ -146,11 +146,7 @@ void DiTMaster::schedule_requests(std::vector<DiTRequestParams> inputs,
         return on_output(i, std::move(output));
       };
 
-      // Guard the rate-limit slot acquired at the service entry. Dismissed
-      // right before DiTRequest takes ownership; any early return releases it.
-      xllm::ScopeGuard rate_limit_guard(
-          [this] { get_rate_limiter()->decrease_one_request(); });
-
+      DiTRequestSlot slot(*get_rate_limiter());
       if (xllm::Status status = params.validate(); !status.ok()) {
         callback(DiTRequestOutput(std::move(status)));
         continue;
@@ -167,14 +163,11 @@ void DiTMaster::schedule_requests(std::vector<DiTRequestParams> inputs,
                                 call);
       dit_state.control = std::move(params.control);
       requests.emplace_back(
-          std::make_shared<DiTRequest>(params.request_id,
-                                       params.x_request_id,
-                                       params.x_request_time,
+          std::make_shared<DiTRequest>(std::move(params.request_id),
+                                       std::move(params.x_request_id),
+                                       std::move(params.x_request_time),
                                        std::move(dit_state),
-                                       /*service_request_id=*/"",
-                                       /*source_xservice_addr=*/"",
-                                       get_rate_limiter()));
-      rate_limit_guard.dismiss();
+                                       std::move(slot)));
     }
     if (!requests.empty() && !scheduler_->add_requests(requests)) {
       for (auto& request : requests) {
