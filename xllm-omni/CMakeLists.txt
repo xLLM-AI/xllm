@@ -61,7 +61,6 @@ add_subdirectory(api_service)
 add_subdirectory(core)
 add_subdirectory(server)
 add_subdirectory(entrypoints)
-add_subdirectory(python)
 
 cc_library(
   NAME
@@ -103,4 +102,6 @@ if(TARGET xllm)
   endif()
 endif()
 install(FILES __init__.py DESTINATION . COMPONENT omni_python)
+install(DIRECTORY python DESTINATION . COMPONENT omni_python
+  FILES_MATCHING PATTERN "*.py" PATTERN "__pycache__" EXCLUDE)
 install(TARGETS xllm_omni LIBRARY DESTINATION . COMPONENT omni)
