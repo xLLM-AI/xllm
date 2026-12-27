@@ -22,3 +22,6 @@ cc_library(
   DEPS
     :omni_sdk
 )
+
+install(FILES __init__.py launch_server.py
+  DESTINATION python/dit/entrypoints COMPONENT omni_python)

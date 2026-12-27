@@ -17,7 +17,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 -->
 
-The Ascend diffusion backend lives in [`xllm-omni`](https://github.com/xLLM-AI/xllm/tree/main/xllm-omni). Its C++ server,
+The Ascend diffusion service lives in [`xllm-omni`](https://github.com/xLLM-AI/xllm/tree/main/xllm-omni). Its C++ server,
 scheduler and workers drive the Python pipelines. See the [model recipes](/en/cookbook/diffusion_models/)
 for requests and the [CLI reference](/en/cli_reference/) for flags. The matrix
 summarizes the paths implemented for each model family.
@@ -34,14 +34,21 @@ and Cache-DiT parameters.
 
 The top-level CMake project expects the `xllm-omni` directory on every platform.
 Omni registers its native targets and tests only for NPU builds.
-Building the `xllm` target alone skips the Omni backend and its protobuf generation.
+Building the `xllm` target alone skips the Omni library and its protobuf generation.
 
-For diffusion models, omit `--backend` and use `--model_impl=python`.
-Omni checks `_class_name` against its pipeline registry. A recognized class
-works even if the index omits `_diffusers_version`. The server uses the
-engine type for API routing, and the DiT engine supplies its worker type.
+Use `xllm serve` for all models. For diffusion models, omit `--backend`
+and pass `--model_impl=python`. Use `xllm serve <model-path> --help`
+to see the options for that checkpoint.
 
-The DiT backend registers [`xllm.proto.XllmOmniAPIService`](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/proto/xllm_omni_service.proto)
+Before starting any ranks, the [public launcher](https://github.com/xLLM-AI/xllm/blob/main/xllm/launch_server.py)
+asks the [Omni launcher](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/entrypoints/launch_server.py)
+to check `model_index.json`, or `modular_model_index.json` if the first
+file is absent. It looks up `_class_name` in the pipeline registry. A known
+class works even if the index omits `_diffusers_version`. Only diffusion
+ranks load `libxllm_omni.so` through its Python binding to run the C++
+server. Language and vision-language models use the native `xllm` executable.
+
+`OmniServer` registers [`xllm.proto.XllmOmniAPIService`](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/proto/xllm_omni_service.proto)
 on the host port. Native brpc clients must regenerate their stubs and call
 `ImageGeneration` and `VideoGeneration` on this service. HTTP clients keep
 `/v1/image/generation`, `/v1/video/generation`, `/v1/videos` and the video job
@@ -56,7 +63,7 @@ shares a connection with worker health checks and model initialization.
 
 | Boundary | Responsibility |
 | --- | --- |
-| Server | The host loads the bundled module before parsing flags. [`xllm_omni.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/entrypoints/xllm_omni.cpp) supplies the backend descriptor, checkpoint detection, configuration and service factories. |
+| Server | [`xllm_omni.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/entrypoints/xllm_omni.cpp) initializes diffusion settings and `DiTMaster`. On rank zero, [`OmniServer`](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/server/omni_server.cpp) registers image, video and shared control endpoints. |
 | Configuration | [`DiTConfig`](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/core/framework/config/dit_config.h) owns diffusion options. [`DiTMaster`](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/core/distributed_runtime/dit_master.cpp) combines them with shared runtime options, validates the model policy and starts the scheduler and engine. |
 | Workers | [`DiTEngine`](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/core/distributed_runtime/dit_engine.cpp) supplies the distributed worker manager with a DiT worker service and a collective service for progress and cancellation. |
 | Weights | [`DiTModelLoader`](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/core/framework/model_loader/dit_model_loader.cpp) reads `model_index.json` or, if absent, `modular_model_index.json` before loading component configurations. Components declared in the index may need a directory even when a particular pipeline skips their weights. |

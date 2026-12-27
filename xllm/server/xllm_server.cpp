@@ -76,19 +76,19 @@ bool XllmServer::start(
     std::shared_ptr<CollectiveService> collective_service,
     const std::string& addr,
     const std::string& server_name,
-    std::shared_ptr<google::protobuf::Service> backend_service) {
+    std::shared_ptr<google::protobuf::Service> additional_service) {
   if (!create_server(collective_service.get(),
                      addr,
                      -1,
                      server_name,
-                     backend_service.get())) {
+                     additional_service.get())) {
     return false;
   }
 
   running_thread_ = std::make_unique<std::thread>(
       [this,
        collective_service = std::move(collective_service),
-       backend_service = std::move(backend_service)]() {
+       additional_service = std::move(additional_service)]() {
         has_initialized_ = true;
         server_->Join();
       });
@@ -103,7 +103,7 @@ bool XllmServer::start(std::shared_ptr<WorkerEndpoint> worker_service,
                        addr,
                        -1,
                        "DistributeWorker",
-                       worker_service->backend_service());
+                       worker_service->execution_service());
 }
 
 bool XllmServer::start(std::shared_ptr<google::protobuf::Service> service,
@@ -127,15 +127,16 @@ bool XllmServer::create_server(google::protobuf::Service* service,
                                const std::string& addr,
                                int port,
                                const std::string& server_name,
-                               google::protobuf::Service* backend_service) {
+                               google::protobuf::Service* additional_service) {
   server_ = std::make_unique<brpc::Server>();
   if (!configure_generic_server(server_.get(), service, server_name)) {
     return false;
   }
-  if (backend_service && !configure_generic_server(
-                             server_.get(),
-                             backend_service,
-                             backend_service->GetDescriptor()->full_name())) {
+  if (additional_service &&
+      !configure_generic_server(
+          server_.get(),
+          additional_service,
+          additional_service->GetDescriptor()->full_name())) {
     return false;
   }
 

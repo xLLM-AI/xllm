@@ -119,7 +119,7 @@ foreach(archive IN ITEMS api_service master distributed_runtime config xllm_serv
 endforeach()
 if(USE_NPU)
   set_property(TARGET xllm_core PROPERTY LINK_LIBRARY_OVERRIDE_npu_startup WHOLE_ARCHIVE)
-  # Only the dynamically loaded backend calls the bthread condition API.
+  # Export the bthread condition API for consumers of the shared runtime.
   target_link_options(xllm_core PRIVATE "LINKER:--undefined=bthread_cond_init" "LINKER:-z,defs")
 endif()
 xllm_export_native_host(xllm_core)

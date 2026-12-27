@@ -16,14 +16,10 @@ limitations under the License.
 #include <google/protobuf/descriptor.h>
 #include <gtest/gtest.h>
 
-#include "xllm/core/common/native_library.h"
-
 namespace xllm_omni {
 namespace {
 
-// Look up both services through the host pool. Linking the generated Omni
-// classes here would register them before the test can load the module.
-TEST(OmniServiceLoadTest, RegistersDiffusionProtocolsOnlyWhenLoaded) {
+TEST(OmniServiceTest, KeepsGenerationAndLanguageProtocolsSeparate) {
   const auto* pool = google::protobuf::DescriptorPool::generated_pool();
   const auto* host = pool->FindServiceByName("xllm.proto.XllmAPIService");
   ASSERT_NE(host, nullptr);
@@ -34,11 +30,6 @@ TEST(OmniServiceLoadTest, RegistersDiffusionProtocolsOnlyWhenLoaded) {
                                           "image_generation.proto",
                                           "video_generation.proto",
                                           "xllm_omni_service.proto"};
-  for (const auto* name : kOmniSchemas) {
-    EXPECT_EQ(pool->FindFileByName(name), nullptr) << name;
-  }
-
-  ASSERT_NE(xllm::load_bundled_native_library("libxllm_omni.so"), nullptr);
   for (const auto* name : kOmniSchemas) {
     EXPECT_NE(pool->FindFileByName(name), nullptr) << name;
   }

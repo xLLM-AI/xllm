@@ -103,10 +103,6 @@ constexpr NativeLibraryBuildInfo native_library_build_info() {
 // resident until process exit; unloading is unsupported.
 void load_native_libraries();
 
-// Look up a backend shipped next to the server executable. Core-only builds
-// have no bundled library and still support user-provided native extensions.
-void* load_bundled_native_library(const char* name);
-
 }  // namespace xllm
 
 // Include this once in each extension shared library, alongside normal REGISTER

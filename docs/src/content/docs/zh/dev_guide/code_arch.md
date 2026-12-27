@@ -10,7 +10,7 @@ title: "代码架构与请求流程"
 
 | 顺序 | 代码入口 | 帮你回答的问题 |
 | --- | --- | --- |
-| 1 | [`xllm/entrypoints/xllm.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm/entrypoints/xllm.cpp)：`main()`、`run()` | 配置、master 和 HTTP 服务如何连接起来？ |
+| 1 | [`xllm/entrypoints/xllm.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm/entrypoints/xllm.cpp)：`main()`、`serve_language_model()` | 配置、master 和 HTTP 服务如何连接起来？ |
 | 2 | [`chat_service_impl.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm/api_service/chat_service_impl.cpp)：`ChatServiceImpl::process_async_impl()` | 聊天消息如何转换为内部请求，并绑定输出回调？ |
 | 3 | [`llm_master.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/distributed_runtime/llm_master.cpp)：`LLMMaster::handle_request()`、`run()` | 请求如何进入调度器？谁在驱动调度循环？ |
 | 4 | [`continuous_scheduler.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/scheduler/continuous_scheduler.cpp)：`ContinuousSchedulerBase::step()` | 一轮批次如何被调度、执行并处理结果？ |
@@ -43,10 +43,10 @@ title: "代码架构与请求流程"
 .
 ├── xllm/
 │   ├── __main__.py                        # python -m xllm 入口
-│   ├── launch_server.py                   # 旧 Python 模块的兼容入口
+│   ├── launch_server.py                   # xllm 命令入口，按模型选择服务
 │   ├── entrypoints/
 │   │   ├── xllm.cpp                       # C++ 可执行程序入口
-│   │   ├── launch_server.py               # xllm serve 的 Python 启动器
+│   │   ├── launch_server.py               # LLM/VLM 启动与通用进程管理
 │   │   └── spawn_worker/                  # Worker 进程入口
 │   ├── server/                            # HTTP 服务生命周期与路由注册
 │   ├── api_service/                       # 请求解析、校验与响应构造
@@ -80,8 +80,7 @@ title: "代码架构与请求流程"
 │   │   └── util/                          # 辅助工具
 │   ├── models/                            # C++ 模型注册与实现
 │   │   ├── llm/                           # 语言模型及 Python 模型桥接
-│   │   ├── vlm/                           # 视觉语言模型
-│   │   ├── dit/                           # 扩散模型
+│   │   └── vlm/                           # 视觉语言模型
 │   ├── python/                            # Python 模型执行
 │   │   ├── models/                        # Python 模型定义
 │   │   ├── model_executor/                # 执行协调与 eager/graph runner
@@ -98,6 +97,11 @@ title: "代码架构与请求流程"
 │   ├── pybind/                            # 面向用户的 Python 推理 API 与 C++ 绑定
 │   ├── compiler/                          # 算子编译与 AOT 构建工具
 │   └── auto_config/                       # 按模型和硬件生成启动配置
+├── xllm-omni/                             # 扩散模型推理
+│   ├── entrypoints/                       # 模型识别、Python 启动与 C++ 服务入口
+│   ├── server/                            # 图像和视频路由及服务生命周期
+│   ├── core/                              # 调度、执行和分布式运行时
+│   └── python/dit/                        # 扩散模型及 pipeline
 ├── examples/                              # 离线推理示例
 ├── tests/                                 # C++、Python 测试及设备测试
 ├── scripts/                               # 构建、测试、启动与开发辅助脚本
@@ -308,13 +312,14 @@ heartbeat 消费方需要一起升级，不能混用重命名前后的 RPC 路�
 
 ### 启动阶段
 
-[`launch_server.py`](https://github.com/xLLM-AI/xllm/blob/main/xllm/entrypoints/launch_server.py)
-处理 `xllm serve` 和 `python -m xllm serve` 启动命令。包根目录的 `__main__.py`
-和兼容入口 `launch_server.py` 都转发到此实现。进入 C++ 可执行程序后，`main()` 初始化配置，`run()`
+[`xllm/launch_server.py`](https://github.com/xLLM-AI/xllm/blob/main/xllm/launch_server.py)
+统一处理 `xllm serve` 和 `python -m xllm serve`，在创建各个 rank 前识别模型。
+聊天模型由 [`xllm/entrypoints/launch_server.py`](https://github.com/xLLM-AI/xllm/blob/main/xllm/entrypoints/launch_server.py)
+启动原生 `xllm` 程序。`server_main()` 初始化通用配置，`serve_language_model()`
 通过 [`create_master()`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/distributed_runtime/master_factory.cpp)
 创建 master。对于 `llm` 后端，`LLMMaster` 建立 engine、scheduler、tokenizer
 和 request factory。`master->run()` 启动循环，提供服务的 rank 通过
-[`server/xllm_server.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm/server/xllm_server.cpp)
+[`server/xllm_server_api.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm/server/xllm_server_api.cpp)
 启动 `APIService`。
 
 ### 请求与响应流程
@@ -338,7 +343,7 @@ POST /v1/chat/completions
   -> ChatServiceImpl callback -> JSON response or SSE stream
 ```
 
-1. **接收并解析请求。** 路由在 `server/xllm_server.cpp` 中注册。
+1. **接收并解析请求。** 路由在 `server/xllm_server_api.cpp` 中注册。
    [`api_service.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm/api_service/api_service.cpp)、
    [`openai_request.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm/api_service/openai_request.cpp)
    和 [`chat_request_decoder.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm/api_service/chat_request_decoder.cpp)
@@ -392,8 +397,9 @@ POST /v1/chat/completions
 
 跟踪配置时，请区分三个选择：
 
-- **模型识别**由 `xllm/entrypoints/xllm.cpp` 发起。Omni 先识别扩散模型，
-  未命中时再查询 LLM/VLM 注册表。`--backend` 仅支持手动指定 `llm` 或 `vlm`。
+- **模型识别**由 `xllm/launch_server.py` 发起。扩散模型交给 Omni 的 C++ 服务。
+  其他模型由 `xllm/entrypoints/xllm.cpp` 查询 LLM/VLM 注册表。
+  `--backend` 仅支持手动指定 `llm` 或 `vlm`。
 - **模型实现**（`native` 或 `python`）决定模型执行路径，从
   `core/runtime/executor.cpp` 和
   [`model_config.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/framework/config/model_config.cpp)

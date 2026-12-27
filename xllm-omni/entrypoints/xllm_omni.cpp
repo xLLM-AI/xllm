@@ -15,70 +15,99 @@ limitations under the License.
 
 #include <glog/logging.h>
 #include <pybind11/pybind11.h>
+#include <pybind11/stl.h>
 
-#include <memory>
+#include <cstdint>
+#include <string>
+#include <vector>
 
-#include "xllm-omni/api_service/dit_api_service.h"
 #include "xllm-omni/core/distributed_runtime/dit_master.h"
 #include "xllm-omni/core/framework/config/dit_config.h"
 #include "xllm-omni/core/framework/model/dit_model_policy.h"
-#include "xllm/core/common/native_library.h"
+#include "xllm-omni/server/omni_server.h"
+#include "xllm/core/framework/config/config_utils.h"
 #include "xllm/core/framework/config/model_config.h"
-#include "xllm/server/server_backend.h"
-
-DEFINE_NATIVE_LIBRARY()
+#include "xllm/server/server_startup.h"
 
 namespace xllm_omni {
 namespace {
 namespace py = pybind11;
 
-bool startup(bool selected) {
-  const auto& model_config = xllm::ModelConfig::get_instance();
-  const auto& dit_config = DiTConfig::get_instance();
-  CHECK(selected || dit_config.dit_vae_decode_dtype() == "fp32")
-      << "Non-default dit_vae_decode_dtype requires the DiT backend";
-  const bool rainfusion = dit_config.dit_sparse_attention_enabled() &&
-                          dit_config.dit_sparse_attention_sparsity() > 0.0;
-  if (selected &&
-      xllm::ModelConfig::is_python_model_impl(model_config.model_impl()) &&
-      (dit_config.dit_laser_attention_enabled() || rainfusion)) {
-    try {
-      py::module_::import("xllm.python.dit").attr("configure_mindiesd_ops")();
-    } catch (const py::error_already_set& error) {
-      LOG(ERROR) << error.what();
-      return false;
-    }
+bool configure_attention(const DiTConfig& config) {
+  const bool rainfusion = config.dit_sparse_attention_enabled() &&
+                          config.dit_sparse_attention_sparsity() > 0.0;
+  if (!config.dit_laser_attention_enabled() && !rainfusion) {
+    return true;
+  }
+
+  py::gil_scoped_acquire gil;
+  try {
+    py::module_::import("xllm.python.dit").attr("configure_mindiesd_ops")();
+  } catch (const py::error_already_set& error) {
+    LOG(ERROR) << error.what();
+    return false;
   }
   return true;
 }
 
-std::unique_ptr<xllm::Master> make_master(const xllm::Options& options) {
-  return std::make_unique<DiTMaster>(options);
+int32_t serve_diffusion_model() {
+  const auto& model = xllm::ModelConfig::get_instance();
+  if (!model.backend().empty()) {
+    LOG(ERROR)
+        << "Use the xllm executable for language and vision-language models.";
+    return 1;
+  }
+  const auto status = validate_dit_checkpoint(model.model(), model.model_id());
+  if (!status.ok()) {
+    LOG(ERROR) << status.message();
+    return 1;
+  }
+  auto& config = DiTConfig::get_instance();
+  config.initialize();
+  if (xllm::ModelConfig::is_python_model_impl(model.model_impl()) &&
+      !configure_attention(config)) {
+    return 1;
+  }
+
+  auto options = xllm::prepare_server_options(/*model_type=*/"");
+  if (!options) {
+    return 1;
+  }
+  if (options->node_rank() == 0) {
+    xllm::config::dump_startup_config([](nlohmann::ordered_json& json) {
+      DiTConfig::get_instance().append_config_json(json);
+    });
+  }
+
+  DiTMaster master(*options);
+  master.run();
+  if (options->node_rank() != 0) {
+    master.wait();
+    return 0;
+  }
+  OmniServer server(master);
+  return server.run() ? 0 : 1;
 }
 
-std::unique_ptr<xllm::BackendService> make_service(
-    xllm::Master* master,
-    const std::vector<std::string>& names) {
-  return std::make_unique<DiTAPIService>(static_cast<DiTMaster*>(master),
-                                         names);
+int32_t serve(std::vector<std::string> args) {
+  // gflags accepts a mutable, null-terminated argv and may reorder its entries.
+  char program[] = "xllm";
+  std::vector<char*> argv;
+  argv.reserve(args.size() + 2);
+  argv.push_back(program);
+  for (auto& arg : args) {
+    argv.push_back(arg.data());
+  }
+  argv.push_back(nullptr);
+  return xllm::server_main(static_cast<int>(args.size() + 1),
+                           argv.data(),
+                           serve_diffusion_model,
+                           &DiTConfig::option_category());
 }
 
 }  // namespace
-
-extern "C" __attribute__((visibility("default"))) const xllm::ServerBackend*
-xllm_server_backend() {
-  static const xllm::ServerBackend backend{
-      .options = DiTConfig::option_category(),
-      .detect = detect_dit_checkpoint,
-      .initialize_config = [] { DiTConfig::get_instance().initialize(); },
-      .append_config =
-          [](nlohmann::ordered_json& config) {
-            DiTConfig::get_instance().append_config_json(config);
-          },
-      .startup = startup,
-      .create_master = make_master,
-      .create_service = make_service};
-  return &backend;
-}
-
 }  // namespace xllm_omni
+
+PYBIND11_MODULE(libxllm_omni, module) {
+  module.def("serve", &xllm_omni::serve);
+}

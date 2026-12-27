@@ -41,9 +41,9 @@ class WorkerEndpoint : public proto::DistributeWorker {
                           std::unique_ptr<SharedMemoryTransport> output) = 0;
   virtual void begin_shutdown() = 0;
 
-  // A backend can serve its execution protocol on the same channel as the
-  // common worker control methods. The endpoint owns the returned service.
-  virtual google::protobuf::Service* backend_service() { return nullptr; }
+  // The endpoint owns the optional execution service. It shares the worker
+  // channel with the common control methods.
+  virtual google::protobuf::Service* execution_service() { return nullptr; }
 };
 
 using WorkerEndpointFactory =

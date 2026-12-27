@@ -11,7 +11,7 @@ immediate callees before exploring platform-specific implementations.
 
 | Order | Entry point | Question it answers |
 | --- | --- | --- |
-| 1 | [`xllm/entrypoints/xllm.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm/entrypoints/xllm.cpp): `main()`, `run()` | How are configuration, the master, and the HTTP service connected? |
+| 1 | [`xllm/entrypoints/xllm.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm/entrypoints/xllm.cpp): `main()`, `serve_language_model()` | How are configuration, the master, and the HTTP service connected? |
 | 2 | [`chat_service_impl.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm/api_service/chat_service_impl.cpp): `ChatServiceImpl::process_async_impl()` | How do chat messages become an internal request with an output callback? |
 | 3 | [`llm_master.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/distributed_runtime/llm_master.cpp): `LLMMaster::handle_request()`, `run()` | How does a request enter the scheduler, and what drives the scheduling loop? |
 | 4 | [`continuous_scheduler.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/scheduler/continuous_scheduler.cpp): `ContinuousSchedulerBase::step()` | How is one batch scheduled, executed, and processed? |
@@ -45,10 +45,10 @@ entry is **`xllm/entrypoints/xllm.cpp`**, inside the source directory.
 .
 ├── xllm/
 │   ├── __main__.py                        # python -m xllm entry
-│   ├── launch_server.py                   # Legacy Python module entry
+│   ├── launch_server.py                   # Public CLI and model selection
 │   ├── entrypoints/
 │   │   ├── xllm.cpp                       # C++ executable entry
-│   │   ├── launch_server.py               # Python launcher for xllm serve
+│   │   ├── launch_server.py               # LLM/VLM launch and rank management
 │   │   └── spawn_worker/                  # Worker process entry
 │   ├── server/                            # HTTP server lifecycle and route registration
 │   ├── api_service/                       # Request parsing, validation, and responses
@@ -82,8 +82,7 @@ entry is **`xllm/entrypoints/xllm.cpp`**, inside the source directory.
 │   │   └── util/                          # Supporting utilities
 │   ├── models/                            # C++ model registration and implementations
 │   │   ├── llm/                           # Language models and Python model bridge
-│   │   ├── vlm/                           # Vision-language models
-│   │   ├── dit/                           # Diffusion models
+│   │   └── vlm/                           # Vision-language models
 │   ├── python/                            # Python model execution
 │   │   ├── models/                        # Python model definitions
 │   │   ├── model_executor/                # Execution coordination and eager/graph runners
@@ -100,6 +99,11 @@ entry is **`xllm/entrypoints/xllm.cpp`**, inside the source directory.
 │   ├── pybind/                            # Python-facing inference API and C++ bindings
 │   ├── compiler/                          # Kernel compilation and AOT build tooling
 │   └── auto_config/                       # Model/hardware-based launch configuration
+├── xllm-omni/                             # Diffusion inference
+│   ├── entrypoints/                       # Model selection, Python launcher and C++ entry
+│   ├── server/                            # Image and video routes and server lifecycle
+│   ├── core/                              # Scheduling, inference and distributed execution
+│   └── python/dit/                        # Diffusion models and pipelines
 ├── examples/                              # Offline inference examples
 ├── tests/                                 # C++ and Python tests, including device tests
 ├── scripts/                               # Build, test, launch, and development helpers
@@ -364,16 +368,16 @@ interfaces; `scheduler/` decides what runs next; `distributed_runtime/` and
 
 ### Startup
 
-[`launch_server.py`](https://github.com/xLLM-AI/xllm/blob/main/xllm/entrypoints/launch_server.py)
-handles `xllm serve` and `python -m xllm serve`. The package's
-`__main__.py` and legacy `launch_server.py` delegate to this implementation.
-In the C++ executable,
-`main()` initializes configuration, then `run()` creates the master through
+[`xllm/launch_server.py`](https://github.com/xLLM-AI/xllm/blob/main/xllm/launch_server.py)
+handles `xllm serve` and `python -m xllm serve`. It selects a service before
+starting any ranks. For a chat model, [`xllm/entrypoints/launch_server.py`](https://github.com/xLLM-AI/xllm/blob/main/xllm/entrypoints/launch_server.py)
+launches the native `xllm` executable. `server_main()` initializes the shared
+configuration and `serve_language_model()` creates the master through
 [`create_master()`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/distributed_runtime/master_factory.cpp).
 For the `llm` backend, `LLMMaster` sets up the engine, scheduler, tokenizer,
 and request factory. `master->run()` starts its loop, and the serving rank
 starts `APIService` through
-[`server/xllm_server.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm/server/xllm_server.cpp).
+[`server/xllm_server_api.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm/server/xllm_server_api.cpp).
 
 ### Request and response flow
 
@@ -398,7 +402,7 @@ POST /v1/chat/completions
 ```
 
 1. **Accept and parse the request.** The route is registered in
-   `server/xllm_server.cpp`.
+   `server/xllm_server_api.cpp`.
    [`api_service.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm/api_service/api_service.cpp),
    [`openai_request.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm/api_service/openai_request.cpp),
    and [`chat_request_decoder.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm/api_service/chat_request_decoder.cpp)
@@ -459,9 +463,10 @@ worker coordination, and sampling remain in C++.
 
 Keep three choices separate when tracing configuration:
 
-- **Model detection** in `xllm/entrypoints/xllm.cpp` lets Omni identify
-  diffusion checkpoints before looking up the LLM or VLM in the model registry.
-  You can explicitly select `llm` or `vlm` with `--backend`.
+- **Model detection** starts in `xllm/launch_server.py`. Diffusion models use
+  the Omni C++ service. For other models, `xllm/entrypoints/xllm.cpp` looks
+  up the LLM or VLM in the registry. You can explicitly select `llm` or
+  `vlm` with `--backend`.
 - **Model implementation** (`native` or `python`) chooses the model execution
   path. Start at `core/runtime/executor.cpp` and
   [`model_config.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/framework/config/model_config.cpp).

@@ -14,17 +14,29 @@
 
 include(cc_test)
 
-# Executables linked with the backend objects can mask missing host exports.
-# Exercise the actual dynamic loader and flag registration before NPU startup.
+# Exercise the same public launcher with and without a diffusion checkpoint.
 add_dependencies(all_tests xllm_omni)
-add_test(NAME omni_server_load COMMAND $<TARGET_FILE:xllm> --help)
-set_tests_properties(omni_server_load PROPERTIES
-  PASS_REGULAR_EXPRESSION "--dit_video_encoder_device"
-  ENVIRONMENT "LD_PRELOAD=libtcmalloc.so.4"
+set(omni_test_model "${CMAKE_CURRENT_BINARY_DIR}/wan")
+file(MAKE_DIRECTORY "${omni_test_model}")
+file(WRITE "${omni_test_model}/model_index.json" [[{"_class_name":"WanImageToVideoPipeline"}]])
+add_test(NAME diffusion_model_help
+  COMMAND "${Python3_EXECUTABLE}" -m xllm serve "${omni_test_model}" --help)
+add_test(NAME language_model_help COMMAND "${Python3_EXECUTABLE}" -m xllm serve --help)
+set_tests_properties(diffusion_model_help language_model_help PROPERTIES
+  WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
+  ENVIRONMENT "LD_PRELOAD=libtcmalloc.so.4;PYTHONPATH=$<TARGET_FILE_DIR:xllm>/.."
+  FAIL_REGULAR_EXPRESSION "Traceback"
   LABELS cpu)
+set_tests_properties(diffusion_model_help PROPERTIES
+  PASS_REGULAR_EXPRESSION "--dit_video_encoder_device")
+set_tests_properties(language_model_help PROPERTIES
+  PASS_REGULAR_EXPRESSION "--model_impl"
+  FAIL_REGULAR_EXPRESSION "--dit_video_encoder_device;Traceback")
 
 set(omni_test_deps
-  ${omni_backend_deps}
+  :xllm_omni
+  XLLM::core
+  :omni_sdk
   GTest::gtest_main
   torch_npu
   ascendcl

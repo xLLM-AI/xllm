@@ -12,8 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Import shared tensor, HTTP and execution types from the host SDK. The
-# backend owns all diffusion descriptors, including the internal worker RPCs.
+# Import shared tensor, HTTP and execution types from the host SDK. Omni
+# owns all diffusion descriptors, including the internal worker RPCs.
 set(omni_schemas
   cache_dit.proto
   dit.proto

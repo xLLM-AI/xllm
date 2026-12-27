@@ -25,7 +25,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   # with a second copy from the source tree. Expose only Omni's headers.
   set(omni_include_dir "${CMAKE_CURRENT_BINARY_DIR}/include")
   file(MAKE_DIRECTORY "${omni_include_dir}/xllm-omni")
-  foreach(dir IN ITEMS api_service core)
+  foreach(dir IN ITEMS api_service core server)
     file(CREATE_LINK "${CMAKE_CURRENT_SOURCE_DIR}/${dir}"
          "${omni_include_dir}/xllm-omni/${dir}" SYMBOLIC)
   endforeach()
@@ -59,15 +59,21 @@ cc_library(
 
 add_subdirectory(api_service)
 add_subdirectory(core)
+add_subdirectory(server)
 add_subdirectory(entrypoints)
 add_subdirectory(python)
 
-# Link the objects directly. The entry points are discovered with dlsym and
-# have no link-time references that would extract them from a static archive.
+cc_library(
+  NAME
+    xllm_omni
+  TYPE
+    SHARED
+  SRCS
+    $<TARGET_OBJECTS:omni_proto>
+)
 # Resolve protobuf and Abseil in the core before Torch's static dependencies.
-set(omni_backend_deps
+target_link_libraries(xllm_omni PRIVATE
   XLLM::core
-  :omni_proto
   :omni_api_service
   :omni_distributed_runtime
   :omni_batch
@@ -78,19 +84,18 @@ set(omni_backend_deps
   :omni_request
   :omni_runtime
   :omni_scheduler
-  :omni_transport
   :omni_entrypoints
+  :omni_server
+  :omni_transport
 )
-add_library(xllm_omni MODULE)
-target_link_libraries(xllm_omni PRIVATE ${omni_backend_deps})
 target_link_options(xllm_omni PRIVATE "LINKER:-z,defs")
 set_target_properties(xllm_omni PROPERTIES
+  LINKER_LANGUAGE CXX
   INSTALL_RPATH "$ORIGIN"
   BUILD_WITH_INSTALL_RPATH ON
 )
+
 if(TARGET xllm)
-  # The server discovers its backend next to the executable in both the build
-  # tree and the installed wheel.
   set_target_properties(xllm_omni PROPERTIES
     LIBRARY_OUTPUT_DIRECTORY "$<TARGET_FILE_DIR:xllm>")
   if(BUILD_TESTING)

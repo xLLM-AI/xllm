@@ -34,22 +34,28 @@ class CollectiveService;
 class PDService;
 class WorkerEndpoint;
 
-class APIService;
-class BackendService;
+class Master;
 
 class XllmServer final {
  public:
   XllmServer();
   ~XllmServer();
 
-  bool start(std::unique_ptr<APIService> api_service,
-             std::unique_ptr<BackendService> backend_service);
+  bool start(Master& master);
+
+  bool add_control_service(Master& master);
+  bool add_http_service(google::protobuf::Service& service,
+                        const std::string& routes);
+  bool start_http();
+  void wait_for_shutdown();
+  void stop_http();
+
   bool start(std::unique_ptr<PDService> pd_service);
   bool start(
       std::shared_ptr<CollectiveService> collective_service,
       const std::string& addr,
       const std::string& server_name,
-      std::shared_ptr<google::protobuf::Service> backend_service = nullptr);
+      std::shared_ptr<google::protobuf::Service> additional_service = nullptr);
   bool start(std::shared_ptr<WorkerEndpoint> worker_service,
              const std::string& addr);
   bool start(std::shared_ptr<google::protobuf::Service> service,
@@ -66,17 +72,19 @@ class XllmServer final {
  private:
   DISALLOW_COPY_AND_ASSIGN(XllmServer);
   static brpc::ServerOptions make_server_options();
+  bool add_api_service(Master& master, const std::string& routes);
   bool create_server(google::protobuf::Service* service,
                      const std::string& addr,
                      int port,
                      const std::string& server_name,
-                     google::protobuf::Service* backend_service = nullptr);
+                     google::protobuf::Service* additional_service = nullptr);
 
  private:
   bool has_initialized_ = false;
   int listen_port_ = -1;
   std::string listen_address_;
   std::weak_ptr<WorkerEndpoint> worker_service_;
+  std::unique_ptr<google::protobuf::Service> api_service_;
   std::unique_ptr<brpc::Server> server_;
   std::unique_ptr<std::thread> running_thread_;
 };

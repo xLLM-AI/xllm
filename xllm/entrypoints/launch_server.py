@@ -28,16 +28,10 @@ import urllib.error
 import urllib.request
 from collections.abc import Sequence
 from dataclasses import dataclass
-from importlib.util import find_spec
 from typing import NoReturn, TextIO
 
 from scripts.logger import logger
 from xllm._npu_runtime import configure_npu_runtime
-
-if find_spec("xllm.python.dit") is not None:
-    from xllm.python.dit import launch as omni_launch
-else:
-    omni_launch = None
 
 
 @dataclass
@@ -47,44 +41,52 @@ class ServerProcess:
     log_file: TextIO | None
 
 
+@dataclass
+class LaunchOptions:
+    parser: argparse.ArgumentParser
+    args: argparse.Namespace
+    extra_args: list[str]
+    config_json: dict[str, object] | None
+
+
+def server_option(argv: Sequence[str], name: str, config_json: dict[str, object] | None = None) -> str:
+    """Read a forwarded string flag without rewriting argv. CLI values take precedence over JSON."""
+    value = (config_json or {}).get(name, "")
+    for index, arg in enumerate(argv):
+        key, separator, inline_value = arg.partition("=")
+        if key not in (f"--{name}", f"-{name}"):
+            continue
+        if separator:
+            value = inline_value
+        elif index + 1 < len(argv):
+            value = argv[index + 1]
+    return value if isinstance(value, str) else ""
+
+
 def _package_dir() -> str:
     return os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 
 
-def _package_binary_path() -> str:
-    return os.path.join(_package_dir(), "xllm")
+def _package_binary_path(name: str) -> str:
+    return os.path.join(_package_dir(), name)
 
 
-def _installed_binary_path() -> str | None:
-    # When `xllm serve` runs from the repo root, `import xllm` is shadowed by
-    # the source-tree `xllm/` package (cwd precedes site-packages on sys.path).
-    # That directory has no compiled binary -- it only exists in the installed
-    # wheel -- so _package_binary_path() misses. Scan sys.path for an installed
-    # `xllm/xllm` executable so the command still works from the source tree.
-    this_dir = _package_dir()
+def installed_file(name: str) -> str:
+    # A checkout can shadow the installed package. Select the installation
+    # using its main executable so both servers share the same native SDK.
+    if os.path.isfile(_package_binary_path("xllm")):
+        return _package_binary_path(name)
     for entry in sys.path:
         package_dir = os.path.realpath(os.path.join(entry or os.getcwd(), "xllm"))
-        if package_dir == this_dir:
-            continue
-        candidate = os.path.join(package_dir, "xllm")
-        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
-            return candidate
-    return None
+        if os.path.isfile(os.path.join(package_dir, "xllm")):
+            path = os.path.join(package_dir, name)
+            logger.info("Using the installed xLLM runtime at %s.", package_dir)
+            return path
+    return _package_binary_path(name)
 
 
 def _resolve_binary_path(binary_path: str | None) -> str:
-    if binary_path:
-        path = os.path.realpath(os.path.expanduser(binary_path))
-    else:
-        path = _package_binary_path()
-        if not os.path.isfile(path):
-            fallback = _installed_binary_path()
-            if fallback is not None:
-                logger.info(
-                    "xllm binary not found next to the source-tree package; using the installed binary at %s.",
-                    fallback,
-                )
-                path = fallback
+    path = os.path.realpath(os.path.expanduser(binary_path)) if binary_path else installed_file("xllm")
     if not os.path.isfile(path):
         raise FileNotFoundError(
             f"xllm server binary was not found: {path}. Build and install the wheel before using `xllm serve`."
@@ -112,13 +114,13 @@ def _ensure_python_model_path() -> None:
     )
 
 
-def _build_parser() -> argparse.ArgumentParser:
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="xllm serve",
         usage="%(prog)s [MODEL_PATH] [options]",
         description=(
             "Launch the packaged xLLM server binary. Place MODEL_PATH immediately after serve, "
-            "or use --model. Unknown arguments are forwarded to the xllm binary unchanged."
+            "or use --model. Pass a model path with --help for the selected server options."
         ),
         allow_abbrev=False,
         # Handle -h/--help ourselves so we can also print the server binary's
@@ -207,19 +209,10 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Print the commands that would be launched and exit.",
     )
-    if omni_launch is not None:
-        omni_launch.add_arguments(parser)
     return parser
 
 
-def _load_config_json(
-    parser: argparse.ArgumentParser,
-    args: argparse.Namespace,
-) -> dict[str, object] | None:
-    if args.config_json_file is None or args.config_json_file == "":
-        return None
-
-    config_path = os.path.realpath(os.path.expanduser(args.config_json_file))
+def load_config_json(parser: argparse.ArgumentParser, config_path: str) -> dict[str, object]:
     try:
         with open(config_path, encoding="utf-8") as config_file:
             config_json = json.load(config_file)
@@ -233,7 +226,6 @@ def _load_config_json(
     if not isinstance(config_json, dict):
         parser.error("--config_json_file must contain a JSON object")
 
-    args.config_json_file = str(config_path)
     return config_json
 
 
@@ -358,13 +350,13 @@ def _resolve_launch_targets(
 
 
 def _build_command(
-    binary_path: str,
+    prefix: Sequence[str],
     args: argparse.Namespace,
     rank: int,
     port: int,
     extra_args: Sequence[str],
 ) -> list[str]:
-    command = [binary_path]
+    command = list(prefix)
     if args.config_json_file is not None:
         command.append(f"--config_json_file={args.config_json_file}")
     command.append(f"--port={port}")
@@ -383,7 +375,6 @@ def _open_log_file(log_dir: str | None, rank: int) -> TextIO | None:
 
 
 def _start_process(command: Sequence[str], rank: int, log_dir: str | None, *, isolate: bool = False) -> ServerProcess:
-    configure_npu_runtime(command[0])
     log_file = _open_log_file(log_dir, rank)
     try:
         process = subprocess.Popen(
@@ -505,20 +496,7 @@ def _install_signal_handlers() -> None:
     signal.signal(signal.SIGTERM, _raise_keyboard_interrupt)
 
 
-def _print_binary_help(parser: argparse.ArgumentParser, binary_path: str) -> None:
-    # Flush our buffered stdout first: when piped, Python stdout is block
-    # buffered while the child writes straight to the fd, which would otherwise
-    # print the binary help before the launcher help.
-    sys.stdout.flush()
-    try:
-        configure_npu_runtime(binary_path)
-        subprocess.run([binary_path, "--help"], check=False)
-    except (OSError, RuntimeError) as error:
-        parser.error(f"failed to run xllm binary help {binary_path}: {error}")
-
-
-def launch_server(argv: Sequence[str] | None = None) -> int:
-    parser = _build_parser()
+def parse_launch_args(parser: argparse.ArgumentParser, argv: Sequence[str] | None) -> LaunchOptions:
     argv = list(sys.argv[1:] if argv is None else argv)
     # Only consume the leading positional argument: parse_known_args with an
     # optional positional would steal values belonging to unknown server flags.
@@ -528,18 +506,7 @@ def launch_server(argv: Sequence[str] | None = None) -> int:
         argv[0] = f"--model={argv[0]}"
     args, extra_args = parser.parse_known_args(argv)
 
-    if args.show_help:
-        parser.print_help()
-        # Also surface the server binary's own options (HelpFormatter output).
-        try:
-            binary_path = _resolve_binary_path(args.binary_path)
-        except (FileNotFoundError, PermissionError) as error:
-            parser.exit(status=0, message=f"\n{error}\n")
-        print("\nxllm server options:\n")
-        _print_binary_help(parser, binary_path)
-        return 0
-
-    if args.enable_auto_tuning:
+    if args.enable_auto_tuning and not args.show_help:
         if args.config_json_file:
             parser.error("--enable-auto-tuning-gflags and --config_json_file are mutually exclusive")
         # Imported lazily so the common launch path keeps a light import
@@ -551,17 +518,44 @@ def launch_server(argv: Sequence[str] | None = None) -> int:
         except AutoTuningError as error:
             parser.error(f"auto-tuning failed: {error}")
 
-    config_json = _load_config_json(parser, args)
-    _apply_config_json_overrides(parser, args, config_json)
-    _validate_args(parser, args)
-    _reject_managed_flags(parser, extra_args)
+    config_json = None
+    if args.config_json_file:
+        args.config_json_file = os.path.realpath(os.path.expanduser(args.config_json_file))
+        config_json = load_config_json(parser, args.config_json_file)
+    if not args.show_help:
+        _apply_config_json_overrides(parser, args, config_json)
+        _validate_args(parser, args)
+        _reject_managed_flags(parser, extra_args)
 
-    binary_path = _resolve_binary_path(args.binary_path)
+    return LaunchOptions(parser, args, extra_args, config_json)
+
+
+def run_server(options: LaunchOptions, *, command_prefix: Sequence[str] | None = None, drain_timeout: int = 0) -> int:
+    parser, args, extra_args = options.parser, options.args, options.extra_args
+    if args.show_help:
+        parser.print_help()
+
+    if command_prefix is None:
+        try:
+            binary_path = _resolve_binary_path(args.binary_path)
+            configure_npu_runtime(binary_path)
+        except (FileNotFoundError, PermissionError, RuntimeError) as error:
+            if args.show_help:
+                parser.exit(status=0, message=f"\n{error}\n")
+            parser.error(str(error))
+        command_prefix = [binary_path]
+
+    if args.show_help:
+        # The child writes directly to stdout even when the launcher is piped.
+        print("\nxllm server options:\n", flush=True)
+        try:
+            return subprocess.run([*command_prefix, "--help"], check=False).returncode
+        except OSError as error:
+            parser.error(f"failed to show xllm server options: {error}")
 
     _ensure_python_model_path()
-
     targets = _resolve_launch_targets(parser, args)
-    commands = [_build_command(binary_path, args, rank, port, extra_args) for rank, port in targets]
+    commands = [_build_command(command_prefix, args, rank, port, extra_args) for rank, port in targets]
 
     for (rank, port), command in zip(targets, commands):
         logger.info("rank %s (port %s): %s", rank, port, _format_command(command))
@@ -571,7 +565,6 @@ def launch_server(argv: Sequence[str] | None = None) -> int:
 
     _install_signal_handlers()
     processes: list[ServerProcess] = []
-    drain_timeout = omni_launch.drain_timeout(args, extra_args, config_json) if omni_launch else 0
     readiness_stop_event: threading.Event | None = None
     try:
         for (rank, _port), command in zip(targets, commands):
@@ -597,7 +590,7 @@ def launch_server(argv: Sequence[str] | None = None) -> int:
         _close_logs(processes)
 
 
-def _exec_binary(argv: Sequence[str]) -> NoReturn:
+def exec_binary(argv: Sequence[str]) -> NoReturn:
     # Replace this process with the packaged xllm binary so `xllm <args>`
     # behaves exactly like invoking the binary directly (same pid, signals,
     # stdio, and exit code). Any argument other than the `serve` subcommand is
@@ -614,6 +607,10 @@ def _exec_binary(argv: Sequence[str]) -> NoReturn:
     os.execv(binary_path, [binary_path, *argv])
 
 
+def launch_server(argv: Sequence[str] | None = None) -> int:
+    return run_server(parse_launch_args(build_parser(), argv))
+
+
 def main(argv: Sequence[str] | None = None) -> None:
     args = list(sys.argv[1:] if argv is None else argv)
 
@@ -622,7 +619,7 @@ def main(argv: Sequence[str] | None = None) -> None:
 
     # Everything else is handed straight to the xllm binary, including no args
     # and -h/--help, so `xllm` is a transparent alias for the server binary.
-    _exec_binary(args)
+    exec_binary(args)
 
 
 if __name__ == "__main__":

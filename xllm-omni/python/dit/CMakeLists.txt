@@ -14,7 +14,6 @@
 
 install_omni_python_modules(
   __init__.py
-  launch.py
   minimax_h3_conditioning.py
   parallel.py
   quantize_minimax_h3.py

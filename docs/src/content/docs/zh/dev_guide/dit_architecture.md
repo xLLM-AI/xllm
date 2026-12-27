@@ -17,7 +17,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 -->
 
-昇腾上的扩散模型后端位于 [`xllm-omni`](https://github.com/xLLM-AI/xllm/tree/main/xllm-omni)。C++ 负责服务、调度和分布式执行，Python 负责模型 pipeline。
+昇腾上的扩散模型服务位于 [`xllm-omni`](https://github.com/xLLM-AI/xllm/tree/main/xllm-omni)。C++ 负责服务、调度和分布式执行，Python 负责模型 pipeline。
 部署与请求示例见[模型指南](/zh/cookbook/diffusion_models/)，参数定义见[命令行参考](/zh/cli_reference/)。
 下方的能力矩阵按模型族列出源码中已接入的功能。
 
@@ -29,13 +29,19 @@ NPU wheel 按 `xllm-kernel → xllm → xllm-omni` 的顺序构建。
 Omni 将全部扩散模型协议编译进 `libxllm_omni.so`，包括图像和视频接口、DiT 执行消息和 Cache-DiT 参数。
 
 顶层 CMake 在各平台上都会加载 `xllm-omni` 目录。Omni 只在 NPU 构建中注册原生目标和测试。
-单独构建 `xllm` 目标时，不会生成 DiT 协议代码，也不会编译 Omni 后端。
+单独构建 `xllm` 目标时，不会生成 DiT 协议代码，也不会编译 Omni 动态库。
 
-启动扩散模型时省略 `--backend`，保留 `--model_impl=python`。Omni 根据索引中的
-`_class_name` 匹配已注册的 pipeline，即使索引缺少 `_diffusers_version` 也能识别。
-服务按引擎类型选择 API，DiT 引擎直接指定 worker 类型。
+所有模型都使用 `xllm serve`。启动扩散模型时省略 `--backend`，保留 `--model_impl=python`。
+运行 `xllm serve <模型路径> --help` 可查看该模型的参数。
 
-DiT 后端在主服务端口上注册 [`xllm.proto.XllmOmniAPIService`](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/proto/xllm_omni_service.proto)。
+[统一启动入口](https://github.com/xLLM-AI/xllm/blob/main/xllm/launch_server.py) 在创建进程前调用
+[Omni 启动模块](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/entrypoints/launch_server.py) 识别模型。
+它先读取 `model_index.json`，文件不存在时再读取 `modular_model_index.json`，
+按 `_class_name` 匹配已注册的 pipeline。识别已知类型无需 `_diffusers_version`。
+只有扩散模型的各个 rank 会通过 Python 绑定加载 `libxllm_omni.so` 并运行 C++ 服务。
+LLM 和 VLM 由原生 `xllm` 程序处理。
+
+`OmniServer` 在服务端口上注册 [`xllm.proto.XllmOmniAPIService`](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/proto/xllm_omni_service.proto)。
 原生 brpc 客户端需要重新生成 stub，改用新服务的 `ImageGeneration` 和 `VideoGeneration` 方法。
 HTTP 客户端继续使用 `/v1/image/generation`、`/v1/video/generation`、`/v1/videos` 和各视频任务路径。
 主服务继续提供 `/v1/models` 和管理接口。`xllm-service` 只需使用主库的协议文件即可编译 `XllmAPIService` 客户端。
@@ -47,7 +53,7 @@ HTTP 客户端继续使用 `/v1/image/generation`、`/v1/video/generation`、`/v
 
 | 环节 | 职责 |
 | --- | --- |
-| 服务入口 | 主程序在解析命令行参数前加载随包分发的模块。[`xllm_omni.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/entrypoints/xllm_omni.cpp) 提供后端描述、模型识别、配置和服务工厂。 |
+| 服务入口 | [`xllm_omni.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/entrypoints/xllm_omni.cpp) 初始化扩散配置和 `DiTMaster`。主节点上的 [`OmniServer`](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/server/omni_server.cpp) 注册图像、视频和通用控制接口。 |
 | 配置 | [`DiTConfig`](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/core/framework/config/dit_config.h) 管理扩散模型专用参数。[`DiTMaster`](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/core/distributed_runtime/dit_master.cpp) 结合通用运行参数校验模型策略，启动调度器和引擎。 |
 | 分布式执行 | [`DiTEngine`](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/core/distributed_runtime/dit_engine.cpp) 向分布式 worker 管理器提供 DiT worker 服务，以及处理进度和取消请求的 collective 服务。 |
 | 权重 | [`DiTModelLoader`](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/core/framework/model_loader/dit_model_loader.cpp) 优先读取 `model_index.json`，文件不存在时读取 `modular_model_index.json`，再加载各组件配置。索引中声明的组件即使跳过权重加载，也可能需要存在对应的目录。 |

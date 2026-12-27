@@ -748,21 +748,18 @@ endif()
 # Configure third_party first so xllm can link against real CMake targets.
 
 add_subdirectory(third_party)
-# Record the configured runtime libraries, including SONAMEs for versioned
-# shared dependencies. Python packaging consumes the actual CMake targets.
-set(MOONCAKE_RUNTIME_LIBRARIES "")
+# Install the shared dependencies of libxllm_core.so by SONAME so the SDK
+# and the wheel can load the same runtime from their package directory.
 foreach(runtime_target asio_shared mooncake_common transfer_engine mooncake_store
                        ascend_transport ascend_allocator glog::glog gflags::gflags)
   if(TARGET ${runtime_target})
     get_target_property(runtime_type ${runtime_target} TYPE)
     if(runtime_type STREQUAL "SHARED_LIBRARY")
-      string(APPEND MOONCAKE_RUNTIME_LIBRARIES
-        "$<TARGET_SONAME_FILE_NAME:${runtime_target}>\t$<TARGET_FILE:${runtime_target}>\n")
+      install(FILES "$<TARGET_FILE:${runtime_target}>" DESTINATION .
+        RENAME "$<TARGET_SONAME_FILE_NAME:${runtime_target}>" COMPONENT native_sdk)
     endif()
   endif()
 endforeach()
-file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/mooncake_runtime_libraries.txt"
-     CONTENT "${MOONCAKE_RUNTIME_LIBRARIES}")
 # Record the configured HA backends for packaging; Python must not reinterpret
 # CMake command-line options or stale build outputs.
 if(CMAKE_RUNTIME_OUTPUT_DIRECTORY)

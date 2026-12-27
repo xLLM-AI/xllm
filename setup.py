@@ -241,16 +241,7 @@ def _stage_mooncake_runtime_binaries(cmake_dir: str, extdir: str) -> None:
             f"Mooncake requires liburing.so.2, but CMake resolved an incompatible library: {uring_library}"
         )
 
-    with open(os.path.join(cmake_dir, "mooncake_runtime_libraries.txt"), encoding="utf-8") as runtime_file:
-        libraries = dict(line.rstrip("\n").split("\t") for line in runtime_file if line.strip())
-    libraries["liburing.so.2"] = resolved_uring_library
-    for soname, source in libraries.items():
-        if not os.path.isfile(source):
-            raise RuntimeError(f"Mooncake runtime library was not found: {source}")
-        destination = os.path.join(extdir, soname)
-        if os.path.realpath(source) != os.path.realpath(destination):
-            shutil.copy2(source, destination)
-        logger.info(f"Staged Mooncake runtime library {soname} into extdir")
+    shutil.copy2(resolved_uring_library, os.path.join(extdir, "liburing.so.2"))
 
 
 def _stage_auto_tuning_config(base_dir: str, extdir: str) -> None:
@@ -563,7 +554,7 @@ class ExtBuild(build_ext):
             )
             _stage_python_kernel_package(py_pkg_src, py_pkg_dst, self.device)
 
-        # Stage the backend only after the host and its Python package are in
+        # Stage Omni only after the host and its Python package are in
         # place. Both builds write to the same wheel staging directory.
         if self.device != "npu":
             Path(extdir, "libxllm_omni.so").unlink(missing_ok=True)

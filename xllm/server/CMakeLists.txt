@@ -4,10 +4,11 @@ cc_library(
   NAME
     xllm_server
   HDRS
-    server_backend.h
+    server_startup.h
     xllm_server.h
     xllm_server_registry.h
   SRCS
+    server_startup.cpp
     xllm_server.cpp
     xllm_server_api.cpp
     xllm_server_registry.cpp

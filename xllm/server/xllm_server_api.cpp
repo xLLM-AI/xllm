@@ -20,15 +20,18 @@ limitations under the License.
 
 #include <csignal>
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "api_service/api_service.h"
+#include "core/distributed_runtime/master.h"
 #include "core/framework/config/distributed_config.h"
 #include "core/framework/config/load_config.h"
 #include "core/framework/config/service_config.h"
+#include "core/framework/model/model_path.h"
 #include "server/health_reporter.h"
-#include "server/server_backend.h"
 #include "server/xllm_server.h"
 
 namespace xllm {
@@ -62,11 +65,8 @@ constexpr const char* kSharedRoutes =
 
 constexpr const char* kForkOnlyRoute = "fork_master => ForkMasterHttp";
 
-std::string get_api_service_routes(bool has_backend_service) {
+std::string get_model_routes() {
   if (DistributedConfig::get_instance().node_rank() == 0) {
-    if (has_backend_service) {
-      return kSharedRoutes;
-    }
     return std::string(kModelRoutes) + kSharedRoutes;
   }
   if (LoadConfig::get_instance().enable_vmm_weights()) {
@@ -91,21 +91,46 @@ void wait_for_quit_signal() {
 }
 }  // namespace
 
-bool XllmServer::start(std::unique_ptr<APIService> api_service,
-                       std::unique_ptr<BackendService> backend_service) {
-  server_ = std::make_unique<brpc::Server>();
-  const auto routes = get_api_service_routes(backend_service != nullptr);
-  if (!routes.empty() &&
-      server_->AddService(
-          api_service.get(), brpc::SERVER_DOESNT_OWN_SERVICE, routes) != 0) {
-    LOG(ERROR) << "Failed to add API service";
+bool XllmServer::start(Master& master) {
+  if (!add_api_service(master, get_model_routes()) || !start_http()) {
     return false;
   }
-  if (backend_service && !backend_service->register_service(*server_)) {
-    LOG(ERROR) << "Failed to add backend API service";
-    return false;
-  }
+  wait_for_shutdown();
+  stop_http();
+  return true;
+}
 
+bool XllmServer::add_control_service(Master& master) {
+  return add_api_service(master, kSharedRoutes);
+}
+
+bool XllmServer::add_api_service(Master& master, const std::string& routes) {
+  const auto& options = master.options();
+  const auto path =
+      std::filesystem::path(options.model_path()).lexically_normal();
+  api_service_ = std::make_unique<APIService>(
+      &master,
+      std::vector<std::string>{options.model_id()},
+      std::vector<std::string>{util::get_model_repository_name(path)},
+      std::vector<std::string>{util::get_model_name(path)});
+  return add_http_service(*api_service_, routes);
+}
+
+bool XllmServer::add_http_service(google::protobuf::Service& service,
+                                  const std::string& routes) {
+  if (!server_) {
+    server_ = std::make_unique<brpc::Server>();
+  }
+  if (server_->AddService(&service, brpc::SERVER_DOESNT_OWN_SERVICE, routes) !=
+      0) {
+    LOG(ERROR) << "Failed to add HTTP service "
+               << service.GetDescriptor()->full_name();
+    return false;
+  }
+  return true;
+}
+
+bool XllmServer::start_http() {
   auto options = make_server_options();
   options.health_reporter = &HealthReporter::instance();
   const int32_t port = ServiceConfig::get_instance().port();
@@ -128,20 +153,23 @@ bool XllmServer::start(std::unique_ptr<APIService> api_service,
   LOG(INFO) << "     Application startup complete.";
 
   install_quit_signal_handler();
+  return true;
+}
+
+void XllmServer::wait_for_shutdown() {
   wait_for_quit_signal();
 
   LOG(INFO) << "     Shutting down";
   LOG(INFO) << "     Waiting for application shutdown.";
+}
 
-  if (backend_service) {
-    backend_service->prepare_for_shutdown();
-  }
+void XllmServer::stop_http() {
   stop();
+  server_.reset();
+  api_service_.reset();
 
   LOG(INFO) << "     Application shutdown complete.";
-  LOG(INFO) << "     Finished server process [" << pid << "]";
-
-  return true;
+  LOG(INFO) << "     Finished server process [" << getpid() << "]";
 }
 
 }  // namespace xllm

@@ -51,7 +51,7 @@ class DistributedWorkerManager final {
       const runtime::Options& options,
       WorkerType worker_type,
       WorkerEndpointFactory factory,
-      std::shared_ptr<google::protobuf::Service> backend_collective);
+      std::shared_ptr<google::protobuf::Service> additional_collective);
   ~DistributedWorkerManager();
 
   // Only the leader node creates clients for all global ranks.
@@ -110,7 +110,7 @@ class DistributedWorkerManager final {
   void connect_worker_clients(
       const runtime::Options& options,
       const std::string& master_node_addr,
-      std::shared_ptr<google::protobuf::Service> backend_collective);
+      std::shared_ptr<google::protobuf::Service> additional_collective);
   void ensure_link_threadpool();
   void wait_for_worker_servers() const;
   void start_health_checks();

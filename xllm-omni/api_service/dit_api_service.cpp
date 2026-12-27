@@ -18,7 +18,6 @@ limitations under the License.
 #include <brpc/callback.h>
 #include <brpc/closure_guard.h>
 #include <brpc/controller.h>
-#include <brpc/server.h>
 #include <butil/iobuf.h>
 #include <google/protobuf/io/zero_copy_stream_impl_lite.h>
 #include <google/protobuf/util/json_util.h>
@@ -134,15 +133,6 @@ DiTAPIService::DiTAPIService(DiTMaster* master,
                              const std::vector<std::string>& model_names)
     : generation_service_(
           std::make_unique<GenerationService>(master, model_names)) {}
-
-bool DiTAPIService::register_service(brpc::Server& server) {
-  constexpr const char* kRoutes =
-      "v1/image/generation => ImageGenerationHttp,"
-      "v1/video/generation => VideoGenerationHttp,"
-      "v1/videos => AsyncVideoGenerationHttp,"
-      "v1/videos/* => AsyncVideoGenerationHttp";
-  return server.AddService(this, brpc::SERVER_DOESNT_OWN_SERVICE, kRoutes) == 0;
-}
 
 void DiTAPIService::ImageGeneration(
     ::google::protobuf::RpcController* controller,

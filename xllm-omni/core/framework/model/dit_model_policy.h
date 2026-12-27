@@ -74,8 +74,8 @@ struct DiTModelPolicy {
   const char* (*validate_request)(const DiTRequestParams&) = nullptr;
 };
 
-xllm::Status detect_dit_checkpoint(const std::filesystem::path& root,
-                                   const std::string& model_id);
+xllm::Status validate_dit_checkpoint(const std::filesystem::path& root,
+                                     const std::string& model_id);
 
 // Null when no Python pipeline serves this model type.
 const DiTModelPolicy* find_dit_model_policy(const std::string& model_type);

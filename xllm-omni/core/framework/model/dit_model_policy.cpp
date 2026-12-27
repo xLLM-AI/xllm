@@ -691,8 +691,8 @@ std::string resolve_dit_model_type(const std::string& checkpoint_model_type,
              : model_id;
 }
 
-xllm::Status detect_dit_checkpoint(const std::filesystem::path& root,
-                                   const std::string& model_id) {
+xllm::Status validate_dit_checkpoint(const std::filesystem::path& root,
+                                     const std::string& model_id) {
   const auto index = read_dit_model_index(root);
   if (!index.hasValue()) {
     return index.error();
@@ -700,10 +700,6 @@ xllm::Status detect_dit_checkpoint(const std::filesystem::path& root,
   if (find_dit_model_policy(
           resolve_dit_model_type(index->model_type, model_id))) {
     return {};
-  }
-  if (!index->components.contains("_diffusers_version") &&
-      std::filesystem::exists(root / "config.json")) {
-    return xllm::StatusCode::NOT_FOUND;
   }
   return {xllm::StatusCode::INVALID_ARGUMENT,
           "Unsupported diffusion pipeline '" + index->model_type + "' in " +

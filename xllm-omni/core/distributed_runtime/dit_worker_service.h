@@ -40,7 +40,7 @@ class DiTWorkerService final : public xllm::WorkerEndpoint {
                   std::unique_ptr<xllm::SharedMemoryTransport> input,
                   std::unique_ptr<xllm::SharedMemoryTransport> output) override;
   void begin_shutdown() override;
-  xllm::proto::DiTWorker* backend_service() override { return &execution_; }
+  xllm::proto::DiTWorker* execution_service() override { return &execution_; }
 
   void Hello(google::protobuf::RpcController* controller,
              const xllm::proto::Status* request,

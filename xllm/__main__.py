@@ -15,7 +15,7 @@
 
 """Run the xLLM command with ``python -m xllm``."""
 
-from xllm.entrypoints.launch_server import main
+from xllm.launch_server import main
 
 if __name__ == "__main__":
     main()

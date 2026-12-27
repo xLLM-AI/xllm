@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Build the DiT backend against the xLLM host or an installed native SDK."""
+"""Build the Omni server library against xLLM or an installed native SDK."""
 
 import os
 import shlex
@@ -88,11 +88,11 @@ if __name__ == "__main__":
     version = os.getenv("XLLM_VERSION") or (ROOT.parent / "version.txt").read_text(encoding="utf-8").strip()
     setup(
         name="xllm-omni",
-        description="Diffusion model backend for the xLLM NPU server",
+        description="xLLM Omni diffusion server for Ascend NPUs",
         python_requires=">=3.10",
         version=version.removeprefix("v") + os.getenv("XLLM_VERSION_SUFFIX", ""),
-        packages=[f"xllm.python.{name}" for name in find_packages(where="python")],
-        package_dir={"xllm.python": "python"},
+        packages=[f"xllm.python.{name}" for name in find_packages(where="python")] + ["xllm.python.dit.entrypoints"],
+        package_dir={"xllm.python": "python", "xllm.python.dit.entrypoints": "entrypoints"},
         ext_modules=[Extension("xllm.libxllm_omni", sources=[])],
         cmdclass={"build_ext": BuildOmni},
         zip_safe=False,
