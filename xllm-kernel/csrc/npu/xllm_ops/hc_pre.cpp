@@ -21,7 +21,7 @@ limitations under the License.
 #include <string_view>
 
 #include "csrc/npu/aclnn/pytorch_npu_helper.hpp"
-#include "csrc/npu/xllm_ops/xllm_ops_api.h"
+#include "csrc/npu/xllm_ops/model_ops.h"
 
 namespace xllm::kernel::npu {
 

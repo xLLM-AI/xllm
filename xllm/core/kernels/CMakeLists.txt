@@ -1,8 +1,7 @@
 include(cc_library)
 
 if(USE_NPU)
-  add_subdirectory("${PROJECT_SOURCE_DIR}/xllm-kernel/csrc/npu"
-                   "${CMAKE_BINARY_DIR}/xllm-kernel/npu")
+  add_subdirectory(npu)
 endif()
 
 if(USE_MLU)

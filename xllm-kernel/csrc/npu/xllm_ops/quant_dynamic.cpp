@@ -14,7 +14,7 @@ limitations under the License.
 ==============================================================================*/
 
 #include "csrc/npu/aclnn/pytorch_npu_helper.hpp"
-#include "csrc/npu/xllm_ops/xllm_ops_api.h"
+#include "csrc/npu/xllm_ops/model_ops.h"
 
 namespace xllm::kernel::npu {
 
@@ -35,7 +35,7 @@ std::tuple<at::Tensor, c10::optional<at::Tensor>> dynamic_quant(
       "dst_type must be torch.int8 or torch.quint4x2.");
   TORCH_CHECK(input.dim() >= 1, "input dim must be >= 1.");
 
-  at::SmallVector<int64_t, op_infer::SIZE> scale_size;
+  at::SmallVector<int64_t, 8> scale_size;
   const auto scale_dim = input.dim() - 1;
   for (int64_t index = 0; index < scale_dim; ++index) {
     scale_size.push_back(input.size(index));

@@ -18,7 +18,7 @@ limitations under the License.
 
 #include <vector>
 
-#include "csrc/npu/tilelang/tilelang_ops_api.h"
+#include "core/kernels/npu/tilelang/tilelang_ops_api.h"
 
 namespace xllm::kernel::npu::tilelang {
 namespace {

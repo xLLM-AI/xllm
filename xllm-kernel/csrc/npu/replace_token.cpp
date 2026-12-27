@@ -18,8 +18,8 @@ limitations under the License.
 #include <torch_npu/csrc/core/npu/NPUStream.h>
 
 #include "csrc/npu/aclnn/pytorch_npu_helper.hpp"
+#include "csrc/npu/sampling.h"
 #include "csrc/npu/utils.h"
-#include "csrc/npu/xllm_ops/xllm_ops_api.h"
 
 namespace xllm::kernel::npu {
 

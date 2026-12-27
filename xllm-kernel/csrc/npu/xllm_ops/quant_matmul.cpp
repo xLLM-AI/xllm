@@ -13,8 +13,14 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
+#ifdef TORCH_HIGHER_THAN_PTA6
+#include <torch_npu/csrc/core/npu/NPUFormat.h>
+#else
+#include <torch_npu/csrc/aten/NPUNativeFunctions.h>
+#endif
+
 #include "csrc/npu/aclnn/pytorch_npu_helper.hpp"
-#include "csrc/npu/xllm_ops/xllm_ops_api.h"
+#include "csrc/npu/xllm_ops/model_ops.h"
 
 namespace xllm::kernel::npu {
 namespace {

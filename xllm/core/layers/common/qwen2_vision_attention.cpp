@@ -19,7 +19,7 @@ limitations under the License.
 
 #include "framework/parallel_state/parallel_state.h"
 #if defined(USE_NPU)
-#include "csrc/npu/npu_ops_api.h"
+#include "kernels/npu/npu_ops_api.h"
 #endif
 #if defined(USE_MLU)
 #include "kernels/mlu/mlu_ops_api.h"

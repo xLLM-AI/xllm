@@ -36,15 +36,15 @@ limitations under the License.
 #endif
 #include "core/common/logging.h"
 #include "core/common/metrics.h"
+#include "core/kernels/npu/npu_ops_api.h"
+#include "core/kernels/npu/paged_attention_tiling_layout.h"
+#include "core/kernels/npu/tilelang/tilelang_ops_api.h"
 #include "core/kernels/ops_api.h"
 #include "core/platform/device.h"
 #include "core/platform/npu/acl_graph_task_update_context.h"
 #include "core/runtime/acl_graph_bucket_policy.h"
 #include "core/runtime/graph_execution_input.h"
 #include "core/util/utils.h"
-#include "csrc/npu/npu_ops_api.h"
-#include "csrc/npu/paged_attention_tiling_layout.h"
-#include "csrc/npu/tilelang/tilelang_ops_api.h"
 #include "platform/npu/device_capture_lock.h"
 #include "runtime/decode_graph_bucket.h"
 

@@ -1,17 +1,30 @@
 // Copyright 2026 The xLLM Authors. Licensed under Apache-2.0.
 
-#include "csrc/npu/cp_context.h"
-
 #include <c10/util/Logging.h>
 #include <torch/library.h>
 #include <torch/types.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <tuple>
 #include <vector>
 
 namespace xllm_kernel {
 namespace {
+
+torch::Tensor copy_indices(const std::vector<int64_t>& values,
+                           torch::Device device) {
+  if (device.is_cpu()) {
+    return torch::tensor(values, torch::dtype(torch::kInt64));
+  }
+  auto host = torch::empty(
+      {static_cast<int64_t>(values.size())},
+      torch::dtype(torch::kInt64).device(torch::kCPU).pinned_memory(true));
+  if (!values.empty()) {
+    std::copy(values.begin(), values.end(), host.data_ptr<int64_t>());
+  }
+  return host.to(device, /*non_blocking=*/true);
+}
 
 // Pair the head and tail chunks on each rank. Emit the packed query and KV
 // prefix ranges in local order, then build the inverse rank-major mapping.

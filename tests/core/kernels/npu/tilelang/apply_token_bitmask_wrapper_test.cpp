@@ -28,7 +28,7 @@ limitations under the License.
 #include "acl/acl.h"
 #include "core/framework/sampling/logits_processor.h"
 #include "core/framework/sampling/sampling_params.h"
-#include "csrc/npu/tilelang/tilelang_ops_api.h"
+#include "core/kernels/npu/tilelang/tilelang_ops_api.h"
 
 namespace xllm::kernel::npu::tilelang {
 namespace {

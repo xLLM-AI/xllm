@@ -21,8 +21,8 @@ limitations under the License.
 #include <limits>
 
 #if defined(USE_NPU)
-#include "csrc/npu/tilelang/tilelang_ops_api.h"
-#include "csrc/npu/xllm_ops/xllm_ops_api.h"
+#include "core/kernels/npu/tilelang/tilelang_ops_api.h"
+#include "core/kernels/npu/xllm_ops/xllm_ops_api.h"
 #endif
 
 #include "core/framework/sampling/sampling_params.h"

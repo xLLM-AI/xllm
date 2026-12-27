@@ -4,7 +4,7 @@
 #if defined(USE_CUDA)
 #include "core/kernels/cuda/cuda_ops_library.h"
 #elif defined(USE_NPU)
-#include "csrc/npu/npu_ops_library.h"
+#include "core/kernels/npu/npu_ops_library.h"
 #endif
 
 namespace xllm {

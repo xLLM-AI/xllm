@@ -20,12 +20,10 @@ limitations under the License.
 #if defined(USE_MLU)
 #include "mlu/mlu_ops_api.h"
 #elif defined(USE_NPU)
-#include "core/framework/parallel_state/process_group.h"
 #include "csrc/npu/mega_moe.h"
-#include "csrc/npu/npu_ops_api.h"
-#include "csrc/npu/tilelang/tilelang_ops_api.h"
 #include "csrc/npu/triton_adapter/torch_api/triton_ops_api.h"
-#include "csrc/npu/xllm_ops/xllm_ops_api.h"
+#include "npu/npu_ops_api.h"
+#include "npu/xllm_ops/xllm_ops_api.h"
 #elif defined(USE_MUSA)
 #include "core/kernels/musa/gdn_ops.h"
 #include "core/kernels/musa/musa_ops_api.h"
@@ -436,27 +434,16 @@ torch::Tensor matmul(MatmulParams& params) {
 
 torch::Tensor matmul_reduce_scatter(MatmulReduceScatterParams& params) {
 #if defined(USE_NPU)
-  if (params.process_group == nullptr) {
-    LOG_FIRST_N(WARNING, 8)
-        << "FC1 MMRS torch_npu skipped: process_group is null.";
-    return {};
-  }
-  if (!npu::can_call_torch_npu_mmrs(
-          params.a, params.b, params.bias, params.x1_scale, params.x2_scale)) {
-    return {};
-  }
-  return npu::matmul_reduce_scatter(
-      params.a,
-      params.b,
-      params.bias,
-      params.process_group->hccl_comm_name(/*init_comm=*/true),
-      params.process_group->world_size(),
-      params.reduce_op,
-      params.comm_turn,
-      params.comm_mode,
-      params.x1_scale,
-      params.x2_scale,
-      params.output_dtype);
+  return npu::matmul_reduce_scatter(params.a,
+                                    params.b,
+                                    params.bias,
+                                    params.process_group,
+                                    params.reduce_op,
+                                    params.comm_turn,
+                                    params.comm_mode,
+                                    params.x1_scale,
+                                    params.x2_scale,
+                                    params.output_dtype);
 #else
   NOT_IMPLEMENTED();
 #endif
