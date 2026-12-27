@@ -79,7 +79,7 @@ bool XllmServer::start(
     std::shared_ptr<google::protobuf::Service> additional_service) {
   if (!create_server(collective_service.get(),
                      addr,
-                     -1,
+                     /*port=*/-1,
                      server_name,
                      additional_service.get())) {
     return false;
@@ -101,7 +101,7 @@ bool XllmServer::start(std::shared_ptr<WorkerEndpoint> worker_service,
   worker_service_ = worker_service;
   return create_server(worker_service.get(),
                        addr,
-                       -1,
+                       /*port=*/-1,
                        "DistributeWorker",
                        worker_service->execution_service());
 }
@@ -111,7 +111,7 @@ bool XllmServer::start(std::shared_ptr<google::protobuf::Service> service,
                        const std::string& server_name) {
   return create_server(static_cast<google::protobuf::Service*>(service.get()),
                        addr,
-                       -1,
+                       /*port=*/-1,
                        server_name);
 }
 
