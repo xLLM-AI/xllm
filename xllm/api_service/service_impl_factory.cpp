@@ -93,7 +93,7 @@ void ServiceImplFactory::create(
   auto it = kRegistry.find(static_cast<int8_t>(mode));
   if (it != kRegistry.end()) {
     it->second(service, master, model_names);
-  } else if (mode != ServingMode::EXTERNAL) {
+  } else if (mode != ServingMode::DIT) {
     LOG(FATAL) << "Unsupported serving mode for backend: "
                << master->options().backend();
   }
