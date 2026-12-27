@@ -165,10 +165,12 @@ std::optional<VmmKVLayout> KVCapacityPlanner::prepare_virtual_memory(
           options.num_speculative_tokens() == 0)
         << "Virtual DeepSeek V4 history does not support speculative decoding";
     if (options.enable_prefix_cache()) {
-      CHECK(!target.model_layout()->grouped_kv_reuse())
-          << "Virtual DeepSeek V4.1 history does not support prefix caching";
-      CHECK_EQ(target.model_layout()->cache_tables().history().size(), 2u)
-          << "DeepSeek V4 prefix caching requires both C4 and C128";
+      const auto& model = *target.model_layout();
+      CHECK_EQ(model.cache_tables().history().size(), 2u)
+          << (model.grouped_kv_reuse()
+                  ? "DeepSeek V4.1 prefix caching requires both C1 and C2 "
+                    "sources"
+                  : "DeepSeek V4 prefix caching requires both C4 and C128");
     }
   }
   if (draft != nullptr) {
