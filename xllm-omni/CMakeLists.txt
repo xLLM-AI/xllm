@@ -29,6 +29,8 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     file(CREATE_LINK "${CMAKE_CURRENT_SOURCE_DIR}/${dir}"
          "${omni_include_dir}/xllm-omni/${dir}" SYMBOLIC)
   endforeach()
+elseif(NOT USE_NPU)
+  return()
 else()
   include(cc_library)
   set(XLLMNative_PROTO_DIR "${PROJECT_SOURCE_DIR}/xllm/proto")

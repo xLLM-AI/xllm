@@ -61,15 +61,15 @@ class BuildCommandsTest(unittest.TestCase):
     def _build_targets(self, command: Command) -> None:
         command.build_cmake_targets(self.ext, [], ["--config", "Release", "-j8"], self.env, str(self.extdir))
 
-    def test_product_build_stages_optional_omni_after_the_host(self) -> None:
-        command = self._command(self.setup.ExtBuild)
-        for export, with_omni in ((True, True), (False, True), (True, False)):
-            with self.subTest(export=export, with_omni=with_omni), ExitStack() as stack:
-                if with_omni:
-                    omni_dir = self.root / "xllm-omni"
-                    omni_dir.mkdir()
-                    stack.callback(omni_dir.rmdir)
-                else:
+    def test_product_build_stages_omni_after_the_host(self) -> None:
+        for device, export, action in (
+            ("npu", True, "build"),
+            ("npu", False, "build"),
+            ("cuda", True, "build_py"),
+        ):
+            with self.subTest(device=device, export=export), ExitStack() as stack:
+                command = self._command(self.setup.ExtBuild, device)
+                if device == "cuda":
                     (self.extdir / "libxllm_omni.so").touch()
                 stack.enter_context(mock.patch.object(self.setup, "BUILD_EXPORT", export))
                 for stage in (
@@ -93,7 +93,7 @@ class BuildCommandsTest(unittest.TestCase):
                     "cmake", str(self.cmake_dir), str(self.extdir), self.env
                 )
 
-                configure, build, *backend_calls = call.call_args_list
+                configure, build, omni = call.call_args_list
                 self.assertEqual(configure.args[0][-1], "-DBUILD_TESTING=OFF")
                 targets = build.args[0][build.args[0].index("--target") + 1 :]
                 expected = ["xllm", "mooncake_master", "mooncake_client", "stage_mooncake_ha_runtime"]
@@ -101,14 +101,11 @@ class BuildCommandsTest(unittest.TestCase):
                     expected.append("export_module")
                 self.assertEqual(targets, expected)
                 self.assertEqual(build.kwargs["env"], self.env)
-                if not with_omni:
-                    self.assertEqual(backend_calls, [])
+                if device == "cuda":
                     self.assertFalse((self.extdir / "libxllm_omni.so").exists())
-                    continue
-                (omni,) = backend_calls
                 self.assertEqual(
                     omni.args[0],
-                    [sys.executable, "setup.py", "build", "--build-lib", str(self.extdir.parent)],
+                    [sys.executable, "setup.py", action, "--build-lib", str(self.extdir.parent)],
                 )
                 self.assertEqual(Path(omni.kwargs["cwd"]), self.root / "xllm-omni")
                 self.assertEqual(omni.kwargs["env"]["XLLM_BUILD_DIR"], str(self.cmake_dir))
