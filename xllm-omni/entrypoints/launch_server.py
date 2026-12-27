@@ -22,7 +22,8 @@ from importlib.util import find_spec
 from pathlib import Path
 
 from xllm._npu_runtime import configure_npu_runtime, preload_npu_ops
-from xllm.entrypoints.launch_server import LaunchOptions, installed_binary, run_server, server_option
+from xllm.entrypoints.launch_args import LaunchOptions, server_option
+from xllm.entrypoints.server_process import installed_binary, run_server
 from xllm_omni.python.dit.registry import is_registered_pipeline
 
 
@@ -68,7 +69,9 @@ def launch_server(options: LaunchOptions) -> int:
     encoder = server_option(options.extra_args, "dit_video_encoder_device", options.config_json)
     drain = args.video_drain_timeout if args.machine_rank is None and encoder else 0
     if args.binary_path:
-        return run_server(options, drain_timeout=drain)
+        from xllm.entrypoints.launch_server import launch_server as launch_binary
+
+        return launch_binary(options, drain_timeout=drain)
     if find_spec("xllm_omni.libxllm_omni") is None:
         options.parser.error("The installed xLLM package lacks diffusion support. Install the xLLM NPU wheel.")
     return run_server(options, command_prefix=[sys.executable, "-m", __name__], drain_timeout=drain)

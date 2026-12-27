@@ -30,7 +30,7 @@ from unittest import mock
 
 import xllm
 from xllm._npu_runtime import configure_npu_runtime
-from xllm.entrypoints import launch_server
+from xllm.entrypoints import launch_server, server_process
 from xllm.launch_server import launch_server as serve
 
 _CC = shutil.which("cc")
@@ -79,8 +79,8 @@ class LaunchServerArgumentsTest(unittest.TestCase):
         leader.poll.side_effect = [KeyboardInterrupt, 0, 0]
         worker.poll.side_effect = [None, 0]
         worker.terminate.side_effect = lambda: leader.wait.assert_called_once_with(timeout=75)
-        processes = [launch_server.ServerProcess(i, proc, None) for i, proc in enumerate((leader, worker))]
-        self.assertEqual(launch_server._wait_for_processes(processes, drain_timeout=75), 130)
+        processes = [server_process.ServerProcess(i, proc, None) for i, proc in enumerate((leader, worker))]
+        self.assertEqual(server_process._wait_for_processes(processes, drain_timeout=75), 130)
         worker.terminate.assert_called_once()
         self.assertEqual(signal.getsignal(signal.SIGINT), previous)
 
@@ -122,6 +122,16 @@ class LaunchServerArgumentsTest(unittest.TestCase):
         self.assertIn("xllm serve MODEL_PATH", result.stdout)
         self.assertNotIn("--model", result.stdout)
         self.assertNotIn("--dit_", result.stdout)
+
+    def test_explicit_language_backend_does_not_import_omni(self) -> None:
+        omni = self.root / "xllm_omni"
+        omni.mkdir()
+        (omni / "__init__.py").write_text("raise AssertionError('unexpected Omni import')\n", encoding="utf-8")
+        for backend in ("llm", "vlm"):
+            with self.subTest(backend=backend):
+                result = self._run_serve("/models/chat", f"--backend={backend}", "--dry-run")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(f"--backend={backend}", result.stderr)
 
     def test_model_arguments_require_serve_before_model_selection(self) -> None:
         (self.root / "model_index.json").write_text("{", encoding="utf-8")
@@ -215,6 +225,22 @@ class ServerSelectionTest(unittest.TestCase):
         self.assertTrue((self.root / "xllm/xllm").is_file())
         self.assertTrue((self.root / "xllm_omni/python/dit/registry.py").is_file())
         self.assertTrue((self.root / "xllm_omni/entrypoints/launch_server.py").is_file())
+
+    def test_root_script_launches_diffusion_ranks_from_outside_checkout(self) -> None:
+        self.index.write_text('{"_class_name": "WanImageToVideoPipeline"}', encoding="utf-8")
+        script = Path(__file__).resolve().parents[2] / "launch_server.py"
+        result = subprocess.run(
+            [sys.executable, str(script), "serve", str(self.model), "--nnodes=2", "--port=8112", "--dry-run"],
+            cwd=self.root,
+            env={**os.environ, "PYTHONPATH": str(self.root)},
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("-m xllm_omni.entrypoints.launch_server --port=8112 --nnodes=2 --node_rank=0", result.stderr)
+        self.assertIn("-m xllm_omni.entrypoints.launch_server --port=8113 --nnodes=2 --node_rank=1", result.stderr)
 
     def test_only_registered_diffusion_models_launch_omni(self) -> None:
         (self.model / "config.json").write_text('{"model_type": "qwen3"}', encoding="utf-8")
@@ -614,7 +640,7 @@ class NpuRuntimeTest(unittest.TestCase):
         install_root = self.root / "site-packages"
         binary = self._make_binary(install_root / "xllm")
         with (
-            mock.patch.object(launch_server, "_package_dir", return_value=str(self.root / "missing")),
+            mock.patch.object(server_process, "_package_dir", return_value=str(self.root / "missing")),
             mock.patch.object(sys, "path", [str(install_root)]),
         ):
             selected = launch_server._resolve_binary_path(None)
@@ -628,7 +654,7 @@ class NpuRuntimeTest(unittest.TestCase):
         installed = self._make_binary(self.root / "installed")
         external = self._make_binary(self.root / "external", bundle=False)
         original = os.environ.copy()
-        with mock.patch.object(launch_server, "__file__", str(installed.parent / "entrypoints" / "launch_server.py")):
+        with mock.patch.object(server_process, "__file__", str(installed.parent / "entrypoints" / "server_process.py")):
             selected = launch_server._resolve_binary_path(str(external))
             configure_npu_runtime(selected)
 

@@ -35,7 +35,7 @@ Omni 将全部扩散模型协议编译进 `libxllm_omni.so`，包括图像和视
 所有模型都使用 `xllm serve`。启动扩散模型时省略 `--backend`，保留 `--model_impl=python`。
 运行 `xllm serve <模型路径> --help` 可查看该模型的参数。
 
-[统一启动入口](https://github.com/xLLM-AI/xllm/blob/main/xllm/launch_server.py) 在创建进程前调用
+[统一启动入口](https://github.com/xLLM-AI/xllm/blob/main/launch_server.py) 在创建进程前调用
 [Omni 启动模块](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/entrypoints/launch_server.py) 识别模型。
 它先读取 `model_index.json`，文件不存在时再读取 `modular_model_index.json`，
 按 `_class_name` 匹配已注册的 pipeline。识别已知类型无需 `_diffusers_version`。

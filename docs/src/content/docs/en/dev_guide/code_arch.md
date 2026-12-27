@@ -43,12 +43,14 @@ entry is **`xllm/entrypoints/xllm.cpp`**, inside the source directory.
 
 ```text
 .
+├── launch_server.py                       # Public CLI and model selection
 ├── xllm/
 │   ├── __main__.py                        # python -m xllm entry
-│   ├── launch_server.py                   # Public CLI and model selection
 │   ├── entrypoints/
 │   │   ├── xllm.cpp                       # C++ executable entry
-│   │   ├── launch_server.py               # LLM/VLM launch and rank management
+│   │   ├── launch_args.py                 # Shared CLI arguments and JSON configuration
+│   │   ├── server_process.py              # Rank assignment and process supervision
+│   │   ├── launch_server.py               # Native LLM/VLM server startup
 │   │   └── spawn_worker/                  # Worker process entry
 │   ├── server/                            # HTTP server lifecycle and route registration
 │   ├── api_service/                       # Request parsing, validation, and responses
@@ -368,9 +370,11 @@ interfaces; `scheduler/` decides what runs next; `distributed_runtime/` and
 
 ### Startup
 
-[`xllm/launch_server.py`](https://github.com/xLLM-AI/xllm/blob/main/xllm/launch_server.py)
-handles `xllm serve` and `python -m xllm serve`. It selects a service before
-starting any ranks. For a chat model, [`xllm/entrypoints/launch_server.py`](https://github.com/xLLM-AI/xllm/blob/main/xllm/entrypoints/launch_server.py)
+[`launch_server.py`](https://github.com/xLLM-AI/xllm/blob/main/launch_server.py)
+in the repository root handles `xllm serve` and `python -m xllm serve`.
+The wheel installs this file as `xllm.launch_server`. Both services share
+argument parsing and process supervision. The launcher selects a service
+before starting any ranks. For a chat model, [`xllm/entrypoints/launch_server.py`](https://github.com/xLLM-AI/xllm/blob/main/xllm/entrypoints/launch_server.py)
 launches the native `xllm` executable. `server_main()` initializes the shared
 configuration and `serve_language_model()` creates the master through
 [`create_master()`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/distributed_runtime/master_factory.cpp).
@@ -463,7 +467,7 @@ worker coordination, and sampling remain in C++.
 
 Keep three choices separate when tracing configuration:
 
-- **Model detection** starts in `xllm/launch_server.py`. Diffusion models use
+- **Model detection** starts in `launch_server.py`. Diffusion models use
   the Omni C++ service. For other models, `xllm/entrypoints/xllm.cpp` looks
   up the LLM or VLM in the registry. You can explicitly select `llm` or
   `vlm` with `--backend`.

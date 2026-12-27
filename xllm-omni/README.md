@@ -26,8 +26,11 @@ without starting inference, run
 xllm serve /path/to/Wan2.1-I2V-14B-480P-Diffusers --help
 ```
 
-The [public launcher](../xllm/launch_server.py) selects the service before
-starting any ranks. The [Omni launcher](entrypoints/launch_server.py) reads
+The [public launcher](../launch_server.py) at the repository root selects the
+service before starting any ranks. The wheel installs it as `xllm.launch_server`.
+Both services share [argument parsing](../xllm/entrypoints/launch_args.py)
+and [rank management](../xllm/entrypoints/server_process.py).
+The [Omni launcher](entrypoints/launch_server.py) reads
 `model_index.json` or, if absent, `modular_model_index.json`. It matches
 `_class_name` against the registered pipelines. A recognized pipeline does
 not require `_diffusers_version`. For diffusion models, omit `--backend`

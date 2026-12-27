@@ -43,7 +43,7 @@ Use `xllm serve` for all models. For diffusion models, omit `--backend`
 and pass `--model_impl=python`. Use `xllm serve <model-path> --help`
 to see the options for that checkpoint.
 
-Before starting any ranks, the [public launcher](https://github.com/xLLM-AI/xllm/blob/main/xllm/launch_server.py)
+Before starting any ranks, the [public launcher](https://github.com/xLLM-AI/xllm/blob/main/launch_server.py)
 asks the [Omni launcher](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/entrypoints/launch_server.py)
 to check `model_index.json`, or `modular_model_index.json` if the first
 file is absent. It looks up `_class_name` in the pipeline registry. A known

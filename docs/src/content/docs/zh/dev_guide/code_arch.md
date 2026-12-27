@@ -41,12 +41,14 @@ title: "代码架构与请求流程"
 
 ```text
 .
+├── launch_server.py                       # xllm 命令入口，按模型选择服务
 ├── xllm/
 │   ├── __main__.py                        # python -m xllm 入口
-│   ├── launch_server.py                   # xllm 命令入口，按模型选择服务
 │   ├── entrypoints/
 │   │   ├── xllm.cpp                       # C++ 可执行程序入口
-│   │   ├── launch_server.py               # LLM/VLM 启动与通用进程管理
+│   │   ├── launch_args.py                 # 通用命令行参数与 JSON 配置解析
+│   │   ├── server_process.py              # rank 分配与进程管理
+│   │   ├── launch_server.py               # 启动原生 LLM/VLM 服务
 │   │   └── spawn_worker/                  # Worker 进程入口
 │   ├── server/                            # HTTP 服务生命周期与路由注册
 │   ├── api_service/                       # 请求解析、校验与响应构造
@@ -312,8 +314,9 @@ heartbeat 消费方需要一起升级，不能混用重命名前后的 RPC 路�
 
 ### 启动阶段
 
-[`xllm/launch_server.py`](https://github.com/xLLM-AI/xllm/blob/main/xllm/launch_server.py)
+仓库根目录的 [`launch_server.py`](https://github.com/xLLM-AI/xllm/blob/main/launch_server.py)
 统一处理 `xllm serve` 和 `python -m xllm serve`，在创建各个 rank 前识别模型。
+wheel 将这个入口安装为 `xllm.launch_server`。两类服务共用参数解析和进程管理逻辑。
 聊天模型由 [`xllm/entrypoints/launch_server.py`](https://github.com/xLLM-AI/xllm/blob/main/xllm/entrypoints/launch_server.py)
 启动原生 `xllm` 程序。`server_main()` 初始化通用配置，`serve_language_model()`
 通过 [`create_master()`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/distributed_runtime/master_factory.cpp)
@@ -397,7 +400,7 @@ POST /v1/chat/completions
 
 跟踪配置时，请区分三个选择：
 
-- **模型识别**由 `xllm/launch_server.py` 发起。扩散模型交给 Omni 的 C++ 服务。
+- **模型识别**由 `launch_server.py` 发起。扩散模型交给 Omni 的 C++ 服务。
   其他模型由 `xllm/entrypoints/xllm.cpp` 查询 LLM/VLM 注册表。
   `--backend` 仅支持手动指定 `llm` 或 `vlm`。
 - **模型实现**（`native` 或 `python`）决定模型执行路径，从
