@@ -81,9 +81,11 @@ cc_library(
     composite_block_manager
   HDRS
     composite_block_manager.h
+    prefix_cache_dependencies.h
     vmm_history_block_manager.h
   SRCS
     composite_block_manager.cpp
+    prefix_cache_dependencies.cpp
     vmm_history_block_manager.cpp
   DEPS
     :block

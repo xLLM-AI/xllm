@@ -73,6 +73,10 @@ class KVCacheState {
                             size_t skipped_blocks,
                             std::span<const size_t> recycled_positions,
                             std::vector<Block>&& live_blocks);
+  // Merge a selected history prefix without advancing the sequence cursor.
+  // The caller commits the shared token boundary after all partitions mount.
+  void mount_shared_history(const CachePartitionId& id,
+                            std::vector<Block>&& blocks);
   void mount_composite_shared(const CachePartitionId& id,
                               std::vector<Block>&& blocks);
   void replace_composite_blocks(const CachePartitionId& id,
@@ -121,15 +125,7 @@ class KVCacheState {
                             std::vector<int32_t>& slots) const;
 
   void add_blocks(BlockType type, const std::vector<Block>& new_blocks);
-  void add_shared_blocks(std::vector<Block>&& blocks,
-                         size_t current_total_num_tokens);
-  // Composite mount for DSV4 admission: install the (possibly gap-containing)
-  // shared block vector for `type` at logical positions [0, blocks.size()).
-  // The vector came directly from this state's/type's prefix-cache probe, so
-  // its logical length is also the actual per-type cache hit cursor. Does NOT
-  // touch kv_cache_tokens_num_; the composite advances that once after all
-  // leaves have mounted, so all leaves observe a consistent usable-token
-  // count while retaining their independent cache hit cursors.
+  // Legacy worker-slot bridge for sparse shared blocks.
   void mount_composite_shared(BlockType type,
                               std::vector<Block>&& shared_blocks);
   // Replace the full block vector and its shared/cache publication metadata.

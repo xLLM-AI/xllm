@@ -135,18 +135,9 @@ HostKVConnector::HostKVConnector(
   for (size_t i = 0; i < host_pool_count; ++i) {
     CompositeBlockManager::PartitionMap host_partitions;
     auto& composite = device_managers.at(i);
-    const CompositeBlockManager::LeafCombination combination =
-        composite.leaf_combination();
-    switch (combination) {
-      case CompositeBlockManager::LeafCombination::FLAT_KV:
-      case CompositeBlockManager::LeafCombination::FLAT_KV_LINEAR:
-      case CompositeBlockManager::LeafCombination::SWA_COMPRESSED:
-        break;
-      case CompositeBlockManager::LeafCombination::UNSUPPORTED:
-        CHECK(!options.enable_prefix_cache())
-            << "Unsupported prefix-cache leaf combination";
-        break;
-    }
+    CHECK(!options.enable_prefix_cache() ||
+          !composite.prefix_dependencies().empty())
+        << "No complete set of prefix cache dependencies";
     const CompositeBlockManager::LegacyLeafMap& device_leaves =
         composite.leaf_entries();
     for (const auto& [type, num_blocks] : host_capacities) {
@@ -193,9 +184,17 @@ HostKVConnector::HostKVConnector(
     if (host_partitions.empty()) {
       host_managers_.emplace_back(nullptr);
     } else {
+      // A partial Host pool cannot restore a prefix required by the device.
+      auto host_options = composite.options();
+      const auto required = composite.prefix_dependencies().partitions();
+      if (!std::ranges::all_of(required, [&](const BlockManager* leaf) {
+            return host_partitions.contains(leaf->partition_id());
+          })) {
+        host_options.enable_prefix_cache(false);
+      }
       host_managers_.emplace_back(std::make_unique<CompositeBlockManager>(
           std::move(host_partitions),
-          composite.options(),
+          std::move(host_options),
           CompositeBlockManager::CacheTier::HOST));
     }
   }
@@ -464,14 +463,9 @@ KVConnector::PrefixMatch HostKVConnector::lookup_prefix(Sequence& sequence,
   }
   state.set_prefix_cache_matched();
   const size_t tokens = state.kv_cache_tokens_num();
-  const BlockType unit =
-      host && host->leaf_combination() ==
-                  CompositeBlockManager::LeafCombination::SWA_COMPRESSED
-          ? BlockType::C128
-          : BlockType::KV;
   const size_t units =
       tokens > hbm_tokens
-          ? (tokens - hbm_tokens) / host->leaf_of(unit)->block_size()
+          ? (tokens - hbm_tokens) / host->prefix_dependencies().history_stride()
           : 0;
   // Dropping a lookup must release logical block references through the
   // owning managers. Moving the state to the sequence accepts the lease.
@@ -497,15 +491,20 @@ HostCacheRestorePoint HostKVConnector::select_load(
     Sequence* sequence,
     size_t max_copy_units,
     const PrefillRestoreSources* sources) const {
+  CHECK(sequence != nullptr);
+  // Transfers may populate legacy worker slots before the first cache probe.
+  const auto& device = device_managers_.at(sequence->dp_rank());
+  device.bind_sequence_state(sequence->kv_state());
+  if (const auto* host = host_manager(sequence->dp_rank())) {
+    host->bind_sequence_state(sequence->host_kv_state());
+  }
   if (!sources) {
     return fit_load(sequence, max_copy_units);
   }
   auto selected = fit_load(sequence, std::numeric_limits<size_t>::max());
   while (selected.copy_units > 0) {
-    const size_t shared =
-        sources->shared_units(*sequence,
-                              device_managers_.at(sequence->dp_rank()),
-                              selected.restore_target_tokens);
+    const size_t shared = sources->shared_units(
+        *sequence, device, selected.restore_target_tokens);
     selected.copy_units -= std::min(selected.copy_units, shared);
     if (selected.copy_units <= max_copy_units) {
       break;
@@ -518,75 +517,21 @@ HostCacheRestorePoint HostKVConnector::select_load(
 
 HostCacheRestorePoint HostKVConnector::fit_load(Sequence* sequence,
                                                 size_t max_copy_units) const {
-  CHECK(sequence != nullptr);
   const size_t restore_tokens = sequence->kv_cache_tokens_num();
 
   const int32_t dp_rank = sequence->dp_rank();
   const auto& composite = device_managers_.at(dp_rank);
-  const bool is_swa_compressed =
-      composite.leaf_combination() ==
-      CompositeBlockManager::LeafCombination::SWA_COMPRESSED;
-  const BlockType unit_type =
-      is_swa_compressed ? BlockType::C128 : BlockType::KV;
-  const auto unit_leaf = composite.leaf_entries().find(unit_type);
-  CHECK(unit_leaf != composite.leaf_entries().end());
-  const size_t copy_unit_tokens = unit_leaf->second.leaf->block_size();
-  const size_t restore_units = restore_tokens / copy_unit_tokens;
-  const size_t hbm_cached_units = std::min(
-      sequence->kv_state().num_cached_blocks(unit_type), restore_units);
-  const size_t full_copy_units = restore_units - hbm_cached_units;
-  if (full_copy_units == 0) {
-    return HostCacheRestorePoint{/*restore_target_tokens=*/restore_tokens,
-                                 /*copy_units=*/0};
-  }
-
-  const DenseCacheRestore history(copy_unit_tokens);
-  size_t selected_tokens =
-      history.budgeted_tokens(restore_tokens, hbm_cached_units, max_copy_units);
-  size_t selected_copy_units =
-      selected_tokens / copy_unit_tokens - hbm_cached_units;
-
-  if (composite.leaf_combination() ==
-      CompositeBlockManager::LeafCombination::FLAT_KV_LINEAR) {
-    const size_t checkpoint_stride =
-        composite.leaf_of(BlockType::LINEAR)->block_size();
-    const Slice<Block> checkpoints =
-        sequence->host_kv_state().blocks(BlockType::LINEAR);
-    const RecurrentCacheRestore recurrent(checkpoint_stride, copy_unit_tokens);
-    selected_tokens =
-        std::max(hbm_cached_units * copy_unit_tokens,
-                 recurrent.select_tokens(
-                     selected_tokens, checkpoints.size(), [&](size_t index) {
-                       return checkpoints[index].is_valid();
-                     }));
-    return HostCacheRestorePoint{
-        /*restore_target_tokens=*/selected_tokens,
-        /*copy_units=*/selected_tokens / copy_unit_tokens - hbm_cached_units};
-  }
-
-  if (!is_swa_compressed) {
-    return HostCacheRestorePoint{/*restore_target_tokens=*/selected_tokens,
-                                 /*copy_units=*/selected_copy_units};
-  }
-
-  const auto swa_leaf = composite.leaf_entries().find(BlockType::SWA);
-  CHECK(swa_leaf != composite.leaf_entries().end());
-  const size_t swa_block_size = swa_leaf->second.leaf->block_size();
-  const size_t blocks_per_window = static_cast<size_t>(
-      swa_leaf->second.leaf->options().swa_blocks_per_seq());
-  const Slice<Block> host_swa =
-      sequence->host_kv_state().blocks(BlockType::SWA);
-  selected_tokens =
-      GroupedCacheRestore(copy_unit_tokens, swa_block_size, blocks_per_window)
-          .select_tokens(
-              selected_tokens,
-              host_swa.size(),
-              [&](size_t index) { return host_swa[index].is_valid(); },
-              /*resident_tokens=*/hbm_cached_units * copy_unit_tokens);
-  selected_copy_units = selected_tokens / copy_unit_tokens - hbm_cached_units;
-
-  return HostCacheRestorePoint{/*restore_target_tokens=*/selected_tokens,
-                               /*copy_units=*/selected_copy_units};
+  const auto& dependencies = composite.prefix_dependencies();
+  const size_t stride = dependencies.history_stride();
+  const size_t resident =
+      std::min(dependencies.published_units(sequence->kv_state()),
+               restore_tokens / stride);
+  const size_t limit = DenseCacheRestore(stride).budgeted_tokens(
+      restore_tokens, resident, max_copy_units);
+  const size_t selected = dependencies.select_tokens(
+      limit, resident * stride, sequence->host_kv_state());
+  return HostCacheRestorePoint{.restore_target_tokens = selected,
+                               .copy_units = selected / stride - resident};
 }
 
 bool HostKVConnector::needs_match(Sequence* sequence) const {

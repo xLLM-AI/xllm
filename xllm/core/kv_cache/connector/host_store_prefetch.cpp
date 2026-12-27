@@ -96,17 +96,14 @@ HostKVConnector::StoreProbe HostKVConnector::store_prefix_keys(
   if (!host || quarantined_reads_.contains(sequence.dp_rank())) {
     return probe;
   }
-  using Layout = CompositeBlockManager::LeafCombination;
-  const auto layout = host->leaf_combination();
-  if (layout == Layout::UNSUPPORTED) {
+  const auto& dependencies = host->prefix_dependencies();
+  if (dependencies.empty()) {
     return probe;
   }
-  probe.recurrent = layout == Layout::FLAT_KV_LINEAR;
-  const bool grouped = layout == Layout::SWA_COMPRESSED;
-  const BlockType unit = grouped           ? BlockType::C128
-                         : probe.recurrent ? BlockType::LINEAR
-                                           : BlockType::KV;
-  probe.unit_tokens = host->leaf_of(unit)->block_size();
+  probe.recurrent = dependencies.recurrent() != nullptr;
+  const bool grouped = dependencies.has_window();
+  probe.unit_tokens = probe.recurrent ? dependencies.recurrent()->block_size()
+                                      : dependencies.history_stride();
   probe.base_tokens = base_tokens;
   if (grouped) {
     const auto* swa = host->leaf_of(BlockType::SWA);

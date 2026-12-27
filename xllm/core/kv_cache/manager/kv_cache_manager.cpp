@@ -750,13 +750,7 @@ void KVCacheManager::allocate_shared(Sequence* sequence) {
     return;
   }
   int32_t dp_rank = device_blocks_->assign_rank(sequence);
-  auto& composite = device_blocks_->at(dp_rank);
-  if (composite.leaf_combination() ==
-          CompositeBlockManager::LeafCombination::SWA_COMPRESSED &&
-      sequence->kv_state().prefix_cache_matched()) {
-    return;
-  }
-  composite.allocate_shared_for_sequence(sequence);
+  device_blocks_->at(dp_rank).allocate_shared_for_sequence(sequence);
 }
 
 void KVCacheManager::release_prefill_match(Sequence* sequence) {
@@ -801,8 +795,6 @@ void KVCacheManager::publish_prefix(Sequence* sequence, size_t num_tokens) {
     return;
   }
   int32_t dp_rank = device_blocks_->assign_rank(sequence);
-  // Fan out the in-batch publish to the prefix leaf (KV); the composite no-ops
-  // for shapes without a prefix-capable KV leaf (DSV4).
   device_blocks_->at(dp_rank).publish_prefix(sequence, num_tokens);
 }
 
