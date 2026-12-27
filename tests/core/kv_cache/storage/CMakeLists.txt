@@ -119,6 +119,8 @@ if(USE_NPU)
     VmmKVRegistryTest.BlockMappingShortageDoesNotPublishReferences
     VmmKVRegistryTest.TransferOnlyExposesLiveBlocksOnSharedPages
     VmmCompressedKVCacheRegistryTest.DeepSeekV4ProMapsOnlyTouchedC4Pages
+    VmmCompressedKVCacheRegistryTest.DeepSeekV41FlashMapsOnlySourceHistory
+    VmmKVRegistryTest.DeepSeekV41C2OnlyUsesSecondHistoryCount
     VmmKVRegistryTest.DeepSeekV4GraphReplaysAcrossHistoryPartitions
     VmmKVRegistryTest.TransferRejectsBlocksThatDoNotDivideOnePage
     VmmMLAKVCacheRegistryTest.LatentAndRopeBoundariesKeepIndependentMappings

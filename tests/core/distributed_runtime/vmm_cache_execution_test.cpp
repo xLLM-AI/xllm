@@ -45,6 +45,7 @@ limitations under the License.
 #include "platform/device.h"
 #include "platform/vmm_api.h"
 #include "tests/core/distributed_runtime/distributed_vmm_coordinator_test_peer.h"
+#include "tests/core/kv_cache/deepseek_v41_flash_args.h"
 
 namespace xllm {
 namespace {
@@ -362,6 +363,63 @@ class VmmCacheExecutionTest : public ::testing::Test {
     EXPECT_TRUE(manager.evict_device_prefix_cache());
   }
 
+  KVCacheManagerFactoryResult create_grouped(
+      const ModelArgs& args,
+      KVCachePlan& plan,
+      DistributedVmmCoordinator& coordinator,
+      size_t padding_pages,
+      size_t total_pages) {
+    const bool use_vmm = config_.enable_vmm_kvcache();
+    const bool elastic = config_.vmm_elastic();
+    if (use_vmm) {
+      runtime::Options runtime_options;
+      runtime_options.devices({device_}).model_id(kTarget).enable_prefix_cache(
+          estimate_.enable_prefix_cache);
+      plan.vmm_layout = KVCapacityPlanner::prepare_virtual_memory(
+          runtime_options, plan.capacity, /*draft=*/nullptr, [&](int64_t) {
+            resources_.init(device_);
+            resources_.init_physical_page_pool(
+                total_pages,
+                elastic ? padding_pages : total_pages,
+                elastic,
+                /*growth_memory_reserve_bytes=*/0);
+            return pool_.num_total();
+          });
+      EXPECT_TRUE(plan.vmm_layout);
+      coordinator.init_page_budget(total_pages,
+                                   /*dp_size=*/1,
+                                   /*worker_count=*/1,
+                                   page_size_,
+                                   /*enable_prealloc=*/false);
+    }
+
+    KVCacheManager::Options options;
+    options.model_id(kTarget)
+        .block_size(kBlockSize)
+        .num_blocks(static_cast<uint32_t>(plan.capacity.n_blocks()))
+        .enable_prefix_cache(estimate_.enable_prefix_cache)
+        .enable_vmm_kvcache(use_vmm)
+        .max_seqs_per_batch(estimate_.max_seqs_per_batch)
+        .max_tokens_per_batch(estimate_.max_tokens_per_batch);
+    const PrefillPolicy prefill(estimate_.max_tokens_per_batch,
+                                estimate_.max_tokens_per_chunk_for_prefill,
+                                /*enable_chunked_prefill=*/true,
+                                /*enable_fair_budget=*/false);
+    auto& allocator = coordinator.vmm_kv_page_allocator();
+    return KVCacheManagerFactory::create(
+        plan.capacity,
+        args,
+        estimate_.world_size,
+        estimate_.dtype,
+        std::move(options),
+        prefill,
+        /*transfer_coordinator=*/nullptr,
+        /*dp_size=*/1,
+        /*host_validation_options=*/std::nullopt,
+        use_vmm ? &plan.vmm_layout.value() : nullptr,
+        use_vmm ? &allocator : nullptr);
+  }
+
   void run_compressed(const ModelArgs& args, Placement placement) {
     SCOPED_TRACE(static_cast<int32_t>(placement));
     const bool use_vmm = placement != Placement::STATIC;
@@ -374,52 +432,9 @@ class VmmCacheExecutionTest : public ::testing::Test {
     // 31 C128 layers. Five more KEY pages per C4 layer fit 96 C4 blocks.
     constexpr size_t kPaddingPages = 30 * 3 + 31;
     constexpr size_t kTotalPages = kPaddingPages + 5 * 30;
-    if (use_vmm) {
-      runtime::Options runtime_options;
-      runtime_options.devices({device_}).model_id(kTarget);
-      plan.vmm_layout = KVCapacityPlanner::prepare_virtual_memory(
-          runtime_options, plan.capacity, /*draft=*/nullptr, [&](int64_t) {
-            resources_.init(device_);
-            resources_.init_physical_page_pool(
-                kTotalPages,
-                elastic ? kPaddingPages : kTotalPages,
-                elastic,
-                /*growth_memory_reserve_bytes=*/0);
-            return pool_.num_total();
-          });
-      ASSERT_TRUE(plan.vmm_layout);
-      coordinator->init_page_budget(kTotalPages,
-                                    /*dp_size=*/1,
-                                    /*worker_count=*/1,
-                                    page_size_,
-                                    /*enable_prealloc=*/false);
-    }
-
-    KVCacheManager::Options options;
-    options.model_id(kTarget)
-        .block_size(kBlockSize)
-        .num_blocks(static_cast<uint32_t>(plan.capacity.n_blocks()))
-        .enable_prefix_cache(true)
-        .enable_vmm_kvcache(use_vmm)
-        .max_seqs_per_batch(estimate_.max_seqs_per_batch)
-        .max_tokens_per_batch(estimate_.max_tokens_per_batch);
-    const PrefillPolicy prefill(estimate_.max_tokens_per_batch,
-                                estimate_.max_tokens_per_chunk_for_prefill,
-                                /*enable_chunked_prefill=*/true,
-                                /*enable_fair_budget=*/false);
-    auto& allocator = coordinator->vmm_kv_page_allocator();
     auto [manager, shape] =
-        KVCacheManagerFactory::create(plan.capacity,
-                                      args,
-                                      estimate_.world_size,
-                                      estimate_.dtype,
-                                      std::move(options),
-                                      prefill,
-                                      /*transfer_coordinator=*/nullptr,
-                                      /*dp_size=*/1,
-                                      /*host_validation_options=*/std::nullopt,
-                                      use_vmm ? &*plan.vmm_layout : nullptr,
-                                      use_vmm ? &allocator : nullptr);
+        create_grouped(args, plan, *coordinator, kPaddingPages, kTotalPages);
+    auto& allocator = coordinator->vmm_kv_page_allocator();
     const auto allocation = plan.bind(std::move(shape));
     auto caches = allocate_tensors(allocation, kTarget, CacheNamespace::MAIN);
     manager->reserve_virtual_memory_padding_blocks();
@@ -581,6 +596,90 @@ class VmmCacheExecutionTest : public ::testing::Test {
     }
   }
 
+  void run_v41(const ModelArgs& args, Placement placement) {
+    SCOPED_TRACE(static_cast<int32_t>(placement));
+    const bool use_vmm = placement != Placement::STATIC;
+    const bool elastic = placement == Placement::ELASTIC;
+    config_.enable_vmm_kvcache(use_vmm).vmm_elastic(elastic);
+    auto coordinator = DistributedVmmCoordinatorTestPeer::create();
+    KVCachePlan plan;
+    plan.capacity = KVCacheEstimator(args).estimate(estimate_);
+    // Each of the four sources maps KEY, INDEX and optionally SCALE. Five
+    // extra KEY pages fit two more C1 pages and one per C2 source.
+    const size_t padding =
+        plan.capacity.model_layout()->enable_indexer_cache_quant() ? 12u : 8u;
+    auto [manager, shape] =
+        create_grouped(args, plan, *coordinator, padding, padding + 5);
+    const auto allocation = plan.bind(std::move(shape));
+    auto caches = allocate_tensors(allocation, kTarget, CacheNamespace::MAIN);
+    manager->reserve_virtual_memory_padding_blocks();
+    ASSERT_EQ(caches.size(), 40u);
+    const auto& reader = allocation.layout->layer(25);
+    ASSERT_EQ(reader.kv_source, args.candidate_source_layer_id());
+    ASSERT_EQ(reader.topk_source, 24);
+    const auto& candidate = caches[*reader.kv_source];
+    // With padding at ID zero, 30 full chunks occupy two C1 KEY pages and
+    // one KEY page per C2 source. Split the next C2 pair across forwards.
+    constexpr size_t kTokens = 30 * kBlockSize;
+    const std::vector<int32_t> prompt(kTokens + 2, 17);
+    Sequence seq = make_sequence(prompt);
+    for (size_t start = 0; start < kTokens; start += kBlockSize) {
+      ASSERT_TRUE(manager->allocate(&seq, start + kBlockSize));
+      Batch batch;
+      batch.add(&seq, kBlockSize);
+      batch.prepare_forward_input(args);
+    }
+    if (use_vmm) {
+      EXPECT_EQ(pool_.num_active() - pool_.num_available(), padding + 1);
+    }
+    for (size_t offset = 0; offset < 2; ++offset) {
+      ASSERT_TRUE(manager->allocate(&seq, kTokens + offset + 1));
+      Batch batch;
+      batch.add(&seq, 1);
+      const auto input = batch.prepare_forward_input(args);
+      const auto& tables = input.input_params.multi_block_tables;
+      ASSERT_EQ(tables.size(), 4u);
+      const int32_t swa = tables[0][0][-1].item<int32_t>();
+      const int32_t c1_id = tables[1][0][-1].item<int32_t>();
+      const int32_t c2_id = tables[2][0][-1].item<int32_t>();
+      ASSERT_EQ(c1_id, seq.kv_state().blocks(BlockType::C1).back().id());
+      ASSERT_EQ(c2_id, seq.kv_state().blocks(BlockType::C2).back().id());
+      const Tensors state{caches[14].get_compress_kv_state()[swa],
+                          caches[14].get_compress_score_state()[swa],
+                          caches[14].get_swa_cache()[swa]};
+      const Tensors c1{candidate.get_k_cache()[c1_id],
+                       candidate.get_index_cache()[c1_id]};
+      if (offset == 0) {
+        fill_rows(state, 0, 11);
+        fill_rows(c1, 0, 21);
+      }
+      compare_rows(state, 0, state_reference_);
+      if (offset == 1) {
+        const Tensors c2{caches[2].get_k_cache()[c2_id],
+                         caches[8].get_k_cache()[c2_id],
+                         caches[14].get_k_cache()[c2_id],
+                         caches[14].get_index_cache()[c2_id]};
+        fill_rows(c1, 1, 22);
+        fill_rows(c2, 0, 31);
+        compare_rows(c2, 0, growth_reference_);
+        manager->deallocate_without_cache(&seq);
+      }
+      compare_rows(c1, 0, prefix_reference_);
+      if (use_vmm) {
+        EXPECT_EQ(pool_.num_active() - pool_.num_available(), padding + 4);
+      }
+    }
+    if (use_vmm) {
+      EXPECT_EQ(pool_.num_active() - pool_.num_available(), padding);
+      manager.reset();
+      ASSERT_TRUE(
+          coordinator->vmm_kv_page_allocator().unregister_model(kTarget));
+      pool_.trim_idle();
+      EXPECT_EQ(pool_.num_available(), pool_.num_active());
+      EXPECT_EQ(pool_.num_committed(), elastic ? 0u : padding + 5);
+    }
+  }
+
   KVCacheEstimateOptions estimate_;
   size_t page_size_ = 0;
 
@@ -616,6 +715,17 @@ TEST_F(VmmCacheExecutionTest, DeepSeekV4ProRestoresCompressedHistory) {
   for (const Placement mode :
        {Placement::STATIC, Placement::FIXED, Placement::ELASTIC}) {
     ASSERT_NO_FATAL_FAILURE(run_compressed(args, mode));
+  }
+}
+
+TEST_F(VmmCacheExecutionTest, DeepSeekV41FlashKeepsSourceHistoryAcrossChunks) {
+  ASSERT_EQ(page_size_, 2u * 1024 * 1024);
+  const auto args = test::deepseek_v41_flash_args();
+  estimate_.max_seqs_per_batch = 1;
+  estimate_.enable_prefix_cache = false;
+  for (const Placement mode :
+       {Placement::STATIC, Placement::FIXED, Placement::ELASTIC}) {
+    ASSERT_NO_FATAL_FAILURE(run_v41(args, mode));
   }
 }
 

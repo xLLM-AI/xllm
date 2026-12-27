@@ -164,9 +164,12 @@ std::optional<VmmKVLayout> KVCapacityPlanner::prepare_virtual_memory(
     CHECK(!draft && options.cache_namespace() == CacheNamespace::MAIN &&
           options.num_speculative_tokens() == 0)
         << "Virtual DeepSeek V4 history does not support speculative decoding";
-    CHECK(!options.enable_prefix_cache() ||
-          target.model_layout()->cache_tables().history().size() == 2)
-        << "DeepSeek V4 prefix caching requires both C4 and C128";
+    if (options.enable_prefix_cache()) {
+      CHECK(!target.model_layout()->grouped_kv_reuse())
+          << "Virtual DeepSeek V4.1 history does not support prefix caching";
+      CHECK_EQ(target.model_layout()->cache_tables().history().size(), 2u)
+          << "DeepSeek V4 prefix caching requires both C4 and C128";
+    }
   }
   if (draft != nullptr) {
     CHECK(!draft->model_layout()->is_grouped())
@@ -206,10 +209,21 @@ std::optional<VmmKVLayout> KVCapacityPlanner::prepare_virtual_memory(
         << "DeepSeek V4 page budget cannot cover history and padding";
     for (const auto& slot : target.model_layout()->cache_tables().history()) {
       const int64_t count = blocks / slot.compression_ratio;
-      if (slot.pool == BlockType::C4) {
-        target.c4_count(count);
-      } else {
-        target.c128_count(count);
+      switch (slot.pool) {
+        case BlockType::C1:
+          target.c1_count(count);
+          break;
+        case BlockType::C2:
+          target.c2_count(count);
+          break;
+        case BlockType::C4:
+          target.c4_count(count);
+          break;
+        case BlockType::C128:
+          target.c128_count(count);
+          break;
+        default:
+          LOG(FATAL) << "Unsupported history pool";
       }
     }
   }

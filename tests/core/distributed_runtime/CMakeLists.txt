@@ -175,6 +175,7 @@ if(USE_NPU)
     VmmCacheExecutionTest.Glm53SharesIndexAndMapsMtpTogether
     VmmCacheExecutionTest.Qwen38KeepsRecurrentStateResident
     VmmCacheExecutionTest.DeepSeekV4ProRestoresCompressedHistory
+    VmmCacheExecutionTest.DeepSeekV41FlashKeepsSourceHistoryAcrossChunks
     PROPERTIES TIMEOUT 90 RUN_SERIAL TRUE
   )
 

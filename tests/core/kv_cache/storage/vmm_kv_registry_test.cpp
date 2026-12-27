@@ -38,6 +38,7 @@ limitations under the License.
 #include "core/kv_cache/storage/kv_cache.h"
 #include "core/kv_cache/storage/vmm_kv_tensor_allocator.h"
 #include "core/platform/vmm_api.h"
+#include "tests/core/kv_cache/deepseek_v41_flash_args.h"
 #include "tests/npu_test_environment.h"
 
 namespace xllm {
@@ -869,6 +870,124 @@ TEST_F(VmmCompressedKVCacheRegistryTest, DeepSeekV4ProMapsOnlyTouchedC4Pages) {
   expect_block_pattern(scale, 128, 99);
   ASSERT_TRUE(registry_.unmap_blocks("pro", c4, {128}));
   EXPECT_EQ(pool.num_available(), pool_pages());
+}
+
+TEST_F(VmmCompressedKVCacheRegistryTest,
+       DeepSeekV41FlashMapsOnlySourceHistory) {
+  ASSERT_EQ(page_size_, 2u * 1024 * 1024);
+  const auto args = test::deepseek_v41_flash_args();
+  CacheLayoutOptions options;
+  options.block_size = kBlockSize;
+  options.indexer_cache_dtype = "int8";
+  auto layout = std::make_shared<const ModelCacheLayout>(args, options);
+  KVCacheCapacity capacity;
+  capacity.swa_count(3).c1_count(130).c2_count(65);
+  const KVCacheAllocation allocation{KVCacheShape(capacity, *layout), layout};
+  KVCacheCreateOptions storage(*layout);
+  storage.device(device_)
+      .model_id("flash")
+      .enable_vmm_kvcache(true)
+      .tensor_allocator(create_vmm_kv_tensor_allocator(
+          registry_, "flash", CacheNamespace::MAIN, allocation));
+  std::vector<KVCache> caches;
+  allocate_kv_caches(caches, allocation.shape, storage);
+
+  // Only compressor layers write INDEX. Reindexers compute new top-k
+  // from the shared history and candidates produced by layer 20.
+  ASSERT_EQ(caches.size(), 40u);
+  for (int32_t id = 0; id < args.n_layers(); ++id) {
+    SCOPED_TRACE(id);
+    const auto& cache = caches[id];
+    const bool c2 = id == 2 || id == 8 || id == 14;
+    const bool owner = c2 || id == 20;
+    EXPECT_TRUE(cache.get_swa_cache().defined());
+    EXPECT_EQ(cache.get_compress_kv_state().defined(), c2);
+    EXPECT_EQ(cache.get_compress_score_state().defined(), c2);
+    EXPECT_EQ(cache.get_k_cache().defined(), owner);
+    EXPECT_EQ(cache.get_index_cache().defined(), owner);
+    ASSERT_EQ(cache.get_indexer_cache_scale().has_value(), owner);
+  }
+  for (const int32_t id : args.index_source_layer_ids()) {
+    SCOPED_TRACE(id);
+    const auto& layer = layout->layer(id);
+    EXPECT_EQ(layer.topk_source, id);
+    if (id > args.candidate_source_layer_id()) {
+      EXPECT_TRUE(layer.reindex);
+      EXPECT_EQ(layer.kv_source, args.candidate_source_layer_id());
+    }
+  }
+
+  const auto& tables = layout->cache_tables();
+  const auto partition = [&](int32_t ratio) {
+    const auto& slot = tables.slots().at(tables.history_slot(ratio));
+    return VmmKVPartition{CacheNamespace::MAIN, slot.partition_id.ordinal};
+  };
+  const auto c1 = partition(1);
+  const auto c2 = partition(2);
+  const auto& pool = PhysicalPagePool::get_instance();
+  EXPECT_EQ(pool.num_available(), pool_pages());
+  fill_block_pattern(
+      caches[24].get_swa_cache(), /*block_id=*/1, /*pattern=*/11);
+  fill_block_pattern(
+      caches[8].get_compress_kv_state(), /*block_id=*/1, /*pattern=*/13);
+  // A sparse write touches one KEY, one INT8 INDEX and one FP16 SCALE
+  // page per owner, even though the two partitions share block numbers.
+  ASSERT_TRUE(registry_.map_blocks("flash", c2, {1}));
+  EXPECT_EQ(pool_pages() - pool.num_available(), 9u);
+  ASSERT_TRUE(registry_.map_blocks("flash", c1, {1}));
+  EXPECT_EQ(pool_pages() - pool.num_available(), 12u);
+  const auto& source = caches[args.candidate_source_layer_id()];
+  const auto scale = source.get_indexer_cache_scale();
+  ASSERT_TRUE(scale);
+  EXPECT_EQ(scale->scalar_type(), torch::kFloat16);
+  EXPECT_EQ(source.get_index_cache().scalar_type(), torch::kInt8);
+  fill_block_pattern(source.get_index_cache(), /*block_id=*/1, /*pattern=*/17);
+  fill_block_pattern(*scale, /*block_id=*/1, /*pattern=*/19);
+  // C1 ID 128 needs new KEY and INDEX pages but shares the SCALE page.
+  ASSERT_TRUE(registry_.map_blocks("flash", c1, {128}));
+  EXPECT_EQ(pool_pages() - pool.num_available(), 14u);
+  fill_block_pattern(*scale, /*block_id=*/128, /*pattern=*/23);
+  ASSERT_TRUE(registry_.unmap_blocks("flash", c2, {1}));
+  expect_block_pattern(
+      source.get_index_cache(), /*block_id=*/1, /*pattern=*/17);
+  expect_block_pattern(*scale, /*block_id=*/1, /*pattern=*/19);
+  ASSERT_TRUE(registry_.unmap_blocks("flash", c1, {1}));
+  EXPECT_EQ(pool_pages() - pool.num_available(), 3u);
+  expect_block_pattern(*scale, /*block_id=*/128, /*pattern=*/23);
+  ASSERT_TRUE(registry_.unmap_blocks("flash", c1, {128}));
+  EXPECT_EQ(pool.num_available(), pool_pages());
+  expect_block_pattern(
+      caches[24].get_swa_cache(), /*block_id=*/1, /*pattern=*/11);
+  expect_block_pattern(
+      caches[8].get_compress_kv_state(), /*block_id=*/1, /*pattern=*/13);
+}
+
+TEST_F(VmmKVRegistryTest, DeepSeekV41C2OnlyUsesSecondHistoryCount) {
+  ModelArgs args;
+  args.model_type("deepseek_v41")
+      .n_layers(1)
+      .head_dim(kLatentSize)
+      .index_head_dim(kIndexSize)
+      .sliding_window(kBlockSize)
+      .compress_ratios({2})
+      .kv_source_layer_ids({0});
+  CacheLayoutOptions options;
+  options.block_size = kBlockSize;
+  auto layout = std::make_shared<const ModelCacheLayout>(args, options);
+  KVCacheCapacity capacity;
+  capacity.swa_count(2).c2_count(5);
+  const KVCacheAllocation allocation{KVCacheShape(capacity, *layout), layout};
+  auto allocator = create_vmm_kv_tensor_allocator(
+      registry_, "c2", CacheNamespace::MAIN, allocation);
+  // C2 moves to table slot one, but the wire shape remains [SWA, 0, C2].
+  const VmmKVPartition c2{CacheNamespace::MAIN, 1};
+  ASSERT_TRUE(registry_.map_blocks("c2", c2, {4}));
+  allocator->begin_layer(0);
+  const auto keys = allocator->allocate(
+      Role::KEY, {5, kBlockSize, 1, kLatentSize}, torch::kBFloat16, device_);
+  fill_block_pattern(keys, /*block_id=*/4, /*pattern=*/37);
+  expect_block_pattern(keys, /*block_id=*/4, /*pattern=*/37);
+  ASSERT_TRUE(registry_.unmap_blocks("c2", c2, {4}));
 }
 
 TEST_F(VmmKVRegistryTest, DeepSeekV4GraphReplaysAcrossHistoryPartitions) {
