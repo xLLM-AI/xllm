@@ -1,7 +1,13 @@
 # Copyright 2026 The xLLM Authors. Licensed under Apache-2.0.
 """Check static and dynamic NPU quantization storage and scale semantics."""
 
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
 import torch
+import torch_npu
 from xllm_kernel.ops.quantization import dynamic_quant, quantize_per_tensor
 
 
@@ -39,3 +45,34 @@ def test_dynamic_quant_replays_new_scales() -> None:
         expected_codes = (source / expected_scale[:, None]).round().to(torch.int8)
         torch.testing.assert_close(scale.cpu(), expected_scale)
         torch.testing.assert_close(quantized.cpu(), expected_codes, rtol=0, atol=0)
+
+
+def test_mxfp_expert_projections_on_meta_tensors(tmp_path: Path) -> None:
+    if not hasattr(torch_npu, "float8_e8m0fnu") or not hasattr(torch_npu, "npu_swiglu_mx_quant"):
+        pytest.skip("TorchNPU lacks the MXFP8 operator interfaces")
+    # A separate process can prepare the A5 contracts without changing the
+    # device suite's frozen registry. Meta tensors also exercise this ABI on A2.
+    script = """
+import torch
+import torch_npu
+from xllm_kernel import initialize
+from xllm_kernel.ops.quantization import MXFP_OPERATIONS, grouped_matmul_mx, quant_matmul_mx, swiglu_mx_quant
+
+initialize(device="npu", operations=tuple(op.contract.operation for op in MXFP_OPERATIONS))
+with torch.device("meta"):
+    x = torch.empty(8, 256, dtype=torch.bfloat16)
+    groups = torch.empty(3, dtype=torch.int64)
+    weight = torch.empty(3, 256, 256, dtype=torch.float8_e4m3fn).transpose(1, 2)
+    scale = torch.empty(3, 256, 4, 2, dtype=torch.uint8).transpose(1, 2)
+    gate_up = grouped_matmul_mx(x, weight, scale, groups)
+    codes, scales = swiglu_mx_quant(gate_up)
+    assert codes.shape == (8, 128) and codes.dtype == torch.float8_e4m3fn
+    assert scales.shape == (8, 2, 2) and scales.dtype == torch.uint8
+    down = torch.empty(3, 256, 128, dtype=codes.dtype).transpose(1, 2)
+    down_scale = torch.empty(3, 256, 2, 2, dtype=scales.dtype).transpose(1, 2)
+    routed = grouped_matmul_mx(codes, down, down_scale, groups, scales)
+    shared = quant_matmul_mx(codes, down[0], down_scale[0], scales)
+    for result in (routed, shared):
+        assert result.shape == x.shape and result.dtype == x.dtype
+"""
+    subprocess.run([sys.executable, "-c", script], cwd=tmp_path, check=True)

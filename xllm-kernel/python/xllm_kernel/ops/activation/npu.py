@@ -9,14 +9,13 @@ def clipped_swiglu_with_bias(value: torch.Tensor, *, alpha: float, limit: float,
     return torch.ops.npu.npu_clipped_swiglu(value, dim=-1, alpha=alpha, limit=limit, bias=bias, interleaved=False)
 
 
-def swiglu_w4a8(value: torch.Tensor, limit: float, *, graph_mode: bool) -> torch.Tensor:
+def swiglu_w4a8(value: torch.Tensor, limit: float) -> torch.Tensor:
     """Apply FP32 clipping before the BF16 intermediate quantization in W4A8 experts."""
-    import torch_npu
-
     gate, up = value.chunk(2, dim=-1)
     gate, up = gate.float(), up.float()
     if 0.0 < limit < 1_000_000.0:
         gate = gate.clamp_max(limit)
         up = up.clamp(min=-limit, max=limit)
-    silu = torch.nn.functional.silu if graph_mode else torch_npu.npu_silu
-    return (silu(gate) * up).to(torch.bfloat16)
+    # The legacy npu_silu path initializes ACL graph compilation through TVM,
+    # which conflicts with TileLang in a model worker.
+    return (torch.nn.functional.silu(gate) * up).to(torch.bfloat16)

@@ -20,17 +20,17 @@ def test_clipped_swiglu_applies_bias_to_the_up_half(dtype: torch.dtype) -> None:
 def test_w4a8_graph_replays_new_values_with_bfloat16_rounding() -> None:
     generator = torch.Generator().manual_seed(372)
     source = torch.zeros(8, 256, device="npu", dtype=torch.float16)
-    swiglu_w4a8(source, 2.0, graph_mode=True)
+    swiglu_w4a8(source, 2.0)
     graph = torch.npu.NPUGraph()
     with torch.npu.graph(graph):
-        replayed = swiglu_w4a8(source, 2.0, graph_mode=True)
+        replayed = swiglu_w4a8(source, 2.0)
 
     for scale in (0.5, 5.0):
         value = (torch.randn(8, 256, generator=generator) * scale).half()
         gate, up = value.float().chunk(2, dim=-1)
         expected = (torch.nn.functional.silu(gate.clamp_max(2.0)) * up.clamp(-2.0, 2.0)).bfloat16()
         source.copy_(value)
-        eager = swiglu_w4a8(source, 2.0, graph_mode=False)
+        eager = swiglu_w4a8(source, 2.0)
         graph.replay()
         torch.npu.synchronize()
         for output in (eager, replayed):

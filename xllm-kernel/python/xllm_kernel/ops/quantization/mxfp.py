@@ -93,6 +93,8 @@ def grouped_matmul_mx(
     groups: torch.Tensor,
     activation_scale: torch.Tensor,
 ) -> torch.Tensor:
+    # E4M3 is encoded by the tensors. TorchNPU reserves x_dtype and weight_dtype
+    # for packed FP4 and HiFloat8, while UE8M0 scales are stored as bytes.
     return torch_npu.npu_grouped_matmul(
         x=[x],
         weight=[weight],
@@ -105,8 +107,6 @@ def grouped_matmul_mx(
         output_dtype=torch.bfloat16,
         per_token_scale_dtype=E8M0,
         scale_dtype=E8M0,
-        x_dtype=torch.float8_e4m3fn,
-        weight_dtype=torch.float8_e4m3fn,
     )[0]
 
 

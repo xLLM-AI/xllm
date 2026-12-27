@@ -65,7 +65,6 @@ from xllm.python.layers.linear import ColumnParallelLinear, RowParallelLinear
 from xllm.python.layers.moe_parallel import dp_gather_tokens
 from xllm.python.model_executor.forward_context import (
     get_forward_context,
-    in_acl_graph,
     record_layer_event,
 )
 from xllm.python.model_loader import StateDictLike, W8A8WeightLoader
@@ -1065,7 +1064,7 @@ class DeepseekV4MoE(nn.Module):
                 group_list=group_list,
                 output_dtype=torch.bfloat16,
             )[0]
-            activated = swiglu_w4a8(gemm1, self.cfg.swiglu_limit, graph_mode=in_acl_graph())
+            activated = swiglu_w4a8(gemm1, self.cfg.swiglu_limit)
             act_i8, act_scale = xllm_kernel.dynamic_quant(activated)
             gemm2: torch.Tensor = grouped_matmul(
                 x=[act_i8],
