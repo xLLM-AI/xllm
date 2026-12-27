@@ -87,9 +87,6 @@ void media_generation_http_impl(GenerationService& service,
   std::unique_ptr<typename CallT::ReqType> request_owner(
       arena == nullptr ? req_pb : nullptr);
 
-  butil::IOBufAsZeroCopyInputStream attachment_stream(attachment);
-  google::protobuf::io::LimitingInputStream json_stream(
-      &attachment_stream, static_cast<int64_t>(json_content_length));
   std::string error;
   bool parsed = false;
   if constexpr (std::is_same_v<typename CallT::ReqType,
@@ -103,6 +100,9 @@ void media_generation_http_impl(GenerationService& service,
     parsed = status.ok();
     error = status.ToString();
   } else {
+    butil::IOBufAsZeroCopyInputStream attachment_stream(attachment);
+    google::protobuf::io::LimitingInputStream json_stream(
+        &attachment_stream, static_cast<int64_t>(json_content_length));
     json2pb::Json2PbOptions options;
     parsed = json2pb::JsonToProtoMessage(&json_stream, req_pb, options, &error);
   }
