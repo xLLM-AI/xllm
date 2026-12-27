@@ -202,10 +202,13 @@ Python 组图开启 Cache-DiT 时保持 `--enable_graph=false --enable_rolling_l
 
 ## 离线 W8A8 权重
 
-使用 CPU PyTorch 和 safetensors 在仓库根目录导出权重：
+使用 CPU PyTorch 和 safetensors 导出权重。xLLM wheel 已包含 `xllm_omni`。
+如果直接使用源码，先在仓库根目录运行
+`(cd xllm-omni && python setup.py build_py --build-lib ../build/omni-python)`，
+再将 `$PWD/build/omni-python` 加入 `PYTHONPATH`。
 
 ```bash
-python -m xllm.python.dit.quantize_minimax_h3 \
+python -m xllm_omni.python.dit.quantize_minimax_h3 \
   --input-dir /path/to/MiniMax-H3 \
   --output-dir /path/to/MiniMax-H3-W8A8 \
   --component transformer

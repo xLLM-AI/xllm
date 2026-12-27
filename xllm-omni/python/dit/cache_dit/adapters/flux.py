@@ -15,7 +15,7 @@
 import torch
 from torch import nn
 
-from xllm.python.dit.models.transformers.flux import FluxTransformer, _StepCondition, joint_block, single_block
+from xllm_omni.python.dit.models.transformers.flux import FluxTransformer, _StepCondition, joint_block, single_block
 
 
 class _FluxCacheBlock(nn.Module):

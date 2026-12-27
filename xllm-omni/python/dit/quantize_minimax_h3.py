@@ -26,7 +26,7 @@ from safetensors import safe_open
 from safetensors.torch import save_file
 
 from scripts.logger import logger
-from xllm.python.dit.models.transformers.minimax_h3_weights import minimax_h3_w8a8_weight_names
+from xllm_omni.python.dit.models.transformers.minimax_h3_weights import minimax_h3_w8a8_weight_names
 
 _COMPONENTS = ("transformer", "transformer_ref")
 _INDEX = "diffusion_pytorch_model.safetensors.index.json"

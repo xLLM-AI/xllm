@@ -22,8 +22,8 @@ import pytest
 import torch
 from torch import nn
 
-from xllm.python.dit.cache_dit.parallel import bind_parallel_similarity
-from xllm.python.dit.cache_dit.runtime import CacheDiTRuntime, load_cache_dit
+from xllm_omni.python.dit.cache_dit.parallel import bind_parallel_similarity
+from xllm_omni.python.dit.cache_dit.runtime import CacheDiTRuntime, load_cache_dit
 
 
 def _require_cache_dit() -> ModuleType:
@@ -218,8 +218,8 @@ class RejectCacheDiT(importlib.abc.MetaPathFinder):
         if fullname == 'cache_dit' or fullname.startswith('cache_dit.'):
             raise ImportError('Cache-DiT is intentionally unavailable')
 sys.meta_path.insert(0,RejectCacheDiT())
-from xllm.python.dit.pipelines.minimax_h3 import MiniMaxH3Pipeline
-from xllm.python.dit.pipelines.wan_i2v import WanI2VPipeline
+from xllm_omni.python.dit.pipelines.minimax_h3 import MiniMaxH3Pipeline
+from xllm_omni.python.dit.pipelines.wan_i2v import WanI2VPipeline
 assert 'cache_dit' not in sys.modules
 """
     subprocess.run([sys.executable, "-c", code], check=True)

@@ -31,9 +31,9 @@ from PIL import Image
 from transformers import CLIPTextConfig, CLIPTextModel, CLIPTokenizer, T5Config, T5EncoderModel, T5TokenizerFast
 
 from scripts.logger import logger
-from xllm.python.dit import ComponentLoad
-from xllm.python.dit.models.transformers.flux import load_transformer
-from xllm.python.dit.parallel import StateDictShard, load_component_weights
+from xllm_omni.python.dit import ComponentLoad
+from xllm_omni.python.dit.models.transformers.flux import load_transformer
+from xllm_omni.python.dit.parallel import StateDictShard, load_component_weights
 
 
 def _image(pixels: torch.Tensor) -> Image.Image:
@@ -103,8 +103,8 @@ class FluxT2IPipeline:
             yield None
             return
 
-        from xllm.python.dit.cache_dit.adapters.flux import FluxCacheStack
-        from xllm.python.dit.cache_dit.runtime import CacheDiTRuntime
+        from xllm_omni.python.dit.cache_dit.adapters.flux import FluxCacheStack
+        from xllm_omni.python.dit.cache_dit.runtime import CacheDiTRuntime
 
         if self._cache_runtime is None:
             if self._cache_reduce_mean is None:

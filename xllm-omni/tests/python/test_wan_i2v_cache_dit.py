@@ -23,14 +23,14 @@ import torch
 from diffusers import AutoencoderKLWan, UniPCMultistepScheduler, WanImageToVideoPipeline, WanTransformer3DModel
 from transformers import CLIPImageProcessor, CLIPVisionConfig, CLIPVisionModelWithProjection
 
-from xllm.python.dit.models.transformers.wan_i2v import (
+from xllm_omni.python.dit.models.transformers.wan_i2v import (
     WanI2VBlock,
     WanI2VTransformer,
     WanRainFusionConfig,
     _WanAttentionProcessor,
 )
-from xllm.python.dit.parallel import SequenceParallel
-from xllm.python.dit.pipelines.wan_i2v import WanI2VPipeline, _DenoisingStage, _to_rgb8
+from xllm_omni.python.dit.parallel import SequenceParallel
+from xllm_omni.python.dit.pipelines.wan_i2v import WanI2VPipeline, _DenoisingStage, _to_rgb8
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
@@ -269,7 +269,7 @@ def _sdpa(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, *, bsnd: 
 @pytest.mark.parametrize("guidance", [1.0, 3.5])
 @pytest.mark.parametrize("setting", [None, "1"])
 def test_wan21_condition_kv_lifetime(monkeypatch: pytest.MonkeyPatch, guidance: float, setting: str | None) -> None:
-    monkeypatch.setattr("xllm.python.dit.models.transformers.wan_i2v._attention", _sdpa)
+    monkeypatch.setattr("xllm_omni.python.dit.models.transformers.wan_i2v._attention", _sdpa)
     monkeypatch.setenv("XLLM_WAN21_REUSE_CONDITION_KV", "0")
     baseline, model = _make_pipeline(torch.device("cpu"))
     for block in model.blocks:
@@ -422,7 +422,7 @@ def test_wan21_condition_kv_lifetime(monkeypatch: pytest.MonkeyPatch, guidance: 
 
 @pytest.mark.parametrize("cache", [False, True])
 def test_wan22_matches_diffusers_across_expert_switch(cache: bool, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("xllm.python.dit.models.transformers.wan_i2v._attention", _sdpa)
+    monkeypatch.setattr("xllm_omni.python.dit.models.transformers.wan_i2v._attention", _sdpa)
     monkeypatch.setenv("XLLM_WAN21_REUSE_CONDITION_KV", "1")
     if cache and find_spec("cache_dit") is None:
         pytest.skip("requires Cache-DiT")

@@ -16,8 +16,8 @@ import pytest
 import torch
 from torch.nn import functional as F
 
-from xllm.python.dit.models.transformers.wan_i2v import WanI2VTransformer
-from xllm.python.dit.parallel import SequenceParallel
+from xllm_omni.python.dit.models.transformers.wan_i2v import WanI2VTransformer
+from xllm_omni.python.dit.parallel import SequenceParallel
 
 
 @pytest.mark.parametrize("use_clip", [True, False], ids=["wan21", "wan22"])

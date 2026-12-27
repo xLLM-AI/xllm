@@ -16,6 +16,7 @@
 
 import os
 import shlex
+import shutil
 import subprocess
 import sys
 import sysconfig
@@ -24,6 +25,7 @@ from pathlib import Path
 
 from setuptools import Extension, find_packages, setup
 from setuptools.command.build_ext import build_ext
+from setuptools.command.build_py import build_py
 
 ROOT = Path(__file__).resolve().parent
 
@@ -33,6 +35,19 @@ def _package_path(name: str) -> Path:
     if spec is None or spec.origin is None:
         raise RuntimeError(f"Install {name} before building xllm-omni")
     return Path(spec.origin).parent
+
+
+class BuildOmniPython(build_py):
+    def run(self) -> None:
+        # setuptools reuses build_lib across revisions and devices. Remove both
+        # the old in-package layout and any previous native Omni build.
+        staging = Path(self.build_lib)
+        for name in ("xllm/python/dit", "xllm/include/xllm-omni", "xllm_omni"):
+            directory = staging / name
+            if directory.is_dir():
+                shutil.rmtree(directory)
+        (staging / "xllm/libxllm_omni.so").unlink(missing_ok=True)
+        super().run()
 
 
 class BuildOmni(build_ext):
@@ -86,14 +101,15 @@ class BuildOmni(build_ext):
 
 if __name__ == "__main__":
     version = os.getenv("XLLM_VERSION") or (ROOT.parent / "version.txt").read_text(encoding="utf-8").strip()
+    modules = find_packages(include=["entrypoints", "python", "python.*"])
     setup(
         name="xllm-omni",
         description="xLLM Omni diffusion server for Ascend NPUs",
         python_requires=">=3.10",
         version=version.removeprefix("v") + os.getenv("XLLM_VERSION_SUFFIX", ""),
-        packages=[f"xllm.python.{name}" for name in find_packages(where="python")] + ["xllm.python.dit.entrypoints"],
-        package_dir={"xllm.python": "python", "xllm.python.dit.entrypoints": "entrypoints"},
-        ext_modules=[Extension("xllm.libxllm_omni", sources=[])],
-        cmdclass={"build_ext": BuildOmni},
+        packages=["xllm_omni", *(f"xllm_omni.{name}" for name in modules)],
+        package_dir={"xllm_omni": "."},
+        ext_modules=[Extension("xllm_omni.libxllm_omni", sources=[])],
+        cmdclass={"build_py": BuildOmniPython, "build_ext": BuildOmni},
         zip_safe=False,
     )

@@ -99,7 +99,7 @@ PyDiTModel::PyDiTModel(const DiTModelContext& context)
   const torch::DeviceGuard device_guard(device());
   py::gil_scoped_acquire gil;
   py::object pipeline_class =
-      py::module_::import("xllm.python.dit.registry")
+      py::module_::import("xllm_omni.python.dit.registry")
           .attr("get_pipeline_class")(context.model_type);
   const DiTConfig& config = DiTConfig::get_instance();
   const bool minimax_h3 = policy.minimax_h3;
@@ -269,7 +269,7 @@ PyDiTModel::PyDiTModel(const DiTModelContext& context)
   }
 #endif
   if (config.enable_cache_dit() && policy.image_cache_blocks) {
-    py::module_::import("xllm.python.dit.cache_dit.runtime")
+    py::module_::import("xllm_omni.python.dit.cache_dit.runtime")
         .attr("load_cache_dit")();
   }
   if (policy.cache_dit) {

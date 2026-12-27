@@ -763,7 +763,7 @@ DiTRequestPolicy resolve_dit_request_policy(const xllm::Options& options) {
     const std::string& task = config.dit_h3_task_type();
     request.encoder_tp = minimax_h3_encoder_tp(options);
     request.video_request_policy = VideoRequestPolicy{
-        .module = "xllm.python.dit.video_request",
+        .module = "xllm_omni.python.dit.video_request",
         .task = task,
         .fps = 24,
         .validate = minimax_h3_generation_reject_reason,

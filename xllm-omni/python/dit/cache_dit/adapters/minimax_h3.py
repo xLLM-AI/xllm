@@ -17,8 +17,8 @@ from typing import TYPE_CHECKING
 import torch
 from torch import nn
 
-from xllm.python.dit.models.transformers.minimax_h3 import _forward_block, _LaserAttention, batch_block_adaln
-from xllm.python.dit.parallel import SequenceParallel, TensorParallel
+from xllm_omni.python.dit.models.transformers.minimax_h3 import _forward_block, _LaserAttention, batch_block_adaln
+from xllm_omni.python.dit.parallel import SequenceParallel, TensorParallel
 
 if TYPE_CHECKING:
     from xllm_kernel.ops.attention.rainfusion.backend import MinimaxH3RainfusionRequest

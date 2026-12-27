@@ -19,7 +19,7 @@ import pytest
 import torch
 from torch import nn
 
-from xllm.python.dit.parallel import SequenceParallel
+from xllm_omni.python.dit.parallel import SequenceParallel
 
 
 def _identity(tensor: torch.Tensor) -> torch.Tensor:
@@ -32,7 +32,7 @@ def _exchange(tensor: torch.Tensor, scatter_heads: bool) -> torch.Tensor:
 
 def test_shared_conditioning_retains_only_live_candidates() -> None:
     pytest.importorskip("diffusers", minversion="0.43.0")
-    from xllm.python.dit.pipelines.minimax_h3 import MiniMaxH3Pipeline
+    from xllm_omni.python.dit.pipelines.minimax_h3 import MiniMaxH3Pipeline
 
     pipeline = MiniMaxH3Pipeline(
         device="cpu",
@@ -78,8 +78,8 @@ def test_real_h3_blocks_preserve_uncached_output_and_input(dual_timestep: bool) 
         pytest.skip("requires Cache-DiT")
     from diffusers.models.transformers.transformer_minimax_h3 import MiniMaxH3TransformerBlock
 
-    from xllm.python.dit.cache_dit.adapters.minimax_h3 import MiniMaxH3CacheStack
-    from xllm.python.dit.cache_dit.runtime import CacheDiTRuntime
+    from xllm_omni.python.dit.cache_dit.adapters.minimax_h3 import MiniMaxH3CacheStack
+    from xllm_omni.python.dit.cache_dit.runtime import CacheDiTRuntime
 
     torch.manual_seed(31)
     device = torch.device("npu:0")

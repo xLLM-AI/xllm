@@ -13,4 +13,4 @@
 # limitations under the License.
 
 file(GLOB omni_python_tests CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/test_*.py")
-xllm_add_python_tests(${omni_python_tests})
+xllm_add_python_tests(${omni_python_tests} PACKAGE_TARGET omni_python)

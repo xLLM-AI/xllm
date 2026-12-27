@@ -21,8 +21,8 @@ import torch
 from torch import nn
 
 from scripts.logger import logger
-from xllm.python.dit.cache_dit.parallel import bind_parallel_similarity
 from xllm.python.platform import current_platform
+from xllm_omni.python.dit.cache_dit.parallel import bind_parallel_similarity
 
 
 def load_cache_dit() -> ModuleType:

@@ -69,8 +69,6 @@ class BuildCommandsTest(unittest.TestCase):
         ):
             with self.subTest(device=device, export=export), ExitStack() as stack:
                 command = self._command(self.setup.ExtBuild, device)
-                if device == "cuda":
-                    (self.extdir / "libxllm_omni.so").touch()
                 stack.enter_context(mock.patch.object(self.setup, "BUILD_EXPORT", export))
                 for stage in (
                     "_stage_native_sdk",
@@ -101,8 +99,6 @@ class BuildCommandsTest(unittest.TestCase):
                     expected.append("export_module")
                 self.assertEqual(targets, expected)
                 self.assertEqual(build.kwargs["env"], self.env)
-                if device == "cuda":
-                    self.assertFalse((self.extdir / "libxllm_omni.so").exists())
                 self.assertEqual(
                     omni.args[0],
                     [sys.executable, "setup.py", action, "--build-lib", str(self.extdir.parent)],

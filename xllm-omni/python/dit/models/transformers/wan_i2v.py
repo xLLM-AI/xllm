@@ -26,7 +26,7 @@ from torch.nn import functional as F
 
 from scripts.logger import logger
 from xllm.python import _load_kernel_package
-from xllm.python.dit.parallel import (
+from xllm_omni.python.dit.parallel import (
     AsyncExchange,
     ParallelLinear,
     ParallelRMSNorm,

@@ -24,8 +24,8 @@ import torch.distributed as dist
 
 from xllm import xllm_export  # noqa: F401
 from xllm.python import initialize_runtime
-from xllm.python.dit import configure_mindiesd_ops
 from xllm.python.platform import current_platform
+from xllm_omni.python.dit import configure_mindiesd_ops
 
 if current_platform.is_npu() and torch.npu.is_available():
     # Wan tests need the MindIE-SD tiling functions registered before CANN starts.

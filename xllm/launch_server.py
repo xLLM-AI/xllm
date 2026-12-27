@@ -26,8 +26,8 @@ from scripts.logger import logger
 from xllm.entrypoints import launch_server as language
 from xllm.entrypoints.launch_server import ServerProcess, server_option
 
-if find_spec("xllm.python.dit") is not None:
-    from xllm.python.dit.entrypoints import launch_server as omni
+if find_spec("xllm_omni") is not None:
+    from xllm_omni.entrypoints import launch_server as omni
 else:
     omni = None
 

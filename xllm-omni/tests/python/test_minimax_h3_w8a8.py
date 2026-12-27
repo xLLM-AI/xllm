@@ -24,9 +24,9 @@ from safetensors.torch import save_file
 from torch import nn
 from torch.nn import functional as F
 
-from xllm.python.dit.parallel import ParallelLinear, TensorParallel, W8A8ParallelLinear, load_component_weights
-from xllm.python.dit.pipelines.minimax_h3 import MiniMaxH3Pipeline
-from xllm.python.dit.quantize_minimax_h3 import export_minimax_h3
+from xllm_omni.python.dit.parallel import ParallelLinear, TensorParallel, W8A8ParallelLinear, load_component_weights
+from xllm_omni.python.dit.pipelines.minimax_h3 import MiniMaxH3Pipeline
+from xllm_omni.python.dit.quantize_minimax_h3 import export_minimax_h3
 
 
 class _TensorShard:

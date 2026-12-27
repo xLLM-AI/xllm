@@ -15,7 +15,7 @@
 import torch
 from torch import nn
 
-from xllm.python.dit.models.transformers.wan_i2v import WanI2VBlock, WanSparseAttention
+from xllm_omni.python.dit.models.transformers.wan_i2v import WanI2VBlock, WanSparseAttention
 
 
 class WanI2VCacheBlock(nn.Module):

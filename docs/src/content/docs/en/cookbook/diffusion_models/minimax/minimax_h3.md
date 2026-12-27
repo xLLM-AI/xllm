@@ -228,10 +228,13 @@ Use `video` or `audio` for the corresponding `modality`. Check
 
 ## Offline W8A8 weights
 
-Export from the repository root using CPU PyTorch and safetensors:
+Use CPU PyTorch and safetensors to export the weights. The xLLM wheel
+includes `xllm_omni`. To use a source checkout instead, first run
+`(cd xllm-omni && python setup.py build_py --build-lib ../build/omni-python)`
+at the repository root and add `$PWD/build/omni-python` to `PYTHONPATH`.
 
 ```bash
-python -m xllm.python.dit.quantize_minimax_h3 \
+python -m xllm_omni.python.dit.quantize_minimax_h3 \
   --input-dir /path/to/MiniMax-H3 \
   --output-dir /path/to/MiniMax-H3-W8A8 \
   --component transformer

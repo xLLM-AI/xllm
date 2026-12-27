@@ -26,8 +26,8 @@ import torch.distributed as dist
 from diffusers import AutoencoderKLWan
 from safetensors import safe_open
 
-from xllm.python.dit.models.vaes.wan_vae import WanVAEParallel, load_vae
-from xllm.python.dit.pipelines.wan_i2v import WanI2VPipeline
+from xllm_omni.python.dit.models.vaes.wan_vae import WanVAEParallel, load_vae
+from xllm_omni.python.dit.pipelines.wan_i2v import WanI2VPipeline
 
 
 def _make_pipeline(decode_dtype: str | None = None) -> WanI2VPipeline:

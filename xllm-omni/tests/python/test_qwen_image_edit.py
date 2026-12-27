@@ -27,7 +27,7 @@ from diffusers import (
 from PIL import Image
 from safetensors import safe_open
 
-from xllm.python.dit.registry import get_pipeline_class
+from xllm_omni.python.dit.registry import get_pipeline_class
 
 
 def _unexpected_collective(*args: object) -> torch.Tensor:

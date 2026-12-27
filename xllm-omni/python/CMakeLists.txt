@@ -18,4 +18,5 @@ function(install_omni_python_modules)
   install(FILES ${ARGN} DESTINATION "python/${package}" COMPONENT omni_python)
 endfunction()
 
+install(FILES __init__.py DESTINATION python COMPONENT omni_python)
 add_subdirectory(dit)

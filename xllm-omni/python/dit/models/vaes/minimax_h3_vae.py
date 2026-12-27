@@ -21,7 +21,7 @@ from diffusers import AutoencoderKLMiniMaxH3, AutoencoderKLMiniMaxH3Audio
 from diffusers.models.autoencoders.autoencoder_kl_minimax_h3 import MiniMaxH3VideoRotaryPosEmbed
 from torch import nn
 
-from xllm.python.dit.parallel import StateDictShard, TensorParallel, load_component_weights
+from xllm_omni.python.dit.parallel import StateDictShard, TensorParallel, load_component_weights
 
 _VIDEO_TILE_BATCH_SIZE = 2
 _FP16_VIDEO_TILE_BATCH_SIZE = 4

@@ -13,8 +13,8 @@ import torch
 from diffusers.models.transformers.transformer_wan import WanAttention, WanAttnProcessor
 from torch.nn import functional as F
 
-from xllm.python.dit.models.transformers.wan_i2v import _attention, _WanAttentionProcessor
-from xllm.python.dit.parallel import ParallelRMSNorm, SequenceParallel, TensorParallel, W8A8ParallelLinear
+from xllm_omni.python.dit.models.transformers.wan_i2v import _attention, _WanAttentionProcessor
+from xllm_omni.python.dit.parallel import ParallelRMSNorm, SequenceParallel, TensorParallel, W8A8ParallelLinear
 
 pytestmark = pytest.mark.skipif(os.environ.get("XLLM_TEST_NPU") != "1", reason="requires an idle NPU")
 
@@ -83,7 +83,7 @@ def _check_wan_rainfusion(_: int) -> None:
     from xllm_kernel.ops.attention.rainfusion import WAN_RAINFUSION_OPERATION
     from xllm_kernel.runtime import prepare_operation
 
-    from xllm.python.dit import configure_mindiesd_ops
+    from xllm_omni.python.dit import configure_mindiesd_ops
 
     configure_mindiesd_ops()
     kernel = prepare_operation(

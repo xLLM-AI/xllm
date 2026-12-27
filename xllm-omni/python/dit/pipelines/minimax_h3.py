@@ -25,9 +25,9 @@ from diffusers import MiniMaxH3Scheduler
 
 from scripts.logger import logger
 from xllm.python.device_stream import get_device_stream
-from xllm.python.dit import ComponentLoad
-from xllm.python.dit.models.transformers.minimax_h3 import AUDIO_CHANNELS as _AUDIO_CHANNELS
-from xllm.python.dit.models.transformers.minimax_h3 import (
+from xllm_omni.python.dit import ComponentLoad
+from xllm_omni.python.dit.models.transformers.minimax_h3 import AUDIO_CHANNELS as _AUDIO_CHANNELS
+from xllm_omni.python.dit.models.transformers.minimax_h3 import (
     ROPE_FRAME_SCALE,
     MiniMaxH3Denoiser,
     PackedConditioning,
@@ -37,14 +37,20 @@ from xllm.python.dit.models.transformers.minimax_h3 import (
     fill_audio_rope_positions,
     video_rope_time_positions,
 )
-from xllm.python.dit.models.vaes.minimax_h3_vae import (
+from xllm_omni.python.dit.models.vaes.minimax_h3_vae import (
     TileParallel,
     load_audio_decoder,
     load_audio_geometry,
     load_video_decoder,
 )
-from xllm.python.dit.parallel import AsyncExchange, SequenceParallel, StateDictShard, TensorParallel, w8a8_tensor_names
-from xllm.python.dit.stages.minimax_h3_media import encode_reference_media, prepare_keyframe_image
+from xllm_omni.python.dit.parallel import (
+    AsyncExchange,
+    SequenceParallel,
+    StateDictShard,
+    TensorParallel,
+    w8a8_tensor_names,
+)
+from xllm_omni.python.dit.stages.minimax_h3_media import encode_reference_media, prepare_keyframe_image
 
 if TYPE_CHECKING:
     from xllm_kernel.ops.attention.rainfusion.backend import MinimaxH3RainfusionRequest
@@ -424,7 +430,7 @@ class MiniMaxH3Pipeline:
 
     def load_component(self, name: str, path: str, shards: Sequence[StateDictShard]) -> None:
         if name == "text_encoder" and self._encoder_tp:
-            from xllm.python.dit.minimax_h3_conditioning import load_parallel_encoder
+            from xllm_omni.python.dit.minimax_h3_conditioning import load_parallel_encoder
 
             rank, size, reduce = self._encoder_tp
             group = TensorParallel(rank, size, reduce, self._tp.gather)
@@ -735,8 +741,8 @@ class MiniMaxH3Pipeline:
                 if self._cache_runtime is not None:
                     self._cache_runtime.disable()
             else:
-                from xllm.python.dit.cache_dit.adapters.minimax_h3 import MiniMaxH3CacheStack
-                from xllm.python.dit.cache_dit.runtime import CacheDiTRuntime
+                from xllm_omni.python.dit.cache_dit.adapters.minimax_h3 import MiniMaxH3CacheStack
+                from xllm_omni.python.dit.cache_dit.runtime import CacheDiTRuntime
 
                 if self._cache_runtime is None:
                     if self._cache_reduce_mean is None:

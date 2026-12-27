@@ -24,8 +24,9 @@ limitations under the License.
 ## 编译与启动
 
 NPU wheel 按 `xllm-kernel → xllm → xllm-omni` 的顺序构建。
-[`setup.py`](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/setup.py) 把 `libxllm_omni.so` 放在服务可执行文件旁边，将 `python/dit` 安装为 `xllm.python.dit`。
-服务端、Python 扩展、独立启动的 worker 和 Omni 都链接 `libxllm_core.so`，共享注册表、命令行参数和通用 worker 协议。
+[`setup.py`](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/setup.py) 将 `xllm_omni`、`xllm` 和 `xllm_kernel` 作为同一个 wheel 中的三个顶层包安装。
+`xllm_omni` 包含启动模块、`python/dit`、`libxllm_omni.so` 和 `include/xllm-omni/proto/`。Python 代码从 `xllm_omni.python.dit` 导入扩散流水线。
+服务端、Python 扩展、独立启动的 worker 和 Omni 都链接 `xllm/libxllm_core.so`，共享注册表、命令行参数和通用 worker 协议。
 Omni 将全部扩散模型协议编译进 `libxllm_omni.so`，包括图像和视频接口、DiT 执行消息和 Cache-DiT 参数。
 
 顶层 CMake 在各平台上都会加载 `xllm-omni` 目录。Omni 只在 NPU 构建中注册原生目标和测试。

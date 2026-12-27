@@ -67,26 +67,22 @@ def _package_dir() -> str:
     return os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 
 
-def _package_binary_path(name: str) -> str:
-    return os.path.join(_package_dir(), name)
-
-
-def installed_file(name: str) -> str:
-    # A checkout can shadow the installed package. Select the installation
-    # using its main executable so both servers share the same native SDK.
-    if os.path.isfile(_package_binary_path("xllm")):
-        return _package_binary_path(name)
+def installed_binary() -> str:
+    """Find the installed host runtime even when a checkout shadows xllm."""
+    binary = os.path.join(_package_dir(), "xllm")
+    if os.path.isfile(binary):
+        return binary
     for entry in sys.path:
-        package_dir = os.path.realpath(os.path.join(entry or os.getcwd(), "xllm"))
-        if os.path.isfile(os.path.join(package_dir, "xllm")):
-            path = os.path.join(package_dir, name)
+        package_dir = os.path.realpath(os.path.join(entry, "xllm"))
+        candidate = os.path.join(package_dir, "xllm")
+        if os.path.isfile(candidate):
             logger.info("Using the installed xLLM runtime at %s.", package_dir)
-            return path
-    return _package_binary_path(name)
+            return candidate
+    return binary
 
 
 def _resolve_binary_path(binary_path: str | None) -> str:
-    path = os.path.realpath(os.path.expanduser(binary_path)) if binary_path else installed_file("xllm")
+    path = os.path.realpath(os.path.expanduser(binary_path)) if binary_path else installed_binary()
     if not os.path.isfile(path):
         raise FileNotFoundError(
             f"xllm server binary was not found: {path}. Build and install the wheel before using `xllm serve`."

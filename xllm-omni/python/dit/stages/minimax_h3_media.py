@@ -25,9 +25,9 @@ from diffusers.modular_pipelines.minimax_h3.modular_pipeline import resolve_canv
 from PIL import Image
 from torch.nn import functional as F
 
-from xllm.python.dit.models.transformers.minimax_h3 import AUDIO_CHANNELS, ReferenceBlock
-from xllm.python.dit.models.vaes.minimax_h3_vae import AudioGeometry, MiniMaxH3AudioCodec, MiniMaxH3VideoDecoder
-from xllm.python.dit.parallel import TensorParallel
+from xllm_omni.python.dit.models.transformers.minimax_h3 import AUDIO_CHANNELS, ReferenceBlock
+from xllm_omni.python.dit.models.vaes.minimax_h3_vae import AudioGeometry, MiniMaxH3AudioCodec, MiniMaxH3VideoDecoder
+from xllm_omni.python.dit.parallel import TensorParallel
 
 
 def _unbatch(tensor: torch.Tensor, ndim: int, description: str) -> torch.Tensor:

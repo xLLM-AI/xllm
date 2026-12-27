@@ -21,7 +21,7 @@ from diffusers.models.attention_processor import Attention
 from diffusers.models.transformers.transformer_qwenimage import QwenEmbedRope
 from torch.nn import functional as F
 
-from xllm.python.dit.parallel import (
+from xllm_omni.python.dit.parallel import (
     ParallelLinear,
     SequenceParallel,
     StateDictShard,

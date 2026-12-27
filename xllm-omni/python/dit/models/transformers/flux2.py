@@ -21,7 +21,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from xllm.python import _load_kernel_package
-from xllm.python.dit.parallel import ParallelLinear, StateDictShard, TensorParallel, load_component_weights
+from xllm_omni.python.dit.parallel import ParallelLinear, StateDictShard, TensorParallel, load_component_weights
 
 
 class _PackedLinear(ParallelLinear):

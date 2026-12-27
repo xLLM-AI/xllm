@@ -14,6 +14,17 @@
 
 include(cc_test)
 
+# Older builds left libxllm_omni.so next to the test executables.
+list(PREPEND CMAKE_BUILD_RPATH "$<TARGET_FILE_DIR:xllm_omni>")
+
+# CMake-only tests run without a wheel. Stage the same Python package next
+# to the native library so that imports cannot pick up another installation.
+add_custom_target(omni_python
+  COMMAND "${CMAKE_COMMAND}" --install "${CMAKE_CURRENT_BINARY_DIR}/.."
+          --component omni_python --prefix "$<TARGET_FILE_DIR:xllm_omni>"
+  VERBATIM)
+add_dependencies(xllm_omni omni_python)
+
 # Exercise the same public launcher with and without a diffusion checkpoint.
 add_dependencies(all_tests xllm_omni)
 set(omni_test_model "${CMAKE_CURRENT_BINARY_DIR}/wan")

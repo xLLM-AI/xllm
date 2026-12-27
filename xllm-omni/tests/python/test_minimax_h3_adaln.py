@@ -24,13 +24,13 @@ import torch.distributed as dist
 from diffusers import MiniMaxH3Transformer3DModel
 
 from scripts.logger import logger
-from xllm.python.dit.models.transformers import minimax_h3
-from xllm.python.dit.models.transformers.minimax_h3 import (
+from xllm_omni.python.dit.models.transformers import minimax_h3
+from xllm_omni.python.dit.models.transformers.minimax_h3 import (
     MiniMaxH3Denoiser,
     PackedLayout,
     _forward_block,
 )
-from xllm.python.dit.parallel import SequenceParallel, TensorParallel
+from xllm_omni.python.dit.parallel import SequenceParallel, TensorParallel
 
 
 class _TensorShard:
@@ -212,8 +212,8 @@ def test_batched_adaln_preserves_modulation_blocks_and_predictions(
             for value, target in zip(predictions, synchronous_predictions, strict=True):
                 torch.testing.assert_close(value, target, rtol=0, atol=0)
 
-        from xllm.python.dit.cache_dit.adapters.minimax_h3 import MiniMaxH3CacheStack
-        from xllm.python.dit.cache_dit.runtime import CacheDiTRuntime
+        from xllm_omni.python.dit.cache_dit.adapters.minimax_h3 import MiniMaxH3CacheStack
+        from xllm_omni.python.dit.cache_dit.runtime import CacheDiTRuntime
 
         def reduce_mean(tensor: torch.Tensor) -> torch.Tensor:
             dist.all_reduce(tensor)

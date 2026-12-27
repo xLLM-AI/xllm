@@ -37,6 +37,15 @@ _CC = shutil.which("cc")
 _COMPILER_PATH = os.environ.get("PATH", os.defpath)
 
 
+def _stage_omni(root: Path) -> None:
+    subprocess.run(
+        [sys.executable, "setup.py", "build_py", "--build-lib", str(root)],
+        cwd=Path(__file__).resolve().parents[2] / "xllm-omni",
+        check=True,
+        stdout=subprocess.DEVNULL,
+    )
+
+
 class LaunchServerArgumentsTest(unittest.TestCase):
     def setUp(self) -> None:
         temporary = tempfile.TemporaryDirectory(prefix="xllm serve arguments ")
@@ -53,6 +62,7 @@ class LaunchServerArgumentsTest(unittest.TestCase):
         return subprocess.run(
             [sys.executable, "-m", module, *args],
             cwd=Path(xllm.__file__).parent.parent,
+            env={**os.environ, "PYTHONPATH": str(self.root)},
             capture_output=True,
             text=True,
             timeout=20,
@@ -75,6 +85,7 @@ class LaunchServerArgumentsTest(unittest.TestCase):
         self.assertEqual(signal.getsignal(signal.SIGINT), previous)
 
     def test_video_timeout_is_launcher_only(self) -> None:
+        _stage_omni(self.root)
         (self.root / "model_index.json").write_text('{"_class_name": "MiniMaxH3ModularPipeline"}', encoding="utf-8")
         result = self._run_serve(str(self.root), "--video-drain-timeout=75", "--dit_video_encoder_device=cpu")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -170,7 +181,8 @@ class ServerSelectionTest(unittest.TestCase):
         package.mkdir()
         host = package / "xllm"
         host.touch(mode=0o755)
-        self.library = package / "libxllm_omni.so"
+        _stage_omni(self.root)
+        self.library = self.root / "xllm_omni" / "libxllm_omni.so"
         self.library.touch()
 
     def _run(self, *args: str) -> subprocess.CompletedProcess[str]:
@@ -184,23 +196,43 @@ class ServerSelectionTest(unittest.TestCase):
             check=False,
         )
 
+    def test_python_only_rebuild_drops_old_omni_files_and_preserves_host(self) -> None:
+        stale = [
+            self.root / name
+            for name in (
+                "xllm/python/dit/registry.py",
+                "xllm/include/xllm-omni/proto/dit.pb.h",
+                "xllm/libxllm_omni.so",
+                "xllm_omni/include/xllm-omni/proto/dit.pb.h",
+            )
+        ]
+        for path in stale:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+        _stage_omni(self.root)
+        for path in [*stale, self.library]:
+            self.assertFalse(path.exists(), path)
+        self.assertTrue((self.root / "xllm/xllm").is_file())
+        self.assertTrue((self.root / "xllm_omni/python/dit/registry.py").is_file())
+        self.assertTrue((self.root / "xllm_omni/entrypoints/launch_server.py").is_file())
+
     def test_only_registered_diffusion_models_launch_omni(self) -> None:
         (self.model / "config.json").write_text('{"model_type": "qwen3"}', encoding="utf-8")
         self.index.write_text('{"_class_name": "UnrelatedIndex"}', encoding="utf-8")
         result = self._run("serve", str(self.model), "--no-log-files")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(str(self.root / "xllm" / "xllm"), result.stderr)
-        self.assertNotIn("dit.entrypoints", result.stderr)
+        self.assertNotIn("xllm_omni.entrypoints", result.stderr)
 
         self.index.write_text('{"_class_name": "FluxPipeline"}', encoding="utf-8")
         result = self._run("serve", "--model", str(self.model), "--no-log-files")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("-m xllm.python.dit.entrypoints.launch_server", result.stderr)
+        self.assertIn("-m xllm_omni.entrypoints.launch_server", result.stderr)
 
         self.index.rename(self.model / "modular_model_index.json")
         result = self._run("serve", f"--model={self.model}")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("-m xllm.python.dit.entrypoints.launch_server", result.stderr)
+        self.assertIn("-m xllm_omni.entrypoints.launch_server", result.stderr)
 
     def test_model_id_and_backend_precedence_match_the_native_flags(self) -> None:
         self.index.write_text('{"_class_name": "CustomPipeline"}', encoding="utf-8")
@@ -209,20 +241,21 @@ class ServerSelectionTest(unittest.TestCase):
         args = ("serve", str(self.model), "--config_json_file", str(config), "--no-log-files")
         result = self._run(*args)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("-m xllm.python.dit.entrypoints.launch_server", result.stderr)
+        self.assertIn("-m xllm_omni.entrypoints.launch_server", result.stderr)
 
         config.write_text('{"backend": "vlm"}', encoding="utf-8")
         result = self._run(*args)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(str(self.root / "xllm" / "xllm"), result.stderr)
-        self.assertNotIn("dit.entrypoints", result.stderr)
+        self.assertNotIn("xllm_omni.entrypoints", result.stderr)
         result = self._run(*args, "--backend=", "--model_id=FluxPipeline")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("-m xllm.python.dit.entrypoints.launch_server", result.stderr)
+        self.assertIn("-m xllm_omni.entrypoints.launch_server", result.stderr)
 
     def test_missing_omni_library_never_falls_back_to_a_language_server(self) -> None:
         self.index.write_text('{"_class_name": "WanImageToVideoPipeline"}', encoding="utf-8")
-        self.library.unlink()
+        # A stale copy under the host must not make a Python-only wheel usable.
+        self.library.rename(self.root / "xllm" / self.library.name)
         result = self._run("serve", str(self.model), "--no-log-files")
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assertIn("lacks diffusion support", result.stderr)
@@ -581,7 +614,7 @@ class NpuRuntimeTest(unittest.TestCase):
         install_root = self.root / "site-packages"
         binary = self._make_binary(install_root / "xllm")
         with (
-            mock.patch.object(launch_server, "_package_binary_path", return_value=str(self.root / "missing")),
+            mock.patch.object(launch_server, "_package_dir", return_value=str(self.root / "missing")),
             mock.patch.object(sys, "path", [str(install_root)]),
         ):
             selected = launch_server._resolve_binary_path(None)

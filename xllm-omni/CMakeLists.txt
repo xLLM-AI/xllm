@@ -91,15 +91,16 @@ target_link_libraries(xllm_omni PRIVATE
 target_link_options(xllm_omni PRIVATE "LINKER:-z,defs")
 set_target_properties(xllm_omni PROPERTIES
   LINKER_LANGUAGE CXX
-  INSTALL_RPATH "$ORIGIN"
+  INSTALL_RPATH "$ORIGIN;$ORIGIN/../xllm"
   BUILD_WITH_INSTALL_RPATH ON
 )
 
 if(TARGET xllm)
   set_target_properties(xllm_omni PROPERTIES
-    LIBRARY_OUTPUT_DIRECTORY "$<TARGET_FILE_DIR:xllm>")
+    LIBRARY_OUTPUT_DIRECTORY "$<TARGET_FILE_DIR:xllm>/../xllm_omni")
   if(BUILD_TESTING)
     add_subdirectory(tests)
   endif()
 endif()
+install(FILES __init__.py DESTINATION . COMPONENT omni_python)
 install(TARGETS xllm_omni LIBRARY DESTINATION . COMPONENT omni)

@@ -14,14 +14,7 @@
 
 """Python DiT components and pipelines called by the native worker."""
 
-from pathlib import Path
 from typing import NamedTuple
-
-# The wheel installs entrypoints beside the DiT modules. In a checkout the
-# Python and C++ launchers share xllm-omni/entrypoints instead.
-_source_root = Path(__file__).resolve().parents[2]
-if _source_root.name == "xllm-omni":
-    __path__.append(str(_source_root))
 
 
 class ComponentLoad(NamedTuple):

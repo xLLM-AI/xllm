@@ -105,8 +105,7 @@ ignore = [
 ]
 
 [tool.ruff.lint.isort]
-# The wheel merges xllm/python and xllm-omni/python into xllm.python.
-known-first-party = ["xllm"]
+known-first-party = ["xllm", "xllm_omni"]
 
 [tool.ruff.format]
 docstring-code-format = true

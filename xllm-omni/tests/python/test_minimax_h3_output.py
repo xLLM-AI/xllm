@@ -25,9 +25,9 @@ from diffusers import MiniMaxH3Transformer3DModel
 from torch.nn import functional as F
 
 from scripts.logger import logger
-from xllm.python.dit.models.transformers import minimax_h3
-from xllm.python.dit.models.transformers.minimax_h3 import MiniMaxH3Denoiser, PackedConditioning, PackedLayout
-from xllm.python.dit.parallel import SequenceParallel, TensorParallel
+from xllm_omni.python.dit.models.transformers import minimax_h3
+from xllm_omni.python.dit.models.transformers.minimax_h3 import MiniMaxH3Denoiser, PackedConditioning, PackedLayout
+from xllm_omni.python.dit.parallel import SequenceParallel, TensorParallel
 
 
 class _TensorShard:

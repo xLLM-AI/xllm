@@ -18,16 +18,12 @@ import argparse
 import json
 import sys
 from collections.abc import Sequence
-from importlib.util import module_from_spec, spec_from_file_location
+from importlib.util import find_spec
 from pathlib import Path
 
-from scripts.logger import logger
 from xllm._npu_runtime import configure_npu_runtime, preload_npu_ops
-from xllm.entrypoints.launch_server import LaunchOptions, installed_file, run_server, server_option
-from xllm.python.dit.registry import is_registered_pipeline
-
-_LIBRARY = "libxllm_omni.so"
-_MISSING_OMNI = "The installed xLLM package lacks diffusion support. Install the xLLM NPU wheel."
+from xllm.entrypoints.launch_server import LaunchOptions, installed_binary, run_server, server_option
+from xllm_omni.python.dit.registry import is_registered_pipeline
 
 
 def is_diffusion_model(model: str, model_id: str) -> bool:
@@ -73,28 +69,20 @@ def launch_server(options: LaunchOptions) -> int:
     drain = args.video_drain_timeout if args.machine_rank is None and encoder else 0
     if args.binary_path:
         return run_server(options, drain_timeout=drain)
-    path = installed_file(_LIBRARY)
-    if not Path(path).is_file():
-        options.parser.error(_MISSING_OMNI)
+    if find_spec("xllm_omni.libxllm_omni") is None:
+        options.parser.error("The installed xLLM package lacks diffusion support. Install the xLLM NPU wheel.")
     return run_server(options, command_prefix=[sys.executable, "-m", __name__], drain_timeout=drain)
 
 
 def serve(argv: Sequence[str]) -> int:
     """Enter the C++ server in this rank only, after model selection."""
-    path = installed_file(_LIBRARY)
-    if not Path(path).is_file():
-        logger.error(_MISSING_OMNI)
-        return 1
-    bundled_ops = configure_npu_runtime(path)
+    bundled_ops = configure_npu_runtime(installed_binary())
     if bundled_ops:
         preload_npu_ops(bundled_ops)
-    # A source checkout can shadow the installed xllm package.
-    spec = spec_from_file_location("xllm.libxllm_omni", path)
-    if spec is None or spec.loader is None:
-        raise ImportError(f"Cannot load the diffusion service from {path}")
-    module = module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module.serve(argv)
+
+    from xllm_omni import libxllm_omni
+
+    return libxllm_omni.serve(argv)
 
 
 if __name__ == "__main__":

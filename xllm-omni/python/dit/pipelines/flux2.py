@@ -22,9 +22,9 @@ import torch
 from diffusers import AutoencoderKLFlux2, FlowMatchEulerDiscreteScheduler, Flux2Pipeline
 from diffusers.pipelines.flux2.pipeline_flux2 import compute_empirical_mu, retrieve_timesteps
 
-from xllm.python.dit import ComponentLoad
-from xllm.python.dit.models.transformers.flux2 import load_transformer
-from xllm.python.dit.parallel import StateDictShard, TensorParallel, load_component_weights
+from xllm_omni.python.dit import ComponentLoad
+from xllm_omni.python.dit.models.transformers.flux2 import load_transformer
+from xllm_omni.python.dit.parallel import StateDictShard, TensorParallel, load_component_weights
 
 
 class Flux2T2IPipeline:

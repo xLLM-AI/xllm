@@ -65,7 +65,7 @@ BUILD_EXPORT: bool = True
 def _stage_native_sdk(cmake_cmd: str, cmake_dir: str, extdir: str, env: dict[str, str]) -> None:
     """Stage the native extension SDK and its shared core in the wheel."""
     # Remove headers from previous builds so renamed or deleted APIs do not ship.
-    for relative_path in ("include/xllm", "include/xllm-omni", "lib/cmake/XLLMNative"):
+    for relative_path in ("include/xllm", "lib/cmake/XLLMNative"):
         destination = os.path.join(extdir, relative_path)
         if os.path.isdir(destination):
             shutil.rmtree(destination)
@@ -554,10 +554,7 @@ class ExtBuild(build_ext):
             )
             _stage_python_kernel_package(py_pkg_src, py_pkg_dst, self.device)
 
-        # Stage Omni only after the host and its Python package are in
-        # place. Both builds write to the same wheel staging directory.
-        if self.device != "npu":
-            Path(extdir, "libxllm_omni.so").unlink(missing_ok=True)
+        # Stage the sibling xllm_omni package after building its host SDK.
         subprocess.check_call(
             [
                 sys.executable,
@@ -1095,9 +1092,11 @@ if __name__ == "__main__":
         },
         options=options,
         packages=find_namespace_packages(include=["scripts", "scripts.*"]) + find_packages(where="xllm-kernel/python"),
-        package_dir={"xllm_kernel": "xllm-kernel/python/xllm_kernel"},
+        package_dir={"xllm_kernel": "xllm-kernel/python/xllm_kernel", "xllm_omni": "xllm-omni"},
         zip_safe=False,
         py_modules=[
+            # Record the sibling package in the combined wheel's top_level.txt.
+            "xllm_omni.__init__",
             "xllm/launch_server",
             "xllm/__main__",
             "xllm/entrypoints/__init__",

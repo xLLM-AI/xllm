@@ -27,7 +27,7 @@ from diffusers.models.autoencoders.autoencoder_kl_wan import (
 from diffusers.models.autoencoders.vae import DecoderOutput
 from torch.nn import functional as F
 
-from xllm.python.dit.parallel import StateDictShard, load_component_weights
+from xllm_omni.python.dit.parallel import StateDictShard, load_component_weights
 
 # CANN 9.3 on 910B changes channel reduction order on small planes.
 # Wan's 96/192/384-channel reductions matched the full plane from 64K

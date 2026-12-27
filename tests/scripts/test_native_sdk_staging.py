@@ -141,13 +141,9 @@ install(FILES runtime.txt DESTINATION bin)
                     self.assertNotIn(str(self.source), contents)
                     self.assertNotIn(str(self.build), contents)
 
-        stale_omni_header = self.package / "include/xllm-omni/proto/retired.pb.h"
-        stale_omni_header.parent.mkdir(parents=True)
-        stale_omni_header.touch()
         (self.source / "xllm/core/common/native_library.h").unlink()
         self._configure()
         self._stage()
-        self.assertFalse(stale_omni_header.exists())
         self.assertFalse((self.package / "include/xllm/core/common/native_library.h").exists())
         self.assertFalse((self.package / "include/xllm/xllm-kernel/csrc/npu").exists())
 

@@ -20,7 +20,7 @@ from diffusers import FluxTransformer2DModel
 from diffusers.models.transformers.transformer_flux import FluxAttention
 
 from xllm.python import _load_kernel_package
-from xllm.python.dit.parallel import StateDictShard, load_component_weights
+from xllm_omni.python.dit.parallel import StateDictShard, load_component_weights
 
 
 class _FluxCondition(NamedTuple):

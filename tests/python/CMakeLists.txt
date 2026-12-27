@@ -32,16 +32,21 @@ endif()
 # These distributed modules are executed directly by torchrun below.
 list(FILTER test_sources EXCLUDE REGEX "/test_(all_gather_nz_bytes|bitwise_nz_bytes|matmul_nz_bytes)\\.py$")
 function(xllm_add_python_tests)
-  foreach(test_source IN LISTS ARGN)
+  cmake_parse_arguments(PARSE_ARGV 0 TEST "" "PACKAGE_TARGET" "")
+  set(python_path "${PROJECT_SOURCE_DIR}")
+  if(TEST_PACKAGE_TARGET)
+    string(APPEND python_path ":$<TARGET_FILE_DIR:xllm_export>/..")
+  endif()
+  foreach(test_source IN LISTS TEST_UNPARSED_ARGUMENTS)
     get_filename_component(test_name "${test_source}" NAME_WE)
     string(REGEX REPLACE "^test_" "python_tests." test_target "${test_name}")
     add_custom_target(${test_target})
     add_dependencies(python_tests ${test_target})
-    add_dependencies(${test_target} xllm_export)
+    add_dependencies(${test_target} xllm_export ${TEST_PACKAGE_TARGET})
 
     add_test(NAME ${test_target}
       COMMAND "${CMAKE_COMMAND}" -E env
-        "PYTHONPATH=${PROJECT_SOURCE_DIR}:$ENV{PYTHONPATH}"
+        "PYTHONPATH=${python_path}:$ENV{PYTHONPATH}"
         "XLLM_EXPORT_PATH=$<TARGET_FILE:xllm_export>"
         "${Python3_EXECUTABLE}" -m pytest -q "${test_source}")
     set_tests_properties(${test_target} PROPERTIES

@@ -42,7 +42,8 @@ bool configure_attention(const DiTConfig& config) {
 
   py::gil_scoped_acquire gil;
   try {
-    py::module_::import("xllm.python.dit").attr("configure_mindiesd_ops")();
+    py::module_::import("xllm_omni.python.dit")
+        .attr("configure_mindiesd_ops")();
   } catch (const py::error_already_set& error) {
     LOG(ERROR) << error.what();
     return false;

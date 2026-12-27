@@ -48,10 +48,19 @@ python setup.py install --device npu
 
 The build first prepares `xllm-kernel`, then builds the xLLM server and its
 [native SDK](../docs/src/content/docs/en/dev_guide/native_extensions.md).
-The final step invokes [setup.py](setup.py) here. The xLLM wheel includes
-`xllm/libxllm_core.so`, `xllm/libxllm_omni.so` and `xllm/python/dit/`.
-Existing imports such as
-`xllm.python.dit.registry` work in the checkout and in the wheel.
+The final step invokes [setup.py](setup.py) here. One wheel contains three
+sibling packages, `xllm`, `xllm_kernel` and `xllm_omni`. Omni owns
+`xllm_omni/entrypoints/`, `xllm_omni/python/dit/`, `xllm_omni/libxllm_omni.so`
+and `xllm_omni/include/xllm-omni/proto/`. The library finds the shared
+`xllm/libxllm_core.so` through its relative runtime search path.
+
+Use `xllm_omni.python.dit.registry` to import the pipeline registry. To try
+Python changes from a checkout without compiling the native server, run
+
+```bash
+(cd xllm-omni && python setup.py build_py --build-lib ../build/omni-python)
+export PYTHONPATH="$PWD/build/omni-python${PYTHONPATH:+:$PYTHONPATH}"
+```
 
 The top-level CMake project includes the `xllm-omni` directory on every
 platform. Omni registers its native targets and tests only for NPU builds.
@@ -76,9 +85,9 @@ dependency tree from the corresponding host build in this checkout. For another
 build tree, pass the CMake toolchain and dependency paths through `CMAKE_ARGS`.
 The standalone wheel and the combined xLLM wheel contain the same Omni files.
 
-For a CMake-only install, use the `omni` and `omni_python` components with
-the same xLLM package directory as the install prefix. Wheel builds use
-setuptools to package the Python modules.
+For a CMake-only install, set the install prefix for both `omni` and
+`omni_python` to the `xllm_omni` directory alongside the installed `xllm`
+package. Wheel builds use setuptools to package the Python modules.
 
 ## Code layout
 
@@ -124,10 +133,10 @@ The request and response fields are unchanged.
 | `/v1/video/generation` | `VideoGenerationHttp` or the typed RPC `VideoGeneration` |
 | `/v1/videos` and `/v1/videos/*` | `AsyncVideoGenerationHttp` |
 
-The host SDK installs shared schemas and headers in `include/xllm/proto/`,
+The host SDK installs shared schemas and headers in `xllm/include/xllm/proto/`,
 including the HTTP messages, tensor types and packed execution format.
 Omni compiles all five [diffusion schemas](proto) into `libxllm_omni.so`
-and installs the schemas and generated headers in `include/xllm-omni/proto/`.
+and installs the schemas and generated headers in `xllm_omni/include/xllm-omni/proto/`.
 Use both directories on the protobuf import path when generating an Omni
 client. The host and `xllm-service` compile only the host schemas.
 

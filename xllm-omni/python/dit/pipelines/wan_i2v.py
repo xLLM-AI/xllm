@@ -27,10 +27,10 @@ from transformers import (
     UMT5EncoderModel,
 )
 
-from xllm.python.dit import ComponentLoad
-from xllm.python.dit.models.transformers.wan_i2v import WanI2VTransformer, WanRainFusionConfig, load_transformer
-from xllm.python.dit.models.vaes.wan_vae import WanVAEParallel, load_vae
-from xllm.python.dit.parallel import (
+from xllm_omni.python.dit import ComponentLoad
+from xllm_omni.python.dit.models.transformers.wan_i2v import WanI2VTransformer, WanRainFusionConfig, load_transformer
+from xllm_omni.python.dit.models.vaes.wan_vae import WanVAEParallel, load_vae
+from xllm_omni.python.dit.parallel import (
     AsyncExchange,
     SequenceParallel,
     StateDictShard,
@@ -40,7 +40,7 @@ from xllm.python.dit.parallel import (
 )
 
 if TYPE_CHECKING:
-    from xllm.python.dit.cache_dit.runtime import CacheDiTRuntime
+    from xllm_omni.python.dit.cache_dit.runtime import CacheDiTRuntime
 
 
 _RGB_CHUNK_FRAMES = 16
@@ -302,8 +302,8 @@ class WanI2VPipeline:
             self._cache_stacks.clear()
             return []
 
-        from xllm.python.dit.cache_dit.adapters.wan_i2v import WanI2VCacheStack
-        from xllm.python.dit.cache_dit.runtime import CacheDiTRuntime
+        from xllm_omni.python.dit.cache_dit.adapters.wan_i2v import WanI2VCacheStack
+        from xllm_omni.python.dit.cache_dit.runtime import CacheDiTRuntime
 
         if self._cache_reduce_mean is None:
             raise RuntimeError("Cache-DiT requires the xLLM TPxSP statistics callback")

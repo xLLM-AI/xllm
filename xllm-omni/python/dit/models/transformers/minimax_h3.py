@@ -29,11 +29,11 @@ from torch import nn
 from torch.nn import functional as F
 
 from xllm.python import _load_kernel_package
-from xllm.python.dit.models.transformers.minimax_h3_weights import (
+from xllm_omni.python.dit.models.transformers.minimax_h3_weights import (
     MINIMAX_H3_BLOCK_PROJECTIONS,
     minimax_h3_w8a8_weight_names,
 )
-from xllm.python.dit.parallel import (
+from xllm_omni.python.dit.parallel import (
     ParallelLinear,
     SequenceParallel,
     StateDictShard,
@@ -45,7 +45,7 @@ from xllm.python.dit.parallel import (
 if TYPE_CHECKING:
     from xllm_kernel.ops.attention.rainfusion.backend import MinimaxH3RainfusionRequest
 
-    from xllm.python.dit.pipelines.minimax_h3 import _VideoGeometry
+    from xllm_omni.python.dit.pipelines.minimax_h3 import _VideoGeometry
 
 AUDIO_CHANNELS = 2
 ROPE_FRAME_SCALE = 5 / 3

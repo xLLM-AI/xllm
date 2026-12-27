@@ -25,9 +25,12 @@ summarizes the paths implemented for each model family.
 ## Build and startup
 
 The NPU wheel builds `xllm-kernel`, then `xllm`, then `xllm-omni`.
-[`setup.py`](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/setup.py) packages `libxllm_omni.so` beside the server and
-installs `python/dit` as `xllm.python.dit`. The server, Python bindings, spawned workers and
-Omni link the same `libxllm_core.so`. The runtime owns the registries,
+[`setup.py`](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/setup.py) installs
+`xllm_omni` alongside `xllm` and `xllm_kernel` in the same wheel. The
+`xllm_omni` package contains the launcher, `python/dit`, `libxllm_omni.so`
+and `include/xllm-omni/proto/`. Import pipelines from `xllm_omni.python.dit`.
+The server, Python bindings, spawned workers and Omni link the same
+`xllm/libxllm_core.so`. The runtime owns the registries,
 flags and common worker protocol. Omni compiles all diffusion schemas into
 `libxllm_omni.so`, including the image and video APIs, execution messages
 and Cache-DiT parameters.

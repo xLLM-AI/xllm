@@ -33,9 +33,9 @@ from transformers.models.qwen2_5_vl.modeling_qwen2_5_vl import (
     Qwen2_5_VLVisionRotaryEmbedding,
 )
 
-from xllm.python.dit import ComponentLoad
-from xllm.python.dit.models.transformers.qwen_image import QwenImageTransformer, load_transformer
-from xllm.python.dit.parallel import SequenceParallel, StateDictShard, TensorParallel, load_component_weights
+from xllm_omni.python.dit import ComponentLoad
+from xllm_omni.python.dit.models.transformers.qwen_image import QwenImageTransformer, load_transformer
+from xllm_omni.python.dit.parallel import SequenceParallel, StateDictShard, TensorParallel, load_component_weights
 
 
 def _load_text_encoder(path: str, shards: Sequence[StateDictShard], device: torch.device) -> Qwen2_5_VLModel:
