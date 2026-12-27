@@ -22,6 +22,13 @@ endif()
 set(BUILD_UNIT_TESTS OFF)
 add_subdirectory(Mooncake)
 
+# Mooncake puts Asio in a separate directory. Keep it beside the other
+# runtime libraries so the linker's $ORIGIN lookup works before wheel staging.
+if(TARGET asio_shared AND CMAKE_LIBRARY_OUTPUT_DIRECTORY)
+  set_property(TARGET asio_shared PROPERTY LIBRARY_OUTPUT_DIRECTORY
+               "${CMAKE_LIBRARY_OUTPUT_DIRECTORY}")
+endif()
+
 # Go starts its runtime in the shared library constructor, before an NPU
 # process can reserve the driver's address range. Keep the lazy loader
 # private even where Mooncake normally exports its Go dependency.
