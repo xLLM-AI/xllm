@@ -44,6 +44,7 @@ limitations under the License.
 #include "core/kv_cache/connector/global_kv_connector.h"
 #include "core/kv_cache/connector/hierarchy_cache_connector.h"
 #include "core/kv_cache/connector/host_kv_connector.h"
+#include "core/kv_cache/connector/prefill_restore_batch.h"
 #include "core/kv_cache/manager/kv_cache_manager.h"
 #include "core/kv_cache/prefix/prefix_cache_producer.h"
 #include "core/kv_cache/storage/vmm_kv_page_allocator.h"
@@ -92,7 +93,9 @@ class CacheTierTestPeer final {
     for (const auto& [sequence, load] :
          pool.hierarchy_connector_->host_->loading_sequences_) {
       if (!dp_rank || sequence->dp_rank() == *dp_rank) {
-        infos.insert(infos.end(), load.mappings.begin(), load.mappings.end());
+        for (const auto& page : load.mappings) {
+          infos.emplace_back(page.transfer());
+        }
       }
     }
     return infos;
@@ -733,6 +736,46 @@ TEST_F(CacheTierManagerTest,
   current.reset();
   EXPECT_EQ(pool.num_free_blocks(), free_before);
   EXPECT_EQ(pool.num_used_blocks(), (std::vector<size_t>{0}));
+}
+
+TEST_F(CacheTierManagerTest, RestoreDonorsAreScopedToTheModelPartition) {
+  auto options = make_flat_kv_options();
+  KVCacheManager target(options.model_id("target"));
+  KVCacheManager draft(options.model_id("draft"));
+  const std::vector<int32_t> tokens(129, 37);
+  Sequence donor = make_test_sequence(0, tokens);
+  Sequence peer = make_test_sequence(1, tokens);
+  Sequence other = make_test_sequence(2, tokens);
+  for (auto* pool : {&target, &draft}) {
+    seed_host_prefix(
+        CacheTierTestPeer::host_leaves(*pool).at(BlockType::KV).leaf, tokens);
+  }
+  target.allocate_shared(&donor);
+  target.allocate_shared(&peer);
+  draft.allocate_shared(&other);
+  PrefillRestoreEstimate estimate;
+  EXPECT_EQ(target.estimate_host_cache_restore(&donor, estimate).copy_units,
+            1u);
+  EXPECT_EQ(target.estimate_host_cache_restore(&peer, estimate).copy_units, 0u);
+  EXPECT_EQ(draft.estimate_host_cache_restore(&other, estimate).copy_units, 1u);
+
+  ASSERT_TRUE(target.allocate(&donor, tokens.size()));
+  const auto& destination = donor.kv_state().blocks(BlockType::KV).front();
+  {
+    PrefillRestoreBatch batch;
+    batch.record(donor, /*index=*/0, destination);
+    EXPECT_EQ(
+        target.select_host_cache_restore(&peer, /*max_copy_units=*/0, &batch)
+            .restore_target_tokens,
+        128u);
+    EXPECT_EQ(
+        draft.select_host_cache_restore(&other, /*max_copy_units=*/0, &batch)
+            .restore_target_tokens,
+        0u);
+  }
+  target.deallocate_without_cache(&donor);
+  target.deallocate_without_cache(&peer);
+  draft.deallocate_without_cache(&other);
 }
 
 TEST_F(CacheTierManagerTest, SharedHostPrefixCopiesEveryPrivateDestination) {
@@ -4642,6 +4685,83 @@ TEST_F(CacheTierManagerTest, StoreWindowMissRetainsOnlyTheLastCompleteUnit) {
   manager.deallocate(request.get());
 }
 
+TEST_F(CacheTierManagerTest, RejectsAmbiguousHostAndStoreSlotsBeforeTransfer) {
+  auto options = make_typed_cache_options();
+  options.grouped_partitions(test::grouped_cache_partitions(
+      /*block_size=*/128, /*window_size=*/128, {{4, true}, {4, true}}));
+  for (const bool store : {false, true}) {
+    SCOPED_TRACE(store);
+    options.enable_host_offload(!store).enable_kvcache_store(store);
+    EXPECT_DEATH(
+        { KVCacheManager manager(options); },
+        "partition-aware transfer protocols");
+  }
+}
+
+TEST_F(CacheTierManagerTest, StoreKeysFollowWorkerSlotsAcrossPartitionLayouts) {
+  auto options = make_typed_cache_options();
+  options.enable_kvcache_store(true);
+  const std::vector<int32_t> tokens(16385, 91);
+  KVCacheManager original(options);
+  Sequence source = make_test_sequence(0, tokens);
+  source.set_dp_rank(0);
+  const auto probe =
+      CacheTierTestPeer::host_connector(original).store_prefix_keys(
+          source, /*base_tokens=*/0);
+  const CachePartitionId window{"target", 44};
+  const CachePartitionId fine{"target", 99};
+  const CachePartitionId coarse{"target", 7};
+  const std::vector<CacheComponent> components = {
+      {CacheComponentRole::KEY, CacheScalarType::BFLOAT16, {0}}};
+  options.grouped_partitions(
+      {PagedCachePartition(coarse, 16384, true, components, 128),
+       PagedCachePartition(window, 128, true, components, 1, 128),
+       PagedCachePartition(fine, 512, true, components, 4)});
+  auto workers = std::make_shared<FakePrefetchCoordinator>(/*worker_count=*/1);
+  KVCacheManager manager(
+      options, /*dp_size=*/1, nullptr, std::nullopt, std::nullopt, workers);
+  test::StoreMetadata::attach(manager);
+  auto request = make_test_request(tokens);
+  manager.prefetch_from_storage(request, [](auto /*unused*/) {});
+  manager.scheduler_tasks()->run_ready();
+  ASSERT_NE(workers->result(), nullptr);
+  const auto& pages = workers->request().transfer_infos;
+  auto& sequence = *request->sequences().front();
+  const auto& state = sequence.host_kv_state();
+  workers->finish_worker(/*worker_index=*/0, /*hit_units=*/1);
+  manager.scheduler_tasks()->run_ready();
+  ASSERT_EQ(pages.size(), 34u);
+  ASSERT_EQ(pages.size(), probe.keys.transfer_infos.size());
+  for (size_t i = 0; i < pages.size(); ++i) {
+    const auto& page = pages[i];
+    const auto& expected = probe.keys.transfer_infos[i];
+    EXPECT_EQ(page.block_type, expected.block_type);
+    EXPECT_EQ(page.store_page, expected.store_page);
+    EXPECT_EQ(make_store_object_key("prefix", page),
+              make_store_object_key("prefix", expected));
+  }
+  // Check ownership as the same numeric block ID can occur in several pools.
+  ASSERT_EQ(state.num_blocks(fine), 32u);
+  ASSERT_EQ(state.num_blocks(coarse), 1u);
+  ASSERT_EQ(state.num_blocks(window), 128u);
+  EXPECT_TRUE(state.blocks(fine).back().manager()->partition_id() == fine);
+  EXPECT_TRUE(state.blocks(coarse).front().manager()->partition_id() == coarse);
+  EXPECT_TRUE(state.blocks(window).back().manager()->partition_id() == window);
+  EXPECT_EQ(state.blocks(fine).back().id(), pages[31].dst_block_id);
+  EXPECT_EQ(state.blocks(coarse).front().id(), pages[32].dst_block_id);
+  EXPECT_EQ(state.blocks(window).back().id(), pages[33].dst_block_id);
+  manager.deallocate(request.get());
+
+  // A late lookup for the original layout must not reserve the new model's
+  // pages.
+  auto& connector = CacheTierTestPeer::host_connector(manager);
+  Sequence replacement = make_test_sequence(1, tokens);
+  replacement.set_dp_rank(0);
+  HostKVConnector::StoreReadOption stale(replacement, probe, probe.keys);
+  EXPECT_FALSE(connector.allocate_cache(stale).hasValue());
+  EXPECT_FALSE(replacement.host_kv_state().has_any_blocks());
+}
+
 TEST_F(CacheTierManagerTest, StoreSkipsAbsentWindowWhenReservingSparseTargets) {
   auto options = make_typed_cache_options();
   // Only the second unit has a window in Store. One Host slot is sufficient.
@@ -4896,7 +5016,8 @@ TEST_F(CacheTierManagerTest,
       CacheTierTestPeer::take_offload_pairs(pool);
   const auto linear_it =
       std::find_if(pairs.begin(), pairs.end(), [](const HostPrefixWrite& pair) {
-        return pair.block_type == BlockType::LINEAR;
+        return pair.dst.manager()->cache_retention() ==
+               CacheRetention::RECURRENT;
       });
   ASSERT_NE(linear_it, pairs.end());
   EXPECT_EQ(linear_it->src.id(), hbm_linear.front().id());

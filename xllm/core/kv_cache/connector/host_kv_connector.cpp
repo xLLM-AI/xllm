@@ -38,19 +38,6 @@ limitations under the License.
 namespace xllm {
 
 namespace {
-void trim_blocks_from_back(std::vector<Block>& blocks, size_t keep) {
-  if (blocks.size() <= keep) {
-    return;
-  }
-  std::vector<Block> dropped;
-  dropped.reserve(blocks.size() - keep);
-  for (size_t i = keep; i < blocks.size(); ++i) {
-    dropped.emplace_back(std::move(blocks[i]));
-  }
-  blocks.resize(keep);
-  Block::release(std::move(dropped));
-}
-
 void capture_prefix_data(
     HostPrefixWrite& write,
     Sequence& sequence,
@@ -79,30 +66,21 @@ void capture_prefix_data(
 
 void finalize_host_blocks(bool publish,
                           std::vector<Block> host_blocks,
-                          const std::vector<BlockType>& block_types,
-                          std::vector<PrefixCacheEventData> event_data,
-                          const CompositeBlockManager& host_manager) {
-  CHECK_EQ(host_blocks.size(), block_types.size());
+                          std::vector<PrefixCacheEventData> event_data) {
   struct HostBlocks {
     std::vector<Block> blocks;
     std::vector<PrefixCacheEventData> event_data;
   };
-  std::unordered_map<BlockType, HostBlocks> blocks_by_type;
+  std::unordered_map<BlockManager*, HostBlocks> blocks_by_owner;
   for (size_t i = 0; i < host_blocks.size(); ++i) {
-    auto& batch = blocks_by_type[block_types[i]];
+    auto& batch = blocks_by_owner[host_blocks[i].manager()];
     batch.blocks.emplace_back(std::move(host_blocks[i]));
     if (!event_data.empty()) {
       batch.event_data.emplace_back(std::move(event_data[i]));
     }
   }
 
-  for (auto& [type, batch] : blocks_by_type) {
-    BlockManager* leaf = host_manager.leaf_of(type);
-    if (leaf == nullptr) {
-      LOG(ERROR) << "Missing Host block manager for block type "
-                 << static_cast<int32_t>(type);
-      continue;
-    }
+  for (auto& [leaf, batch] : blocks_by_owner) {
     if (publish) {
       leaf->cache(batch.blocks, std::move(batch.event_data));
     }
@@ -138,16 +116,20 @@ HostKVConnector::HostKVConnector(
     CHECK(!options.enable_prefix_cache() ||
           !composite.prefix_dependencies().empty())
         << "No complete set of prefix cache dependencies";
-    const CompositeBlockManager::LegacyLeafMap& device_leaves =
-        composite.leaf_entries();
-    for (const auto& [type, num_blocks] : host_capacities) {
-      const auto device_leaf_it = device_leaves.find(type);
-      if (device_leaf_it == device_leaves.end() || num_blocks == 0) {
+    // Host capacities and Worker transfers share the validated, one-to-one
+    // slot bindings. Keep the device partition identity on each Host leaf.
+    for (const auto& [id, entry] : composite.partition_entries()) {
+      if (!entry.legacy_type) {
         continue;
       }
-      BlockManager::Options host_options =
-          device_leaf_it->second.leaf->options();
-      host_options.num_blocks(num_blocks)
+      const BlockType type = *entry.legacy_type;
+      const auto capacity = host_capacities.find(type);
+      if (capacity == host_capacities.end() || !capacity->second) {
+        continue;
+      }
+      BlockManager::Options host_options = entry.leaf->options();
+      host_options.block_type(type)
+          .num_blocks(capacity->second)
           .enable_vmm_kvcache(false)
           .enable_disagg_pd(options.enable_disagg_pd())
           .enable_kvcache_store(options.enable_kvcache_store())
@@ -162,7 +144,7 @@ HostKVConnector::HostKVConnector(
       }
 
       std::unique_ptr<BlockManager> leaf;
-      if (type == BlockType::SWA) {
+      if (entry.leaf->cache_retention() == CacheRetention::WINDOW) {
         leaf = std::make_unique<SlidingWindowBlockManager>(host_options);
       } else {
         // Host recurrent pages use the resolved checkpoint stride and index,
@@ -174,9 +156,8 @@ HostKVConnector::HostKVConnector(
           host_options.enable_host_offload()) {
         leaf = std::make_unique<ConcurrentBlockManagerImpl>(std::move(leaf));
       }
-      const CachePartitionId partition_id = leaf->partition_id();
       host_partitions.emplace(
-          partition_id,
+          id,
           CompositeBlockManager::LeafEntry{std::move(leaf),
                                            /*participates_in_admission=*/false,
                                            type});
@@ -223,7 +204,7 @@ void HostKVConnector::prepare_transfers(
     Sequence* sequence,
     size_t num_tokens,
     size_t restore_tokens,
-    const std::map<BlockType, size_t>& previous_device_cached_blocks,
+    const std::map<CachePartitionId, size_t>& previous_device_cached_blocks,
     PrefillRestoreBatch* batch) {
   auto* host = host_manager(sequence->dp_rank());
   if (host != nullptr && !host->allocate_sequence(sequence, num_tokens)) {
@@ -267,28 +248,20 @@ void HostKVConnector::trim(Sequence* sequence,
   CHECK_LE(restore_tokens, matched_tokens);
 
   const auto& composite = device_managers_.at(dp_rank);
-  for (const auto& [type, entry] : composite.leaf_entries()) {
-    if (type == BlockType::EMBEDDING || type == BlockType::LINEAR) {
+  for (const auto& [id, entry] : composite.partition_entries()) {
+    const auto retention = entry.leaf->cache_retention();
+    if (retention == CacheRetention::SEQUENCE ||
+        retention == CacheRetention::RECURRENT) {
       continue;
     }
-    const size_t block_size = entry.leaf->block_size();
-    const size_t keep = restore_tokens / block_size;
+    const size_t keep = restore_tokens / entry.leaf->block_size();
     host_state.set_num_cached_blocks(
-        type, std::min(host_state.num_cached_blocks(type), keep));
-    const Slice<Block> current = hbm_state.blocks(type);
-    if (current.size() <= keep) {
-      continue;
-    }
-
-    const size_t shared = std::min(hbm_state.shared_blocks_num(type), keep);
-    const size_t cached = std::min(hbm_state.num_cached_blocks(type), keep);
-    std::vector<Block> blocks = std::move(*hbm_state.mutable_blocks(type));
-    trim_blocks_from_back(blocks, keep);
-    if (blocks.empty()) {
-      hbm_state.erase_blocks(type);
-    } else {
-      hbm_state.replace_composite_blocks(
-          type, std::move(blocks), shared, cached);
+        id, std::min(host_state.num_cached_blocks(id), keep));
+    if (hbm_state.num_blocks(id) > keep) {
+      hbm_state.truncate_blocks(id, keep);
+      if (keep == 0) {
+        hbm_state.erase_blocks(id);
+      }
     }
   }
 
@@ -300,7 +273,7 @@ void HostKVConnector::trim(Sequence* sequence,
 void HostKVConnector::prepare_load(
     Sequence* sequence,
     size_t restore_tokens,
-    const std::map<BlockType, size_t>& previous_device_cached_blocks,
+    const std::map<CachePartitionId, size_t>& previous_device_cached_blocks,
     PrefillRestoreBatch* batch) {
   const int32_t dp_rank = sequence->dp_rank();
   KVCacheState& hbm_state = sequence->kv_state();
@@ -308,26 +281,26 @@ void HostKVConnector::prepare_load(
   const auto* host = host_manager(dp_rank);
   const bool already_restoring = is_loading(sequence);
   std::vector<Block> restore_blocks;
-  std::vector<BlockTransferInfo> mappings;
+  std::vector<RestorePage> mappings;
   if (host != nullptr && !already_restoring) {
     const size_t host_cached_tokens = host_state.kv_cache_tokens_num();
     const size_t hbm_cached_tokens = hbm_state.kv_cache_tokens_num();
     if (host_cached_tokens > hbm_cached_tokens) {
-      const auto queue_restore =
-          [&](const Block& host_block, Block& hbm_block, BlockType type) {
-            hbm_block.set_hash_value(host_block.get_immutable_hash_value());
-            mappings.emplace_back(host_block.id(),
-                                  hbm_block.id(),
-                                  host_block.get_immutable_hash_value(),
-                                  TransferType::H2D,
-                                  type);
-            restore_blocks.emplace_back(host_block);
-            restore_blocks.emplace_back(hbm_block);
-          };
-      for (const auto& [type, entry] : host->leaf_entries()) {
-        if (type == BlockType::LINEAR) {
-          std::vector<Block>* host_blocks = host_state.mutable_blocks(type);
-          std::vector<Block>* hbm_blocks = hbm_state.mutable_blocks(type);
+      const auto queue_restore = [&](const Block& host_block,
+                                     Block& hbm_block) {
+        const auto* hash = host_block.get_immutable_hash_value();
+        hbm_block.set_hash_value(hash);
+        mappings.emplace_back(RestorePage{host_block.manager(),
+                                          host_block.id(),
+                                          hbm_block.id(),
+                                          XXH3Key(hash)});
+        restore_blocks.emplace_back(host_block);
+        restore_blocks.emplace_back(hbm_block);
+      };
+      for (const auto& [id, entry] : host->partition_entries()) {
+        auto* host_blocks = host_state.mutable_blocks(id);
+        auto* hbm_blocks = hbm_state.mutable_blocks(id);
+        if (entry.leaf->cache_retention() == CacheRetention::RECURRENT) {
           const size_t checkpoint_count =
               host_cached_tokens / entry.leaf->block_size();
           CHECK_GT(checkpoint_count, 0u);
@@ -348,22 +321,20 @@ void HostKVConnector::prepare_load(
             hbm_blocks->erase(hbm_blocks->begin(), hbm_blocks->end() - 1);
             Block::release(std::move(superseded_blocks));
           }
-          hbm_state.set_shared_blocks_num(type, 0);
-          hbm_state.set_num_cached_blocks(type, checkpoint_count);
+          hbm_state.set_shared_blocks_num(id, 0);
+          hbm_state.set_num_cached_blocks(id, checkpoint_count);
           Block& restore_block = hbm_blocks->back();
-          queue_restore(host_source, restore_block, type);
+          queue_restore(host_source, restore_block);
           continue;
         }
 
         const size_t block_size = entry.leaf->block_size();
-        std::vector<Block>* host_blocks = host_state.mutable_blocks(type);
-        std::vector<Block>* hbm_blocks = hbm_state.mutable_blocks(type);
-        const auto hbm_matched_it = previous_device_cached_blocks.find(type);
+        const auto hbm_matched_it = previous_device_cached_blocks.find(id);
         const size_t begin_block =
             hbm_matched_it == previous_device_cached_blocks.end()
                 ? 0
                 : hbm_matched_it->second;
-        const size_t host_matched_blocks = host_state.num_cached_blocks(type);
+        const size_t host_matched_blocks = host_state.num_cached_blocks(id);
         const size_t end_block = std::min({host_cached_tokens / block_size,
                                            host_matched_blocks,
                                            host_blocks->size(),
@@ -383,9 +354,9 @@ void HostKVConnector::prepare_load(
           // Shared Host sources can restore multiple private HBM destinations.
           // Reference counts do not indicate whether a destination is
           // initialized.
-          queue_restore(host_block, hbm_block, type);
+          queue_restore(host_block, hbm_block);
           if (batch) {
-            batch->record(*sequence, type, block_index, hbm_block);
+            batch->record(*sequence, block_index, hbm_block);
           }
         }
       }
@@ -415,10 +386,7 @@ std::shared_ptr<const proto::StorePrefix> HostKVConnector::store_prefix(
     return nullptr;
   }
   auto prefix = std::make_shared<proto::StorePrefix>();
-  const auto& leaves = host.leaf_entries();
-  const auto& attention = leaves.at(
-      leaves.contains(BlockType::KV) ? BlockType::KV : BlockType::C128);
-  const size_t lookahead = attention.leaf->options().num_lookahead_tokens();
+  const size_t lookahead = host.options().num_lookahead_tokens();
   prefix->set_lookahead(lookahead != 0);
   const auto tokens = sequence.tokens();
   const size_t size = std::min(tokens.size(), end + lookahead);
@@ -561,14 +529,10 @@ bool HostKVConnector::needs_match(Sequence* sequence) const {
 
 class HostKVConnector::WriteRequest final : public AllocationOption {
  public:
-  WriteRequest(const Block& source,
-               Block& slot,
-               BlockType type,
-               const uint8_t* hash)
-      : source(source), slot(slot), type(type), hash(hash) {}
+  WriteRequest(const Block& source, Block& slot, const uint8_t* hash)
+      : source(source), slot(slot), hash(hash) {}
   const Block& source;
   Block& slot;
-  const BlockType type;
   const uint8_t* hash;
 };
 class HostKVConnector::SlotReservation final : public Reservation {
@@ -606,15 +570,14 @@ KVConnector::Allocation HostKVConnector::allocate_cache(
   }
   write->slot.set_hash_value(write->hash);
   return std::unique_ptr<Reservation>(std::make_unique<SlotReservation>(
-      HostPrefixWrite{write->source, std::move(write->slot), write->type}));
+      HostPrefixWrite{write->source, std::move(write->slot)}));
 }
 
 std::unique_ptr<HostKVConnector::SlotReservation> HostKVConnector::reserve_slot(
     const Block& source,
     Block& slot,
-    BlockType type,
     const uint8_t* hash) {
-  WriteRequest option(source, slot, type, hash);
+  WriteRequest option(source, slot, hash);
   auto allocated = allocate_cache(option);
   if (!allocated.hasValue()) {
     return nullptr;
@@ -627,7 +590,6 @@ class HostKVConnector::WriteReservation final {
  public:
   std::vector<Block> sources;
   std::vector<Block> host_blocks;
-  std::vector<BlockType> block_types;
   std::vector<PrefixCacheEventData> event_data;
   std::vector<BlockTransferInfo> snapshots;
   ~WriteReservation() {
@@ -641,13 +603,12 @@ class HostKVConnector::WriteReservation final {
                                  -1,
                                  page.dst.get_immutable_hash_value(),
                                  TransferType::H2G,
-                                 page.block_type);
+                                 page.dst.manager()->block_type());
       mapping.store_page = page.store_page;
       mapping.store_prefix = std::move(page.store_prefix);
     }
     sources.emplace_back(std::move(page.src));
     host_blocks.emplace_back(std::move(page.dst));
-    block_types.emplace_back(page.block_type);
     if (page.event_data || !event_data.empty()) {
       event_data.resize(host_blocks.size());
       if (page.event_data) {
@@ -784,6 +745,9 @@ KVConnector::BuildResult HostKVConnector::build_transfer_plan(
     TransferRequest request(restore->dp_rank);
     Batch* batch = restore->batch;
     const size_t num_rows = batch ? batch->size() : 1;
+    request.restoring.reserve(num_rows);
+    std::unordered_map<const BlockManager*, std::unordered_set<int32_t>>
+        destinations;
     for (size_t row = 0; row < num_rows; ++row) {
       Sequence* sequence = batch ? (*batch)[row] : restore->sequence;
       const auto it = loading_sequences_.find(sequence);
@@ -795,19 +759,19 @@ KVConnector::BuildResult HostKVConnector::build_transfer_plan(
       CHECK(lease);
       request.restoring.push_back(
           {sequence, load.restore_tokens, std::move(lease)});
-      request.blocks.insert(
-          request.blocks.end(), load.mappings.begin(), load.mappings.end());
+      if (request.blocks.empty()) {
+        request.blocks.reserve(load.mappings.size());
+      }
+      for (const auto& page : load.mappings) {
+        if (num_rows > 1 &&
+            !destinations[page.partition].insert(page.destination).second) {
+          continue;
+        }
+        request.blocks.emplace_back(page.transfer());
+      }
     }
     if (request.blocks.empty()) {
       return Plan{};
-    }
-    if (request.restoring.size() > 1) {
-      std::unordered_map<BlockType, std::unordered_set<int32_t>> destinations;
-      std::erase_if(request.blocks, [&](const BlockTransferInfo& block) {
-        return !destinations[block.block_type]
-                    .insert(block.dst_block_id)
-                    .second;
-      });
     }
     if (batch) {
       request.batch_id = batch->batch_id();
@@ -833,7 +797,7 @@ KVConnector::BuildResult HostKVConnector::build_transfer_plan(
         pages.host_blocks[i].id(),
         pages.host_blocks[i].get_immutable_hash_value(),
         TransferType::D2H,
-        pages.block_types[i]);
+        pages.host_blocks[i].manager()->block_type());
   }
   return Plan(std::make_shared<HostPlan>(*this, std::move(*request)));
 }
@@ -847,9 +811,7 @@ void HostKVConnector::complete_write(int32_t dp_rank,
   }
   finalize_host_blocks(result.outcome == Outcome::SUCCEEDED,
                        std::move(write.host_blocks),
-                       write.block_types,
-                       std::move(write.event_data),
-                       *host_manager(dp_rank));
+                       std::move(write.event_data));
   if (snapshot.empty()) {
     return;
   }
@@ -861,7 +823,7 @@ void HostKVConnector::complete_write(int32_t dp_rank,
                             -1,
                             snapshot[i].get_immutable_hash_value(),
                             TransferType::H2G,
-                            write.block_types[i]);
+                            snapshot[i].manager()->block_type());
     }
   }
   CHECK_EQ(snapshot.size(), mappings.size());
@@ -953,24 +915,24 @@ void HostKVConnector::prepare_prefill_writeback(int32_t dp_rank, Batch& batch) {
     const size_t end =
         std::min<size_t>(seq->num_prompt_tokens(), ready + budget);
     const auto prefix = store_prefix(*seq, *host, end);
-    for (const auto& [type, entry] : host->leaf_entries()) {
-      const auto pages = device.blocks(type);
-      auto& slots = *staging.mutable_blocks(type);
+    for (const auto& [id, entry] : host->partition_entries()) {
+      const auto pages = device.blocks(id);
+      auto& slots = *staging.mutable_blocks(id);
       if (slots.empty() || pages.empty()) {
         continue;
       }
       const size_t width = entry.leaf->block_size();
-      const auto claim =
-          [&, &type = type, &entry = entry](
-              size_t index, const Block& source, const uint8_t* hash) {
-            Block& slot = slots[index];
-            if (auto reservation = reserve_slot(source, slot, type, hash)) {
-              capture_prefix_data(
-                  reservation->write, *seq, *entry.leaf, index, prefix);
-              write->append(std::move(reservation->write));
-            }
-          };
-      if (type == BlockType::LINEAR) {
+      const auto claim = [&, &entry = entry](size_t index,
+                                             const Block& source,
+                                             const uint8_t* hash) {
+        Block& slot = slots[index];
+        if (auto reservation = reserve_slot(source, slot, hash)) {
+          capture_prefix_data(
+              reservation->write, *seq, *entry.leaf, index, prefix);
+          write->append(std::move(reservation->write));
+        }
+      };
+      if (entry.leaf->cache_retention() == CacheRetention::RECURRENT) {
         // This checkpoint belongs to the previous chunk. With no spare device
         // slot the current forward overwrites its only live copy.
         if (ready == 0 || ready % width != 0 || is_loading(seq)) {
@@ -1020,17 +982,16 @@ void HostKVConnector::save(Sequence* sequence, bool defer_checkpoint) {
   const size_t completed_tokens = hbm_state.kv_cache_tokens_num();
   const auto prefix = store_prefix(*sequence, *host, completed_tokens);
   KVCacheState& host_state = sequence->host_kv_state();
-  for (const auto& [type, entry] : host->leaf_entries()) {
-    std::vector<Block>* hbm_blocks = hbm_state.mutable_blocks(type);
-    std::vector<Block>* host_blocks = host_state.mutable_blocks(type);
+  for (const auto& [id, entry] : host->partition_entries()) {
+    std::vector<Block>* hbm_blocks = hbm_state.mutable_blocks(id);
+    std::vector<Block>* host_blocks = host_state.mutable_blocks(id);
     const size_t block_size = entry.leaf->block_size();
-    if (type == BlockType::LINEAR) {
+    if (entry.leaf->cache_retention() == CacheRetention::RECURRENT) {
       if (defer_checkpoint || !sequence->is_prefill_stage() ||
           hbm_blocks->size() < 2) {
         continue;
       }
-      const size_t checkpoint_count =
-          hbm_state.num_cached_blocks(BlockType::LINEAR);
+      const size_t checkpoint_count = hbm_state.num_cached_blocks(id);
       if (checkpoint_count == 0 || checkpoint_count > host_blocks->size()) {
         continue;
       }
@@ -1042,7 +1003,6 @@ void HostKVConnector::save(Sequence* sequence, bool defer_checkpoint) {
       }
       if (auto reserved = reserve_slot(hbm_block,
                                        host_destination,
-                                       type,
                                        hbm_block.get_immutable_hash_value())) {
         capture_prefix_data(reserved->write,
                             *sequence,
@@ -1058,7 +1018,8 @@ void HostKVConnector::save(Sequence* sequence, bool defer_checkpoint) {
     size_t completed_blocks = completed_tokens / block_size;
     const size_t num_lookahead_tokens =
         entry.leaf->options().num_lookahead_tokens();
-    const bool needs_sequence_hash = !entry.supports_prefix_cache;
+    const bool needs_sequence_hash =
+        !entry.leaf->options().enable_prefix_cache();
     Slice<XXH3Key> hashes;
     if (needs_sequence_hash) {
       hashes = sequence->block_hashes(static_cast<uint32_t>(block_size),
@@ -1088,7 +1049,7 @@ void HostKVConnector::save(Sequence* sequence, bool defer_checkpoint) {
       const auto* hash = needs_sequence_hash
                              ? hashes[i].data
                              : hbm_block.get_immutable_hash_value();
-      if (auto reserved = reserve_slot(hbm_block, host_block, type, hash)) {
+      if (auto reserved = reserve_slot(hbm_block, host_block, hash)) {
         capture_prefix_data(reserved->write, *sequence, *entry.leaf, i, prefix);
         pending_writes_[dp_rank].enqueue(
             std::make_shared<HostPrefixWrite>(std::move(reserved->write)));
@@ -1106,7 +1067,6 @@ void HostKVConnector::submit_pending() {
     auto write = std::make_shared<WriteReservation>();
     write->sources.reserve(queued);
     write->host_blocks.reserve(queued);
-    write->block_types.reserve(queued);
     std::shared_ptr<HostPrefixWrite> page;
     while (pending_writes_[rank].try_dequeue(page)) {
       write->append(std::move(*page));

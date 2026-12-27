@@ -387,8 +387,7 @@ bool KVCacheManager::allocate(Sequence* sequence, size_t num_tokens) {
   KVCacheState& device_state = sequence->kv_state();
   CHECK_LE(device_state.kv_cache_tokens_num(), restore_tokens);
   CHECK_LE(restore_tokens, num_tokens);
-  const std::map<BlockType, size_t> previous_cached_blocks =
-      device_state.num_cached_blocks();
+  const auto previous_cached_blocks = device_state.num_cached_blocks();
   const bool cache_prefix =
       !hierarchy_connector_->is_restoring(sequence) &&
       restore_tokens == device_state.kv_cache_tokens_num();
