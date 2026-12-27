@@ -15,18 +15,17 @@ limitations under the License.
 
 #pragma once
 
+#include <cstdint>
 #include <functional>
 #include <mutex>
 #include <unordered_map>
 
-#include "xllm/core/distributed_runtime/collective_service.h"
+#include "xllm-omni/proto/dit.pb.h"
 
 namespace xllm_omni {
 
-class DiTCollectiveService final : public xllm::CollectiveService {
+class DiTCollectiveService final : public xllm::proto::DiTCollective {
  public:
-  using xllm::CollectiveService::CollectiveService;
-
   using CheckpointHandler = std::function<bool(int32_t)>;
   uint64_t track_forward(CheckpointHandler handler);
   void finish_forward(uint64_t id);

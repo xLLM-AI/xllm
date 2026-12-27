@@ -29,13 +29,13 @@ limitations under the License.
 #include "xllm-omni/core/framework/model_context/dit_model_context.h"
 #include "xllm-omni/core/framework/model_loader/dit_model_loader.h"
 #include "xllm-omni/core/runtime/py_dit_model.h"
+#include "xllm-omni/proto/dit.pb.h"
 #include "xllm/core/common/metrics.h"
 #include "xllm/core/framework/parallel_state/parallel_state.h"
 #include "xllm/core/util/tensor_helper.h"
 #include "xllm/core/util/tensor_options.h"
 #include "xllm/core/util/timer.h"
 #include "xllm/core/util/utils.h"
-#include "xllm/proto/worker.pb.h"
 
 DEFINE_COUNTER(dit_checkpoint_failures_total,
                "Failed DiT progress and cancellation checkpoint RPCs");
@@ -137,7 +137,7 @@ DiTForwardOutput DiTWorker::step(const DiTForwardInput& inputs) {
         request.set_progress(total > 0 ? 100LL * step / total : 0);
         xllm::proto::DiTDecision result;
         brpc::Controller ctrl;
-        xllm::proto::Collective_Stub(checkpoint_channel_.get())
+        xllm::proto::DiTCollective_Stub(checkpoint_channel_.get())
             .Checkpoint(&ctrl, &request, &result, /*done=*/nullptr);
         if (ctrl.Failed()) {
           COUNTER_ADD(dit_checkpoint_failures_total, 1);

@@ -3,9 +3,7 @@ include(proto_library)
 
 set(XLLM_PROTO_DIR "${XLLM_ROOT}/xllm/proto"
     CACHE PATH "Directory containing the paired xLLM public protobuf schemas")
-set(XLLM_OMNI_PROTO_DIR "${XLLM_ROOT}/xllm-omni/proto"
-    CACHE PATH "Directory containing the paired xLLM Omni protobuf schemas")
-set(Protobuf_IMPORT_DIRS ${XLLM_PROTO_DIR} ${XLLM_OMNI_PROTO_DIR})
+set(Protobuf_IMPORT_DIRS ${XLLM_PROTO_DIR})
 
 proto_library(
   NAME
@@ -33,14 +31,12 @@ proto_library(
     ${XLLM_PROTO_DIR}/disagg_pd.proto
     ${XLLM_PROTO_DIR}/kv_cache.proto
     ${XLLM_PROTO_DIR}/model_memory_dist.proto
+    ${XLLM_PROTO_DIR}/http.proto
     ${XLLM_PROTO_DIR}/xllm_service.proto
     ${XLLM_PROTO_DIR}/embedding.proto
     ${XLLM_PROTO_DIR}/tensor.proto
     ${XLLM_PROTO_DIR}/multimodal.proto
-    ${XLLM_OMNI_PROTO_DIR}/image_generation.proto
     ${XLLM_PROTO_DIR}/audio_transcription.proto
-    ${XLLM_OMNI_PROTO_DIR}/cache_dit.proto
-    ${XLLM_OMNI_PROTO_DIR}/video_generation.proto
     ${XLLM_PROTO_DIR}/rerank.proto
     ${XLLM_PROTO_DIR}/models.proto
 )

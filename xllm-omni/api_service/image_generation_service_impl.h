@@ -16,9 +16,9 @@ limitations under the License.
 #pragma once
 #include <absl/container/flat_hash_set.h>
 
+#include "xllm-omni/proto/image_generation.pb.h"
 #include "xllm/api_service/api_service_impl.h"
 #include "xllm/api_service/non_stream_call.h"
-#include "xllm/proto/image_generation.pb.h"
 
 namespace xllm_omni {
 

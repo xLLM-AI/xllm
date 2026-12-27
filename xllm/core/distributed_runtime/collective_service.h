@@ -28,7 +28,7 @@ limitations under the License.
 
 namespace xllm {
 
-class CollectiveService : public proto::Collective {
+class CollectiveService final : public proto::Collective {
  public:
   explicit CollectiveService(int32_t total_num);
   ~CollectiveService() override = default;

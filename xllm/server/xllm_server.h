@@ -35,17 +35,21 @@ class PDService;
 class WorkerEndpoint;
 
 class APIService;
+class BackendService;
 
 class XllmServer final {
  public:
   XllmServer();
   ~XllmServer();
 
-  bool start(std::unique_ptr<APIService> api_service);
+  bool start(std::unique_ptr<APIService> api_service,
+             std::unique_ptr<BackendService> backend_service);
   bool start(std::unique_ptr<PDService> pd_service);
-  bool start(std::shared_ptr<CollectiveService> collective_service,
-             const std::string& addr,
-             const std::string& server_name);
+  bool start(
+      std::shared_ptr<CollectiveService> collective_service,
+      const std::string& addr,
+      const std::string& server_name,
+      std::shared_ptr<google::protobuf::Service> backend_service = nullptr);
   bool start(std::shared_ptr<WorkerEndpoint> worker_service,
              const std::string& addr);
   bool start(std::shared_ptr<google::protobuf::Service> service,
@@ -65,7 +69,8 @@ class XllmServer final {
   bool create_server(google::protobuf::Service* service,
                      const std::string& addr,
                      int port,
-                     const std::string& server_name);
+                     const std::string& server_name,
+                     google::protobuf::Service* backend_service = nullptr);
 
  private:
   bool has_initialized_ = false;

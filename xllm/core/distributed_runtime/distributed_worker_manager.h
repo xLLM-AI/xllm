@@ -15,6 +15,8 @@ limitations under the License.
 
 #pragma once
 
+#include <google/protobuf/service.h>
+
 #include <atomic>
 #include <cstdint>
 #include <memory>
@@ -34,7 +36,6 @@ class KVCacheManager;
 class WorkerServer;
 class WorkerClient;
 class WorkerTransport;
-class CollectiveService;
 class ThreadPool;
 class DistributedWorkerManagerTest;
 class ModelResidencyCoordinatorTest;
@@ -48,7 +49,7 @@ class DistributedWorkerManager final {
   explicit DistributedWorkerManager(
       const runtime::Options& options,
       WorkerEndpointFactory factory = {},
-      std::shared_ptr<CollectiveService> collective_service = nullptr);
+      std::shared_ptr<google::protobuf::Service> backend_collective = nullptr);
   ~DistributedWorkerManager();
 
   // Only the leader node creates clients for all global ranks.
@@ -103,14 +104,15 @@ class DistributedWorkerManager final {
 
   void start_worker_servers(const runtime::Options& options,
                             const WorkerEndpointFactory& factory);
-  void connect_worker_clients(const runtime::Options& options,
-                              const std::string& master_node_addr);
+  void connect_worker_clients(
+      const runtime::Options& options,
+      const std::string& master_node_addr,
+      std::shared_ptr<google::protobuf::Service> backend_collective);
   void ensure_link_threadpool();
   void wait_for_worker_servers() const;
   void start_health_checks();
 
   std::string collective_server_name_;
-  std::shared_ptr<CollectiveService> collective_service_;
   std::vector<std::shared_ptr<WorkerClient>> worker_clients_;
   // Shared engines must not interleave cluster and weight-transfer operations.
   std::mutex link_mutex_;

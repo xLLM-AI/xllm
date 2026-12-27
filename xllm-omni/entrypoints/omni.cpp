@@ -56,13 +56,11 @@ std::unique_ptr<xllm::Master> make_master(const xllm::Options& options) {
   return std::make_unique<DiTMaster>(options);
 }
 
-std::unique_ptr<xllm::APIService> make_service(
+std::unique_ptr<xllm::BackendService> make_service(
     xllm::Master* master,
-    const std::vector<std::string>& names,
-    const std::vector<std::string>& repositories,
-    const std::vector<std::string>& versions) {
-  return std::make_unique<DiTAPIService>(
-      static_cast<DiTMaster*>(master), names, repositories, versions);
+    const std::vector<std::string>& names) {
+  return std::make_unique<DiTAPIService>(static_cast<DiTMaster*>(master),
+                                         names);
 }
 
 }  // namespace

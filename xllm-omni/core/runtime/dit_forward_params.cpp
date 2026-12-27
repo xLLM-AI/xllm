@@ -23,10 +23,10 @@ limitations under the License.
 #include <utility>
 
 #include "xllm-omni/core/framework/request/dit_input_sources.h"
+#include "xllm-omni/proto/dit.pb.h"
 #include "xllm/core/util/tensor_codec.h"
 #include "xllm/core/util/utils.h"
 #include "xllm/proto/tensor.pb.h"
-#include "xllm/proto/worker.pb.h"
 
 namespace xllm_omni {
 

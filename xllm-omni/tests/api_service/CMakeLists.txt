@@ -12,4 +12,19 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+include(cc_test)
+
 omni_cpu_test_sources(video_service_test.cpp)
+
+# Keep the host process free of statically linked Omni objects.
+cc_test(
+  NAME
+    omni_service_load_test
+  CPU_ONLY
+  SRCS
+    omni_service_load_test.cpp
+  DEPS
+    XLLM::core
+    GTest::gtest_main
+)
+add_dependencies(omni_service_load_test xllm_omni)

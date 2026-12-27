@@ -17,6 +17,7 @@ syntax = "proto3";
 
 package xllm.proto;
 option cc_enable_arenas = true;
+option cc_generic_services = true;
 
 import "cache_dit.proto";
 import "model_execution.proto";
@@ -120,4 +121,13 @@ message DiTCheckpoint {
 
 message DiTDecision {
   bool cancelled = 1;
+}
+
+// These services share the existing worker and rendezvous ports.
+service DiTWorker {
+  rpc ExecuteDITModel(DITForwardRequest) returns (DITForwardResponse);
+}
+
+service DiTCollective {
+  rpc Checkpoint(DiTCheckpoint) returns (DiTDecision);
 }

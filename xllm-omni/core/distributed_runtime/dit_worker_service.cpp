@@ -105,33 +105,34 @@ void DiTWorkerService::InitModel(google::protobuf::RpcController* controller,
   });
 }
 
-void DiTWorkerService::ExecuteDITModel(
+void DiTWorkerService::ExecutionService::ExecuteDITModel(
     google::protobuf::RpcController* controller,
     const xllm::proto::DITForwardRequest* request,
     xllm::proto::DITForwardResponse* response,
     google::protobuf::Closure* done) {
-  executor_.schedule([this, controller, request, response, done] {
-    brpc::ClosureGuard guard(done);
-    if (!initialized_) {
-      controller->SetFailed("Worker is not initialized");
-      return;
-    }
-    xllm::Timer timer;
-    if (!request->has_packed_input()) {
-      controller->SetFailed("DIT requires a packed input payload");
-      return;
-    }
-    DiTForwardInput input;
-    if (!input.from_packed_proto(request->packed_input())) {
-      controller->SetFailed("Invalid DIT input domain, schema, or layout");
-      return;
-    }
-    if (!encode_dit_output(worker_->step(input), response)) {
-      controller->SetFailed("Failed to serialize DIT model output");
-      return;
-    }
-    COUNTER_ADD(worker_service_latency_seconds, timer.elapsed_seconds());
-  });
+  owner_.executor_.schedule(
+      [&owner = owner_, controller, request, response, done] {
+        brpc::ClosureGuard guard(done);
+        if (!owner.initialized_) {
+          controller->SetFailed("Worker is not initialized");
+          return;
+        }
+        xllm::Timer timer;
+        if (!request->has_packed_input()) {
+          controller->SetFailed("DIT requires a packed input payload");
+          return;
+        }
+        DiTForwardInput input;
+        if (!input.from_packed_proto(request->packed_input())) {
+          controller->SetFailed("Invalid DIT input domain, schema, or layout");
+          return;
+        }
+        if (!encode_dit_output(owner.worker_->step(input), response)) {
+          controller->SetFailed("Failed to serialize DIT model output");
+          return;
+        }
+        COUNTER_ADD(worker_service_latency_seconds, timer.elapsed_seconds());
+      });
 }
 
 void DiTWorkerService::poll(

@@ -65,7 +65,7 @@ BUILD_EXPORT: bool = True
 def _stage_native_sdk(cmake_cmd: str, cmake_dir: str, extdir: str, env: dict[str, str]) -> None:
     """Stage the native extension SDK and its shared core in the wheel."""
     # Remove headers from previous builds so renamed or deleted APIs do not ship.
-    for relative_path in ("include/xllm", "lib/cmake/XLLMNative"):
+    for relative_path in ("include/xllm", "include/xllm-omni", "lib/cmake/XLLMNative"):
         destination = os.path.join(extdir, relative_path)
         if os.path.isdir(destination):
             shutil.rmtree(destination)
@@ -565,19 +565,22 @@ class ExtBuild(build_ext):
 
         # Stage the backend only after the host and its Python package are in
         # place. Both builds write to the same wheel staging directory.
-        if self.device != "npu":
+        omni_dir = Path(self.base_dir) / "xllm-omni"
+        has_omni = omni_dir.is_dir()
+        if self.device != "npu" or not has_omni:
             Path(extdir, "libxllm_omni.so").unlink(missing_ok=True)
-        subprocess.check_call(
-            [
-                sys.executable,
-                "setup.py",
-                "build" if self.device == "npu" else "build_py",
-                "--build-lib",
-                os.path.dirname(extdir),
-            ],
-            cwd=os.path.join(self.base_dir, "xllm-omni"),
-            env={**env, "XLLM_BUILD_DIR": cmake_dir},
-        )
+        if has_omni:
+            subprocess.check_call(
+                [
+                    sys.executable,
+                    "setup.py",
+                    "build" if self.device == "npu" else "build_py",
+                    "--build-lib",
+                    os.path.dirname(extdir),
+                ],
+                cwd=omni_dir,
+                env={**env, "XLLM_BUILD_DIR": cmake_dir},
+            )
 
         # Operators come from CANN and xllm-kernel; remove old vendor bundles.
         legacy_opp = os.path.join(extdir, "opp")

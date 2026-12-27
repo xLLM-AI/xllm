@@ -18,6 +18,7 @@ limitations under the License.
 #include <brpc/callback.h>
 #include <brpc/closure_guard.h>
 #include <brpc/controller.h>
+#include <brpc/server.h>
 #include <butil/iobuf.h>
 #include <google/protobuf/io/zero_copy_stream_impl_lite.h>
 #include <google/protobuf/util/json_util.h>
@@ -33,7 +34,6 @@ limitations under the License.
 #include "xllm/api_service/rpc_request_metrics.h"
 #include "xllm/core/common/constants.h"
 #include "xllm/core/common/metrics.h"
-#include "xllm/core/framework/config/distributed_config.h"
 #include "xllm/core/util/closure_guard.h"
 
 namespace xllm_omni {
@@ -130,28 +130,20 @@ void media_generation_http_impl(std::unique_ptr<Service>& service,
 
 }  // namespace
 
-DiTAPIService::DiTAPIService(
-    DiTMaster* master,
-    const std::vector<std::string>& model_names,
-    const std::vector<std::string>& model_repository_names,
-    const std::vector<std::string>& model_versions)
-    : xllm::APIService(master,
-                       model_names,
-                       model_repository_names,
-                       model_versions) {
-  if (xllm::DistributedConfig::get_instance().node_rank() == 0) {
-    image_generation_service_impl_ =
-        std::make_unique<ImageGenerationServiceImpl>(master, model_names);
-    video_generation_service_impl_ =
-        std::make_unique<VideoGenerationServiceImpl>(master, model_names);
-  }
-}
+DiTAPIService::DiTAPIService(DiTMaster* master,
+                             const std::vector<std::string>& model_names)
+    : image_generation_service_impl_(
+          std::make_unique<ImageGenerationServiceImpl>(master, model_names)),
+      video_generation_service_impl_(
+          std::make_unique<VideoGenerationServiceImpl>(master, model_names)) {}
 
-std::string DiTAPIService::additional_routes() const {
-  return "v1/image/generation => ImageGenerationHttp,"
-         "v1/video/generation => VideoGenerationHttp,"
-         "v1/videos => AsyncVideoGenerationHttp,"
-         "v1/videos/* => AsyncVideoGenerationHttp";
+bool DiTAPIService::register_service(brpc::Server& server) {
+  constexpr const char* kRoutes =
+      "v1/image/generation => ImageGenerationHttp,"
+      "v1/video/generation => VideoGenerationHttp,"
+      "v1/videos => AsyncVideoGenerationHttp,"
+      "v1/videos/* => AsyncVideoGenerationHttp";
+  return server.AddService(this, brpc::SERVER_DOESNT_OWN_SERVICE, kRoutes) == 0;
 }
 
 void DiTAPIService::ImageGeneration(
@@ -187,18 +179,12 @@ void DiTAPIService::ImageGenerationHttp(
 
   auto* ctrl = static_cast<brpc::Controller*>(controller);
   xllm::api_service::ensure_http_x_request_id(ctrl);
-  if (!image_generation_service_impl_) {
-    ctrl->SetFailed("ImageGeneration service is not available on this server");
-    return;
-  }
   media_generation_http_impl<ImageGenerationCall>(
       image_generation_service_impl_, done_guard, ctrl, request, response);
 }
 
 void DiTAPIService::prepare_for_shutdown() {
-  if (video_generation_service_impl_) {
-    video_generation_service_impl_->prepare_for_shutdown();
-  }
+  video_generation_service_impl_->prepare_for_shutdown();
 }
 
 void DiTAPIService::VideoGeneration(
@@ -240,10 +226,6 @@ void DiTAPIService::AsyncVideoGenerationHttp(
       },
       ctrl,
       done));
-  if (!video_generation_service_impl_) {
-    ctrl->http_response().set_status_code(404);
-    return;
-  }
   video_generation_service_impl_->process_jobs(ctrl, guard.release());
 }
 
@@ -265,10 +247,6 @@ void DiTAPIService::VideoGenerationHttp(
 
   auto* ctrl = static_cast<brpc::Controller*>(controller);
   xllm::api_service::ensure_http_x_request_id(ctrl);
-  if (!video_generation_service_impl_) {
-    ctrl->SetFailed("VideoGeneration service is not available on this server");
-    return;
-  }
   media_generation_http_impl<VideoGenerationCall>(
       video_generation_service_impl_, done_guard, ctrl, request, response);
 }

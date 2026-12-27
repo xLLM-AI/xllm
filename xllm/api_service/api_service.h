@@ -37,7 +37,7 @@ class SampleServiceImpl;
 class SpeechToTextServiceImpl;
 class ServiceImplFactory;
 
-class APIService : public proto::XllmAPIService {
+class APIService final : public proto::XllmAPIService {
   friend class ServiceImplFactory;
 
  public:
@@ -46,8 +46,6 @@ class APIService : public proto::XllmAPIService {
              const std::vector<std::string>& model_repository_names,
              const std::vector<std::string>& model_versions);
   ~APIService() override;
-  virtual void prepare_for_shutdown() {}
-  virtual std::string additional_routes() const { return {}; }
 
   void Completions(::google::protobuf::RpcController* controller,
                    const proto::CompletionRequest* request,

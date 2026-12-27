@@ -13,13 +13,21 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
+#include <brpc/channel.h>
+#include <brpc/controller.h>
 #include <gtest/gtest.h>
 #include <torch/torch.h>
+
+#include <chrono>
+#include <memory>
 
 #include "xllm-omni/core/distributed_runtime/dit_collective_service.h"
 #include "xllm-omni/core/distributed_runtime/dit_worker_model_codec.h"
 #include "xllm-omni/core/runtime/dit_forward_params.h"
+#include "xllm-omni/proto/dit.pb.h"
+#include "xllm/core/distributed_runtime/collective_service.h"
 #include "xllm/proto/worker.pb.h"
+#include "xllm/server/xllm_server.h"
 
 namespace xllm_omni {
 namespace {
@@ -38,8 +46,41 @@ void expect_original_dit_output(const DiTForwardOutput& output) {
       torch::equal(output.audio_tensors[0], torch::tensor({0.75f, 1.0f})));
 }
 
+TEST(DiTProtocolTest, CheckpointsShareTheRendezvousPort) {
+  auto rendezvous = std::make_shared<xllm::CollectiveService>(1);
+  auto checkpoints = std::make_shared<DiTCollectiveService>();
+  xllm::XllmServer server;
+  ASSERT_TRUE(
+      server.start(rendezvous, "127.0.0.1:0", "Collective", checkpoints));
+  brpc::Channel channel;
+  ASSERT_EQ(channel.Init(server.listen_address().c_str(), nullptr), 0);
+
+  xllm::proto::AddressInfo address;
+  address.set_address("127.0.0.1:1234");
+  xllm::proto::CommUniqueIdList ids;
+  brpc::Controller sync;
+  xllm::proto::Collective_Stub control(&channel);
+  control.Sync(&sync, &address, &ids, nullptr);
+  ASSERT_FALSE(sync.Failed()) << sync.ErrorText();
+  const auto workers = rendezvous->wait_until(std::chrono::steady_clock::now());
+  ASSERT_TRUE(workers.has_value());
+  EXPECT_EQ(workers->at(0), address.address());
+
+  xllm::proto::DiTCheckpoint request;
+  request.set_control_id(checkpoints->track_forward(
+      [](int32_t progress) { return progress >= 50; }));
+  request.set_progress(60);
+  xllm::proto::DiTDecision decision;
+  brpc::Controller checkpoint;
+  xllm::proto::DiTCollective_Stub feedback(&channel);
+  feedback.Checkpoint(&checkpoint, &request, &decision, nullptr);
+  ASSERT_FALSE(checkpoint.Failed()) << checkpoint.ErrorText();
+  EXPECT_TRUE(decision.cancelled());
+  checkpoints->finish_forward(request.control_id());
+}
+
 TEST(DiTProtocolTest, CancellationOnlyReachesTheActiveForward) {
-  DiTCollectiveService service(/*total_num=*/2);
+  DiTCollectiveService service;
   int32_t progress = 0;
   const auto first = service.track_forward([](int32_t) { return true; });
   const auto second = service.track_forward([&](int32_t value) {

@@ -72,15 +72,23 @@ bool XllmServer::start(std::unique_ptr<PDService> pd_service) {
   return true;
 }
 
-bool XllmServer::start(std::shared_ptr<CollectiveService> collective_service,
-                       const std::string& addr,
-                       const std::string& server_name) {
-  if (!create_server(collective_service.get(), addr, -1, server_name)) {
+bool XllmServer::start(
+    std::shared_ptr<CollectiveService> collective_service,
+    const std::string& addr,
+    const std::string& server_name,
+    std::shared_ptr<google::protobuf::Service> backend_service) {
+  if (!create_server(collective_service.get(),
+                     addr,
+                     -1,
+                     server_name,
+                     backend_service.get())) {
     return false;
   }
 
   running_thread_ = std::make_unique<std::thread>(
-      [this, collective_service = std::move(collective_service)]() {
+      [this,
+       collective_service = std::move(collective_service),
+       backend_service = std::move(backend_service)]() {
         has_initialized_ = true;
         server_->Join();
       });
@@ -91,7 +99,11 @@ bool XllmServer::start(std::shared_ptr<CollectiveService> collective_service,
 bool XllmServer::start(std::shared_ptr<WorkerEndpoint> worker_service,
                        const std::string& addr) {
   worker_service_ = worker_service;
-  return create_server(worker_service.get(), addr, -1, "DistributeWorker");
+  return create_server(worker_service.get(),
+                       addr,
+                       -1,
+                       "DistributeWorker",
+                       worker_service->backend_service());
 }
 
 bool XllmServer::start(std::shared_ptr<google::protobuf::Service> service,
@@ -114,9 +126,16 @@ brpc::ServerOptions XllmServer::make_server_options() {
 bool XllmServer::create_server(google::protobuf::Service* service,
                                const std::string& addr,
                                int port,
-                               const std::string& server_name) {
+                               const std::string& server_name,
+                               google::protobuf::Service* backend_service) {
   server_ = std::make_unique<brpc::Server>();
   if (!configure_generic_server(server_.get(), service, server_name)) {
+    return false;
+  }
+  if (backend_service && !configure_generic_server(
+                             server_.get(),
+                             backend_service,
+                             backend_service->GetDescriptor()->full_name())) {
     return false;
   }
 

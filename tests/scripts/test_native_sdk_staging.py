@@ -70,6 +70,8 @@ target_include_directories(xxHash::xxhash INTERFACE "${{CMAKE_CURRENT_SOURCE_DIR
 target_compile_definitions(glog::glog INTERFACE XLLM_SDK_LOGGING_HEADERS)
 target_link_options(glog::glog INTERFACE -Wl,--xllm-sdk-must-not-link-host-dependencies)
 include("{repo}/cmake/native_extension.cmake")
+add_library(xllm_proto INTERFACE "${{CMAKE_CURRENT_BINARY_DIR}}/xllm/proto/example.pb.h")
+xllm_install_proto_headers(xllm_proto xllm/proto)
 add_library(sdk_fixture SHARED sdk_fixture.cpp)
 target_link_libraries(sdk_fixture PRIVATE XLLM::native_extension)
 install(FILES runtime.txt DESTINATION bin)
@@ -83,6 +85,7 @@ install(FILES runtime.txt DESTINATION bin)
             "core/common/native_library_build_info.h",
             "core/common/xllm_build_info.h",
             "proto/example.pb.h",
+            "proto/retired.pb.h",
         ):
             path = self.build / "xllm" / name
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -130,6 +133,7 @@ install(FILES runtime.txt DESTINATION bin)
                 ):
                     path = self.package / "include/xllm/xllm-kernel/csrc/npu" / adapter / header
                     self.assertEqual(path.is_file(), npu)
+                self.assertFalse((self.package / "include/xllm/proto/retired.pb.h").exists())
                 self.assertFalse((self.package / "include/xllm/ignored.cpp").exists())
                 self.assertFalse((self.package / "bin").exists())
                 for path in (self.package / "lib/cmake/XLLMNative").glob("*.cmake"):
@@ -137,9 +141,13 @@ install(FILES runtime.txt DESTINATION bin)
                     self.assertNotIn(str(self.source), contents)
                     self.assertNotIn(str(self.build), contents)
 
+        stale_omni_header = self.package / "include/xllm-omni/proto/retired.pb.h"
+        stale_omni_header.parent.mkdir(parents=True)
+        stale_omni_header.touch()
         (self.source / "xllm/core/common/native_library.h").unlink()
         self._configure()
         self._stage()
+        self.assertFalse(stale_omni_header.exists())
         self.assertFalse((self.package / "include/xllm/core/common/native_library.h").exists())
         self.assertFalse((self.package / "include/xllm/xllm-kernel/csrc/npu").exists())
 

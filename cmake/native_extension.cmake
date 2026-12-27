@@ -108,9 +108,6 @@ install(FILES
   ${PROJECT_BINARY_DIR}/xllm/core/common/native_library_build_info.h
   ${PROJECT_BINARY_DIR}/xllm/core/common/xllm_build_info.h
   DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/xllm/core/common COMPONENT native_sdk)
-install(DIRECTORY ${PROJECT_BINARY_DIR}/xllm/proto/
-  DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/xllm/proto COMPONENT native_sdk
-  FILES_MATCHING PATTERN "*.pb.h")
 install(FILES "${_xllm_xxhash_include_dir}/xxhash.h"
   DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/xllm COMPONENT native_sdk)
 if(USE_NPU)
@@ -128,6 +125,15 @@ install(FILES
   ${PROJECT_BINARY_DIR}/XLLMNativeConfig.cmake
   ${CMAKE_CURRENT_LIST_DIR}/cc_library.cmake
   DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/XLLMNative COMPONENT native_sdk)
+
+# An incremental build may retain generated headers for schemas that have
+# moved to a backend. Only stage outputs of the current protobuf targets.
+function(xllm_install_proto_headers target directory)
+  get_target_property(headers ${target} SOURCES)
+  list(FILTER headers INCLUDE REGEX "[.]pb[.]h$")
+  install(FILES ${headers}
+    DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/${directory} COMPONENT native_sdk)
+endfunction()
 
 function(xllm_export_native_host target)
   # Embedded Python must resolve OpenSSL against its own shared library rather

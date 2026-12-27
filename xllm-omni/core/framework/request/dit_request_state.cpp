@@ -17,7 +17,7 @@ limitations under the License.
 
 #include <utility>
 
-#include "xllm/proto/worker.pb.h"
+#include "xllm-omni/proto/dit.pb.h"
 
 namespace xllm_omni {
 

@@ -103,10 +103,9 @@ void DistributedWorkerManager::connect_global_kv_store(
 DistributedWorkerManager::DistributedWorkerManager(
     const runtime::Options& options,
     WorkerEndpointFactory factory,
-    std::shared_ptr<CollectiveService> collective_service)
+    std::shared_ptr<google::protobuf::Service> backend_collective)
     : collective_server_name_("CollectiveServer" +
                               std::to_string(options.server_idx())),
-      collective_service_(std::move(collective_service)),
       worker_ready_(options.devices().size()) {
   const std::string master_node_addr = options.master_node_addr().value_or("");
   CHECK(!master_node_addr.empty()) << "master_node_addr is empty.";
@@ -127,7 +126,8 @@ DistributedWorkerManager::DistributedWorkerManager(
 
   start_worker_servers(options, factory);
   if (options.node_rank() == 0) {
-    connect_worker_clients(options, master_node_addr);
+    connect_worker_clients(
+        options, master_node_addr, std::move(backend_collective));
     start_health_checks();
   }
   wait_for_worker_servers();
@@ -517,23 +517,24 @@ void DistributedWorkerManager::start_worker_servers(
 
 void DistributedWorkerManager::connect_worker_clients(
     const runtime::Options& options,
-    const std::string& master_node_addr) {
+    const std::string& master_node_addr,
+    std::shared_ptr<google::protobuf::Service> backend_collective) {
   const auto& devices = options.devices();
   const int32_t each_node_ranks = static_cast<int32_t>(devices.size());
   const int32_t world_size = each_node_ranks * options.nnodes();
   const int32_t dp_local_tp_size = world_size / options.dp_size();
-  if (!collective_service_) {
-    collective_service_ = std::make_shared<CollectiveService>(world_size);
-  }
+  auto collective_service = std::make_shared<CollectiveService>(world_size);
   XllmServer* collective_server =
       ServerRegistry::get_instance().register_server(collective_server_name_);
-  CHECK(collective_server->start(
-      collective_service_, master_node_addr, collective_server_name_))
+  CHECK(collective_server->start(collective_service,
+                                 master_node_addr,
+                                 collective_server_name_,
+                                 std::move(backend_collective)))
       << "Failed to start collective server on address: " << master_node_addr;
 
-  const auto worker_addrs_map = collective_service_->wait();
+  const auto worker_addrs_map = collective_service->wait();
   shares_fabric_host_storage_ =
-      world_size > 1 && collective_service_->workers_share_ipc_namespace();
+      world_size > 1 && collective_service->workers_share_ipc_namespace();
   worker_clients_.reserve(world_size);
   for (int32_t rank = 0; rank < world_size; ++rank) {
     const auto it = worker_addrs_map.find(rank);

@@ -12,10 +12,42 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-set(omni_proto_sources
-  ${CMAKE_CURRENT_SOURCE_DIR}/cache_dit.proto
-  ${CMAKE_CURRENT_SOURCE_DIR}/dit.proto
-  ${CMAKE_CURRENT_SOURCE_DIR}/image_generation.proto
-  ${CMAKE_CURRENT_SOURCE_DIR}/video_generation.proto
-  PARENT_SCOPE
+# Import shared tensor, HTTP and execution types from the host SDK. The
+# backend owns all diffusion descriptors, including the internal worker RPCs.
+set(omni_schemas
+  cache_dit.proto
+  dit.proto
+  image_generation.proto
+  video_generation.proto
+  xllm_omni_service.proto
 )
+set(omni_proto_include "${CMAKE_CURRENT_BINARY_DIR}/include")
+set(omni_proto_output "${omni_proto_include}/xllm-omni/proto")
+file(MAKE_DIRECTORY "${omni_proto_output}")
+protobuf_generate(
+  LANGUAGE cpp
+  OUT_VAR omni_generated
+  PROTOC_OUT_DIR "${omni_proto_output}"
+  APPEND_PATH
+  IMPORT_DIRS "${XLLMNative_PROTO_DIR}"
+  PROTOS ${omni_schemas}
+)
+cc_library(
+  NAME
+    omni_proto
+  TYPE
+    OBJECT
+  SRCS
+    ${omni_generated}
+  INCLUDES
+    "${omni_proto_include}"
+  DEPS
+    XLLM::native_extension
+)
+if(TARGET xllm)
+  add_dependencies(omni_proto xllm)
+endif()
+
+list(FILTER omni_generated INCLUDE REGEX "[.]pb[.]h$")
+install(FILES ${omni_schemas} ${omni_generated}
+  DESTINATION include/xllm-omni/proto COMPONENT omni)

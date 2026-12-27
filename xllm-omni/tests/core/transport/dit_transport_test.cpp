@@ -28,12 +28,13 @@ limitations under the License.
 #include "xllm-omni/core/transport/dit_packed_codec.h"
 #include "xllm-omni/core/transport/dit_shared_memory_transport.h"
 #include "xllm-omni/core/transport/dit_worker_transport.h"
+#include "xllm-omni/proto/dit.pb.h"
 #include "xllm/core/framework/config/execution_config.h"
 #include "xllm/core/transport/worker_transport.h"
 
 namespace xllm_omni {
 namespace {
-class EchoDiTService final : public xllm::proto::DistributeWorker {
+class EchoDiTService final : public xllm::proto::DiTWorker {
  public:
   void ExecuteDITModel(google::protobuf::RpcController* controller,
                        const xllm::proto::DITForwardRequest* request,

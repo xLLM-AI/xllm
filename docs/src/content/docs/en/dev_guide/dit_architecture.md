@@ -27,9 +27,23 @@ summarizes the paths implemented for each model family.
 The NPU wheel builds `xllm-kernel`, then `xllm`, then `xllm-omni`.
 [`setup.py`](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/setup.py) packages `libxllm_omni.so` beside the server and
 installs `python/dit` as `xllm.python.dit`. The server, Python bindings, spawned workers and
-Omni link the same `libxllm_core.so`. The runtime owns the process's registries,
-flags and protobuf descriptors. The [Omni schemas](https://github.com/xLLM-AI/xllm/tree/main/xllm-omni/proto)
-are compiled with the shared API and worker services.
+Omni link the same `libxllm_core.so`. The runtime owns the registries,
+flags and common worker protocol. Omni compiles all diffusion schemas into
+`libxllm_omni.so`, including the image and video APIs, execution messages
+and Cache-DiT parameters. The host can build without the Omni sources.
+
+The DiT backend registers [`xllm.proto.XllmOmniAPIService`](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/proto/xllm_omni_service.proto)
+on the host port. Native brpc clients must regenerate their stubs and call
+`ImageGeneration` and `VideoGeneration` on this service. HTTP clients keep
+`/v1/image/generation`, `/v1/video/generation`, `/v1/videos` and the video job
+paths. The host still serves `/v1/models` and management endpoints.
+`xllm-service` builds against `XllmAPIService` using only the host schemas.
+
+The internal [DiT services](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/proto/dit.proto)
+reuse the existing worker and master ports. `DiTWorker.ExecuteDITModel`
+shares a connection with worker health checks and model initialization.
+`DiTCollective.Checkpoint` handles progress and cancellation alongside
+`Collective.Sync`. Upgrade the master and workers together.
 
 | Boundary | Responsibility |
 | --- | --- |

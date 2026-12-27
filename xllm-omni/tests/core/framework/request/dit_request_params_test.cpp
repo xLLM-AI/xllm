@@ -25,12 +25,12 @@ limitations under the License.
 
 #include "butil/base64.h"
 #include "xllm-omni/core/framework/config/dit_config.h"
+#include "xllm-omni/proto/image_generation.pb.h"
+#include "xllm-omni/proto/video_generation.pb.h"
 #include "xllm/core/framework/config/execution_config.h"
 #include "xllm/core/framework/config/load_config.h"
 #include "xllm/core/framework/config/model_config.h"
 #include "xllm/core/util/binary_payload.h"
-#include "xllm/proto/image_generation.pb.h"
-#include "xllm/proto/video_generation.pb.h"
 
 namespace xllm_omni {
 namespace {

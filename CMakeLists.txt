@@ -793,6 +793,6 @@ file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/mooncake_ha_runtime_libraries.txt"
 include(native_extension)
 add_subdirectory(xllm)
 add_subdirectory(tests)
-if(USE_NPU)
+if(USE_NPU AND IS_DIRECTORY "${PROJECT_SOURCE_DIR}/xllm-omni")
   add_subdirectory(xllm-omni)
 endif()

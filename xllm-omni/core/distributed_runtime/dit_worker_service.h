@@ -21,6 +21,7 @@ limitations under the License.
 #include <thread>
 
 #include "xllm-omni/core/runtime/dit_worker.h"
+#include "xllm-omni/proto/dit.pb.h"
 #include "xllm/core/distributed_runtime/worker_endpoint.h"
 #include "xllm/core/runtime/options.h"
 #include "xllm/core/util/threadpool.h"
@@ -39,6 +40,7 @@ class DiTWorkerService final : public xllm::WorkerEndpoint {
                   std::unique_ptr<xllm::SharedMemoryTransport> input,
                   std::unique_ptr<xllm::SharedMemoryTransport> output) override;
   void begin_shutdown() override;
+  xllm::proto::DiTWorker* backend_service() override { return &execution_; }
 
   void Hello(google::protobuf::RpcController* controller,
              const xllm::proto::Status* request,
@@ -48,12 +50,23 @@ class DiTWorkerService final : public xllm::WorkerEndpoint {
                  const xllm::proto::InitModelRequest* request,
                  xllm::proto::Status* response,
                  google::protobuf::Closure* done) override;
-  void ExecuteDITModel(google::protobuf::RpcController* controller,
-                       const xllm::proto::DITForwardRequest* request,
-                       xllm::proto::DITForwardResponse* response,
-                       google::protobuf::Closure* done) override;
 
  private:
+  // Control and execution are separate brpc services on one worker. Both
+  // submit work to the same device-bound executor.
+  class ExecutionService final : public xllm::proto::DiTWorker {
+   public:
+    explicit ExecutionService(DiTWorkerService& owner) : owner_(owner) {}
+
+    void ExecuteDITModel(google::protobuf::RpcController* controller,
+                         const xllm::proto::DITForwardRequest* request,
+                         xllm::proto::DITForwardResponse* response,
+                         google::protobuf::Closure* done) override;
+
+   private:
+    DiTWorkerService& owner_;
+  };
+
   void poll(std::unique_ptr<xllm::SharedMemoryTransport> output);
 
   const std::string master_address_;
@@ -65,7 +78,7 @@ class DiTWorkerService final : public xllm::WorkerEndpoint {
   std::unique_ptr<xllm::SharedMemoryTransport> input_;
   std::thread polling_thread_;
   std::atomic<bool> initialized_{false};
-  // Keep model loading and both transport paths on one device-bound thread.
+  ExecutionService execution_{*this};
   xllm::ThreadPool executor_;
 };
 

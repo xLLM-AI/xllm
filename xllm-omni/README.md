@@ -83,20 +83,46 @@ interfaces and messages use `xllm::` and `xllm::proto::`. The C entry points
 `xllm_native_library_build_info` and `xllm_server_backend` keep their exported names.
 
 Use `#include "xllm/..."` for host headers and `#include "xllm-omni/..."`
-for backend headers. The public worker and API services import the diffusion
-schemas from [proto](proto). The host generates both schema sets together
-and installs their C++ headers under `include/xllm/proto/`.
+for backend headers. The server, Python bindings, spawned workers and backend
+share `libxllm_core.so` through the `XLLM::core` target. The core owns the
+configuration, registries and distributed runtime. Device kernels live in
+`xllm-kernel`.
 
-The server, Python bindings, spawned workers and backend all link
-`libxllm_core.so`. It owns each process's configuration, registries, protobuf
-descriptors and distributed runtime. The standalone backend links the
-installed `XLLM::core` target and ships only the Omni module and Python code.
-Device kernels remain in `xllm-kernel`.
+## HTTP and native RPC clients
+
+A DiT server registers [`XllmOmniAPIService`](proto/xllm_omni_service.proto)
+on the same port as the host's model discovery and control endpoints.
+HTTP clients keep their existing paths. Native brpc clients should regenerate
+their stubs and use `xllm::proto::XllmOmniAPIService_Stub` for generation.
+The request and response fields are unchanged.
+
+| HTTP path | Method on `xllm.proto.XllmOmniAPIService` |
+| --- | --- |
+| `/v1/image/generation` | `ImageGenerationHttp` or the typed RPC `ImageGeneration` |
+| `/v1/video/generation` | `VideoGenerationHttp` or the typed RPC `VideoGeneration` |
+| `/v1/videos` and `/v1/videos/*` | `AsyncVideoGenerationHttp` |
+
+The host SDK installs shared schemas and headers in `include/xllm/proto/`,
+including the HTTP messages, tensor types and packed execution format.
+Omni compiles all five [diffusion schemas](proto) into `libxllm_omni.so`
+and installs the schemas and generated headers in `include/xllm-omni/proto/`.
+Use both directories on the protobuf import path when generating an Omni
+client. The host and `xllm-service` build without the Omni source directory.
+
+## Distributed RPCs
+
+The host registers `DistributeWorker` for worker initialization and health
+checks and `Collective` for rendezvous. On a DiT deployment, Omni registers
+two additional services from [dit.proto](proto/dit.proto) on those same
+ports. `DiTWorker.ExecuteDITModel` uses the worker connection, and
+`DiTCollective.Checkpoint` reports progress and checks for cancellation on
+the master connection. Upgrade the master and workers together.
 
 ## Verification
 
 The top-level test build registers `omni_server_load` to check dynamic loading,
-`xllm_omni_test` for CPU cases,
+`omni_service_load_test` to check that the module adds the diffusion RPCs
+to the host descriptor pool, `xllm_omni_test` for CPU cases,
 `dit_worker_service_test` for the NPU worker boundary and individual
 `python_tests.*` targets for the Python suites. See the
 [architecture guide](../docs/src/content/docs/en/dev_guide/dit_architecture.md)

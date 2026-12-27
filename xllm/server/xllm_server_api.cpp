@@ -18,7 +18,6 @@ limitations under the License.
 #include <glog/logging.h>
 #include <unistd.h>
 
-#include <array>
 #include <csignal>
 #include <cstdint>
 #include <memory>
@@ -29,6 +28,7 @@ limitations under the License.
 #include "core/framework/config/load_config.h"
 #include "core/framework/config/service_config.h"
 #include "server/health_reporter.h"
+#include "server/server_backend.h"
 #include "server/xllm_server.h"
 
 namespace xllm {
@@ -38,17 +38,19 @@ volatile std::sig_atomic_t g_quit_flag = 0;
 
 void quit_signal_handler(int /*signum*/) { g_quit_flag = 1; }
 
-constexpr const char* kApiServiceRoutes =
+constexpr const char* kModelRoutes =
     "v1/completions => CompletionsHttp,"
     "v1/sample => SampleHttp,"
     "v1/chat/completions => ChatCompletionsHttp,"
     "v1/embeddings => EmbeddingsHttp,"
-    "v1/models => ModelsHttp,"
     "v1/audio/transcriptions => AudioTranscriptionHttp,"
     "v1/audio/translations => AudioTranslationHttp,"
     "v1/rerank => RerankHttp,"
     "v1/messages => AnthropicMessagesHttp,"
-    "v1/messages/count_tokens => AnthropicCountTokensHttp,"
+    "v1/messages/count_tokens => AnthropicCountTokensHttp,";
+
+constexpr const char* kSharedRoutes =
+    "v1/models => ModelsHttp,"
     "v2/repository/index => ModelVersionsHttp,"
     "fork_master => ForkMasterHttp,"
     "sleep => SleepHttp,"
@@ -60,33 +62,17 @@ constexpr const char* kApiServiceRoutes =
 
 constexpr const char* kForkOnlyRoute = "fork_master => ForkMasterHttp";
 
-struct ApiRouteBinding {
-  const char* name;
-  bool (*enabled)();
-  const char* routes;
-};
-
-bool is_master_node() {
-  return ::xllm::DistributedConfig::get_instance().node_rank() == 0;
-}
-
-bool is_weight_vmm_node() {
-  return ::xllm::DistributedConfig::get_instance().node_rank() != 0 &&
-         ::xllm::LoadConfig::get_instance().enable_vmm_weights();
-}
-
-const char* get_api_service_routes_for_current_mode() {
-  static constexpr std::array<ApiRouteBinding, 2> kBindings = {{
-      {"master_node", &is_master_node, kApiServiceRoutes},
-      {"weight_vmm_node", &is_weight_vmm_node, kForkOnlyRoute},
-  }};
-  for (const auto& binding : kBindings) {
-    if (binding.enabled()) {
-      LOG(INFO) << "Use API route mode: " << binding.name;
-      return binding.routes;
+std::string get_api_service_routes(bool has_backend_service) {
+  if (DistributedConfig::get_instance().node_rank() == 0) {
+    if (has_backend_service) {
+      return kSharedRoutes;
     }
+    return std::string(kModelRoutes) + kSharedRoutes;
   }
-  return nullptr;
+  if (LoadConfig::get_instance().enable_vmm_weights()) {
+    return kForkOnlyRoute;
+  }
+  return {};
 }
 
 void install_quit_signal_handler() {
@@ -105,25 +91,19 @@ void wait_for_quit_signal() {
 }
 }  // namespace
 
-bool XllmServer::start(std::unique_ptr<APIService> api_service) {
+bool XllmServer::start(std::unique_ptr<APIService> api_service,
+                       std::unique_ptr<BackendService> backend_service) {
   server_ = std::make_unique<brpc::Server>();
-  if (const char* routes = get_api_service_routes_for_current_mode();
-      routes != nullptr) {
-    std::string service_routes(routes);
-    if (is_master_node()) {
-      const auto extra = api_service->additional_routes();
-      if (!extra.empty()) {
-        service_routes += "," + extra;
-      }
-    }
-    if (server_->AddService(api_service.get(),
-                            brpc::SERVER_DOESNT_OWN_SERVICE,
-                            service_routes.c_str()) != 0) {
-      LOG(ERROR) << "Fail to add api service";
-      return false;
-    }
-  } else {
-    LOG(INFO) << "No API routes enabled on current node mode.";
+  const auto routes = get_api_service_routes(backend_service != nullptr);
+  if (!routes.empty() &&
+      server_->AddService(
+          api_service.get(), brpc::SERVER_DOESNT_OWN_SERVICE, routes) != 0) {
+    LOG(ERROR) << "Failed to add API service";
+    return false;
+  }
+  if (backend_service && !backend_service->register_service(*server_)) {
+    LOG(ERROR) << "Failed to add backend API service";
+    return false;
   }
 
   auto options = make_server_options();
@@ -153,7 +133,9 @@ bool XllmServer::start(std::unique_ptr<APIService> api_service) {
   LOG(INFO) << "     Shutting down";
   LOG(INFO) << "     Waiting for application shutdown.";
 
-  api_service->prepare_for_shutdown();
+  if (backend_service) {
+    backend_service->prepare_for_shutdown();
+  }
   stop();
 
   LOG(INFO) << "     Application shutdown complete.";

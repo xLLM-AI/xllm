@@ -31,8 +31,11 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   endforeach()
 else()
   include(cc_library)
+  set(XLLMNative_PROTO_DIR "${PROJECT_SOURCE_DIR}/xllm/proto")
   set(omni_include_dir "${CMAKE_CURRENT_SOURCE_DIR}/..")
 endif()
+
+add_subdirectory(proto)
 
 # The pipeline bridge uses the Tensor caster implemented by libtorch_python.
 find_library(OMNI_TORCH_PYTHON torch_python HINTS "${TORCH_INSTALL_PREFIX}/lib" REQUIRED)
@@ -43,7 +46,7 @@ cc_library(
   INCLUDES
     "${omni_include_dir}"
   DEPS
-    XLLM::native_extension
+    :omni_proto
     $<COMPILE_ONLY:unofficial::brpc::brpc>
     Folly::folly
     gflags::gflags
@@ -51,9 +54,6 @@ cc_library(
     Python::Python
     ${OMNI_TORCH_PYTHON}
 )
-if(TARGET xllm)
-  add_dependencies(omni_sdk xllm)
-endif()
 
 add_subdirectory(api_service)
 add_subdirectory(core)
@@ -65,6 +65,7 @@ add_subdirectory(python)
 # Resolve protobuf and Abseil in the core before Torch's static dependencies.
 set(omni_backend_deps
   XLLM::core
+  :omni_proto
   :omni_api_service
   :omni_distributed_runtime
   :omni_batch

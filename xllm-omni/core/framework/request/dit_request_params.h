@@ -24,11 +24,11 @@ limitations under the License.
 #include <vector>
 
 #include "xllm-omni/core/framework/request/dit_request_state.h"
+#include "xllm-omni/proto/image_generation.pb.h"
+#include "xllm-omni/proto/video_generation.pb.h"
 #include "xllm/core/common/types.h"
 #include "xllm/core/util/binary_payload.h"
-#include "xllm/proto/image_generation.pb.h"
 #include "xllm/proto/tensor.pb.h"
-#include "xllm/proto/video_generation.pb.h"
 
 namespace xllm_omni {
 

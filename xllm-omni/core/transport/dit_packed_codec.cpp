@@ -29,7 +29,7 @@ limitations under the License.
 #include <vector>
 
 #include "xllm/core/transport/packed_codec.h"
-#include "xllm/proto/worker.pb.h"
+#include "xllm/proto/model_execution.pb.h"
 
 namespace xllm_omni {
 namespace {

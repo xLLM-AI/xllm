@@ -20,9 +20,9 @@ limitations under the License.
 #include <optional>
 
 #include "xllm-omni/core/runtime/dit_forward_params.h"
+#include "xllm-omni/proto/dit.pb.h"
 #include "xllm/core/transport/worker_transport.h"
 #include "xllm/core/util/threadpool.h"
-#include "xllm/proto/worker.pb.h"
 
 namespace xllm_omni {
 // Borrows the worker client's RPC connection and local transport buffers. The
@@ -37,7 +37,7 @@ class DiTWorkerTransport final {
  private:
   void execute(const DiTForwardInput& input,
                folly::Promise<std::optional<DiTForwardOutput>> promise);
-  xllm::proto::DistributeWorker_Stub stub_;
+  xllm::proto::DiTWorker_Stub stub_;
   xllm::SharedMemoryTransport* input_;
   xllm::SharedMemoryTransport* output_;
   bool use_shared_memory_;

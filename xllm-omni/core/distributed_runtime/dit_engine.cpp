@@ -34,7 +34,7 @@ DiTEngine::DiTEngine(const xllm::runtime::Options& options,
                      DiTParallelSizes sizes) {
   const int32_t world_size =
       static_cast<int32_t>(options.devices().size()) * options.nnodes();
-  collective_ = std::make_shared<DiTCollectiveService>(world_size);
+  collective_ = std::make_shared<DiTCollectiveService>();
   workers_ = std::make_unique<xllm::DistributedWorkerManager>(
       options,
       [sizes](const xllm::runtime::Options& worker_options,

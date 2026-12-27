@@ -534,20 +534,18 @@ int run(const ServerBackend* backend) {
   std::vector<std::string> model_versions = {model_version};
 
   if (distributed_config.node_rank() == 0 || load_config.enable_vmm_weights()) {
-    auto api_service =
-        external ? backend->create_service(master.get(),
-                                           model_names,
-                                           model_repository_names,
-                                           model_versions)
-                 : std::make_unique<APIService>(master.get(),
-                                                model_names,
-                                                model_repository_names,
-                                                model_versions);
+    auto api_service = std::make_unique<APIService>(
+        master.get(), model_names, model_repository_names, model_versions);
+    auto backend_service =
+        external && distributed_config.node_rank() == 0
+            ? backend->create_service(master.get(), model_names)
+            : nullptr;
     auto xllm_server =
         ServerRegistry::get_instance().register_server("HttpServer");
 
     // start brpc server
-    if (!xllm_server->start(std::move(api_service))) {
+    if (!xllm_server->start(std::move(api_service),
+                            std::move(backend_service))) {
       LOG(ERROR) << "Failed to start brpc server on port "
                  << service_config.port();
       return -1;

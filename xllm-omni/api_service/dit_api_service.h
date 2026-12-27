@@ -15,21 +15,24 @@ limitations under the License.
 
 #pragma once
 
+#include <memory>
+#include <string>
+#include <vector>
+
 #include "xllm-omni/api_service/image_generation_service_impl.h"
 #include "xllm-omni/api_service/video_generation_service_impl.h"
-#include "xllm/api_service/api_service.h"
+#include "xllm-omni/proto/xllm_omni_service.pb.h"
+#include "xllm/server/server_backend.h"
 
 namespace xllm_omni {
 
-class DiTAPIService final : public xllm::APIService {
+class DiTAPIService final : public xllm::proto::XllmOmniAPIService,
+                            public xllm::BackendService {
  public:
-  DiTAPIService(DiTMaster* master,
-                const std::vector<std::string>& model_names,
-                const std::vector<std::string>& model_repository_names,
-                const std::vector<std::string>& model_versions);
+  DiTAPIService(DiTMaster* master, const std::vector<std::string>& model_names);
 
+  bool register_service(brpc::Server& server) override;
   void prepare_for_shutdown() override;
-  std::string additional_routes() const override;
 
   void ImageGeneration(::google::protobuf::RpcController* controller,
                        const xllm::proto::ImageGenerationRequest* request,

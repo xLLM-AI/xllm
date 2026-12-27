@@ -16,7 +16,7 @@ limitations under the License.
 #pragma once
 
 #include "xllm-omni/core/framework/model/dit_model_output.h"
-#include "xllm/proto/dit.pb.h"
+#include "xllm-omni/proto/dit.pb.h"
 
 namespace xllm_omni {
 

@@ -26,9 +26,10 @@ limitations under the License.
 #include <vector>
 
 #include "xllm-omni/core/transport/dit_shared_memory_transport.h"
+#include "xllm-omni/proto/dit.pb.h"
 #include "xllm/core/framework/config/execution_config.h"
 #include "xllm/core/runtime/forward_params.h"
-#include "xllm/proto/worker.pb.h"
+#include "xllm/proto/model_execution.pb.h"
 
 namespace xllm_omni {
 namespace {

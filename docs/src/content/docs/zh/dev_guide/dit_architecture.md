@@ -25,8 +25,19 @@ limitations under the License.
 
 NPU wheel 按 `xllm-kernel → xllm → xllm-omni` 的顺序构建。
 [`setup.py`](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/setup.py) 把 `libxllm_omni.so` 放在服务可执行文件旁边，将 `python/dit` 安装为 `xllm.python.dit`。
-服务端、Python 扩展、独立启动的 worker 和 Omni 都链接 `libxllm_core.so`，每个进程共享一份注册表、命令行参数和 protobuf 描述符。
-[Omni 协议文件](https://github.com/xLLM-AI/xllm/tree/main/xllm-omni/proto) 与公共 API 和 worker 服务的协议一起编译。
+服务端、Python 扩展、独立启动的 worker 和 Omni 都链接 `libxllm_core.so`，共享注册表、命令行参数和通用 worker 协议。
+Omni 将全部扩散模型协议编译进 `libxllm_omni.so`，包括图像和视频接口、DiT 执行消息和 Cache-DiT 参数。
+主库可在没有 Omni 源码的情况下独立构建。
+
+DiT 后端在主服务端口上注册 [`xllm.proto.XllmOmniAPIService`](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/proto/xllm_omni_service.proto)。
+原生 brpc 客户端需要重新生成 stub，改用新服务的 `ImageGeneration` 和 `VideoGeneration` 方法。
+HTTP 客户端继续使用 `/v1/image/generation`、`/v1/video/generation`、`/v1/videos` 和各视频任务路径。
+主服务继续提供 `/v1/models` 和管理接口。`xllm-service` 只需使用主库的协议文件即可编译 `XllmAPIService` 客户端。
+
+[DiT 内部服务](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/proto/dit.proto) 复用原有的 worker 和主节点端口。
+`DiTWorker.ExecuteDITModel` 与健康检查、模型初始化共用 worker 连接。
+`DiTCollective.Checkpoint` 与 `Collective.Sync` 共用主节点端口，负责上报进度和检查取消状态。
+升级时请同步更新主节点和 worker。
 
 | 环节 | 职责 |
 | --- | --- |

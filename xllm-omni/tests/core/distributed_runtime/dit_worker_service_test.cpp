@@ -15,38 +15,39 @@ limitations under the License.
 
 #include "xllm-omni/core/distributed_runtime/dit_worker_service.h"
 
+#include <brpc/channel.h>
 #include <brpc/controller.h>
 #include <gtest/gtest.h>
 
-#include <future>
+#include <memory>
+#include <string>
 
 #include "xllm/core/framework/parallel_state/parallel_args.h"
 #include "xllm/core/runtime/forward_params.h"
 #include "xllm/core/transport/shared_memory_transport.h"
 #include "xllm/core/util/net.h"
+#include "xllm/proto/worker.pb.h"
+#include "xllm/server/xllm_server.h"
 
 namespace xllm_omni {
 namespace {
 
-class Completion final : public google::protobuf::Closure {
- public:
-  void Run() override { completed.set_value(); }
-  std::promise<void> completed;
-};
-
-TEST(DiTWorkerServiceTest, RejectsInvalidRequestsBeforeModelExecution) {
+TEST(DiTWorkerServiceTest, ServesControlAndExecutionOnTheSameConnection) {
   xllm::runtime::Options options;
   options.backend("dit").enable_shm(false).master_node_addr(
       "127.0.0.1:" + std::to_string(xllm::net::get_local_free_port()));
-  DiTWorkerService service(options, torch::Device("npu:0"), {});
+  auto service = std::make_shared<DiTWorkerService>(
+      options, torch::Device("npu:0"), DiTParallelSizes{});
+  xllm::XllmServer server;
+  ASSERT_TRUE(server.start(service, "127.0.0.1:0"));
+  brpc::Channel channel;
+  ASSERT_EQ(channel.Init(server.listen_address().c_str(), nullptr), 0);
+  xllm::proto::DiTWorker_Stub execution(&channel);
   xllm::proto::DITForwardRequest request;
   auto expect_rejected = [&](const std::string& error) {
     brpc::Controller controller;
     xllm::proto::DITForwardResponse response;
-    Completion done;
-    auto completed = done.completed.get_future();
-    service.ExecuteDITModel(&controller, &request, &response, &done);
-    completed.get();
+    execution.ExecuteDITModel(&controller, &request, &response, nullptr);
     EXPECT_TRUE(controller.Failed());
     EXPECT_NE(controller.ErrorText().find(error), std::string::npos)
         << controller.ErrorText();
@@ -54,7 +55,15 @@ TEST(DiTWorkerServiceTest, RejectsInvalidRequestsBeforeModelExecution) {
 
   expect_rejected("Worker is not initialized");
   const xllm::ParallelArgs startup(/*rank=*/0, /*world_size=*/1, nullptr);
-  service.initialize(startup, xllm::WorkerType::EXTERNAL, nullptr, nullptr);
+  service->initialize(startup, xllm::WorkerType::EXTERNAL, nullptr, nullptr);
+  brpc::Controller controller;
+  xllm::proto::Status hello;
+  xllm::proto::Status status;
+  xllm::proto::DistributeWorker_Stub control(&channel);
+  control.Hello(&controller, &hello, &status, nullptr);
+  ASSERT_FALSE(controller.Failed()) << controller.ErrorText();
+  EXPECT_TRUE(status.ok());
+
   expect_rejected("requires a packed input");
   request.mutable_packed_input()->set_payload("truncated");
   expect_rejected("Invalid DIT input");

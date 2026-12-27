@@ -21,12 +21,24 @@ limitations under the License.
 #include <string>
 #include <vector>
 
+namespace brpc {
+class Server;
+}
+
 namespace xllm {
 
-class APIService;
 class Master;
 class Options;
 struct OptionCategory;
+
+// The backend registers its own protobuf service and routes on the host port.
+// The host keeps it alive until brpc has drained its in-flight calls.
+class BackendService {
+ public:
+  virtual ~BackendService() = default;
+  virtual bool register_service(brpc::Server& server) = 0;
+  virtual void prepare_for_shutdown() = 0;
+};
 
 // A native backend owns its configuration, model discovery and serving stack.
 // The host retains the interpreter, distributed server and shutdown lifecycle.
@@ -38,11 +50,8 @@ struct ServerBackend {
   void (*append_config)(nlohmann::ordered_json&);
   bool (*startup)(bool selected);
   std::unique_ptr<Master> (*create_master)(const Options&);
-  std::unique_ptr<APIService> (*create_service)(
-      Master*,
-      const std::vector<std::string>&,
-      const std::vector<std::string>&,
-      const std::vector<std::string>&);
+  std::unique_ptr<BackendService> (
+      *create_service)(Master*, const std::vector<std::string>&);
 };
 
 using ServerBackendGetter = const ServerBackend* (*)();
