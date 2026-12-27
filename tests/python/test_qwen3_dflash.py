@@ -18,9 +18,10 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+import xllm_kernel
 
 from tests.python.model_config_test_utils import split_parallel_config
-from xllm.python import distributed, kernels
+from xllm.python import distributed
 from xllm.python.attention.backend import LayerCache
 from xllm.python.layers import HiddenParallelEmbedding
 from xllm.python.models import qwen3_dflash
@@ -177,7 +178,7 @@ def test_context_projection_writes_each_layer_cache(monkeypatch: pytest.MonkeyPa
     def _record_event(layer_id: int) -> None:
         trace.append(("event", layer_id))
 
-    monkeypatch.setattr(kernels, "rms_norm", _rms_norm, raising=False)
+    monkeypatch.setattr(xllm_kernel, "rms_norm", _rms_norm, raising=False)
     monkeypatch.setattr(qwen3_dflash, "reshape_paged_cache", _write_cache)
     synchronizer = Mock(record_event=Mock(side_effect=_record_event))
     hidden = torch.tensor([[2.0, 2.0], [2.0, -2.0]])
@@ -210,7 +211,7 @@ def test_checkpoint_weight_names_load_into_fused_modules(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(
-        kernels,
+        xllm_kernel,
         "prepare_row_parallel_weight",
         lambda weight: (weight, False),
         raising=False,

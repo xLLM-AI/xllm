@@ -20,6 +20,8 @@ from diffusers import QwenImageTransformer2DModel
 from diffusers.models.attention_processor import Attention
 from diffusers.models.transformers.transformer_qwenimage import QwenEmbedRope
 from torch.nn import functional as F
+from xllm_kernel.ops.attention.dit import fusion_attention
+from xllm_kernel.ops.positional_encoding.npu import interleaved_rotary_mul
 
 from xllm_omni.python.dit.parallel import (
     ParallelLinear,
@@ -135,22 +137,9 @@ class _JointAttention:
             rotary.text_tokens,
         )
         query, key, value = (torch.cat(pair, dim=1) for pair in zip(text, image, strict=True))
-        query = torch.ops.npu.npu_rotary_mul(query.float(), rotary.cos, rotary.sin, rotary_mode="interleave").to(
-            value.dtype
-        )
-        key = torch.ops.npu.npu_rotary_mul(key.float(), rotary.cos, rotary.sin, rotary_mode="interleave").to(
-            value.dtype
-        )
-        output = torch.ops.npu.npu_fusion_attention(
-            query,
-            key,
-            value,
-            head_num=query.size(2),
-            input_layout="BSND",
-            scale=attn.scale,
-            pre_tockens=65535,
-            next_tockens=65535,
-        )[0]
+        query = interleaved_rotary_mul(query, (rotary.cos, rotary.sin), output_dtype=value.dtype)
+        key = interleaved_rotary_mul(key, (rotary.cos, rotary.sin), output_dtype=value.dtype)
+        output = fusion_attention(query, key, value, scale=attn.scale)
         text_output, image_output = output.split((rotary.text_tokens, rotary.image_tokens), dim=1)
         return attn.to_out[0](self._restore_sequence(image_output)), attn.to_add_out(
             self._restore_sequence(text_output)

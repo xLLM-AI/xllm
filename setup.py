@@ -104,33 +104,6 @@ def _maybe_compile_tilelang_kernels(device: str, jobs: int | str | None = None) 
     subprocess.check_call(cmd, cwd=base_dir, env=env)
 
 
-def _stage_python_kernel_package(py_pkg_src: str, py_pkg_dst: str, device: str) -> None:
-    """Stage the selected in-tree backend. NPU ships with xllm_kernel."""
-    if device == "npu":
-        return
-
-    source = os.path.join(py_pkg_src, f"kernels_{device}")
-    if not os.path.isdir(source):
-        available = sorted(
-            name[len("kernels_") :]
-            for name in os.listdir(py_pkg_src)
-            if name.startswith("kernels_") and os.path.isdir(os.path.join(py_pkg_src, name))
-        )
-        logger.info(
-            f"No Python kernel package for --device {device}; the Python model "
-            f"executor stays unavailable in this wheel (packages exist for "
-            f"{', '.join(available)}). To support it, add "
-            f"xllm/python/kernels_{device}/ with the APIs required by that "
-            "platform's supported models."
-        )
-        return
-    shutil.copytree(
-        source,
-        os.path.join(py_pkg_dst, f"kernels_{device}"),
-        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
-    )
-
-
 def _stage_mlu_triton_kernels(base_dir: str, extdir: str, device: str) -> None:
     if device != "mlu":
         return
@@ -537,8 +510,6 @@ class ExtBuild(build_ext):
         # straight from site-packages with no sys.path manipulation;
         # --python_model_path / XLLM_PYTHON_MODEL_PATH only overrides the
         # directory containing the ``xllm`` package (e.g. source-tree runs).
-        # The per-platform ``kernels_*`` packages are excluded here so that only
-        # the one matching --device is staged right after.
         py_pkg_src = os.path.join(self.base_dir, "xllm", "python")
         if os.path.isdir(py_pkg_src):
             py_pkg_dst = os.path.join(extdir, "python")
@@ -547,9 +518,8 @@ class ExtBuild(build_ext):
             shutil.copytree(
                 py_pkg_src,
                 py_pkg_dst,
-                ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "kernels_*"),
+                ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
             )
-            _stage_python_kernel_package(py_pkg_src, py_pkg_dst, self.device)
 
         # Stage the sibling xllm_omni package after building its host SDK.
         subprocess.check_call(
@@ -1091,6 +1061,7 @@ if __name__ == "__main__":
         options=options,
         packages=find_namespace_packages(include=["scripts", "scripts.*"]) + find_packages(where="xllm-kernel/python"),
         package_dir={"xllm_kernel": "xllm-kernel/python/xllm_kernel", "xllm_omni": "xllm-omni"},
+        package_data={"xllm_kernel.cuda.triton.fla": ["LICENSE"]},
         zip_safe=False,
         py_modules=[
             # Record the sibling package in the combined wheel's top_level.txt.

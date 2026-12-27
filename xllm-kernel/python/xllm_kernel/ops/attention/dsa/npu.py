@@ -129,3 +129,20 @@ def quantize_indexer_query_torch(query: torch.Tensor) -> tuple[torch.Tensor, tor
     scale = (query_fp32.abs().amax(dim=-1) / 127).half().clamp_min(2.0**-24)
     codes = (query_fp32 / scale.float().unsqueeze(-1)).round().clamp(-127, 127)
     return codes.to(torch.int8), scale
+
+
+def paged_sparse_flash_attention_v2(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    selection: torch.Tensor,
+    table: torch.Tensor,
+    q_cu_seq_lens: torch.Tensor,
+    kv_seq_lens: torch.Tensor,
+    query_rope: torch.Tensor,
+    key_rope: torch.Tensor,
+    scale: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Return paged sparse attention and the softmax statistics for merging banks."""
+    return torch.ops.xllm_kernel.paged_sparse_flash_attention_v2(
+        query, key, selection, table, q_cu_seq_lens, kv_seq_lens, query_rope, key_rope, scale
+    )

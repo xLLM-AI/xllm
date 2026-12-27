@@ -54,3 +54,15 @@ def npu_inplace_partial_rotary_mul(
     sin4d = sin.view(sin.size(0), 1, 1, sin.size(1))
     _partial_rotary_mul(x4d, cos4d, sin4d, rope_start_dim, rope_start_dim + cos.size(1))
     return x
+
+
+def interleaved_rotary_mul(
+    states: torch.Tensor,
+    rotary: tuple[torch.Tensor, torch.Tensor],
+    *,
+    output_dtype: torch.dtype | None = None,
+) -> torch.Tensor:
+    """Apply interleaved RoPE to BSND states in FP32 before the attention cast."""
+    cosine, sine = rotary
+    rotated = torch.ops.npu.npu_rotary_mul(states.float(), cosine, sine, rotary_mode="interleave")
+    return rotated.to(output_dtype or states.dtype)

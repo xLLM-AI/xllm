@@ -87,7 +87,7 @@ def test_wan_laser_loader(
     with (
         patch.object(wan.WanI2VTransformer, "load_config", return_value=config),
         patch.object(wan, "load_component_weights"),
-        patch.object(wan._load_kernel_package(), "initialize", return_value=prepared) as initialize,
+        patch.object(wan.xllm_kernel, "initialize", return_value=prepared) as initialize,
         patch.object(laser, "wan_laser_attention") as bind,
     ):
         model = wan.load_transformer(

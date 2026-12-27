@@ -20,14 +20,15 @@ from math import lcm, sqrt
 from typing import TYPE_CHECKING
 
 import torch
+import xllm_kernel
 from diffusers import MiniMaxH3ImageTransformer2DModel, MiniMaxH3Transformer3DModel
 from diffusers.models.transformers.transformer_minimax_h3 import (
     MiniMaxH3Attention,
 )
 from torch import nn
 from torch.nn import functional as F
+from xllm_kernel.ops.attention.dit import packed_attention
 
-from xllm.python import _load_kernel_package
 from xllm_omni.python.dit.models.transformers.minimax_h3_weights import (
     MINIMAX_H3_BLOCK_PROJECTIONS,
     minimax_h3_w8a8_weight_names,
@@ -479,15 +480,7 @@ def _apply_attention(
                 for tensor in qkv
             )
             sequence_ends = [group * rows + end for group in range(groups) for end in sequence_ends]
-        attended, _ = torch.ops.npu.npu_fused_infer_attention_score(
-            *(tensor.contiguous() for tensor in qkv),
-            actual_seq_lengths=sequence_ends,
-            actual_seq_lengths_kv=sequence_ends,
-            num_heads=group_heads,
-            num_key_value_heads=group_heads,
-            scale=head_dim**-0.5,
-            input_layout="TND",
-        )
+        attended = packed_attention(*qkv, sequence_ends)
         if groups > 1:
             attended = attended.unflatten(0, (groups, rows)).transpose(0, 1).reshape(rows, heads, head_dim)
         attended = attended.unsqueeze(0)
@@ -501,7 +494,6 @@ def supports_h3_tp_collectives(device: torch.device, tp_size: int) -> bool:
         or not torch.npu.get_device_name(device).startswith("Ascend910B")
     ):
         return False
-    _load_kernel_package()
     from xllm_kernel.ops.collectives import has_matmul_all_reduce, has_matmul_reduce_scatter
 
     return has_matmul_all_reduce() and has_matmul_reduce_scatter()
@@ -682,7 +674,6 @@ class _MiniMaxH3Backbone(nn.Module):
         operations = []
         deterministic = os.getenv("HCCL_DETERMINISTIC") in {"true", "strict"}
         if w8a8_enabled or serialized:
-            _load_kernel_package()
             from xllm_kernel.ops.collectives import has_w8a8_matmul_collectives
 
             if deterministic or not self._fuse_block or not has_w8a8_matmul_collectives():
@@ -699,7 +690,6 @@ class _MiniMaxH3Backbone(nn.Module):
         if tp_collectives is not None:
             operations.extend(("matmul_all_reduce", "matmul_reduce_scatter"))
             if deterministic_tp4 or local_rows:
-                _load_kernel_package()
                 from xllm_kernel.ops.collectives import has_all_gather_matmul
 
                 if has_all_gather_matmul():
@@ -707,7 +697,7 @@ class _MiniMaxH3Backbone(nn.Module):
         if self._fuse_block:
             operations.extend(("indexed_adaln", "indexed_gated_residual", "rms_norm_rotary", "swiglu"))
         if operations:
-            _load_kernel_package().initialize(
+            xllm_kernel.initialize(
                 device="npu" if device.type == "privateuseone" else device.type,
                 execution_mode="eager",
                 operations=tuple(operations),

@@ -32,11 +32,12 @@ def native_hc_post() -> HcPost:
     from xllm import xllm_export  # noqa: F401 - registers native operators
     from xllm.python import initialize_runtime
 
-    initialize_runtime()
-    from xllm.python import kernels
-
     torch.npu.set_device(0)
-    return kernels.hc_post
+    torch.npu.init()
+    initialize_runtime()
+    import xllm_kernel
+
+    return xllm_kernel.hc_post
 
 
 def _inputs(dtype: torch.dtype, hidden: int, tokens: int) -> tuple[torch.Tensor, ...]:

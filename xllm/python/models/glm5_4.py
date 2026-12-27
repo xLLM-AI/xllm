@@ -24,10 +24,17 @@ from pathlib import Path
 
 import torch
 import torch.nn.functional as F
-import torch_npu
 from torch import nn
 from xllm_kernel.ops.attention.dsa.indexer import lightning_indexer
-from xllm_kernel.ops.quantization import dynamic_mx_quant, quant_matmul_mx
+from xllm_kernel.ops.attention.dsa.npu import paged_sparse_flash_attention_v2
+from xllm_kernel.ops.moe import moe_distribute_combine_v2, moe_distribute_dispatch_v2
+from xllm_kernel.ops.quantization import (
+    dynamic_mx_quant,
+    grouped_matmul_mx,
+    has_mxfp8,
+    quant_matmul_mx,
+    swiglu_mx_quant,
+)
 
 from scripts.logger import logger
 from xllm.python import distributed
@@ -45,8 +52,6 @@ from xllm.python.model_executor.forward_context import (
 from xllm.python.model_loader import ScopedWeightLoader, StateDictLike
 from xllm.python.models.base import PyModelBase
 from xllm.python.platform import current_platform
-
-E8M0 = getattr(torch_npu, "float8_e8m0fnu", None)
 
 
 class Glm54WeightLoader(ScopedWeightLoader):
@@ -112,43 +117,8 @@ class Glm54DenseMLP(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         gate, up = self.gate(x), self.up(x)
-        q, scale = _swiglu_mx_quant(torch.cat((gate, up), dim=-1))
+        q, scale = swiglu_mx_quant(torch.cat((gate, up), dim=-1))
         return quant_matmul_mx(q, self.down.weight, self.down.scale, scale)
-
-
-def _swiglu_mx_quant(gate_up: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    codes, scales = torch_npu.npu_swiglu_mx_quant(
-        gate_up,
-        activate_left=True,
-        dst_type=torch.float8_e4m3fn,
-    )
-    return codes, scales.view(torch.uint8)
-
-
-def _grouped_mm(
-    x: torch.Tensor,
-    weight: torch.Tensor,
-    scale: torch.Tensor,
-    groups: torch.Tensor,
-    activation_scale: torch.Tensor | None = None,
-) -> torch.Tensor:
-    if activation_scale is None:
-        x, activation_scale = dynamic_mx_quant(x)
-    return torch_npu.npu_grouped_matmul(
-        x=[x],
-        weight=[weight],
-        scale=[scale],
-        per_token_scale=[activation_scale],
-        split_item=2,
-        group_type=0,
-        group_list=groups,
-        group_list_type=0,
-        output_dtype=torch.bfloat16,
-        per_token_scale_dtype=E8M0,
-        scale_dtype=E8M0,
-        x_dtype=torch.float8_e4m3fn,
-        weight_dtype=torch.float8_e4m3fn,
-    )[0]
 
 
 class Glm54MoE(nn.Module):
@@ -193,9 +163,9 @@ class Glm54MoE(nn.Module):
         return weight, scale.reshape(*scale.shape[:2], -1, 2).transpose(1, 2)
 
     def _experts_forward(self, expanded: torch.Tensor, groups: torch.Tensor) -> torch.Tensor:
-        gate_up = _grouped_mm(expanded, self.w13, self.s13, groups)
-        codes, scales = _swiglu_mx_quant(gate_up)
-        return _grouped_mm(codes, self.w2, self.s2, groups, scales)
+        gate_up = grouped_matmul_mx(expanded, self.w13, self.s13, groups)
+        codes, scales = swiglu_mx_quant(gate_up)
+        return grouped_matmul_mx(codes, self.w2, self.s2, groups, scales)
 
     def _dispatch_experts(
         self,
@@ -218,11 +188,10 @@ class Glm54MoE(nn.Module):
         args = dict(
             group_ep=self.comm_name, ep_world_size=self.ep_size, ep_rank_id=self.ep_rank, moe_expert_num=self.experts
         )
-        expanded, _, assist, counts, ep_counts, tp_counts, _ = torch_npu.npu_moe_distribute_dispatch_v2(
+        expanded, _, assist, counts, ep_counts, tp_counts, _ = moe_distribute_dispatch_v2(
             x=source,
             expert_ids=expert_ids,
             x_active_mask=owned,
-            expert_token_nums_type=1,
             **args,
         )
         groups = counts.to(torch.int64).cumsum(dim=0)
@@ -239,7 +208,7 @@ class Glm54MoE(nn.Module):
             returned = torch.zeros_like(expanded)
             if valid_rows:
                 returned[:valid_rows].copy_(self._experts_forward(expanded[:valid_rows], groups))
-        combined = torch_npu.npu_moe_distribute_combine_v2(
+        combined = moe_distribute_combine_v2(
             expand_x=returned,
             expert_ids=expert_ids,
             assist_info_for_combine=assist,
@@ -570,7 +539,7 @@ def _decode_paged_banks(
 
     def attend(bank: tuple[torch.Tensor, torch.Tensor], selection: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         key, key_rope = (values.view(-1, page_size, 1, values.shape[-1]) for values in bank)
-        output, maximum, denominator = torch.ops.xllm_kernel.paged_sparse_flash_attention_v2(
+        output, maximum, denominator = paged_sparse_flash_attention_v2(
             query, key, selection, table, rows.q_cu_seq_lens[1:], lengths, rope, key_rope, scale
         )
         lse = (maximum + denominator.log()).squeeze(0).unsqueeze(-1)
@@ -872,7 +841,7 @@ def _loop_config(config: dict, parallel: dict, device: torch.device) -> dict:
     expected_ep = (rank + size * cp_rank, size * cp_size)
     if size < 2 or not 0 <= cp_rank < cp_size or (parallel["ep_rank"], parallel["ep_size"]) != expected_ep:
         raise ValueError("GLM-5.x requires global EP ordered by CP then TP")
-    if device.type != "npu" or current_platform.get_ascend_soc_generation() != "a5" or E8M0 is None:
+    if device.type != "npu" or current_platform.get_ascend_soc_generation() != "a5" or not has_mxfp8():
         raise ValueError("GLM-5.x requires Ascend A5 with MXFP8 support")
     root = json.loads((Path(config["model_path"]) / "config.json").read_text())
     cfg = dict(root["text_config"])

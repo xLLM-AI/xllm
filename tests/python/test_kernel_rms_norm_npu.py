@@ -22,10 +22,11 @@ from pathlib import Path
 
 import pytest
 import torch
+import xllm_kernel
 from xllm_kernel import initialize, prepare_rms_norm
 from xllm_kernel.ops.normalization import rms_norm
 
-from xllm.python import initialize_runtime, kernels
+from xllm.python import initialize_runtime
 from xllm.python.layers.layernorm import RMSNorm
 from xllm.python.platform import current_platform
 
@@ -93,10 +94,12 @@ def test_dynamic_quant_uses_packaged_operator_abi() -> None:
 
 
 def test_mla_and_glm_shared_layer_use_same_binding() -> None:
+    from xllm_kernel import npu
     from xllm_kernel.ops import normalization
     from xllm_kernel.ops.attention.mla.npu import decode as mla
 
-    assert kernels.rms_norm is rms_norm
+    assert all(getattr(xllm_kernel, name) is getattr(npu, name) for name in npu.__all__)
+    assert xllm_kernel.rms_norm is rms_norm
     assert normalization.rms_norm is rms_norm
     assert mla.rms_norm is rms_norm
     layer = RMSNorm(6144, 1e-5, dtype=torch.bfloat16, device="npu")

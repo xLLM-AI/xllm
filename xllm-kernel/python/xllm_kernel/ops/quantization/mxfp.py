@@ -77,7 +77,42 @@ def quant_matmul_mx(
     )
 
 
-for operation, function in zip(MXFP_OPERATIONS, (dynamic_mx_quant, quant_matmul_mx), strict=True):
+def swiglu_mx_quant(gate_up: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    codes, scales = torch_npu.npu_swiglu_mx_quant(
+        gate_up,
+        activate_left=True,
+        dst_type=torch.float8_e4m3fn,
+    )
+    return codes, scales.view(torch.uint8)
+
+
+def grouped_matmul_mx(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    scale: torch.Tensor,
+    groups: torch.Tensor,
+    activation_scale: torch.Tensor,
+) -> torch.Tensor:
+    return torch_npu.npu_grouped_matmul(
+        x=[x],
+        weight=[weight],
+        scale=[scale],
+        per_token_scale=[activation_scale],
+        split_item=2,
+        group_type=0,
+        group_list=groups,
+        group_list_type=0,
+        output_dtype=torch.bfloat16,
+        per_token_scale_dtype=E8M0,
+        scale_dtype=E8M0,
+        x_dtype=torch.float8_e4m3fn,
+        weight_dtype=torch.float8_e4m3fn,
+    )[0]
+
+
+for operation, function in zip(
+    MXFP_OPERATIONS, (dynamic_mx_quant, quant_matmul_mx, swiglu_mx_quant, grouped_matmul_mx), strict=True
+):
     register_kernel(
         name=operation.implementations[0],
         contract=operation.contract,

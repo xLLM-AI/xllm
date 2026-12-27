@@ -25,6 +25,8 @@ import torch
 if torch.version.cuda is None:
     pytest.skip("CUDA kernels are unavailable in this build", allow_module_level=True)
 
+import xllm_kernel
+
 from tests.python.model_config_test_utils import split_parallel_config
 from tests.python.qwen3_5_test_utils import (
     StateDict as _StateDict,
@@ -50,8 +52,7 @@ from tests.python.qwen3_5_test_utils import (
 from tests.python.qwen3_5_test_utils import (
     make_moe_checkpoint as _moe_checkpoint,
 )
-from xllm.python import distributed, kernels
-from xllm.python.kernels_cuda.moe import supports_cutlass_moe
+from xllm.python import distributed
 from xllm.python.layers.cuda.qwen3_5.attention import CudaQwen3_5Attention
 from xllm.python.layers.cuda.qwen3_5.decoder_layer import CudaQwen3_5DecoderLayer
 from xllm.python.layers.cuda.qwen3_5.gated_delta_net import CudaQwen3_5GatedDeltaNet
@@ -64,22 +65,24 @@ from xllm.python.model_loader import ParallelLoadContext, ScopedWeightLoader
 from xllm.python.models import qwen3_5 as qwen3_5_model
 from xllm.python.models.qwen3_5 import Qwen3_5Config, Qwen3_5ForCausalLM, Qwen3_5Model
 
-kernels.supports_cutlass_moe = supports_cutlass_moe
-kernels.gemma_rms_norm = _gemma_rms_norm
-kernels.moe_fused_topk = MagicMock()
-kernels.cutlass_fused_moe = MagicMock()
-kernels.fused_moe = MagicMock()
-kernels.prepare_row_parallel_weight = MagicMock(side_effect=lambda weight: (weight, False))
-distributed.all_gather_variable = MagicMock()
-distributed.all_gather = MagicMock()
-distributed.all_reduce_ = MagicMock()
-distributed.tp_all_reduce = MagicMock()
-distributed.moe_tp_all_reduce = MagicMock()
-distributed.moe_ep_all_reduce = MagicMock()
-
 
 @pytest.fixture(autouse=True)
 def _use_cuda_decoder_for_cpu_model_tests(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(xllm_kernel, "gemma_rms_norm", _gemma_rms_norm)
+    monkeypatch.setattr(
+        xllm_kernel, "prepare_row_parallel_weight", MagicMock(side_effect=lambda weight: (weight, False))
+    )
+    for name in ("moe_fused_topk", "cutlass_fused_moe", "fused_moe"):
+        monkeypatch.setattr(xllm_kernel, name, MagicMock())
+    for name in (
+        "all_gather_variable",
+        "all_gather",
+        "all_reduce_",
+        "tp_all_reduce",
+        "moe_tp_all_reduce",
+        "moe_ep_all_reduce",
+    ):
+        monkeypatch.setattr(distributed, name, MagicMock())
     monkeypatch.setattr(
         qwen3_5_model,
         "get_qwen3_5_decoder_layer_class",
@@ -110,7 +113,7 @@ def test_cuda_decoder_factory_selects_cuda_backend() -> None:
 
 
 def test_cuda_decode_uses_cuda_recurrent_kernel(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(kernels, "resolve_gdn_prefill_backend", lambda: "triton", raising=False)
+    monkeypatch.setattr(xllm_kernel, "resolve_gdn_prefill_backend", lambda: "triton", raising=False)
     layer = CudaQwen3_5GatedDeltaNet(_linear_config(), 0, torch.float32, torch.device("cpu"))
     projections = _install_gdn_projections(layer)
     context = _gdn_forward_context(is_prefill=False)
@@ -118,10 +121,10 @@ def test_cuda_decode_uses_cuda_recurrent_kernel(monkeypatch: pytest.MonkeyPatch)
     expected = torch.arange(1, 17, dtype=torch.float32).view(2, 8)
     conv = MagicMock(return_value=conv_output)
     recurrent = MagicMock(return_value=expected.view(1, 2, 2, 4))
-    monkeypatch.setattr(kernels, "causal_conv1d_decode", conv, raising=False)
-    monkeypatch.setattr(kernels, "fused_recurrent_gated_delta_rule_packed_decode", recurrent, raising=False)
+    monkeypatch.setattr(xllm_kernel, "causal_conv1d_decode", conv, raising=False)
+    monkeypatch.setattr(xllm_kernel, "fused_recurrent_gated_delta_rule_packed_decode", recurrent, raising=False)
     rms = MagicMock(side_effect=lambda output, *_args: output)
-    monkeypatch.setattr(kernels, "rms_norm_gated", rms, raising=False)
+    monkeypatch.setattr(xllm_kernel, "rms_norm_gated", rms, raising=False)
     with forward_context(context):
         torch.testing.assert_close(layer(torch.ones(2, 8)), expected)
     conv.assert_called_once()
@@ -179,9 +182,9 @@ def test_gdn_load_slices_asymmetric_key_and_value_channels(
     tp_size: int,
     tp_rank: int,
 ) -> None:
-    monkeypatch.setattr(kernels, "resolve_gdn_prefill_backend", lambda: "triton", raising=False)
+    monkeypatch.setattr(xllm_kernel, "resolve_gdn_prefill_backend", lambda: "triton", raising=False)
     prepare = MagicMock(side_effect=lambda weight: (weight, False))
-    monkeypatch.setattr(kernels, "prepare_row_parallel_weight", prepare)
+    monkeypatch.setattr(xllm_kernel, "prepare_row_parallel_weight", prepare)
     cfg = _linear_config(
         tp_size=tp_size,
         tp_rank=tp_rank,
@@ -222,14 +225,14 @@ def test_gdn_load_slices_asymmetric_key_and_value_channels(
 
 
 def test_cuda_gdn_keeps_historical_prefill_kernel_boundary(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(kernels, "resolve_gdn_prefill_backend", lambda: "triton", raising=False)
+    monkeypatch.setattr(xllm_kernel, "resolve_gdn_prefill_backend", lambda: "triton", raising=False)
     layer = CudaQwen3_5GatedDeltaNet(_linear_config(), 0, torch.float32, torch.device("cpu"))
     values = _gdn_prefill_values()
     conv_output = torch.arange(48, dtype=torch.float32).view(2, 24) + 600
     conv = MagicMock(return_value=conv_output)
     post_conv = MagicMock(return_value=values)
-    monkeypatch.setattr(kernels, "causal_conv1d_prefill", conv, raising=False)
-    monkeypatch.setattr(kernels, "fused_gdn_prefill_post_conv", post_conv, raising=False)
+    monkeypatch.setattr(xllm_kernel, "causal_conv1d_prefill", conv, raising=False)
+    monkeypatch.setattr(xllm_kernel, "fused_gdn_prefill_post_conv", post_conv, raising=False)
     projections = _install_gdn_projections(layer)
     context = _gdn_forward_context(is_prefill=True)
     expected_cache = context.layer_caches[0].ssm.clone()
@@ -241,8 +244,8 @@ def test_cuda_gdn_keeps_historical_prefill_kernel_boundary(monkeypatch: pytest.M
     trace = MagicMock()
     for name, mock in (("conv", conv), ("post_conv", post_conv), ("chunk", chunk), ("rms", rms)):
         trace.attach_mock(mock, name)
-    monkeypatch.setattr(kernels, "chunk_gated_delta_rule", chunk, raising=False)
-    monkeypatch.setattr(kernels, "rms_norm_gated", rms, raising=False)
+    monkeypatch.setattr(xllm_kernel, "chunk_gated_delta_rule", chunk, raising=False)
+    monkeypatch.setattr(xllm_kernel, "rms_norm_gated", rms, raising=False)
     expected_output = values[2].clone()
     expected_output[1].zero_()
     with forward_context(context):
@@ -263,7 +266,7 @@ def test_cuda_gdn_keeps_historical_prefill_kernel_boundary(monkeypatch: pytest.M
 
 def test_backend_split_preserves_public_parameter_paths(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
-        kernels,
+        xllm_kernel,
         "resolve_gdn_prefill_backend",
         lambda: "triton",
         raising=False,
@@ -451,10 +454,10 @@ def test_moe_capability_selects_cuda_backend(
 ) -> None:
     device = torch.device("cuda:1")
     query = MagicMock(return_value=capability)
-    check = MagicMock(wraps=supports_cutlass_moe)
+    check = MagicMock(wraps=xllm_kernel.supports_cutlass_moe)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "get_device_capability", query)
-    monkeypatch.setattr(kernels, "supports_cutlass_moe", check)
+    monkeypatch.setattr(xllm_kernel, "supports_cutlass_moe", check)
     cfg = _config(tp_size=1, world_size=1, moe_tp_size=1, num_experts=2, num_experts_per_tok=1)
     real_empty = torch.empty
 
@@ -471,11 +474,11 @@ def test_moe_capability_selects_cuda_backend(
     assert layer._use_cutlass is (capability[0] == 9)
     layer.gate = torch.nn.Identity()
     topk = (torch.ones(3, 1), torch.zeros(3, 1, dtype=torch.int32))
-    monkeypatch.setattr(kernels, "moe_fused_topk", MagicMock(return_value=topk))
+    monkeypatch.setattr(xllm_kernel, "moe_fused_topk", MagicMock(return_value=topk))
     triton = MagicMock(return_value=torch.full((3, cfg.hidden_size), 17.0))
     cutlass = MagicMock(return_value=torch.full((3, cfg.hidden_size), 29.0))
-    monkeypatch.setattr(kernels, "fused_moe", triton)
-    monkeypatch.setattr(kernels, "cutlass_fused_moe", cutlass)
+    monkeypatch.setattr(xllm_kernel, "fused_moe", triton)
+    monkeypatch.setattr(xllm_kernel, "cutlass_fused_moe", cutlass)
     selected, unused = (triton, cutlass) if capability[0] == 8 else (cutlass, triton)
     assert layer(torch.zeros(3, cfg.hidden_size)) is selected.return_value
     selected.assert_called_once()

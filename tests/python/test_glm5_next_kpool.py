@@ -18,6 +18,7 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+import xllm_kernel
 
 from xllm.python.models import glm5_next
 from xllm.python.models.glm5_next_kpool import update_compressed_kpool
@@ -136,7 +137,7 @@ def test_fused_pool_selection_mtp_preserves_causal_tail_across_pool_boundary(
 
     device = torch.device(os.environ["XLLM_KDA_TEST_NPU_DEVICE"])
     torch.npu.set_device(device)
-    monkeypatch.setattr(glm5_next.kernels, "pool_key_indexer", pool_key_indexer, raising=False)
+    monkeypatch.setattr(xllm_kernel, "pool_key_indexer", pool_key_indexer, raising=False)
     indexer = _indexer(device)
     indexer.index_kpool_always_select_tail = True
 

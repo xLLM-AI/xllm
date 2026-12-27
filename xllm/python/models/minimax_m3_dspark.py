@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, Any
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from xllm_kernel.ops.activation.npu import clipped_swiglu_with_bias
 from xllm_kernel.ops.kv_cache import reshape_paged_cache
 from xllm_kernel.ops.positional_encoding import partial_rotary_embedding
 
@@ -124,13 +125,11 @@ class MiniMaxM3DSparkMLP(GatedMLP):
         self.cfg = cfg
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        activated = torch.ops.npu.npu_clipped_swiglu(
+        activated = clipped_swiglu_with_bias(
             self.gate_up_proj(hidden_states),
-            dim=-1,
             alpha=self.cfg.swiglu_alpha,
             limit=self.cfg.swiglu_limit,
             bias=self.cfg.swiglu_beta,
-            interleaved=False,
         )
         return self.down_proj(activated)
 

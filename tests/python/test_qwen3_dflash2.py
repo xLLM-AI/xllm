@@ -18,9 +18,10 @@ from typing import cast
 
 import pytest
 import torch
+import xllm_kernel
 
 from tests.python.model_config_test_utils import split_parallel_config
-from xllm.python import kernels, registry
+from xllm.python import registry
 from xllm.python.layers import DFlash2GroupedConv
 from xllm.python.models.qwen3_dflash2 import (
     DFlash2CandidateSelector,
@@ -152,7 +153,7 @@ def test_checkpoint_preserves_draft_owned_vocabulary_weights(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(
-        kernels,
+        xllm_kernel,
         "prepare_row_parallel_weight",
         lambda weight: (weight, False),
         raising=False,

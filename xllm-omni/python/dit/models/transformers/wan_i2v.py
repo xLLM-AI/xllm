@@ -21,13 +21,16 @@ from math import prod
 from typing import Any, NamedTuple
 
 import torch
+import xllm_kernel
 from diffusers import WanTransformer3DModel
 from diffusers.models.modeling_outputs import Transformer2DModelOutput
 from diffusers.models.transformers.transformer_wan import WanAttention, WanRotaryPosEmbed, WanTransformerBlock
 from torch.nn import functional as F
+from xllm_kernel.ops.attention.dit import fusion_attention
+from xllm_kernel.ops.collectives import has_matmul_all_reduce
+from xllm_kernel.ops.positional_encoding.npu import interleaved_rotary_mul
 
 from scripts.logger import logger
-from xllm.python import _load_kernel_package
 from xllm_omni.python.dit.parallel import (
     AsyncExchange,
     ParallelLinear,
@@ -116,12 +119,6 @@ _CLIP_PROJECTIONS = ("attn2.add_k_proj", "attn2.add_v_proj")
 _ROW_PROJECTIONS = {"attn1.to_out.0", "attn2.to_out.0", "ffn.net.2"}
 
 
-def _apply_rotary(states: torch.Tensor, rotary: tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
-    cos, sin = rotary
-    rotated = torch.ops.npu.npu_rotary_mul(states.float(), cos, sin, rotary_mode="interleave")
-    return rotated.to(states.dtype)
-
-
 def _attention(
     query: torch.Tensor,
     key: torch.Tensor,
@@ -132,7 +129,7 @@ def _attention(
     rainfusion: WanSparseAttention | None = None,
     bsnd: bool = False,
 ) -> torch.Tensor:
-    query_rows, heads, head_dim = query.shape[1:]
+    query_rows, _, head_dim = query.shape[1:]
     padding = 0
     if live_rows is not None and live_rows < query_rows:
         # Restore the padded rows after attention for the inverse SP exchange.
@@ -147,16 +144,7 @@ def _attention(
     else:
         if not bsnd:
             query, key, value = (tensor.transpose(1, 2) for tensor in (query, key, value))
-        output = torch.ops.npu.npu_fusion_attention(
-            query,
-            key,
-            value,
-            head_num=heads,
-            input_layout="BSND" if bsnd else "BNSD",
-            scale=head_dim**-0.5,
-            pre_tockens=65535,
-            next_tockens=65535,
-        )[0]
+        output = fusion_attention(query, key, value, scale=head_dim**-0.5, layout="BSND" if bsnd else "BNSD")
         if not bsnd:
             output = output.transpose(1, 2)
     return F.pad(output, (0, 0, 0, 0, 0, padding)) if padding else output
@@ -205,7 +193,7 @@ class _WanAttentionProcessor:
         self,
         sp: SequenceParallel,
         laser: _LaserAttention | None = None,
-        rotary: _Rotary = _apply_rotary,
+        rotary: _Rotary = interleaved_rotary_mul,
         *,
         quantized_qkv: bool = False,
     ) -> None:
@@ -426,13 +414,6 @@ def agree_wan_load(
     return device.type == "npu" and all(row[0] for row in rows)
 
 
-def _supports_mmar() -> bool:
-    _load_kernel_package()
-    from xllm_kernel.ops.collectives import has_matmul_all_reduce
-
-    return has_matmul_all_reduce()
-
-
 class _WanDownMMAR:
     def __init__(self, comm_name: str, kernel: Callable[[torch.Tensor, torch.Tensor, str], torch.Tensor]) -> None:
         self._comm_name = comm_name
@@ -636,7 +617,7 @@ def load_transformer(
         has_down = any(
             f"blocks.{index}.ffn.net.2.weight" not in serialized_w8a8_tensors for index in range(config["num_layers"])
         )
-        if tp_comm_name is not None and has_down and _supports_mmar():
+        if tp_comm_name is not None and has_down and has_matmul_all_reduce():
             # The pipeline's first gather has already initialized TP on all ranks.
             comm_name = tp_comm_name()
         settings = (
@@ -687,7 +668,7 @@ def load_transformer(
         operations += ("laser_attention",)
     if rainfusion is not None:
         operations += ("wan_rainfusion_attention",)
-    prepared = _load_kernel_package().initialize(device="npu", execution_mode="eager", operations=operations)
+    prepared = xllm_kernel.initialize(device="npu", execution_mode="eager", operations=operations)
     down_matmul = _WanDownMMAR(comm_name, prepared["matmul_all_reduce"].function) if enable_mmar else None
     norm_modulation = prepared["wan_layer_norm_modulation"]
     gated_residual = prepared["wan_gated_residual"].function

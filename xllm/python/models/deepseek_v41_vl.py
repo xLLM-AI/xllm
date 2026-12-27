@@ -27,9 +27,8 @@ from typing import Any
 
 import torch
 import torch.nn.functional as F
+import xllm_kernel
 from torch import nn
-
-from xllm.python import kernels
 
 
 @dataclass(frozen=True)
@@ -93,7 +92,7 @@ class _VisionRMSNorm(nn.RMSNorm):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if x.device.type == "npu":
-            return kernels.rms_norm(x, self.weight, self.eps)
+            return xllm_kernel.rms_norm(x, self.weight, self.eps)
         return super().forward(x.float()).to(x.dtype)
 
 
@@ -111,8 +110,8 @@ class VisionAttention(nn.Module):
         qk = qkv[:, :2].flatten(1, 2).float()
         v = qkv[:, 2]
         if x.device.type == "npu":
-            q, k = kernels.vision_rotary_mul(qk, cos, sin).to(x.dtype).chunk(2, dim=1)
-            out = kernels.vision_fusion_attention(q, k, v, q_cu_seq_lens=q_cu_seq_lens)
+            q, k = xllm_kernel.vision_rotary_mul(qk, cos, sin).to(x.dtype).chunk(2, dim=1)
+            out = xllm_kernel.vision_fusion_attention(q, k, v, q_cu_seq_lens=q_cu_seq_lens)
         else:
             left, right = qk.chunk(2, dim=-1)
             q, k = torch.cat((left * cos - right * sin, right * cos + left * sin), dim=-1).to(x.dtype).chunk(2, dim=1)
@@ -130,7 +129,7 @@ class VisionMLP(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         gate_up = self.w1(x)
         if x.device.type == "npu":
-            return self.w2(kernels.silu_and_mul(gate_up))
+            return self.w2(xllm_kernel.silu_and_mul(gate_up))
         gate, up = gate_up.chunk(2, dim=-1)
         return self.w2(F.silu(gate) * up)
 

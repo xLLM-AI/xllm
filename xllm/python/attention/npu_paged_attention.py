@@ -28,10 +28,17 @@ from itertools import pairwise
 from typing import TYPE_CHECKING, Any, cast
 
 import torch
-from xllm_kernel.ops.attention.fia import FusedAttention, flat_pages, get_fused_attention, has_decode_task_rebind
+import xllm_kernel
+from xllm_kernel.ops.attention.fia import (
+    FIARebindInputs,
+    FusedAttention,
+    flat_pages,
+    get_fused_attention,
+    has_decode_task_rebind,
+)
 from xllm_kernel.ops.kv_cache import has_shared_full_indices_out, reshape_paged_cache, shared_full_indices_out
 
-from xllm.python import distributed, kernels
+from xllm.python import distributed
 from xllm.python.attention.backend import (
     AttentionBackend,
     AttentionMetadata,
@@ -48,7 +55,6 @@ from xllm.python.attention.fia_visibility import FiaVisibility
 from xllm.python.attention.mla_index_context import KPoolIndexContext, KPoolMlaIndexContext, is_compact_kpool_tail
 from xllm.python.model_executor.cp_utils import cp_gather_kv
 from xllm.python.model_executor.forward_context import (
-    FIARebindInputs,
     borrow_acl_graph_tensor,
     copy_into_execution_buffer,
     get_execution_buffer,
@@ -784,7 +790,7 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
                     if k_latent_3d is None or k_pe_3d is None:
                         raise RuntimeError("MLA cache inputs are required")
                     if c8_enabled:
-                        kernels.write_mla_c8_kv_cache(
+                        xllm_kernel.write_mla_c8_kv_cache(
                             metadata.slot_mapping,
                             k_latent_3d,
                             k_pe_3d,
@@ -801,7 +807,7 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
                 if topk is None:
                     return self._mla_dense_fia_v2(q_latent, q_pe, nope_cache, rope_cache, layer)
                 if c8_enabled:
-                    output: torch.Tensor = kernels.kv_quant_sparse_flash_attention(
+                    output: torch.Tensor = xllm_kernel.kv_quant_sparse_flash_attention(
                         q_latent,
                         q_pe,
                         nope_cache,
@@ -917,7 +923,7 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
                 else:
                     max_q = _max_query_length(index_cp_context.q_cu_seqlens)
                     max_kv = max(index_cp_context.segment_kv_seq_lens, default=0)
-                tiling = kernels.quant_lightning_indexer_metadata(
+                tiling = xllm_kernel.quant_lightning_indexer_metadata(
                     index_cache, q_cu_seq_lens, kv_seq_lens, max_q, max_kv, sparse_count
                 )
                 self._mla_quant_indexer_metadata[key] = tiling
@@ -991,10 +997,10 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
         # ScatterNdUpdateV2 skips negative slots on device. Keep the row count
         # static: nonzero would synchronize the captured ACLGraph stream.
         scatter_indices = slot_mapping.reshape(-1, 1)
-        kernels.scatter_nd_update(cache_view, scatter_indices, values)
+        xllm_kernel.scatter_nd_update(cache_view, scatter_indices, values)
         if index_cache_scale is not None and scales is not None:
             scale_view = index_cache_scale.view(-1, index_cache_scale.size(-1))
-            kernels.scatter_nd_update(
+            xllm_kernel.scatter_nd_update(
                 scale_view,
                 scatter_indices,
                 scales,
@@ -1025,7 +1031,7 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
         *,
         cp_context: CpContext | None = None,
     ) -> torch.Tensor:
-        output, _ = kernels.sparse_flash_attention(
+        output, _ = xllm_kernel.sparse_flash_attention(
             q_latent, nope_cache, topk, *self._mla_layout(block_table, cp_context), q_pe, rope_cache, self.scale
         )
         return output

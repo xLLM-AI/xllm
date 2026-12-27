@@ -20,8 +20,8 @@ from unittest.mock import patch
 
 import pytest
 import torch
+import xllm_kernel
 
-from xllm.python import kernels
 from xllm.python.attention import npu_paged_attention
 from xllm.python.attention.backend import LayerCache
 from xllm.python.attention.npu_paged_attention import (  # noqa: E402
@@ -157,7 +157,7 @@ def test_mla_nope_cp_uses_global_rows_and_skips_rope_cache() -> None:
             return_value=SimpleNamespace(cp_context=cp_context),
         ),
         patch.object(npu_paged_attention, "reshape_paged_cache") as reshape,
-        patch.object(kernels, "sparse_flash_attention", return_value=(torch.ones_like(q_latent), None)) as sparse,
+        patch.object(xllm_kernel, "sparse_flash_attention", return_value=(torch.ones_like(q_latent), None)) as sparse,
     ):
         output = backend.execute_mla(q_latent, None, k_latent, None, layer, topk)
 
@@ -217,7 +217,7 @@ def test_mla_cp_uses_one_paged_sequence_per_zigzag_segment_and_reuses_lengths() 
         ),
         patch.object(npu_paged_attention, "reshape_paged_cache"),
         patch.object(
-            kernels,
+            xllm_kernel,
             "sparse_flash_attention",
             side_effect=lambda query, *_args: (torch.ones_like(query), None),
         ) as sparse,

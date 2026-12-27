@@ -86,3 +86,54 @@ def has_decode_task_rebind() -> bool:
     from xllm_kernel import _npu_binding  # noqa: F401
 
     return bool(torch.ops.xllm_kernel.fused_infer_attention_decode_rebind_available())
+
+
+@dataclass(frozen=True, slots=True)
+class FIARebindInputs:
+    """One captured attention task's addresses, plus the parameters its step shares.
+
+    Every layer of a decode step passes the same lengths, workspace and block
+    table, so one prepared executor serves all of them and a layer only has to
+    rebind these addresses. The caches are the flat pages the operator reads.
+    """
+
+    query: torch.Tensor
+    key: torch.Tensor
+    value: torch.Tensor
+    attention_out: torch.Tensor
+    softmax_lse: torch.Tensor
+    block_table: torch.Tensor
+    q_cu_seq_lens: list[int]
+    kv_seq_lens: list[int]
+    scale: float
+    workspace: torch.Tensor
+
+    def prepare(self) -> int:
+        """Build one executor for the step; zero when the operator refuses a reusable one."""
+        import torch
+
+        token: int = torch.ops.xllm_kernel.fused_infer_attention_decode_rebind_prepare(
+            self.query,
+            self.key,
+            self.value,
+            self.block_table,
+            self.q_cu_seq_lens,
+            self.kv_seq_lens,
+            self.scale,
+            self.workspace,
+            self.attention_out,
+            self.softmax_lse,
+        )
+        return token
+
+    def launch(self, token: int) -> None:
+        import torch
+
+        torch.ops.xllm_kernel.fused_infer_attention_decode_rebind_launch(
+            token,
+            self.query,
+            self.key,
+            self.value,
+            self.attention_out,
+            self.softmax_lse,
+        )

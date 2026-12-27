@@ -137,17 +137,16 @@ class _SafeTensorStateDict:
 @pytest.mark.parametrize("tp_rank", [0, 7])
 def test_real_native_mtp_checkpoint_loads(tp_rank: int, monkeypatch: pytest.MonkeyPatch) -> None:
     """Check real tensor loading on CPU, excluding the device-only NZ layout cast."""
+    import xllm_kernel
     from safetensors import safe_open
     from xllm_kernel.ops.gemm.linear import prepare_quant_weight
-
-    from xllm.python import kernels
 
     def _cpu_format_cast(tensor: torch.Tensor) -> torch.Tensor:
         assert tensor.device.type == "cpu"
         return tensor
 
-    monkeypatch.setattr(kernels, "format_cast_nz", _cpu_format_cast, raising=False)
-    monkeypatch.setattr(kernels, "prepare_quant_weight", prepare_quant_weight, raising=False)
+    monkeypatch.setattr(xllm_kernel, "format_cast_nz", _cpu_format_cast, raising=False)
+    monkeypatch.setattr(xllm_kernel, "prepare_quant_weight", prepare_quant_weight, raising=False)
     model_path = Path(os.environ["XLLM_GLM_MTP_MODEL_PATH"])
     config = json.loads((model_path / "config.json").read_text())
     start_layer = config["text_config"]["num_hidden_layers"]

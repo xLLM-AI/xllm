@@ -22,6 +22,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+import xllm_kernel
 from torch import nn
 
 from tests.python.model_config_test_utils import split_parallel_config
@@ -198,15 +199,15 @@ def test_grouped_moe_collectives_and_local_range(
         calls.append("gather")
         return torch.cat((torch.zeros_like(inputs[:1]), inputs)), 1
 
-    monkeypatch.setattr(glm5_next.kernels, "grouped_moe_with_selected_experts", grouped_moe, raising=False)
+    monkeypatch.setattr(xllm_kernel, "grouped_moe_with_selected_experts", grouped_moe, raising=False)
     monkeypatch.setattr(
-        glm5_next.kernels,
+        xllm_kernel,
         "grouped_moe",
         lambda *args, **kwargs: pytest.fail("W8A8 must use the clamped common path, including DP1/EP1"),
         raising=False,
     )
     monkeypatch.setattr(
-        glm5_next.kernels,
+        xllm_kernel,
         "moe_gate_routing",
         lambda *args, **kwargs: (torch.ones(1, 2), torch.zeros(1, 2, dtype=torch.int32)),
         raising=False,
@@ -261,8 +262,8 @@ def test_bf16_tp_only_preserves_one_combined_reduction(monkeypatch: pytest.Monke
     monkeypatch.setattr(layer, "_topk", lambda value: (None, torch.ones(3, 2), torch.zeros(3, 2, dtype=torch.long)))
     monkeypatch.setattr(layer, "_forward_w8a8", reject_w8a8)
     monkeypatch.setattr(glm5_next, "dp_gather_tokens", reject_w8a8)
-    monkeypatch.setattr(glm5_next.kernels, "grouped_moe", reject_w8a8, raising=False)
-    monkeypatch.setattr(glm5_next.kernels, "grouped_moe_with_selected_experts", reject_w8a8, raising=False)
+    monkeypatch.setattr(xllm_kernel, "grouped_moe", reject_w8a8, raising=False)
+    monkeypatch.setattr(xllm_kernel, "grouped_moe_with_selected_experts", reject_w8a8, raising=False)
     monkeypatch.setattr(glm5_next.distributed, "all_reduce_", reduce, raising=False)
     monkeypatch.setattr(glm5_next.distributed, "moe_tp_all_reduce", reject_w8a8, raising=False)
     monkeypatch.setattr(glm5_next.distributed, "moe_ep_all_reduce", reject_w8a8, raising=False)
@@ -368,13 +369,13 @@ def test_joint_reduction_injects_shared_once_in_its_dp_rows(
             raising=False,
         )
         monkeypatch.setattr(
-            glm5_next.kernels,
+            xllm_kernel,
             "moe_gate_routing",
             lambda *args, **kwargs: (torch.ones(sum(counts), 2), torch.zeros(sum(counts), 2, dtype=torch.int32)),
             raising=False,
         )
         monkeypatch.setattr(
-            glm5_next.kernels,
+            xllm_kernel,
             "grouped_moe_with_selected_experts",
             lambda inputs, *args, rank=rank, **kwargs: inputs * (rank + 1),
             raising=False,
@@ -566,7 +567,7 @@ def test_quantized_expert_scales_are_loaded_in_kernel_dtypes(
         tp_size=1,
         tp_rank=0,
     )
-    monkeypatch.setattr(glm5_next.kernels, "format_cast_nz", lambda weight: weight, raising=False)
+    monkeypatch.setattr(xllm_kernel, "format_cast_nz", lambda weight: weight, raising=False)
 
     glm5_next.Glm5NextForCausalLM._load_experts_w8a8(model, loader, "model.layers.0.mlp.", module)
 
@@ -588,7 +589,7 @@ def test_quantized_expert_scales_are_loaded_in_kernel_dtypes(
         calls.append(args[5])
         return torch.zeros_like(hidden)
 
-    monkeypatch.setattr(glm5_next.kernels, "grouped_moe_with_selected_experts", grouped_moe, raising=False)
+    monkeypatch.setattr(xllm_kernel, "grouped_moe_with_selected_experts", grouped_moe, raising=False)
 
     def route(
         logits: torch.Tensor, bias: torch.Tensor, *args: object, routed_scaling_factor: float
@@ -600,7 +601,7 @@ def test_quantized_expert_scales_are_loaded_in_kernel_dtypes(
             torch.zeros(logits.shape[0], config.num_experts_per_tok, dtype=torch.int32),
         )
 
-    monkeypatch.setattr(glm5_next.kernels, "moe_gate_routing", route, raising=False)
+    monkeypatch.setattr(xllm_kernel, "moe_gate_routing", route, raising=False)
     hidden = torch.ones(shape, dtype=torch.bfloat16)
     for _ in range(2):
         torch.testing.assert_close(module(hidden), hidden, rtol=0, atol=0)

@@ -35,6 +35,7 @@ from itertools import pairwise
 from typing import TYPE_CHECKING, cast
 
 import torch
+import xllm_kernel
 from xllm_kernel.ops.attention import dsv4
 from xllm_kernel.ops.attention.dsa import indexer as dsa_indexer
 
@@ -551,12 +552,11 @@ class DsaAttentionBackend(AttentionBackend):
         sinks = getattr(layer, "attn_sink", None) if getattr(layer, "attn_sink_loaded", False) else None
         if sinks is not None:
             sinks = sinks.to(q.device, dtype=torch.float32).contiguous()
-        from xllm.python import kernels
 
         seq_q = compressed_metadata.q_cu_seq_lens
         seq_kv = compressed_metadata.kv_seq_lens
         if compress_ratio == 1 and compressed_metadata.ori_topk_length is not None:
-            return kernels.sparse_flash_mla_swa(
+            return xllm_kernel.sparse_flash_mla_swa(
                 q,
                 ori_kv_for_attn,
                 ori_block_table_for_attn,
@@ -595,8 +595,6 @@ class DsaAttentionBackend(AttentionBackend):
     # -- internals ----------------------------------------------------------
 
     def _build_precomputed_metadata(self, compressed_metadata: DsaMetadata) -> None:
-        from xllm.python import kernels
-
         seq_q = compressed_metadata.q_cu_seq_lens
         seq_kv = compressed_metadata.kv_seq_lens
         cp = compressed_metadata.v4_cp_context
@@ -611,13 +609,13 @@ class DsaAttentionBackend(AttentionBackend):
             and seq_q.device.type == "npu"
             and max_q == 1
             and swa_cache.size(-1) == 512
-            and kernels.supports_sparse_flash_mla_swa()
+            and xllm_kernel.supports_sparse_flash_mla_swa()
         ):
             (
                 compressed_metadata.ori_sparse_indices,
                 compressed_metadata.ori_topk_length,
                 compressed_metadata.c1_metadata,
-            ) = kernels.sparse_flash_mla_swa_metadata(
+            ) = xllm_kernel.sparse_flash_mla_swa_metadata(
                 seq_q,
                 seq_kv,
                 compressed_metadata.block_tables[0][0],
@@ -743,9 +741,7 @@ def scatter_by_slot(
     slots = slots[:update_rows]
     updates = value_2d[:update_rows]
     if cache.device.type == "npu":
-        from xllm.python import kernels
-
-        kernels.scatter_nd_update(cache_2d, slots.view(-1, 1), updates.to(cache.dtype))
+        xllm_kernel.scatter_nd_update(cache_2d, slots.view(-1, 1), updates.to(cache.dtype))
         return
     valid = slots >= 0
     cache_2d.index_copy_(0, slots[valid].long(), updates[valid].to(cache.dtype))

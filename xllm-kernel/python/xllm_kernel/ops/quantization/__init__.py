@@ -55,9 +55,9 @@ MXFP_OPERATIONS = tuple(
         ),
         include_by_default=False,
     )
-    for name in ("dynamic_mx_quant", "quant_matmul_mx")
+    for name in ("dynamic_mx_quant", "quant_matmul_mx", "swiglu_mx_quant", "grouped_matmul_mx")
 )
-_DYNAMIC_MX_QUANT, _QUANT_MATMUL_MX = MXFP_OPERATIONS
+_DYNAMIC_MX_QUANT, _QUANT_MATMUL_MX, _SWIGLU_MX_QUANT, _GROUPED_MATMUL_MX = MXFP_OPERATIONS
 OPERATIONS = (QUANTIZE_PER_TENSOR_OPERATION, DYNAMIC_QUANT_OPERATION, QUANTIZE_QUERY_FP8_OPERATION, *MXFP_OPERATIONS)
 
 
@@ -113,3 +113,28 @@ def quant_matmul_mx(
 ) -> torch.Tensor:
     """Multiply MXFP8 activations and weights, defaulting to BF16 output."""
     return _QUANT_MATMUL_MX.get_prepared().function(x_quant, weight, scale, x_scale, output_dtype)
+
+
+def has_mxfp8() -> bool:
+    """Check the scale dtype required by the A5 MXFP8 matmuls."""
+    import torch_npu
+
+    return getattr(torch_npu, "float8_e8m0fnu", None) is not None
+
+
+def swiglu_mx_quant(gate_up: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return SwiGLU activations as E4M3 codes and packed UE8M0 scale bytes."""
+    return _SWIGLU_MX_QUANT.get_prepared().function(gate_up)
+
+
+def grouped_matmul_mx(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    scale: torch.Tensor,
+    groups: torch.Tensor,
+    activation_scale: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Multiply expert groups with cumulative boundaries and optional prequantized inputs."""
+    if activation_scale is None:
+        x, activation_scale = dynamic_mx_quant(x)
+    return _GROUPED_MATMUL_MX.get_prepared().function(x, weight, scale, groups, activation_scale)

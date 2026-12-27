@@ -926,7 +926,7 @@ def fused_moe(
     """
     del hidden_states, topk_ids, topk_weights, w13, w2
     raise NotImplementedError(
-        "fused_moe has no NPU kernel; see kernels_cuda/triton/fused_moe.py for the reference implementation"
+        "fused_moe has no NPU kernel; see xllm_kernel/cuda/triton/fused_moe.py for the reference implementation"
     )
 
 
