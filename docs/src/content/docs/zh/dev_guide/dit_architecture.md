@@ -27,7 +27,9 @@ NPU wheel 按 `xllm-kernel → xllm → xllm-omni` 的顺序构建。
 [`setup.py`](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/setup.py) 把 `libxllm_omni.so` 放在服务可执行文件旁边，将 `python/dit` 安装为 `xllm.python.dit`。
 服务端、Python 扩展、独立启动的 worker 和 Omni 都链接 `libxllm_core.so`，共享注册表、命令行参数和通用 worker 协议。
 Omni 将全部扩散模型协议编译进 `libxllm_omni.so`，包括图像和视频接口、DiT 执行消息和 Cache-DiT 参数。
-主库可在没有 Omni 源码的情况下独立构建。
+
+顶层 CMake 在各平台上都会加载 `xllm-omni` 目录。Omni 只在 NPU 构建中注册原生目标和测试。
+单独构建 `xllm` 目标时，不会生成 DiT 协议代码，也不会编译 Omni 后端。
 
 DiT 后端在主服务端口上注册 [`xllm.proto.XllmOmniAPIService`](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/proto/xllm_omni_service.proto)。
 原生 brpc 客户端需要重新生成 stub，改用新服务的 `ImageGeneration` 和 `VideoGeneration` 方法。

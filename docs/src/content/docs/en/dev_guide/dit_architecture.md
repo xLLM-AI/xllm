@@ -30,7 +30,11 @@ installs `python/dit` as `xllm.python.dit`. The server, Python bindings, spawned
 Omni link the same `libxllm_core.so`. The runtime owns the registries,
 flags and common worker protocol. Omni compiles all diffusion schemas into
 `libxllm_omni.so`, including the image and video APIs, execution messages
-and Cache-DiT parameters. The host can build without the Omni sources.
+and Cache-DiT parameters.
+
+The top-level CMake project expects the `xllm-omni` directory on every platform.
+Omni registers its native targets and tests only for NPU builds.
+Building the `xllm` target alone skips the Omni backend and its protobuf generation.
 
 The DiT backend registers [`xllm.proto.XllmOmniAPIService`](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/proto/xllm_omni_service.proto)
 on the host port. Native brpc clients must regenerate their stubs and call

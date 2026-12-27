@@ -34,6 +34,12 @@ The final step invokes [setup.py](setup.py) here. The xLLM wheel includes
 Existing imports such as
 `xllm.python.dit.registry` work in the checkout and in the wheel.
 
+The top-level CMake project includes the `xllm-omni` directory on every
+platform. Omni registers its native targets and tests only for NPU builds.
+To build just the server in a configured build tree, run
+`cmake --build <build-dir> --target xllm`. This skips the Omni backend and
+its protobuf generation.
+
 ## Build only the backend
 
 Use the matching xLLM wheel, Torch, torch_npu and Ascend development environment.
@@ -107,7 +113,7 @@ including the HTTP messages, tensor types and packed execution format.
 Omni compiles all five [diffusion schemas](proto) into `libxllm_omni.so`
 and installs the schemas and generated headers in `include/xllm-omni/proto/`.
 Use both directories on the protobuf import path when generating an Omni
-client. The host and `xllm-service` build without the Omni source directory.
+client. The host and `xllm-service` compile only the host schemas.
 
 ## Distributed RPCs
 
