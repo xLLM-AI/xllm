@@ -458,9 +458,7 @@ void DistributedWorkerManager::start_worker_servers(
   runtime::Options worker_server_options = options;
   worker_server_options.world_size(world_size);
   WorkerType worker_type("LLM");
-  if (factory) {
-    worker_type = WorkerType::EXTERNAL;
-  } else if (model_backend == "llm") {
+  if (model_backend == "llm") {
     if (options.task_type() == "generate") {
       worker_type = WorkerType::LLM;
     } else if (options.task_type() == "embed") {
@@ -480,6 +478,9 @@ void DistributedWorkerManager::start_worker_servers(
       LOG(FATAL) << "Unsupported " << options.task_type()
                  << " for vlm model backend";
     }
+  } else if (model_backend == "dit") {
+    CHECK(factory) << "The DiT backend requires a worker endpoint factory";
+    worker_type = WorkerType::DIT;
   } else {
     LOG(FATAL) << "Unsupported " << model_backend << " in multi-node.";
   }

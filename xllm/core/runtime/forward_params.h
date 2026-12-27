@@ -91,7 +91,7 @@ class WorkerType {
     INVALID = 0,
     LLM,         // LLM
     VLM,         // VLM
-    EXTERNAL,    // In-process endpoint supplied by a backend
+    DIT,         // DIT
     ELM,         // Embedding LM
     EVLM,        // Embedding VLM
     MMEVLM = 7,  // Encoder Embedding VLM
@@ -103,8 +103,8 @@ class WorkerType {
       value_ = LLM;
     } else if (str == "VLM") {
       value_ = VLM;
-    } else if (str == "EXTERNAL") {
-      value_ = EXTERNAL;
+    } else if (str == "DIT") {
+      value_ = DIT;
     } else if (str == "ELM") {
       value_ = ELM;
     } else if (str == "EVLM") {
@@ -131,8 +131,8 @@ class WorkerType {
       return "LLM";
     } else if (this->value_ == VLM) {
       return "VLM";
-    } else if (this->value_ == EXTERNAL) {
-      return "EXTERNAL";
+    } else if (this->value_ == DIT) {
+      return "DIT";
     } else if (this->value_ == ELM) {
       return "ELM";
     } else if (this->value_ == EVLM) {
