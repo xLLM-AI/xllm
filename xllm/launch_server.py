@@ -13,10 +13,11 @@
 # limitations under the License.
 # ==============================================================================
 
-"""Select the serving executable before launching any ranks."""
+"""Select the service for xllm serve before launching any ranks."""
 
 from __future__ import annotations
 
+import argparse
 import sys
 from collections.abc import Sequence
 from importlib.util import find_spec
@@ -66,17 +67,15 @@ def main(argv: Sequence[str] | None = None) -> None:
     if args and args[0] == "serve":
         raise SystemExit(launch_server(args[1:]))
 
-    # Direct invocations keep their PID and all original arguments.
-    config_file = server_option(args, "config_json_file")
-    config = language.load_config_json(language.build_parser(), config_file) if config_file else None
-    try:
-        use_omni = _use_omni(args, config)
-    except ValueError as error:
-        logger.error("%s", error)
-        raise SystemExit(1) from error
-    if use_omni:
-        raise SystemExit(omni.serve(args))
-    language.exec_binary(args)
+    parser = argparse.ArgumentParser(
+        prog="xllm",
+        usage="%(prog)s serve MODEL_PATH [options]",
+        description="Run 'xllm serve --help' for launch options or 'xllm serve MODEL_PATH --help' for model options.",
+        allow_abbrev=False,
+    )
+    if args and args not in (["-h"], ["--help"]):
+        parser.error("start a model with 'xllm serve MODEL_PATH'")
+    parser.print_help()
 
 
 if __name__ == "__main__":

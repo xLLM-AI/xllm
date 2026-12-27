@@ -123,28 +123,21 @@ START_PORT=13222
 LOG_DIR="log"
 NNODES=16
 
-for (( i=0; i<$NNODES; i++ ))
-do
-  PORT=$((START_PORT + i))
-  LOG_FILE="$LOG_DIR/node_$i.log"
-  nohup ./xllm \
-    --model $MODEL_PATH \
-    --port $PORT \
-    --master_node_addr=$MASTER_NODE_ADDR \
-    --nnodes=$NNODES \
-    --draft_model $DRAFT_MODEL_PATH \
-    --num_speculative_tokens 1 \
-    --max_memory_utilization=0.90 \
-    --max_tokens_per_batch=10000 \
-    --max_seqs_per_batch=256 \
-    --block_size=128 \
-    --ep_size=1 \
-    --dp_size=1 \
-    --enable_prefix_cache=false \
-    --enable_chunked_prefill=false \
-    --node_rank=$i > $LOG_FILE 2>&1 &
-  sleep 0.5
-done
+xllm serve "$MODEL_PATH" \
+  --port="$START_PORT" \
+  --log-dir="$LOG_DIR" \
+  --master_node_addr="$MASTER_NODE_ADDR" \
+  --nnodes="$NNODES" \
+  --draft_model "$DRAFT_MODEL_PATH" \
+  --num_speculative_tokens 1 \
+  --max_memory_utilization=0.90 \
+  --max_tokens_per_batch=10000 \
+  --max_seqs_per_batch=256 \
+  --block_size=128 \
+  --ep_size=1 \
+  --dp_size=1 \
+  --enable_prefix_cache=false \
+  --enable_chunked_prefill=false
 ```
 
 #### GLM4 MoE 启动示例

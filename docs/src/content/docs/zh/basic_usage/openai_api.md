@@ -23,7 +23,7 @@ source /usr/local/Ascend/nnal/atb/set_env.sh
 export ASCEND_RT_VISIBLE_DEVICES=0
 export HCCL_IF_BASE_PORT=43432
 
-xllm --model=/path/to/Qwen3-8B \
+xllm serve /path/to/Qwen3-8B \
   --model_id=Qwen3-8B \
   --model_impl=python \
   --npu_kernel_backend=TORCH \
@@ -32,7 +32,6 @@ xllm --model=/path/to/Qwen3-8B \
   --port=18000 \
   --master_node_addr=127.0.0.1:9748 \
   --nnodes=1 \
-  --node_rank=0 \
   --block_size=128 \
   --max_memory_utilization=0.86 \
   --enable_prefix_cache=false \
@@ -45,7 +44,7 @@ xllm --model=/path/to/Qwen3-8B \
 
 等待模型加载完成，再在另一个终端运行客户端示例。上述命令监听回环地址；从其他机器访问时，请将 `--host` 设为可访问的服务地址，并将下面的 `HOST` 改为该地址。
 
-`--model` 指定权重路径，`--model_id` 指定请求使用的模型名。省略 `--model_id` 时，xLLM 使用模型路径的最后一级目录名。可以通过 `/v1/models` 确认可用 ID：
+`serve` 后的路径指向模型权重，`--model_id` 指定请求使用的模型名。省略 `--model_id` 时，xLLM 使用模型路径的最后一级目录名。可以通过 `/v1/models` 确认可用 ID：
 
 ```bash
 export HOST=127.0.0.1

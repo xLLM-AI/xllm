@@ -142,7 +142,7 @@ paths before starting xLLM:
 
 ```sh
 XLLM_NATIVE_LIBRARIES=/opt/xllm/plugins/example_executor.so \
-  /opt/xllm/bin/xllm --model=/models/example --extension_impl=custom
+  xllm serve /models/example --extension_impl=custom
 ```
 
 Spawned workers inherit the same environment variable and receive the selected

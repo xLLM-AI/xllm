@@ -124,31 +124,24 @@ NNODES=2
 export ASCEND_RT_VISIBLE_DEVICES=14,15
 export HCCL_IF_BASE_PORT=53433
 
-for (( i=0; i<$NNODES; i++ ))
-do
-  PORT=$((START_PORT + i))
-  LOG_FILE="$LOG_DIR/node_$i.log"
-  ./build/xllm/core/server/xllm \
-    --model $MODEL_PATH \
-    --port $PORT \
-    --master_node_addr=$MASTER_NODE_ADDR \
-    --nnodes=$NNODES \
-    --max_memory_utilization=0.7 \
-    --max_tokens_per_batch=32768 \
-    --max_seqs_per_batch=8 \
-    --block_size=128 \
-    --communication_backend="lccl" \
-    --enable_prefix_cache=false \
-    --enable_chunked_prefill=true \
-    --enable_schedule_overlap=true \
-    --enable_graph=true \
-    --node_rank=$i \
-    --enable_shm=true \
-    --task="generate" \
-    --max_concurrent_requests=8 \
-    --backend llm \
-    --draft_model $DRAFT_MODEL_PATH \
-    --num_speculative_tokens 3 \
-    >> $LOG_FILE 2>&1 &
-done
+xllm serve "$MODEL_PATH" \
+  --port="$START_PORT" \
+  --log-dir="$LOG_DIR" \
+  --master_node_addr="$MASTER_NODE_ADDR" \
+  --nnodes="$NNODES" \
+  --max_memory_utilization=0.7 \
+  --max_tokens_per_batch=32768 \
+  --max_seqs_per_batch=8 \
+  --block_size=128 \
+  --communication_backend="lccl" \
+  --enable_prefix_cache=false \
+  --enable_chunked_prefill=true \
+  --enable_schedule_overlap=true \
+  --enable_graph=true \
+  --enable_shm=true \
+  --task="generate" \
+  --max_concurrent_requests=8 \
+  --backend llm \
+  --draft_model "$DRAFT_MODEL_PATH" \
+  --num_speculative_tokens 3
 ```

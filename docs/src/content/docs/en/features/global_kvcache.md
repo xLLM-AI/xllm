@@ -267,7 +267,7 @@ Point all instances at the same HTTP `host:port` without `http://`.
 
 #### Start the LMCache service
 
-Use an Ascend image with LMCache and LMCache-Ascend v0.5.9 and Mooncake TE. Run both processes on the storage host. Set `CACHE_HOST` to its reachable IP and mount a writable direct-I/O volume at `/data`.
+Use an Ascend image with LMCache and LMCache-Ascend v0.5.9 and Mooncake Transfer Engine. Run both processes on the storage host. Set `CACHE_HOST` to its reachable IP and mount a writable direct-I/O volume at `/data`.
 
 ```bash
 lmcache coordinator --host 127.0.0.1 --port 8090 --chunk-size 128 &
@@ -368,7 +368,7 @@ mooncake_client \
   --metadata_server=P2PHANDSHAKE \
   --protocol=tcp
 
-/path/to/xllm \
+xllm serve /path/to/model \
   --enable_prefix_cache=true \
   --host_blocks_factor=4 \
   --kv_store_config='{"backend":"mooncake","endpoint":"'"${MOONCAKE_HA_ENTRY}"'","metadata_server":"P2PHANDSHAKE","local_hostname":"127.0.0.1:12345"}'
@@ -397,8 +397,7 @@ xllm-service \
 ### Fused xLLM Example
 
 ```bash
-/path/to/xllm \
-  --model=/path/to/model \
+xllm serve /path/to/model \
   --model_id=my-model-revision-v1 \
   --enable_prefix_cache=true \
   --host_blocks_factor=4 \
@@ -418,7 +417,7 @@ Speculative decoding does not require a separate draft Store namespace. xLLM aut
 Use the normal [Disaggregated PD](/en/features/disagg_pd/) flags and enable Store on both roles. Use different `kv_store_config.local_hostname` base ports for Prefill and Decode:
 
 ```bash
-/path/to/xllm \
+xllm serve /path/to/model \
   --enable_disagg_pd=true \
   --instance_role=PREFILL \
   --kv_cache_transfer_mode=PUSH \
@@ -439,7 +438,7 @@ Here `2` means the KV is sharded across two split ranks; each shard uses its own
 Enable Store on Decode with a different local endpoint range:
 
 ```bash
-/path/to/xllm \
+xllm serve /path/to/model \
   --enable_disagg_pd=true \
   --instance_role=DECODE \
   --kv_cache_transfer_mode=PUSH \

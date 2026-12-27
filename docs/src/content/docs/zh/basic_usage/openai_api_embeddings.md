@@ -14,7 +14,7 @@ source /usr/local/Ascend/nnal/atb/set_env.sh
 export ASCEND_RT_VISIBLE_DEVICES=0
 export HCCL_IF_BASE_PORT=43432
 
-xllm --model=/path/to/Qwen3-8B \
+xllm serve /path/to/Qwen3-8B \
   --model_id=Qwen3-8B \
   --npu_kernel_backend=TORCH \
   --enable_graph=false \
@@ -23,7 +23,6 @@ xllm --model=/path/to/Qwen3-8B \
   --port=18002 \
   --master_node_addr=127.0.0.1:9748 \
   --nnodes=1 \
-  --node_rank=0 \
   --block_size=128 \
   --max_memory_utilization=0.86 \
   --enable_prefix_cache=false \

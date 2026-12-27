@@ -12,7 +12,7 @@ Install the xllm wheel package in advance, or use a release image:
 python setup.py install
 ```
 
-Place the model path directly after `serve`, for example `xllm serve /path/to/model`. The existing `--model=/path/to/model` and `--model /path/to/model` forms remain supported; specify the model using either the positional argument or `--model`.
+Start a model with `xllm serve /path/to/model`. Use `xllm serve --help` for launcher options and `xllm serve /path/to/model --help` for model-specific options. The launcher assigns each process its rank.
 
 To select a specific Python environment, use the equivalent package command:
 

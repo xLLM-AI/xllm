@@ -28,7 +28,7 @@ import urllib.error
 import urllib.request
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import NoReturn, TextIO
+from typing import TextIO
 
 from scripts.logger import logger
 from xllm._npu_runtime import configure_npu_runtime
@@ -118,13 +118,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="xllm serve",
         usage="%(prog)s [MODEL_PATH] [options]",
-        description=(
-            "Launch the packaged xLLM server binary. Place MODEL_PATH immediately after serve, "
-            "or use --model. Pass a model path with --help for the selected server options."
-        ),
+        description="Launch a model. Pass MODEL_PATH with --help for the selected server options.",
         allow_abbrev=False,
-        # Handle -h/--help ourselves so we can also print the server binary's
-        # own help (xllm --help) instead of stopping at the launcher options.
+        # Print the selected server's options after the launcher's help.
         add_help=False,
     )
     parser.add_argument(
@@ -212,7 +208,7 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def load_config_json(parser: argparse.ArgumentParser, config_path: str) -> dict[str, object]:
+def _load_config_json(parser: argparse.ArgumentParser, config_path: str) -> dict[str, object]:
     try:
         with open(config_path, encoding="utf-8") as config_file:
             config_json = json.load(config_file)
@@ -282,9 +278,7 @@ def _reject_managed_flags(
         flag = arg.split("=", 1)[0]
         if flag in ("--node_rank", "--node-rank"):
             parser.error(
-                "--node_rank is assigned automatically by the launcher; use "
-                "--machine-rank for multi-machine launches, or run the xllm "
-                "binary directly (without `serve`) to set --node_rank manually."
+                "The launcher assigns --node_rank automatically. Use --machine-rank for multi-machine launches."
             )
 
 
@@ -521,7 +515,7 @@ def parse_launch_args(parser: argparse.ArgumentParser, argv: Sequence[str] | Non
     config_json = None
     if args.config_json_file:
         args.config_json_file = os.path.realpath(os.path.expanduser(args.config_json_file))
-        config_json = load_config_json(parser, args.config_json_file)
+        config_json = _load_config_json(parser, args.config_json_file)
     if not args.show_help:
         _apply_config_json_overrides(parser, args, config_json)
         _validate_args(parser, args)
@@ -588,39 +582,3 @@ def run_server(options: LaunchOptions, *, command_prefix: Sequence[str] | None =
         if readiness_stop_event is not None:
             readiness_stop_event.set()
         _close_logs(processes)
-
-
-def exec_binary(argv: Sequence[str]) -> NoReturn:
-    # Replace this process with the packaged xllm binary so `xllm <args>`
-    # behaves exactly like invoking the binary directly (same pid, signals,
-    # stdio, and exit code). Any argument other than the `serve` subcommand is
-    # forwarded verbatim, which keeps `xllm --model ...` working for users who
-    # start the server through the binary directly.
-    try:
-        binary_path = _resolve_binary_path(None)
-        configure_npu_runtime(binary_path)
-    except (FileNotFoundError, PermissionError, RuntimeError) as error:
-        logger.error("%s", error)
-        raise SystemExit(1)
-
-    _ensure_python_model_path()
-    os.execv(binary_path, [binary_path, *argv])
-
-
-def launch_server(argv: Sequence[str] | None = None) -> int:
-    return run_server(parse_launch_args(build_parser(), argv))
-
-
-def main(argv: Sequence[str] | None = None) -> None:
-    args = list(sys.argv[1:] if argv is None else argv)
-
-    if args and args[0] == "serve":
-        raise SystemExit(launch_server(args[1:]))
-
-    # Everything else is handed straight to the xllm binary, including no args
-    # and -h/--help, so `xllm` is a transparent alias for the server binary.
-    exec_binary(args)
-
-
-if __name__ == "__main__":
-    main()

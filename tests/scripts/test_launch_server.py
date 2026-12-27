@@ -31,6 +31,7 @@ from unittest import mock
 import xllm
 from xllm._npu_runtime import configure_npu_runtime
 from xllm.entrypoints import launch_server
+from xllm.launch_server import launch_server as serve
 
 _CC = shutil.which("cc")
 _COMPILER_PATH = os.environ.get("PATH", os.defpath)
@@ -48,24 +49,18 @@ class LaunchServerArgumentsTest(unittest.TestCase):
         )
         self.binary.chmod(0o755)
 
-    def _run_serve(self, *args: str, module: str = "xllm") -> subprocess.CompletedProcess[str]:
+    def _run_cli(self, *args: str, module: str = "xllm") -> subprocess.CompletedProcess[str]:
         return subprocess.run(
-            [
-                sys.executable,
-                "-m",
-                module,
-                "serve",
-                *args,
-                "--binary-path",
-                str(self.binary),
-                "--no-log-files",
-            ],
+            [sys.executable, "-m", module, *args],
             cwd=Path(xllm.__file__).parent.parent,
             capture_output=True,
             text=True,
             timeout=20,
             check=False,
         )
+
+    def _run_serve(self, *args: str, module: str = "xllm") -> subprocess.CompletedProcess[str]:
+        return self._run_cli("serve", *args, "--binary-path", str(self.binary), "--no-log-files", module=module)
 
     def test_video_shutdown_drains_leader_before_workers(self) -> None:
         leader, worker = mock.Mock(), mock.Mock()
@@ -109,6 +104,23 @@ class LaunchServerArgumentsTest(unittest.TestCase):
                         "--enable_graph=false",
                     ],
                 )
+
+    def test_top_level_help_only_advertises_serve(self) -> None:
+        result = self._run_cli("--help")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("xllm serve MODEL_PATH", result.stdout)
+        self.assertNotIn("--model", result.stdout)
+        self.assertNotIn("--dit_", result.stdout)
+
+    def test_model_arguments_require_serve_before_model_selection(self) -> None:
+        (self.root / "model_index.json").write_text("{", encoding="utf-8")
+        for args in ([f"--model={self.root}"], ["--model", str(self.root)], [str(self.root)]):
+            with self.subTest(args=args):
+                result = self._run_cli(*args)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("xllm serve MODEL_PATH", result.stderr)
+                self.assertNotIn("Invalid pipeline index", result.stderr)
+                self.assertNotIn("rank 0 (port", result.stderr)
 
     def test_module_help_uses_public_command(self) -> None:
         for module in ("xllm", "xllm.launch_server"):
@@ -559,7 +571,7 @@ class NpuRuntimeTest(unittest.TestCase):
 
         for signum in (signal.SIGINT, signal.SIGTERM):
             self.addCleanup(signal.signal, signum, signal.getsignal(signum))
-        status = launch_server.launch_server(["--binary-path", str(binary), "--log-dir", str(log_dir)])
+        status = serve(["--binary-path", str(binary), "--log-dir", str(log_dir)])
         self.assertEqual(status, 0)
         child_environment = json.loads((log_dir / "node_0.log").read_text(encoding="utf-8"))
         self._assert_bundle_environment(binary.parent)
@@ -606,24 +618,6 @@ class NpuRuntimeTest(unittest.TestCase):
         environment = json.loads(result.stdout.splitlines()[-1])
         with mock.patch.dict(os.environ, environment):
             self._assert_bundle_environment(binary.parent)
-
-    def test_direct_binary_invocation_prepares_the_bundle_before_exec(self) -> None:
-        binary = self._make_binary(self.root / "site-packages" / "xllm")
-
-        def check_environment(*args: object) -> None:
-            self._assert_bundle_environment(binary.parent)
-            self.assertEqual(os.environ["XLLM_PYTHON_MODEL_PATH"], str(binary.parent.parent))
-            raise SystemExit(0)
-
-        with (
-            mock.patch.object(launch_server, "__file__", str(binary.parent / "entrypoints" / "launch_server.py")),
-            mock.patch.object(launch_server.os, "execv", side_effect=check_environment) as execv,
-            self.assertRaises(SystemExit) as raised,
-        ):
-            launch_server.exec_binary(["--help"])
-
-        self.assertEqual(raised.exception.code, 0)
-        execv.assert_called_once_with(str(binary), [str(binary), "--help"])
 
 
 if __name__ == "__main__":

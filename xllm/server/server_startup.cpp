@@ -519,7 +519,7 @@ int32_t server_main(int argc,
       service_config.verbose_trace_log_max_files());
 
   if (model_config.model().empty()) {
-    HelpFormatter::print_error("--model flag is required");
+    HelpFormatter::print_error("A model path is required");
     return 1;
   }
 

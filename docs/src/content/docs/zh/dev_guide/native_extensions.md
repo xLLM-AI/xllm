@@ -116,7 +116,7 @@ LLM 和 VLM 服务不加载该库。请勿将其加入 `XLLM_NATIVE_LIBRARIES`�
 
 ```sh
 XLLM_NATIVE_LIBRARIES=/opt/xllm/plugins/example_executor.so \
-  /opt/xllm/bin/xllm --model=/models/example --extension_impl=custom
+  xllm serve /models/example --extension_impl=custom
 ```
 
 通过 spawn 启动的 worker 会继承同一个环境变量，并接收父进程选定的

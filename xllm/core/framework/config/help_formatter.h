@@ -33,9 +33,8 @@ class HelpFormatter {
   static std::string generate_help(const OptionCategory* extra = nullptr) {
     std::ostringstream oss;
 
-    oss << "REQUIRED OPTIONS:\n";
-    oss << "  --model <PATH>: Path to the model directory. This is "
-           "the only required flag.\n\n";
+    oss << "MODEL PATH:\n";
+    oss << "  MODEL_PATH: Path to the model directory.\n\n";
 
     oss << "HELP OPTIONS:\n";
     oss << "  -h, --help: Display this help message and exit.\n\n";
@@ -80,8 +79,8 @@ class HelpFormatter {
   }
 
   static void print_usage() {
-    std::cout << "USAGE: xllm --model <PATH> [OPTIONS]\n";
-    std::cout << "Try 'xllm --help' for more information.\n";
+    std::cout << "USAGE: xllm serve MODEL_PATH [OPTIONS]\n";
+    std::cout << "Try 'xllm serve --help' for more information.\n";
   }
 
   static void print_error(const std::string& error_msg) {
