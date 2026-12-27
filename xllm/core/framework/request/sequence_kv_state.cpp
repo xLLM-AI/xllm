@@ -20,7 +20,6 @@ limitations under the License.
 
 #include "core/kv_cache/block/block.h"
 #include "core/kv_cache/block/block_manager.h"
-#include "core/kv_cache/layout/cache_restore.h"
 #include "core/kv_cache/layout/cache_table_layout.h"
 
 namespace xllm {
@@ -319,31 +318,13 @@ size_t KVCacheState::shared_tokens_num() const {
   return 0;
 }
 
-void KVCacheState::add_shared_blocks(std::vector<Block>&& shared_blocks,
-                                     size_t current_total_num_tokens) {
-  if (shared_blocks.empty()) {
-    return;
-  }
-  const size_t block_size = shared_blocks.front().size();
-  const size_t prefix_tokens =
-      DenseCacheRestore(block_size)
-          .prefix_tokens(shared_blocks.size(), current_total_num_tokens);
-  if (prefix_tokens <= kv_cache_tokens_num_) {
-    Block::release(std::move(shared_blocks));
-    return;
-  }
-
-  const auto& id = writable_partition_id(/*type=*/BlockType::KV);
+void KVCacheState::mount_shared_history(const CachePartitionId& id,
+                                        std::vector<Block>&& shared_blocks) {
   remember_block_size(id, shared_blocks);
   auto& blocks = composite_blocks_[id];
   auto& shared = num_owned_shared_blocks_[id];
-  const size_t num_shared_blocks = prefix_tokens / block_size;
+  const size_t num_shared_blocks = shared_blocks.size();
   if (blocks.empty()) {
-    if (num_shared_blocks < shared_blocks.size()) {
-      Block& tail = shared_blocks.back();
-      tail.manager()->release(std::span<Block>(&tail, /*count=*/1));
-      shared_blocks.pop_back();
-    }
     blocks = std::move(shared_blocks);
   } else {
     const size_t replacement_end = std::min(num_shared_blocks, blocks.size());
@@ -363,9 +344,7 @@ void KVCacheState::add_shared_blocks(std::vector<Block>&& shared_blocks,
   }
   shared = num_shared_blocks;
   num_cached_blocks_[id] = std::max(num_cached_blocks(id), num_shared_blocks);
-  kv_cache_tokens_num_ = prefix_tokens;
-  // Release duplicate prefix aliases and the matched prompt tail that must be
-  // recomputed. Cache-only ownership must stop counting as active usage.
+  // Duplicate aliases must stop counting as active usage.
   Block::release(std::move(shared_blocks));
 }
 

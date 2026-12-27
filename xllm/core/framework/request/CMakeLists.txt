@@ -59,7 +59,6 @@ cc_library(
     :encoder_cache
     :kv_cache_block_types
     :pd_cache_transfer
-    :cache_restore
     :cache_table_layout
     :tokenizer
     :chat_template

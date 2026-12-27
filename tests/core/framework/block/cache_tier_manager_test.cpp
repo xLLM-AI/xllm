@@ -2018,6 +2018,24 @@ TEST_F(CacheTierManagerTest, SuccessfulAllocateBuildsTypedC128AlignedH2dPlan) {
   EXPECT_EQ(c128_count, 1u);
 }
 
+TEST_F(CacheTierManagerTest, MissingHostHistoryDisablesPartialPrefixRestore) {
+  auto options = make_typed_cache_options();
+  options.host_num_blocks_by_type(
+      {{BlockType::SWA, 512}, {BlockType::C128, 16}});
+  KVCacheManager pool(options, /*dp_size=*/1);
+  const std::vector<int32_t> tokens(16385, 17);
+  const auto& host = CacheTierTestPeer::host_leaves(pool);
+  seed_host_prefix(host.at(BlockType::SWA).leaf, tokens);
+  seed_host_prefix(host.at(BlockType::C128).leaf, tokens);
+
+  Sequence sequence = make_test_sequence(/*index=*/0, tokens);
+  pool.allocate_shared(&sequence);
+  EXPECT_EQ(sequence.kv_cache_tokens_num(), 0u);
+  EXPECT_EQ(sequence.host_cache_copy_units(), 0u);
+  EXPECT_FALSE(sequence.host_kv_state().has_any_blocks());
+  EXPECT_TRUE(CacheTierTestPeer::pending_load_infos(pool).empty());
+}
+
 TEST_F(CacheTierManagerTest, IncompleteTiersDoNotCombineIntoHostRestore) {
   constexpr size_t kPromptTokens = 20001;
   KVCacheManager pool(make_typed_cache_options(),

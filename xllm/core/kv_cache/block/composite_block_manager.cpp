@@ -244,152 +244,26 @@ std::unique_ptr<BlockManager> maybe_concurrent(
   return leaf;
 }
 
-using ProbeResult = CompositeBlockManager::ProbeResult;
-
-// Trim outcome. `to_mount` feeds the shape's mount step; `to_drop` releases
-// the aliases that are outside the usable prefix.
-struct TrimOutcome {
-  std::vector<ProbeResult> to_mount;
-  std::vector<ProbeResult> to_drop;
-  size_t safe_hit_tokens = 0;
-  bool replay_swa = false;
-};
-
-// FLAT_KV_LINEAR: retain only a KV prefix whose token boundary has an exact
-// LINEAR checkpoint.
-TrimOutcome trim_flat_kv_linear(std::vector<ProbeResult> probes,
-                                size_t prompt_tokens) {
-  CHECK_EQ(probes.size(), 2u) << "FLAT_KV_LINEAR expects KV and LINEAR probes";
-  const auto linear_it = std::ranges::find(
-      probes, /*value=*/BlockType::LINEAR, &ProbeResult::type);
-  ProbeResult linear = std::move(*linear_it);
-  probes.erase(linear_it);
-  TrimOutcome out;
-
-  ProbeResult& kv = probes.front();
-  const size_t kv_block_size = kv.leaf->block_size();
-  const size_t linear_block_size = linear.leaf->block_size();
-  const DenseCacheRestore history(kv_block_size);
-  const RecurrentCacheRestore recurrent(linear_block_size, kv_block_size);
-  const size_t restored_tokens = recurrent.select_tokens(
-      history.prefix_tokens(kv.blocks.size(), prompt_tokens),
-      linear.blocks.size(),
-      [&](size_t index) { return linear.blocks[index].is_valid(); });
-  const size_t safe_count = restored_tokens / kv_block_size;
-
-  if (safe_count < kv.blocks.size()) {
-    ProbeResult drop{kv.type, kv.leaf, /*blocks=*/{}};
-    drop.blocks.reserve(kv.blocks.size() - safe_count);
-    for (size_t i = safe_count; i < kv.blocks.size(); ++i) {
-      drop.blocks.emplace_back(std::move(kv.blocks[i]));
-    }
-    kv.blocks.resize(safe_count);
-    out.to_drop.emplace_back(std::move(drop));
+// Restore always consumes a complete history prefix. Keep only the exact
+// recurrent checkpoint and leave its preceding logical positions empty.
+void mount_prefix(KVCacheState& state,
+                  CompositeBlockManager::ProbeResult& probe,
+                  size_t tokens) {
+  BlockManager& leaf = *probe.leaf;
+  auto& blocks = probe.blocks;
+  const size_t end = tokens / leaf.block_size();
+  if (end < blocks.size()) {
+    leaf.release(std::span<Block>(blocks).subspan(end));
+    blocks.resize(end);
   }
-  out.safe_hit_tokens = restored_tokens;
-  out.to_mount = std::move(probes);
-  if (restored_tokens > 0) {
-    // Leave earlier slots empty to preserve the checkpoint's logical index.
-    std::vector<Block> source_blocks(restored_tokens / linear_block_size);
-    source_blocks.back() = std::move(linear.blocks[source_blocks.size() - 1]);
-    out.to_mount.emplace_back(
-        ProbeResult{linear.type, linear.leaf, std::move(source_blocks)});
+  if (leaf.cache_retention() == CacheRetention::HISTORY) {
+    state.mount_shared_history(leaf.partition_id(), std::move(blocks));
+    return;
   }
-  out.to_drop.emplace_back(std::move(linear));
-  return out;
-}
-
-// Compressed pools share complete C2 (V4.1) or C128 (V4) units.
-bool has_complete_swa_tail(const std::vector<Block>& blocks,
-                           size_t end,
-                           size_t window) {
-  if (end < window || end > blocks.size()) {
-    return false;
+  if (leaf.cache_retention() == CacheRetention::RECURRENT && end > 1) {
+    leaf.release(std::span<Block>(blocks).first(end - 1));
   }
-  return std::all_of(blocks.begin() + end - window,
-                     blocks.begin() + end,
-                     [](const Block& block) { return block.is_valid(); });
-}
-
-TrimOutcome trim_swa_compressed(std::vector<ProbeResult> probes,
-                                size_t prompt_tokens,
-                                size_t replay_suffix_tokens) {
-  TrimOutcome out;
-  size_t cache_unit_size = 0;
-  for (const auto& p : probes) {
-    if (p.type == BlockType::C2 || p.type == BlockType::C128) {
-      cache_unit_size = p.leaf->block_size();
-    }
-  }
-  CHECK_GT(cache_unit_size, 0u)
-      << "Compressed prefix trim requires a C2 or C128 cache unit";
-
-  size_t safe_hit_tokens = std::numeric_limits<size_t>::max();
-  for (const auto& p : probes) {
-    if (replay_suffix_tokens > 0 && p.type == BlockType::SWA) {
-      continue;
-    }
-    safe_hit_tokens =
-        std::min(safe_hit_tokens, p.blocks.size() * p.leaf->block_size());
-  }
-  // Decoder replay retains the tail window and speculative backtracking
-  // allowance even when the encoder window hits.
-  const size_t max_prefix_tokens =
-      std::min(DenseCacheRestore::prefix_limit(prompt_tokens),
-               prompt_tokens - std::min(prompt_tokens, replay_suffix_tokens));
-  safe_hit_tokens = DenseCacheRestore(cache_unit_size)
-                        .bounded_tokens(safe_hit_tokens, max_prefix_tokens);
-
-  const auto swa_it =
-      std::ranges::find(probes, /*value=*/BlockType::SWA, &ProbeResult::type);
-  if (replay_suffix_tokens > 0 && safe_hit_tokens > 0) {
-    if (swa_it == probes.end()) {
-      out.replay_swa = true;
-    } else {
-      const size_t end = safe_hit_tokens / swa_it->leaf->block_size();
-      const size_t window = swa_it->leaf->options().swa_blocks_per_seq();
-      out.replay_swa = !has_complete_swa_tail(swa_it->blocks, end, window);
-    }
-  } else if (swa_it != probes.end() && safe_hit_tokens > 0) {
-    const size_t swa_block_size = swa_it->leaf->block_size();
-    const size_t tail_required =
-        static_cast<size_t>(swa_it->leaf->options().swa_blocks_per_seq());
-    const std::vector<Block>& swa_vector = swa_it->blocks;
-    if (tail_required > 0) {
-      safe_hit_tokens =
-          GroupedCacheRestore(cache_unit_size, swa_block_size, tail_required)
-              .select_tokens(
-                  safe_hit_tokens, swa_vector.size(), [&](size_t index) {
-                    return swa_vector[index].is_valid();
-                  });
-    }
-  }
-
-  if (safe_hit_tokens == 0) {
-    out.to_drop = std::move(probes);
-    return out;
-  }
-
-  out.to_mount.reserve(probes.size());
-  for (auto& p : probes) {
-    if (out.replay_swa && p.type == BlockType::SWA) {
-      out.to_drop.emplace_back(std::move(p));
-      continue;
-    }
-    const size_t target_len = safe_hit_tokens / p.leaf->block_size();
-    if (p.blocks.size() > target_len) {
-      ProbeResult drop{p.type, p.leaf, /*blocks=*/{}};
-      drop.blocks.reserve(p.blocks.size() - target_len);
-      for (size_t i = target_len; i < p.blocks.size(); ++i) {
-        drop.blocks.emplace_back(std::move(p.blocks[i]));
-      }
-      p.blocks.resize(target_len);
-      out.to_drop.emplace_back(std::move(drop));
-    }
-    out.to_mount.emplace_back(std::move(p));
-  }
-  out.safe_hit_tokens = safe_hit_tokens;
-  return out;
+  state.mount_composite_shared(leaf.partition_id(), std::move(blocks));
 }
 
 }  // namespace
@@ -419,14 +293,17 @@ CompositeBlockManager::PartitionMap build_composite_partitions(
   const bool is_decode = options.instance_is_decode();
   // A window alone cannot restore a complete grouped prefix.
   const auto& partitions = options.grouped_partitions();
-  if (prefix_cache_on && !partitions.empty() &&
-      std::ranges::none_of(partitions, [](const auto& partition) {
-        return partition.participates_in_admission() &&
-               partition.enable_prefix_cache();
-      })) {
-    LOG(WARNING) << "grouped cache has no prefix-cache-capable group; "
-                    "disabling prefix cache for this instance";
-    prefix_cache_on = false;
+  if (prefix_cache_on && !partitions.empty()) {
+    const bool has_history =
+        std::ranges::any_of(partitions, [](const auto& partition) {
+          return partition.participates_in_admission();
+        });
+    prefix_cache_on =
+        has_history &&
+        std::ranges::all_of(partitions, [is_decode](const auto& partition) {
+          return partition.enable_prefix_cache() ||
+                 (is_decode && partition.is_sliding_window());
+        });
   }
 
   const bool prefill_prefix_cache = prefix_cache_on && !is_decode;
@@ -589,10 +466,9 @@ CompositeBlockManager::CompositeBlockManager(PartitionMap partitions,
     const bool supports_prefix_cache =
         entry.leaf->options().enable_prefix_cache();
     CHECK(entry.legacy_type.has_value() ||
-          (!supports_prefix_cache && !options_.enable_disagg_pd() &&
-           !options_.enable_kvcache_store() && !options_.enable_host_offload()))
-        << "Unbound partitions require partition-aware prefix/transfer "
-           "protocols";
+          (!options_.enable_disagg_pd() && !options_.enable_kvcache_store() &&
+           !options_.enable_host_offload()))
+        << "Unbound partitions require partition-aware transfer protocols";
     if (!entry.legacy_type.has_value()) {
       continue;
     }
@@ -611,7 +487,9 @@ CompositeBlockManager::CompositeBlockManager(PartitionMap partitions,
       growth_order_.emplace_back(entry.leaf.get());
     }
   }
-  combination_ = classify_leaf_combination();
+  if (options_.enable_prefix_cache()) {
+    prefix_dependencies_ = PrefixCacheDependencies(growth_order_);
+  }
   if (options_.enable_shared_kv_cache()) {
     CHECK(cache_tier == CacheTier::DEVICE);
     shared_block_pool_ = leaf_of(BlockType::KV)->options().shared_block_pool();
@@ -619,44 +497,6 @@ CompositeBlockManager::CompositeBlockManager(PartitionMap partitions,
     CHECK_EQ(shared_block_pool_,
              leaf_of(BlockType::LINEAR)->options().shared_block_pool());
   }
-}
-
-CompositeBlockManager::LeafCombination
-CompositeBlockManager::classify_leaf_combination() const {
-  auto has_prefix = [this](BlockType type) {
-    const auto it = leaves_.find(type);
-    return it != leaves_.end() && it->second.supports_prefix_cache;
-  };
-  const bool has_kv = has_prefix(BlockType::KV);
-  const bool has_swa = has_prefix(BlockType::SWA);
-  const bool has_c1 = has_prefix(BlockType::C1);
-  const bool has_c2 = has_prefix(BlockType::C2);
-  const bool has_c4 = has_prefix(BlockType::C4);
-  const bool has_c128 = has_prefix(BlockType::C128);
-  const bool has_linear = has_prefix(BlockType::LINEAR);
-
-  // V4.1 uses C1/C2, and V4 uses C4/C128. On decode-only instances the
-  // V4 pair can participate even when the SWA leaf has prefix caching off.
-  if (has_c1 || has_c2 || has_c4 || has_c128) {
-    CHECK((has_c1 && has_c2 && !has_c4 && !has_c128) ||
-          (!has_c1 && !has_c2 && has_c4 && has_c128))
-        << "Compressed prefix cache requires either C1/C2 or C4/C128";
-    CHECK(!has_kv) << "SWA_COMPRESSED must not carry a KV leaf";
-    CHECK(!has_linear) << "SWA_COMPRESSED must not carry a LINEAR leaf";
-    return LeafCombination::SWA_COMPRESSED;
-  }
-  if (has_swa) {
-    // A prefix-cache-on SWA leaf paired with no compressed leaves is not a
-    // shape we build; the classifier surfaces the misconfiguration loudly
-    // instead of silently mounting garbage.
-    LOG(FATAL)
-        << "SWA prefix cache requires a prefix-cache-capable history group";
-  }
-  if (has_kv) {
-    return has_linear ? LeafCombination::FLAT_KV_LINEAR
-                      : LeafCombination::FLAT_KV;
-  }
-  return LeafCombination::UNSUPPORTED;
 }
 
 BlockManager* CompositeBlockManager::leaf_of(BlockType type) const {
@@ -700,78 +540,41 @@ void CompositeBlockManager::publish_prefix_up_to(
   KVCacheState& kv = seq->kv_state();
   bind_sequence_state(kv);
 
-  size_t cacheable_tokens = 0;
-  size_t cache_unit_size = 0;
-  if (combination_ == LeafCombination::SWA_COMPRESSED) {
-    BlockManager* anchor = leaf_of(BlockType::C2);
-    if (anchor == nullptr) {
-      anchor = leaf_of(BlockType::C128);
+  const size_t stride = prefix_dependencies_.history_stride();
+  size_t cacheable_tokens = token_limit;
+  for (const auto* leaf : prefix_dependencies_.partitions()) {
+    if (leaf->cache_retention() == CacheRetention::RECURRENT) {
+      continue;
     }
-    CHECK(anchor != nullptr);
-    cacheable_tokens = std::min(token_limit, publishable_tokens(*seq, *anchor));
-    cache_unit_size = anchor->block_size();
-    CHECK_GT(cache_unit_size, 0u);
-
-    // A compressed prefix is restorable only at a complete anchor boundary.
-    // Limit it to the capacity allocated by every participating leaf so a
-    // partially allocated composite unit cannot become visible.
-    for (const auto& [type, entry] : leaves_) {
-      if (!entry.supports_prefix_cache || type == BlockType::EMBEDDING ||
-          type == BlockType::LINEAR) {
-        continue;
-      }
-      const size_t block_size = entry.leaf->block_size();
-      CHECK_EQ(cache_unit_size % block_size, 0u)
-          << "Grouped cache leaf block size must divide its prefix unit";
-      cacheable_tokens =
-          std::min(cacheable_tokens,
-                   kv.num_blocks(entry.leaf->partition_id()) * block_size);
-    }
-    cacheable_tokens = (cacheable_tokens / cache_unit_size) * cache_unit_size;
+    cacheable_tokens =
+        std::min({cacheable_tokens,
+                  publishable_tokens(*seq, *leaf),
+                  kv.num_blocks(leaf->partition_id()) * leaf->block_size()});
   }
-
-  for (auto& [type, entry] : leaves_) {
-    // EMBEDDING / LINEAR hold no token cache. KV participates here after the
-    // hierarchy pool confirms a Host restore; later calls flush its tail.
-    if (type == BlockType::EMBEDDING || type == BlockType::LINEAR) {
+  cacheable_tokens = cacheable_tokens / stride * stride;
+  for (BlockManager* partition : prefix_dependencies_.partitions()) {
+    BlockManager& leaf = *partition;
+    if (leaf.cache_retention() == CacheRetention::RECURRENT) {
       continue;
     }
-    if (!entry.supports_prefix_cache) {
-      continue;
-    }
-    if (type == BlockType::SWA && decoder_window(options_) &&
-        kv.kv_cache_tokens_num() < seq->num_prompt_tokens()) {
-      continue;
-    }
-    BlockManager& leaf = *entry.leaf;
     const size_t block_size = leaf.block_size();
-    const CachePartitionId& id = leaf.partition_id();
-    const size_t block_count = kv.num_blocks(id);
-    if (block_count == 0) {
-      continue;
-    }
-    const size_t num_full =
-        combination_ == LeafCombination::SWA_COMPRESSED
-            ? cacheable_tokens / block_size
-            : std::min(token_limit, publishable_tokens(*seq, leaf)) /
-                  block_size;
-    size_t cached = kv.num_cached_blocks(id);
-    const size_t end = std::min(num_full, block_count);
+    size_t cached = kv.num_cached_blocks(leaf.partition_id());
+    const size_t end = cacheable_tokens / block_size;
     if (end <= cached) {
       continue;
     }
-
-    if (combination_ == LeafCombination::SWA_COMPRESSED &&
-        type == BlockType::SWA) {
-      const size_t blocks_per_unit = cache_unit_size / block_size;
-      const size_t blocks_per_window =
-          static_cast<size_t>(leaf.options().swa_blocks_per_seq());
-      CHECK_GT(blocks_per_window, 0u);
+    if (leaf.cache_retention() == CacheRetention::WINDOW) {
+      if (decoder_window(options_) &&
+          kv.kv_cache_tokens_num() < seq->num_prompt_tokens()) {
+        continue;
+      }
+      const size_t blocks_per_unit = stride / block_size;
+      const size_t blocks_per_window = leaf.options().swa_blocks_per_seq();
 
       // SWA only needs the window immediately preceding each restorable
       // checkpoint. Advance the cursor over earlier positions without
       // inserting them; LinearStatePrefixCache keeps those positions sparse.
-      const size_t completed_units = cacheable_tokens / cache_unit_size;
+      const size_t completed_units = cacheable_tokens / stride;
       for (size_t unit = cached / blocks_per_unit + 1; unit <= completed_units;
            ++unit) {
         const size_t unit_end = unit * blocks_per_unit;
@@ -971,27 +774,24 @@ std::vector<CompositeBlockManager::ProbeResult>
 CompositeBlockManager::probe_prefix_cache(Sequence& seq) const {
   const KVCacheState& existing_state = kv_state_for(seq);
   std::vector<ProbeResult> probes;
-  probes.reserve(leaves_.size());
-  for (const auto& [type, entry] : leaves_) {
-    if (!entry.supports_prefix_cache) {
-      continue;
-    }
-    BlockManager& leaf = *entry.leaf;
+  probes.reserve(prefix_dependencies_.partitions().size());
+  for (BlockManager* partition : prefix_dependencies_.partitions()) {
+    BlockManager& leaf = *partition;
     const uint32_t block_size = static_cast<uint32_t>(leaf.block_size());
     const size_t num_lookahead_tokens = leaf.options().num_lookahead_tokens();
     Slice<XXH3Key> hashes;
     Slice<Block> existed;
-    if (type == BlockType::LINEAR) {
+    if (leaf.cache_retention() == CacheRetention::RECURRENT) {
       seq.update_linear_state_hashes(block_size);
       hashes = seq.linear_state_hashes();
     } else {
       hashes = seq.block_hashes(block_size, num_lookahead_tokens);
-      existed = existing_state.blocks(type).slice(
-          0, existing_state.shared_blocks_num(type));
+      const auto& id = leaf.partition_id();
+      existed = existing_state.blocks(id).slice(
+          0, existing_state.shared_blocks_num(id));
     }
     probes.emplace_back(
-        ProbeResult{/*type=*/type,
-                    /*leaf=*/&leaf,
+        ProbeResult{/*leaf=*/&leaf,
                     /*blocks=*/
                     leaf.allocate_shared(seq.hash_tokens(num_lookahead_tokens),
                                          existed,
@@ -1012,101 +812,88 @@ void CompositeBlockManager::release_probes(std::vector<ProbeResult>& probes) {
 }
 
 void CompositeBlockManager::allocate_shared_for_sequence(Sequence* seq) {
-  if (seq == nullptr || combination_ == LeafCombination::UNSUPPORTED) {
+  if (seq == nullptr || prefix_dependencies_.empty()) {
     return;
   }
   KVCacheState& kv_state = kv_state_for(*seq);
   bind_sequence_state(kv_state);
-  const bool bounded_replay = decoder_window(options_) != nullptr;
-  if (((combination_ == LeafCombination::FLAT_KV_LINEAR || bounded_replay) &&
+  const auto* recurrent = prefix_dependencies_.recurrent();
+  if (((recurrent || prefix_dependencies_.has_window()) &&
        kv_state.prefix_cache_matched()) ||
-      kv_state.swa_replay_start().has_value()) {
+      kv_state.swa_replay_start()) {
     return;
   }
+
   const size_t num_tokens = seq->num_tokens();
+  const size_t stride = prefix_dependencies_.history_stride();
   const bool shared_slabs =
       shared_block_pool_ && shared_block_pool_->uses_slabs();
-  if (shared_slabs && combination_ == LeafCombination::FLAT_KV_LINEAR) {
-    const size_t block_size = leaf_of(BlockType::KV)->block_size();
-    const size_t full_blocks =
-        num_tokens / block_size + (num_tokens % block_size != 0);
-    // Restore keeps its cached source until a private Linear output exists.
-    // Decline that transient two-state footprint before pinning the prefix;
-    // cold execution needs one state and can reclaim the inactive cache pair.
+  if (shared_slabs && recurrent) {
+    const size_t full_blocks = num_tokens / stride + (num_tokens % stride != 0);
+    // Pinning the source checkpoint requires space for a private output.
     if (!options_.shared_layout()->can_fit(full_blocks, 2)) {
       kv_state.set_prefix_cache_matched();
       return;
     }
   }
+
+  // A decode handoff carries the prompt cursor before device pages arrive.
+  if (options_.instance_is_decode() && !kv_state.has_any_blocks()) {
+    kv_state.set_kv_cache_tokens_num(0);
+  }
   const size_t previous_tokens = kv_state.kv_cache_tokens_num();
-  std::vector<ProbeResult> probes = probe_prefix_cache(*seq);
-  switch (combination_) {
-    case LeafCombination::FLAT_KV:
-      CHECK_EQ(probes.size(), 1u) << "FLAT_KV expects a single KV probe";
-      kv_state.add_shared_blocks(std::move(probes.front().blocks), num_tokens);
-      break;
-    case LeafCombination::FLAT_KV_LINEAR: {
-      TrimOutcome trimmed = trim_flat_kv_linear(std::move(probes), num_tokens);
-      if (shared_slabs && trimmed.safe_hit_tokens > 0) {
-        record_shared_checkpoint(
-            *seq,
-            trimmed.safe_hit_tokens /
-                leaf_of(/*type=*/BlockType::LINEAR)->block_size());
-      }
-      release_probes(trimmed.to_drop);
-      for (ProbeResult& probe : trimmed.to_mount) {
-        if (probe.type == BlockType::LINEAR) {
-          kv_state.mount_composite_shared(probe.type, std::move(probe.blocks));
-        } else {
-          kv_state.add_shared_blocks(std::move(probe.blocks), num_tokens);
-        }
-      }
-      break;
+  auto probes = probe_prefix_cache(*seq);
+  const bool bounded_replay = decoder_window(options_) != nullptr;
+  size_t limit = DenseCacheRestore::prefix_limit(num_tokens);
+  size_t window_tokens = 0;
+  for (const auto& probe : probes) {
+    const auto& leaf = *probe.leaf;
+    if (leaf.cache_retention() == CacheRetention::HISTORY) {
+      limit = std::min(limit, probe.blocks.size() * leaf.block_size());
+    } else if (bounded_replay &&
+               leaf.cache_retention() == CacheRetention::WINDOW) {
+      // Decoder replay also needs the speculative backtracking allowance.
+      window_tokens = leaf.options().sliding_window_size();
+      const size_t suffix =
+          window_tokens + options_.num_speculative_tokens() + 1;
+      limit = std::min(limit, num_tokens - std::min(num_tokens, suffix));
     }
-    case LeafCombination::SWA_COMPRESSED: {
-      const size_t replay_suffix_tokens =
-          bounded_replay
-              ? leaf_of(BlockType::SWA)->options().sliding_window_size() +
-                    options_.num_speculative_tokens() + 1
-              : 0;
-      TrimOutcome trimmed = trim_swa_compressed(
-          std::move(probes), num_tokens, replay_suffix_tokens);
-      release_probes(trimmed.to_drop);
-      for (ProbeResult& probe : trimmed.to_mount) {
-        kv_state.mount_composite_shared(probe.type, std::move(probe.blocks));
-      }
-      const BlockManager* swa = leaf_of(BlockType::SWA);
-      if (trimmed.replay_swa) {
-        CHECK(swa != nullptr);
-        // Replay starts on a C2 group boundary. The compressed prefix
-        // stays fully mounted and immutable through its original hit end.
-        const size_t window = swa->options().sliding_window_size();
-        const size_t replay_start =
-            (trimmed.safe_hit_tokens -
-             std::min(trimmed.safe_hit_tokens, window)) /
-            2 * 2;
-        kv_state.set_shared_tokens_num(trimmed.safe_hit_tokens);
-        kv_state.set_swa_replay_start(replay_start);
-        kv_state.set_kv_cache_tokens_num(replay_start);
-        VLOG(1) << "DeepSeek-V4.1 encoder SWA replay: request_id="
-                << seq->request_id()
-                << ", prefix_tokens=" << trimmed.safe_hit_tokens
-                << ", replay_tokens=" << trimmed.safe_hit_tokens - replay_start;
-      } else {
-        kv_state.set_kv_cache_tokens_num(trimmed.safe_hit_tokens);
-        if (bounded_replay) {
-          kv_state.set_shared_tokens_num(trimmed.safe_hit_tokens);
-          kv_state.set_prefix_cache_matched();
-          VLOG_IF(1, trimmed.safe_hit_tokens != 0)
-              << "DeepSeek-V4.1 encoder SWA reuse: request_id="
-              << seq->request_id()
-              << ", prefix_tokens=" << trimmed.safe_hit_tokens;
-        }
-      }
-      break;
+  }
+  const size_t history = limit / stride * stride;
+  // Bounded replay only needs the window at the last history boundary.
+  const size_t floor = bounded_replay && history > 0 ? history - stride : 0;
+  const size_t selected =
+      prefix_dependencies_.select_tokens(history, floor, [&](size_t slot) {
+        return Slice<Block>(probes[slot].blocks);
+      });
+  const bool replay_window = bounded_replay && selected < history;
+  const size_t restored = replay_window ? history : selected;
+  if (restored <= previous_tokens) {
+    release_probes(probes);
+    kv_state.set_prefix_cache_matched();
+    return;
+  }
+  if (shared_slabs && recurrent) {
+    record_shared_checkpoint(*seq, restored / recurrent->block_size());
+  }
+  for (auto& probe : probes) {
+    if (replay_window &&
+        probe.leaf->cache_retention() == CacheRetention::WINDOW) {
+      Block::release(std::move(probe.blocks));
+      continue;
     }
-    case LeafCombination::UNSUPPORTED:
-      return;
+    mount_prefix(kv_state, probe, restored);
+  }
+  if (bounded_replay) {
+    kv_state.set_shared_tokens_num(restored);
+  }
+  if (replay_window) {
+    // Keep the mounted history immutable while replaying the C2-aligned tail.
+    const size_t start = (restored - std::min(restored, window_tokens)) / 2 * 2;
+    kv_state.set_swa_replay_start(start);
+    kv_state.set_kv_cache_tokens_num(start);
+  } else {
+    kv_state.set_kv_cache_tokens_num(restored);
   }
   if (kv_state.kv_cache_tokens_num() > previous_tokens) {
     // A newly mounted prefix is readable in this consumer's execution scope.
@@ -1141,49 +928,46 @@ void CompositeBlockManager::record_shared_checkpoint(Sequence& seq,
 }
 
 void CompositeBlockManager::publish_prefix(Sequence* seq, size_t num_tokens) {
-  // Chunked-prefill mid-step: only KV needs a token-clamped flush now;
-  // SWA / C4 / C128 get their flush from the pre-grow hook at the top of
-  // the next allocate_sequence.
+  // Windows are published at the next growth boundary, before expiration.
   if (seq == nullptr || seq->is_graph_warmup() ||
       cache_tier_ == CacheTier::HOST) {
     return;
   }
-  switch (combination_) {
-    case LeafCombination::FLAT_KV:
-    case LeafCombination::FLAT_KV_LINEAR: {
-      BlockManager& kv_leaf = *leaf_of(BlockType::KV);
-      KVCacheState& kv_state = seq->kv_state();
-      bind_sequence_state(kv_state);
-      const CachePartitionId& id = kv_leaf.partition_id();
-      const size_t block_size = kv_leaf.block_size();
-      const size_t num_lookahead_tokens =
-          kv_leaf.options().num_lookahead_tokens();
-      const Slice<int32_t> tokens = seq->hash_tokens(num_lookahead_tokens);
-      const size_t publish_tokens =
-          num_lookahead_tokens || kv_state.prefix_consumer() == nullptr
-              ? std::min(num_tokens, kv_state.kv_cache_tokens_num())
-              : num_tokens;
-      const size_t publish_end = std::min(
-          {publish_tokens / block_size,
-           kv_state.num_blocks(id),
-           num_hash_blocks(num_lookahead_tokens, tokens.size(), block_size)});
-      const size_t previous_end =
-          std::min(publish_end, kv_state.kv_cache_tokens_num() / block_size);
-      publish_blocks(*seq,
-                     kv_leaf,
-                     kv_state.num_cached_blocks(id),
-                     previous_end,
-                     kv_state.prefix_producer());
-      publish_blocks(*seq,
-                     kv_leaf,
-                     std::min(kv_state.num_cached_blocks(id), previous_end),
-                     publish_end,
-                     kv_state.prefix_consumer());
-      break;
+  if (prefix_dependencies_.has_window() || prefix_dependencies_.empty()) {
+    return;
+  }
+  KVCacheState& kv_state = seq->kv_state();
+  bind_sequence_state(kv_state);
+  for (BlockManager* partition : prefix_dependencies_.partitions()) {
+    if (partition->cache_retention() != CacheRetention::HISTORY) {
+      continue;
     }
-    case LeafCombination::SWA_COMPRESSED:
-    case LeafCombination::UNSUPPORTED:
-      break;
+    BlockManager& kv_leaf = *partition;
+    const CachePartitionId& id = kv_leaf.partition_id();
+    const size_t block_size = kv_leaf.block_size();
+    const size_t num_lookahead_tokens =
+        kv_leaf.options().num_lookahead_tokens();
+    const Slice<int32_t> tokens = seq->hash_tokens(num_lookahead_tokens);
+    const size_t publish_tokens =
+        num_lookahead_tokens || kv_state.prefix_consumer() == nullptr
+            ? std::min(num_tokens, kv_state.kv_cache_tokens_num())
+            : num_tokens;
+    const size_t publish_end = std::min(
+        {publish_tokens / block_size,
+         kv_state.num_blocks(id),
+         num_hash_blocks(num_lookahead_tokens, tokens.size(), block_size)});
+    const size_t previous_end =
+        std::min(publish_end, kv_state.kv_cache_tokens_num() / block_size);
+    publish_blocks(*seq,
+                   kv_leaf,
+                   kv_state.num_cached_blocks(id),
+                   previous_end,
+                   kv_state.prefix_producer());
+    publish_blocks(*seq,
+                   kv_leaf,
+                   std::min(kv_state.num_cached_blocks(id), previous_end),
+                   publish_end,
+                   kv_state.prefix_consumer());
   }
 }
 

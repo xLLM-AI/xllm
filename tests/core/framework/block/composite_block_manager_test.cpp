@@ -1580,11 +1580,7 @@ TEST(CompositeBlockManagerTest, DecodeRoleSkipsSwaPrefixCache) {
     prefill_manager.deallocate_for_sequence(&seq_p_hit);
   }
 
-  // Under DECODE role: separate manager (its own SWA leaf ⇒ own cache), so a
-  // fresh prompt lookup must return zero SWA / zero C4 / zero C128. The
-  // point of this test is that CONSTRUCTION does not FATAL and the SWA leaf
-  // is skipped at classify + probe time; the composite still classifies as
-  // SWA_COMPRESSED (C4+C128 remain prefix-cache-on).
+  // A fresh decode manager probes only its two compressed histories.
   BlockManager::Options decode_opts = opts;
   decode_opts.instance_is_decode(true);
   CompositeBlockManager decode_manager(build_composite_partitions(decode_opts),
@@ -2143,7 +2139,16 @@ TEST(CompositeBlockManagerTest, VirtualPrefixHonorsPrecomputedHashAndResume) {
 TEST(CompositeBlockManagerTest,
      VirtualPrefixExactRepeatReleasesRecomputedBlockUsage) {
   TestVmmKVPageAllocator allocator(/*dp_size=*/1);
-  auto manager = make_vmm_prefix_manager(allocator);
+  BlockManager::Options options;
+  options.num_blocks(16)
+      .block_size(4)
+      .virtual_block_bytes(kVmmBlockBytes)
+      .model_id(kPrefixCacheModel)
+      .enable_vmm_kvcache(true)
+      .enable_prefix_cache(true);
+  CompositeBlockManager composite(
+      build_composite_partitions(options, /*dp_rank=*/0, &allocator), options);
+  BlockManager* manager = composite.leaf_of(BlockType::KV);
   const std::vector<int32_t> tokens(8, 1);
   std::vector<Block> blocks = manager->allocate(/*num_blocks=*/2);
   ASSERT_EQ(blocks.size(), 2u);
@@ -2152,8 +2157,9 @@ TEST(CompositeBlockManagerTest,
   blocks.clear();
   ASSERT_EQ(manager->num_used_blocks(), 0u);
 
-  KVCacheState state;
-  state.add_shared_blocks(manager->allocate_shared(tokens), tokens.size());
+  Sequence reader = MakeTestSequence(0, tokens);
+  composite.allocate_shared_for_sequence(&reader);
+  auto& state = reader.kv_state();
   ASSERT_EQ(state.num_blocks(BlockType::KV), 1u);
   EXPECT_EQ(manager->num_used_blocks(), 1u);
   EXPECT_EQ(state.kv_cache_tokens_num(), 4u);
@@ -4740,10 +4746,7 @@ TEST(CompositeBlockManagerTest, V41PrefixCacheKeepsPrefillRolePolicy) {
       ASSERT_NE(leaf, nullptr);
       EXPECT_EQ(leaf->options().enable_prefix_cache(), !is_decode);
     }
-    EXPECT_EQ(manager.leaf_combination(),
-              is_decode
-                  ? CompositeBlockManager::LeafCombination::UNSUPPORTED
-                  : CompositeBlockManager::LeafCombination::SWA_COMPRESSED);
+    EXPECT_EQ(manager.prefix_dependencies().empty(), is_decode);
   }
 }
 
@@ -4798,6 +4801,191 @@ TEST(CompositeBlockManagerTest,
   EXPECT_EQ(second_leaf->num_used_blocks(), 0u);
   EXPECT_EQ(first_leaf->num_free_blocks(), 15u);
   EXPECT_EQ(second_leaf->num_free_blocks(), 15u);
+}
+
+namespace {
+
+BlockManager::Options history_prefix_options(const CachePartitionId& first,
+                                             const CachePartitionId& second,
+                                             int32_t second_stride = 4) {
+  const std::vector<CacheComponent> components = {
+      {CacheComponentRole::KEY, CacheScalarType::BFLOAT16, {0}}};
+  BlockManager::Options options;
+  options.num_blocks(16)
+      .block_size(4)
+      .enable_prefix_cache(true)
+      .grouped_partitions({PagedCachePartition(first,
+                                               /*token_stride=*/4,
+                                               /*enable_prefix_cache=*/true,
+                                               components),
+                           PagedCachePartition(second,
+                                               second_stride,
+                                               /*enable_prefix_cache=*/true,
+                                               components)});
+  return options;
+}
+
+}  // namespace
+
+TEST(CompositeBlockManagerTest, IdenticalHashesStayLocalToHistoryPartitions) {
+  const CachePartitionId first{"history", 4};
+  const CachePartitionId second{"history", 9};
+  const auto options = history_prefix_options(first, second);
+  CompositeBlockManager manager(build_composite_partitions(options), options);
+  BlockManager& left = *manager.partition_entries().at(first).leaf;
+  BlockManager& right = *manager.partition_entries().at(second).leaf;
+  // Offset one allocator so a swapped block is observable.
+  auto reserved = left.allocate(/*num_blocks=*/1);
+  const std::vector<int32_t> tokens = {1, 2, 3, 4, 5, 6, 7, 8, 9};
+  Sequence source = MakeTestSequence(/*index=*/0, tokens);
+  ASSERT_TRUE(manager.allocate_sequence(&source, /*num_tokens=*/8));
+  const int32_t left_id = source.kv_state().blocks(first).front().id();
+  const int32_t right_id = source.kv_state().blocks(second).front().id();
+  ASSERT_NE(left_id, right_id);
+  Block::release(std::move(reserved));
+  source.kv_state().set_kv_cache_tokens_num(8);
+  manager.deallocate_for_sequence(&source);
+
+  Sequence reader = MakeTestSequence(/*index=*/1, tokens);
+  const auto hashes = reader.block_hashes(/*block_size=*/4);
+  ASSERT_EQ(hashes.size(), 2u);
+  ASSERT_TRUE(left.evict_cached_block(hashes[1]));
+  EXPECT_EQ(left.num_blocks_in_prefix_cache(), 1u);
+  EXPECT_EQ(right.num_blocks_in_prefix_cache(), 2u);
+  manager.allocate_shared_for_sequence(&reader);
+  EXPECT_EQ(reader.kv_cache_tokens_num(), 4u);
+  ASSERT_EQ(reader.kv_state().shared_blocks_num(first), 1u);
+  ASSERT_EQ(reader.kv_state().shared_blocks_num(second), 1u);
+  EXPECT_EQ(reader.kv_state().blocks(first).front().id(), left_id);
+  EXPECT_EQ(reader.kv_state().blocks(second).front().id(), right_id);
+  // The unmatched tail must be evictable while both first blocks are pinned.
+  EXPECT_TRUE(right.evict_cached_block(hashes[1]));
+  manager.deallocate_for_sequence(&reader, /*cache_prefix=*/false);
+
+  Sequence miss = MakeTestSequence(/*index=*/2, tokens);
+  ASSERT_TRUE(right.evict_cached_block(miss.block_hashes(/*block_size=*/4)[0]));
+  manager.allocate_shared_for_sequence(&miss);
+  EXPECT_EQ(miss.kv_cache_tokens_num(), 0u);
+  EXPECT_FALSE(miss.kv_state().has_any_blocks());
+  EXPECT_EQ(left.num_used_blocks(), 0u);
+  EXPECT_EQ(left.num_blocks_in_prefix_cache(), 1u);
+}
+
+TEST(CompositeBlockManagerTest, CommonHistoryBoundaryKeepsPreallocatedTails) {
+  const CachePartitionId fine{"history", 9};
+  const CachePartitionId coarse{"history", 4};
+  const auto options =
+      history_prefix_options(fine, coarse, /*second_stride=*/8);
+  CompositeBlockManager manager(build_composite_partitions(options), options);
+  const std::vector<int32_t> tokens(17, 7);
+  Sequence reader = MakeTestSequence(/*index=*/0, tokens);
+  ASSERT_TRUE(manager.allocate_sequence(&reader, tokens.size()));
+  const KVCacheState& state = reader.kv_state();
+  const int32_t fine_tail = state.blocks(fine)[2].id();
+  const int32_t coarse_tail = state.blocks(coarse)[1].id();
+
+  Sequence source = MakeTestSequence(/*index=*/1, tokens);
+  ASSERT_TRUE(manager.allocate_sequence(&source, /*num_tokens=*/16));
+  source.kv_state().set_kv_cache_tokens_num(16);
+  manager.deallocate_for_sequence(&source);
+  // The fine history can supply 12 tokens, but only 8 of them form a
+  // complete coarse block. Both partitions keep private storage past 8.
+  BlockManager& leaf = *manager.partition_entries().at(fine).leaf;
+  ASSERT_TRUE(
+      leaf.evict_cached_block(reader.block_hashes(/*block_size=*/4)[3]));
+  manager.allocate_shared_for_sequence(&reader);
+  EXPECT_EQ(reader.kv_cache_tokens_num(), 8u);
+  EXPECT_EQ(state.shared_blocks_num(fine), 2u);
+  EXPECT_EQ(state.shared_blocks_num(coarse), 1u);
+  EXPECT_EQ(state.num_cached_blocks(fine), 2u);
+  EXPECT_EQ(state.num_cached_blocks(coarse), 1u);
+  ASSERT_EQ(state.num_blocks(fine), 5u);
+  ASSERT_EQ(state.num_blocks(coarse), 3u);
+  EXPECT_EQ(state.blocks(fine)[2].id(), fine_tail);
+  EXPECT_EQ(state.blocks(coarse)[1].id(), coarse_tail);
+  manager.deallocate_for_sequence(&reader, /*cache_prefix=*/false);
+}
+
+TEST(CompositeBlockManagerTest, PendingAliasLimitsTheCommonHistoryPrefix) {
+  const CachePartitionId first{"history", 4};
+  const CachePartitionId second{"history", 9};
+  const auto options = history_prefix_options(first, second);
+  CompositeBlockManager manager(build_composite_partitions(options), options);
+  BlockManager& right = *manager.partition_entries().at(second).leaf;
+  const std::vector<int32_t> tokens = {1, 2, 3, 4, 5, 6, 7, 8, 9};
+  Sequence seed = MakeTestSequence(/*index=*/0, tokens);
+  ASSERT_TRUE(manager.allocate_sequence(&seed, /*num_tokens=*/8));
+  seed.kv_state().set_kv_cache_tokens_num(8);
+  manager.deallocate_for_sequence(&seed);
+
+  // Only the second partition needs a new producer for the final block.
+  Sequence source = MakeTestSequence(/*index=*/1, tokens);
+  const XXH3Key tail = source.block_hashes(/*block_size=*/4)[1];
+  ASSERT_TRUE(right.evict_cached_block(tail));
+  ASSERT_TRUE(manager.allocate_sequence(&source, /*num_tokens=*/8));
+  auto producer = manager.begin_prefix_batch();
+  source.kv_state().set_prefix_producer(producer->prefix_producer());
+  source.kv_state().set_kv_cache_tokens_num(8);
+  manager.publish_prefix(&source);
+  producer->submit_forward();
+  Sequence independent = MakeTestSequence(/*index=*/2, tokens);
+  manager.allocate_shared_for_sequence(&independent);
+  EXPECT_EQ(independent.kv_cache_tokens_num(), 4u);
+  EXPECT_EQ(independent.kv_state().shared_blocks_num(first), 1u);
+  EXPECT_EQ(independent.kv_state().shared_blocks_num(second), 1u);
+
+  auto next = manager.begin_prefix_batch();
+  Sequence ordered = MakeTestSequence(/*index=*/3, tokens);
+  ordered.kv_state().set_prefix_consumer(next->prefix_producer());
+  manager.allocate_shared_for_sequence(&ordered);
+  EXPECT_EQ(ordered.kv_cache_tokens_num(), 8u);
+  ASSERT_EQ(ordered.kv_state().shared_blocks_num(second), 2u);
+  const int32_t pending_id = source.kv_state().blocks(second).back().id();
+  EXPECT_EQ(ordered.kv_state().blocks(second).back().id(), pending_id);
+  producer->complete_forward();
+  Sequence completed = MakeTestSequence(/*index=*/4, tokens);
+  manager.allocate_shared_for_sequence(&completed);
+  EXPECT_EQ(completed.kv_cache_tokens_num(), 8u);
+  ASSERT_EQ(completed.kv_state().shared_blocks_num(second), 2u);
+  EXPECT_EQ(completed.kv_state().blocks(second).back().id(), pending_id);
+}
+
+TEST(CompositeBlockManagerTest, WindowFallbackRechecksEveryPartition) {
+  const CachePartitionId history{"model", 0};
+  const CachePartitionId first{"model", 1};
+  const CachePartitionId second{"model", 2};
+  const std::vector<CacheComponent> components = {
+      {CacheComponentRole::KEY, CacheScalarType::BFLOAT16, {0}}};
+  BlockManager::Options options;
+  options.num_blocks(16)
+      .swa_num_blocks(16)
+      .swa_blocks_per_seq(1)
+      .enable_prefix_cache(true)
+      .grouped_partitions(
+          {PagedCachePartition(history, 4, true, components),
+           PagedCachePartition(first, 4, true, components, 1, 4),
+           PagedCachePartition(second, 4, true, components, 1, 4)});
+  CompositeBlockManager manager(build_composite_partitions(options), options);
+  const std::vector<int32_t> tokens(13, 17);
+  // At 12 tokens only the first window hits. Falling back to 8 satisfies
+  // the second window but loses the first. Both are present at 4.
+  for (const auto& [id, entry] : manager.partition_entries()) {
+    auto blocks = entry.leaf->allocate(3);
+    ASSERT_EQ(blocks.size(), 3u);
+    if (id != history) {
+      const size_t hole = id == first ? 1 : 2;
+      entry.leaf->release(std::span<Block>(blocks).subspan(hole, 1));
+    }
+    entry.leaf->cache(tokens, blocks);
+    entry.leaf->release(blocks);
+  }
+  Sequence reader = MakeTestSequence(0, tokens);
+  manager.allocate_shared_for_sequence(&reader);
+  EXPECT_EQ(reader.kv_cache_tokens_num(), 4u);
+  for (const auto& id : {history, first, second}) {
+    ASSERT_EQ(reader.kv_state().shared_blocks_num(id), 1u);
+    EXPECT_TRUE(reader.kv_state().blocks(id).front().is_valid());
+  }
 }
 
 TEST(CompositeBlockManagerTest,
@@ -4955,7 +5143,7 @@ TEST(CompositeBlockManagerTest, RejectsAmbiguousLegacyTransferForPartitions) {
         CompositeBlockManager manager(build_composite_partitions(options),
                                       options);
       },
-      "partition-aware prefix/transfer protocols");
+      "partition-aware transfer protocols");
 }
 
 TEST(CompositeBlockManagerTest, RejectsDuplicateFlatPartitionIdentities) {

@@ -23,6 +23,7 @@ limitations under the License.
 #include <vector>
 
 #include "core/kv_cache/block/block_manager.h"
+#include "core/kv_cache/block/prefix_cache_dependencies.h"
 #include "core/kv_cache/layout/cache_growth_requirements.h"
 #include "core/kv_cache/prefix/prefix_cache_producer.h"
 
@@ -33,7 +34,7 @@ class Sequence;
 class VmmKVPageAllocator;
 
 // Owns resource leaves by stable partition identity. Legacy worker-slot views
-// borrow those leaves for existing prefix/Host protocols only.
+// borrow those leaves for existing worker and transfer protocols only.
 class CompositeBlockManager final {
  public:
   struct LeafEntry {
@@ -53,25 +54,8 @@ class CompositeBlockManager final {
   // Raw prefix-cache aliases returned by one leaf. The caller must either
   // mount every valid alias or return it with release_probes().
   struct ProbeResult {
-    BlockType type = BlockType::KV;
-    BlockManager* leaf = nullptr;
+    BlockManager* leaf;
     std::vector<Block> blocks;
-  };
-
-  // Which prefix-cache-supported leaf shape this composite carries. Classified
-  // once at construction and cached in `combination_`; the sequence-level
-  // orchestrators dispatch on it to pick the trim / mount strategy.
-  //   FLAT_KV        Plain KV. No cross-leaf trim.
-  //   FLAT_KV_LINEAR KV + LINEAR restore. Clamp KV to LINEAR's recoverable
-  //                  budget and select its deepest checkpoint.
-  //   SWA_COMPRESSED SWA + C4 + C128. Cross-leaf min, C128-stride clamp,
-  //                  SWA tail-continuity, exact-repeat pop.
-  //   UNSUPPORTED    No prefix-capable leaf or --enable_prefix_cache=false.
-  enum class LeafCombination : int8_t {
-    FLAT_KV,
-    FLAT_KV_LINEAR,
-    SWA_COMPRESSED,
-    UNSUPPORTED,
   };
 
   enum class CacheTier : int8_t {
@@ -91,6 +75,7 @@ class CompositeBlockManager final {
                          bool cache_prefix = true);
   void release_out_of_window_for_sequence(Sequence* seq);
   void deallocate_for_sequence(Sequence* seq, bool cache_prefix = true);
+  void bind_sequence_state(KVCacheState& state) const;
   void allocate_shared_for_sequence(Sequence* seq);
   std::shared_ptr<KVCacheBlockLease> begin_prefix_batch();
   void publish_prefix(Sequence* seq);
@@ -111,7 +96,9 @@ class CompositeBlockManager final {
 
   const LegacyLeafMap& leaf_entries() const { return leaves_; }
   const PartitionMap& partition_entries() const { return partitions_; }
-  LeafCombination leaf_combination() const { return combination_; }
+  const PrefixCacheDependencies& prefix_dependencies() const {
+    return prefix_dependencies_;
+  }
   const BlockManager::Options& options() const { return options_; }
 
   BlockManager* leaf_of(BlockType type) const;
@@ -139,10 +126,7 @@ class CompositeBlockManager final {
   // (smallest block_size): KV for flat layouts, C4 for compressed layouts.
   const LeafEntry* capacity_leaf() const;
 
-  LeafCombination classify_leaf_combination() const;
-
   KVCacheState& kv_state_for(Sequence& seq) const;
-  void bind_sequence_state(KVCacheState& state) const;
   bool uses_recurrent_slots(CacheRetention retention) const;
 
   bool reclaim_shared_cache();
@@ -158,7 +142,7 @@ class CompositeBlockManager final {
   LegacyLeafMap leaves_;
   // Preserve legacy acquisition order, including EMBEDDING before LINEAR.
   std::vector<BlockManager*> growth_order_;
-  LeafCombination combination_;
+  PrefixCacheDependencies prefix_dependencies_;
   CacheTier cache_tier_;
 };
 

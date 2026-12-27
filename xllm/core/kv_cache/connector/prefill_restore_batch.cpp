@@ -58,12 +58,8 @@ size_t PrefillRestoreSources::PageHash::operator()(const Page& page) const {
 size_t PrefillRestoreSources::shared_units(const Sequence& seq,
                                            const CompositeBlockManager& layout,
                                            size_t target) const {
-  const BlockType anchor =
-      layout.leaf_combination() ==
-              CompositeBlockManager::LeafCombination::SWA_COMPRESSED
-          ? BlockType::C128
-          : BlockType::KV;
-  const size_t unit = layout.leaf_of(anchor)->block_size();
+  const auto& dependencies = layout.prefix_dependencies();
+  const size_t unit = dependencies.history_stride();
   size_t shared_end = target / unit;
   for (const auto& [type, entry] : layout.leaf_entries()) {
     if (!is_kv_split_cache_block_type(type)) {
@@ -84,7 +80,7 @@ size_t PrefillRestoreSources::shared_units(const Sequence& seq,
     shared_end = std::min(shared_end, i * entry.leaf->block_size() / unit);
   }
   return shared_end -
-         std::min(shared_end, seq.kv_state().num_cached_blocks(anchor));
+         std::min(shared_end, dependencies.published_units(seq.kv_state()));
 }
 
 bool PrefillRestoreEstimate::available(const Page& page,
