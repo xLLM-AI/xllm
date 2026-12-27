@@ -41,7 +41,7 @@ HTTP 客户端继续使用 `/v1/image/generation`、`/v1/video/generation`、`/v
 
 | 环节 | 职责 |
 | --- | --- |
-| 服务入口 | 主程序在解析命令行参数前加载随包分发的模块。[`omni.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/entrypoints/omni.cpp) 提供后端描述、模型识别、配置和服务工厂。 |
+| 服务入口 | 主程序在解析命令行参数前加载随包分发的模块。[`xllm_omni.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/entrypoints/xllm_omni.cpp) 提供后端描述、模型识别、配置和服务工厂。 |
 | 配置 | [`DiTConfig`](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/core/framework/config/dit_config.h) 管理扩散模型专用参数。[`DiTMaster`](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/core/distributed_runtime/dit_master.cpp) 结合通用运行参数校验模型策略，启动调度器和引擎。 |
 | 分布式执行 | [`DiTEngine`](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/core/distributed_runtime/dit_engine.cpp) 向分布式 worker 管理器提供 DiT worker 服务，以及处理进度和取消请求的 collective 服务。 |
 | 权重 | [`DiTModelLoader`](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/core/framework/model_loader/dit_model_loader.cpp) 读取 `model_index.json` 和各组件配置。索引中声明的组件即使跳过权重加载，也可能需要存在对应的目录。 |

@@ -18,7 +18,7 @@ cc_library(
   TYPE
     OBJECT
   SRCS
-    omni.cpp
+    xllm_omni.cpp
   DEPS
     :omni_sdk
 )

@@ -47,7 +47,7 @@ shares a connection with worker health checks and model initialization.
 
 | Boundary | Responsibility |
 | --- | --- |
-| Server | The host loads the bundled module before parsing flags. [`omni.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/entrypoints/omni.cpp) supplies the backend descriptor, checkpoint detection, configuration and service factories. |
+| Server | The host loads the bundled module before parsing flags. [`xllm_omni.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/entrypoints/xllm_omni.cpp) supplies the backend descriptor, checkpoint detection, configuration and service factories. |
 | Configuration | [`DiTConfig`](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/core/framework/config/dit_config.h) owns diffusion options. [`DiTMaster`](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/core/distributed_runtime/dit_master.cpp) combines them with shared runtime options, validates the model policy and starts the scheduler and engine. |
 | Workers | [`DiTEngine`](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/core/distributed_runtime/dit_engine.cpp) supplies the distributed worker manager with a DiT worker service and a collective service for progress and cancellation. |
 | Weights | [`DiTModelLoader`](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/core/framework/model_loader/dit_model_loader.cpp) reads `model_index.json` and component configurations. Components declared in the index may need a directory even when a particular pipeline skips their weights. |
