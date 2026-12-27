@@ -150,8 +150,7 @@ void DiTWorkerService::poll(
     executor_.schedule([this, &input, promise = std::move(promise)]() mutable {
       promise.setValue(worker_->step(input));
     });
-    CHECK(writer.output_write(std::move(result).get()))
-        << "DiT output exceeds shared memory";
+    writer.publish_result(std::move(result).get());
     COUNTER_ADD(worker_service_latency_seconds, timer.elapsed_seconds());
   }
 }

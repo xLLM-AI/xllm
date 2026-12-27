@@ -26,6 +26,7 @@ class DiTPackedForwardCodec final {
   bool input_write(const DiTForwardInput& input);
   bool input_read(DiTForwardInput& input);
   bool dit_output_write(const DiTForwardOutput& output);
+  void write_output_error();
   bool dit_output_read(DiTForwardOutput& output);
 
  private:

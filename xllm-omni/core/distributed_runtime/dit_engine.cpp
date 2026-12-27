@@ -71,7 +71,7 @@ DiTEngine::DiTEngine(const xllm::runtime::Options& options,
       << "Failed to initialize DiT model from " << options.model_path();
 }
 
-void DiTEngine::step(DiTBatch& batch) {
+xllm::Status DiTEngine::step(DiTBatch& batch) {
   xllm::Timer timer;
   auto forward_input = batch.prepare_forward_input();
   if (auto control = batch.control()) {
@@ -92,7 +92,13 @@ void DiTEngine::step(DiTBatch& batch) {
           forward_input.model_params.generation_params.control_id) {
     collective_->finish_forward(id);
   }
-  batch.process_forward_output(output);
+  if (!output) {
+    return {xllm::StatusCode::UNKNOWN,
+            "Failed to receive DiT generation output. When using shared "
+            "memory, check output_shm_size."};
+  }
+  batch.process_forward_output(*output);
+  return {};
 }
 
 void DiTEngine::prepare_conditioning(const std::vector<EncodingGroup>& groups) {
@@ -155,20 +161,16 @@ void DiTEngine::prepare_conditioning(const std::vector<EncodingGroup>& groups) {
         metadata["probe_cache"] = true;
         probe.model_params.tensor_sources.add(
             source.name, source.tensor, std::move(metadata));
-        return execute(probe, encoder_root_rank, workers_per_encoder_group_)
-            .toUnsafeFuture()
+        return execute_conditioning(probe, encoder_root_rank)
             .thenValue([this, encoder_root_rank, input = std::move(input)](
                            DiTForwardOutput result) {
               if (result.tensors.at(0).item<bool>()) {
                 return folly::makeFuture(std::move(result));
               }
-              return execute(
-                         input, encoder_root_rank, workers_per_encoder_group_)
-                  .toUnsafeFuture();
+              return execute_conditioning(input, encoder_root_rank);
             });
       }
-      return execute(input, encoder_root_rank, workers_per_encoder_group_)
-          .toUnsafeFuture();
+      return execute_conditioning(input, encoder_root_rank);
     };
     results.push_back(encode().thenValue(
         [group, start, &service, id](DiTForwardOutput output) {
@@ -195,10 +197,22 @@ void DiTEngine::release_conditioning(int32_t encoder_root_rank,
   input.model_params.batch_size = 1;
   input.model_params.stage = DiTModelParams::Stage::RELEASE;
   input.model_params.conditioning_request_ids = std::move(request_ids);
-  execute(input, encoder_root_rank, workers_per_encoder_group_).get();
+  execute_conditioning(input, encoder_root_rank).get();
 }
 
-folly::SemiFuture<DiTForwardOutput> DiTEngine::execute(
+folly::Future<DiTForwardOutput> DiTEngine::execute_conditioning(
+    const DiTForwardInput& input,
+    int32_t encoder_root_rank) {
+  // A failed cache mutation leaves the encoder replica in an unknown state.
+  return execute(input, encoder_root_rank, workers_per_encoder_group_)
+      .toUnsafeFuture()
+      .thenValue([](std::optional<DiTForwardOutput> output) {
+        CHECK(output.has_value()) << "DiT conditioning command failed";
+        return std::move(*output);
+      });
+}
+
+folly::SemiFuture<std::optional<DiTForwardOutput>> DiTEngine::execute(
     const DiTForwardInput& forward_input,
     int32_t first_rank,
     int32_t worker_count) {
@@ -211,15 +225,21 @@ folly::SemiFuture<DiTForwardOutput> DiTEngine::execute(
         transports_[worker_rank]->execute_async(forward_input));
   }
 
-  return folly::collectAll(futures).deferValue([first_rank](auto results) {
-    // Even ranks without output tensors acknowledge a successful transport.
-    for (size_t i = 0; i < results.size(); ++i) {
-      const auto& result = results[i];
-      CHECK(result.hasValue() && result.value().has_value())
-          << "DiT worker execution failed on rank " << first_rank + i;
-    }
-    return std::move(*results.front().value());
-  });
+  return folly::collectAll(futures).deferValue(
+      [first_rank](auto results) -> std::optional<DiTForwardOutput> {
+        // Even ranks without output tensors acknowledge a successful transport.
+        for (size_t i = 0; i < results.size(); ++i) {
+          const auto& result = results[i];
+          CHECK(result.hasValue())
+              << "DiT worker execution failed on rank " << first_rank + i;
+          if (!result.value()) {
+            LOG(ERROR) << "Missing DiT worker output from rank "
+                       << first_rank + i;
+            return std::nullopt;
+          }
+        }
+        return std::move(results.front()).value();
+      });
 }
 
 }  // namespace xllm_omni

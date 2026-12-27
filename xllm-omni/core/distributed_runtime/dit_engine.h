@@ -19,6 +19,7 @@ limitations under the License.
 #include <folly/futures/Future.h>
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -26,6 +27,7 @@ limitations under the License.
 #include "xllm-omni/core/framework/batch/dit_batch.h"
 #include "xllm-omni/core/framework/parallel_state/dit_parallel_args.h"
 #include "xllm-omni/core/transport/dit_worker_transport.h"
+#include "xllm/core/common/types.h"
 #include "xllm/core/distributed_runtime/distributed_worker_manager.h"
 
 namespace xllm_omni {
@@ -34,7 +36,7 @@ class DiTEngine final {
  public:
   DiTEngine(const xllm::runtime::Options& options, DiTParallelSizes sizes);
 
-  void step(DiTBatch& batch);
+  xllm::Status step(DiTBatch& batch);
   using EncodingGroup = std::vector<std::shared_ptr<DiTRequest>>;
   void prepare_conditioning(const std::vector<EncodingGroup>& groups);
   int32_t encoder_replicas() const { return encoder_replicas_; }
@@ -42,9 +44,13 @@ class DiTEngine final {
                             std::vector<std::string> request_ids);
 
  private:
-  folly::SemiFuture<DiTForwardOutput> execute(const DiTForwardInput& input,
-                                              int32_t first_rank,
-                                              int32_t worker_count);
+  folly::SemiFuture<std::optional<DiTForwardOutput>> execute(
+      const DiTForwardInput& input,
+      int32_t first_rank,
+      int32_t worker_count);
+  folly::Future<DiTForwardOutput> execute_conditioning(
+      const DiTForwardInput& input,
+      int32_t encoder_root_rank);
   int32_t encoder_replicas_ = 1;
   int32_t workers_per_encoder_group_ = 0;
 

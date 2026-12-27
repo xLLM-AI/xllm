@@ -254,7 +254,13 @@ void DiTScheduler::step(const absl::Duration& timeout) {
     }
   }
   xllm::Timer timer;
-  engine_->step(running_batch_);
+  if (const xllm::Status status = engine_->step(running_batch_); !status.ok()) {
+    for (auto& request : running_batch_.requests()) {
+      response_handler_->process_failed_request(std::move(request), status);
+    }
+    running_batch_.clear();
+    return;
+  }
   process_batch_output(timer.elapsed_milliseconds());
 }
 

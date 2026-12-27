@@ -45,6 +45,14 @@ class DiTSharedMemoryTransport final {
     transport_.publish();
     return true;
   }
+  void publish_result(const DiTForwardOutput& output) {
+    // Once the input is consumed the reader needs exactly one completion.
+    // Never republish the previous payload or retry an executed forward.
+    if (!output_write(output)) {
+      codec().write_output_error();
+      transport_.publish();
+    }
+  }
   bool output_read(DiTForwardOutput& output) {
     transport_.wait_for_output();
     return codec().dit_output_read(output);

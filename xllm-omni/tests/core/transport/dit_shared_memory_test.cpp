@@ -144,6 +144,34 @@ TEST_F(SharedMemoryOutputTest, OverflowDiTWritePreservesPublishedOutput) {
   EXPECT_TRUE(torch::equal(output.audio_tensors[0], valid.audio_tensors[0]));
 }
 
+TEST_F(SharedMemoryOutputTest, FailedGenerationWakesReaderWithoutStaleOutput) {
+  DiTSharedMemoryTransport writer(*writer_);
+  DiTSharedMemoryTransport reader(*reader_);
+  DiTForwardOutput source;
+  source.tensors = {torch::tensor({1.0f})};
+  writer.publish_result(source);
+  DiTForwardOutput received;
+  ASSERT_TRUE(reader.output_read(received));
+  ASSERT_EQ(received.tensors.size(), 1);
+
+  for (const auto& tensor :
+       {torch::ones({static_cast<int64_t>(kSegmentBytes)}), torch::Tensor()}) {
+    const uint64_t version = published_version();
+    source.tensors = {tensor};
+    writer.publish_result(source);
+    ASSERT_EQ(published_version(), version + 1);
+    DiTForwardOutput failed;
+    EXPECT_FALSE(reader.output_read(failed));
+    EXPECT_TRUE(failed.tensors.empty());
+  }
+
+  source.tensors = {torch::tensor({2.0f})};
+  writer.publish_result(source);
+  ASSERT_TRUE(reader.output_read(received));
+  ASSERT_EQ(received.tensors.size(), 1);
+  EXPECT_TRUE(torch::equal(received.tensors[0], source.tensors[0]));
+}
+
 TEST_F(SharedMemoryOutputTest, InvalidDiTTensorDoesNotPublishOutput) {
   DiTForwardOutput source;
   source.tensors = {torch::Tensor()};

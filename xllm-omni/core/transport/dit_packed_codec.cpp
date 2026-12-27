@@ -21,6 +21,7 @@ limitations under the License.
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <tuple>
 #include <type_traits>
@@ -41,6 +42,9 @@ using xllm::packed::RawInputSerializeContext;
 using xllm::packed::write_data;
 
 constexpr uint16_t kDiTInputSchemaVersion = 31;
+// A valid DiT RAW_OUTPUT always starts with zero token rows, including an
+// empty acknowledgement from a non-driver rank.
+constexpr uint64_t kDiTOutputError = std::numeric_limits<uint64_t>::max();
 
 enum class RawTensorParameterType : uint8_t {
   BOOL = 0,
@@ -393,6 +397,13 @@ bool DiTPackedForwardCodec::dit_output_write(const DiTForwardOutput& output) {
   return true;
 }
 
+void DiTPackedForwardCodec::write_output_error() {
+  // A shorter segment cannot hold a valid first field and already fails read.
+  if (size() >= static_cast<int64_t>(sizeof(kDiTOutputError))) {
+    std::memcpy(base_address(), &kDiTOutputError, sizeof(kDiTOutputError));
+  }
+}
+
 bool DiTPackedForwardCodec::dit_output_read(DiTForwardOutput& output) {
   xllm::packed::Reader reader(static_cast<const char*>(base_address()),
                               static_cast<uint64_t>(size()));
@@ -401,8 +412,14 @@ bool DiTPackedForwardCodec::dit_output_read(DiTForwardOutput& output) {
   uint64_t expert_loads = 0;
   int64_t prepare_token = -1;
   bool has_output = false;
-  if (!reader.read(token_rows) || token_rows != 0 ||
-      !reader.read(json_errors) || json_errors != 0 ||
+  if (!reader.read(token_rows)) {
+    return false;
+  }
+  if (token_rows == kDiTOutputError) {
+    LOG(ERROR) << "DiT worker could not write its shared-memory output";
+    return false;
+  }
+  if (token_rows != 0 || !reader.read(json_errors) || json_errors != 0 ||
       !reader.read(expert_loads) || expert_loads != 0 ||
       !reader.read(prepare_token) || prepare_token != -1 ||
       !reader.read(has_output)) {
