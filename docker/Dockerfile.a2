@@ -174,6 +174,8 @@ COPY third_party/Mooncake/mooncake-common/etcd/go.mod /opt/xllm/third_party/Moon
 RUN bash /opt/xllm/docker/install_development.sh
 
 ARG LIBBOUNDSCHECK_VERSION="v1.1.16"
+# CATLASS v2.3.0
+ARG CATLASS_COMMIT="599d727990147bcfe8ebacc7ef01c849acc389d5"
 COPY docker/ascend/install_development.sh /opt/xllm/docker/ascend/
 RUN bash /opt/xllm/docker/ascend/install_development.sh
 

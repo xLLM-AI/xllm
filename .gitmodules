@@ -2,7 +2,3 @@
 	path = third_party/Mooncake
 	url = https://github.com/kvcache-ai/Mooncake.git
 	fetchRecurseSubmodules = false
-[submodule "xllm-kernel/third_party/catlass"]
-	path = xllm-kernel/third_party/catlass
-	url = https://gitcode.com/cann/catlass.git
-	fetchRecurseSubmodules = false

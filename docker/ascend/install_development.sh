@@ -15,6 +15,15 @@
 
 set -euo pipefail
 
+# AscendC instantiates CATLASS templates when compiling the kernels.
+catlass_repo=$(mktemp -d)
+trap 'rm -rf "$catlass_repo"' EXIT
+git init -q --bare "$catlass_repo"
+git -C "$catlass_repo" fetch -q --depth 1 https://gitcode.com/cann/catlass.git "$CATLASS_COMMIT"
+mkdir -p /opt/xllm/catlass
+git -C "$catlass_repo" archive FETCH_HEAD include LICENSE LICENSE-APACHE |
+    tar -x -C /opt/xllm/catlass
+
 # openEuler inherits libboundscheck from the Ascend runtime image.
 if ! command -v apt-get >/dev/null 2>&1; then
     exit 0
