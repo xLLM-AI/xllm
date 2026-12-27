@@ -26,11 +26,19 @@ limitations under the License.
 namespace xllm {
 
 class CacheAllocationRow;
+class KVCacheAllocation;
 class ModelCacheLayout;
 class VmmKVRegistry;
 struct VmmKVPartition;
 
 // The registry must outlive the allocator and all uses of its tensor views.
+std::shared_ptr<KVTensorAllocator> create_vmm_kv_tensor_allocator(
+    VmmKVRegistry& registry,
+    const std::string& model_id,
+    CacheNamespace cache_namespace,
+    const KVCacheAllocation& allocation);
+
+// Single-partition callers already know the common block count.
 std::shared_ptr<KVTensorAllocator> create_vmm_kv_tensor_allocator(
     VmmKVRegistry& registry,
     const std::string& model_id,

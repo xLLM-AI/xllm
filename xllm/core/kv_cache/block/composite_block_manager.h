@@ -153,6 +153,7 @@ class CompositeBlockManager final {
   uint64_t prefix_step_ = 0;
   BlockManager::Options options_;
   std::shared_ptr<StaticKVBlockPool> shared_block_pool_;
+  std::shared_ptr<VmmKVBlockPool> virtual_block_pool_;
   PartitionMap partitions_;
   LegacyLeafMap leaves_;
   // Preserve legacy acquisition order, including EMBEDDING before LINEAR.

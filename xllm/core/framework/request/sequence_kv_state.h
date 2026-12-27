@@ -205,6 +205,9 @@ class KVCacheState {
   // asynchronous transfer without retaining the Sequence itself.
   std::shared_ptr<KVCacheBlockLease> retain_blocks() const;
 
+  // Borrow the mapped histories that the forward lease must pin.
+  void collect_virtual_history(std::vector<Slice<Block>>& history) const;
+
   void reset();
 
  private:

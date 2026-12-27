@@ -416,8 +416,10 @@ DeepSeekV4KVCacheTensors create_dsv4_cache_tensors(
 
   const DeepSeekV4CachePolicy cache_policy =
       get_dsv4_cache_policy(create_options.dtype());
-  const std::shared_ptr<KVTensorAllocator> tensor_allocator =
-      create_options.tensor_allocator();
+  const auto& tensor_allocator = create_options.tensor_allocator();
+  if (tensor_allocator != nullptr) {
+    tensor_allocator->begin_layer(layer_idx);
+  }
 
 #if defined(USE_NPU)
   const bool use_huge_page_allocator =
@@ -426,12 +428,14 @@ DeepSeekV4KVCacheTensors create_dsv4_cache_tensors(
   auto allocate_tensor = [&](KVCacheTensorRole role,
                              const std::vector<int64_t>& dims,
                              torch::ScalarType dtype) {
+    const bool paged = create_options.placement(role) == CachePlacement::VMM;
 #if defined(USE_NPU)
-    if (use_huge_page_allocator) {
+    if (use_huge_page_allocator && !paged) {
       return alloc_npu_huge_page_tensor(dims, dtype, ACL_FORMAT_ND);
     }
 #endif
-    if (tensor_allocator != nullptr) {
+    if (tensor_allocator != nullptr &&
+        (!create_options.enable_vmm_kvcache() || paged)) {
       return cast_to_nd_format(tensor_allocator->allocate(
           role, dims, dtype, create_options.device()));
     }

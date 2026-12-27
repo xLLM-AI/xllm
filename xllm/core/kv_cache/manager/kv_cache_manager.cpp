@@ -30,6 +30,7 @@ limitations under the License.
 #include "core/kv_cache/connector/prefill_restore_batch.h"
 #include "core/kv_cache/events/kv_cache_event_publisher.h"
 #include "core/kv_cache/layout/static_kv_layout.h"
+#include "core/kv_cache/layout/vmm_kv_layout.h"
 #include "core/kv_cache/storage/vmm_kv_page_allocator.h"
 #include "framework/model/model_params.h"
 #include "util/utils.h"
@@ -125,6 +126,18 @@ class RankCacheBudget final {
             shared_growth, saturated_multiply(growth.additional, units));
         shared_held =
             saturated_add(shared_held, saturated_multiply(growth.held, units));
+      }
+      if (snapshot_.history_pages &&
+          partition.retention == CacheRetention::HISTORY) {
+        // Charge each tensor once for the rank's combined peak. This assumes
+        // compact placement, including reclaimable prefixes. Actual reservation
+        // rechecks the byte ranges of the selected IDs before state commit.
+        const auto& history = *snapshot_.history_pages;
+        available_pages = history.total_pages;
+        physical_pages = saturated_add(
+            physical_pages,
+            history.layout->history_pages(
+                partition.partition_id.ordinal, peak, history.page_size));
       }
       if (blocks.virtual_pages) {
         const auto& pages = *blocks.virtual_pages;
@@ -821,7 +834,16 @@ std::optional<CacheCapacitySnapshot> KVCacheManager::capacity_snapshot(
     int32_t dp_rank) const {
   CHECK_GE(dp_rank, 0);
   CHECK_LT(static_cast<size_t>(dp_rank), device_blocks_->size());
-  return device_blocks_->at(dp_rank).capacity_snapshot(dp_rank);
+  auto snapshot = device_blocks_->at(dp_rank).capacity_snapshot(dp_rank);
+  if (const auto& layout = options_.virtual_history_layout()) {
+    const auto pages =
+        page_allocator_->page_capacity(options_.model_id(), dp_rank);
+    snapshot.history_pages = CacheHistoryPageBudget{
+        layout,
+        page_allocator_->page_size(),
+        pages.mapped_history_pages + pages.available_physical_pages};
+  }
+  return snapshot;
 }
 
 size_t KVCacheManager::block_resource_units(BlockType type,

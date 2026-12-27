@@ -432,6 +432,15 @@ void allocate_kv_caches(std::vector<KVCache>& kv_caches,
         << "Layer cache ownership mask must match num_layers.";
   }
 
+  if (create_options.enable_vmm_kvcache()) {
+    CHECK(layer_cache_owned.empty())
+        << "VirtualMemory does not support layerwise split.";
+    CHECK(!create_options.model_id().empty())
+        << "model_id must not be empty for VirtualMemory mode.";
+    CHECK(create_options.tensor_allocator() != nullptr)
+        << "Virtual memory KV cache requires a tensor allocator.";
+  }
+
   if (create_options.grouped_cache()) {
     std::vector<int32_t> layer_compress_ratios;
     layer_compress_ratios.reserve(static_cast<size_t>(num_layers));
@@ -466,8 +475,6 @@ void allocate_kv_caches(std::vector<KVCache>& kv_caches,
   }
 
   if (create_options.enable_vmm_kvcache()) {
-    CHECK(layer_cache_owned.empty())
-        << "VirtualMemory does not support layerwise split.";
     CHECK(kv_cache_shape.has_key_cache_shape())
         << "key_cache_shape must be initialized for VirtualMemory mode.";
     CHECK(kv_cache_shape.has_value_cache_shape())
@@ -482,11 +489,6 @@ void allocate_kv_caches(std::vector<KVCache>& kv_caches,
     CHECK(!kv_cache_shape.has_index_cache_shape() ||
           create_options.dtype() == torch::kBFloat16)
         << "VirtualMemory indexer cache requires BF16.";
-    CHECK(!create_options.model_id().empty())
-        << "model_id must not be empty for VirtualMemory mode.";
-
-    CHECK(create_options.tensor_allocator() != nullptr)
-        << "Virtual memory KV cache requires a tensor allocator.";
   }
 
   if (layer_cache_owned.empty()) {

@@ -349,16 +349,13 @@ void WorkerImpl::allocate_kv_cache_storage(const KVCacheAllocation& allocation,
   }
   auto tensor_allocator = layout ? layout->tensor_allocator() : nullptr;
   if (enable_vmm) {
-    CHECK(!cache_layout_->is_grouped())
-        << "Grouped KV cache layout does not support VirtualMemory cache.";
     CHECK(tensor_allocator == nullptr)
         << "Virtual memory KV cache cannot use another tensor allocator.";
     tensor_allocator = create_vmm_kv_tensor_allocator(
         WorkerMemoryResources::get_instance().kv_cache_memory(),
         options_.model_id(),
         options_.cache_namespace(),
-        *cache_layout_,
-        kv_cache_shape.key_cache_shape().at(0));
+        allocation);
   }
   create_options.enable_vmm_kvcache(enable_vmm)
       .tensor_allocator(std::move(tensor_allocator));

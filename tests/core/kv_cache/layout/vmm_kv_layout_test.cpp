@@ -112,6 +112,29 @@ TEST(VmmKVLayoutTest, CountsHybridTargetAndFullAttentionDraftLayers) {
 }
 
 #if defined(USE_NPU)
+TEST(VmmKVLayoutTest, CompressedHistoryPaysForEveryTensorPageAndPadding) {
+  ModelArgs args;
+  args.model_type("deepseek_v4")
+      .n_layers(2)
+      .head_dim(512)
+      .index_head_dim(128)
+      .sliding_window(128)
+      .compress_ratios({4, 128});
+  KVCacheCapacity capacity;
+  capacity.n_blocks(128).block_size(128).swa_count(8);
+  attach_model_layout(capacity, args);
+  const VmmKVLayout layout(capacity);
+
+  // A single C128 block holds only padding. At seven pages, a second
+  // C128 block and all 64 matching C4 blocks fit.
+  EXPECT_EQ(layout.block_capacity(6, kPageSize), 0u);
+  EXPECT_EQ(layout.block_capacity(7, kPageSize), 256u);
+  // Beyond 128 C4 blocks the INDEX needs a second page, while its scale
+  // and the other partition's KEY still use one each.
+  EXPECT_EQ(layout.block_capacity(13, kPageSize), 512u);
+  EXPECT_EQ(layout.block_capacity(14, kPageSize), 640u);
+}
+
 TEST(VmmKVLayoutTest, UnownedIndexerDoesNotChangePageAlignment) {
   ModelArgs args;
   args.n_layers(2)

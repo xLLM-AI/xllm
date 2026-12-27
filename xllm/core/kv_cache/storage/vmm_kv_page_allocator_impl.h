@@ -15,6 +15,7 @@ limitations under the License.
 
 #pragma once
 
+#include <algorithm>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -61,6 +62,9 @@ class VmmKVPageAllocatorImpl final : public VmmKVPageAllocator {
                       int64_t num_layers,
                       size_t physical_pages_per_virtual_page = 0,
                       size_t max_virtual_pages = 0);
+  // Partitioned models map tensor byte ranges and have no common page queue.
+  bool register_partitioned_model(const std::string& model_id,
+                                  int64_t num_layers);
   // The caller must stop model operations and destroy every page-state user
   // first. Refuses live allocations or an unfinished residency transition.
   // Drains preallocation, releases resident reserves, then forgets the model.
@@ -92,9 +96,9 @@ class VmmKVPageAllocatorImpl final : public VmmKVPageAllocator {
   // The outer vector is indexed by DP rank. Existing blocks are retained
   // without a second charge. Only a confirmed release makes IDs reusable.
   bool reserve_blocks(const std::string& model_id,
-                      std::vector<VmmKVBlocks> dp_blocks);
+                      std::vector<VmmKVBlocks> dp_blocks) override;
   bool release_blocks(const std::string& model_id,
-                      std::vector<VmmKVBlocks> dp_blocks);
+                      std::vector<VmmKVBlocks> dp_blocks) override;
 
   // begin_* freezes allocation, recycling and preallocation until finish_*.
   // Suspend also drains every reserved or executing mapping batch before
@@ -160,6 +164,10 @@ class VmmKVPageAllocatorImpl final : public VmmKVPageAllocator {
   class BlockMappings final {
    public:
     bool empty() const { return partitions_.empty(); }
+    size_t mapped_pages() const {
+      return pages_per_worker_.empty() ? 0
+                                       : std::ranges::min(pages_per_worker_);
+    }
     VmmKVBlockMapping snapshot() const;
     void set_page_counts(std::vector<size_t> counts) {
       pages_per_worker_ = std::move(counts);
@@ -205,6 +213,7 @@ class VmmKVPageAllocatorImpl final : public VmmKVPageAllocator {
     std::vector<int64_t> virtual_page_ids;
   };
 
+  ModelState* add_model_locked(const std::string& model_id, int64_t num_layers);
   ModelState& get_model_state(const std::string& model_id);
   const ModelState& get_model_state(const std::string& model_id) const;
   void wait_for_model_transition(ModelState& state,

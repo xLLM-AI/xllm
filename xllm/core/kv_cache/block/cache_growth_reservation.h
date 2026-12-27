@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <cstddef>
 #include <memory>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -68,6 +69,8 @@ class CacheGrowthReservation final {
   }
 
   size_t size() const { return blocks_.size() + (pages_ ? pages_->size() : 0); }
+  // Partitioned histories acquire logical handles before mapping their pages.
+  std::span<const Block> blocks() const { return blocks_; }
   const std::vector<size_t>& recycled_positions() const {
     return recycled_positions_;
   }
