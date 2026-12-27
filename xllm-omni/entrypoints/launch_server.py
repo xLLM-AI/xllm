@@ -77,6 +77,11 @@ def launch_server(options: LaunchOptions) -> int:
 def serve(argv: Sequence[str]) -> int:
     """Enter the C++ server in this rank only, after model selection."""
     bundled_ops = configure_npu_runtime(installed_binary())
+
+    # Load the Torch and NPU libraries in this rank before importing the native
+    # binding. Their wheel directories may be absent from LD_LIBRARY_PATH.
+    import torch_npu  # noqa: F401
+
     if bundled_ops:
         preload_npu_ops(bundled_ops)
 
