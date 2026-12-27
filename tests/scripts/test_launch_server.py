@@ -123,6 +123,14 @@ class LaunchServerArgumentsTest(unittest.TestCase):
         self.assertNotIn("--model", result.stdout)
         self.assertNotIn("--dit_", result.stdout)
 
+    def test_host_build_with_only_omni_package_marker_launches_language_model(self) -> None:
+        package = self.root / "xllm_omni"
+        package.mkdir()
+        (package / "__init__.py").touch()
+        result = self._run_serve("/models/chat")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("--model=/models/chat", json.loads(result.stdout))
+
     def test_explicit_language_backend_does_not_import_omni(self) -> None:
         omni = self.root / "xllm_omni"
         omni.mkdir()

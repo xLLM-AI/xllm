@@ -41,11 +41,14 @@ def _select_launcher(options: LaunchOptions) -> Callable[[LaunchOptions], int]:
         return launch_language_server
 
     model = server_option(argv, "model")
-    if model and find_spec("xllm_omni") is not None:
-        from xllm_omni.entrypoints import launch_server as omni
+    # The host build_py stage writes xllm_omni/__init__.py before Omni stages its entry points.
+    if not model or find_spec("xllm_omni") is None or find_spec("xllm_omni.entrypoints") is None:
+        return launch_language_server
 
-        if omni.is_diffusion_model(model, server_option(argv, "model_id", config)):
-            return omni.launch_server
+    from xllm_omni.entrypoints import launch_server as omni
+
+    if omni.is_diffusion_model(model, server_option(argv, "model_id", config)):
+        return omni.launch_server
     return launch_language_server
 
 
