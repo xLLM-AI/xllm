@@ -24,7 +24,7 @@ limitations under the License.
 #include "xllm-omni/core/distributed_runtime/dit_master.h"
 #include "xllm-omni/core/framework/config/dit_config.h"
 #include "xllm-omni/core/framework/model/dit_model_policy.h"
-#include "xllm-omni/server/omni_server.h"
+#include "xllm-omni/server/xllm_omni_server.h"
 #include "xllm/core/framework/config/config_utils.h"
 #include "xllm/core/framework/config/model_config.h"
 #include "xllm/server/server_startup.h"

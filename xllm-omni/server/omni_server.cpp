@@ -13,9 +13,8 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "xllm-omni/server/omni_server.h"
-
 #include "xllm-omni/core/distributed_runtime/dit_master.h"
+#include "xllm-omni/server/xllm_omni_server.h"
 
 namespace xllm_omni {
 

@@ -18,7 +18,7 @@ cc_library(
   TYPE
     OBJECT
   HDRS
-    omni_server.h
+    xllm_omni_server.h
   SRCS
     omni_server.cpp
   DEPS
