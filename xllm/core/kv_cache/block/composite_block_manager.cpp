@@ -564,7 +564,9 @@ void CompositeBlockManager::publish_prefix_up_to(
       continue;
     }
     if (leaf.cache_retention() == CacheRetention::WINDOW) {
-      if (decoder_window(options_) &&
+      // Virtual histories need the original encoder window at the checkpoint.
+      // Publish it before a later chunk can retire its SWA and Engram slots.
+      if (decoder_window(options_) && !options_.enable_vmm_kvcache() &&
           kv.kv_cache_tokens_num() < seq->num_prompt_tokens()) {
         continue;
       }
@@ -860,13 +862,17 @@ void CompositeBlockManager::allocate_shared_for_sequence(Sequence* seq) {
     }
   }
   const size_t history = limit / stride * stride;
-  // Bounded replay only needs the window at the last history boundary.
-  const size_t floor = bounded_replay && history > 0 ? history - stride : 0;
+  // Decoder rows are private in both modes. Only a resident history can
+  // replay a missing encoder window. Virtual sources must agree on a complete
+  // checkpoint, including the SWA slots carrying C2 state and Engram history.
+  const bool can_replay_encoder =
+      bounded_replay && !options_.enable_vmm_kvcache();
+  const size_t floor = can_replay_encoder && history > 0 ? history - stride : 0;
   const size_t selected =
       prefix_dependencies_.select_tokens(history, floor, [&](size_t slot) {
         return Slice<Block>(probes[slot].blocks);
       });
-  const bool replay_window = bounded_replay && selected < history;
+  const bool replay_window = can_replay_encoder && selected < history;
   const size_t restored = replay_window ? history : selected;
   if (restored <= previous_tokens) {
     release_probes(probes);

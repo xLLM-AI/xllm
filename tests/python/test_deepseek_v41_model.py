@@ -1621,6 +1621,66 @@ def test_forward_smoke_and_prefill_decode_consistency() -> None:
             assert diff < 2e-2, f"decode replay diverged at position {position} of sequence {seq}: {diff}"
 
 
+@pytest.mark.parametrize("fork", [False, True])
+@torch.inference_mode()
+def test_v41_source_checkpoint_matches_cold_logits(fork: bool) -> None:
+    torch.manual_seed(41)
+    config = {
+        **_DSV41_FORWARD_CONFIG,
+        "device": "cpu",
+        "dtype": "float32",
+        "hc_mult": 2,
+        "sliding_window": _TOKEN_BLOCK_SIZE,
+        "max_position_embeddings": 512,
+        "cache_history_ratios": [1, 2],
+    }
+    lm = DeepseekV41ForCausalLM(*split_parallel_config(config), torch.device("cpu"))
+    _random_init_v41(lm)
+    checkpoint = 2 * _TOKEN_BLOCK_SIZE
+    ids = torch.randint(1, lm.cfg.vocab_size, (checkpoint + 2,))
+    source = ids.clone()
+    if fork:
+        source[checkpoint] = (source[checkpoint] + 1) % lm.cfg.vocab_size
+
+    def run(tokens: torch.Tensor, restore: bool) -> tuple[torch.Tensor, torch.Tensor]:
+        backend = _make_csa2_backend(lm.cfg)
+        caches = _allocate_v41_layer_caches(lm.cfg, 4, torch.float32, reserve_token_sink=True)
+        backend.bind_kv_caches(caches)
+        swa = torch.tensor([[1, 2, 3]], dtype=torch.int32)
+        c1 = torch.tensor([[1, 2, 3]], dtype=torch.int32)
+        c2 = torch.tensor([[1, 2]], dtype=torch.int32)
+
+        def forward(batch: torch.Tensor, start: int, end: int) -> torch.Tensor:
+            metadata = SimpleNamespace(
+                is_target_verify=False,
+                dp_execution_token_counts=[],
+                multi_block_tables=[swa, c1, c2],
+                q_cu_seq_lens_host_values=[0, end - start],
+                kv_seq_lens_host=torch.tensor([end], dtype=torch.int32),
+            )
+            with forward_context(ForwardContext(backend, torch.device("cpu"), metadata, caches)):
+                hidden = lm.model(batch[start:end], torch.arange(start, end))
+            return lm.compute_logits(hidden[-1:], None).float()
+
+        start = 0
+        if restore:
+            forward(source, 0, checkpoint + 1)
+            # Keep the last SWA page and its Engram history. The odd token
+            # parks the new C2 member in private state for the next decode.
+            swa[0, 0] = 0
+            swa[0, 2] = 4
+            c1[0, 2] = 4
+            c2[0, 1] = 3
+            start = checkpoint
+        logits = forward(tokens, start, checkpoint + 1)
+        return logits, forward(tokens, checkpoint + 1, checkpoint + 2)
+
+    expected, expected_decode = run(ids, restore=False)
+    actual, actual_decode = run(ids, restore=True)
+    torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(actual_decode, expected_decode, atol=1e-5, rtol=1e-5)
+
+
 def test_engram_layout_prime_buckets() -> None:
     layout = EngramLayout(
         layer_ids=[1, 14],

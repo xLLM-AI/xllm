@@ -168,7 +168,8 @@ TEST_F(KVCapacityPlannerTest, BudgetsDeepSeekV41SourceLayersOnly) {
       .kv_source_layer_ids({1, 3})
       .index_source_layer_ids({1, 3, 4})
       .enable_swa_bounded_replay(true);
-  options_.enable_prefix_cache(false);
+  options_.enable_prefix_cache(true);
+  estimate_.enable_prefix_cache = true;
   estimate_.indexer_cache_dtype = "int8";
   auto target = capacity();
   // Six BF16 windows and two FP32 accumulators for the sole C2 owner.
@@ -239,11 +240,12 @@ TEST_F(KVCapacityPlannerTest, RejectsUnsupportedCompressedHistoryBeforePool) {
   options_.enable_prefix_cache(true);
   args_.compress_ratios({1, 4, 4});
   expect_rejection(capacity(), "requires both C4 and C128");
-  args_.model_type("deepseek_v41")
-      .compress_ratios({0, 1, 2})
-      .kv_source_layer_ids({1, 2});
-  expect_rejection(capacity(),
-                   "DeepSeek V4.1 history does not support prefix caching");
+  args_.model_type("deepseek_v41").compress_ratios({0, 1, 2});
+  // A reuse layer with the other ratio does not provide a source checkpoint.
+  for (const int32_t source : {1, 2}) {
+    args_.kv_source_layer_ids({source});
+    expect_rejection(capacity(), "requires both C1 and C2 sources");
+  }
 }
 
 TEST_F(KVCapacityPlannerTest, RejectsUnsupportedStorageFormatsBeforePool) {

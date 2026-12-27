@@ -596,6 +596,129 @@ class VmmCacheExecutionTest : public ::testing::Test {
     }
   }
 
+  void restore_v41(const ModelArgs& args, Placement placement) {
+    SCOPED_TRACE(static_cast<int32_t>(placement));
+    const bool use_vmm = placement != Placement::STATIC;
+    const bool elastic = placement == Placement::ELASTIC;
+    config_.enable_vmm_kvcache(use_vmm).vmm_elastic(elastic);
+    auto coordinator = DistributedVmmCoordinatorTestPeer::create();
+    KVCachePlan plan;
+    plan.capacity = KVCacheEstimator(args).estimate(estimate_);
+    // Four source layers each own key, index and scale pages.
+    constexpr size_t kPadding = 12;
+    auto [manager, shape] =
+        create_grouped(args, plan, *coordinator, kPadding, kPadding + 5);
+    auto allocation = plan.bind(std::move(shape));
+    auto caches = allocate_tensors(allocation, kTarget, CacheNamespace::MAIN);
+    manager->reserve_virtual_memory_padding_blocks();
+
+    // Checkpoint rows live on mapped pages beyond the padding page.
+    constexpr size_t kCheckpoint = 18 * kBlockSize;
+    std::vector<int32_t> prompt(kCheckpoint + kBlockSize + 1, 17);
+    Sequence source = make_sequence(prompt);
+    const auto checkpoint_rows = [&](const Sequence& seq) {
+      const auto& state = seq.kv_state();
+      const int32_t c1 = state.blocks(BlockType::C1)[17].id();
+      const int32_t c2 = state.blocks(BlockType::C2)[8].id();
+      const int32_t swa = state.blocks(BlockType::SWA)[17].id();
+      return Tensors{caches[20].get_k_cache()[c1],
+                     caches[20].get_index_cache()[c1],
+                     (*caches[20].get_indexer_cache_scale())[c1],
+                     caches[2].get_k_cache()[c2],
+                     caches[8].get_k_cache()[c2],
+                     caches[14].get_k_cache()[c2],
+                     caches[14].get_index_cache()[c2],
+                     (*caches[14].get_indexer_cache_scale())[c2],
+                     caches[14].get_compress_kv_state()[swa],
+                     caches[14].get_compress_score_state()[swa],
+                     caches[0].get_swa_cache()[swa]};
+    };
+    for (size_t start = 0; start < kCheckpoint; start += kBlockSize) {
+      ASSERT_TRUE(manager->allocate(&source, start + kBlockSize));
+      Batch batch;
+      batch.add(&source, kBlockSize);
+      batch.prepare_forward_input(args);
+    }
+    const auto rows = checkpoint_rows(source);
+    auto* window = source.kv_state().blocks(BlockType::SWA).back().manager();
+    auto* c2 = source.kv_state().blocks(BlockType::C2).back().manager();
+    fill_rows(rows, kBlockSize - 1, 11);
+    compare_rows(rows, kBlockSize - 1, prefix_reference_);
+    ASSERT_TRUE(manager->allocate(&source, prompt.size()));
+    {
+      Batch batch;
+      batch.add(&source, kBlockSize + 1);
+      batch.prepare_forward_input(args);
+    }
+    manager->deallocate(&source);
+
+    for (const bool fork : {false, true}) {
+      SCOPED_TRACE(fork);
+      if (fork) {
+        prompt[kCheckpoint] = 23;
+      }
+      Sequence resumed = make_sequence(prompt);
+      manager->allocate_shared(&resumed);
+      const auto& state = resumed.kv_state();
+      ASSERT_EQ(state.kv_cache_tokens_num(), kCheckpoint);
+      ASSERT_EQ(state.shared_blocks_num(BlockType::C1), 18u);
+      ASSERT_EQ(state.shared_blocks_num(BlockType::C2), 9u);
+      ASSERT_TRUE(state.blocks(BlockType::SWA).back().is_valid());
+      EXPECT_FALSE(state.swa_replay_start());
+      compare_rows(checkpoint_rows(resumed), kBlockSize - 1, prefix_reference_);
+      ASSERT_TRUE(manager->allocate(&resumed, kCheckpoint + 1));
+      {
+        Batch batch;
+        batch.add(&resumed, 1);
+        const auto input = batch.prepare_forward_input(args);
+        const auto& tables = input.input_params.multi_block_tables;
+        ASSERT_EQ(tables.size(), 4u);
+        EXPECT_EQ(input.positions[0].item<int32_t>(), kCheckpoint);
+        EXPECT_GT(tables[3][0][-1].item<int32_t>(), 0);
+        const int32_t next = tables[0][0][-1].item<int32_t>();
+        ASSERT_NE(next, state.blocks(BlockType::SWA)[17].id());
+        // The first half of a new pair must park in private state.
+        fill_rows({caches[14].get_compress_kv_state()[next],
+                   caches[14].get_compress_score_state()[next]},
+                  0,
+                  61);
+        compare_rows(
+            checkpoint_rows(resumed), kBlockSize - 1, prefix_reference_);
+      }
+      manager->deallocate_without_cache(&resumed);
+    }
+    if (use_vmm) {
+      // A missing C2 group must move both histories to the preceding
+      // checkpoint, even though the window and C1 still cover the fork.
+      Sequence earlier = make_sequence(prompt);
+      const auto hashes = earlier.block_hashes(2 * kBlockSize);
+      ASSERT_TRUE(
+          c2->evict_cached_block(hashes[kCheckpoint / (2 * kBlockSize) - 1]));
+      manager->allocate_shared(&earlier);
+      EXPECT_EQ(earlier.kv_cache_tokens_num(), kCheckpoint - 2 * kBlockSize);
+      EXPECT_EQ(earlier.kv_state().shared_blocks_num(BlockType::C1), 16u);
+      EXPECT_EQ(earlier.kv_state().shared_blocks_num(BlockType::C2), 8u);
+      manager->deallocate_without_cache(&earlier);
+
+      // The remaining C1/C2 pages cannot reconstruct missing SWA state.
+      ASSERT_GT(
+          window->evict_prefix_cache(window->num_blocks_in_prefix_cache()), 0u);
+      Sequence miss = make_sequence(prompt);
+      manager->allocate_shared(&miss);
+      EXPECT_EQ(miss.kv_cache_tokens_num(), 0u);
+      EXPECT_FALSE(miss.kv_state().has_any_blocks());
+      EXPECT_FALSE(miss.kv_state().swa_replay_start());
+    }
+    EXPECT_TRUE(manager->evict_device_prefix_cache());
+    manager.reset();
+    if (use_vmm) {
+      ASSERT_TRUE(
+          coordinator->vmm_kv_page_allocator().unregister_model(kTarget));
+      pool_.trim_idle();
+      EXPECT_EQ(pool_.num_available(), pool_.num_active());
+    }
+  }
+
   void run_v41(const ModelArgs& args, Placement placement) {
     SCOPED_TRACE(static_cast<int32_t>(placement));
     const bool use_vmm = placement != Placement::STATIC;
@@ -715,6 +838,16 @@ TEST_F(VmmCacheExecutionTest, DeepSeekV4ProRestoresCompressedHistory) {
   for (const Placement mode :
        {Placement::STATIC, Placement::FIXED, Placement::ELASTIC}) {
     ASSERT_NO_FATAL_FAILURE(run_compressed(args, mode));
+  }
+}
+
+TEST_F(VmmCacheExecutionTest, DeepSeekV41RestoresSourceCheckpoints) {
+  const auto args = test::deepseek_v41_flash_args();
+  estimate_.indexer_cache_dtype = "int8";
+  estimate_.max_seqs_per_batch = 1;
+  for (const Placement mode :
+       {Placement::STATIC, Placement::FIXED, Placement::ELASTIC}) {
+    ASSERT_NO_FATAL_FAILURE(restore_v41(args, mode));
   }
 }
 
