@@ -13,15 +13,19 @@
 # limitations under the License.
 # ==============================================================================
 
-"""Launch the native xLLM server for language and vision-language models."""
+"""Prepare the native xLLM binary or launch a service-provided command."""
 
 from __future__ import annotations
 
 import os
+from collections.abc import Sequence
 
 from xllm._npu_runtime import configure_npu_runtime
-from xllm.entrypoints.launch_args import LaunchOptions
-from xllm.entrypoints.server_process import installed_binary, run_server
+from xllm.entrypoints.launch_args import LaunchOptions, server_option
+from xllm.entrypoints.server_process import installed_binary, run_ranks
+
+# A source checkout can run alongside an independently installed Omni wheel.
+__all__ = ["LaunchOptions", "installed_binary", "run_server", "server_option"]
 
 
 def _resolve_binary_path(binary_path: str | None) -> str:
@@ -35,14 +39,19 @@ def _resolve_binary_path(binary_path: str | None) -> str:
     return path
 
 
-def launch_server(options: LaunchOptions, *, drain_timeout: int = 0) -> int:
-    try:
-        binary_path = _resolve_binary_path(options.args.binary_path)
-        configure_npu_runtime(binary_path)
-    except (FileNotFoundError, PermissionError, RuntimeError) as error:
-        if options.args.show_help:
-            options.parser.print_help()
-            options.parser.exit(status=0, message=f"\n{error}\n")
-        options.parser.error(str(error))
+def run_server(options: LaunchOptions, *, command_prefix: Sequence[str] | None = None, drain_timeout: int = 0) -> int:
+    parser, args = options.parser, options.args
+    if args.show_help:
+        parser.print_help()
 
-    return run_server(options, command_prefix=[binary_path], drain_timeout=drain_timeout)
+    if command_prefix is None:
+        try:
+            binary_path = _resolve_binary_path(args.binary_path)
+            configure_npu_runtime(binary_path)
+        except (FileNotFoundError, PermissionError, RuntimeError) as error:
+            if args.show_help:
+                parser.exit(status=0, message=f"\n{error}\n")
+            parser.error(str(error))
+        command_prefix = [binary_path]
+
+    return run_ranks(options, command_prefix=command_prefix, drain_timeout=drain_timeout)

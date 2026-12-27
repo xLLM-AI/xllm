@@ -286,10 +286,9 @@ def _install_signal_handlers() -> None:
     signal.signal(signal.SIGTERM, _raise_keyboard_interrupt)
 
 
-def run_server(options: LaunchOptions, *, command_prefix: Sequence[str], drain_timeout: int = 0) -> int:
+def run_ranks(options: LaunchOptions, *, command_prefix: Sequence[str], drain_timeout: int = 0) -> int:
     parser, args, extra_args = options.parser, options.args, options.extra_args
     if args.show_help:
-        parser.print_help()
         # The child writes directly to stdout even when the launcher is piped.
         print("\nxllm server options:\n", flush=True)
         try:

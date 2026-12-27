@@ -24,7 +24,7 @@ from importlib.util import find_spec
 
 from scripts.logger import logger
 from xllm.entrypoints.launch_args import LaunchOptions, parse_launch_args, server_option
-from xllm.entrypoints.launch_server import launch_server as launch_language_server
+from xllm.entrypoints.launch_server import run_server as launch_language_server
 from xllm.entrypoints.server_process import ServerProcess
 
 __all__ = ["ServerProcess", "launch_server", "main"]
