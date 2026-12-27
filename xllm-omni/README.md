@@ -34,7 +34,7 @@ not require `_diffusers_version`. For diffusion models, omit `--backend`
 and pass `--model_impl=python`.
 
 Each diffusion rank loads `libxllm_omni.so` through its Python binding and
-starts [OmniServer](server/omni_server.cpp). Language and vision-language
+starts [XllmOmniServer](server/xllm_omni_server.cpp). Language and vision-language
 models use the native xLLM executable and leave this library unloaded.
 Both paths use the same `xllm` command.
 

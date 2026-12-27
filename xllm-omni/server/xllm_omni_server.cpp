@@ -13,16 +13,17 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "xllm-omni/core/distributed_runtime/dit_master.h"
 #include "xllm-omni/server/xllm_omni_server.h"
+
+#include "xllm-omni/core/distributed_runtime/dit_master.h"
 
 namespace xllm_omni {
 
-OmniServer::OmniServer(DiTMaster& master)
+XllmOmniServer::XllmOmniServer(DiTMaster& master)
     : master_(master),
       generation_service_(&master, {master.options().model_id()}) {}
 
-bool OmniServer::run() {
+bool XllmOmniServer::run() {
   constexpr const char* kRoutes =
       "v1/image/generation => ImageGenerationHttp,"
       "v1/video/generation => VideoGenerationHttp,"

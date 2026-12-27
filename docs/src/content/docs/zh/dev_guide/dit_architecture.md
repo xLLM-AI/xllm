@@ -42,7 +42,7 @@ Omni 将全部扩散模型协议编译进 `libxllm_omni.so`，包括图像和视
 只有扩散模型的各个 rank 会通过 Python 绑定加载 `libxllm_omni.so` 并运行 C++ 服务。
 LLM 和 VLM 由原生 `xllm` 程序处理。
 
-`OmniServer` 在服务端口上注册 [`xllm.proto.XllmOmniAPIService`](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/proto/xllm_omni_service.proto)。
+`XllmOmniServer` 在服务端口上注册 [`xllm.proto.XllmOmniAPIService`](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/proto/xllm_omni_service.proto)。
 原生 brpc 客户端需要重新生成 stub，改用新服务的 `ImageGeneration` 和 `VideoGeneration` 方法。
 HTTP 客户端继续使用 `/v1/image/generation`、`/v1/video/generation`、`/v1/videos` 和各视频任务路径。
 主服务继续提供 `/v1/models` 和管理接口。`xllm-service` 只需使用主库的协议文件即可编译 `XllmAPIService` 客户端。
@@ -54,7 +54,7 @@ HTTP 客户端继续使用 `/v1/image/generation`、`/v1/video/generation`、`/v
 
 | 环节 | 职责 |
 | --- | --- |
-| 服务入口 | [`xllm_omni.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/entrypoints/xllm_omni.cpp) 初始化扩散配置和 `DiTMaster`。主节点上的 [`OmniServer`](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/server/omni_server.cpp) 注册图像、视频和通用控制接口。 |
+| 服务入口 | [`xllm_omni.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/entrypoints/xllm_omni.cpp) 初始化扩散配置和 `DiTMaster`。主节点上的 [`XllmOmniServer`](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/server/xllm_omni_server.cpp) 注册图像、视频和通用控制接口。 |
 | 配置 | [`DiTConfig`](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/core/framework/config/dit_config.h) 管理扩散模型专用参数。[`DiTMaster`](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/core/distributed_runtime/dit_master.cpp) 结合通用运行参数校验模型策略，启动调度器和引擎。 |
 | 分布式执行 | [`DiTEngine`](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/core/distributed_runtime/dit_engine.cpp) 向分布式 worker 管理器提供 DiT worker 服务，以及处理进度和取消请求的 collective 服务。 |
 | 权重 | [`DiTModelLoader`](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/core/framework/model_loader/dit_model_loader.cpp) 优先读取 `model_index.json`，文件不存在时读取 `modular_model_index.json`，再加载各组件配置。索引中声明的组件即使跳过权重加载，也可能需要存在对应的目录。 |

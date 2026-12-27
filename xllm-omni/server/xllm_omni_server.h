@@ -22,9 +22,9 @@ namespace xllm_omni {
 
 class DiTMaster;
 
-class OmniServer final {
+class XllmOmniServer final {
  public:
-  explicit OmniServer(DiTMaster& master);
+  explicit XllmOmniServer(DiTMaster& master);
 
   bool run();
 

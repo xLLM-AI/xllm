@@ -20,7 +20,7 @@ cc_library(
   HDRS
     xllm_omni_server.h
   SRCS
-    omni_server.cpp
+    xllm_omni_server.cpp
   DEPS
     :omni_sdk
 )

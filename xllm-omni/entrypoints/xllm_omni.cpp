@@ -86,7 +86,7 @@ int32_t serve_diffusion_model() {
     master.wait();
     return 0;
   }
-  OmniServer server(master);
+  XllmOmniServer server(master);
   return server.run() ? 0 : 1;
 }
 

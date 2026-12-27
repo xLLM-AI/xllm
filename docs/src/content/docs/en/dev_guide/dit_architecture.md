@@ -51,7 +51,7 @@ class works even if the index omits `_diffusers_version`. Only diffusion
 ranks load `libxllm_omni.so` through its Python binding to run the C++
 server. Language and vision-language models use the native `xllm` executable.
 
-`OmniServer` registers [`xllm.proto.XllmOmniAPIService`](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/proto/xllm_omni_service.proto)
+`XllmOmniServer` registers [`xllm.proto.XllmOmniAPIService`](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/proto/xllm_omni_service.proto)
 on the host port. Native brpc clients must regenerate their stubs and call
 `ImageGeneration` and `VideoGeneration` on this service. HTTP clients keep
 `/v1/image/generation`, `/v1/video/generation`, `/v1/videos` and the video job
@@ -66,7 +66,7 @@ shares a connection with worker health checks and model initialization.
 
 | Boundary | Responsibility |
 | --- | --- |
-| Server | [`xllm_omni.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/entrypoints/xllm_omni.cpp) initializes diffusion settings and `DiTMaster`. On rank zero, [`OmniServer`](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/server/omni_server.cpp) registers image, video and shared control endpoints. |
+| Server | [`xllm_omni.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/entrypoints/xllm_omni.cpp) initializes diffusion settings and `DiTMaster`. On rank zero, [`XllmOmniServer`](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/server/xllm_omni_server.cpp) registers image, video and shared control endpoints. |
 | Configuration | [`DiTConfig`](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/core/framework/config/dit_config.h) owns diffusion options. [`DiTMaster`](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/core/distributed_runtime/dit_master.cpp) combines them with shared runtime options, validates the model policy and starts the scheduler and engine. |
 | Workers | [`DiTEngine`](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/core/distributed_runtime/dit_engine.cpp) supplies the distributed worker manager with a DiT worker service and a collective service for progress and cancellation. |
 | Weights | [`DiTModelLoader`](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/core/framework/model_loader/dit_model_loader.cpp) reads `model_index.json` or, if absent, `modular_model_index.json` before loading component configurations. Components declared in the index may need a directory even when a particular pipeline skips their weights. |
