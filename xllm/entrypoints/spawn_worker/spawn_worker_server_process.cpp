@@ -71,20 +71,24 @@ int main(int argc, char* argv[]) {
 
   const int32_t global_rank = atoi(argv[3]);
   const int32_t world_size = atoi(argv[4]);
-  const int32_t ep_size = atoi(argv[30]);
-  const auto parsed_cp_size = protocol::parse_int32(argv[29]);
+  const int32_t ep_size = atoi(argv[protocol::kEpSizeArgumentIndex]);
+  const auto parsed_cp_size =
+      protocol::parse_int32(argv[protocol::kCpSizeArgumentIndex]);
   const auto kv_split_size =
       protocol::parse_int32(argv[protocol::kKvSplitSizeArgumentIndex]);
-  const xllm::InstanceRole instance_role(argv[31]);
+  const xllm::InstanceRole instance_role(
+      argv[protocol::kInstanceRoleArgumentIndex]);
   if (world_size < 1 || global_rank < 0 || global_rank >= world_size ||
       !parsed_cp_size || *parsed_cp_size < 1 || ep_size < 1 || !kv_split_size ||
       *kv_split_size < 0 || instance_role == xllm::InstanceRole::INVALID ||
       instance_role == xllm::InstanceRole::MIX) {
     LOG(ERROR) << "Invalid spawn worker topology: global_rank=" << global_rank
-               << ", world_size=" << world_size << ", cp_size=" << argv[29]
+               << ", world_size=" << world_size
+               << ", cp_size=" << argv[protocol::kCpSizeArgumentIndex]
                << ", ep_size=" << ep_size << ", kv_split_size="
                << argv[protocol::kKvSplitSizeArgumentIndex]
-               << ", instance_role=" << argv[31];
+               << ", instance_role="
+               << argv[protocol::kInstanceRoleArgumentIndex];
     return 1;
   }
 

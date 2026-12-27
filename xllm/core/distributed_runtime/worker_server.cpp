@@ -42,7 +42,6 @@ limitations under the License.
 #include "core/framework/config/eplb_config.h"
 #include "core/framework/config/execution_config.h"
 #include "core/framework/config/kernel_config.h"
-#include "core/framework/config/model_config.h"
 #include "core/framework/config/parallel_config.h"
 #include "core/framework/config/service_config.h"
 #include "core/framework/config/speculative_config.h"
@@ -334,14 +333,11 @@ void WorkerServer::create_spawn_server(int32_t local_rank,
                         max_encoder_cache_size_ptr,
                         dp_size_ptr,
                         tp_size_ptr,
-                        "1",  // Reserved argv[27]
-                        "1",  // Reserved argv[28]
                         cp_size_ptr,
                         ep_size_ptr,
                         instance_role_ptr,
                         indexer_cache_dtype_ptr,
                         enable_mtp_draft_body_tp1_ptr,
-                        "1",  // Reserved argv[34]
                         enable_probabilistic_draft_ptr,
                         kv_split_size_ptr,
                         options.model_impl().c_str(),
@@ -352,7 +348,6 @@ void WorkerServer::create_spawn_server(int32_t local_rank,
                         max_prefill_chunk_str.c_str(),
                         chunked_prefill_ptr,
                         dp_fair_token_budget_ptr,
-                        "1",  // Reserved argv[45]
                         enable_graph_double_buffer_ptr,
                         graph_decode_batch_size_limit_str.c_str(),
                         layerwise_split_size_str.c_str(),
