@@ -61,6 +61,29 @@ class BuildCommandsTest(unittest.TestCase):
     def _build_targets(self, command: Command) -> None:
         command.build_cmake_targets(self.ext, [], ["--config", "Release", "-j8"], self.env, str(self.extdir))
 
+    def test_packaged_launcher_runs_without_the_checkout(self) -> None:
+        distribution = Distribution(
+            {"script_name": "setup.py", "packages": ["xllm", "xllm.entrypoints"], "py_modules": ["scripts.logger"]}
+        )
+        command = self.setup.BuildPy(distribution)
+        command.build_lib = str(self.extdir.parent)
+        command.ensure_finalized()
+        command.run()
+
+        args = ["serve", "/models/chat", "--binary-path", sys.executable, "--dry-run"]
+        for module in ("xllm", "xllm.launch_server"):
+            with self.subTest(module=module):
+                result = subprocess.run(
+                    [sys.executable, "-ES", "-m", module, *args],
+                    cwd=command.build_lib,
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                    check=False,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("--model=/models/chat", result.stderr)
+
     def test_product_build_stages_omni_after_the_host(self) -> None:
         for device, export, action in (
             ("npu", True, "build"),

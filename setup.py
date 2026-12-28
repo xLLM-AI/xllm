@@ -24,6 +24,7 @@ from typing import Any
 
 from setuptools import Command, Extension, find_namespace_packages, find_packages, setup
 from setuptools.command.build_ext import build_ext
+from setuptools.command.build_py import build_py
 from setuptools.command.install import install
 
 try:
@@ -272,6 +273,12 @@ def _stage_auto_tuning_config(base_dir: str, extdir: str) -> None:
     )
 
     logger.info(f"Staged auto-tuning config into {dest_dir}")
+
+
+class BuildPy(build_py):
+    def find_modules(self) -> list[tuple[str, str, str]]:
+        # Install the repository-level CLI as xllm.launch_server.
+        return [*super().find_modules(), ("xllm", "launch_server", "launch_server.py")]
 
 
 class CMakeExtension(Extension):
@@ -1085,6 +1092,7 @@ if __name__ == "__main__":
         ],
         ext_modules=[CMakeExtension("xllm", "xllm/")],
         cmdclass={
+            "build_py": BuildPy,
             "build_ext": ExtBuild,
             "test": test_cmd,
             "install": InstallWheel,
@@ -1097,8 +1105,6 @@ if __name__ == "__main__":
         py_modules=[
             # Record the sibling package in the combined wheel's top_level.txt.
             "xllm_omni.__init__",
-            # The source link resolves to the shared CLI at the repository root.
-            "xllm/launch_server",
             "xllm/__main__",
             "xllm/entrypoints/__init__",
             "xllm/entrypoints/launch_args",
