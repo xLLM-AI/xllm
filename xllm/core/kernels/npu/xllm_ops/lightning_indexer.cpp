@@ -15,6 +15,8 @@ limitations under the License.
 
 #include <torch/library.h>
 
+#include <optional>
+
 #include "csrc/npu/aclnn/pytorch_npu_helper.hpp"
 #include "xllm_ops_api.h"
 
@@ -68,9 +70,9 @@ torch::Tensor lightning_indexer(
     const torch::Tensor& query,
     const torch::Tensor& key,
     const torch::Tensor& weights,
-    const c10::optional<torch::Tensor>& query_seq_lengths,
-    const c10::optional<torch::Tensor>& key_seq_lengths,
-    const c10::optional<torch::Tensor>& block_table,
+    const std::optional<torch::Tensor>& query_seq_lengths,
+    const std::optional<torch::Tensor>& key_seq_lengths,
+    const std::optional<torch::Tensor>& block_table,
     c10::string_view layout_query,
     c10::string_view layout_key,
     int64_t selected_count,
@@ -114,9 +116,9 @@ torch::Tensor lightning_indexer_out(
     const torch::Tensor& query,
     const torch::Tensor& key,
     const torch::Tensor& weights,
-    const c10::optional<torch::Tensor>& query_seq_lengths,
-    const c10::optional<torch::Tensor>& key_seq_lengths,
-    const c10::optional<torch::Tensor>& block_table,
+    const std::optional<torch::Tensor>& query_seq_lengths,
+    const std::optional<torch::Tensor>& key_seq_lengths,
+    const std::optional<torch::Tensor>& block_table,
     c10::string_view layout_query,
     c10::string_view layout_key,
     int64_t selected_count,

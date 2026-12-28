@@ -136,12 +136,11 @@ std::tuple<torch::Tensor, torch::Tensor> apply_npu_dispatch_gmm_combine_decode(
 
   auto expert_smooth_scales_optional =
       expert_smooth_scales.has_value() && expert_smooth_scales->defined()
-          ? c10::optional<at::Tensor>(expert_smooth_scales.value())
-          : c10::nullopt;
+          ? expert_smooth_scales
+          : std::nullopt;
   auto x_active_mask_optional =
-      x_active_mask.has_value() && x_active_mask->defined()
-          ? c10::optional<at::Tensor>(x_active_mask.value())
-          : c10::nullopt;
+      x_active_mask.has_value() && x_active_mask->defined() ? x_active_mask
+                                                            : std::nullopt;
 
   std::string group_ep_copy = group_ep;
   char* group_ep_ptr = group_ep_copy.data();

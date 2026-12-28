@@ -14,6 +14,7 @@ limitations under the License.
 ==============================================================================*/
 
 #include <cmath>
+#include <optional>
 #include <string>
 
 #include "csrc/npu/aclnn/pytorch_npu_helper.hpp"
@@ -28,8 +29,8 @@ constexpr int64_t kDstTypeInt8 = 2;
 constexpr int64_t kActivateDimDefault = -1;
 constexpr int64_t kSwigluModeDefault = 0;
 
-std::tuple<at::Tensor, at::Tensor> construct_dequant_swiglu_quant_output_tensor(
-    const at::Tensor& x) {
+std::tuple<torch::Tensor, torch::Tensor>
+construct_dequant_swiglu_quant_output_tensor(const torch::Tensor& x) {
   TORCH_CHECK(x.dim() > 1, "x dim should be larger than 1.");
   TORCH_CHECK(x.size(x.dim() - 1) % 2 == 0, "x last dim should be even.");
 
@@ -41,8 +42,8 @@ std::tuple<at::Tensor, at::Tensor> construct_dequant_swiglu_quant_output_tensor(
   }
   y_size.push_back(x.size(x.dim() - 1) / 2);
 
-  at::Tensor y = at::empty(y_size, x.options().dtype(at::kChar));
-  at::Tensor scale = at::empty(scale_size, x.options().dtype(at::kFloat));
+  torch::Tensor y = at::empty(y_size, x.options().dtype(at::kChar));
+  torch::Tensor scale = at::empty(scale_size, x.options().dtype(at::kFloat));
   return std::make_tuple(y, scale);
 }
 
@@ -57,14 +58,14 @@ bool is_dequant_swiglu_quant_v2_available() {
 
 }  // namespace
 
-std::tuple<at::Tensor, at::Tensor> dequant_swiglu_quant(
-    const at::Tensor& x,
-    const c10::optional<at::Tensor>& weight_scale,
-    const c10::optional<at::Tensor>& activation_scale,
-    const c10::optional<at::Tensor>& bias,
-    const c10::optional<at::Tensor>& quant_scale,
-    const c10::optional<at::Tensor>& quant_offset,
-    const c10::optional<at::Tensor>& group_index,
+std::tuple<torch::Tensor, torch::Tensor> dequant_swiglu_quant(
+    const torch::Tensor& x,
+    const std::optional<torch::Tensor>& weight_scale,
+    const std::optional<torch::Tensor>& activation_scale,
+    const std::optional<torch::Tensor>& bias,
+    const std::optional<torch::Tensor>& quant_scale,
+    const std::optional<torch::Tensor>& quant_offset,
+    const std::optional<torch::Tensor>& group_index,
     bool activate_left,
     int64_t quant_mode,
     int64_t swiglu_mode,

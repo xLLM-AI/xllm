@@ -15,6 +15,8 @@ limitations under the License.
 
 #include <torch/library.h>
 
+#include <optional>
+
 #include "csrc/npu/aclnn/pytorch_npu_helper.hpp"
 #include "xllm_ops_api.h"
 
@@ -22,10 +24,10 @@ namespace xllm::kernel::npu {
 namespace {
 
 void check_moe_gating_top_k_hash_shape_and_dtype(
-    const at::Tensor& x,
-    const c10::optional<at::Tensor>& bias,
-    const c10::optional<at::Tensor>& input_ids,
-    const c10::optional<at::Tensor>& tid2eid,
+    const torch::Tensor& x,
+    const std::optional<torch::Tensor>& bias,
+    const std::optional<torch::Tensor>& input_ids,
+    const std::optional<torch::Tensor>& tid2eid,
     int64_t k) {
   TORCH_CHECK(x.dim() >= 1,
               "Input tensor x's dim num should be at least 1, actual ",
@@ -66,30 +68,31 @@ void check_moe_gating_top_k_hash_shape_and_dtype(
   }
 }
 
-at::Tensor construct_moe_gating_top_k_hash_y_tensor(const at::Tensor& x,
-                                                    int64_t k) {
+torch::Tensor construct_moe_gating_top_k_hash_y_tensor(const torch::Tensor& x,
+                                                       int64_t k) {
   auto y_shape = x.sizes().vec();
   y_shape.back() = k;
   return at::empty(y_shape, x.options().dtype(x.dtype()));
 }
 
-at::Tensor construct_moe_gating_top_k_hash_expert_idx_tensor(
-    const at::Tensor& y) {
+torch::Tensor construct_moe_gating_top_k_hash_expert_idx_tensor(
+    const torch::Tensor& y) {
   return at::empty(y.sizes(), y.options().dtype(at::kInt));
 }
 
-at::Tensor construct_moe_gating_top_k_hash_out_tensor(const at::Tensor& x) {
+torch::Tensor construct_moe_gating_top_k_hash_out_tensor(
+    const torch::Tensor& x) {
   return at::empty(x.sizes(), x.options().dtype(at::kFloat));
 }
 
 }  // namespace
 
-std::tuple<at::Tensor, at::Tensor, at::Tensor> moe_gating_top_k_hash(
-    const at::Tensor& x,
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> moe_gating_top_k_hash(
+    const torch::Tensor& x,
     int64_t k,
-    const c10::optional<at::Tensor>& bias,
-    const c10::optional<at::Tensor>& input_ids,
-    const c10::optional<at::Tensor>& tid2eid,
+    const std::optional<torch::Tensor>& bias,
+    const std::optional<torch::Tensor>& input_ids,
+    const std::optional<torch::Tensor>& tid2eid,
     int64_t k_group,
     int64_t group_count,
     double routed_scaling_factor,
@@ -99,9 +102,10 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> moe_gating_top_k_hash(
     int64_t norm_type,
     bool out_flag) {
   check_moe_gating_top_k_hash_shape_and_dtype(x, bias, input_ids, tid2eid, k);
-  at::Tensor y = construct_moe_gating_top_k_hash_y_tensor(x, k);
-  at::Tensor expert_idx = construct_moe_gating_top_k_hash_expert_idx_tensor(y);
-  at::Tensor out = construct_moe_gating_top_k_hash_out_tensor(x);
+  torch::Tensor y = construct_moe_gating_top_k_hash_y_tensor(x, k);
+  torch::Tensor expert_idx =
+      construct_moe_gating_top_k_hash_expert_idx_tensor(y);
+  torch::Tensor out = construct_moe_gating_top_k_hash_out_tensor(x);
 
   EXEC_NPU_CMD(aclnnXllmKernelMoeGatingTopKHash,
                x,

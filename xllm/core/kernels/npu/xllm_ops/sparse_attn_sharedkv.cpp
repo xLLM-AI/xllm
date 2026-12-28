@@ -25,7 +25,7 @@ limitations under the License.
 namespace xllm::kernel::npu {
 namespace {
 
-void check_sparse_attn_sharedkv_shape_and_dtype(const at::Tensor& q,
+void check_sparse_attn_sharedkv_shape_and_dtype(const torch::Tensor& q,
                                                 c10::string_view layout_q,
                                                 c10::string_view layout_kv) {
   TORCH_CHECK(q.dim() >= 1,
@@ -38,12 +38,13 @@ void check_sparse_attn_sharedkv_shape_and_dtype(const at::Tensor& q,
   TORCH_CHECK(!layout_kv.empty(), "layout_kv should not be empty.");
 }
 
-at::Tensor construct_sparse_attn_sharedkv_attn_out_tensor(const at::Tensor& q) {
+torch::Tensor construct_sparse_attn_sharedkv_attn_out_tensor(
+    const torch::Tensor& q) {
   return at::empty(q.sizes(), q.options().dtype(q.dtype()));
 }
 
-at::Tensor construct_sparse_attn_sharedkv_softmax_lse_tensor(
-    const at::Tensor& q,
+torch::Tensor construct_sparse_attn_sharedkv_softmax_lse_tensor(
+    const torch::Tensor& q,
     bool return_softmax_lse) {
   if (!return_softmax_lse) {
     return at::empty({0}, q.options().dtype(at::kFloat));
@@ -54,7 +55,7 @@ at::Tensor construct_sparse_attn_sharedkv_softmax_lse_tensor(
 }
 
 int64_t get_sparse_attn_sharedkv_kv_stride(
-    const c10::optional<at::Tensor>& kv) {
+    const std::optional<torch::Tensor>& kv) {
   if (!kv.has_value() || !kv.value().defined() || kv.value().dim() == 0) {
     return 0;
   }
@@ -63,21 +64,21 @@ int64_t get_sparse_attn_sharedkv_kv_stride(
 
 }  // namespace
 
-std::tuple<at::Tensor, at::Tensor> sparse_attn_sharedkv(
-    const at::Tensor& q,
-    const c10::optional<at::Tensor>& ori_kv,
-    const c10::optional<at::Tensor>& cmp_kv,
-    const c10::optional<at::Tensor>& ori_sparse_indices,
-    const c10::optional<at::Tensor>& cmp_sparse_indices,
-    const c10::optional<at::Tensor>& ori_block_table,
-    const c10::optional<at::Tensor>& cmp_block_table,
-    const c10::optional<at::Tensor>& cu_seqlens_q,
-    const c10::optional<at::Tensor>& cu_seqlens_ori_kv,
-    const c10::optional<at::Tensor>& cu_seqlens_cmp_kv,
-    const c10::optional<at::Tensor>& seqused_q,
-    const c10::optional<at::Tensor>& seqused_kv,
-    const c10::optional<at::Tensor>& sinks,
-    const c10::optional<at::Tensor>& metadata,
+std::tuple<torch::Tensor, torch::Tensor> sparse_attn_sharedkv(
+    const torch::Tensor& q,
+    const std::optional<torch::Tensor>& ori_kv,
+    const std::optional<torch::Tensor>& cmp_kv,
+    const std::optional<torch::Tensor>& ori_sparse_indices,
+    const std::optional<torch::Tensor>& cmp_sparse_indices,
+    const std::optional<torch::Tensor>& ori_block_table,
+    const std::optional<torch::Tensor>& cmp_block_table,
+    const std::optional<torch::Tensor>& cu_seqlens_q,
+    const std::optional<torch::Tensor>& cu_seqlens_ori_kv,
+    const std::optional<torch::Tensor>& cu_seqlens_cmp_kv,
+    const std::optional<torch::Tensor>& seqused_q,
+    const std::optional<torch::Tensor>& seqused_kv,
+    const std::optional<torch::Tensor>& sinks,
+    const std::optional<torch::Tensor>& metadata,
     double softmax_scale,
     int64_t cmp_ratio,
     int64_t ori_mask_mode,
@@ -88,8 +89,8 @@ std::tuple<at::Tensor, at::Tensor> sparse_attn_sharedkv(
     c10::string_view layout_kv,
     bool return_softmax_lse) {
   check_sparse_attn_sharedkv_shape_and_dtype(q, layout_q, layout_kv);
-  at::Tensor attn_out = construct_sparse_attn_sharedkv_attn_out_tensor(q);
-  at::Tensor softmax_lse =
+  torch::Tensor attn_out = construct_sparse_attn_sharedkv_attn_out_tensor(q);
+  torch::Tensor softmax_lse =
       construct_sparse_attn_sharedkv_softmax_lse_tensor(q, return_softmax_lse);
 
   std::string layout_q_str = std::string(layout_q);

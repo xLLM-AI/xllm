@@ -19,6 +19,8 @@ limitations under the License.
 #include <torch_npu/csrc/aten/NPUNativeFunctions.h>
 #endif
 
+#include <optional>
+
 #include "csrc/npu/aclnn/model_ops.h"
 #include "csrc/npu/aclnn/pytorch_npu_helper.hpp"
 
@@ -114,10 +116,10 @@ torch::Tensor quant_matmul(const torch::Tensor& x1,
                            const torch::Tensor& x2,
                            const bool transpose2,
                            const torch::Tensor& scale,
-                           const c10::optional<torch::Tensor>& offset,
-                           const c10::optional<torch::Tensor>& pertoken_scale,
-                           const c10::optional<torch::Tensor>& bias,
-                           c10::optional<torch::ScalarType> output_dtype) {
+                           const std::optional<torch::Tensor>& offset,
+                           const std::optional<torch::Tensor>& pertoken_scale,
+                           const std::optional<torch::Tensor>& bias,
+                           std::optional<torch::ScalarType> output_dtype) {
   const torch::Tensor& offset_real = offset.value_or(torch::Tensor());
   const torch::Tensor& pertoken_scale_real =
       pertoken_scale.value_or(torch::Tensor());

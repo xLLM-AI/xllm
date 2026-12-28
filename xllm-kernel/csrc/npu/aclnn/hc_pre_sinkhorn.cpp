@@ -21,8 +21,9 @@ limitations under the License.
 namespace xllm::kernel::npu {
 namespace {
 
-std::tuple<at::Tensor, at::Tensor, at::Tensor>
-construct_hc_pre_sinkhorn_output_tensor(const at::Tensor& x, int64_t hc_mult) {
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>
+construct_hc_pre_sinkhorn_output_tensor(const torch::Tensor& x,
+                                        int64_t hc_mult) {
   at::SmallVector<int64_t, 8> y_size;
   at::SmallVector<int64_t, 8> post_size;
   at::SmallVector<int64_t, 8> comb_frag_size;
@@ -41,18 +42,18 @@ construct_hc_pre_sinkhorn_output_tensor(const at::Tensor& x, int64_t hc_mult) {
     comb_frag_size = {x.size(0), hc_mult, hc_mult};
   }
 
-  at::Tensor y = at::empty(y_size, x.options().dtype(x.dtype()));
-  at::Tensor post = at::empty(post_size, x.options().dtype(at::kFloat));
-  at::Tensor comb_frag =
+  torch::Tensor y = at::empty(y_size, x.options().dtype(x.dtype()));
+  torch::Tensor post = at::empty(post_size, x.options().dtype(at::kFloat));
+  torch::Tensor comb_frag =
       at::empty(comb_frag_size, x.options().dtype(at::kFloat));
   return std::make_tuple(y, post, comb_frag);
 }
 
-void check_hc_pre_sinkhorn_shape_and_dtype(const at::Tensor& mixes,
-                                           const at::Tensor& rsqrt,
-                                           const at::Tensor& hc_scale,
-                                           const at::Tensor& hc_base,
-                                           const at::Tensor& x,
+void check_hc_pre_sinkhorn_shape_and_dtype(const torch::Tensor& mixes,
+                                           const torch::Tensor& rsqrt,
+                                           const torch::Tensor& hc_scale,
+                                           const torch::Tensor& hc_base,
+                                           const torch::Tensor& x,
                                            int64_t hc_mult,
                                            int64_t hc_sinkhorn_iters,
                                            double hc_eps) {
@@ -111,12 +112,12 @@ void check_hc_pre_sinkhorn_shape_and_dtype(const at::Tensor& mixes,
 
 }  // namespace
 
-std::tuple<at::Tensor, at::Tensor, at::Tensor> hc_pre_sinkhorn(
-    const at::Tensor& mixes,
-    const at::Tensor& rsqrt,
-    const at::Tensor& hc_scale,
-    const at::Tensor& hc_base,
-    const at::Tensor& x,
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> hc_pre_sinkhorn(
+    const torch::Tensor& mixes,
+    const torch::Tensor& rsqrt,
+    const torch::Tensor& hc_scale,
+    const torch::Tensor& hc_base,
+    const torch::Tensor& x,
     int64_t hc_mult,
     int64_t hc_sinkhorn_iters,
     double hc_eps) {
@@ -124,9 +125,9 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> hc_pre_sinkhorn(
       mixes, rsqrt, hc_scale, hc_base, x, hc_mult, hc_sinkhorn_iters, hc_eps);
 
   auto output_tensors = construct_hc_pre_sinkhorn_output_tensor(x, hc_mult);
-  at::Tensor y = std::get<0>(output_tensors);
-  at::Tensor post = std::get<1>(output_tensors);
-  at::Tensor comb_frag = std::get<2>(output_tensors);
+  torch::Tensor y = std::get<0>(output_tensors);
+  torch::Tensor post = std::get<1>(output_tensors);
+  torch::Tensor comb_frag = std::get<2>(output_tensors);
 
   EXEC_NPU_CMD(aclnnXllmKernelHcPreSinkhorn,
                mixes,

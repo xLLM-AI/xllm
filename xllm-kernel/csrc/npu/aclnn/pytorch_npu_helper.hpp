@@ -21,10 +21,10 @@ limitations under the License.
 #include <c10/util/Logging.h>
 #endif
 
-#include <ATen/Tensor.h>
 #include <dlfcn.h>
 #include <limits.h>
 #include <torch/extension.h>
+#include <torch/types.h>
 #include <torch_npu/csrc/framework/utils/CalcuOpUtil.h>
 #include <torch_npu/csrc/framework/utils/OpAdapter.h>
 #include <unistd.h>
@@ -34,6 +34,7 @@ limitations under the License.
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <optional>
 #include <string>
 #include <tuple>
 #include <type_traits>
@@ -324,9 +325,9 @@ inline Func get_op_api_func(const char* api_name) {
   return reinterpret_cast<Func>(get_op_api_func_addr(api_name));
 }
 
-inline c10::Scalar convert_tensor_to_scalar(const at::Tensor& tensor) {
+inline c10::Scalar convert_tensor_to_scalar(const torch::Tensor& tensor) {
   c10::Scalar exp_scalar;
-  const at::Tensor* acl_input = &tensor;
+  const torch::Tensor* acl_input = &tensor;
   if (acl_input->scalar_type() == at::ScalarType::Double) {
     double value = *reinterpret_cast<const double*>(acl_input->data_ptr());
     exp_scalar = c10::Scalar(value);
@@ -362,8 +363,9 @@ inline c10::Scalar convert_tensor_to_scalar(const at::Tensor& tensor) {
   return exp_scalar;
 }
 
-inline at::Tensor copy_tensor_host_to_device(const at::Tensor& cpu_tensor) {
-  at::Tensor cpu_pin_mem_tensor = cpu_tensor.pin_memory();
+inline torch::Tensor copy_tensor_host_to_device(
+    const torch::Tensor& cpu_tensor) {
+  torch::Tensor cpu_pin_mem_tensor = cpu_tensor.pin_memory();
   int32_t device_index = 0;
   return cpu_pin_mem_tensor.to(
       c10::Device(torch_npu::utils::get_npu_device_type(), device_index),
@@ -372,13 +374,13 @@ inline at::Tensor copy_tensor_host_to_device(const at::Tensor& cpu_tensor) {
       true);
 }
 
-inline at::Tensor copy_scalar_to_device(const c10::Scalar& cpu_scalar,
-                                        at::ScalarType scalar_data_type) {
+inline torch::Tensor copy_scalar_to_device(const c10::Scalar& cpu_scalar,
+                                           at::ScalarType scalar_data_type) {
   return copy_tensor_host_to_device(
       scalar_to_tensor(cpu_scalar).to(scalar_data_type));
 }
 
-inline aclTensor* convert_type(const at::Tensor& at_tensor) {
+inline aclTensor* convert_type(const torch::Tensor& at_tensor) {
   static const auto acl_create_tensor =
       get_op_api_func<AclCreateTensorFn>("aclCreateTensor");
   if (acl_create_tensor == nullptr) {
@@ -470,7 +472,8 @@ inline aclTensor* convert_type(const at::Tensor& at_tensor) {
 
   if (at_tensor.unsafeGetTensorImpl()->is_wrapped_number()) {
     c10::Scalar exp_scalar = convert_tensor_to_scalar(at_tensor);
-    at::Tensor acl_input = copy_scalar_to_device(exp_scalar, scalar_data_type);
+    torch::Tensor acl_input =
+        copy_scalar_to_device(exp_scalar, scalar_data_type);
     return acl_create_tensor(acl_input.sizes().data(),
                              acl_input.sizes().size(),
                              acl_data_type,
@@ -570,7 +573,7 @@ inline aclBoolArray* convert_type(const at::ArrayRef<bool>& value) {
   return array;
 }
 
-inline aclTensorList* convert_type(const at::TensorList& at_tensor_list) {
+inline aclTensorList* convert_type(const torch::TensorList& at_tensor_list) {
   static const auto acl_create_tensor_list =
       get_op_api_func<AclCreateTensorListFn>("aclCreateTensorList");
   if (acl_create_tensor_list == nullptr) {
@@ -586,7 +589,7 @@ inline aclTensorList* convert_type(const at::TensorList& at_tensor_list) {
   return acl_tensor_list;
 }
 
-inline aclTensor* convert_type(const c10::optional<at::Tensor>& opt_tensor) {
+inline aclTensor* convert_type(const std::optional<torch::Tensor>& opt_tensor) {
   if (opt_tensor.has_value() && opt_tensor.value().defined()) {
     return convert_type(opt_tensor.value());
   }
@@ -594,7 +597,7 @@ inline aclTensor* convert_type(const c10::optional<at::Tensor>& opt_tensor) {
 }
 
 inline aclTensorList* convert_type(
-    const c10::optional<at::TensorList>& opt_tensor_list) {
+    const std::optional<torch::TensorList>& opt_tensor_list) {
   if (opt_tensor_list.has_value()) {
     return convert_type(opt_tensor_list.value());
   }
@@ -602,14 +605,14 @@ inline aclTensorList* convert_type(
 }
 
 inline aclIntArray* convert_type(
-    const c10::optional<at::IntArrayRef>& opt_array) {
+    const std::optional<at::IntArrayRef>& opt_array) {
   if (opt_array.has_value()) {
     return convert_type(opt_array.value());
   }
   return nullptr;
 }
 
-inline aclScalar* convert_type(const c10::optional<at::Scalar>& opt_scalar) {
+inline aclScalar* convert_type(const std::optional<at::Scalar>& opt_scalar) {
   if (opt_scalar.has_value()) {
     return convert_type(opt_scalar.value());
   }
@@ -738,14 +741,14 @@ void add_param_to_buf(const T& value) {
   XLLM_ACLNN_MEMCPY_TO_BUF(&value, sizeof(T));
 }
 
-void add_param_to_buf(const at::Tensor&);
+void add_param_to_buf(const torch::Tensor&);
 void add_param_to_buf(const at::Scalar&);
 void add_param_to_buf(const at::IntArrayRef&);
 void add_param_to_buf(const at::ArrayRef<bool>&);
-void add_param_to_buf(const at::TensorList&);
-void add_param_to_buf(const c10::optional<at::Tensor>&);
-void add_param_to_buf(const c10::optional<at::IntArrayRef>&);
-void add_param_to_buf(const c10::optional<at::Scalar>&);
+void add_param_to_buf(const torch::TensorList&);
+void add_param_to_buf(const std::optional<torch::Tensor>&);
+void add_param_to_buf(const std::optional<at::IntArrayRef>&);
+void add_param_to_buf(const std::optional<at::Scalar>&);
 void add_param_to_buf(const at::ScalarType);
 void add_param_to_buf(const std::string&);
 void add_param_to_buf();
@@ -809,10 +812,10 @@ using ReleaseHugeMemFn = void (*)(void*, bool);
     CHECK(workspace_status == 0)                                               \
         << "call " #aclnn_api " failed, detail:" << aclGetRecentErrMsg();      \
     void* workspace_addr = nullptr;                                            \
-    at::Tensor workspace_tensor;                                               \
+    torch::Tensor workspace_tensor;                                            \
     if (workspace_size != 0) {                                                 \
-      at::TensorOptions options =                                              \
-          at::TensorOptions(torch_npu::utils::get_npu_device_type());          \
+      torch::TensorOptions options =                                           \
+          torch::TensorOptions(torch_npu::utils::get_npu_device_type());       \
       workspace_tensor = at::empty({static_cast<int64_t>(workspace_size)},     \
                                    options.dtype(at::kByte));                  \
       workspace_addr = const_cast<void*>(workspace_tensor.storage().data());   \

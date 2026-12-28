@@ -22,6 +22,7 @@ limitations under the License.
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <optional>
 #include <unordered_map>
 
 #include "core/kernels/npu/npu_ops_api.h"
@@ -31,51 +32,51 @@ limitations under the License.
 
 namespace {
 
-using OptionalTensorRef = const std::optional<at::Tensor>&;
+using OptionalTensorRef = const std::optional<torch::Tensor>&;
 using OptionalSymIntArrayRef = c10::OptionalArrayRef<c10::SymInt>;
 using FusedInferAttentionOutSignature =
-    std::tuple<at::Tensor, at::Tensor>(const at::Tensor&,
-                                       const at::Tensor&,
-                                       const at::Tensor&,
-                                       OptionalTensorRef,
-                                       OptionalTensorRef,
-                                       OptionalSymIntArrayRef,
-                                       OptionalSymIntArrayRef,
-                                       OptionalTensorRef,
-                                       OptionalTensorRef,
-                                       OptionalTensorRef,
-                                       OptionalTensorRef,
-                                       OptionalTensorRef,
-                                       OptionalTensorRef,
-                                       OptionalTensorRef,
-                                       OptionalTensorRef,
-                                       OptionalTensorRef,
-                                       OptionalTensorRef,
-                                       OptionalTensorRef,
-                                       OptionalTensorRef,
-                                       OptionalTensorRef,
-                                       OptionalTensorRef,
-                                       OptionalTensorRef,
-                                       OptionalTensorRef,
-                                       OptionalSymIntArrayRef,
-                                       OptionalTensorRef,
-                                       OptionalTensorRef,
-                                       OptionalTensorRef,
-                                       int64_t,
-                                       double,
-                                       int64_t,
-                                       int64_t,
-                                       c10::string_view,
-                                       int64_t,
-                                       int64_t,
-                                       int64_t,
-                                       int64_t,
-                                       int64_t,
-                                       int64_t,
-                                       int64_t,
-                                       bool,
-                                       OptionalTensorRef,
-                                       c10::ArrayRef<at::Tensor>);
+    std::tuple<torch::Tensor, torch::Tensor>(const torch::Tensor&,
+                                             const torch::Tensor&,
+                                             const torch::Tensor&,
+                                             OptionalTensorRef,
+                                             OptionalTensorRef,
+                                             OptionalSymIntArrayRef,
+                                             OptionalSymIntArrayRef,
+                                             OptionalTensorRef,
+                                             OptionalTensorRef,
+                                             OptionalTensorRef,
+                                             OptionalTensorRef,
+                                             OptionalTensorRef,
+                                             OptionalTensorRef,
+                                             OptionalTensorRef,
+                                             OptionalTensorRef,
+                                             OptionalTensorRef,
+                                             OptionalTensorRef,
+                                             OptionalTensorRef,
+                                             OptionalTensorRef,
+                                             OptionalTensorRef,
+                                             OptionalTensorRef,
+                                             OptionalTensorRef,
+                                             OptionalTensorRef,
+                                             OptionalSymIntArrayRef,
+                                             OptionalTensorRef,
+                                             OptionalTensorRef,
+                                             OptionalTensorRef,
+                                             int64_t,
+                                             double,
+                                             int64_t,
+                                             int64_t,
+                                             c10::string_view,
+                                             int64_t,
+                                             int64_t,
+                                             int64_t,
+                                             int64_t,
+                                             int64_t,
+                                             int64_t,
+                                             int64_t,
+                                             bool,
+                                             OptionalTensorRef,
+                                             c10::ArrayRef<torch::Tensor>);
 
 std::vector<c10::SymInt> to_sym_ints(const std::vector<int64_t>& values) {
   std::vector<c10::SymInt> sym_ints;
@@ -329,8 +330,8 @@ void npu_fused_infer_attention_decode_out(
       mask.defined() ? std::make_optional(mask) : std::nullopt;
   const int64_t sparse_mode = sliding_window > 0 ? 4 : (atten_mask ? 3 : 0);
   const at::OptionalSymIntArrayRef none_int_array = std::nullopt;
-  const std::optional<at::Tensor> workspace_tensor = workspace;
-  const std::array<at::Tensor, 2> outputs = {output, softmax_lse};
+  const std::optional<torch::Tensor> workspace_tensor = workspace;
+  const std::array<torch::Tensor, 2> outputs = {output, softmax_lse};
   static const auto op =
       c10::Dispatcher::singleton()
           .findSchemaOrThrow("npu::npu_fused_infer_attention_score", "out")

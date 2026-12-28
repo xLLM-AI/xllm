@@ -156,17 +156,14 @@ apply_npu_moe_distribute_dispatch_v2(
           ? torch::empty({capacity}, x.options().dtype(torch::kFloat32))
           : torch::empty({0}, x.options().dtype(torch::kFloat32));
 
-  auto scales_optional = scales.has_value() && scales->defined()
-                             ? c10::optional<at::Tensor>(scales.value())
-                             : c10::nullopt;
+  auto scales_optional =
+      scales.has_value() && scales->defined() ? scales : std::nullopt;
   auto x_active_mask_optional =
-      x_active_mask.has_value() && x_active_mask->defined()
-          ? c10::optional<at::Tensor>(x_active_mask.value())
-          : c10::nullopt;
+      x_active_mask.has_value() && x_active_mask->defined() ? x_active_mask
+                                                            : std::nullopt;
   auto expert_scales_optional =
-      expert_scales.has_value() && expert_scales->defined()
-          ? c10::optional<at::Tensor>(expert_scales.value())
-          : c10::nullopt;
+      expert_scales.has_value() && expert_scales->defined() ? expert_scales
+                                                            : std::nullopt;
 
   std::string group_ep_copy = group_ep;
   char* group_ep_ptr = group_ep_copy.data();

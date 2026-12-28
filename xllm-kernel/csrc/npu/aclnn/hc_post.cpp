@@ -21,7 +21,7 @@ limitations under the License.
 namespace xllm::kernel::npu {
 namespace {
 
-at::Tensor construct_hc_post_output_tensor(const at::Tensor& residual) {
+torch::Tensor construct_hc_post_output_tensor(const torch::Tensor& residual) {
   constexpr int64_t kDim0 = 0;
   constexpr int64_t kDim1 = 1;
   constexpr int64_t kDim2 = 2;
@@ -33,10 +33,10 @@ at::Tensor construct_hc_post_output_tensor(const at::Tensor& residual) {
   return at::empty(output_size, residual.options().dtype(residual.dtype()));
 }
 
-void check_hc_post_shape_and_dtype(const at::Tensor& x,
-                                   const at::Tensor& residual,
-                                   const at::Tensor& post,
-                                   const at::Tensor& comb) {
+void check_hc_post_shape_and_dtype(const torch::Tensor& x,
+                                   const torch::Tensor& residual,
+                                   const torch::Tensor& post,
+                                   const torch::Tensor& comb) {
   TORCH_CHECK(x.dim() == 3,
               "Input tensor x's dim num should be 3, actual ",
               x.dim(),
@@ -148,12 +148,12 @@ void check_hc_post_shape_and_dtype(const at::Tensor& x,
 
 }  // namespace
 
-at::Tensor hc_post(const at::Tensor& x,
-                   const at::Tensor& residual,
-                   const at::Tensor& post,
-                   const at::Tensor& comb) {
+torch::Tensor hc_post(const torch::Tensor& x,
+                      const torch::Tensor& residual,
+                      const torch::Tensor& post,
+                      const torch::Tensor& comb) {
   check_hc_post_shape_and_dtype(x, residual, post, comb);
-  at::Tensor out = construct_hc_post_output_tensor(residual);
+  torch::Tensor out = construct_hc_post_output_tensor(residual);
   EXEC_NPU_CMD(aclnnXllmKernelHcPost, x, residual, post, comb, out);
   return out;
 }

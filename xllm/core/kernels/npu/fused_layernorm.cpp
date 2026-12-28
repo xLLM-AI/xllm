@@ -17,6 +17,7 @@ limitations under the License.
 #include <torch_npu/csrc/aten/CustomFunctions.h>
 
 #include <array>
+#include <optional>
 
 #include "core/kernels/npu/npu_ops_api.h"
 #include "csrc/npu/aclnn/pytorch_npu_helper.hpp"
@@ -30,7 +31,7 @@ torch::Tensor rms_norm(const torch::Tensor& input,
   if (mode != "rmsnorm") {
     LOG(FATAL) << "Only rmsnorm mode is supported in NPU rms_norm";
   }
-  std::tuple<at::Tensor, at::Tensor> result =
+  std::tuple<torch::Tensor, torch::Tensor> result =
       at_npu::native::custom_ops::npu_rms_norm(input, weight, eps);
   auto normalized_input = std::get<0>(result);
   return normalized_input;

@@ -16,6 +16,8 @@ limitations under the License.
 #include <glog/logging.h>
 #include <torch/library.h>
 
+#include <optional>
+
 #include "csrc/npu/aclnn/pytorch_npu_helper.hpp"
 #include "xllm_ops_api.h"
 
@@ -23,10 +25,14 @@ namespace xllm::kernel::npu {
 
 namespace {
 
-std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor>
-construct_compressor_output_tensor(const at::Tensor& x,
-                                   const at::Tensor& norm_weight,
-                                   const at::Tensor& rope_sin,
+std::tuple<torch::Tensor,
+           torch::Tensor,
+           torch::Tensor,
+           torch::Tensor,
+           torch::Tensor>
+construct_compressor_output_tensor(const torch::Tensor& x,
+                                   const torch::Tensor& norm_weight,
+                                   const torch::Tensor& rope_sin,
                                    int64_t cmp_ratio,
                                    int64_t coff,
                                    bool enable_grad) {
@@ -40,11 +46,11 @@ construct_compressor_output_tensor(const at::Tensor& x,
   at::SmallVector<int64_t, 8> softmax_res_size;
   at::SmallVector<int64_t, 8> norm_x_size;
   at::SmallVector<int64_t, 8> norm_rstd_size;
-  at::Tensor cmp_kv;
-  at::Tensor wkv_proj;
-  at::Tensor softmax_res;
-  at::Tensor norm_x;
-  at::Tensor norm_rstd;
+  torch::Tensor cmp_kv;
+  torch::Tensor wkv_proj;
+  torch::Tensor softmax_res;
+  torch::Tensor norm_x;
+  torch::Tensor norm_rstd;
   int64_t cmp_s = 0;
   if (x_dim == DIM_3) {
     cmp_s = (x.size(1) + cmp_ratio - 1) / cmp_ratio;
@@ -80,27 +86,35 @@ construct_compressor_output_tensor(const at::Tensor& x,
     norm_rstd = at::empty({0}, x.options().dtype(x.dtype()));
   }
 
-  return std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor>(
+  return std::tuple<torch::Tensor,
+                    torch::Tensor,
+                    torch::Tensor,
+                    torch::Tensor,
+                    torch::Tensor>(
       cmp_kv, wkv_proj, softmax_res, norm_x, norm_rstd);
 }
 
 }  // namespace
 
-std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor>
-compressor(const at::Tensor& x,
-           const at::Tensor& wkv,
-           const at::Tensor& wgate,
-           at::Tensor& kv_state,
-           at::Tensor& score_state,
-           const at::Tensor& ape,
-           const at::Tensor& norm_weight,
-           const at::Tensor& rope_sin,
-           const at::Tensor& rope_cos,
-           const c10::optional<at::Tensor>& kv_block_table,
-           const c10::optional<at::Tensor>& score_block_table,
-           const c10::optional<at::Tensor>& cu_seqlens,
-           const c10::optional<at::Tensor>& seqused,
-           const c10::optional<at::Tensor>& start_pos,
+std::tuple<torch::Tensor,
+           torch::Tensor,
+           torch::Tensor,
+           torch::Tensor,
+           torch::Tensor>
+compressor(const torch::Tensor& x,
+           const torch::Tensor& wkv,
+           const torch::Tensor& wgate,
+           torch::Tensor& kv_state,
+           torch::Tensor& score_state,
+           const torch::Tensor& ape,
+           const torch::Tensor& norm_weight,
+           const torch::Tensor& rope_sin,
+           const torch::Tensor& rope_cos,
+           const std::optional<torch::Tensor>& kv_block_table,
+           const std::optional<torch::Tensor>& score_block_table,
+           const std::optional<torch::Tensor>& cu_seqlens,
+           const std::optional<torch::Tensor>& seqused,
+           const std::optional<torch::Tensor>& start_pos,
            int64_t rope_head_dim,
            int64_t cmp_ratio,
            int64_t coff,
@@ -127,14 +141,18 @@ compressor(const at::Tensor& x,
 
   CHECK(cmp_ratio != VALUE_0) << "cmp_ratio should not be 0";
 
-  std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor>
+  std::tuple<torch::Tensor,
+             torch::Tensor,
+             torch::Tensor,
+             torch::Tensor,
+             torch::Tensor>
       output = construct_compressor_output_tensor(
           x, norm_weight, rope_sin, cmp_ratio, coff, enable_grad);
-  at::Tensor cmp_kv = std::get<0>(output);
-  at::Tensor wkv_proj = std::get<1>(output);
-  at::Tensor softmax_res = std::get<2>(output);
-  at::Tensor norm_x = std::get<3>(output);
-  at::Tensor norm_rstd = std::get<4>(output);
+  torch::Tensor cmp_kv = std::get<0>(output);
+  torch::Tensor wkv_proj = std::get<1>(output);
+  torch::Tensor softmax_res = std::get<2>(output);
+  torch::Tensor norm_x = std::get<3>(output);
+  torch::Tensor norm_rstd = std::get<4>(output);
 
   EXEC_NPU_CMD(aclnnXllmKernelCompressor,
                x,
@@ -163,7 +181,11 @@ compressor(const at::Tensor& x,
                norm_x,
                norm_rstd);
 
-  return std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor>(
+  return std::tuple<torch::Tensor,
+                    torch::Tensor,
+                    torch::Tensor,
+                    torch::Tensor,
+                    torch::Tensor>(
       cmp_kv, wkv_proj, softmax_res, norm_x, norm_rstd);
 }
 

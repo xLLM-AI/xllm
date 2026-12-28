@@ -13,6 +13,8 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
+#include <optional>
+
 #include "csrc/npu/aclnn/model_ops.h"
 #include "csrc/npu/aclnn/pytorch_npu_helper.hpp"
 
@@ -24,11 +26,11 @@ const int64_t INT4_IN_INT32_NUM = 8;
 constexpr int64_t INT32_OUTPUT_TYPE = 3;
 constexpr int64_t INT8_OUTPUT_TYPE = 2;
 
-std::tuple<at::Tensor, c10::optional<at::Tensor>> dynamic_quant(
-    const at::Tensor& input,
-    const c10::optional<at::Tensor>& smooth_scales,
-    const c10::optional<at::Tensor>& group_index,
-    c10::optional<at::ScalarType> dst_type) {
+std::tuple<torch::Tensor, std::optional<torch::Tensor>> dynamic_quant(
+    const torch::Tensor& input,
+    const std::optional<torch::Tensor>& smooth_scales,
+    const std::optional<torch::Tensor>& group_index,
+    std::optional<at::ScalarType> dst_type) {
   const auto quant_dtype = dst_type.value_or(at::kChar);
   TORCH_CHECK(
       quant_dtype == at::kChar || quant_dtype == at::ScalarType::QUInt4x2,
@@ -41,11 +43,12 @@ std::tuple<at::Tensor, c10::optional<at::Tensor>> dynamic_quant(
     scale_size.push_back(input.size(index));
   }
 
-  at::Tensor scale = at::empty(scale_size, input.options().dtype(at::kFloat));
-  c10::optional<at::Tensor> offset;
+  torch::Tensor scale =
+      at::empty(scale_size, input.options().dtype(at::kFloat));
+  std::optional<torch::Tensor> offset;
   // default quant type: Int8
   int64_t output_type = INT8_OUTPUT_TYPE;
-  at::Tensor output;
+  torch::Tensor output;
   if (quant_dtype == at::ScalarType::QUInt4x2) {
     const auto last_dim = input.size(scale_dim);
     TORCH_CHECK(last_dim % INT4_IN_INT32_NUM == 0,
@@ -66,7 +69,7 @@ std::tuple<at::Tensor, c10::optional<at::Tensor>> dynamic_quant(
                output,
                scale,
                offset);
-  return std::make_tuple(output, c10::optional<at::Tensor>(scale));
+  return std::make_tuple(output, std::optional<torch::Tensor>(scale));
 }
 
 }  // namespace xllm::kernel::npu

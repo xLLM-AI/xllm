@@ -21,7 +21,7 @@ limitations under the License.
 namespace xllm::kernel::npu {
 namespace {
 
-at::Tensor construct_hc_pre_inv_rms_output_tensor(const at::Tensor& x) {
+torch::Tensor construct_hc_pre_inv_rms_output_tensor(const torch::Tensor& x) {
   if (x.dim() == 4) {
     return at::empty({x.size(0), x.size(1), 1}, x.options().dtype(at::kFloat));
   }
@@ -32,7 +32,8 @@ at::Tensor construct_hc_pre_inv_rms_output_tensor(const at::Tensor& x) {
   return at::empty({x.size(0), 1}, x.options().dtype(at::kFloat));
 }
 
-void check_hc_pre_inv_rms_shape_and_dtype(const at::Tensor& x, double epsilon) {
+void check_hc_pre_inv_rms_shape_and_dtype(const torch::Tensor& x,
+                                          double epsilon) {
   TORCH_CHECK(x.dim() == 3 || x.dim() == 4,
               "Input tensor x's dim num should be 3 or 4, actual ",
               x.dim(),
@@ -54,9 +55,9 @@ void check_hc_pre_inv_rms_shape_and_dtype(const at::Tensor& x, double epsilon) {
 
 }  // namespace
 
-at::Tensor hc_pre_inv_rms(const at::Tensor& x, double epsilon) {
+torch::Tensor hc_pre_inv_rms(const torch::Tensor& x, double epsilon) {
   check_hc_pre_inv_rms_shape_and_dtype(x, epsilon);
-  at::Tensor out = construct_hc_pre_inv_rms_output_tensor(x);
+  torch::Tensor out = construct_hc_pre_inv_rms_output_tensor(x);
   EXEC_NPU_CMD(aclnnXllmKernelHcPreInvRms, x, epsilon, out);
   return out;
 }
