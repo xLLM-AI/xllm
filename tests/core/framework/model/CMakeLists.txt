@@ -10,6 +10,7 @@ cc_test(
   SRCS
     model_path_utils_test.cpp
     model_type_test.cpp
+    serving_flops_test.cpp
     vocab_validation_test.cpp
   DEPS
     glog::glog
