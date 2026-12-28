@@ -262,13 +262,14 @@ def test_mla_uses_each_steps_query_layout_without_prefill_flags(*, prepared: boo
     backend = NpuPagedAttentionBackend(layer, torch.device("cpu"), torch.float32, is_mla=True)
     cache = torch.zeros(4, 128, 1, 8)
     backend.bind_kv_caches([LayerCache(cache, cache)])
-    for query_width in (3, 1, 8):
+    # Revisit the first layout with new device lengths after a forward boundary.
+    for query_width, lengths in ((3, [32, 64]), (1, [32, 64]), (8, [32, 64]), (3, [48, 80])):
         metadata = StaticGraphAttentionMetadata(
             slot_mapping=torch.full((2 * query_width,), -1, dtype=torch.int32),
             q_cu_seq_lens=torch.tensor([0, query_width, 2 * query_width], dtype=torch.int32),
             q_cu_seq_lens_host_values=[0, query_width, 2 * query_width],
-            kv_seq_lens=torch.tensor([32, 64], dtype=torch.int32),
-            kv_seq_lens_host_values=[32, 64],
+            kv_seq_lens=torch.tensor(lengths, dtype=torch.int32),
+            kv_seq_lens_host_values=lengths,
             block_table=torch.tensor([[1], [2]], dtype=torch.int32),
         )
         if prepared:
@@ -278,6 +279,8 @@ def test_mla_uses_each_steps_query_layout_without_prefill_flags(*, prepared: boo
         with patch.object(backend, "_fia_with_rope") as fia:
             fia.run.return_value = (query, None)
             backend._mla_dense_fia_v2(query, query, cache, cache, layer)
-        mask = fia.run.call_args.kwargs["atten_mask"]
-        expected = torch.arange(128) >= torch.tensor([[32], [64]])
+            mask = fia.run.call_args.kwargs["atten_mask"]
+            backend._mla_dense_fia_v2(query, query, cache, cache, layer)
+            assert fia.run.call_args.kwargs["atten_mask"] is mask
+        expected = torch.arange(128) >= torch.tensor(lengths)[:, None]
         torch.testing.assert_close(mask, expected[:, None, None, :].expand(2, 1, query_width, 128))

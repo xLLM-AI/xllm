@@ -56,8 +56,8 @@ NPU 算子按算子族组织。公共模块声明契约，启动时按设备和�
 下的公开模块导入算子。`setup.py` 把 `xllm_kernel` 和 xLLM 一起打包。
 
 执行器持有前向上下文、图工作区、通信组和注意力缓存。算子只接收执行所需的参数。
-例如 `attention/fia_visibility.py` 在当前前向中复用掩码缓冲区，
-`xllm_kernel.ops.attention.fia.mask` 根据序列长度和位置构造掩码。
+以 FIA 为例，执行器在每次前向开始时清空掩码缓存，并为串行图回放提供工作区。
+`xllm_kernel.ops.attention.fia.mask` 负责构造掩码并判断各层能否复用。
 
 ### DSL 与 AOT 的依赖关系
 

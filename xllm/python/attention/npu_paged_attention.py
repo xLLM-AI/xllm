@@ -36,6 +36,7 @@ from xllm_kernel.ops.attention.fia import (
     get_fused_attention,
     has_decode_task_rebind,
 )
+from xllm_kernel.ops.attention.fia.mask import paged_attention_mask
 from xllm_kernel.ops.kv_cache import has_shared_full_indices_out, reshape_paged_cache, shared_full_indices_out
 
 from xllm.python import distributed
@@ -51,7 +52,6 @@ from xllm.python.attention.backend import (
     has_rope_dim,
     resolve_linear_state_io_indices,
 )
-from xllm.python.attention.fia_visibility import FiaVisibility
 from xllm.python.attention.mla_index_context import KPoolIndexContext, KPoolMlaIndexContext, is_compact_kpool_tail
 from xllm.python.model_executor.cp_utils import cp_gather_kv
 from xllm.python.model_executor.forward_context import (
@@ -238,7 +238,7 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
         self._metadata: AttentionMetadata | _PreparedMlaAttention | None = None
         self._paged_graph_state: PagedAttentionGraphState | None = None
         self._block_table_i32: torch.Tensor | None = None
-        self._fia_visibility = FiaVisibility()
+        self._attention_masks: dict[tuple[object, ...], torch.Tensor] = {}
         self._windowed_block_tables: dict[int | None, tuple[torch.Tensor, torch.Tensor]] = {}
         self._device_attention: _PreparedPagedAttention | None = None
         self._q_cu_seq_lens: list[int] = []
@@ -426,7 +426,7 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
         prepared = getattr(metadata, "prepared_attention_state", None)
         # Device KV lengths can change between forwards while the prepared
         # Slot binding stays the same. Masks are shared only within a forward.
-        self._fia_visibility.reset()
+        self._attention_masks.clear()
         self._windowed_block_tables.clear()
         self._device_attention = None
         self._paged_graph_state = None
@@ -1060,7 +1060,9 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
         else:
             capacity = block_table.shape[1] * nope_cache.shape[1]
             common_kwargs.update(
-                **self._fia_visibility.options(q_latent, cast("torch.Tensor", self._mla_kv_seq_lens), capacity),
+                atten_mask=paged_attention_mask(
+                    q_latent, cast("torch.Tensor", self._mla_kv_seq_lens), capacity, cache=self._attention_masks
+                ),
                 kv_seq_lens=[capacity] * block_table.shape[0],
             )
         if context is None or context.execution_state is None:
@@ -1159,15 +1161,17 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
         captured_query = borrow_acl_graph_tensor(query) if borrow_buffers else query
         captured_output = borrow_acl_graph_tensor(output) if borrow_buffers else output
 
+        mask = paged_attention_mask(
+            query,
+            prepared.device_kv_lengths,
+            state.block_table.shape[1] * self.page_size,
+            cache=self._attention_masks,
+            causal=self.causal and getattr(self._metadata, "is_causal", True),
+            workspace=get_execution_workspace,
+        )
         fia_out = self._fused_attention.out
         options = {
-            **self._fia_visibility.options(
-                query,
-                prepared.device_kv_lengths,
-                state.block_table.shape[1] * self.page_size,
-                causal=self.causal and getattr(self._metadata, "is_causal", True),
-                borrow=borrow_buffers,
-            ),
+            "atten_mask": borrow_acl_graph_tensor(mask) if borrow_buffers else mask,
             "block_table": state.block_table,
             "kv_seq_lens": state.kv,
             "scale": self.scale,
@@ -1271,11 +1275,12 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
             query_width = self._q_cu_seq_lens[1]
             query = q_3d.view(num_requests, query_width, self.num_heads, self.head_dim).transpose(1, 2).contiguous()
             causal = self.causal and getattr(self._metadata, "is_causal", True)
+            workspace = get_execution_workspace if shares_execution_workspace() else None
             positions: torch.Tensor | int
             if self.sliding_window > 0:
                 block_table, positions = self._windowed_block_table(prepared)
                 lengths = [positions.shape[-1]] * num_requests
-            elif shares_execution_workspace() and not getattr(self._metadata, "fixed_graph_kv_bound", False):
+            elif workspace is not None and not getattr(self._metadata, "fixed_graph_kv_bound", False):
                 output = self._bounded_paged_graph_attention(query, k_cache, v_cache, prepared)
                 return output.transpose(1, 2).reshape(num_tokens, self.num_heads * self.head_dim)
             else:
@@ -1291,12 +1296,14 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
                 query,
                 k_cache,
                 v_cache,
-                **self._fia_visibility.options(
+                atten_mask=paged_attention_mask(
                     query,
                     prepared.device_kv_lengths,
                     positions,
+                    cache=self._attention_masks,
                     causal=causal,
                     sliding_window=self.sliding_window,
+                    workspace=workspace,
                 ),
                 block_table=block_table,
                 kv_seq_lens=lengths,

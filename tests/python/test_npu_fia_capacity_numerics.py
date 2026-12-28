@@ -117,7 +117,6 @@ def _assert_fia_capacity_graphs(
         return borrow_acl_graph_tensor(tensor)
 
     monkeypatch.setattr("xllm.python.attention.npu_paged_attention.borrow_acl_graph_tensor", observe_borrow)
-    monkeypatch.setattr("xllm.python.attention.fia_visibility.borrow_acl_graph_tensor", observe_borrow)
 
     class AttentionProbe(torch.nn.Module):
         def forward(self, tokens: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
@@ -161,13 +160,12 @@ def _assert_fia_capacity_graphs(
     addresses = {capacity: entry.static_metadata.block_table.data_ptr() for capacity, entry in by_capacity.items()}
     assert len(set(addresses.values())) == 1
     # Replay below must remain correct after the captured owning tensors die.
-    # Draft prefill creates a mask in each graph; only the last forward's
-    # backend cache may still own one. Decode masks have a separate serial pool.
+    # The serial pool retains flat storage, but only the last forward's
+    # cache may retain the shaped mask passed to FIA.
     assert len(activations) == 2 * len(entries)
     assert all(ref() is None for ref in activations)
-    if prefill:
-        assert len(masks) == len(entries)
-        assert all(ref() is None for ref in masks[:-1])
+    assert len(masks) == len(entries)
+    assert all(ref() is None for ref in masks[:-1])
     expected_state = {graph_rows}
     for capacity, entry in by_capacity.items():
         assert set(entry.execution_state.paged_attention) == expected_state

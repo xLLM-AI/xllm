@@ -16,6 +16,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from math import prod
+
 import torch
 import torch.nn.functional as F
 
@@ -26,7 +29,55 @@ _MAX_PAD_HEAD_DIM = 128
 _FIA_BLOCK_SIZE = 128
 
 
-def build_visibility_mask(
+def paged_attention_mask(
+    query: torch.Tensor,
+    kv_lengths: torch.Tensor,
+    key_positions_or_capacity: torch.Tensor | int,
+    *,
+    cache: dict[tuple[object, ...], torch.Tensor],
+    causal: bool = False,
+    sliding_window: int = 0,
+    workspace: Callable[[tuple[object, ...], Callable[[], torch.Tensor]], torch.Tensor] | None = None,
+) -> torch.Tensor:
+    """Reuse masks across layers of one forward, before FIA task capture.
+
+    Layers of a forward share the same lengths and logical key positions,
+    even when each layer uses a different physical block table. The caller
+    clears the cache when preparing the next forward.
+    """
+    query_width = query.shape[2] if query.ndim == 4 else query.shape[0] // kv_lengths.numel()
+    explicit_positions = isinstance(key_positions_or_capacity, torch.Tensor)
+    capacity = key_positions_or_capacity.shape[-1] if explicit_positions else key_positions_or_capacity
+    key = (query_width, capacity, causal, sliding_window, explicit_positions)
+
+    # Causal decode can reuse a mask only when graph replay is serialized.
+    decode = causal and not sliding_window
+    reuse = not decode or workspace is not None
+    mask = cache.get(key) if reuse else None
+    if mask is not None:
+        return mask
+
+    out = None
+    if decode and workspace is not None:
+        shape = (kv_lengths.numel(), 1, query_width, capacity)
+        out = workspace(
+            ("DEVICE_LENGTH_DECODE_MASK", *shape),
+            lambda: torch.empty(prod(shape), dtype=torch.bool, device=kv_lengths.device),
+        ).view(shape)
+    mask = _build_visibility_mask(
+        kv_lengths,
+        key_positions_or_capacity,
+        query_width,
+        causal=causal,
+        sliding_window=sliding_window,
+        out=out,
+    )
+    if reuse:
+        cache[key] = mask
+    return mask
+
+
+def _build_visibility_mask(
     kv_lengths: torch.Tensor,
     key_positions_or_capacity: torch.Tensor | int,
     query_width: int,
