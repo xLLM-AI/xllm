@@ -23,7 +23,6 @@ limitations under the License.
 #include <tuple>
 #include <vector>
 
-#include "common/global_flags.h"
 #include "core/util/linalg.h"
 #include "kernels/ops_api.h"
 

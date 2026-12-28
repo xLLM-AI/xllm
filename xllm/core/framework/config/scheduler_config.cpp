@@ -15,11 +15,12 @@ limitations under the License.
 
 #include "core/framework/config/scheduler_config.h"
 
+#include <gflags/gflags.h>
+
 #include <tuple>
 #include <type_traits>
 #include <utility>
 
-#include "core/common/global_flags.h"
 #include "core/framework/config/config_utils.h"
 
 DEFINE_int32(max_tokens_per_batch, 10240, "Max number of tokens per batch.");

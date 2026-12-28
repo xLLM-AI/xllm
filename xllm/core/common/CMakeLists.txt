@@ -23,8 +23,8 @@ cc_library(
   HDRS
     constants.h
     etcd_client.h
-    global_flags.h
     instance_name.h
+    logging.h
     macros.h
     message.h
     metrics.h

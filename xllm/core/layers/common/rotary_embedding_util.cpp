@@ -22,7 +22,6 @@ limitations under the License.
 #include <cmath>
 #include <memory>
 
-#include "core/common/global_flags.h"
 #include "core/platform/device.h"
 #include "core/platform/platform.h"
 #include "core/util/slice.h"

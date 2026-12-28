@@ -15,11 +15,11 @@ limitations under the License.
 
 #include "core/framework/config/kv_cache_store_config.h"
 
+#include <gflags/gflags.h>
 #include <glog/logging.h>
 
 #include <limits>
 
-#include "core/common/global_flags.h"
 #include "core/framework/config/config_utils.h"
 
 DEFINE_uint32(

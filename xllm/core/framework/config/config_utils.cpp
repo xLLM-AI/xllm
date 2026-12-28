@@ -27,7 +27,6 @@ limitations under the License.
 #include <string>
 #include <system_error>
 
-#include "core/common/global_flags.h"
 #include "core/framework/config/disagg_pd_config.h"
 #include "core/framework/config/distributed_config.h"
 #include "core/framework/config/eplb_config.h"

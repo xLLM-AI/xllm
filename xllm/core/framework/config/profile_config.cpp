@@ -15,9 +15,10 @@ limitations under the License.
 
 #include "core/framework/config/profile_config.h"
 
+#include <gflags/gflags.h>
+
 #include <limits>
 
-#include "core/common/global_flags.h"
 #include "core/framework/config/config_utils.h"
 
 DEFINE_bool(enable_profile_step_time,

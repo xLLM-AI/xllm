@@ -28,7 +28,6 @@ limitations under the License.
 #include <string>
 #include <string_view>
 
-#include "common/global_flags.h"
 #include "common/metrics.h"
 #include "compiler/triton/include/jit_kernel.h"
 #include "core/common/constants.h"

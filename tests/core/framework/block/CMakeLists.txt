@@ -26,10 +26,11 @@ target_link_options(mtp_prefix_cache_test
                     PRIVATE
                     $<$<BOOL:${USE_MLU}>:-Wl,--no-as-needed>)
 if(USE_NPU)
-  # Let CMake resolve static library cycles without a partial RESCAN group.
+  # Link the server first so protobuf cannot pull in server_startup.cpp
+  # to resolve a weak std::string symbol.
   target_link_libraries(mtp_prefix_cache_test PRIVATE
-    Folly::folly OpenSSL::SSL OpenSSL::Crypto protobuf::libprotobuf c_sec
-    :xllm_server)
+    :xllm_server
+    Folly::folly OpenSSL::SSL OpenSSL::Crypto protobuf::libprotobuf c_sec)
 endif()
 
 if(USE_NPU)

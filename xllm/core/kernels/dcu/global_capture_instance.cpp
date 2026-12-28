@@ -18,7 +18,7 @@ limitations under the License.
 #include <glog/logging.h>
 #include <hip/hip_runtime.h>
 
-#include "core/common/global_flags.h"
+#include "core/common/logging.h"
 #include "kernels/dcu/attention_runner.h"
 #include "kernels/dcu/piecewise_graphs.h"
 

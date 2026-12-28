@@ -17,7 +17,7 @@ limitations under the License.
 
 #include <glog/logging.h>
 
-#include "core/common/global_flags.h"
+#include "core/common/logging.h"
 #include "core/kernels/flashinfer_attention_metadata.h"
 #include "core/util/utils.h"
 #include "flashinfer_workspace.h"

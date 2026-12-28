@@ -15,9 +15,9 @@ limitations under the License.
 
 #include "core/framework/config/model_config.h"
 
+#include <gflags/gflags.h>
 #include <glog/logging.h>
 
-#include "core/common/global_flags.h"
 #include "core/framework/config/config_utils.h"
 
 DEFINE_string(model_id, "", "hf model name.");

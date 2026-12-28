@@ -25,7 +25,6 @@ limitations under the License.
 #include <vector>
 
 #include "core/common/constants.h"
-#include "core/common/global_flags.h"
 #include "core/framework/config/execution_config.h"
 #include "core/framework/model/seq_lens.h"
 #include "framework/model/model_args.h"

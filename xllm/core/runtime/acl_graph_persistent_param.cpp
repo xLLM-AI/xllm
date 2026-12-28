@@ -29,7 +29,7 @@ limitations under the License.
 #include <vector>
 
 #include "core/common/constants.h"
-#include "core/common/global_flags.h"
+#include "core/common/logging.h"
 #include "core/framework/config/kernel_config.h"
 #include "core/framework/config/speculative_config.h"
 #include "core/runtime/decode_graph_bucket.h"

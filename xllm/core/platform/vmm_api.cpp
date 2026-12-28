@@ -19,7 +19,6 @@ limitations under the License.
 
 #include <cstdint>
 
-#include "common/global_flags.h"
 #include "core/framework/config/kv_cache_config.h"
 
 namespace xllm {

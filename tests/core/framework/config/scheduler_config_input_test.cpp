@@ -28,7 +28,6 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
-#include "core/common/global_flags.h"
 #include "core/framework/config/config_input.h"
 #include "core/framework/config/scheduler_config.h"
 #include "core/util/json_reader.h"
@@ -232,13 +231,14 @@ TEST_F(SchedulerConfigInputTest, JsonWritebackDoesNotChangeCapturedInput) {
                               parse_json(R"({"max_tokens_per_batch":8192})"));
   SchedulerConfig effective;
   effective.initialize(input);
-  ASSERT_EQ(FLAGS_max_tokens_per_batch, 8192);
 
   google::CommandLineFlagInfo flag_info;
   ASSERT_TRUE(
       google::GetCommandLineFlagInfo("max_tokens_per_batch", &flag_info));
+  ASSERT_EQ(flag_info.current_value, "8192");
   EXPECT_FALSE(flag_info.is_default);
-  FLAGS_max_tokens_per_batch = 17;
+  ASSERT_FALSE(
+      google::SetCommandLineOption("max_tokens_per_batch", "17").empty());
 
   EXPECT_FALSE(flags.is_specified("max_tokens_per_batch"));
   EXPECT_FALSE(original.max_tokens_per_batch.value.has_value());
@@ -264,8 +264,11 @@ TEST_F(SchedulerConfigInputTest, TypedCaptureOutlivesGflagsChanges) {
   EXPECT_EQ(original.max_tokens_per_batch(), 2048);
   EXPECT_EQ(original.priority_strategy(), "priority");
   EXPECT_EQ(captured.priority_strategy.source, ConfigInputSource::GFLAGS);
-  EXPECT_EQ(FLAGS_max_tokens_per_batch, 4096);
-  EXPECT_EQ(FLAGS_priority_strategy, "deadline");
+
+  SchedulerConfig flag_config;
+  flag_config.from_flags();
+  EXPECT_EQ(flag_config.max_tokens_per_batch(), 4096);
+  EXPECT_EQ(flag_config.priority_strategy(), "deadline");
 }
 
 TEST_F(SchedulerConfigInputTest, JsonPreservesFalseZeroAndEmptyString) {
@@ -361,10 +364,13 @@ TEST_F(SchedulerConfigInputTest, ResolverDoesNotReadOrWriteGflags) {
   EXPECT_EQ(effective.max_seqs_per_batch(), 200);
   EXPECT_EQ(effective.priority_strategy(), "fcfs");
   EXPECT_FALSE(effective.enable_chunked_prefill());
-  EXPECT_EQ(FLAGS_max_tokens_per_batch, 8192);
-  EXPECT_EQ(FLAGS_max_seqs_per_batch, 32);
-  EXPECT_EQ(FLAGS_priority_strategy, "deadline");
-  EXPECT_TRUE(FLAGS_enable_chunked_prefill);
+
+  SchedulerConfig flag_config;
+  flag_config.from_flags();
+  EXPECT_EQ(flag_config.max_tokens_per_batch(), 8192);
+  EXPECT_EQ(flag_config.max_seqs_per_batch(), 32);
+  EXPECT_EQ(flag_config.priority_strategy(), "deadline");
+  EXPECT_TRUE(flag_config.enable_chunked_prefill());
   EXPECT_EQ(input.max_tokens_per_batch.source, ConfigInputSource::API);
   EXPECT_FALSE(input.max_seqs_per_batch.value.has_value());
 }
@@ -402,9 +408,12 @@ TEST_F(SchedulerConfigInputTest,
   EXPECT_EQ(effective.max_tokens_per_batch(), 2048);
   EXPECT_FALSE(effective.enable_chunked_prefill());
   EXPECT_EQ(effective.priority_strategy(), "priority");
-  EXPECT_EQ(FLAGS_max_tokens_per_batch, 2048);
-  EXPECT_FALSE(FLAGS_enable_chunked_prefill);
-  EXPECT_EQ(FLAGS_priority_strategy, "priority");
+
+  SchedulerConfig flag_config;
+  flag_config.from_flags();
+  EXPECT_EQ(flag_config.max_tokens_per_batch(), 2048);
+  EXPECT_FALSE(flag_config.enable_chunked_prefill());
+  EXPECT_EQ(flag_config.priority_strategy(), "priority");
   EXPECT_EQ(input.max_tokens_per_batch.source, ConfigInputSource::API);
   nlohmann::ordered_json dump = nlohmann::ordered_json::object();
   effective.append_config_json(dump);

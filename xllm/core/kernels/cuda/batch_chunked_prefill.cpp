@@ -17,7 +17,7 @@ limitations under the License.
 
 #include <unordered_map>
 
-#include "core/common/global_flags.h"
+#include "core/common/logging.h"
 #include "cuda_ops_api.h"
 #include "utils.h"
 

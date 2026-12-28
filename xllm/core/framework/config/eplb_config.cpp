@@ -15,11 +15,12 @@ limitations under the License.
 
 #include "core/framework/config/eplb_config.h"
 
+#include <gflags/gflags.h>
+
 #include <tuple>
 #include <type_traits>
 #include <utility>
 
-#include "core/common/global_flags.h"
 #include "core/framework/config/config_utils.h"
 
 DEFINE_bool(enable_eplb, false, "Whether to use expert parallel load balance.");

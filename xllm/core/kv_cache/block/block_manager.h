@@ -16,7 +16,6 @@ limitations under the License.
 
 #pragma once
 
-#include <gflags/gflags.h>
 #include <glog/logging.h>
 
 #include <atomic>
@@ -28,7 +27,6 @@ limitations under the License.
 #include <string>
 #include <vector>
 
-#include "common/global_flags.h"
 #include "common/macros.h"
 #include "common/metrics.h"
 #include "common/types.h"

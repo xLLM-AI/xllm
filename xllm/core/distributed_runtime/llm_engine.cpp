@@ -18,7 +18,6 @@ limitations under the License.
 
 #include <absl/strings/str_format.h>
 #include <absl/time/clock.h>
-#include <gflags/gflags.h>
 #include <glog/logging.h>
 
 #include <algorithm>
@@ -30,7 +29,6 @@ limitations under the License.
 #include <utility>
 
 #include "common/metrics.h"
-#include "core/common/global_flags.h"
 #include "core/common/prefill_policy.h"
 #include "core/common/types.h"
 #include "core/distributed_runtime/distributed_vmm_coordinator.h"

@@ -31,7 +31,6 @@ namespace py = pybind11;
 #include <random>
 #include <string>
 
-#include "core/common/global_flags.h"
 #include "core/common/instance_name.h"
 #include "core/common/native_library.h"
 #include "core/common/prefill_policy.h"

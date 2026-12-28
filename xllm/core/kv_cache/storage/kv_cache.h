@@ -19,7 +19,6 @@ limitations under the License.
 #include <optional>
 #include <vector>
 
-#include "common/global_flags.h"
 #include "core/kv_cache/layout/kv_cache_shape.h"
 #include "core/kv_cache/storage/kv_cache_create_options.h"
 #include "core/kv_cache/storage/kv_cache_impl.h"

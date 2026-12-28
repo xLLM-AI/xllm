@@ -22,7 +22,6 @@ limitations under the License.
 #include <fstream>
 #include <iterator>
 
-#include "common/global_flags.h"
 #include "core/framework/config/model_config.h"
 #include "core/framework/multimodal/content_hash.h"
 #include "core/framework/multimodal/download_headers.h"

@@ -30,7 +30,7 @@ limitations under the License.
 #include <vector>
 
 #include "core/common/constants.h"
-#include "core/common/global_flags.h"
+#include "core/common/logging.h"
 #include "core/common/metrics.h"
 #include "core/framework/model/seq_lens.h"
 #include "core/kernels/musa/musa_ops_api.h"

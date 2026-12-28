@@ -23,7 +23,6 @@ limitations under the License.
 #include <sstream>
 #include <unordered_set>
 
-#include "common/global_flags.h"
 #include "core/framework/config/disagg_pd_config.h"
 #include "core/framework/config/kv_cache_config.h"
 #include "core/kv_cache/storage/cache_layout_builder.h"

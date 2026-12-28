@@ -21,7 +21,6 @@ limitations under the License.
 #include <cstdint>
 #include <type_traits>
 
-#include "common/global_flags.h"
 #include "core/util/env_var.h"
 #include "device.h"
 

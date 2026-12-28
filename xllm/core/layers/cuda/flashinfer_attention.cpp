@@ -15,6 +15,9 @@ limitations under the License.
 
 #include "flashinfer_attention.h"
 
+#include <glog/logging.h>
+
+#include "core/common/logging.h"
 #include "core/kernels/cuda/utils.h"
 #include "core/kv_cache/storage/kv_cache.h"
 #include "flashinfer_planinfo.h"
