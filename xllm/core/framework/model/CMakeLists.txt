@@ -12,9 +12,6 @@ cc_library(
     model.h
     moe_execution_input.h
     causal_vlm.h
-    dit_model.h
-    dit_model_output.h
-    dit_model_params.h
     aux_hidden_capture.h
     model_args.h
     model_params.h

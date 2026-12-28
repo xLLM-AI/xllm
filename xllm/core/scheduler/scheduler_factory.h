@@ -24,7 +24,6 @@ limitations under the License.
 
 #include "core/disaggregation/pd_scheduler.h"
 #include "scheduler/continuous_scheduler.h"
-#include "scheduler/dit_scheduler.h"
 
 namespace xllm {
 
@@ -63,9 +62,5 @@ std::unique_ptr<Scheduler> create_continuous_scheduler(
       std::move(model_residency_coordinator),
       std::move(distributed_worker_manager));
 }
-
-std::unique_ptr<DiTScheduler> create_dit_scheduler(
-    DiTEngine* engine,
-    DiTScheduler::Options options);
 
 }  // namespace xllm

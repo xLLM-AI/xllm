@@ -63,7 +63,6 @@ RawForwardOutput original_output() {
   output.outputs.resize(1);
   output.outputs[0].tokens.resize(1);
   output.outputs[0].tokens[0].id = 19;
-  output.dit_forward_output.audio_tensors = {torch::tensor({19.0f})};
   return output;
 }
 
@@ -72,9 +71,6 @@ void expect_original_output(const RawForwardOutput& output) {
   ASSERT_EQ(output.outputs.size(), 1);
   ASSERT_EQ(output.outputs[0].tokens.size(), 1);
   EXPECT_EQ(output.outputs[0].tokens[0].id, 19);
-  ASSERT_EQ(output.dit_forward_output.audio_tensors.size(), 1);
-  EXPECT_TRUE(torch::equal(output.dit_forward_output.audio_tensors[0],
-                           torch::tensor({19.0f})));
 }
 
 TYPED_TEST(WorkerModelTokenCodecTest,
@@ -93,9 +89,6 @@ TYPED_TEST(WorkerModelTokenCodecTest,
   source.json_object_errors = {{"sequence-0", "invalid JSON"}};
   source.prepared_token = 42;
   source.expert_load_data = torch::tensor({9}, torch::kInt64);
-  // Token domains do not serialize diffusion output.
-  source.dit_forward_output.tensors = {torch::Tensor()};
-  source.dit_forward_output.audio_tensors = {torch::tensor({7.0f})};
   typename TypeParam::Response encoded;
   ASSERT_TRUE(TypeParam::encode(
       source, {{1, 2}, {2, 3}}, &encoded, /*attachment=*/nullptr));
@@ -123,8 +116,6 @@ TYPED_TEST(WorkerModelTokenCodecTest,
   ASSERT_EQ(decoded.json_object_errors.size(), 1);
   EXPECT_EQ(decoded.json_object_errors[0].sample_sequence_id, "sequence-0");
   EXPECT_EQ(decoded.json_object_errors[0].message, "invalid JSON");
-  EXPECT_TRUE(decoded.dit_forward_output.tensors.empty());
-  EXPECT_TRUE(decoded.dit_forward_output.audio_tensors.empty());
 }
 
 TYPED_TEST(WorkerModelTokenCodecTest,
@@ -323,7 +314,6 @@ TYPED_TEST(WorkerModelTokenCodecTest,
             (std::vector<float>{1.0f, 2.0f}));
 
   EXPECT_TRUE(decoded.json_object_errors.empty());
-  EXPECT_TRUE(decoded.dit_forward_output.audio_tensors.empty());
 
   ASSERT_TRUE(
       TypeParam::encode(ForwardOutput{}, {}, &encoded, /*attachment=*/nullptr));
@@ -331,96 +321,6 @@ TYPED_TEST(WorkerModelTokenCodecTest,
   EXPECT_TRUE(decoded.outputs.empty());
   EXPECT_TRUE(decoded.expert_load_data.empty());
   EXPECT_EQ(decoded.prepared_token, -1);
-}
-
-TEST(WorkerModelDitCodecTest, TensorAndAudioResultsReplacePreviousPayloads) {
-  ForwardOutput source;
-  source.dit_forward_output.tensors = {torch::tensor({5.0f, 6.0f})};
-  source.dit_forward_output.audio_tensors = {
-      torch::tensor({{0.25f, 0.5f}, {0.75f, 1.0f}})};
-  // Diffusion domains do not serialize token output.
-  source.sample_output.next_tokens = torch::tensor({7.0f});
-  source.json_object_errors = {{"unused", "unused"}};
-  proto::DITForwardResponse encoded;
-  ASSERT_TRUE(encode_dit_output(source, &encoded));
-  RawForwardOutput decoded = original_output();
-  ASSERT_TRUE(decode_dit_output(encoded, decoded));
-  ASSERT_EQ(decoded.dit_forward_output.tensors.size(), 1);
-  EXPECT_TRUE(torch::equal(decoded.dit_forward_output.tensors[0],
-                           source.dit_forward_output.tensors[0]));
-  ASSERT_EQ(decoded.dit_forward_output.audio_tensors.size(), 1);
-  EXPECT_TRUE(torch::equal(decoded.dit_forward_output.audio_tensors[0],
-                           source.dit_forward_output.audio_tensors[0]));
-  EXPECT_TRUE(decoded.outputs.empty());
-  EXPECT_TRUE(decoded.json_object_errors.empty());
-
-  source.dit_forward_output.tensors.clear();
-  ASSERT_TRUE(encode_dit_output(source, &encoded));
-  ASSERT_TRUE(decode_dit_output(encoded, decoded));
-  EXPECT_TRUE(decoded.dit_forward_output.tensors.empty());
-  ASSERT_EQ(decoded.dit_forward_output.audio_tensors.size(), 1);
-  EXPECT_TRUE(torch::equal(decoded.dit_forward_output.audio_tensors[0],
-                           source.dit_forward_output.audio_tensors[0]));
-
-  ASSERT_TRUE(encode_dit_output(ForwardOutput{}, &encoded));
-  ASSERT_TRUE(decode_dit_output(encoded, decoded));
-  EXPECT_TRUE(decoded.dit_forward_output.tensors.empty());
-  EXPECT_TRUE(decoded.dit_forward_output.audio_tensors.empty());
-}
-
-TEST(WorkerModelDitCodecTest, InvalidTensorEncodePreservesDestination) {
-  proto::DITForwardResponse destination;
-  destination.mutable_dit_forward_output()
-      ->mutable_audio_tensors()
-      ->add_tensors();
-  const std::string original = destination.SerializeAsString();
-  ForwardOutput source;
-  source.dit_forward_output.tensors = {torch::Tensor()};
-  EXPECT_FALSE(encode_dit_output(source, &destination));
-  EXPECT_EQ(destination.SerializeAsString(), original);
-  source.dit_forward_output.tensors = {
-      torch::tensor({{1.0f, 2.0f}, {3.0f, 4.0f}}).transpose(0, 1)};
-  EXPECT_FALSE(encode_dit_output(source, &destination));
-  EXPECT_EQ(destination.SerializeAsString(), original);
-  EXPECT_FALSE(encode_dit_output(source, nullptr));
-}
-
-TEST(WorkerModelDitCodecTest, InvalidTensorDecodePreservesDestination) {
-  proto::DITForwardResponse source;
-  source.mutable_dit_forward_output()->mutable_tensors()->add_tensors();
-  RawForwardOutput destination = original_output();
-  EXPECT_FALSE(decode_dit_output(source, destination));
-  expect_original_output(destination);
-}
-
-TEST(WorkerModelDitCodecTest, InvalidAudioTensorEncodePreservesDestination) {
-  ForwardOutput source;
-  source.dit_forward_output.tensors = {torch::tensor({5.0f, 6.0f})};
-  source.dit_forward_output.audio_tensors = {torch::tensor({0.25f, 0.5f})};
-  proto::DITForwardResponse destination;
-  ASSERT_TRUE(encode_dit_output(source, &destination));
-  const std::string original = destination.SerializeAsString();
-
-  source.dit_forward_output.audio_tensors = {torch::Tensor()};
-  EXPECT_FALSE(encode_dit_output(source, &destination));
-  EXPECT_EQ(destination.SerializeAsString(), original);
-  source.dit_forward_output.audio_tensors = {
-      torch::tensor({{0.25f, 0.5f}, {0.75f, 1.0f}}).transpose(0, 1)};
-  EXPECT_FALSE(encode_dit_output(source, &destination));
-  EXPECT_EQ(destination.SerializeAsString(), original);
-}
-
-TEST(WorkerModelDitCodecTest, InvalidAudioTensorDecodePreservesDestination) {
-  ForwardOutput source;
-  source.dit_forward_output.tensors = {torch::tensor({5.0f, 6.0f})};
-  source.dit_forward_output.audio_tensors = {torch::tensor({0.25f, 0.5f})};
-  proto::DITForwardResponse encoded;
-  ASSERT_TRUE(encode_dit_output(source, &encoded));
-  encoded.mutable_dit_forward_output()->mutable_audio_tensors()->add_tensors();
-
-  RawForwardOutput destination = original_output();
-  EXPECT_FALSE(decode_dit_output(encoded, destination));
-  expect_original_output(destination);
 }
 
 }  // namespace

@@ -2,8 +2,27 @@ import importlib.util
 import os
 import sys
 import sysconfig
+from importlib.machinery import ModuleSpec
 from types import ModuleType
 from typing import Any
+
+_PACKAGE_DIR = os.path.dirname(os.path.abspath(__file__))
+_SOURCE_ROOT = os.path.dirname(_PACKAGE_DIR)
+_IN_CHECKOUT = os.path.isfile(os.path.join(_SOURCE_ROOT, "setup.py")) and os.path.isfile(
+    os.path.join(_SOURCE_ROOT, "CMakeLists.txt")
+)
+
+if _IN_CHECKOUT:
+    # Keep python -m xllm.launch_server working before the wheel is built.
+    # Adding the whole repository to __path__ would also expose xllm.setup.
+    class _SourceLauncherFinder:
+        @staticmethod
+        def find_spec(fullname: str, path: object, target: ModuleType | None = None) -> ModuleSpec | None:
+            if fullname == "xllm.launch_server":
+                return importlib.util.spec_from_file_location(fullname, os.path.join(_SOURCE_ROOT, "launch_server.py"))
+            return None
+
+    sys.meta_path.append(_SourceLauncherFinder)
 
 
 def _get_python_version_tag() -> str:
@@ -12,21 +31,17 @@ def _get_python_version_tag() -> str:
 
 
 def _find_export_so_path() -> str:
-    pkg_dir = os.path.dirname(os.path.abspath(__file__))
-    source_root = os.path.dirname(pkg_dir)
-    if os.path.isfile(os.path.join(source_root, "setup.py")) and os.path.isfile(
-        os.path.join(source_root, "CMakeLists.txt")
-    ):
+    if _IN_CHECKOUT:
         # A source checkout owns its setuptools build. Never use an old manual
         # copy in the source package or an extension from another installation.
         build_lib = f"lib.{sysconfig.get_platform()}-{sys.implementation.cache_tag}"
         export_path = os.path.join(
-            source_root, "build", build_lib, "xllm", f"xllm_export{sysconfig.get_config_var('EXT_SUFFIX')}"
+            _SOURCE_ROOT, "build", build_lib, "xllm", f"xllm_export{sysconfig.get_config_var('EXT_SUFFIX')}"
         )
         if os.path.isfile(export_path):
             return export_path
         raise ImportError(
-            f"cannot find xllm_export shared library for source checkout {source_root!r}. "
+            f"cannot find xllm_export shared library for source checkout {_SOURCE_ROOT!r}. "
             f"Expected: {export_path!r}. Build the extension with this Python interpreter."
         )
 
@@ -34,19 +49,19 @@ def _find_export_so_path() -> str:
 
     # Preferred, exact tags we build for today.
     candidates = [
-        os.path.join(pkg_dir, f"xllm_export.cpython-{pyver}-x86_64-linux-gnu.so"),
-        os.path.join(pkg_dir, f"xllm_export.cpython-{pyver}-aarch64-linux-gnu.so"),
+        os.path.join(_PACKAGE_DIR, f"xllm_export.cpython-{pyver}-x86_64-linux-gnu.so"),
+        os.path.join(_PACKAGE_DIR, f"xllm_export.cpython-{pyver}-aarch64-linux-gnu.so"),
     ]
     for p in candidates:
         if os.path.exists(p):
             return os.path.abspath(p)
 
     # Fallback: accept any xllm_export*.so that got packaged (tag may differ).
-    for fname in os.listdir(pkg_dir):
+    for fname in os.listdir(_PACKAGE_DIR):
         if fname.startswith("xllm_export") and fname.endswith(".so"):
-            return os.path.abspath(os.path.join(pkg_dir, fname))
+            return os.path.join(_PACKAGE_DIR, fname)
 
-    raise ImportError(f"cannot find xllm_export shared library under {pkg_dir!r}. Expected one of: {candidates!r}")
+    raise ImportError(f"cannot find xllm_export shared library under {_PACKAGE_DIR!r}. Expected one of: {candidates!r}")
 
 
 def _load_xllm_export() -> ModuleType:

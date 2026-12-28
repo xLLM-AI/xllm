@@ -39,6 +39,7 @@ cc_library(
     openai_http.h
     openai_batch.h
     api_service.h
+    request_dispatch.h
     api_service_impl.h
     generation_master.h
     control_service_impl.h
@@ -57,10 +58,6 @@ cc_library(
     anthropic_stream_utils.h
     sample_service_impl.h
     embedding_service_impl.h
-    image_generation_service_impl.h
-    video_generation_service_impl.h
-    video_jobs_service.h
-    video_request_adapter.h
     rerank_service_impl.h
     qwen3_rerank_service_impl.h
     non_stream_call.h
@@ -92,10 +89,6 @@ cc_library(
     anthropic_stream_utils.cpp
     sample_service_impl.cpp
     embedding_service_impl.cpp
-    image_generation_service_impl.cpp
-    video_generation_service_impl.cpp
-    video_jobs_service.cpp
-    video_request_adapter.cpp
     models_service_impl.cpp
     rerank_service_impl.cpp
     multipart_form_data.cpp

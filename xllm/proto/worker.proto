@@ -23,7 +23,6 @@ import "common.proto";
 import "model_memory_dist.proto";
 
 // Re-export extracted types for callers that import worker.proto.
-import public "dit.proto";
 import public "kv_cache.proto";
 import public "model_execution.proto";
 import public "multimodal.proto";
@@ -76,19 +75,8 @@ message CommUniqueIdList {
   repeated CommUniqueId comm_unique_ids = 1;
 }
 
-// master create Collective service
-// to sync all workers.
-message DiTCheckpoint {
-  uint64 control_id = 1;
-  int32 progress = 2;
-}
-
-message DiTDecision {
-  bool cancelled = 1;
-}
-
+// The master uses this service to synchronize all workers.
 service Collective {
-  rpc Checkpoint(DiTCheckpoint) returns (DiTDecision);
   rpc Sync(AddressInfo) returns (CommUniqueIdList);
 }
 
@@ -109,7 +97,6 @@ service DistributeWorker {
   rpc UnlinkP2P(P2PLinkWorkerRequest) returns (Status) {}
   rpc ExecuteLLMModel (LLMForwardRequest) returns (LLMForwardResponse);
   rpc ExecuteVLMModel (VLMForwardRequest) returns (VLMForwardResponse);
-  rpc ExecuteDITModel (DITForwardRequest) returns (DITForwardResponse);
   rpc GetLastLLMStepResult (Empty) returns (LLMForwardResponse);
   rpc GetLastVLMStepResult (Empty) returns (VLMForwardResponse);
   rpc TransferBlocks(BlockTransferInfos) returns (TransferStatus) {}

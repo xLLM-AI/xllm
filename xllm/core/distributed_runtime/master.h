@@ -23,6 +23,7 @@ limitations under the License.
 
 #include "common/options.h"
 #include "common/rate_limiter.h"
+#include "common/types.h"
 
 namespace xllm {
 
@@ -30,7 +31,7 @@ class ModelArgs;
 
 class Master {
  public:
-  explicit Master(const Options& options);
+  Master(const Options& options, EngineType engine_type);
   virtual ~Master();
   // Rank-0 masters override this to start the scheduler loop. Non-zero
   // ranks use the default implementation, which starts a background idle
@@ -40,6 +41,7 @@ class Master {
   // binary when no HTTP server is started on a non-leader rank.
   void wait();
   const Options& options() const { return options_; }
+  EngineType engine_type() const { return engine_type_; }
 
   virtual const ModelArgs* model_args() const = 0;
 
@@ -57,6 +59,7 @@ class Master {
  private:
   static void handle_shutdown_signal(int signum);
   static std::atomic<bool> idle_running_;
+  const EngineType engine_type_;
   std::thread idle_thread_;
 };
 

@@ -48,10 +48,7 @@ class Options;
 class DistributedVmmCoordinator final : public KVCachePageBudget,
                                         public KVCachePageMapper {
  public:
-  static DistributedVmmCoordinator& get_instance() {
-    static DistributedVmmCoordinator instance;
-    return instance;
-  }
+  static DistributedVmmCoordinator& get_instance();
 
   // Validates the worker-process topology before starting memory RPC servers.
   void setup_worker_memory_rpc(const WorkerMemoryOptions& options,

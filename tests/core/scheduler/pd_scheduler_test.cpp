@@ -55,6 +55,7 @@ limitations under the License.
 #include "core/kv_cache/transfer/kv_transfer_completion.h"
 #include "core/kv_cache/transfer/pd_cache_transfer.h"
 #include "core/platform/device.h"
+#include "core/runtime/worker_client.h"
 #include "core/util/scope_guard.h"
 #include "distributed_runtime/distributed_worker_manager.h"
 #include "distributed_runtime/engine.h"

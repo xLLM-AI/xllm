@@ -17,6 +17,8 @@
 
 @PACKAGE_INIT@
 
+set_and_check(XLLMNative_PROTO_DIR "${PACKAGE_PREFIX_DIR}/@CMAKE_INSTALL_INCLUDEDIR@/xllm/proto")
+
 include(CMakeFindDependencyMacro)
 find_dependency(Boost REQUIRED)
 set(GFLAGS_USE_TARGET_NAMESPACE TRUE)

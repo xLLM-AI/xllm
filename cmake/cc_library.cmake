@@ -6,6 +6,7 @@ include(CMakeParseArguments)
 #
 # Parameters:
 # NAME: name of target
+# TYPE: STATIC (default), OBJECT or SHARED. Header-only targets use INTERFACE.
 # HDRS: List of public header files for the library
 # SRCS: List of source files for the library
 # DEPS: List of other libraries to be linked in to the binary targets
@@ -34,7 +35,7 @@ function(cc_library)
   cmake_parse_arguments(
     CC_LIB # prefix
     "TESTONLY" # options
-    "NAME" # one value args
+    "NAME;TYPE" # one value args
     "HDRS;SRCS;COPTS;DEFINES;LINKOPTS;DEPS;INCLUDES" # multi value args
     ${ARGN}
   )
@@ -43,30 +44,29 @@ function(cc_library)
     return()
   endif()
 
-  # Check if this is a header only library
-  set(_CC_SRCS "${CC_LIB_SRCS}")
-  foreach(src_file IN LISTS _CC_SRCS)
-    if(${src_file} MATCHES ".*\\.(h|hpp|hxx|inc|inl)$")
-      list(REMOVE_ITEM _CC_SRCS "${src_file}")
-    endif()
-  endforeach()
-
-  if(_CC_SRCS STREQUAL "")
-    set(CC_LIB_IS_INTERFACE 1)
-  else()
-    set(CC_LIB_IS_INTERFACE 0)
+  if("TYPE" IN_LIST CC_LIB_KEYWORDS_MISSING_VALUES)
+    message(FATAL_ERROR "cc_library(${CC_LIB_NAME}) requires a value for TYPE")
+  elseif(NOT DEFINED CC_LIB_TYPE)
+    set(CC_LIB_TYPE STATIC)
+  elseif(NOT CC_LIB_TYPE MATCHES "^(STATIC|OBJECT|SHARED)$")
+    message(FATAL_ERROR "cc_library(${CC_LIB_NAME}): unsupported TYPE '${CC_LIB_TYPE}'")
   endif()
 
-  if(NOT CC_LIB_IS_INTERFACE)
-    add_library(${CC_LIB_NAME} STATIC)
-    target_sources(${CC_LIB_NAME} 
+  set(_CC_SRCS "${CC_LIB_SRCS}")
+  list(FILTER _CC_SRCS EXCLUDE REGEX "[.](h|hpp|hxx|inc|inl)$")
+  if(NOT _CC_SRCS STREQUAL "")
+    add_library(${CC_LIB_NAME} ${CC_LIB_TYPE})
+    if(CC_LIB_TYPE STREQUAL "OBJECT")
+      set_target_properties(${CC_LIB_NAME} PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    endif()
+    target_sources(${CC_LIB_NAME}
       PRIVATE ${CC_LIB_SRCS} ${CC_LIB_HDRS})
     target_link_libraries(${CC_LIB_NAME}
       PUBLIC ${CC_LIB_DEPS}
       PRIVATE ${CC_LIB_LINKOPTS}
     )
     target_include_directories(${CC_LIB_NAME}
-      PUBLIC 
+      PUBLIC
         "$<BUILD_INTERFACE:${COMMON_INCLUDE_DIRS}>"
         ${CC_LIB_INCLUDES}
     )
@@ -76,7 +76,7 @@ function(cc_library)
     # Generating header only library
     add_library(${CC_LIB_NAME} INTERFACE)
     target_include_directories(${CC_LIB_NAME}
-      INTERFACE 
+      INTERFACE
         "$<BUILD_INTERFACE:${COMMON_INCLUDE_DIRS}>"
         ${CC_LIB_INCLUDES}
     )

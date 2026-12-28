@@ -45,14 +45,6 @@ def _load_kernel_package() -> ModuleType:
     return importlib.import_module("xllm_kernel")
 
 
-def configure_mindiesd_ops() -> None:
-    """Register MindIE-SD paths before NPU startup for Laser and RainFusion."""
-    _load_kernel_package()
-    from xllm_kernel.ops import attention
-
-    attention.configure_mindiesd_ops()
-
-
 def initialize_runtime() -> None:
     """Initialize and publish the active platform's Python kernel package."""
 

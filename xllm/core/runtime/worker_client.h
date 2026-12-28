@@ -116,9 +116,6 @@ class WorkerClient {
       const ForwardInput& inputs,
       std::shared_ptr<ForwardInputEncoding> encoding = nullptr);
 
-  virtual folly::SemiFuture<std::optional<RawForwardOutput>> step_remote_async(
-      const DiTForwardInput& inputs);
-
   virtual folly::SemiFuture<folly::Unit> process_group_test_async();
 
   virtual const torch::Device& device() const;

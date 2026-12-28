@@ -27,7 +27,6 @@ limitations under the License.
 #include "core/common/global_flags.h"
 #include "core/framework/config/config_utils.h"
 #include "core/framework/config/distributed_config.h"
-#include "core/framework/config/dit_config.h"
 #include "core/framework/config/execution_config.h"
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/kv_cache_store_config.h"
@@ -52,50 +51,6 @@ JsonReader parse_json_string(std::string_view config_json) {
 
 namespace xllm {
 namespace {
-
-TEST(DiTConfigTest, SerializesCanonicalVideoDecodePrecision) {
-  google::FlagSaver flag_saver;
-  DiTConfig config;
-  config.from_flags();
-  EXPECT_EQ(config.dit_vae_decode_dtype(), "fp32");
-
-  nlohmann::ordered_json serialized = nlohmann::ordered_json::object();
-  config.append_config_json(serialized);
-  EXPECT_FALSE(serialized.contains("dit_vae_decode_dtype"));
-
-  config.from_json(
-      config::parse_json_string(R"({"dit_vae_decode_dtype":"bf16"})"));
-  config.append_config_json(serialized);
-  EXPECT_EQ(serialized.at("dit_vae_decode_dtype"), "bf16");
-}
-
-TEST(DiTConfigTest, CommandLineOverridesCanonicalVideoDecodeJson) {
-  google::FlagSaver flag_saver;
-  google::SetCommandLineOption("dit_vae_decode_dtype", "fp32");
-  DiTConfig config;
-  config.from_flags();
-  config.from_json(
-      config::parse_json_string(R"({"dit_vae_decode_dtype":"bf16"})"));
-  EXPECT_EQ(config.dit_vae_decode_dtype(), "fp32");
-}
-
-TEST(DiTConfigTest, RejectsInvalidVideoDecodeJsonTypes) {
-  DiTConfig config;
-  for (const char* value : {"null", "{}", "[]", "false", "16"}) {
-    const auto json = config::parse_json_string(
-        std::string(R"({"dit_vae_decode_dtype":)") + value + "}");
-    EXPECT_DEATH(config.from_json(json),
-                 "dit_vae_decode_dtype must be a JSON string");
-  }
-}
-
-TEST(DiTConfigTest, RejectsFp16WithDecoderPartition) {
-  google::FlagSaver flag_saver;
-  google::SetCommandLineOption("dit_vae_decode_dtype", "fp16");
-  google::SetCommandLineOption("dit_minimax_h3_vae_decoder_partition", "true");
-  DiTConfig config;
-  EXPECT_DEATH(config.initialize(), "dit_minimax_h3_vae_decoder_partition");
-}
 
 TEST(ServiceConfigTest, CpuAffinityJsonAndCommandLineOverride) {
   google::FlagSaver flag_saver;

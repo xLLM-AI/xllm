@@ -6,7 +6,6 @@ cc_library(
   HDRS
     mapping_npu.h
     npu_dp_ep_padding.h
-    dit_mapping.h
     rank_generator.h
     parallel_args.h
     parallel_state.h
@@ -20,12 +19,10 @@ cc_library(
     collective_communicator_base.h
     collective_communicator.h
     parallel_topology.h
-    dit_collective_communicator.h
     $<$<BOOL:${USE_NPU}>:mega_moe_comm_resource.h>
   SRCS
     mapping_npu.cpp
     npu_dp_ep_padding.cpp
-    dit_mapping.cpp
     parallel_state.cpp
     parallel_state_async.cpp
     process_group.cpp
@@ -34,7 +31,6 @@ cc_library(
     $<$<BOOL:${USE_NPU}>:mega_moe_comm_resource.cpp>
     collective_communicator.cpp
     parallel_topology.cpp
-    dit_collective_communicator.cpp
   DEPS
     :util
     :common

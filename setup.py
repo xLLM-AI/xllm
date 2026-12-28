@@ -24,6 +24,7 @@ from typing import Any
 
 from setuptools import Command, Extension, find_namespace_packages, find_packages, setup
 from setuptools.command.build_ext import build_ext
+from setuptools.command.build_py import build_py
 from setuptools.command.install import install
 
 try:
@@ -63,7 +64,7 @@ BUILD_EXPORT: bool = True
 
 
 def _stage_native_sdk(cmake_cmd: str, cmake_dir: str, extdir: str, env: dict[str, str]) -> None:
-    """Install the extension SDK into the wheel without runtime dependencies."""
+    """Stage the native extension SDK and its shared core in the wheel."""
     # Remove headers from previous builds so renamed or deleted APIs do not ship.
     for relative_path in ("include/xllm", "lib/cmake/XLLMNative"):
         destination = os.path.join(extdir, relative_path)
@@ -241,16 +242,7 @@ def _stage_mooncake_runtime_binaries(cmake_dir: str, extdir: str) -> None:
             f"Mooncake requires liburing.so.2, but CMake resolved an incompatible library: {uring_library}"
         )
 
-    with open(os.path.join(cmake_dir, "mooncake_runtime_libraries.txt"), encoding="utf-8") as runtime_file:
-        libraries = dict(line.rstrip("\n").split("\t") for line in runtime_file if line.strip())
-    libraries["liburing.so.2"] = resolved_uring_library
-    for soname, source in libraries.items():
-        if not os.path.isfile(source):
-            raise RuntimeError(f"Mooncake runtime library was not found: {source}")
-        destination = os.path.join(extdir, soname)
-        if os.path.realpath(source) != os.path.realpath(destination):
-            shutil.copy2(source, destination)
-        logger.info(f"Staged Mooncake runtime library {soname} into extdir")
+    shutil.copy2(resolved_uring_library, os.path.join(extdir, "liburing.so.2"))
 
 
 def _stage_auto_tuning_config(base_dir: str, extdir: str) -> None:
@@ -258,7 +250,7 @@ def _stage_auto_tuning_config(base_dir: str, extdir: str) -> None:
 
     ``xllm/auto_config`` ships one ``<model_type>.json`` base config plus one
     ``<model_type>.py`` tuning module per supported model type. The launcher
-    (``xllm/entrypoints/launch_server.py``) imports these profiles from the
+    (``xllm/entrypoints/launch_args.py``) imports these profiles from the
     installed ``xllm`` package, so this directory must be staged as
     ``xllm/auto_config``. ``extdir`` already points at that package dir; do NOT
     add another ``xllm`` segment (see ``_stage_mlu_triton_kernels`` for the
@@ -281,6 +273,12 @@ def _stage_auto_tuning_config(base_dir: str, extdir: str) -> None:
     )
 
     logger.info(f"Staged auto-tuning config into {dest_dir}")
+
+
+class BuildPy(build_py):
+    def find_modules(self) -> list[tuple[str, str, str]]:
+        # Install the repository-level CLI as xllm.launch_server.
+        return [*super().find_modules(), ("xllm", "launch_server", "launch_server.py")]
 
 
 class CMakeExtension(Extension):
@@ -562,6 +560,19 @@ class ExtBuild(build_ext):
                 ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "kernels_*"),
             )
             _stage_python_kernel_package(py_pkg_src, py_pkg_dst, self.device)
+
+        # Stage the sibling xllm_omni package after building its host SDK.
+        subprocess.check_call(
+            [
+                sys.executable,
+                "setup.py",
+                "build" if self.device == "npu" else "build_py",
+                "--build-lib",
+                os.path.dirname(extdir),
+            ],
+            cwd=Path(self.base_dir) / "xllm-omni",
+            env={**env, "XLLM_BUILD_DIR": cmake_dir},
+        )
 
         # Operators come from CANN and xllm-kernel; remove old vendor bundles.
         legacy_opp = os.path.join(extdir, "opp")
@@ -1081,6 +1092,7 @@ if __name__ == "__main__":
         ],
         ext_modules=[CMakeExtension("xllm", "xllm/")],
         cmdclass={
+            "build_py": BuildPy,
             "build_ext": ExtBuild,
             "test": test_cmd,
             "install": InstallWheel,
@@ -1088,13 +1100,16 @@ if __name__ == "__main__":
         },
         options=options,
         packages=find_namespace_packages(include=["scripts", "scripts.*"]) + find_packages(where="xllm-kernel/python"),
-        package_dir={"xllm_kernel": "xllm-kernel/python/xllm_kernel"},
+        package_dir={"xllm_kernel": "xllm-kernel/python/xllm_kernel", "xllm_omni": "xllm-omni"},
         zip_safe=False,
         py_modules=[
-            "xllm/launch_server",
+            # Record the sibling package in the combined wheel's top_level.txt.
+            "xllm_omni.__init__",
             "xllm/__main__",
             "xllm/entrypoints/__init__",
+            "xllm/entrypoints/launch_args",
             "xllm/entrypoints/launch_server",
+            "xllm/entrypoints/server_process",
             "xllm/_npu_runtime",
             "xllm/__init__",
             "xllm/pybind/llm",

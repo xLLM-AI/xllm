@@ -37,7 +37,7 @@ xLLM 使用 gflags 管理服务启动参数。`--model <PATH>` 是唯一必填�
 |:---------|:-----|:-------|:---------|
 | `model_id` | `string` | `""` | Hugging Face 模型名称，非路径。 |
 | `model` | `string` | `""` | Hugging Face 模型名称或模型路径。 |
-| `backend` | `string` | `""` | 后端模型类型；`llm` 表示纯文本模型，`vlm` 表示多模态模型，`dit` 表示扩散模型。 |
+| `backend` | `string` | `""` | 默认根据模型目录自动识别。仅可手动指定 `llm` 或 `vlm`。启动扩散模型时请省略此参数。 |
 | `task` | `string` | `"generate"` | 模型任务类型，例如 `generate`、`embed`、`mm_embed`。 |
 | `enable_engram_host_offload` | `bool` | `true` | 将 DeepSeek-V4.1 Ascend INT8 Engram 权重表存放在主存，由同节点 DP 组共享。优先使用大页，在辅助流查表并提前发起 TP AllGather。 |
 | `enable_return_embedding_modality_tags` | `bool` | `false` | 是否在完整序列 embedding 中返回每个 token 的 modality tag。 |
@@ -149,9 +149,6 @@ xLLM 使用 gflags 管理服务启动参数。`--model <PATH>` 是唯一必填�
 | `cp_size` | `int32` | `1` | Context parallel 规模，需要后端和模型支持；设为 `1` 表示禁用 context parallel。|
 | `kv_split_size` | `int32` | `1` | KV Cache split 宽度；`0` 表示沿用 `cp_size`（旧行为），`1` 表示不切分 KV（每个 CP rank 存储完整 KV 并跳过 prefix AllGather），其他可整除 `cp_size` 的 K 表示 KV 在 K 个 rank 间分片，而 token-CP 仍使用 `cp_size`。 |
 | `tp_size` | `int64` | `1` | Tensor parallel 规模，仅 DiT 模型使用。 |
-| `sp_size` | `int64` | `1` | Sequence parallel 规模，仅 DiT 模型使用。 |
-| `cfg_size` | `int64` | `1` | Classifier-free guidance parallel 规模，仅 DiT 模型使用。 |
-| `vae_size` | `int64` | `1` | VAE patch parallel 规模，仅 DiT 模型使用。 |
 | `communication_backend` | `string` | `"hccl"` | NPU 通信后端，例如 `lccl`、`hccl`；启用 DP 时使用 `hccl`。 |
 | `enable_mm_encoder_dp` | `bool` | `false` | 是否为多模态模型启用 encoder data parallel。 |
 | `enable_multi_stream_parallel` | `bool` | `false` | 是否在 prefill 阶段通过双 stream 和双 micro batch 启用计算通信并行；详见 [多流并行](/zh/features/multi_streams/)。 |
@@ -257,11 +254,14 @@ xLLM 使用 gflags 管理服务启动参数。`--model <PATH>` 是唯一必填�
 
 | 参数名称 | 类型 | 默认值 | 参数含义 |
 |:---------|:-----|:-------|:---------|
+| `sp_size` | `int32` | `1` | Sequence parallel 规模。 |
+| `cfg_size` | `int32` | `1` | Classifier-free guidance parallel 规模。 |
+| `vae_size` | `int32` | `1` | VAE patch parallel 规模。 |
+| `text_encoder_tp_size` | `int32` | `1` | 文本编码器的张量并行规模。 |
 | `max_requests_per_batch` | `int32` | `1` | 每个 batch 的最大 request 数。 |
 | `enable_cache_dit` | `bool` | `false` | 为 Python eager 的 FLUX.1-dev、FLUX.1 Fill、FLUX.1 Canny、MiniMax-H3 T2VA、4、8 或 16 张昇腾 A3 NPU 上的 MiniMax-H3 Ref2VA 及 Wan2.1、Wan2.2 I2V 启用可选 Cache-DiT，需要常驻权重。 |
 | `cache_dit_config` | `string` | `""` | Cache-DiT 参数覆盖的 JSON 文件路径，请求中的显式字段优先。 |
 | `dit_sp_communication_overlap` | `bool` | `true` | 是否为 sequence parallel 启用通信与计算的 overlap。 |
-| `dit_debug_print` | `bool` | `false` | 是否打印 DiT 模型 debug 信息。 |
 | `dit_generation_image_area_max` | `int64` | `0` | 图像生成请求允许的最大图像面积（宽 * 高）；`0` 表示不限制。 |
 | `dit_h3_task_type` | `string` | `"fl2va"` | MiniMax-H3 任务类型：`fl2va` 或 `ref2va`。 |
 | `dit_video_max_jobs` | `int32` | `64` | 每个服务实例中执行和保留的视频任务总数上限。 |

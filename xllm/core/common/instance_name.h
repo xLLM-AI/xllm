@@ -21,10 +21,7 @@ namespace xllm {
 
 class InstanceName {
  public:
-  static InstanceName* name() {
-    static InstanceName n;
-    return &n;
-  }
+  static InstanceName* name();
 
   void set_name(const std::string& name) {
     name_ = name;

@@ -32,6 +32,7 @@ limitations under the License.
 #include "core/framework/model_loader/model_loader.h"
 #include "core/kv_cache/manager/kv_cache_manager.h"
 #include "core/kv_cache/storage/vmm_kv_page_allocator_impl.h"
+#include "core/runtime/worker_client.h"
 #include "core/runtime/worker_memory_resources.h"
 
 namespace xllm {

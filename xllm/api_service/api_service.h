@@ -19,26 +19,25 @@ limitations under the License.
 #include <string>
 #include <vector>
 
-#include "anthropic_service_impl.h"
-#include "api_service/control_service_impl.h"
-#include "chat_service_impl.h"
-#include "completion_service_impl.h"
-#include "core/distributed_runtime/master_manager.h"
-#include "embedding_service_impl.h"
-#include "image_generation_service_impl.h"
-#include "models_service_impl.h"
-#include "qwen3_rerank_service_impl.h"
-#include "rerank_service_impl.h"
-#include "sample_service_impl.h"
-#include "speech_to_text_service_impl.h"
-#include "video_generation_service_impl.h"
 #include "xllm_service.pb.h"
 
 namespace xllm {
 
+class AnthropicServiceImpl;
+class ChatServiceImpl;
+class CompletionServiceImpl;
+class ControlServiceImpl;
+class EmbeddingServiceImpl;
+class MMEmbeddingServiceImpl;
+class Master;
+class MasterManager;
+class ModelsServiceImpl;
+class RerankServiceImpl;
+class SampleServiceImpl;
+class SpeechToTextServiceImpl;
 class ServiceImplFactory;
 
-class APIService : public proto::XllmAPIService {
+class APIService final : public proto::XllmAPIService {
   friend class ServiceImplFactory;
 
  public:
@@ -46,8 +45,7 @@ class APIService : public proto::XllmAPIService {
              const std::vector<std::string>& model_names,
              const std::vector<std::string>& model_repository_names,
              const std::vector<std::string>& model_versions);
-  ~APIService() = default;
-  void prepare_for_shutdown();
+  ~APIService() override;
 
   void Completions(::google::protobuf::RpcController* controller,
                    const proto::CompletionRequest* request,
@@ -89,16 +87,6 @@ class APIService : public proto::XllmAPIService {
                       proto::HttpResponse* response,
                       ::google::protobuf::Closure* done) override;
 
-  void ImageGeneration(::google::protobuf::RpcController* controller,
-                       const proto::ImageGenerationRequest* request,
-                       proto::ImageGenerationResponse* response,
-                       ::google::protobuf::Closure* done) override;
-
-  void ImageGenerationHttp(::google::protobuf::RpcController* controller,
-                           const proto::HttpRequest* request,
-                           proto::HttpResponse* response,
-                           ::google::protobuf::Closure* done) override;
-
   void AudioTranscription(::google::protobuf::RpcController* controller,
                           const proto::SpeechToTextRequest* request,
                           proto::SpeechToTextResponse* response,
@@ -118,21 +106,6 @@ class APIService : public proto::XllmAPIService {
                             const proto::HttpRequest* request,
                             proto::HttpResponse* response,
                             ::google::protobuf::Closure* done) override;
-
-  void VideoGeneration(::google::protobuf::RpcController* controller,
-                       const proto::VideoGenerationRequest* request,
-                       proto::VideoGenerationResponse* response,
-                       ::google::protobuf::Closure* done) override;
-
-  void AsyncVideoGenerationHttp(::google::protobuf::RpcController* controller,
-                                const proto::HttpRequest* request,
-                                proto::HttpResponse* response,
-                                ::google::protobuf::Closure* done) override;
-
-  void VideoGenerationHttp(::google::protobuf::RpcController* controller,
-                           const proto::HttpRequest* request,
-                           proto::HttpResponse* response,
-                           ::google::protobuf::Closure* done) override;
 
   void Rerank(::google::protobuf::RpcController* controller,
               const proto::RerankRequest* request,
@@ -241,10 +214,8 @@ class APIService : public proto::XllmAPIService {
   std::unique_ptr<EmbeddingServiceImpl> embedding_service_impl_;
   std::unique_ptr<MMEmbeddingServiceImpl> mm_embedding_service_impl_;
   std::unique_ptr<ModelsServiceImpl> models_service_impl_;
-  std::unique_ptr<ImageGenerationServiceImpl> image_generation_service_impl_;
   std::unique_ptr<SpeechToTextServiceImpl> audio_transcription_service_impl_;
   std::unique_ptr<SpeechToTextServiceImpl> audio_translation_service_impl_;
-  std::unique_ptr<VideoGenerationServiceImpl> video_generation_service_impl_;
   std::unique_ptr<RerankServiceImpl> rerank_service_impl_;
 };
 

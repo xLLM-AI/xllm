@@ -94,6 +94,11 @@ bool run_worker_memory_transaction(
 
 }  // namespace
 
+DistributedVmmCoordinator& DistributedVmmCoordinator::get_instance() {
+  static DistributedVmmCoordinator instance;
+  return instance;
+}
+
 DistributedVmmCoordinator::DistributedVmmCoordinator() {
   // These singletons must outlive the coordinator and its RPC shutdown.
   WorkerMemoryResources::get_instance();

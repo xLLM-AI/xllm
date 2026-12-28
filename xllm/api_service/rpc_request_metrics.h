@@ -13,17 +13,19 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
+#pragma once
+
 #include <brpc/controller.h>
 
 #include "core/common/metrics.h"
 
 namespace xllm {
 
-static void request_in_metric(void* context) {
+inline void request_in_metric(void* context) {
   COUNTER_INC(server_request_in_total);
 }
 
-static void request_out_metric(void* context) {
+inline void request_out_metric(void* context) {
   auto ctrl = reinterpret_cast<brpc::Controller*>(context);
   if (ctrl == nullptr) {
     LOG(ERROR) << "ctrl is nullptr";

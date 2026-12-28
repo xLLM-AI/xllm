@@ -27,7 +27,7 @@ export OMP_NUM_THREADS=8
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 
 xllm serve \
-  --model="$MODEL_PATH" --model_id=qwen-edit --backend=dit --model_impl=python \
+  --model="$MODEL_PATH" --model_id=qwen-edit --model_impl=python \
   --nnodes=1 --tp_size=1 --sp_size=1 --cfg_size=1 --vae_size=1 \
   --text_encoder_tp_size=1 --max_requests_per_batch=1 \
   --enable_graph=false --enable_rolling_load=false --enable_cache_dit=false \

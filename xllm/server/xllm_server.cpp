@@ -24,7 +24,7 @@ limitations under the License.
 
 #include "core/disaggregation/pd_service.h"
 #include "core/distributed_runtime/collective_service.h"
-#include "core/distributed_runtime/worker_service.h"
+#include "core/distributed_runtime/worker_endpoint.h"
 #include "core/framework/config/disagg_pd_config.h"
 #include "core/framework/config/service_config.h"
 
@@ -72,15 +72,23 @@ bool XllmServer::start(std::unique_ptr<PDService> pd_service) {
   return true;
 }
 
-bool XllmServer::start(std::shared_ptr<CollectiveService> collective_service,
-                       const std::string& addr,
-                       const std::string& server_name) {
-  if (!create_server(collective_service.get(), addr, -1, server_name)) {
+bool XllmServer::start(
+    std::shared_ptr<CollectiveService> collective_service,
+    const std::string& addr,
+    const std::string& server_name,
+    std::shared_ptr<google::protobuf::Service> additional_service) {
+  if (!create_server(collective_service.get(),
+                     addr,
+                     /*port=*/-1,
+                     server_name,
+                     additional_service.get())) {
     return false;
   }
 
   running_thread_ = std::make_unique<std::thread>(
-      [this, collective_service = std::move(collective_service)]() {
+      [this,
+       collective_service = std::move(collective_service),
+       additional_service = std::move(additional_service)]() {
         has_initialized_ = true;
         server_->Join();
       });
@@ -88,10 +96,14 @@ bool XllmServer::start(std::shared_ptr<CollectiveService> collective_service,
   return true;
 }
 
-bool XllmServer::start(std::shared_ptr<WorkerService> worker_service,
+bool XllmServer::start(std::shared_ptr<WorkerEndpoint> worker_service,
                        const std::string& addr) {
   worker_service_ = worker_service;
-  return create_server(worker_service.get(), addr, -1, "DistributeWorker");
+  return create_server(worker_service.get(),
+                       addr,
+                       /*port=*/-1,
+                       "DistributeWorker",
+                       worker_service->execution_service());
 }
 
 bool XllmServer::start(std::shared_ptr<google::protobuf::Service> service,
@@ -99,7 +111,7 @@ bool XllmServer::start(std::shared_ptr<google::protobuf::Service> service,
                        const std::string& server_name) {
   return create_server(static_cast<google::protobuf::Service*>(service.get()),
                        addr,
-                       -1,
+                       /*port=*/-1,
                        server_name);
 }
 
@@ -114,9 +126,17 @@ brpc::ServerOptions XllmServer::make_server_options() {
 bool XllmServer::create_server(google::protobuf::Service* service,
                                const std::string& addr,
                                int port,
-                               const std::string& server_name) {
+                               const std::string& server_name,
+                               google::protobuf::Service* additional_service) {
   server_ = std::make_unique<brpc::Server>();
   if (!configure_generic_server(server_.get(), service, server_name)) {
+    return false;
+  }
+  if (additional_service &&
+      !configure_generic_server(
+          server_.get(),
+          additional_service,
+          additional_service->GetDescriptor()->full_name())) {
     return false;
   }
 

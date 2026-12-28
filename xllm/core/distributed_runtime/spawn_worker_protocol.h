@@ -22,22 +22,35 @@ limitations under the License.
 
 namespace xllm::spawn_worker_protocol {
 
-inline constexpr int32_t kIndexerCacheDtypeArgumentIndex = 32;
-inline constexpr int32_t kEnableMtpDraftBodyTp1ArgumentIndex = 33;
-inline constexpr int32_t kTextEncoderTpSizeArgumentIndex = 34;
-inline constexpr int32_t kEnableProbabilisticDraftArgumentIndex = 35;
-inline constexpr int32_t kKvSplitSizeArgumentIndex = 36;
-inline constexpr int32_t kModelImplArgumentIndex = 37;
-inline constexpr int32_t kExtensionImplArgumentIndex = 38;
-inline constexpr int32_t kEnableEplbArgumentIndex = 39;
-inline constexpr int32_t kRedundantExpertsNumArgumentIndex = 40;
-inline constexpr int32_t kUseDecodeOnlyLoadArgumentIndex = 41;
-inline constexpr int32_t kPrefillChunkArgumentIndex = 42;
-inline constexpr int32_t kEnableChunkedPrefillArgumentIndex = 43;
-inline constexpr int32_t kEnableDpFairTokenBudgetArgumentIndex = 44;
-inline constexpr int32_t kVaeSizeArgumentIndex = 45;
+inline constexpr int32_t kCpSizeArgumentIndex = 27;
+inline constexpr int32_t kEpSizeArgumentIndex = kCpSizeArgumentIndex + 1;
+inline constexpr int32_t kInstanceRoleArgumentIndex = kEpSizeArgumentIndex + 1;
+inline constexpr int32_t kIndexerCacheDtypeArgumentIndex =
+    kInstanceRoleArgumentIndex + 1;
+inline constexpr int32_t kEnableMtpDraftBodyTp1ArgumentIndex =
+    kIndexerCacheDtypeArgumentIndex + 1;
+inline constexpr int32_t kEnableProbabilisticDraftArgumentIndex =
+    kEnableMtpDraftBodyTp1ArgumentIndex + 1;
+inline constexpr int32_t kKvSplitSizeArgumentIndex =
+    kEnableProbabilisticDraftArgumentIndex + 1;
+inline constexpr int32_t kModelImplArgumentIndex =
+    kKvSplitSizeArgumentIndex + 1;
+inline constexpr int32_t kExtensionImplArgumentIndex =
+    kModelImplArgumentIndex + 1;
+inline constexpr int32_t kEnableEplbArgumentIndex =
+    kExtensionImplArgumentIndex + 1;
+inline constexpr int32_t kRedundantExpertsNumArgumentIndex =
+    kEnableEplbArgumentIndex + 1;
+inline constexpr int32_t kUseDecodeOnlyLoadArgumentIndex =
+    kRedundantExpertsNumArgumentIndex + 1;
+inline constexpr int32_t kPrefillChunkArgumentIndex =
+    kUseDecodeOnlyLoadArgumentIndex + 1;
+inline constexpr int32_t kEnableChunkedPrefillArgumentIndex =
+    kPrefillChunkArgumentIndex + 1;
+inline constexpr int32_t kEnableDpFairTokenBudgetArgumentIndex =
+    kEnableChunkedPrefillArgumentIndex + 1;
 inline constexpr int32_t kEnableGraphDoubleBufferArgumentIndex =
-    kVaeSizeArgumentIndex + 1;
+    kEnableDpFairTokenBudgetArgumentIndex + 1;
 inline constexpr int32_t kAclGraphDecodeBatchSizeLimitArgumentIndex =
     kEnableGraphDoubleBufferArgumentIndex + 1;
 inline constexpr int32_t kLayerwiseSplitSizeArgumentIndex =

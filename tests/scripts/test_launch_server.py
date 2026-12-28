@@ -15,7 +15,6 @@
 
 """Verify serving arguments and bundled operators for packaged entry points."""
 
-import argparse
 import json
 import os
 import shutil
@@ -31,10 +30,20 @@ from unittest import mock
 
 import xllm
 from xllm._npu_runtime import configure_npu_runtime
-from xllm.entrypoints import launch_server
+from xllm.entrypoints import launch_server, server_process
+from xllm.launch_server import launch_server as serve
 
 _CC = shutil.which("cc")
 _COMPILER_PATH = os.environ.get("PATH", os.defpath)
+
+
+def _stage_omni(root: Path) -> None:
+    subprocess.run(
+        [sys.executable, "setup.py", "build_py", "--build-lib", str(root)],
+        cwd=Path(__file__).resolve().parents[2] / "xllm-omni",
+        check=True,
+        stdout=subprocess.DEVNULL,
+    )
 
 
 class LaunchServerArgumentsTest(unittest.TestCase):
@@ -49,24 +58,19 @@ class LaunchServerArgumentsTest(unittest.TestCase):
         )
         self.binary.chmod(0o755)
 
-    def _run_serve(self, *args: str, module: str = "xllm") -> subprocess.CompletedProcess[str]:
+    def _run_cli(self, *args: str, module: str = "xllm") -> subprocess.CompletedProcess[str]:
         return subprocess.run(
-            [
-                sys.executable,
-                "-m",
-                module,
-                "serve",
-                *args,
-                "--binary-path",
-                str(self.binary),
-                "--no-log-files",
-            ],
+            [sys.executable, "-m", module, *args],
             cwd=Path(xllm.__file__).parent.parent,
+            env={**os.environ, "PYTHONPATH": str(self.root)},
             capture_output=True,
             text=True,
             timeout=20,
             check=False,
         )
+
+    def _run_serve(self, *args: str, module: str = "xllm") -> subprocess.CompletedProcess[str]:
+        return self._run_cli("serve", *args, "--binary-path", str(self.binary), "--no-log-files", module=module)
 
     def test_video_shutdown_drains_leader_before_workers(self) -> None:
         leader, worker = mock.Mock(), mock.Mock()
@@ -75,16 +79,19 @@ class LaunchServerArgumentsTest(unittest.TestCase):
         leader.poll.side_effect = [KeyboardInterrupt, 0, 0]
         worker.poll.side_effect = [None, 0]
         worker.terminate.side_effect = lambda: leader.wait.assert_called_once_with(timeout=75)
-        processes = [launch_server.ServerProcess(i, proc, None) for i, proc in enumerate((leader, worker))]
-        self.assertEqual(launch_server._wait_for_processes(processes, drain_timeout=75), 130)
+        processes = [server_process.ServerProcess(i, proc, None) for i, proc in enumerate((leader, worker))]
+        self.assertEqual(server_process._wait_for_processes(processes, drain_timeout=75), 130)
         worker.terminate.assert_called_once()
         self.assertEqual(signal.getsignal(signal.SIGINT), previous)
 
     def test_video_timeout_is_launcher_only(self) -> None:
-        result = self._run_serve("model", "--video-drain-timeout=75", "--dit_video_encoder_device=cpu")
+        _stage_omni(self.root)
+        (self.root / "model_index.json").write_text('{"_class_name": "MiniMaxH3ModularPipeline"}', encoding="utf-8")
+        result = self._run_serve(str(self.root), "--video-drain-timeout=75", "--dit_video_encoder_device=cpu")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotIn("--video-drain-timeout=75", json.loads(result.stdout))
-        self.assertNotEqual(self._run_serve("model", "--video-drain-timeout=-1").returncode, 0)
+        self.assertNotEqual(self._run_serve(str(self.root), "--video-drain-timeout=-1").returncode, 0)
+        self.assertIn("--video-drain-timeout", self._run_serve(str(self.root), "--help").stdout)
 
     def test_model_forms_preserve_server_flag_values(self) -> None:
         model_path = str(self.root / "model with spaces")
@@ -109,12 +116,48 @@ class LaunchServerArgumentsTest(unittest.TestCase):
                     ],
                 )
 
+    def test_top_level_help_only_advertises_serve(self) -> None:
+        result = self._run_cli("--help")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("xllm serve MODEL_PATH", result.stdout)
+        self.assertNotIn("--model", result.stdout)
+        self.assertNotIn("--dit_", result.stdout)
+
+    def test_host_build_with_only_omni_package_marker_launches_language_model(self) -> None:
+        package = self.root / "xllm_omni"
+        package.mkdir()
+        (package / "__init__.py").touch()
+        result = self._run_serve("/models/chat")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("--model=/models/chat", json.loads(result.stdout))
+
+    def test_explicit_language_backend_does_not_import_omni(self) -> None:
+        omni = self.root / "xllm_omni"
+        omni.mkdir()
+        (omni / "__init__.py").write_text("raise AssertionError('unexpected Omni import')\n", encoding="utf-8")
+        for backend in ("llm", "vlm"):
+            with self.subTest(backend=backend):
+                result = self._run_serve("/models/chat", f"--backend={backend}", "--dry-run")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(f"--backend={backend}", result.stderr)
+
+    def test_model_arguments_require_serve_before_model_selection(self) -> None:
+        (self.root / "model_index.json").write_text("{", encoding="utf-8")
+        for args in ([f"--model={self.root}"], ["--model", str(self.root)], [str(self.root)]):
+            with self.subTest(args=args):
+                result = self._run_cli(*args)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("xllm serve MODEL_PATH", result.stderr)
+                self.assertNotIn("Invalid pipeline index", result.stderr)
+                self.assertNotIn("rank 0 (port", result.stderr)
+
     def test_module_help_uses_public_command(self) -> None:
         for module in ("xllm", "xllm.launch_server"):
             with self.subTest(module=module):
                 result = self._run_serve("--help", module=module)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn("usage: xllm serve", result.stdout)
+                self.assertNotIn("--video-drain-timeout", result.stdout)
 
     def test_config_only_launch_preserves_server_flag_values(self) -> None:
         config_path = self.root / "config.json"
@@ -142,6 +185,125 @@ class LaunchServerArgumentsTest(unittest.TestCase):
                 self.assertEqual(result.returncode, 2, result.stderr)
                 self.assertIn("specify the model either as MODEL_PATH or with --model, not both", result.stderr)
                 self.assertEqual(result.stdout, "")
+
+
+class ServerSelectionTest(unittest.TestCase):
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory(prefix="xllm selection ")
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.model = self.root / "model with spaces"
+        self.model.mkdir()
+        self.index = self.model / "model_index.json"
+        package = self.root / "xllm"
+        package.mkdir()
+        host = package / "xllm"
+        host.touch(mode=0o755)
+        _stage_omni(self.root)
+        self.library = self.root / "xllm_omni" / "libxllm_omni.so"
+        self.library.touch()
+
+    def _run(self, *args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, "-m", "xllm", *args, "--dry-run"],
+            cwd=Path(xllm.__file__).parent.parent,
+            env={**os.environ, "PYTHONPATH": str(self.root)},
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+
+    def test_python_only_rebuild_drops_old_omni_files_and_preserves_host(self) -> None:
+        stale = [
+            self.root / name
+            for name in (
+                "xllm/python/dit/registry.py",
+                "xllm/include/xllm-omni/proto/dit.pb.h",
+                "xllm/libxllm_omni.so",
+                "xllm_omni/include/xllm-omni/proto/dit.pb.h",
+            )
+        ]
+        for path in stale:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+        _stage_omni(self.root)
+        for path in [*stale, self.library]:
+            self.assertFalse(path.exists(), path)
+        self.assertTrue((self.root / "xllm/xllm").is_file())
+        self.assertTrue((self.root / "xllm_omni/python/dit/registry.py").is_file())
+        self.assertTrue((self.root / "xllm_omni/entrypoints/launch_server.py").is_file())
+
+    def test_root_script_launches_diffusion_ranks_from_outside_checkout(self) -> None:
+        self.index.write_text('{"_class_name": "WanImageToVideoPipeline"}', encoding="utf-8")
+        script = Path(__file__).resolve().parents[2] / "launch_server.py"
+        result = subprocess.run(
+            [sys.executable, str(script), "serve", str(self.model), "--nnodes=2", "--port=8112", "--dry-run"],
+            cwd=self.root,
+            env={**os.environ, "PYTHONPATH": str(self.root)},
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("-m xllm_omni.entrypoints.launch_server --port=8112 --nnodes=2 --node_rank=0", result.stderr)
+        self.assertIn("-m xllm_omni.entrypoints.launch_server --port=8113 --nnodes=2 --node_rank=1", result.stderr)
+
+    def test_only_registered_diffusion_models_launch_omni(self) -> None:
+        (self.model / "config.json").write_text('{"model_type": "qwen3"}', encoding="utf-8")
+        self.index.write_text('{"_class_name": "UnrelatedIndex"}', encoding="utf-8")
+        result = self._run("serve", str(self.model), "--no-log-files")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(str(self.root / "xllm" / "xllm"), result.stderr)
+        self.assertNotIn("xllm_omni.entrypoints", result.stderr)
+
+        self.index.write_text('{"_class_name": "FluxPipeline"}', encoding="utf-8")
+        result = self._run("serve", "--model", str(self.model), "--no-log-files")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("-m xllm_omni.entrypoints.launch_server", result.stderr)
+
+        self.index.rename(self.model / "modular_model_index.json")
+        result = self._run("serve", f"--model={self.model}")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("-m xllm_omni.entrypoints.launch_server", result.stderr)
+
+    def test_model_id_and_backend_precedence_match_the_native_flags(self) -> None:
+        self.index.write_text('{"_class_name": "CustomPipeline"}', encoding="utf-8")
+        config = self.root / "settings.json"
+        config.write_text('{"model_id": "FluxPipeline"}', encoding="utf-8")
+        args = ("serve", str(self.model), "--config_json_file", str(config), "--no-log-files")
+        result = self._run(*args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("-m xllm_omni.entrypoints.launch_server", result.stderr)
+
+        config.write_text('{"backend": "vlm"}', encoding="utf-8")
+        result = self._run(*args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(str(self.root / "xllm" / "xllm"), result.stderr)
+        self.assertNotIn("xllm_omni.entrypoints", result.stderr)
+        result = self._run(*args, "--backend=", "--model_id=FluxPipeline")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("-m xllm_omni.entrypoints.launch_server", result.stderr)
+
+    def test_missing_omni_library_never_falls_back_to_a_language_server(self) -> None:
+        self.index.write_text('{"_class_name": "WanImageToVideoPipeline"}', encoding="utf-8")
+        # A stale copy under the host must not make a Python-only wheel usable.
+        self.library.rename(self.root / "xllm" / self.library.name)
+        result = self._run("serve", str(self.model), "--no-log-files")
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("lacks diffusion support", result.stderr)
+        self.assertEqual(result.stdout, "")
+
+    def test_invalid_primary_index_prevents_all_rank_launches(self) -> None:
+        self.index.write_text("{", encoding="utf-8")
+        (self.model / "modular_model_index.json").write_text(
+            '{"_class_name": "MiniMaxH3ModularPipeline"}', encoding="utf-8"
+        )
+        result = self._run("serve", str(self.model), "--nnodes=2", "--no-log-files")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("Invalid pipeline index", result.stderr)
+        self.assertNotIn("rank 0 (port", result.stderr)
 
 
 class NpuRuntimeTest(unittest.TestCase):
@@ -474,21 +636,19 @@ class NpuRuntimeTest(unittest.TestCase):
         binary = self._make_binary(self.root / "installed")
         log_dir = self.root / "logs"
 
-        server = launch_server._start_process([str(binary)], rank=1, log_dir=str(log_dir))
-        try:
-            self.assertEqual(server.process.wait(timeout=10), 0)
-        finally:
-            launch_server._close_logs([server])
-
-        child_environment = json.loads((log_dir / "node_1.log").read_text(encoding="utf-8"))
+        for signum in (signal.SIGINT, signal.SIGTERM):
+            self.addCleanup(signal.signal, signum, signal.getsignal(signum))
+        status = serve(["--binary-path", str(binary), "--log-dir", str(log_dir)])
+        self.assertEqual(status, 0)
+        child_environment = json.loads((log_dir / "node_0.log").read_text(encoding="utf-8"))
         self._assert_bundle_environment(binary.parent)
-        self.assertEqual(child_environment, dict(os.environ))
+        self.assertEqual(child_environment, {key: os.environ[key] for key in child_environment})
 
     def test_source_launcher_uses_installed_binary_bundle(self) -> None:
         install_root = self.root / "site-packages"
         binary = self._make_binary(install_root / "xllm")
         with (
-            mock.patch.object(launch_server, "_package_binary_path", return_value=str(self.root / "missing")),
+            mock.patch.object(server_process, "_package_dir", return_value=str(self.root / "missing")),
             mock.patch.object(sys, "path", [str(install_root)]),
         ):
             selected = launch_server._resolve_binary_path(None)
@@ -502,7 +662,7 @@ class NpuRuntimeTest(unittest.TestCase):
         installed = self._make_binary(self.root / "installed")
         external = self._make_binary(self.root / "external", bundle=False)
         original = os.environ.copy()
-        with mock.patch.object(launch_server, "__file__", str(installed.parent / "entrypoints" / "launch_server.py")):
+        with mock.patch.object(server_process, "__file__", str(installed.parent / "entrypoints" / "server_process.py")):
             selected = launch_server._resolve_binary_path(str(external))
             configure_npu_runtime(selected)
 
@@ -511,31 +671,20 @@ class NpuRuntimeTest(unittest.TestCase):
     def test_server_help_prepares_the_bundle_before_running_the_binary(self) -> None:
         binary = self._make_binary(self.root / "installed")
 
-        def check_environment(*args: object, **kwargs: object) -> None:
+        result = subprocess.run(
+            # Skip site hooks that prepend operator directories before the launcher runs.
+            [sys.executable, "-S", "-m", "xllm", "serve", "--binary-path", str(binary), "--help"],
+            cwd=Path(xllm.__file__).parent.parent,
+            text=True,
+            capture_output=True,
+            timeout=20,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("xllm server options:", result.stdout)
+        environment = json.loads(result.stdout.splitlines()[-1])
+        with mock.patch.dict(os.environ, environment):
             self._assert_bundle_environment(binary.parent)
-
-        with mock.patch.object(launch_server.subprocess, "run", side_effect=check_environment) as run:
-            launch_server._print_binary_help(argparse.ArgumentParser(), str(binary))
-
-        run.assert_called_once_with([str(binary), "--help"], check=False)
-
-    def test_direct_binary_invocation_prepares_the_bundle_before_exec(self) -> None:
-        binary = self._make_binary(self.root / "site-packages" / "xllm")
-
-        def check_environment(*args: object) -> None:
-            self._assert_bundle_environment(binary.parent)
-            self.assertEqual(os.environ["XLLM_PYTHON_MODEL_PATH"], str(binary.parent.parent))
-            raise SystemExit(0)
-
-        with (
-            mock.patch.object(launch_server, "__file__", str(binary.parent / "entrypoints" / "launch_server.py")),
-            mock.patch.object(launch_server.os, "execv", side_effect=check_environment) as execv,
-            self.assertRaises(SystemExit) as raised,
-        ):
-            launch_server._exec_binary(["--help"])
-
-        self.assertEqual(raised.exception.code, 0)
-        execv.assert_called_once_with(str(binary), [str(binary), "--help"])
 
 
 if __name__ == "__main__":

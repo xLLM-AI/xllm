@@ -29,7 +29,7 @@ Documentation = "https://docs.xllm-ai.com/"
 Repository = "https://github.com/xLLM-AI/xllm"
 
 [project.scripts]
-xllm = "xllm.entrypoints.launch_server:main"
+xllm = "xllm.launch_server:main"
 
 [tool.setuptools]
 license-files = ["LICENSE", "THIRDPARTYNOTICES.md"]
@@ -103,6 +103,9 @@ ignore = [
     # use X | None for Optional
     "UP045",
 ]
+
+[tool.ruff.lint.isort]
+known-first-party = ["xllm", "xllm_omni"]
 
 [tool.ruff.format]
 docstring-code-format = true

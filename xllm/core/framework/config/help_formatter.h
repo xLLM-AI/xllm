@@ -30,18 +30,21 @@ class HelpFormatter {
  public:
   [[nodiscard]] static const std::vector<OptionCategory>& option_categories();
 
-  static std::string generate_help() {
+  static std::string generate_help(const OptionCategory* extra = nullptr) {
     std::ostringstream oss;
 
-    oss << "REQUIRED OPTIONS:\n";
-    oss << "  --model <PATH>: Path to the model directory. This is "
-           "the only required flag.\n\n";
+    oss << "MODEL PATH:\n";
+    oss << "  MODEL_PATH: Path to the model directory.\n\n";
 
     oss << "HELP OPTIONS:\n";
     oss << "  -h, --help: Display this help message and exit.\n\n";
 
     // Print flags(options) by category
-    for (const OptionCategory& option_category : option_categories()) {
+    auto categories = option_categories();
+    if (extra) {
+      categories.push_back(*extra);
+    }
+    for (const OptionCategory& option_category : categories) {
       std::ostringstream category_oss;
 
       for (const std::string& option_name : option_category.option_names) {
@@ -71,11 +74,13 @@ class HelpFormatter {
     return oss.str();
   }
 
-  static void print_help() { std::cout << generate_help(); }
+  static void print_help(const OptionCategory* extra = nullptr) {
+    std::cout << generate_help(extra);
+  }
 
   static void print_usage() {
-    std::cout << "USAGE: xllm --model <PATH> [OPTIONS]\n";
-    std::cout << "Try 'xllm --help' for more information.\n";
+    std::cout << "USAGE: xllm serve MODEL_PATH [OPTIONS]\n";
+    std::cout << "Try 'xllm serve --help' for more information.\n";
   }
 
   static void print_error(const std::string& error_msg) {

@@ -47,6 +47,18 @@ WorkerTransport::WorkerTransport(const std::string& worker_address,
 
 WorkerTransport::~WorkerTransport() = default;
 
+google::protobuf::RpcChannel& WorkerTransport::rpc_channel() {
+  return channel_->rpc_channel();
+}
+
+SharedMemoryTransport* WorkerTransport::input_shared_memory() const {
+  return channel_->input_shared_memory();
+}
+
+SharedMemoryTransport* WorkerTransport::output_shared_memory() const {
+  return channel_->output_shared_memory();
+}
+
 bool WorkerTransport::hello() { return channel_->hello(); }
 
 bool WorkerTransport::allocate_kv_cache(const KVCacheAllocation& allocation) {
@@ -108,12 +120,6 @@ void WorkerTransport::execute_llm_model_async(
     folly::Promise<std::optional<RawForwardOutput>>& promise,
     ForwardInputEncoding* encoding) {
   channel_->execute_llm_model_async(input, promise, encoding);
-}
-
-void WorkerTransport::execute_dit_model_async(
-    const DiTForwardInput& input,
-    folly::Promise<std::optional<RawForwardOutput>>& promise) {
-  channel_->execute_dit_model_async(input, promise);
 }
 
 void WorkerTransport::execute_vlm_model_async(

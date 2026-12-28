@@ -32,6 +32,7 @@ limitations under the License.
 #include "core/framework/parallel_state/parallel_args.h"
 #include "core/kv_cache/manager/kv_cache_manager.h"
 #include "core/kv_cache/transfer/kv_store_backend.h"
+#include "core/runtime/forward_params.h"
 #include "core/transport/worker_transport.h"
 #include "kv_cache.pb.h"
 #if defined(USE_CUDA) || defined(USE_MLU) || defined(USE_DCU)
@@ -42,6 +43,39 @@ limitations under the License.
 #include "server/xllm_server_registry.h"
 
 namespace xllm {
+namespace {
+
+WorkerType resolve_worker_type(const runtime::Options& options) {
+  const auto& task = options.task_type();
+  if (options.backend() == "llm") {
+    if (task == "generate") {
+      return WorkerType::LLM;
+    }
+    if (task == "embed") {
+      return WorkerType::ELM;
+    }
+  } else if (options.backend() == "vlm") {
+    if (task == "generate") {
+      return WorkerType::VLM;
+    }
+    if (task == "embed") {
+      return WorkerType::EVLM;
+    }
+    if (task == "mm_embed") {
+      return WorkerType::MMEVLM;
+    }
+  }
+  LOG(FATAL) << "Unsupported task " << task << " for backend "
+             << options.backend();
+}
+
+}  // namespace
+
+WorkerTransport& DistributedWorkerManager::worker_transport(size_t rank) const {
+  auto* remote = dynamic_cast<RemoteWorker*>(worker_clients_.at(rank).get());
+  CHECK(remote != nullptr) << "Rank " << rank << " has no remote transport";
+  return remote->transport();
+}
 
 bool DistributedWorkerManager::init_model(const std::string& model_path,
                                           int32_t random_seed,
@@ -96,6 +130,16 @@ void DistributedWorkerManager::connect_global_kv_store(
 
 DistributedWorkerManager::DistributedWorkerManager(
     const runtime::Options& options)
+    : DistributedWorkerManager(options,
+                               resolve_worker_type(options),
+                               /*factory=*/{},
+                               /*additional_collective=*/nullptr) {}
+
+DistributedWorkerManager::DistributedWorkerManager(
+    const runtime::Options& options,
+    WorkerType worker_type,
+    WorkerEndpointFactory factory,
+    std::shared_ptr<google::protobuf::Service> additional_collective)
     : collective_server_name_("CollectiveServer" +
                               std::to_string(options.server_idx())),
       worker_ready_(options.devices().size()) {
@@ -116,9 +160,10 @@ DistributedWorkerManager::DistributedWorkerManager(
     ready.store(false, std::memory_order_relaxed);
   }
 
-  start_worker_servers(options);
+  start_worker_servers(options, worker_type, factory);
   if (options.node_rank() == 0) {
-    connect_worker_clients(options, master_node_addr);
+    connect_worker_clients(
+        options, master_node_addr, std::move(additional_collective));
     start_health_checks();
   }
   wait_for_worker_servers();
@@ -417,7 +462,9 @@ void setup_numa_affinity_and_isolation(
 }  // namespace
 
 void DistributedWorkerManager::start_worker_servers(
-    const runtime::Options& options) {
+    const runtime::Options& options,
+    WorkerType worker_type,
+    const WorkerEndpointFactory& factory) {
   const auto& devices = options.devices();
 
 #if defined(USE_CUDA) || defined(USE_MLU) || defined(USE_DCU)
@@ -437,57 +484,15 @@ void DistributedWorkerManager::start_worker_servers(
   /* TODO(CP): support smem  + CP */
   const int32_t dp_local_tp_size = world_size / dp_size;
 
-  const std::string& model_backend = options.backend();
-  if (model_backend == "dit") {
-    const int32_t tp_size = options.tp_size();
-    const int32_t sp_size = options.sp_size();
-    const int32_t cfg_size = options.cfg_size();
-    const int32_t vae_size = options.vae_size();
-    const int32_t text_encoder_tp_size = options.text_encoder_tp_size();
-    LOG(INFO) << "Multi-node serving world_size = " << world_size
-              << ", each_node_ranks = " << each_node_ranks
-              << ", current node rank = " << options.node_rank()
-              << ", nnodes = " << options.nnodes() << ", dp_size = " << dp_size
-              << ", tp_size = " << tp_size << ", sp_size = " << sp_size
-              << ", cfg_size = " << cfg_size << ", vae_size = " << vae_size
-              << ", text_encoder_tp_size = " << text_encoder_tp_size;
-  } else {
-    LOG(INFO) << "Multi-node serving world_size = " << world_size
-              << ", each_node_ranks = " << each_node_ranks
-              << ", current node rank = " << options.node_rank()
-              << ", nnodes = " << options.nnodes() << ", dp_size = " << dp_size
-              << ", cp_size = " << cp_size << ", ep_size = " << ep_size
-              << ", tp_size = " << dp_local_tp_size;
-  }
+  LOG(INFO) << "Multi-node serving world_size = " << world_size
+            << ", each_node_ranks = " << each_node_ranks
+            << ", current node rank = " << options.node_rank()
+            << ", nnodes = " << options.nnodes() << ", dp_size = " << dp_size
+            << ", cp_size = " << cp_size << ", ep_size = " << ep_size
+            << ", tp_size = " << dp_local_tp_size;
 
   runtime::Options worker_server_options = options;
   worker_server_options.world_size(world_size);
-  WorkerType worker_type("LLM");
-  if (model_backend == "llm") {
-    if (options.task_type() == "generate") {
-      worker_type = WorkerType::LLM;
-    } else if (options.task_type() == "embed") {
-      worker_type = WorkerType::ELM;
-    } else {
-      LOG(FATAL) << "Unsupported " << options.task_type()
-                 << " for llm model backend";
-    }
-  } else if (model_backend == "vlm") {
-    if (options.task_type() == "generate") {
-      worker_type = WorkerType::VLM;
-    } else if (options.task_type() == "embed") {
-      worker_type = WorkerType::EVLM;
-    } else if (options.task_type() == "mm_embed") {
-      worker_type = WorkerType::MMEVLM;
-    } else {
-      LOG(FATAL) << "Unsupported " << options.task_type()
-                 << " for vlm model backend";
-    }
-  } else if (model_backend == "dit") {
-    worker_type = WorkerType::DIT;
-  } else {
-    LOG(FATAL) << "Unsupported " << model_backend << " in multi-node.";
-  }
   // Launch every local server before waiting for cluster registration.
   worker_servers_.reserve(devices.size());
   for (int32_t i = 0; i < each_node_ranks; ++i) {
@@ -515,27 +520,31 @@ void DistributedWorkerManager::start_worker_servers(
                                        devices[i],
                                        worker_server_options,
                                        worker_type,
-                                       use_spawn_worker));
+                                       use_spawn_worker,
+                                       factory));
   }
 }
 
 void DistributedWorkerManager::connect_worker_clients(
     const runtime::Options& options,
-    const std::string& master_node_addr) {
+    const std::string& master_node_addr,
+    std::shared_ptr<google::protobuf::Service> additional_collective) {
   const auto& devices = options.devices();
   const int32_t each_node_ranks = static_cast<int32_t>(devices.size());
   const int32_t world_size = each_node_ranks * options.nnodes();
   const int32_t dp_local_tp_size = world_size / options.dp_size();
-  collective_service_ = std::make_shared<CollectiveService>(world_size);
+  auto collective_service = std::make_shared<CollectiveService>(world_size);
   XllmServer* collective_server =
       ServerRegistry::get_instance().register_server(collective_server_name_);
-  CHECK(collective_server->start(
-      collective_service_, master_node_addr, collective_server_name_))
+  CHECK(collective_server->start(collective_service,
+                                 master_node_addr,
+                                 collective_server_name_,
+                                 std::move(additional_collective)))
       << "Failed to start collective server on address: " << master_node_addr;
 
-  const auto worker_addrs_map = collective_service_->wait();
+  const auto worker_addrs_map = collective_service->wait();
   shares_fabric_host_storage_ =
-      world_size > 1 && collective_service_->workers_share_ipc_namespace();
+      world_size > 1 && collective_service->workers_share_ipc_namespace();
   worker_clients_.reserve(world_size);
   for (int32_t rank = 0; rank < world_size; ++rank) {
     const auto it = worker_addrs_map.find(rank);

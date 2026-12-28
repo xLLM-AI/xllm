@@ -45,7 +45,8 @@ class WorkerServer {
                const torch::Device& d,
                const runtime::Options& options,
                WorkerType worker_type,
-               bool use_spawn_worker = false);
+               bool use_spawn_worker = false,
+               WorkerEndpointFactory factory = {});
 
   virtual ~WorkerServer();
 
@@ -59,7 +60,8 @@ class WorkerServer {
                      const torch::Device& d,
                      ParallelArgs startup_parallel_args,
                      int32_t local_rank,
-                     WorkerType worker_type);
+                     WorkerType worker_type,
+                     WorkerEndpointFactory factory);
 
   void create_spawn_server(int32_t local_rank,
                            std::atomic<bool>& done,

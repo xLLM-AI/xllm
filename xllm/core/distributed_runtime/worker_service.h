@@ -19,23 +19,30 @@ limitations under the License.
 #include <vector>
 
 #include "core/common/types.h"
+#include "core/distributed_runtime/worker_endpoint.h"
 #include "core/transport/shared_memory_transport.h"
 #include "runtime/worker.h"
-#include "worker.pb.h"
 
 namespace xllm {
 
-class WorkerService : public proto::DistributeWorker {
+class CollectiveCommunicator;
+
+class WorkerService final : public WorkerEndpoint {
  public:
   WorkerService(runtime::Options options, const torch::Device& device);
   WorkerService(runtime::Options options,
                 const torch::Device& device,
                 std::unique_ptr<Worker> worker);
 
-  virtual ~WorkerService();
+  ~WorkerService() override;
+
+  void initialize(const ParallelArgs& startup,
+                  WorkerType type,
+                  std::unique_ptr<SharedMemoryTransport> input,
+                  std::unique_ptr<SharedMemoryTransport> output) override;
 
   // Call after RPC ingress stops and before joining outstanding requests.
-  void begin_shutdown();
+  void begin_shutdown() override;
 
   void set_worker(std::unique_ptr<Worker> worker);
 
@@ -134,11 +141,6 @@ class WorkerService : public proto::DistributeWorker {
                        proto::VLMForwardResponse* response,
                        ::google::protobuf::Closure* done) override;
 
-  void ExecuteDITModel(::google::protobuf::RpcController* controller,
-                       const proto::DITForwardRequest* request,
-                       proto::DITForwardResponse* response,
-                       ::google::protobuf::Closure* done) override;
-
   void GetLastLLMStepResult(::google::protobuf::RpcController* controller,
                             const proto::Empty* request,
                             proto::LLMForwardResponse* response,
@@ -190,7 +192,6 @@ class WorkerService : public proto::DistributeWorker {
       ForwardInput& input,
       ForwardOutput& cpu_output,
       std::vector<SpeculativeTokenStats>& speculative_token_stats);
-  void step_dit_model(const DiTForwardInput& input, ForwardOutput& cpu_output);
 
   void collect_llm_output(const ForwardOutput& output,
                           ForwardOutput& cpu_output,
@@ -201,7 +202,6 @@ class WorkerService : public proto::DistributeWorker {
 
   void poll_llm_shm(std::unique_ptr<SharedMemoryTransport> output_shm_manager);
   void poll_vlm_shm(std::unique_ptr<SharedMemoryTransport> output_shm_manager);
-  void poll_dit_shm(std::unique_ptr<SharedMemoryTransport> output_shm_manager);
 
   DISALLOW_COPY_AND_ASSIGN(WorkerService);
 
@@ -215,6 +215,7 @@ class WorkerService : public proto::DistributeWorker {
 
   std::unique_ptr<Stream> stream_;
 
+  std::unique_ptr<CollectiveCommunicator> communicator_;
   std::unique_ptr<Worker> worker_;
 
   std::unique_ptr<SharedMemoryTransport> input_shm_manager_;

@@ -58,7 +58,7 @@ def _read_json(path: str) -> dict[str, object]:
 def _infer_model_type(model_path: str) -> str:
     config_path = os.path.join(model_path, "config.json")
     if not os.path.exists(config_path):
-        raise ValueError("config.json or model_index.json is required for backend detection")
+        raise ValueError("LLM requires a config.json file for backend detection")
     data = _read_json(config_path)
     model_type = data.get("model_type")
     if not model_type:
@@ -69,9 +69,7 @@ def _infer_model_type(model_path: str) -> str:
 def _get_model_backend(model_type: str) -> str:
     get_backend = getattr(xllm_export, "get_model_backend", None)
     if not callable(get_backend):
-        raise ValueError(
-            "xllm_export.get_model_backend is not available. Please rebuild xllm_export or explicitly specify backend."
-        )
+        raise ValueError("xllm_export.get_model_backend is not available. Please rebuild xllm_export.")
     try:
         backend = get_backend(model_type)
     except Exception as exc:
@@ -82,10 +80,4 @@ def _get_model_backend(model_type: str) -> str:
 
 
 def _infer_backend(model_path: str) -> str:
-    model_index_path = os.path.join(model_path, "model_index.json")
-    if os.path.exists(model_index_path):
-        data = _read_json(model_index_path)
-        if "_diffusers_version" in data:
-            return "dit"
-
     return _get_model_backend(_infer_model_type(model_path))

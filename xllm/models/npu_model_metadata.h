@@ -42,14 +42,6 @@ namespace xllm::npu::model {
 REGISTER_MODEL_BACKEND(DFlashDraftModel, "llm");
 REGISTER_MODEL_BACKEND(DFlash2DraftModel, /*Backend=*/"llm");
 REGISTER_MODEL_BACKEND(DSparkDraftModel, "llm");
-REGISTER_MODEL_BACKEND(FluxPipeline, "dit");
-REGISTER_MODEL_BACKEND(FluxFillPipeline, "dit");
-REGISTER_MODEL_BACKEND(FluxControlPipeline, "dit");
-REGISTER_MODEL_BACKEND(Flux2Pipeline, "dit");
-REGISTER_MODEL_BACKEND(MiniMaxH3ModularPipeline, "dit");
-REGISTER_MODEL_BACKEND(QwenImageEditPipeline, "dit");
-REGISTER_MODEL_BACKEND(QwenImageEditPlusPipeline, "dit");
-REGISTER_MODEL_BACKEND(WanImageToVideoPipeline, "dit");
 REGISTER_MODEL_BACKEND(deepseek_v2, "llm");
 REGISTER_MODEL_BACKEND(deepseek_v3, "llm");
 REGISTER_MODEL_BACKEND(deepseek_v32, "llm");
@@ -73,18 +65,6 @@ REGISTER_MODEL_BACKEND(mistral3, "vlm");
 REGISTER_MODEL_BACKEND(qwen2_vl, "vlm");
 REGISTER_MODEL_BACKEND(qwen3_eagle3, "llm");
 REGISTER_MODEL_BACKEND(qwen3_vl_moe, "vlm");
-
-// The DiT worker selects the transformer dtype before Python loads the weights.
-REGISTER_MODEL_ARGS(FluxTransformer2DModel,
-                    [&] { LOAD_ARG_OR(dtype, "dtype", "bfloat16"); });
-REGISTER_MODEL_ARGS(Flux2Transformer2DModel,
-                    [&] { LOAD_ARG_OR(dtype, "dtype", "bfloat16"); });
-REGISTER_MODEL_ARGS(QwenImageTransformer2DModel,
-                    [&] { LOAD_ARG_OR(dtype, "dtype", "bfloat16"); });
-REGISTER_MODEL_ARGS(WanTransformer3DModel,
-                    [&] { LOAD_ARG_OR(dtype, "dtype", "bfloat16"); });
-REGISTER_MODEL_ARGS(MiniMaxH3Transformer3DModel,
-                    [&] { LOAD_ARG_OR(dtype, "dtype", "bfloat16"); });
 
 REGISTER_MODEL_ARGS(deepseek_v2, [&] {
   LOAD_ARG_OR(model_type, "model_type", "deepseek_v2");

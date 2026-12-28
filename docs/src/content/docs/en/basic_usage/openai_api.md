@@ -23,7 +23,7 @@ source /usr/local/Ascend/nnal/atb/set_env.sh
 export ASCEND_RT_VISIBLE_DEVICES=0
 export HCCL_IF_BASE_PORT=43432
 
-xllm --model=/path/to/Qwen3-8B \
+xllm serve /path/to/Qwen3-8B \
   --model_id=Qwen3-8B \
   --model_impl=python \
   --npu_kernel_backend=TORCH \
@@ -32,7 +32,6 @@ xllm --model=/path/to/Qwen3-8B \
   --port=18000 \
   --master_node_addr=127.0.0.1:9748 \
   --nnodes=1 \
-  --node_rank=0 \
   --block_size=128 \
   --max_memory_utilization=0.86 \
   --enable_prefix_cache=false \
@@ -45,7 +44,7 @@ xllm --model=/path/to/Qwen3-8B \
 
 Wait for model loading to finish, then run the client examples in another terminal. The example binds to loopback. For remote clients, set `--host` to a reachable server address and use that address as `HOST` below.
 
-`--model` is the weights path; `--model_id` is the name used in requests. If `--model_id` is omitted, xLLM uses the final directory name of the model path. Query `/v1/models` to confirm the accepted ID:
+The path after `serve` points to the weights. Clients use `--model_id` to identify the model. If `--model_id` is omitted, xLLM uses the final directory name of the model path. Query `/v1/models` to confirm the accepted ID:
 
 ```bash
 export HOST=127.0.0.1

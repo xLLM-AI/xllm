@@ -155,22 +155,6 @@ class Options {
   // Default set as 1
   PROPERTY(int32_t, tp_size) = 1;
 
-  // sequence parallelism size
-  // Default set as 1
-  PROPERTY(int32_t, sp_size) = 1;
-
-  // classifier-free guidance parallelism size
-  // Default set as 1
-  PROPERTY(int32_t, cfg_size) = 1;
-
-  // vae patch parallelism size
-  // Default set as 1
-  PROPERTY(int32_t, vae_size) = 1;
-
-  // text encoder tensor parallelism size
-  // Default set as 1
-  PROPERTY(int32_t, text_encoder_tp_size) = 1;
-
   // enable enable_schedule_overlap to improve runtime execution efficiency.
   PROPERTY(bool, enable_schedule_overlap) = true;
 
@@ -261,10 +245,6 @@ class Options {
 
   // Layer wise H2D copy batchs
   PROPERTY(uint32_t, layers_wise_copy_batchs) = 4;
-
-  // dit
-  // max requests per batch
-  PROPERTY(int, max_requests_per_batch) = 0;
 
   // start with offline inference, default is false
   PROPERTY(bool, enable_offline_inference) = false;

@@ -30,7 +30,7 @@ export OMP_NUM_THREADS=8
 export HCCL_BUFFSIZE=256
 
 xllm serve \
-  --nnodes=4 --backend=dit --model="$MODEL_PATH" --model_id=wan21-i2v \
+  --nnodes=4 --model="$MODEL_PATH" --model_id=wan21-i2v \
   --model_impl=python --tp_size=2 --sp_size=2 --cfg_size=1 --vae_size=1 \
   --text_encoder_tp_size=1 --max_requests_per_batch=1 \
   --enable_graph=false --enable_rolling_load=false \

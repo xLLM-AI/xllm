@@ -138,17 +138,6 @@ RemoteWorker::step_remote_async(
   return future;
 }
 
-folly::SemiFuture<std::optional<RawForwardOutput>>
-RemoteWorker::step_remote_async(const DiTForwardInput& input) {
-  folly::Promise<std::optional<RawForwardOutput>> promise;
-  auto future = promise.getSemiFuture();
-  threadpool_.schedule(
-      [this, input = input, promise = std::move(promise)]() mutable {
-        transport_->execute_dit_model_async(input, promise);
-      });
-  return future;
-}
-
 folly::SemiFuture<folly::Unit> RemoteWorker::process_group_test_async() {
   folly::Promise<folly::Unit> promise;
   auto future = promise.getSemiFuture();

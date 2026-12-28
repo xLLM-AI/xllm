@@ -30,7 +30,8 @@ const std::optional<JsonReader>& get_parsed_json_config();
 
 bool is_flag_specified(const char* flag_name);
 
-void dump_startup_config();
+using AppendConfig = void (*)(nlohmann::ordered_json&);
+void dump_startup_config(AppendConfig append = nullptr);
 
 }  // namespace xllm::config
 

@@ -84,49 +84,6 @@ target_link_options(llm_request_factory_test
 
 cc_test(
   NAME
-    dit_media_sources_test
-  CPU_ONLY
-  SRCS
-    dit_media_sources_test.cpp
-  DEPS
-    :request
-    GTest::gtest_main
-)
-
-cc_test(
-  NAME
-    dit_tensor_sources_test
-  SRCS
-    dit_tensor_sources_test.cpp
-  DEPS
-    :request
-    GTest::gtest_main
-)
-
-cc_test(
-  NAME
-    dit_request_params_test
-  CPU_ONLY
-  SRCS
-    dit_request_params_test.cpp
-  DEPS
-    :request
-    GTest::gtest_main
-)
-
-cc_test(
-  NAME
-    dit_request_test
-  CPU_ONLY
-  SRCS
-    dit_request_test.cpp
-  DEPS
-    :request
-    GTest::gtest_main
-)
-
-cc_test(
-  NAME
     stopping_checker_test
   CPU_ONLY
   SRCS

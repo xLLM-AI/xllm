@@ -20,10 +20,6 @@ cc_library(
   NAME
     batch
   HDRS
-    dit_batch.h
-    dit_batch_factory.h
-    dit_forward_input_builder.h
-    dit_forward_input_factory.h
     batch_input_data.h
     batch.h
     batch_group.h
@@ -38,10 +34,6 @@ cc_library(
     sampling_input_builder.h
     shared_kv_mapping_tracker.h
   SRCS
-    dit_batch.cpp
-    dit_batch_factory.cpp
-    dit_forward_input_builder.cpp
-    dit_forward_input_factory.cpp
     batch.cpp
     batch_group.cpp
     batch_state.cpp

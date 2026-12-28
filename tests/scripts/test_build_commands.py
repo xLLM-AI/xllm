@@ -61,10 +61,37 @@ class BuildCommandsTest(unittest.TestCase):
     def _build_targets(self, command: Command) -> None:
         command.build_cmake_targets(self.ext, [], ["--config", "Release", "-j8"], self.env, str(self.extdir))
 
-    def test_product_build_excludes_tests_and_shares_one_build_invocation(self) -> None:
-        command = self._command(self.setup.ExtBuild)
-        for export in (True, False):
-            with self.subTest(export=export), ExitStack() as stack:
+    def test_packaged_launcher_runs_without_the_checkout(self) -> None:
+        distribution = Distribution(
+            {"script_name": "setup.py", "packages": ["xllm", "xllm.entrypoints"], "py_modules": ["scripts.logger"]}
+        )
+        command = self.setup.BuildPy(distribution)
+        command.build_lib = str(self.extdir.parent)
+        command.ensure_finalized()
+        command.run()
+
+        args = ["serve", "/models/chat", "--binary-path", sys.executable, "--dry-run"]
+        for module in ("xllm", "xllm.launch_server"):
+            with self.subTest(module=module):
+                result = subprocess.run(
+                    [sys.executable, "-ES", "-m", module, *args],
+                    cwd=command.build_lib,
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                    check=False,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("--model=/models/chat", result.stderr)
+
+    def test_product_build_stages_omni_after_the_host(self) -> None:
+        for device, export, action in (
+            ("npu", True, "build"),
+            ("npu", False, "build"),
+            ("cuda", True, "build_py"),
+        ):
+            with self.subTest(device=device, export=export), ExitStack() as stack:
+                command = self._command(self.setup.ExtBuild, device)
                 stack.enter_context(mock.patch.object(self.setup, "BUILD_EXPORT", export))
                 for stage in (
                     "_stage_native_sdk",
@@ -87,7 +114,7 @@ class BuildCommandsTest(unittest.TestCase):
                     "cmake", str(self.cmake_dir), str(self.extdir), self.env
                 )
 
-                configure, build = call.call_args_list
+                configure, build, omni = call.call_args_list
                 self.assertEqual(configure.args[0][-1], "-DBUILD_TESTING=OFF")
                 targets = build.args[0][build.args[0].index("--target") + 1 :]
                 expected = ["xllm", "mooncake_master", "mooncake_client", "stage_mooncake_ha_runtime"]
@@ -95,6 +122,12 @@ class BuildCommandsTest(unittest.TestCase):
                     expected.append("export_module")
                 self.assertEqual(targets, expected)
                 self.assertEqual(build.kwargs["env"], self.env)
+                self.assertEqual(
+                    omni.args[0],
+                    [sys.executable, "setup.py", action, "--build-lib", str(self.extdir.parent)],
+                )
+                self.assertEqual(Path(omni.kwargs["cwd"]), self.root / "xllm-omni")
+                self.assertEqual(omni.kwargs["env"]["XLLM_BUILD_DIR"], str(self.cmake_dir))
 
         self.assertFalse((self.root / "build" / "xllm").exists())
 

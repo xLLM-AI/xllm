@@ -12,7 +12,7 @@ sidebar:
 python setup.py install
 ```
 
-模型路径可以直接放在 `serve` 后，例如 `xllm serve /path/to/model`。原有的 `--model=/path/to/model` 和 `--model /path/to/model` 写法仍然支持；不要同时使用位置参数和 `--model` 指定模型。
+使用 `xllm serve /path/to/model` 启动服务。运行 `xllm serve --help` 查看启动参数，运行 `xllm serve /path/to/model --help` 查看该模型的参数。启动器会自动为各进程分配 rank。
 
 需要指定 Python 环境时，可以使用等价的包启动命令：
 

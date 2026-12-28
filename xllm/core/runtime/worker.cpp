@@ -33,7 +33,6 @@ limitations under the License.
 #include "framework/state_dict/state_dict.h"
 #include "runtime/dflash2_worker_impl.h"
 #include "runtime/dflash_worker_impl.h"
-#include "runtime/dit_worker_impl.h"
 #include "runtime/dspark_worker_impl.h"
 #include "runtime/eagle3_worker_impl.h"
 #include "runtime/embed_vlm_worker_impl.h"
@@ -84,8 +83,6 @@ Worker::Worker(const ParallelArgs& parallel_args,
     impl_ = new EmbedVLMWorkerImpl(parallel_args, device, options);
   } else if (worker_type == WorkerType::MMEVLM) {
     impl_ = new MMEmbedVLMWorkerImpl(parallel_args, device, options);
-  } else if (worker_type == WorkerType::DIT) {
-    impl_ = new DiTWorkerImpl(parallel_args, device, options);
   } else {
     LOG(ERROR) << "Unknown worker type, please check logic";
   }
@@ -158,11 +155,6 @@ std::tuple<int64_t, int64_t> Worker::estimate_kv_cache_capacity() {
 
 folly::SemiFuture<std::optional<ForwardOutput>> Worker::step_async(
     const ForwardInput& inputs) {
-  return impl_->step_async(inputs);
-}
-
-folly::SemiFuture<std::optional<ForwardOutput>> Worker::step_async(
-    const DiTForwardInput& inputs) {
   return impl_->step_async(inputs);
 }
 

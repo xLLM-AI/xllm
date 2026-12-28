@@ -47,10 +47,6 @@ class ParallelConfig final {
          "kv_split_size",
          "layerwise_split_size",
          "tp_size",
-         "sp_size",
-         "cfg_size",
-         "vae_size",
-         "text_encoder_tp_size",
          "communication_backend",
          "enable_mm_encoder_dp",
          "enable_multi_stream_parallel",
@@ -70,14 +66,6 @@ class ParallelConfig final {
   PROPERTY(int32_t, layerwise_split_size) = 1;
 
   PROPERTY(int64_t, tp_size) = 1;
-
-  PROPERTY(int64_t, sp_size) = 1;
-
-  PROPERTY(int64_t, cfg_size) = 1;
-
-  PROPERTY(int64_t, vae_size) = 1;
-
-  PROPERTY(int64_t, text_encoder_tp_size) = 1;
 
   PROPERTY(std::string, communication_backend) = "hccl";
 

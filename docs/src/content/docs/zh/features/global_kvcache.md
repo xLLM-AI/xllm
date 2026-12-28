@@ -267,7 +267,7 @@ sequenceDiagram
 
 #### 启动 LMCache 服务
 
-昇腾镜像需包含 LMCache 和 LMCache-Ascend v0.5.9、Mooncake TE。在存储端分别启动两个进程，`CACHE_HOST` 填 Worker 可达的存储 IP，`/data` 挂载支持直接 I/O 的可写卷。
+昇腾镜像需包含 LMCache 和 LMCache-Ascend v0.5.9、Mooncake Transfer Engine。在存储端分别启动两个进程，`CACHE_HOST` 填 Worker 可达的存储 IP，`/data` 挂载支持直接 I/O 的可写卷。
 
 ```bash
 lmcache coordinator --host 127.0.0.1 --port 8090 --chunk-size 128 &
@@ -368,7 +368,7 @@ mooncake_client \
   --metadata_server=P2PHANDSHAKE \
   --protocol=tcp
 
-/path/to/xllm \
+xllm serve /path/to/model \
   --enable_prefix_cache=true \
   --host_blocks_factor=4 \
   --kv_store_config='{"backend":"mooncake","endpoint":"'"${MOONCAKE_HA_ENTRY}"'","metadata_server":"P2PHANDSHAKE","local_hostname":"127.0.0.1:12345"}'
@@ -397,8 +397,7 @@ xllm-service \
 ### Fused xLLM 示例
 
 ```bash
-/path/to/xllm \
-  --model=/path/to/model \
+xllm serve /path/to/model \
   --model_id=my-model-revision-v1 \
   --enable_prefix_cache=true \
   --host_blocks_factor=4 \
@@ -418,7 +417,7 @@ Worker 的 Store 客户端端口为 `kv_store_config.local_hostname` 的基础�
 两个角色都需要正常配置 [PD 分离](/zh/features/disagg_pd/)参数并开启 Store。Prefill 和 Decode 必须使用不同的 `kv_store_config.local_hostname` 基础端口：
 
 ```bash
-/path/to/xllm \
+xllm serve /path/to/model \
   --enable_disagg_pd=true \
   --instance_role=PREFILL \
   --kv_cache_transfer_mode=PUSH \
@@ -439,7 +438,7 @@ Worker 的 Store 客户端端口为 `kv_store_config.local_hostname` 的基础�
 Decode 使用不同的本地 endpoint 区间开启 Store：
 
 ```bash
-/path/to/xllm \
+xllm serve /path/to/model \
   --enable_disagg_pd=true \
   --instance_role=DECODE \
   --kv_cache_transfer_mode=PUSH \

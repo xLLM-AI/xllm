@@ -41,21 +41,16 @@ class PackedForwardCodec final {
 
   static bool can_write_input(const ForwardInput& input, size_t capacity);
 
-  static bool can_write_input(const DiTForwardInput& input, size_t capacity);
   bool input_write(const ForwardInput& input);
 
-  bool input_write(const DiTForwardInput& input);
   bool input_read(ForwardInput& input,
                   const torch::Device& device,
                   InputDeviceMaterializationPolicy policy);
 
-  bool input_read(DiTForwardInput& input);
   bool write_token_output(const ForwardOutput& output,
                           const std::vector<SpeculativeTokenStats>& stats,
                           const char* domain);
   bool read_token_output(RawForwardOutput& output, const char* domain);
-  bool dit_output_write(const DiTForwardOutput& output);
-  bool dit_output_read(RawForwardOutput& output);
 
  private:
   bool write_token_input(const ForwardInput& input);

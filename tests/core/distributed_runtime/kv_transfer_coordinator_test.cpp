@@ -33,6 +33,7 @@ limitations under the License.
 #include <vector>
 
 #include "core/distributed_runtime/distributed_worker_manager.h"
+#include "core/runtime/worker_client.h"
 
 namespace xllm {
 namespace {

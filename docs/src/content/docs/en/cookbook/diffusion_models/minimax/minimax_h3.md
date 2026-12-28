@@ -39,7 +39,7 @@ export OMP_NUM_THREADS=8 HCCL_BUFFSIZE=256
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 
 xllm serve \
-  --nnodes="$N" --backend=dit --model="$MODEL_PATH" --model_id=minimax-h3 \
+  --nnodes="$N" --model="$MODEL_PATH" --model_id=minimax-h3 \
   --model_impl=python --dit_h3_task_type=fl2va \
   --tp_size="$TP" --sp_size="$SP" --cfg_size=1 \
   --vae_size="$N" --text_encoder_tp_size="$N" \
@@ -228,10 +228,13 @@ Use `video` or `audio` for the corresponding `modality`. Check
 
 ## Offline W8A8 weights
 
-Export from the repository root using CPU PyTorch and safetensors:
+Use CPU PyTorch and safetensors to export the weights. The xLLM wheel
+includes `xllm_omni`. To use a source checkout instead, first run
+`(cd xllm-omni && python setup.py build_py --build-lib ../build/omni-python)`
+at the repository root and add `$PWD/build/omni-python` to `PYTHONPATH`.
 
 ```bash
-python tools/quantize_minimax_h3.py \
+python -m xllm_omni.python.dit.quantize_minimax_h3 \
   --input-dir /path/to/MiniMax-H3 \
   --output-dir /path/to/MiniMax-H3-W8A8 \
   --component transformer

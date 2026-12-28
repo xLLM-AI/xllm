@@ -99,8 +99,7 @@ export XLLM_STORE_LOCAL_HOSTNAME=10.0.3.31:12345
 
 source scripts/kvcache_store/xllm_mooncake_ha_args.sh
 
-/path/to/xllm \
-  --model=/path/to/model \
+xllm serve /path/to/model \
   --model_id=my-model \
   "${XLLM_MOONCAKE_HA_ARGS[@]}"
 ```

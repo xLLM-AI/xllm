@@ -477,15 +477,6 @@ class ImageVideoArgs final {
   PROPERTY(int64_t, mm_pad_token_id) = 0;
 };
 
-// Diffusion transformer architecture.
-class DitArgs final {
- public:
-  REFLECT_PROPERTIES(DitArgs);
-
-  PROPERTY(float, norm_eps) = 1e-5f;
-  PROPERTY(int64_t, text_dim) = 4096;
-};
-
 struct ModelArgs {
   // Expose every plain-data field to the generic property reflection layer so
   // the embedded Python model executor can receive the full, already-parsed
@@ -870,11 +861,6 @@ struct ModelArgs {
   FORWARD_PROPERTY(bool, norm_before_residual, speculative_args);
   FORWARD_PROPERTY(bool, norm_output, speculative_args);
   FORWARD_PROPERTY(bool, fc_norm, speculative_args);
-
-  PROPERTY(DitArgs, dit_args);
-
-  FORWARD_PROPERTY(float, norm_eps, dit_args);
-  FORWARD_PROPERTY(int64_t, text_dim, dit_args);
 };
 
 enum class AttentionLayerKind { FULL, LINEAR };
