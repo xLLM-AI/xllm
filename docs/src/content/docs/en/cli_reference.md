@@ -404,6 +404,16 @@ flag defaults to false and leaves fixed-width MTP unchanged when disabled.
 | `dit_debug_print` | `bool` | `false` | Whether to print debug information for DiT models. |
 | `dit_generation_image_area_max` | `int64` | `0` | Maximum allowed image area (`width * height`) for image generation requests. `0` means no limit. |
 | `dit_h3_task_type` | `string` | `"fl2va"` | MiniMax-H3 task type: `fl2va` or `ref2va`. |
+| `dit_h3_da_enabled` | `bool` | `false` | Enable the per-request Diffusion Acceleration strategy in the MiniMax-H3 joint audio-video denoising loop. |
+| `dit_h3_da_threshold` | `double` | `0.3` | Cumulative spectral change threshold that triggers a full denoiser refresh. |
+| `dit_h3_da_power` | `double` | `3.0` | Exponent of the radial frequency weight used by the spectral gate. |
+| `dit_h3_da_raic_gain` | `double` | `1.0` | Gain applied to the refresh-anchored integral correction. |
+| `dit_h3_da_velocity_gain` | `double` | `0.5` | Damping factor for state-guided velocity extrapolation. |
+| `dit_h3_da_error_budget` | `double` | `0.0` | Optional residual-feedback error budget; force a full refresh when the predicted cumulative relative drift reaches this value (`0` disables the guard). |
+| `dit_h3_da_warmup_steps` | `int64` | `1` | Number of leading steps forced to run the full denoiser. |
+| `dit_h3_da_tail_steps` | `int64` | `1` | Number of trailing steps forced to run the full denoiser (`0` disables the tail safeguard). |
+| `dit_h3_da_max_reuse_steps` | `int64` | `0` | Maximum consecutive reuse steps (`0` disables the cap). |
+| `dit_h3_da_log_steps` | `bool` | `false` | Emit per-request step logs and summary for Diffusion Acceleration. |
 | `dit_enable_vae_tiling` | `bool` | `false` | Whether to enable VAE tiling. Currently only supported for `qwen-image-edit-plus`. |
 | `dit_vae_image_size` | `int64` | `1048576` | Qwen-Image-Edit-Plus VAE image size used to calculate dimensions. |
 | `dit_sparse_attention_enabled` | `bool` | `false` | Whether to enable block-wise sparse attention / RainFusion for WAN. |

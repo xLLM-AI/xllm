@@ -55,6 +55,16 @@ class DiTConfig final {
          "dit_debug_print",
          "dit_laser_attention_enabled",
          "dit_h3_task_type",
+         "dit_h3_da_enabled",
+         "dit_h3_da_threshold",
+         "dit_h3_da_power",
+         "dit_h3_da_raic_gain",
+         "dit_h3_da_velocity_gain",
+         "dit_h3_da_error_budget",
+         "dit_h3_da_warmup_steps",
+         "dit_h3_da_tail_steps",
+         "dit_h3_da_max_reuse_steps",
+         "dit_h3_da_log_steps",
          "dit_generation_image_area_max",
          "dit_vae_image_size",
          "dit_enable_vae_tiling",
@@ -95,6 +105,26 @@ class DiTConfig final {
   PROPERTY(bool, dit_laser_attention_enabled) = false;
 
   PROPERTY(std::string, dit_h3_task_type) = "fl2va";
+
+  PROPERTY(bool, dit_h3_da_enabled) = false;
+
+  PROPERTY(double, dit_h3_da_threshold) = 0.3;
+
+  PROPERTY(double, dit_h3_da_power) = 3.0;
+
+  PROPERTY(double, dit_h3_da_raic_gain) = 1.0;
+
+  PROPERTY(double, dit_h3_da_velocity_gain) = 0.5;
+
+  PROPERTY(double, dit_h3_da_error_budget) = 0.0;
+
+  PROPERTY(int64_t, dit_h3_da_warmup_steps) = 1;
+
+  PROPERTY(int64_t, dit_h3_da_tail_steps) = 1;
+
+  PROPERTY(int64_t, dit_h3_da_max_reuse_steps) = 0;
+
+  PROPERTY(bool, dit_h3_da_log_steps) = false;
 
   PROPERTY(int64_t, dit_generation_image_area_max) = 0;
 

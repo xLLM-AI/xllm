@@ -391,6 +391,16 @@ engine 从正常回收的结果统计逐位置前缀接受概率
 | `dit_debug_print` | `bool` | `false` | 是否打印 DiT 模型 debug 信息。 |
 | `dit_generation_image_area_max` | `int64` | `0` | 图像生成请求允许的最大图像面积（宽 * 高）；`0` 表示不限制。 |
 | `dit_h3_task_type` | `string` | `"fl2va"` | MiniMax-H3 任务类型：`fl2va` 或 `ref2va`。 |
+| `dit_h3_da_enabled` | `bool` | `false` | 是否在 MiniMax-H3 音视频联合去噪循环中启用按请求隔离的 Diffusion Acceleration 策略。 |
+| `dit_h3_da_threshold` | `double` | `0.3` | 触发完整去噪器刷新的累积频谱变化阈值。 |
+| `dit_h3_da_power` | `double` | `3.0` | 频谱门控径向频率权重的幂指数。 |
+| `dit_h3_da_raic_gain` | `double` | `1.0` | 刷新锚点积分校正增益。 |
+| `dit_h3_da_velocity_gain` | `double` | `0.5` | 状态引导速度外推阻尼系数。 |
+| `dit_h3_da_error_budget` | `double` | `0.0` | 可选的残差反馈误差预算：预测的累积相对漂移达到该值时强制完整刷新（`0` 关闭该保护）。 |
+| `dit_h3_da_warmup_steps` | `int64` | `1` | 开头强制执行完整去噪器的步数。 |
+| `dit_h3_da_tail_steps` | `int64` | `1` | 末尾强制执行完整去噪器的步数（`0` 表示关闭尾部保护）。 |
+| `dit_h3_da_max_reuse_steps` | `int64` | `0` | 最大连续复用步数（`0` 表示不限制）。 |
+| `dit_h3_da_log_steps` | `bool` | `false` | 是否输出按请求的 Diffusion Acceleration 逐步日志与汇总。 |
 | `dit_enable_vae_tiling` | `bool` | `false` | 是否启用 VAE tiling，目前仅支持 `qwen-image-edit-plus`。 |
 | `dit_vae_image_size` | `int64` | `1048576` | Qwen-Image-Edit-Plus VAE 用于计算维度的 image size。 |
 | `dit_sparse_attention_enabled` | `bool` | `false` | 是否为 WAN 启用 block-wise sparse attention / RainFusion。 |
