@@ -15,7 +15,7 @@
 """CUDA quantization kernels.
 
 None of these have a CUDA kernel yet. The signatures are the contract a CUDA
-implementation has to meet; see ``xllm_kernel.ops.quantization`` for the
+implementation has to meet; see ``kernels_npu/quantization.py`` for the
 reference behaviour.
 """
 

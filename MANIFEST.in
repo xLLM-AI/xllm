@@ -12,7 +12,6 @@ recursive-include xllm-omni *.py *.cpp *.h *.proto CMakeLists.txt
 prune xllm-omni/build
 prune xllm-omni/dist
 recursive-include xllm-kernel *.py *.toml *.md *.cpp *.h
-include xllm-kernel/python/xllm_kernel/cuda/triton/fla/LICENSE
 recursive-include xllm-kernel/csrc/ascendc CMakeLists.txt *.asc *.cmake *.txt *.hpp *.inc
 recursive-include xllm-kernel/csrc/npu CMakeLists.txt *.cmake *.hpp
 prune xllm-kernel/third_party

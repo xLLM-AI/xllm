@@ -35,12 +35,12 @@ path, and peer layer packages must not import one another.
 
 Models and layers use `import xllm_kernel` and call functions such as
 `xllm_kernel.rms_norm(hidden, weight, eps)` after runtime initialization.
-The package selects the implementation once during worker startup.
+The worker selects the implementation once at startup.
 
 | Device | Backend | Source |
 | --- | --- | --- |
 | NPU | `xllm_kernel.npu` | `xllm-kernel/python/xllm_kernel/ops/` and `xllm-kernel/csrc/npu/` |
-| CUDA | `xllm_kernel.cuda` | `xllm-kernel/python/xllm_kernel/cuda/` |
+| CUDA | `xllm.python.kernels_cuda` | `xllm/python/kernels_cuda/` |
 
 NPU implementations are grouped by operator family. Public modules declare
 contracts and startup selects implementations for the device and installed
@@ -56,7 +56,7 @@ layers can reuse them.
 
 ### Python DSL ownership and AOT reuse
 
-TileLang and Triton implementations live alongside their operation families.
+NPU TileLang and Triton implementations live alongside their operation families.
 For example, the `pack_uniform_decode_tokens` AOT adapter reuses the builder in
 `xllm_kernel.ops.speculative._tilelang`. Descriptors in
 `xllm/compiler/tilelang/targets/ascend/aot/` specify specializations, dispatch
@@ -118,9 +118,11 @@ library. Each entry point owns the ordering described below.
 ### Shared runtime initialization
 
 Call `initialize_runtime()` after native operator registration and device
-setup. It calls `xllm_kernel.initialize_model_ops()`, which prepares the
-operations selected by `xllm_kernel._model_ops` and publishes the active
-backend's functions on `xllm_kernel`. Each interpreter reuses this binding.
+setup. On NPU, `xllm_kernel.initialize_model_ops()` prepares the operations
+selected by `xllm_kernel._model_ops`. On CUDA, the worker loads the existing
+`xllm.python.kernels_cuda` package, which ships only in CUDA wheels.
+Both paths use `xllm_kernel.bind_model_ops()` to expose the active backend's
+functions on `xllm_kernel` once per interpreter.
 Model creation, weight loading and process-group setup happen separately.
 
 ### Build time and AOT compilation
@@ -215,7 +217,8 @@ and cache addressing. `disable_graph_warmup` skips synthetic startup capture.
    family under `xllm-kernel/python/xllm_kernel/ops/`. Add it to the operation
    set in `xllm_kernel._model_ops` and export it from `xllm_kernel.npu` if
    models need it on `xllm_kernel`.
-2. Put native implementations used by Python in `xllm-kernel/csrc/npu/`.
+2. Put native NPU implementations used by Python in `xllm-kernel/csrc/npu/`
+   and their ACLNN wrappers in `xllm-kernel/csrc/npu/aclnn/`.
    Update CMake and `xllm-kernel/setup.py` for the targets that build them.
    Keep LibTorch-only operators and AOT wrappers in `xllm/core/kernels/npu/`.
    Reuse the DSL in AOT descriptors. Declare mutations and aliases in Torch schemas.
@@ -229,8 +232,8 @@ and cache addressing. `disable_graph_warmup` skips synthetic startup capture.
    `xllm-kernel/python/xllm_kernel/platform.py` to identify the device.
 2. Register the device implementations in `xllm_kernel.ops`. Export the API
    needed by the supported models and isolate device-specific dependencies.
-3. Define the operation set in `xllm_kernel._model_ops` and select the
-   backend in `xllm_kernel.initialize_model_ops()`.
+3. Prepare the device operations at worker startup and call
+   `xllm_kernel.bind_model_ops()` with the backend module.
 4. Check package contents with `python setup.py build --device <device>`.
    Mark the model supported in `model_platform_support.py` once its platform
    path passes functional tests.

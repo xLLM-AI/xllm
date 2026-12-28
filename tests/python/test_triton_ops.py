@@ -22,20 +22,20 @@ import torch
 if not torch.cuda.is_available():
     pytest.skip("CUDA Triton tests require CUDA", allow_module_level=True)
 
-from xllm_kernel.cuda.triton.causal_conv1d import (
+from xllm.python.kernels_cuda.triton.causal_conv1d import (
     causal_conv1d_decode as kernel_causal_conv1d_decode,
 )
-from xllm_kernel.cuda.triton.causal_conv1d import (
+from xllm.python.kernels_cuda.triton.causal_conv1d import (
     causal_conv1d_prefill as kernel_causal_conv1d_prefill,
 )
-from xllm_kernel.cuda.triton.fused_moe import fused_moe as kernel_fused_moe
-from xllm_kernel.cuda.triton.gated_delta_net import (
+from xllm.python.kernels_cuda.triton.fused_moe import fused_moe as kernel_fused_moe
+from xllm.python.kernels_cuda.triton.gated_delta_net import (
     fused_recurrent_gated_delta_rule_packed_decode as kernel_gdn_decode,
 )
-from xllm_kernel.cuda.triton.gdn_prefill import (
+from xllm.python.kernels_cuda.triton.gdn_prefill import (
     fused_gdn_prefill_post_conv as kernel_gdn_post_conv,
 )
-from xllm_kernel.cuda.triton.l2_norm import l2_norm as kernel_l2_norm
+from xllm.python.kernels_cuda.triton.l2_norm import l2_norm as kernel_l2_norm
 
 _CUDA_REQUIRED = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
 

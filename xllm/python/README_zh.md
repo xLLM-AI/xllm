@@ -44,12 +44,12 @@ decoder layer 实现。后端选择不能进入前向计算的热路径，各平
 ### 设备算子与运行时绑定
 
 模型和层使用 `import xllm_kernel`，运行时初始化后即可调用
-`xllm_kernel.rms_norm(hidden, weight, eps)` 等算子。算子包在 worker 启动时选择设备实现。
+`xllm_kernel.rms_norm(hidden, weight, eps)` 等算子。worker 在启动时选择设备实现。
 
 | 设备 | 后端模块 | 源码位置 |
 | --- | --- | --- |
 | NPU | `xllm_kernel.npu` | `xllm-kernel/python/xllm_kernel/ops/`、`xllm-kernel/csrc/npu/` |
-| CUDA | `xllm_kernel.cuda` | `xllm-kernel/python/xllm_kernel/cuda/` |
+| CUDA | `xllm.python.kernels_cuda` | `xllm/python/kernels_cuda/` |
 
 NPU 算子按算子族组织。公共模块声明契约，启动时按设备和依赖选择实现。
 `xllm_kernel.npu` 汇总模型使用的入口。模型专属代码也可从 `xllm_kernel.ops`
@@ -61,7 +61,7 @@ NPU 算子按算子族组织。公共模块声明契约，启动时按设备和�
 
 ### DSL 与 AOT 的依赖关系
 
-TileLang 与 Triton 源码位于各算子族中。例如，`pack_uniform_decode_tokens`
+NPU 的 TileLang 与 Triton 源码位于各算子族中。例如，`pack_uniform_decode_tokens`
 的 AOT 适配器复用 `xllm_kernel.ops.speculative._tilelang` 下的程序构造器。
 `xllm/compiler/tilelang/targets/ascend/aot/` 中的描述文件负责特化、
 调度字段和导出 ABI。`xllm/core/kernels/npu/tilelang/` 中的 C++ 封装调用编译产物。
@@ -109,9 +109,10 @@ server 启动时已经具备原生代码，随后才嵌入 Python；构建流程
 
 ### 公共 runtime 初始化
 
-注册原生算子并初始化设备后，`initialize_runtime()` 调用 `xllm_kernel.initialize_model_ops()`。
-算子包按照 `xllm_kernel._model_ops` 中的设备清单准备算子，并将当前后端的公开函数
-导出到 `xllm_kernel`。每个解释器复用首次初始化的结果。
+注册原生算子并初始化设备后，worker 调用 `initialize_runtime()`。
+在 NPU 上，`xllm_kernel.initialize_model_ops()` 按照 `xllm_kernel._model_ops` 中的清单准备算子。
+在 CUDA 上，worker 加载原有的 `xllm.python.kernels_cuda`，该模块只随 CUDA wheel 分发。
+两条路径都通过 `xllm_kernel.bind_model_ops()` 把公开函数导出到 `xllm_kernel`，每个解释器只绑定一次。
 模型加载、权重准备和进程组初始化由各自的运行时组件完成。
 
 ### 构建阶段的 AOT 编译
@@ -181,7 +182,8 @@ layer 的修改。修改 C++ 或编译为原生 AOT 产物的 Python DSL kernel 
 
 1. 在 `xllm-kernel/python/xllm_kernel/ops/` 对应算子族声明 NPU 契约并注册实现。
    在 `xllm_kernel._model_ops` 中加入算子。需要从包顶层调用时，更新 `xllm_kernel.npu` 的导出。
-2. Python 使用的原生实现放在 `xllm-kernel/csrc/npu/`，按使用方更新 CMake 和 `xllm-kernel/setup.py`。
+2. Python 使用的 NPU 原生实现放在 `xllm-kernel/csrc/npu/`，其中 ACLNN 封装放在 `aclnn/` 子目录。
+   按使用方更新 CMake 和 `xllm-kernel/setup.py`。
    仅供 LibTorch 组图的算子与 AOT 封装留在 `xllm/core/kernels/npu/`。
    AOT 描述文件直接复用 DSL。Torch schema 要准确声明输入修改和输出别名。
 3. 在 `xllm-kernel/test/npu/` 验证数值、状态修改和图回放，在 `tests/python/` 验证模型接入。
@@ -192,6 +194,6 @@ layer 的修改。修改 C++ 或编译为原生 AOT 产物的 Python DSL kernel 
 1. 在 `xllm-kernel/python/xllm_kernel/platform.py` 中扩展 `PlatformEnum` 和
    `_torch_device_type()`，让 `Platform` 能够识别目标设备。
 2. 在 `xllm_kernel.ops` 中注册目标设备的实现，按模型需要组织导出，保持平台依赖相互独立。
-3. 在 `xllm_kernel._model_ops` 中声明设备所需算子，在 `xllm_kernel.initialize_model_ops()` 中选择后端。
+3. 在 worker 启动时准备设备算子，将后端模块传给 `xllm_kernel.bind_model_ops()`。
 4. 用 `python setup.py build --device <device>` 检查安装包内容。功能测试通过后，
    在 `model_platform_support.py` 中标记模型支持该平台。

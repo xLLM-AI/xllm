@@ -925,9 +925,7 @@ def fused_moe(
         Hidden states of shape ``[num_tokens, hidden_size]``.
     """
     del hidden_states, topk_ids, topk_weights, w13, w2
-    raise NotImplementedError(
-        "fused_moe has no NPU kernel; see xllm_kernel/cuda/triton/fused_moe.py for the reference implementation"
-    )
+    raise NotImplementedError("fused_moe has no NPU kernel")
 
 
 @torch.library.custom_op("xllm_python::moe_gate_routing", mutates_args=())

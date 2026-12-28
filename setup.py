@@ -515,11 +515,10 @@ class ExtBuild(build_ext):
             py_pkg_dst = os.path.join(extdir, "python")
             if os.path.isdir(py_pkg_dst):
                 shutil.rmtree(py_pkg_dst)
-            shutil.copytree(
-                py_pkg_src,
-                py_pkg_dst,
-                ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
-            )
+            ignored = ["__pycache__", "*.pyc"]
+            if self.device != "cuda":
+                ignored.append("kernels_cuda")
+            shutil.copytree(py_pkg_src, py_pkg_dst, ignore=shutil.ignore_patterns(*ignored))
 
         # Stage the sibling xllm_omni package after building its host SDK.
         subprocess.check_call(
@@ -1061,7 +1060,6 @@ if __name__ == "__main__":
         options=options,
         packages=find_namespace_packages(include=["scripts", "scripts.*"]) + find_packages(where="xllm-kernel/python"),
         package_dir={"xllm_kernel": "xllm-kernel/python/xllm_kernel", "xllm_omni": "xllm-omni"},
-        package_data={"xllm_kernel.cuda.triton.fla": ["LICENSE"]},
         zip_safe=False,
         py_modules=[
             # Record the sibling package in the combined wheel's top_level.txt.

@@ -29,13 +29,13 @@ Directories are organized by responsibility:
 | Location | Responsibility and integration point |
 | --- | --- |
 | `python/xllm_kernel/{__init__,_model_ops}.py` | Select operations and export the model API on `xllm_kernel` at startup |
-| `python/xllm_kernel/npu.py`, `python/xllm_kernel/cuda/` | Each backend defines its public functions in `__all__` |
+| `python/xllm_kernel/npu.py` | Defines the NPU model API in `__all__` |
 | `python/xllm_kernel/ops/<operation>/` | Operator contracts, public APIs, implementations, and registration |
 | `python/xllm_kernel/registry.py` | `OpContract`, `KernelSpec`, `PreparedKernel`, and the registry |
 | `python/xllm_kernel/{catalog,runtime,selection}.py` | Discover operators, load dependencies, select implementations, and publish bindings |
 | `python/xllm_kernel/custom_ops.py` | Register package-owned Torch schemas and real device implementations |
 | `csrc/npu/` | Native NPU implementations, ACLNN utilities and operator registration |
-| `csrc/npu/xllm_ops/` | Native paths used by Python models and built into the worker's `xllm_ops` |
+| `csrc/npu/aclnn/` | ACLNN wrappers for hyper-connections, quantization, rotary embeddings and scatter updates, built into the worker's `xllm_ops` |
 | `pyproject.toml`, `setup.py`, `MANIFEST.in` | Package metadata, extension builds, and distribution artifacts |
 | `python/xllm_kernel/numerics/<operation>.py` | Operator-specific arguments, inputs, references, tolerances, and suite |
 | `python/xllm_kernel/numerics/catalog.py` | Register suite modules in `_BUILTINS` |
@@ -50,7 +50,7 @@ consume prepared inputs; a solution must not introduce its own request scheduler
 or cache lifecycle.
 
 Models use `import xllm_kernel`. After native registration and device setup,
-the worker calls `xllm_kernel.initialize_model_ops()`. Models can then call
+the NPU worker calls `xllm_kernel.initialize_model_ops()`. Models can then call
 `xllm_kernel.rms_norm(hidden, weight, eps)` or import a public operator from
 a family under `xllm_kernel.ops`.
 

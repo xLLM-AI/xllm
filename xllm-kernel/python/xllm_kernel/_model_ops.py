@@ -1,16 +1,9 @@
 # Copyright 2026 The xLLM Authors. Licensed under Apache-2.0.
-"""Model operation sets selected at worker startup."""
+"""NPU model operations selected at worker startup."""
 
 from importlib.util import find_spec
 
 from xllm_kernel.platform import current_platform
-
-
-def cuda_model_operations() -> tuple[str, ...]:
-    operations = ("partial_rotary_embedding",)
-    if find_spec("triton") is not None:
-        operations += ("write_fp8_kv", "quantize_query_fp8", "convert_xqa_pages")
-    return operations
 
 
 def npu_model_operations() -> tuple[str, ...]:

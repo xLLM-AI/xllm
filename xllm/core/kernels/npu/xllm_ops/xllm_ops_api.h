@@ -32,9 +32,9 @@ limitations under the License.
 #include <tuple>
 #include <vector>
 
+#include "csrc/npu/aclnn/model_ops.h"
 #include "csrc/npu/sampling.h"
 #include "csrc/npu/sparse_flash_mla_swa.h"
-#include "csrc/npu/xllm_ops/model_ops.h"
 
 namespace xllm::kernel::npu {
 inline constexpr int64_t kDsaMetadataBufferElements = 1024;

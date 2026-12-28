@@ -404,7 +404,7 @@ def test_main_wheel_includes_independent_package(tmp_path: Path, monkeypatch: py
     monkeypatch.setattr(utils, "check_and_install_pre_commit", lambda: None)
     monkeypatch.setattr(sys, "argv", ["setup.py", "build", "--device", "npu"])
     runpy.run_path(str(_ROOT / "setup.py"), run_name="__main__")
-    distribution = Distribution({key: captured[key] for key in ("packages", "package_dir", "package_data")})
+    distribution = Distribution({key: captured[key] for key in ("packages", "package_dir")})
     distribution.script_name = "setup.py"
     command = build_py(distribution)
     command.ensure_finalized()
@@ -412,8 +412,7 @@ def test_main_wheel_includes_independent_package(tmp_path: Path, monkeypatch: py
     command.run()
     package = Path(command.build_lib) / "xllm_kernel"
     assert (package / "npu.py").is_file()
-    assert (package / "cuda/triton/fla/LICENSE").is_file()
-    assert (package / "cuda/triton/fla/kda.py").is_file()
+    assert not (package / "cuda").exists()
     env = dict(os.environ, PYTHONPATH=command.build_lib)
     subprocess.run(
         [

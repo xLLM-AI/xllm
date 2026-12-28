@@ -14,10 +14,10 @@ import torch
 if not torch.cuda.is_available():
     pytest.skip("CUDA Triton tests require CUDA", allow_module_level=True)
 
-from xllm_kernel.cuda.triton.fla.fused_recurrent import (  # noqa: E402
+from xllm.python.kernels_cuda.triton.fla.fused_recurrent import (  # noqa: E402
     fused_recurrent_kda_packed_decode,
 )
-from xllm_kernel.cuda.triton.fla.kda import (  # noqa: E402
+from xllm.python.kernels_cuda.triton.fla.kda import (  # noqa: E402
     RCP_LN2,
     chunk_kda,
     fused_recurrent_kda,

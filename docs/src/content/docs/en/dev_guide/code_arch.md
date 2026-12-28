@@ -91,6 +91,7 @@ entry is **`xllm/entrypoints/xllm.cpp`**, inside the source directory.
 │   │   ├── attention/                     # Attention backends and metadata
 │   │   ├── model_loader/                  # Weight loading and sharding
 │   │   ├── layers/                        # Python neural-network layers
+│   │   ├── kernels_cuda/                  # CUDA operators
 │   │   └── distributed/                   # Model-side collectives
 │   ├── processors/                        # Multimodal input preprocessing
 │   ├── parser/                            # Reasoning-output parsers
@@ -105,7 +106,6 @@ entry is **`xllm/entrypoints/xllm.cpp`**, inside the source directory.
 │   ├── core/                              # Scheduling, inference and distributed execution
 │   └── python/dit/                        # Diffusion models and pipelines
 ├── xllm-kernel/                           # Model operators and standalone tests
-│   ├── python/xllm_kernel/cuda/           # CUDA operators
 │   ├── python/xllm_kernel/ops/            # Contracts, TileLang, Triton and backend bindings
 │   └── csrc/npu/                          # Native NPU operators and shared code
 ├── examples/                              # Offline inference examples
@@ -463,7 +463,7 @@ worker coordination, and sampling remain in C++.
 | Selection | Empty `model_impl` or `--model_impl=native` | `--model_impl=python`, subject to model/platform support |
 | Model entry | [`models/model_registry.h`](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/model_registry.h) and [`models/llm/qwen3.h`](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/llm/qwen3.h) as a reading example | [`models/llm/py_causal_lm.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/llm/py_causal_lm.cpp), [`python/registry.py`](https://github.com/xLLM-AI/xllm/blob/main/xllm/python/registry.py), and [`python/models/qwen3.py`](https://github.com/xLLM-AI/xllm/blob/main/xllm/python/models/qwen3.py) |
 | Execution | [`core/runtime/`](https://github.com/xLLM-AI/xllm/tree/main/xllm/core/runtime): base and device-specific executors | [`py_executor_impl.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/runtime/py_executor_impl.cpp) bridges to [`ModelExecutor`](https://github.com/xLLM-AI/xllm/blob/main/xllm/python/model_executor/executor.py) and its runners |
-| Layers and operators | `core/layers/`, `core/kernels/`, `core/platform/`, `xllm-kernel/csrc/npu/` | `python/layers/`, `python/attention/`, `xllm-kernel/python/xllm_kernel/cuda/`, `xllm-kernel/python/xllm_kernel/ops/` |
+| Layers and operators | `core/layers/`, `core/kernels/`, `core/platform/`, `xllm-kernel/csrc/npu/` | `python/layers/`, `python/attention/`, `python/kernels_cuda/`, `xllm-kernel/python/xllm_kernel/ops/` |
 | Weights | `core/framework/model_loader/`, `core/framework/state_dict/`, and model/layer loaders | The C++ model bridge plus `python/model_loader/` and model-specific loading |
 
 Keep three choices separate when tracing configuration:

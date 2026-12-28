@@ -12,11 +12,21 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""CUDA model operators exported by xllm_kernel after native registration.
+"""CUDA kernels.
 
-Triton and FlashInfer launchers are imported only by the operations that
-need them. A model operation with no CUDA implementation raises
-NotImplementedError when called.
+``xllm.python.initialize_runtime()`` binds this package as
+``xllm.python.kernels`` when the active platform is CUDA, so layers and models
+import one fixed path and carry no hardware branch. Its peers -- ``kernels_npu``
+and any package added for new hardware -- are bound the same way on their own
+platform. Exactly one of them is initialized in a process; they share no code
+and never import each other. ``setup.py`` ships only the package matching
+``--device``.
+
+Launchers live under ``triton/`` and ``flashinfer/``; the modules here bind one
+kernel per name in ``__all__``. Peer packages export the same names, so a name
+without a CUDA kernel is still exported here, raising
+:class:`NotImplementedError` and carrying the signature an implementation has
+to meet.
 """
 
 from __future__ import annotations

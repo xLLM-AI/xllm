@@ -4,8 +4,9 @@
 
 xLLM Kernel is the operator component for xLLM model executors. It
 provides public operator APIs, implementation registration and preparation,
-and standalone numerical validation and benchmarking. The package provides
-NPU and CUDA entry points for Python models.
+and standalone numerical validation and benchmarking. NPU model operators
+live in this package. CUDA implementations remain in the parent project's
+`xllm/python/kernels_cuda/` directory.
 
 It features:
 
@@ -46,7 +47,8 @@ normalized = rms_norm(value, torch.ones_like(value[0]), 1e-6)
 The native worker builds `torch.ops.xllm_ops` from
 `xllm/core/kernels/npu/CMakeLists.txt` in the parent project. Operators used
 only by LibTorch and the TileLang AOT wrappers stay there. The worker builds
-shared kernels from `csrc/npu/`. The standalone package builds `_npu.so`
+shared implementations from `csrc/npu/`, including the ACLNN wrappers in
+`csrc/npu/aclnn/`. The standalone package builds `_npu.so`
 from the sources in `setup.py` and registers `torch.ops.xllm_kernel`.
 TileLang AOT descriptors and JIT implementations share the DSL builders in
 `python/xllm_kernel/ops/`.

@@ -29,6 +29,7 @@ from __future__ import annotations
 import importlib
 import sys
 from functools import cache
+from importlib.util import find_spec
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -46,9 +47,20 @@ def _load_kernel_package() -> ModuleType:
 @cache
 def initialize_runtime() -> None:
     """Prepare the model operators after native registration and device setup."""
+    xllm_kernel = _load_kernel_package()
+    if xllm_kernel.current_platform.is_cuda():
+        operations = ("partial_rotary_embedding",)
+        if find_spec("triton") is not None:
+            operations += ("write_fp8_kv", "quantize_query_fp8", "convert_xqa_pages")
+        xllm_kernel.initialize(device="cuda", operations=operations)
+        import xllm.python.kernels_cuda as cuda_backend
+
+        xllm_kernel.bind_model_ops(cuda_backend)
+        return
+
     from scripts.logger import logger
 
-    prepared = _load_kernel_package().initialize_model_ops()
+    prepared = xllm_kernel.initialize_model_ops()
     for operation, kernel in prepared.items():
         logger.info("Python kernel %s: %s (generation=%s)", operation, kernel.spec.name, kernel.generation)
 

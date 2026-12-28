@@ -21,13 +21,13 @@ alias、支持设备与输入域；实现既可以复用厂商算子，也可以
 | 位置 | 职责与接入点 |
 | --- | --- |
 | `python/xllm_kernel/{__init__,_model_ops}.py` | 在启动时选择算子并向 `xllm_kernel` 导出模型接口 |
-| `python/xllm_kernel/npu.py`、`python/xllm_kernel/cuda/` | 各后端在 `__all__` 中声明公开函数 |
+| `python/xllm_kernel/npu.py` | 在 `__all__` 中声明 NPU 模型使用的公开函数 |
 | `python/xllm_kernel/ops/<operation>/` | 算子契约、公共 API、实现与注册 |
 | `python/xllm_kernel/registry.py` | `OpContract`、`KernelSpec`、`PreparedKernel` 与注册表 |
 | `python/xllm_kernel/{catalog,runtime,selection}.py` | 发现算子、加载依赖、选择实现并发布绑定 |
 | `python/xllm_kernel/custom_ops.py` | 本包 Torch schema 与真实设备实现注册 |
 | `csrc/npu/` | NPU 原生实现、ACLNN 辅助代码与注册入口 |
-| `csrc/npu/xllm_ops/` | Python 模型复用的原生算子，由主工程的 `xllm_ops` 编译 |
+| `csrc/npu/aclnn/` | HC、量化、旋转编码与索引更新的 ACLNN 封装，由主工程的 `xllm_ops` 编译 |
 | `pyproject.toml`、`setup.py`、`MANIFEST.in` | 包元数据、扩展构建与分发产物 |
 | `python/xllm_kernel/numerics/<operation>.py` | 算子专属参数、输入、reference、容差与 suite |
 | `python/xllm_kernel/numerics/catalog.py` | 在 `_BUILTINS` 中登记 suite 模块 |
@@ -39,7 +39,7 @@ alias、支持设备与输入域；实现既可以复用厂商算子，也可以
 以上路径均相对于 `xllm-kernel/`。模型结构、batch metadata、KV cache 管理和请求调度仍属于
 xLLM runtime。算子接收准备好的输入，不在 solution 内另建请求调度或 cache 生命周期。
 
-模型使用 `import xllm_kernel`。worker 在注册原生算子并初始化设备后调用
+模型使用 `import xllm_kernel`。NPU worker 在注册原生算子并初始化设备后调用
 `xllm_kernel.initialize_model_ops()`。模型随后可以调用 `xllm_kernel.rms_norm(hidden, weight, eps)`，
 也可以从 `xllm_kernel.ops` 下的算子族导入公开接口。
 

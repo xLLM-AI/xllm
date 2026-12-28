@@ -16,6 +16,7 @@
 
 from collections.abc import Mapping
 from functools import cache
+from types import ModuleType
 
 from xllm_kernel.ops.normalization import prepare_rms_norm
 from xllm_kernel.platform import CpuArchEnum, Platform, PlatformEnum, current_platform
@@ -28,6 +29,7 @@ __all__ = [
     "CpuArchEnum",
     "Platform",
     "PlatformEnum",
+    "bind_model_ops",
     "current_platform",
     "initialize",
     "initialize_model_ops",
@@ -37,26 +39,23 @@ __all__ = [
 ]
 
 
-@cache
-def initialize_model_ops() -> Mapping[str, PreparedKernel]:
-    """Prepare the active device and export its model API once per worker.
-
-    Native operators and the device must be ready before this call. Standalone
-    callers requesting a subset use initialize() and the operator families.
-    """
-    from xllm_kernel._model_ops import cuda_model_operations, npu_model_operations
-
-    if current_platform.is_cuda():
-        prepared = initialize(device="cuda", operations=cuda_model_operations())
-        from xllm_kernel import cuda as backend
-    elif current_platform.is_npu():
-        prepared = initialize(device="npu", operations=npu_model_operations())
-        from xllm_kernel import npu as backend
-    else:
-        raise ImportError(f"no model operators for platform '{current_platform.device_type()}'")
-
-    # Publish the backend's public functions only after all bindings succeed.
+def bind_model_ops(backend: ModuleType) -> None:
+    """Expose the active backend's public functions after device preparation."""
     exports = {name: getattr(backend, name) for name in backend.__all__}
     globals().update(exports)
     __all__.extend(exports)
+
+
+@cache
+def initialize_model_ops() -> Mapping[str, PreparedKernel]:
+    """Prepare the NPU model API once per worker after native registration."""
+    if not current_platform.is_npu():
+        raise ImportError(f"no model operators for platform '{current_platform.device_type()}'")
+
+    from xllm_kernel._model_ops import npu_model_operations
+
+    prepared = initialize(device="npu", operations=npu_model_operations())
+    from xllm_kernel import npu
+
+    bind_model_ops(npu)
     return prepared

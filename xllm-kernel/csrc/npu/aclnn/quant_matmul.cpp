@@ -19,8 +19,8 @@ limitations under the License.
 #include <torch_npu/csrc/aten/NPUNativeFunctions.h>
 #endif
 
+#include "csrc/npu/aclnn/model_ops.h"
 #include "csrc/npu/aclnn/pytorch_npu_helper.hpp"
-#include "csrc/npu/xllm_ops/model_ops.h"
 
 namespace xllm::kernel::npu {
 namespace {
