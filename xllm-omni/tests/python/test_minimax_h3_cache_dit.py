@@ -95,9 +95,7 @@ def test_shared_conditioning_retains_only_live_candidates() -> None:
         ("never", "", 1, False, ""),
     ],
 )
-def test_conditioning_cleanup(
-    offload: str, failure: str, cancel_at: int, cpu_error: bool, expected: str
-) -> None:
+def test_conditioning_cleanup(offload: str, failure: str, cancel_at: int, cpu_error: bool, expected: str) -> None:
     pipeline = _pipeline(offload)
     events = []
     primary = RuntimeError(failure)
