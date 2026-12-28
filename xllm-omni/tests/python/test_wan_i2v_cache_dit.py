@@ -28,6 +28,7 @@ from xllm_omni.python.dit.models.transformers.wan_i2v import (
     WanI2VTransformer,
     WanRainFusionConfig,
     _WanAttentionProcessor,
+    _WanDownMMAR,
 )
 from xllm_omni.python.dit.parallel import SequenceParallel
 from xllm_omni.python.dit.pipelines.wan_i2v import WanI2VPipeline, _DenoisingStage, _to_rgb8
@@ -187,6 +188,49 @@ def test_wan_cache_lifecycle_and_cfg_isolation(do_cfg: bool, device_name: str) -
     assert cached_results[0][1] == cached_results[1][1]
     for actual, expected in zip(cached_results[0][0], cached_results[1][0], strict=True):
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("sp_size", [2, 4])
+def test_mmar_request_switch_in_forward(sp_size: int) -> None:
+    pipeline = WanI2VPipeline(
+        "cpu", True, 0, 2, 0, sp_size, 0, 1, _identity, _identity, _identity, _exchange, _identity
+    )
+    down = _WanDownMMAR("native", sp_size)
+    model = SimpleNamespace(dtype=torch.float32, down_mmar=down)
+    pipeline._components["scheduler"] = UniPCMultistepScheduler(use_flow_sigmas=True)
+    image = torch.zeros(1, 3, 32, 32)
+    prompt = torch.ones(1, 1, 32)
+
+    class Selected(Exception):
+        pass
+
+    def preprocess(*args: Any, **kwargs: Any) -> None:
+        # Stop after request selection, before allocating full-resolution latents.
+        if enabled:
+            with pytest.raises(RuntimeError, match="Invalid Wan FFN MMAR"):
+                down(prompt, prompt)
+        else:
+            assert down(prompt, prompt) is None
+        raise Selected
+
+    pipeline._pipeline = SimpleNamespace(
+        transformer=model,
+        vae_scale_factor_temporal=4,
+        encode_image=lambda *args, **kw: prompt,
+        encode_prompt=lambda **kw: (prompt, None),
+        video_processor=SimpleNamespace(preprocess=preprocess),
+    )
+    generation = dict(width=832, height=480, guidance_scale=1, flow_shift=3, num_inference_steps=2)
+    batch = dict(
+        generation_params=generation,
+        tensor_sources=[("prompt_embed", prompt, {})],
+        media_sources=[("image", "image", image)],
+        negative_prompts=[],
+    )
+    for frames, cache, enabled in [(17, False, True), (9, False, False), (17, False, True), (17, True, False)]:
+        generation.update(num_frames=frames, enable_cache_dit=cache)
+        with pytest.raises(Selected):
+            pipeline.forward(batch)
 
 
 def test_wan_rainfusion_options() -> None:

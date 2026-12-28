@@ -118,6 +118,14 @@ PyDiTModel::PyDiTModel(const DiTModelContext& context)
   pipeline_args["laser_attention_enabled"] =
       config.dit_laser_attention_enabled();
 #if defined(USE_NPU)
+  if (policy.wan_vae && group_size(tp) == 2 &&
+      ((parallel.world_size == 4 && group_size(sp) == 2) ||
+       (parallel.world_size == 8 && group_size(sp) == 4))) {
+    pipeline_args["tp_comm_name"] = py::cpp_function([tp]() {
+      py::gil_scoped_release release;
+      return tp->hccl_comm_name(/*init_comm=*/true);
+    });
+  }
   if (policy.sparse_attention && config.dit_sparse_attention_enabled()) {
     py::dict rainfusion;
     rainfusion["version"] = config.dit_sparse_attention_version();

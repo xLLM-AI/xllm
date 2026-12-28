@@ -143,6 +143,18 @@ device memory during denoising. To restore per-step projections, set
 `XLLM_WAN21_REUSE_CONDITION_KV=0` before starting or restarting the server.
 Cache-DiT requests and dual-transformer pipelines bypass this optimization.
 
+## Fused FFN down projection
+
+Set `XLLM_WAN21_FFN_MMAR=1` on all workers before launch to opt into fused
+matmul and SUM on HCCS-connected Ascend 910B2 devices (four for TP2/SP2 or eight for TP2/SP4).
+Use eager BF16 Wan2.1 I2V 14B, dense attention without Laser, Cache-DiT off,
+and a single 832 x 480 video with 17 frames. The default is off. Restart
+without the variable to disable it. On these NPU topologies, even when off,
+Wan gathers settings across TP then SP at pipeline construction and again
+for each transformer load. Mixed switches, missing capabilities, other request
+sizes and W8A8 use the ordinary projection. Inconsistent model or attention
+settings fail startup on all ranks. There is no per-layer vote.
+
 ## Cache-DiT
 
 Python Wan2.1 I2V supports Cache-DiT for both 480P and 720P. Install

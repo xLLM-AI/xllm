@@ -130,6 +130,15 @@ CFG 正负分支共享图像 KV，分别保存文本 KV。保留各层 KV 可能
 如需回退到每步重新投影，请在启动或重启服务前设置 `XLLM_WAN21_REUSE_CONDITION_KV=0`。
 启用 Cache-DiT 的请求和双专家管线不使用此优化。
 
+## FFN 下投影融合
+
+在所有进程启动前设置 `XLLM_WAN21_FFN_MMAR=1`，可在 HCCS 互联的 Ascend 910B2
+上以四卡 TP2/SP2 或八卡 TP2/SP4 融合矩阵乘和 SUM。适用于 eager BF16 Wan2.1 I2V 14B、稠密注意力、
+关闭 Laser 和 Cache-DiT、单视频 832 x 480、17 帧。默认关闭，取消环境变量并重启可关闭融合。
+上述 NPU 拓扑即使关闭融合，Wan 在构造流水线和加载每个 Transformer 时仍各按 TP、SP
+顺序汇集一次配置，不逐层投票。开关不一致、能力不足、其他尺寸或 W8A8 使用普通投影。
+各秩模型或注意力配置不一致时全组拒绝启动。
+
 ## Cache-DiT
 
 Python Wan2.1 I2V 的 480P、720P 均支持 Cache-DiT。源码安装需要额外安装
