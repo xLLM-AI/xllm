@@ -31,8 +31,8 @@ cp -R xllm-omni/apps/comfyui/xllm_nodes /path/to/ComfyUI/custom_nodes/
 Use a ComfyUI version with the V3 API (`comfy_api.latest`), native `VIDEO`
 and MiniMax-H3 text encoding. ComfyUI already includes `torch` and `aiohttp`.
 
-Start `xllm serve` separately with the server configuration in the
-[MiniMax-H3 deployment guide](../../../docs/src/content/docs/en/cookbook/diffusion_models/minimax/minimax_h3.md).
+Follow the [MiniMax-H3 cookbook](../../../docs/src/content/docs/en/cookbook/diffusion_models/minimax/minimax_h3.md#comfyui-server-mode)
+to start `xllm serve`, prepare the text encoder and submit an example workflow.
 Use `--model_impl=python` and `--dit_h3_task_type=fl2va` without keyframes.
 Both workflows send precomputed conditioning, so the server can run without
 a text encoder. Set **xLLM Server** to the server's `--model_id` and base URL,
@@ -98,3 +98,13 @@ ComfyUI's `/api/prompt` endpoint. They are not UI-exported canvas layouts. Set t
 server URL/model ID and, for text input, replace the example `clip_name` with the
 actual filename offered by Load CLIP. Build the same node chain in the UI for
 interactive use.
+
+## Adding a video model
+
+Keep model inputs and parameter validation together, as in
+[`minimax_h3/`](xllm_nodes/minimax_h3/). Define the ComfyUI nodes alongside
+[`minimax_h3_nodes.py`](xllm_nodes/minimax_h3_nodes.py) and list them in
+[`XLLMExtension.get_node_list`](xllm_nodes/nodes.py). Use the shared `SERVER`
+input and pass the model's `inputs` and `parameters` to
+[`execution.generate_video`](xllm_nodes/execution.py). It handles interruption
+and returns a native `VIDEO` and metadata for a single Base64 MP4 response.

@@ -57,9 +57,61 @@ xllm serve \
   示例在 NPU 上使用 `fp16` autocast，要求 `--dit_minimax_h3_vae_decoder_partition=false`。
   音频解码使用 FP32。
 
+## ComfyUI Server Mode
+
+按上方的[启动配置](#启动配置)运行 xLLM。ComfyUI 将文本条件发送到
+`/v1/video/generation`，由 Ascend 服务端完成扩散推理和音视频解码。
+服务端可省略 `--dit_video_encoder_device`，ComfyUI 客户端无需安装 xLLM。
+
+### 安装节点
+
+使用支持 V3 节点 API、原生 `VIDEO` 类型和 MiniMax-H3 文本编码的 ComfyUI。在 ComfyUI 所在机器的
+xLLM 仓库根目录运行以下命令，安装[自定义节点](https://github.com/xLLM-AI/xllm/tree/main/xllm-omni/apps/comfyui)并检查服务是否可用。
+
+```bash
+export COMFYUI_DIR=/path/to/ComfyUI
+cp -R xllm-omni/apps/comfyui/xllm_nodes "$COMFYUI_DIR/custom_nodes/"
+curl -fsS http://127.0.0.1:8000/health
+```
+
+上方示例中的 xLLM 仅监听本机地址。如果 ComfyUI 在另一台机器上运行，
+请将服务端的 8000 端口转发到 ComfyUI 所在机器，或使用该机器可访问的 xLLM 地址。
+
+### 运行工作流
+
+选择以下任一输入方式，放置好对应文件后重启 ComfyUI。
+
+- **输入提示词**时，将 [MiniMax-H3 视频文本编码器](https://huggingface.co/Comfy-Org/MiniMax-H3/blob/main/text_encoders/qwen3vl_32b_minimax_h3_bf16.safetensors)
+  保存为 `ComfyUI/models/text_encoders/minimax_h3_text_encoder.safetensors`。
+  将 **Load CLIP** 的 `type` 设为 `minimax`，连接到 **xLLM MiniMax-H3 Text Encode**
+  并输入提示词。示例使用 CPU 编码。若保留其他文件名，请同步修改工作流的 `clip_name`。
+- **加载已有条件**时，将可信的 [conditioning.pt](#请求约定) 放入 `ComfyUI/input/`，
+  在 **xLLM MiniMax-H3 Conditioning Loader** 中选择该文件。此方式无需在本地加载文本编码器。
+
+在 **xLLM Server** 中将 `base_url` 设为 `http://127.0.0.1:8000`，地址末尾省略 `/v1`。
+将 `model` 设为服务端的 `--model_id`（本例为 `minimax-h3`）。
+将服务节点和文本条件连接到 **xLLM Generate MiniMax-H3**，
+再将其 `VIDEO` 输出连接到 **Save Video**。
+
+也可以跳过手动连线，用 `jq` 和 `curl` 将 API 工作流直接提交给 ComfyUI。
+使用已有条件时，设置 `WORKFLOW=minimax_h3_conditioning_api.json`。
+若服务地址或模型 ID 与示例不同，请先修改 JSON 中的 `base_url` 或 `model`。
+
+```bash
+WORKFLOW=minimax_h3_text_to_video_api.json
+jq '{prompt: .}' "xllm-omni/apps/comfyui/workflows/$WORKFLOW" |
+  curl -fsS http://127.0.0.1:8188/api/prompt \
+    -H 'Content-Type: application/json' --data-binary @-
+```
+
+用返回的 `prompt_id` 在 ComfyUI 上通过 `GET /api/history/{prompt_id}` 查询执行结果。
+示例将 MP4 保存到 `ComfyUI/output/video/`，视频为 1344×768、124 帧、24 FPS，
+音频为 32 kHz 双声道。更换 seed 可重新生成。中断 ComfyUI 会停止客户端等待，
+服务端可能继续完成当前生成任务。
+
 ## 使用原始提示词生成视频
 
-如需直接传入提示词，安装 `pydantic>=2`，在上方命令中添加 `--dit_video_encoder_device=cpu`，
+如需直接传入提示词，安装 `pydantic>=2`，在[启动命令](#启动配置)中添加 `--dit_video_encoder_device=cpu`，
 由主节点加载 Qwen3-VL 编码器。也可将 `cpu` 换为独立设备。
 
 ```bash
