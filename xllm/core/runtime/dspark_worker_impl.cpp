@@ -48,12 +48,21 @@ bool can_use_greedy_argmax(const SamplingParameters& params) {
          !params.repetition_penalties().defined();
 }
 
+bool has_kv_transfer(const ForwardInput& input) {
+  const auto& parallel = input.input_params.parallel;
+#if defined(USE_NPU) || defined(USE_MLU) || defined(USE_DCU)
+  if (parallel.layer_synchronizer) {
+    return true;
+  }
+#endif
+  return !input.transfer_kv_infos.empty() ||
+         parallel.layer_wise_load_synchronizer;
+}
+
 bool can_use_device_anchors(const ForwardInput& input) {
   const auto& params = input.input_params;
   if (params.meta.is_graph_warmup || params.multi_block_tables.empty() ||
-      !input.transfer_kv_infos.empty() || params.parallel.layer_synchronizer ||
-      params.parallel.layer_wise_load_synchronizer ||
-      !input.json_object_states.empty() ||
+      has_kv_transfer(input) || !input.json_object_states.empty() ||
       !input.json_object_state_snapshots.empty()) {
     return false;
   }
@@ -155,10 +164,8 @@ bool DSparkWorkerImpl::commit_verified_slots(const ForwardInput& input,
                                              const ForwardInput& verify_input,
                                              ForwardOutput& target_output,
                                              torch::Tensor& accepted_tokens) {
-  const auto& parallel = input.input_params.parallel;
   if (!reuse_verify_slots_ || !draft_impl_->options().enable_graph() ||
-      parallel.layer_synchronizer || parallel.layer_wise_load_synchronizer ||
-      !input.transfer_kv_infos.empty()) {
+      has_kv_transfer(input)) {
     return false;
   }
   const auto& slots =
