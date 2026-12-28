@@ -109,7 +109,7 @@ void HierarchyCacheConnector::prepare_restore(
     Sequence* sequence,
     size_t num_tokens,
     size_t restore_tokens,
-    const std::map<BlockType, size_t>& previous_device_cached_blocks,
+    const std::map<CachePartitionId, size_t>& previous_device_cached_blocks,
     PrefillRestoreBatch* batch) {
   host_->prepare_transfers(sequence,
                            num_tokens,

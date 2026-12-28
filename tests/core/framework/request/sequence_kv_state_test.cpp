@@ -123,17 +123,19 @@ TEST(KVCacheStateTest, PartitionIdentitySeparatesModelsAndSurvivesFork) {
   EXPECT_EQ(fork.blocks(draft)[0].id(), 2);
 }
 
-TEST(KVCacheStateTest, LegacyIdentityBindingExportsPartitionPublicationCursor) {
+TEST(KVCacheStateTest, PublicationSnapshotIncludesUnboundPartitions) {
   KVCacheState state;
-  const CachePartitionId& id = legacy_cache_partition_id(BlockType::C4);
-  state.bind_partition(id, CacheRetention::HISTORY, BlockType::C4);
-  state.set_num_cached_blocks(id, 3);
+  const CachePartitionId target{"target", 3};
+  const CachePartitionId draft{"draft", 3};
+  state.bind_partition(target, CacheRetention::HISTORY, BlockType::C4);
+  state.bind_partition(draft, CacheRetention::HISTORY);
+  state.set_num_cached_blocks(BlockType::C4, 3);
+  state.set_num_cached_blocks(draft, 1);
   const auto cursors = state.num_cached_blocks();
-  ASSERT_TRUE(cursors.contains(BlockType::C4));
-  EXPECT_EQ(cursors.at(BlockType::C4), 3u);
   state.reset();
-  state.set_num_cached_blocks(id, 2);
-  EXPECT_EQ(state.num_cached_blocks().at(BlockType::C4), 2u);
+  EXPECT_EQ(cursors.at(target), 3u);
+  EXPECT_EQ(cursors.at(draft), 1u);
+  EXPECT_TRUE(state.num_cached_blocks().empty());
 }
 
 }  // namespace xllm

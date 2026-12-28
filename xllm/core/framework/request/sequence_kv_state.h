@@ -88,6 +88,10 @@ class KVCacheState {
   std::vector<Block> take_blocks(const CachePartitionId& id);
   size_t shared_blocks_num(const CachePartitionId& id) const;
   size_t num_cached_blocks(const CachePartitionId& id) const;
+  // Snapshot publication before growth can advance any partition.
+  std::map<CachePartitionId, size_t> num_cached_blocks() const {
+    return num_cached_blocks_;
+  }
   void set_num_cached_blocks(const CachePartitionId& id, size_t n);
 
   // Drop a logical suffix and clamp shared reach and paged publication. The
@@ -163,8 +167,6 @@ class KVCacheState {
   //     window of each cache unit while skipping earlier positions.
   //   - reset(): cleared alongside the rest of the sequence's cache state.
   size_t num_cached_blocks(BlockType type) const;
-  // Per-type cursor table. Callers that need a stable snapshot must copy it.
-  std::map<BlockType, size_t> num_cached_blocks() const;
   void set_num_cached_blocks(BlockType type, size_t n);
 
   size_t current_max_tokens_capacity() const;

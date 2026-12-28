@@ -35,14 +35,13 @@ void reserve_store_pages(const HostKVConnector::StoreReadOption& option,
   const size_t target_tokens =
       probe.base_tokens + present.units.size() * probe.unit_tokens;
   std::vector<const BlockTransferInfo*> missing;
-  for (const auto& [type, entry] : host.leaf_entries()) {
+  for (const auto& [id, entry] : host.partition_entries()) {
     BlockManager& leaf = *entry.leaf;
     if (leaf.cache_retention() == CacheRetention::RECURRENT ||
         leaf.cache_retention() == CacheRetention::SEQUENCE) {
       continue;
     }
-    const auto& id = leaf.partition_id();
-    state.bind_partition(id, leaf.cache_retention(), type);
+    state.bind_partition(id, leaf.cache_retention(), entry.legacy_type);
     const size_t count = target_tokens / leaf.block_size();
     const size_t shared = std::min(state.shared_blocks_num(id), count);
     const size_t published = std::min(state.num_cached_blocks(id), count);
@@ -52,7 +51,7 @@ void reserve_store_pages(const HostKVConnector::StoreReadOption& option,
     }
     const size_t held = slots.size();
     slots.resize(count);
-    if (const auto it = probe.cached.find(type); it != probe.cached.end()) {
+    if (const auto it = probe.cached.find(id); it != probe.cached.end()) {
       const auto& cached = it->second;
       const size_t end = std::min(count, cached.size());
       if (held < end) {
@@ -64,7 +63,8 @@ void reserve_store_pages(const HostKVConnector::StoreReadOption& option,
     missing.clear();
     missing.reserve(std::min(count, present.transfer_infos.size()));
     for (const auto& page : present.transfer_infos) {
-      if (page.block_type == type && !slots[page.store_page].is_valid()) {
+      if (page.block_type == entry.legacy_type &&
+          !slots[page.store_page].is_valid()) {
         missing.emplace_back(&page);
       }
     }
@@ -83,7 +83,7 @@ void reserve_store_pages(const HostKVConnector::StoreReadOption& option,
 }  // namespace
 
 HostKVConnector::StoreProbe::~StoreProbe() {
-  for (auto& [type, pages] : cached) {
+  for (auto& [id, pages] : cached) {
     Block::release(std::move(pages));
   }
 }
@@ -96,100 +96,104 @@ HostKVConnector::StoreProbe HostKVConnector::store_prefix_keys(
   if (!host || quarantined_reads_.contains(sequence.dp_rank())) {
     return probe;
   }
+  probe.host = host;
   const auto& dependencies = host->prefix_dependencies();
   if (dependencies.empty()) {
     return probe;
   }
-  probe.recurrent = dependencies.recurrent() != nullptr;
-  const bool grouped = dependencies.has_window();
-  probe.unit_tokens = probe.recurrent ? dependencies.recurrent()->block_size()
-                                      : dependencies.history_stride();
+  probe.unit_tokens = dependencies.recurrent()
+                          ? dependencies.recurrent()->block_size()
+                          : dependencies.history_stride();
   probe.base_tokens = base_tokens;
-  if (grouped) {
-    const auto* swa = host->leaf_of(BlockType::SWA);
-    const size_t window =
-        swa->options().swa_blocks_per_seq() * swa->block_size();
-    probe.required_tail_units =
-        (window + probe.unit_tokens - 1) / probe.unit_tokens;
-  } else if (probe.recurrent) {
-    probe.required_tail_units = 1;
-  }
+  probe.required_tail_units = dependencies.recurrent() ? 1 : 0;
   size_t end = DenseCacheRestore::prefix_limit(sequence.num_tokens());
-  std::map<BlockType, Slice<XXH3Key>> hashes;
+  struct StorePartition {
+    BlockManager* leaf;
+    Slice<XXH3Key> hashes;
+  };
+  std::vector<StorePartition> histories;
+  std::vector<StorePartition> tails;
+  histories.reserve(host->partition_entries().size());
+  tails.reserve(1);
+  // Preserve the Store's slot order within each unit, including when model
+  // partition ordinals differ from that order.
   for (const auto& [type, entry] : host->leaf_entries()) {
-    const size_t width = entry.leaf->block_size();
-    if (type == BlockType::LINEAR) {
-      sequence.update_linear_state_hashes(width);
-      hashes.emplace(type, sequence.linear_state_hashes());
-    } else {
-      hashes.emplace(type,
-                     sequence.block_hashes(
-                         width, entry.leaf->options().num_lookahead_tokens()));
+    auto& leaf = *entry.leaf;
+    const auto retention = leaf.cache_retention();
+    if (retention == CacheRetention::SEQUENCE) {
+      continue;
     }
-    end = std::min(end, hashes.at(type).size() * width);
-  }
-  if (store_prefix_required_) {
-    // Bound LMCache's eager disk prefetch by the destination capacity.
-    // Allocation still determines the final writable extent on completion.
-    for (const auto& [type, entry] : host->leaf_entries()) {
-      const size_t capacity = entry.leaf->num_free_blocks() +
-                              entry.leaf->num_blocks_in_prefix_cache();
-      if (type == BlockType::LINEAR) {
-        if (!capacity) {
-          return probe;
-        }
-      } else if (type != BlockType::SWA) {
-        end = std::min(end, base_tokens + capacity * entry.leaf->block_size());
+    const size_t width = leaf.block_size();
+    Slice<XXH3Key> hashes;
+    if (retention == CacheRetention::RECURRENT) {
+      sequence.update_linear_state_hashes(width);
+      hashes = sequence.linear_state_hashes();
+    } else {
+      hashes =
+          sequence.block_hashes(width, leaf.options().num_lookahead_tokens());
+    }
+    if (retention == CacheRetention::WINDOW) {
+      const size_t window = leaf.options().swa_blocks_per_seq() * width;
+      probe.required_tail_units =
+          (window + probe.unit_tokens - 1) / probe.unit_tokens;
+    }
+    end = std::min(end, hashes.size() * width);
+    if (store_prefix_required_) {
+      // Bound LMCache's eager disk prefetch by the destination capacity.
+      const size_t capacity =
+          leaf.num_free_blocks() + leaf.num_blocks_in_prefix_cache();
+      if (retention == CacheRetention::RECURRENT && !capacity) {
+        return probe;
+      }
+      if (retention == CacheRetention::HISTORY) {
+        end = std::min(end, base_tokens + capacity * width);
       }
     }
+    auto& sources = retention == CacheRetention::HISTORY ? histories : tails;
+    sources.emplace_back(StorePartition{&leaf, hashes});
   }
   const size_t limit = end / probe.unit_tokens * probe.unit_tokens;
   if (base_tokens >= limit) {
     return probe;
   }
   const auto prefix = store_prefix(sequence, *host, limit);
-  auto append = [&](BlockType type, size_t begin, size_t end) {
-    const auto& keys = hashes.at(type);
-    auto* leaf = host->leaf_of(type);
-    for (size_t i = begin; i < end; ++i) {
+  probe.keys.units.reserve((limit - base_tokens) / probe.unit_tokens);
+  auto append = [&](const StorePartition& source, size_t next) {
+    auto* leaf = source.leaf;
+    const auto& keys = source.hashes;
+    const size_t end = next / leaf->block_size();
+    size_t span = probe.unit_tokens / leaf->block_size();
+    if (leaf->cache_retention() == CacheRetention::WINDOW) {
+      span = std::min<size_t>(leaf->options().swa_blocks_per_seq(), span);
+    }
+    for (size_t i = end - span; i < end; ++i) {
       // A later page can still be cached when a sibling page or the
       // checkpoint is missing. Pin it across asynchronous Store lookup.
       auto cached = leaf->acquire_cached(keys[i]);
       if (cached.is_valid()) {
-        auto& pages = probe.cached[type];
+        auto& pages = probe.cached[leaf->partition_id()];
         pages.resize(i + 1);
         pages[i] = std::move(cached);
         continue;
       }
       probe.keys.transfer_infos.emplace_back(
-          -1, -1, keys[i].data, TransferType::G2H, type);
+          -1, -1, keys[i].data, TransferType::G2H, leaf->block_type());
       auto& block = probe.keys.transfer_infos.back();
       block.store_page = i;
       block.store_prefix = prefix;
     }
   };
-  const BlockType dense = grouped ? BlockType::C4 : BlockType::KV;
-  const size_t width = host->leaf_of(dense)->block_size();
-  for (size_t i = base_tokens / probe.unit_tokens; i < end / probe.unit_tokens;
+  for (size_t i = base_tokens / probe.unit_tokens;
+       i < limit / probe.unit_tokens;
        ++i) {
-    const size_t begin = i * probe.unit_tokens,
-                 next = begin + probe.unit_tokens;
+    const size_t next = (i + 1) * probe.unit_tokens;
     const size_t first = probe.keys.transfer_infos.size();
-    append(dense, begin / width, next / width);
-    if (grouped) {
-      append(BlockType::C128, i, i + 1);
+    for (const auto& source : histories) {
+      append(source, next);
     }
     const size_t gated = probe.keys.transfer_infos.size();
-    if (probe.recurrent) {
-      append(BlockType::LINEAR, i, i + 1);
-    }
-    if (grouped) {
-      const auto* swa = host->leaf_of(BlockType::SWA);
-      const size_t swa_end = next / swa->block_size();
-      const size_t span =
-          std::min<size_t>(swa->options().swa_blocks_per_seq(),
-                           probe.unit_tokens / swa->block_size());
-      append(BlockType::SWA, swa_end - span, swa_end);
+    for (const auto& source : tails) {
+      append(source, next);
     }
     const size_t total = probe.keys.transfer_infos.size();
     probe.keys.units.push_back({gated, total, total > gated, gated == first});
@@ -199,12 +203,12 @@ HostKVConnector::StoreProbe HostKVConnector::store_prefix_keys(
 
 HostKVConnector::StoreReservation::StoreReservation(HostKVConnector& owner,
                                                     Sequence& sequence,
-                                                    size_t base_tokens,
-                                                    size_t unit_tokens)
+                                                    const StoreProbe& probe)
     : owner_(owner),
       sequence_(sequence),
-      base_tokens_(base_tokens),
-      unit_tokens_(unit_tokens) {}
+      base_tokens_(probe.base_tokens),
+      unit_tokens_(probe.unit_tokens),
+      required_tail_units_(probe.required_tail_units) {}
 
 HostKVConnector::StoreReservation::~StoreReservation() {
   if (!finished_) {
@@ -221,7 +225,7 @@ KVConnector::Allocation HostKVConnector::reserve_store_read(
   const auto& probe = option.probe;
   const auto& present = option.present;
   auto* host = host_manager(sequence.dp_rank());
-  if (!host || !probe.unit_tokens ||
+  if (host != probe.host || !probe.unit_tokens ||
       quarantined_reads_.contains(sequence.dp_rank())) {
     return folly::makeUnexpected(NoAllocation::UNSUPPORTED);
   }
@@ -229,21 +233,23 @@ KVConnector::Allocation HostKVConnector::reserve_store_read(
   if (!selected) {
     return folly::makeUnexpected(NoAllocation::NO_WRITABLE_RANGE);
   }
-  auto reservation = std::make_unique<StoreReservation>(
-      *this, sequence, probe.base_tokens, probe.unit_tokens);
+  auto reservation = std::make_unique<StoreReservation>(*this, sequence, probe);
   reserve_store_pages(option, *host);
   auto& state = sequence.host_kv_state();
   auto& read = *reservation->transfers_;
+  read.units.reserve(selected);
+  read.transfer_infos.reserve(present.transfer_infos.size());
   for (size_t i = 0; i < selected; ++i) {
     const auto& available = present.units[i];
     const size_t begin = i ? present.units[i - 1].end : 0;
     const size_t before = read.transfer_infos.size();
     for (size_t j = begin; j < available.end; ++j) {
       auto key = present.transfer_infos[j];
-      if (key.block_type == BlockType::LINEAR) {
+      const auto& leaf = *host->leaf_of(key.block_type);
+      if (leaf.cache_retention() == CacheRetention::RECURRENT) {
         break;
       }
-      const auto slots = state.blocks(key.block_type);
+      const auto slots = state.blocks(leaf.partition_id());
       const size_t index = key.store_page;
       if (index >= slots.size() || !slots[index].is_valid()) {
         break;
@@ -265,8 +271,9 @@ KVConnector::Allocation HostKVConnector::reserve_store_read(
                           available.has_non_gated,
                           available.gates_cached});
   }
+  const auto* recurrent = host->prefix_dependencies().recurrent();
   const size_t feasible =
-      (probe.recurrent ? present : read)
+      (recurrent ? present : read)
           .readable_unit_count(read.units.size(), probe.required_tail_units);
   if (!feasible) {
     return folly::makeUnexpected(NoAllocation::NO_CAPACITY);
@@ -274,12 +281,14 @@ KVConnector::Allocation HostKVConnector::reserve_store_read(
   read.units.resize(feasible);
   read.transfer_infos.erase(read.transfer_infos.begin() + read.units.back().end,
                             read.transfer_infos.end());
-  if (probe.recurrent && !present.units[feasible - 1].has_non_gated) {
+  if (recurrent && !present.units[feasible - 1].has_non_gated) {
     const size_t index = probe.base_tokens / probe.unit_tokens + feasible - 1;
     reservation->checkpoint_.emplace_back(
-        probe.cached.at(BlockType::LINEAR).at(index));
-  } else if (probe.recurrent) {
-    auto slot = host->leaf_of(BlockType::LINEAR)->allocate(1);
+        probe.cached.at(recurrent->partition_id()).at(index));
+  } else if (recurrent) {
+    auto slot = host->partition_entries()
+                    .at(recurrent->partition_id())
+                    .leaf->allocate(1);
     if (slot.empty()) {
       return folly::makeUnexpected(NoAllocation::NO_CAPACITY);
     }
@@ -291,8 +300,9 @@ KVConnector::Allocation HostKVConnector::reserve_store_read(
     ++read.units.back().end;
   }
   std::vector<Block> retained;
-  for (const auto& [type, entry] : host->leaf_entries()) {
-    for (const auto& block : state.blocks(type)) {
+  retained.reserve(read.transfer_infos.size());
+  for (const auto& [id, entry] : host->partition_entries()) {
+    for (const auto& block : state.blocks(id)) {
       if (block.is_valid()) {
         retained.emplace_back(block);
       }
@@ -345,11 +355,8 @@ void HostKVConnector::StoreReservation::finish(const PrefetchSummary& summary,
     if (accepted) {
       checkpoint = std::move(checkpoint_.front());
     }
-  } else if (const auto* swa = host->leaf_of(BlockType::SWA)) {
-    const size_t required =
-        (swa->options().swa_blocks_per_seq() * swa->block_size() +
-         unit_tokens_ - 1) /
-        unit_tokens_;
+  } else if (required_tail_units_) {
+    const size_t required = required_tail_units_;
     size_t consecutive = required;
     accepted = 0;
     for (size_t i = 0; i < std::min(contiguous, summary.non_gated_hits.size());

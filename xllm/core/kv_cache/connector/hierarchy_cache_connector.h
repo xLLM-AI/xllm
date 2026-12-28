@@ -21,6 +21,7 @@ limitations under the License.
 
 #include "core/common/types.h"
 #include "core/kv_cache/connector/kv_cache_lookup_executor.h"
+#include "core/kv_cache/layout/cache_partition.h"
 #include "core/kv_cache/layout/cache_restore.h"
 #include "core/kv_cache/transfer/kv_store_backend.h"
 #include "core/kv_cache/transfer/kv_transfer_completion.h"
@@ -66,7 +67,7 @@ class HierarchyCacheConnector final {
       Sequence* sequence,
       size_t num_tokens,
       size_t restore_tokens,
-      const std::map<BlockType, size_t>& previous_device_cached_blocks,
+      const std::map<CachePartitionId, size_t>& previous_device_cached_blocks,
       PrefillRestoreBatch* batch);
   // Cancel a pending restore or save the sequence's computed KV.
   void release_sequence(Sequence* sequence,

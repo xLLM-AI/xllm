@@ -35,7 +35,7 @@ class PrefillRestoreSources {
   class Page final {
    public:
     int32_t rank;
-    BlockType type;
+    CachePartitionId partition;
     size_t index;
     XXH3Key hash;
     bool operator==(const Page&) const = default;
@@ -53,7 +53,7 @@ class PrefillRestoreSources {
 class PrefillRestoreEstimate final : public PrefillRestoreSources {
  public:
   void offer(const Sequence& seq,
-             const CompositeBlockManager& host,
+             const CompositeBlockManager& device,
              size_t target);
 
  private:
@@ -65,10 +65,7 @@ class PrefillRestoreEstimate final : public PrefillRestoreSources {
 class PrefillRestoreBatch final : public PrefillRestoreSources {
  public:
   ~PrefillRestoreBatch() override;
-  void record(const Sequence& seq,
-              BlockType type,
-              size_t index,
-              const Block& destination);
+  void record(const Sequence& seq, size_t index, const Block& destination);
   size_t shared_pages(const Sequence& seq,
                       const BlockManager& leaf,
                       size_t target) const;

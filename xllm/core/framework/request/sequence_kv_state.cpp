@@ -386,17 +386,6 @@ size_t KVCacheState::num_cached_blocks(const CachePartitionId& id) const {
   return it == num_cached_blocks_.end() ? 0 : it->second;
 }
 
-std::map<BlockType, size_t> KVCacheState::num_cached_blocks() const {
-  std::map<BlockType, size_t> cursors;
-  for (const auto& [type, id] : legacy_bindings_) {
-    const auto cursor = num_cached_blocks_.find(id);
-    if (cursor != num_cached_blocks_.end()) {
-      cursors.emplace(type, cursor->second);
-    }
-  }
-  return cursors;
-}
-
 void KVCacheState::set_num_cached_blocks(const CachePartitionId& id, size_t n) {
   num_cached_blocks_[id] = n;
 }

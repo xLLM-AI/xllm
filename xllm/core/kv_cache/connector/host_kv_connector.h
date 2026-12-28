@@ -42,7 +42,6 @@ class PrefillRestoreSources;
 struct HostPrefixWrite {
   Block src;
   Block dst;
-  BlockType block_type = BlockType::KV;
   std::optional<PrefixCacheEventData> event_data = std::nullopt;
   uint32_t store_page = 0;
   std::shared_ptr<const proto::StorePrefix> store_prefix = nullptr;
@@ -80,12 +79,14 @@ class HostKVConnector final : public KVConnector {
     StoreProbe() = default;
     StoreProbe(StoreProbe&&) = default;
     ~StoreProbe();
-    std::map<BlockType, std::vector<Block>> cached;
+    // The Store returns a subset of our keys in Worker slot order. Resolve
+    // those slots against the same partition bindings that issued the probe.
+    const CompositeBlockManager* host = nullptr;
+    std::map<CachePartitionId, std::vector<Block>> cached;
     StoragePrefetchRequest keys;
     size_t base_tokens = 0;
     size_t unit_tokens = 0;
     size_t required_tail_units = 0;
-    bool recurrent = false;
   };
   StoreProbe store_prefix_keys(Sequence& sequence, size_t base_tokens) const;
   struct StoreReadOption final : AllocationOption {
@@ -101,8 +102,7 @@ class HostKVConnector final : public KVConnector {
    public:
     StoreReservation(HostKVConnector& owner,
                      Sequence& sequence,
-                     size_t base_tokens,
-                     size_t unit_tokens);
+                     const StoreProbe& probe);
     ~StoreReservation() override;
     void finish(const PrefetchSummary& summary,
                 bool workers_quiescent,
@@ -117,6 +117,7 @@ class HostKVConnector final : public KVConnector {
     Sequence& sequence_;
     size_t base_tokens_;
     size_t unit_tokens_;
+    size_t required_tail_units_;
     std::shared_ptr<StoragePrefetchRequest> transfers_ =
         std::make_shared<StoragePrefetchRequest>();
     std::vector<Block> checkpoint_;
@@ -143,7 +144,7 @@ class HostKVConnector final : public KVConnector {
       Sequence* sequence,
       size_t num_tokens,
       size_t restore_tokens,
-      const std::map<BlockType, size_t>& previous_device_cached_blocks,
+      const std::map<CachePartitionId, size_t>& previous_device_cached_blocks,
       PrefillRestoreBatch* batch);
   void save(Sequence* sequence, bool defer_checkpoint = false);
   bool is_loading(Sequence* sequence) const;
@@ -163,10 +164,27 @@ class HostKVConnector final : public KVConnector {
   bool has_pending_hbm_release() const;
 
  private:
+  // Borrow the Host partition while the restore lease pins both pages.
+  class RestorePage final {
+   public:
+    const BlockManager* partition;
+    int32_t source;
+    int32_t destination;
+    XXH3Key hash;
+
+    BlockTransferInfo transfer() const {
+      return {source,
+              destination,
+              hash.data,
+              TransferType::H2D,
+              partition->block_type()};
+    }
+  };
+
   struct SequenceLoad {
     size_t restore_tokens;
     std::weak_ptr<KVCacheBlockLease> lease;
-    std::vector<BlockTransferInfo> mappings;
+    std::vector<RestorePage> mappings;
   };
 
   struct LoadingSequence {
@@ -180,7 +198,6 @@ class HostKVConnector final : public KVConnector {
   class SlotReservation;
   std::unique_ptr<SlotReservation> reserve_slot(const Block& source,
                                                 Block& slot,
-                                                BlockType type,
                                                 const uint8_t* hash);
   class TransferRequest;
   class HostPlan;
@@ -208,7 +225,7 @@ class HostKVConnector final : public KVConnector {
   void prepare_load(
       Sequence* sequence,
       size_t restore_tokens,
-      const std::map<BlockType, size_t>& previous_device_cached_blocks,
+      const std::map<CachePartitionId, size_t>& previous_device_cached_blocks,
       PrefillRestoreBatch* batch);
 
   HostCacheRestorePoint fit_load(Sequence* sequence,
