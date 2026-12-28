@@ -27,6 +27,7 @@ _PIPELINES: dict[str, tuple[str, str]] = {
     "QwenImageEditPlusPipeline": ("xllm_omni.python.dit.pipelines.qwen_image_edit", "QwenImageEditPlusPipeline"),
     "WanImageToVideoPipeline": ("xllm_omni.python.dit.pipelines.wan_i2v", "WanI2VPipeline"),
     "Flux2Pipeline": ("xllm_omni.python.dit.pipelines.flux2", "Flux2T2IPipeline"),
+    "Flux2KleinPipeline": ("xllm_omni.python.dit.pipelines.flux2", "Flux2KleinT2IPipeline"),
 }
 
 
