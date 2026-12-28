@@ -49,10 +49,11 @@ models can also import public functions from `xllm_kernel.ops`. The xLLM wheel
 includes `xllm_kernel`.
 
 The executor owns the forward context, graph workspaces, process groups and
-attention caches. For FIA, the executor clears the mask cache at each
-forward and supplies the workspace for serialized graph replay.
-`xllm_kernel.ops.attention.fia.mask` builds the masks and decides when
-layers can reuse them.
+attention caches. For device-resident KV lengths the executor creates one
+`xllm_kernel.ops.attention.fia.paged.PagedFIA` per forward. It supplies the
+physical block table, lengths, `causal`, `sliding_window` and graph resources.
+The wrapper selects the window pages, reuses visibility masks across layers
+and passes them to FIA before task capture.
 
 ### Python DSL ownership and AOT reuse
 

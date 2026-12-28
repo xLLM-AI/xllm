@@ -30,7 +30,7 @@ _FIA_BLOCK_SIZE = 128
 
 
 def paged_attention_mask(
-    query: torch.Tensor,
+    query_width: int,
     kv_lengths: torch.Tensor,
     key_positions_or_capacity: torch.Tensor | int,
     *,
@@ -42,10 +42,8 @@ def paged_attention_mask(
     """Reuse masks across layers of one forward, before FIA task capture.
 
     Layers of a forward share the same lengths and logical key positions,
-    even when each layer uses a different physical block table. The caller
-    clears the cache when preparing the next forward.
+    even when each layer uses a different physical block table.
     """
-    query_width = query.shape[2] if query.ndim == 4 else query.shape[0] // kv_lengths.numel()
     explicit_positions = isinstance(key_positions_or_capacity, torch.Tensor)
     capacity = key_positions_or_capacity.shape[-1] if explicit_positions else key_positions_or_capacity
     key = (query_width, capacity, causal, sliding_window, explicit_positions)
