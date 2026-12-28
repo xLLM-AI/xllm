@@ -6,16 +6,10 @@ sidebar:
 
 Run MiniMax-H3-Image on four Ascend 910B2 NPUs on one host for text-to-image generation and reference editing. Follow the [Ascend setup guide](/en/hardware/ascend_npu/) and install Diffusers 0.43.0 and Transformers 5.23.0.
 
-## Download the checkpoint and start the server
-
-Keep both index files. xLLM identifies the model through `model_index.json` and resolves the Diffusers weights through `modular_model_index.json`.
+## Start the server
 
 ```bash
 export MODEL_PATH=/path/to/MiniMax-H3-Image
-hf download MiniMaxAI/MiniMax-H3-Image --local-dir "$MODEL_PATH" \
-  --include model_index.json modular_model_index.json 'scheduler/*' \
-  'tokenizer/*' 'processor/*' 'text_encoder/*' 'transformer_diffusers/*' 'vae_diffusers/*'
-
 export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3
 export OMP_NUM_THREADS=8 HCCL_BUFFSIZE=256 HCCL_DETERMINISTIC=true
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True

@@ -6,16 +6,10 @@ sidebar:
 
 本例在单机四张昇腾 910B2 上运行 MiniMax-H3-Image，支持文生图和参考图编辑。请先按照[昇腾环境指南](/zh/hardware/ascend_npu/)安装 xLLM，并安装 Diffusers 0.43.0 和 Transformers 5.23.0。
 
-## 下载权重并启动服务
-
-保留两个索引文件。xLLM 通过 `model_index.json` 识别模型，通过 `modular_model_index.json` 查找 Diffusers 权重。
+## 启动服务
 
 ```bash
 export MODEL_PATH=/path/to/MiniMax-H3-Image
-hf download MiniMaxAI/MiniMax-H3-Image --local-dir "$MODEL_PATH" \
-  --include model_index.json modular_model_index.json 'scheduler/*' \
-  'tokenizer/*' 'processor/*' 'text_encoder/*' 'transformer_diffusers/*' 'vae_diffusers/*'
-
 export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3
 export OMP_NUM_THREADS=8 HCCL_BUFFSIZE=256 HCCL_DETERMINISTIC=true
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
