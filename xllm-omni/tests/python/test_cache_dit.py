@@ -160,6 +160,32 @@ def test_new_requests_and_disable_restore_uncached_path() -> None:
             torch.testing.assert_close(model(inputs), exact, rtol=0, atol=0)
 
 
+def test_failed_disable_rejects_stack_reuse(monkeypatch: pytest.MonkeyPatch) -> None:
+    library = _require_cache_dit()
+    from cache_dit.caching.cache_adapters import CachedAdapter
+
+    model = _Stack().eval()
+    runtime = CacheDiTRuntime(_identity, 0, 1)
+    runtime.begin_request(model, _parameters(), 8)
+    failure = RuntimeError("detach failed")
+
+    def fail_release(adapter: Any) -> None:
+        assert library.BlockAdapter.is_normalized(adapter)
+        assert adapter.transformer == [model]
+        raise failure
+
+    monkeypatch.setattr(CachedAdapter, "maybe_release_hooks", fail_release)
+    with pytest.raises(RuntimeError) as caught:
+        runtime.disable()
+    assert caught.value is failure
+    assert model._is_cached and not model._forward_hooks
+    assert all(not block._forward_pre_hooks for block in model.blocks)
+    for owner in (runtime, CacheDiTRuntime(_identity, 0, 1)):
+        with pytest.raises(RuntimeError, match="detach failed"):
+            owner.begin_request(model, _parameters(), 8)
+    assert not model._forward_hooks and all(not block._forward_pre_hooks for block in model.blocks)
+
+
 def test_overlapping_block_ranges_rejected() -> None:
     _require_cache_dit()
     with pytest.raises(ValueError, match=r"Fn\+Bn"):
