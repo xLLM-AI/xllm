@@ -6,7 +6,7 @@
 > - 本仓库代码与文档为独立编写，未复制其他参与者的实现、测试数据或 910C 评测报告。
 > - 开发机为 Windows + GTX 1650，**没有 Ascend 910C、CANN、torch_npu 与 MiniMax-H3 权重**。
 > - 目前**没有**在 910C 上编译/运行，也**没有**任何 VBench-50 的 PSNR/LPIPS/SSIM/加速比/显存实测结果；**不能把本包当作“已通过验收”的材料提交**。
-> - 本地验证仅覆盖 NumPy 参考实现的 7 项离线单测；C++ 单测代码已编写但未经 LibTorch 环境编译。
+> - 本地验证仅覆盖 NumPy 参考实现的 9 项离线单测与一个 49 步合成自检报告；C++ 单测代码已编写但未经 LibTorch 环境编译。
 
 ## 目录说明
 
@@ -17,6 +17,7 @@
 - `tests/test_diffusion_accel_ref.py`：本地离线单测（7 项）
 - `configs/example_options.json`：默认参数示例（非验收配置）
 - `测试附录/vbench50_seed42.json`：任务书原始 50 条冻结提示词（SHA-256 `c37c8853...b2b499`）
+- `eval/run_reference_selfcheck.py`、`eval/selfcheck_report.json`：49 步合成参考自检脚本与报告（**仅为算法参考数据，不是模型/验收指标**）
 - `eval/README.md`：正式验收所需评测说明（当前未执行）
 
 ## 源码改动位置（xLLM 仓库）
@@ -54,9 +55,10 @@
 
 ```bash
 python -m pytest -v task_submission/tests
+python task_submission/eval/run_reference_selfcheck.py
 ```
 
-本机运行结果：`7 passed`。覆盖：
+本机运行结果：`9 passed`；合成自检报告 `eval/selfcheck_report.json` 的 6 项检查全为 true（49 步 baseline 全刷新/零缓存、加速路径存在复用与校正、误差预算触发、条件行未改动）。覆盖：
 
 - 关闭加速：零缓存分配，与原生循环逐元素一致；
 - 刷新-复用-刷新：复用段仅校正一次，连续刷新不重复校正，条件行不被修改；
@@ -64,6 +66,7 @@ python -m pytest -v task_submission/tests
 - 对端 rank 强制刷新、请求隔离与 `reset` 幂等；
 - 非有限状态、非法选项、退化割线回退；
 - 频谱门控对低频结构变化更敏感；
+- 最大连续复用限制周期性刷新；
 - RAIC 相对零阶保持降低误差；`error_budget` 触发额外刷新。
 
 ## 910C 验证步骤（尚未执行）

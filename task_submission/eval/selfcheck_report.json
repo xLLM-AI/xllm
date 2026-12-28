@@ -1,0 +1,142 @@
+{
+  "schema_version": 1,
+  "scope": "synthetic_reference_only_not_model_metrics",
+  "disclaimer": "Synthetic 49-step ODE run of the NumPy reference strategy only. No MiniMax-H3 model, no Ascend 910C, no VBench-50 images/audio, no official PSNR/LPIPS/SSIM/speedup measurement.",
+  "seed": 123,
+  "episode": {
+    "steps": 49,
+    "sigma_points": 50,
+    "grid": [
+      4,
+      4,
+      4
+    ],
+    "condition_rows_video": 2,
+    "condition_rows_audio": 1,
+    "video_shift": 12.0,
+    "audio_shift": 3.0
+  },
+  "runs": {
+    "native_baseline": {
+      "forward_calls": 49,
+      "summary": {
+        "total_steps": 0,
+        "full_steps": 0,
+        "reuse_steps": 0,
+        "corrections": 0,
+        "peer_refresh": 0,
+        "peak_cache_bytes": 0,
+        "active_cache_bytes": 0
+      },
+      "branch_counts": {
+        "refresh": 49,
+        "reuse": 0
+      },
+      "reason_counts": {
+        "disabled": 49
+      },
+      "correction_steps": [],
+      "condition_unchanged_video": true,
+      "condition_unchanged_audio": true,
+      "video_rmse_vs_baseline": 0.0,
+      "video_mean_abs_vs_baseline": 0.0,
+      "audio_rmse_vs_baseline": 0.0,
+      "audio_mean_abs_vs_baseline": 0.0
+    },
+    "accelerated_default_options": {
+      "forward_calls": 5,
+      "summary": {
+        "total_steps": 49,
+        "full_steps": 5,
+        "reuse_steps": 44,
+        "corrections": 2,
+        "peer_refresh": 0,
+        "peak_cache_bytes": 6816,
+        "active_cache_bytes": 5696
+      },
+      "branch_counts": {
+        "refresh": 5,
+        "reuse": 44
+      },
+      "reason_counts": {
+        "cache_not_ready": 1,
+        "none": 44,
+        "spectral_gate": 2,
+        "tail": 1,
+        "warmup": 1
+      },
+      "correction_steps": [
+        44,
+        47
+      ],
+      "condition_unchanged_video": true,
+      "condition_unchanged_audio": true,
+      "video_rmse_vs_baseline": 0.0033675485756248236,
+      "video_mean_abs_vs_baseline": 0.0033666726667433977,
+      "audio_rmse_vs_baseline": 0.016105707734823227,
+      "audio_mean_abs_vs_baseline": 0.016105681657791138
+    },
+    "accelerated_error_budget_0.01_max_reuse_2": {
+      "forward_calls": 23,
+      "summary": {
+        "total_steps": 49,
+        "full_steps": 23,
+        "reuse_steps": 26,
+        "corrections": 21,
+        "peer_refresh": 0,
+        "peak_cache_bytes": 6816,
+        "active_cache_bytes": 5696
+      },
+      "branch_counts": {
+        "refresh": 23,
+        "reuse": 26
+      },
+      "reason_counts": {
+        "cache_not_ready": 1,
+        "error_budget": 15,
+        "max_reuse": 5,
+        "none": 26,
+        "tail": 1,
+        "warmup": 1
+      },
+      "correction_steps": [
+        4,
+        7,
+        10,
+        13,
+        15,
+        18,
+        20,
+        22,
+        24,
+        26,
+        28,
+        30,
+        32,
+        34,
+        36,
+        38,
+        40,
+        42,
+        44,
+        46,
+        48
+      ],
+      "condition_unchanged_video": true,
+      "condition_unchanged_audio": true,
+      "video_rmse_vs_baseline": 0.0013741913717240095,
+      "video_mean_abs_vs_baseline": 0.0013741841539740562,
+      "audio_rmse_vs_baseline": 7.080175419105217e-05,
+      "audio_mean_abs_vs_baseline": 7.079852366587147e-05
+    }
+  },
+  "checks": {
+    "baseline_all_refresh": true,
+    "baseline_zero_cache": true,
+    "accelerated_reuses_steps": true,
+    "accelerated_has_corrections": true,
+    "budget_guard_triggered": true,
+    "condition_rows_untouched": true
+  },
+  "ok": true
+}

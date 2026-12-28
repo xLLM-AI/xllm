@@ -133,7 +133,8 @@ reset（正常/取消/异常退出；幂等）
 ## 7. 本地离线验证
 
 - `python/diffusion_accel_ref.py`：与 C++ 策略逐公式对应的 NumPy 参考实现；
-- `tests/test_diffusion_accel_ref.py`：7 项本地单测（关闭路径零缓存且与原生一致、刷新-复用-单次校正、阶段顺序、并行对端刷新与请求隔离、非有限状态/非法选项回退、频谱门控高低频区分、RAIC 误差与残差预算触发）；
+- `tests/test_diffusion_accel_ref.py`：9 项本地单测（关闭路径零缓存且与原生一致、刷新-复用-单次校正、阶段顺序、并行对端刷新与请求隔离、非有限状态/非法选项回退、频谱门控高低频区分、最大复用上限、合成自检脚本、RAIC 误差与残差预算触发）；
+- `eval/run_reference_selfcheck.py`：49 步合成参考自检，输出 `eval/selfcheck_report.json`（仅算法参考数据，不是模型或验收指标）；
 - C++ 单测：`tests/core/framework/diffusion_accel/diffusion_accel_strategy_test.cpp`（需在带 LibTorch 的环境编译运行）。
 
 **未验证项**：Ascend 910C 上的编译、C++ 单测、MiniMax-H3 FL2VA 50 条 VBench 精度/加速比/显存/音频指标。本地开发机无 NPU、无 LibTorch、无模型权重，不能声称达到任务书验收门槛。

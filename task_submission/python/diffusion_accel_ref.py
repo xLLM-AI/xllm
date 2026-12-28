@@ -279,6 +279,7 @@ class DiffusionAccelReference:
         self.spectral_weight: Optional[np.ndarray] = None
         self.video_track = _Track()
         self.audio_track = _Track()
+        self._sync_fn = None
         self.total_steps = 0
         self.full_steps = 0
         self.reuse_steps = 0

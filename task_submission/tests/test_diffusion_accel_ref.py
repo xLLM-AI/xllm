@@ -451,6 +451,50 @@ def test_spectral_gate_rejects_high_frequency_noise() -> None:
     assert policy.active_cache_bytes() > 0
 
 
+def test_max_reuse_cap_forces_periodic_refresh() -> None:
+    rng = np.random.default_rng(5)
+    grid = (2, 2, 2)
+    video_init = rng.standard_normal((1, 2 + 8, 4), dtype=np.float32) * 0.4
+    audio_init = rng.standard_normal((1, 1 + 4, 2), dtype=np.float32) * 0.4
+
+    def velocity_fn(video, audio, tv, ta):
+        return (
+            (0.2 + 0.1 * math.sin(tv) - 0.1 * video).astype(np.float32),
+            (-0.1 + 0.05 * math.cos(ta) - 0.05 * audio).astype(np.float32),
+        )
+
+    options = Options(
+        enabled=True,
+        threshold=1000.0,
+        warmup_steps=1,
+        tail_steps=0,
+        max_reuse_steps=2,
+        log_steps=True,
+    )
+    policy = DiffusionAccelReference()
+    _, _, branches, reasons, corrections, forwards, summary = run_episode(
+        policy, options, video_init, audio_init, 2, 1, grid, 8, velocity_fn
+    )
+    # Refresh steps: 0 (warmup), 1 (cache fill), 4 and 7 (max reuse cap).
+    assert forwards == 4
+    assert [i for i, reason in enumerate(reasons) if reason == Reason.MAX_REUSE] == [4, 7]
+    assert summary["reuse_steps"] == 4
+    assert summary["full_steps"] == 4
+    assert corrections == [4, 7]
+
+
+def test_reference_selfcheck_script() -> None:
+    sys.path.insert(0, str(SUBMISSION_DIR / "eval"))
+    from run_reference_selfcheck import build_report  # noqa: E402
+
+    report = build_report(seed=123, steps=20)
+    assert report["scope"] == "synthetic_reference_only_not_model_metrics"
+    assert report["ok"] is True
+    assert report["checks"]["baseline_all_refresh"] is True
+    assert report["checks"]["condition_rows_untouched"] is True
+    assert report["runs"]["native_baseline"]["summary"]["peak_cache_bytes"] == 0
+
+
 def test_raic_reduces_error_and_error_budget_adds_refresh() -> None:
     rng = np.random.default_rng(123)
     grid = (4, 4, 4)
