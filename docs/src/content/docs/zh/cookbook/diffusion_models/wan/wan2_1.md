@@ -128,7 +128,11 @@ Laser 可与下文的 Cache-DiT 组合使用。保持 `--enable_graph=false` 和
 Wan2.1 I2V 默认在同一请求的去噪步骤间复用文本和图像 KV（`XLLM_WAN21_REUSE_CONDITION_KV` 未设置或为 `1`）。
 CFG 正负分支共享图像 KV，分别保存文本 KV。保留各层 KV 可能提高去噪阶段的显存峰值。
 如需回退到每步重新投影，请在启动或重启服务前设置 `XLLM_WAN21_REUSE_CONDITION_KV=0`。
-启用 Cache-DiT 的请求和双专家管线不使用此优化。
+启用 Cache-DiT 的请求默认不复用 KV。如需在 Cache-DiT 实际执行的层上复用 KV，
+请在启动服务前设置 `XLLM_WAN21_CACHE_DIT_REUSE_CONDITION_KV=1`，
+同时保持 `XLLM_WAN21_REUSE_CONDITION_KV` 未设置或为 `1`。
+此开关不会启用 Cache-DiT，也不会改变跳步策略。KV 仅在单次去噪阶段内复用，
+不会跨请求保留。双专家管线仍不使用此优化。
 
 ## Cache-DiT
 
