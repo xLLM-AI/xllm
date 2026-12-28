@@ -360,6 +360,24 @@ class MiniMaxH3Pipeline:
             ComponentLoad("audio_scheduler", required=False, load_weights=False),
         )
 
+    @contextmanager
+    def _encoder_on_device(self) -> Iterator[None]:
+        if not self._offload_encoder:
+            yield
+            return
+        try:
+            # Module.to can fail after moving only part of the encoder.
+            self._encoder.to(self._device)
+            yield
+        except BaseException:
+            try:
+                self._encoder.cpu()
+            except Exception:
+                logger.exception("MiniMax-H3 encoder offload also failed")
+            raise
+        else:
+            self._encoder.cpu()
+
     @torch.no_grad()
     def prepare_conditioning(
         self,
@@ -385,14 +403,10 @@ class MiniMaxH3Pipeline:
         if probe or (progress_callback and progress_callback(0, 0)):
             return False
         inputs = {name: value.to(self._device) for name, value in inputs.items()}
-        if self._offload_encoder:
-            self._encoder.to(self._device)
-            if progress_callback and progress_callback(0, 0):
-                self._encoder.cpu()
+        with self._encoder_on_device():
+            if self._offload_encoder and progress_callback and progress_callback(0, 0):
                 return False
-        hidden = self._encoder(**inputs, use_cache=False).last_hidden_state.contiguous()
-        if self._offload_encoder:
-            self._encoder.cpu()
+            hidden = self._encoder(**inputs, use_cache=False).last_hidden_state.contiguous()
         if progress_callback and progress_callback(0, 0):
             return False
         if hidden.dtype != torch.bfloat16 or hidden.shape != (1, inputs["input_ids"].shape[1], 5120):

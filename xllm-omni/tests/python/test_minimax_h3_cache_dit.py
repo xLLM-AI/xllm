@@ -14,12 +14,16 @@
 import os
 from importlib.util import find_spec
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 
 import pytest
 import torch
 from torch import nn
 
 from xllm_omni.python.dit.parallel import SequenceParallel
+
+if TYPE_CHECKING:
+    from xllm_omni.python.dit.pipelines.minimax_h3 import MiniMaxH3Pipeline
 
 
 def _identity(tensor: torch.Tensor) -> torch.Tensor:
@@ -30,11 +34,11 @@ def _exchange(tensor: torch.Tensor, scatter_heads: bool) -> torch.Tensor:
     return tensor
 
 
-def test_shared_conditioning_retains_only_live_candidates() -> None:
+def _pipeline(offload: str) -> "MiniMaxH3Pipeline":
     pytest.importorskip("diffusers", minversion="0.43.0")
     from xllm_omni.python.dit.pipelines.minimax_h3 import MiniMaxH3Pipeline
 
-    pipeline = MiniMaxH3Pipeline(
+    return MiniMaxH3Pipeline(
         device="cpu",
         is_driver=True,
         tp_rank=0,
@@ -50,8 +54,12 @@ def test_shared_conditioning_retains_only_live_candidates() -> None:
         vae_gather=_identity,
         encoder_tp=(0, 1, _identity),
         conditioning_cache_mib=1,
-        encoder_offload="always",
+        encoder_offload=offload,
     )
+
+
+def test_shared_conditioning_retains_only_live_candidates() -> None:
+    pipeline = _pipeline("always")
 
     class Encoder(nn.Module):
         def forward(self, input_ids: torch.Tensor, use_cache: bool) -> SimpleNamespace:
@@ -69,6 +77,70 @@ def test_shared_conditioning_retains_only_live_candidates() -> None:
     assert not pipeline.prepare_conditioning({}, "a", ["missing"], probe=True)
     assert set(pipeline._conditioning_by_request_id) == {"live", "reuse", "other"}
     assert pipeline._conditioning_by_request_id["live"] is pipeline._conditioning_by_request_id["reuse"]
+
+
+@pytest.mark.parametrize(
+    ("offload", "failure", "cancel_at", "cpu_error", "expected"),
+    [
+        ("always", "move", 0, False, "move cpu"),
+        ("always", "callback", 0, False, "move cpu"),
+        ("always", "forward", 0, False, "move forward cpu"),
+        ("always", "forward", 0, True, "move forward cpu"),
+        ("always", "", 1, False, ""),
+        ("always", "", 2, False, "move cpu"),
+        ("always", "", 2, True, "move cpu"),
+        ("always", "", 3, False, "move forward cpu"),
+        ("always", "", 0, True, "move forward cpu"),
+        ("never", "forward", 0, False, "forward"),
+        ("never", "", 1, False, ""),
+    ],
+)
+def test_conditioning_cleanup(
+    offload: str, failure: str, cancel_at: int, cpu_error: bool, expected: str
+) -> None:
+    pipeline = _pipeline(offload)
+    events = []
+    primary = RuntimeError(failure)
+    cleanup = RuntimeError("cpu")
+
+    class Encoder:
+        def to(self, device: torch.device) -> None:
+            events.append("move")
+            if failure == "move":
+                raise primary
+
+        def cpu(self) -> None:
+            events.append("cpu")
+            if cpu_error:
+                raise cleanup
+
+        def __call__(self, input_ids: torch.Tensor, use_cache: bool) -> SimpleNamespace:
+            events.append("forward")
+            if failure == "forward":
+                raise primary
+            return SimpleNamespace(last_hidden_state=torch.ones(1, input_ids.size(1), 5120, dtype=torch.bfloat16))
+
+    callbacks = 0
+
+    def _progress(step: int, total: int) -> bool:
+        nonlocal callbacks
+        callbacks += 1
+        if callbacks == 2 and failure == "callback":
+            raise primary
+        return callbacks == cancel_at
+
+    pipeline._encoder = Encoder()
+    inputs = {"input_ids": torch.ones(1, 2, dtype=torch.long)}
+    if failure or cpu_error:
+        with pytest.raises(RuntimeError) as error:
+            pipeline.prepare_conditioning(inputs, "a", ["id"], progress_callback=_progress)
+        assert error.value is (primary if failure else cleanup)
+    else:
+        assert not pipeline.prepare_conditioning(inputs, "a", ["id"], progress_callback=_progress)
+        assert callbacks == cancel_at
+    assert events == expected.split()
+    assert not pipeline._conditioning_by_request_id
+    assert not pipeline._conditioning_cache
 
 
 @pytest.mark.skipif(os.environ.get("XLLM_TEST_NPU") != "1", reason="requires an idle NPU")
