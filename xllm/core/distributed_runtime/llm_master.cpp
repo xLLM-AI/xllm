@@ -40,7 +40,6 @@ limitations under the License.
 #include "core/framework/config/parallel_config.h"
 #include "core/framework/config/parallel_config_validation.h"
 #include "core/framework/config/service_config.h"
-#include "core/framework/config/speculative_config.h"
 #include "core/framework/model_loader/hf_model_args.h"
 #include "framework/chat_template/chat_template_factory.h"
 #include "framework/model/model_args.h"
@@ -79,14 +78,6 @@ LLMMaster::LLMMaster(const Options& options)
   const std::optional<std::string> cp_error =
       validate_context_parallel_config(options_, engine_type(), model_type);
   CHECK(!cp_error.has_value()) << cp_error.value();
-
-  if (options_.host_blocks_factor() > 1.0) {
-    const bool supports_host_offload =
-        !speculative_enabled || SpeculativeConfig::supports_host_kv_cache(
-                                    options_.speculative_algorithm());
-    CHECK(supports_host_offload) << "Host KV offload is unsupported for "
-                                 << options_.speculative_algorithm();
-  }
 
   if (!speculative_enabled &&
       (options_.task_type() == "embed" || options_.task_type() == "mm_embed")) {

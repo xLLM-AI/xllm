@@ -115,11 +115,6 @@ std::size_t SpeculativeConfig::num_lookahead_tokens(
   return 0;
 }
 
-bool SpeculativeConfig::supports_host_kv_cache(std::string_view algorithm) {
-  return is_suffix_algorithm(algorithm) || is_eagle_family(algorithm) ||
-         is_block_diffusion_algorithm(algorithm);
-}
-
 SpeculativeConfig& SpeculativeConfig::get_instance() {
   static SpeculativeConfig config;
   return config;

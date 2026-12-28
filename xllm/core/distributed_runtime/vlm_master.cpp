@@ -159,11 +159,6 @@ VLMMaster::VLMMaster(const Options& options)
   const std::optional<std::string> cp_error =
       validate_context_parallel_config(options_, engine_type(), model_type);
   CHECK(!cp_error.has_value()) << cp_error.value();
-  CHECK(options_.host_blocks_factor() <= 1.0 || !speculative_enabled ||
-        SpeculativeConfig::supports_host_kv_cache(
-            options_.speculative_algorithm()))
-      << "Host KV offload is unsupported for "
-      << options_.speculative_algorithm();
 
   if (is_python_model && !speculative_enabled &&
       (options_.task_type() == "embed" || options_.task_type() == "mm_embed")) {
