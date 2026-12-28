@@ -64,6 +64,40 @@ class WanRainFusionConfig:
         return cls(_RAINFUSION_TYPES[version], sparsity, start_step)
 
 
+@dataclass(frozen=True)
+class _RainFusionHeadSwap:
+    block: int
+    grid: tuple[int, int, int]
+    heads: tuple[int, int]
+
+    @classmethod
+    def select(
+        cls, config: WanRainFusionConfig, tp: TensorParallel, sp: SequenceParallel, *, use_clip: bool, quantized: bool
+    ) -> "_RainFusionHeadSwap | None":
+        if (
+            use_clip
+            and not quantized
+            and tp.size == 1
+            and sp.size == 8
+            and sp.async_exchange is not None
+            and config == WanRainFusionConfig("rf_v3", sparsity=0.8, start_step=12)
+        ):
+            # At this grid, heads 33 and 34 dominate rank 6. Move head 34 to rank 2.
+            return cls(block=38, grid=(61, 45, 80), heads=(14, 34))
+        return None
+
+
+def _swap_heads(tensor: torch.Tensor, pair: tuple[int, int]) -> None:
+    # Split the last dimension of folded RoPE [B,T,8,640] or linear [B,T,40,128].
+    heads = tensor.unflatten(-1, (-1, 128))
+    group_size = heads.size(3)
+    left = heads[:, :, pair[0] // group_size, pair[0] % group_size]
+    right = heads[:, :, pair[1] // group_size, pair[1] % group_size]
+    saved = left.clone()
+    left.copy_(right)
+    right.copy_(saved)
+
+
 _BLOCK_PROJECTIONS = (
     "attn1.to_q",
     "attn1.to_k",
@@ -177,6 +211,7 @@ class _WanAttentionProcessor:
         self._laser = laser
         self._rotary = rotary
         self._quantized_qkv_enabled = quantized_qkv
+        self.head_swap: tuple[int, int] | None = None
         self.live_rows = 0
         self.rainfusion: WanSparseAttention | None = None
 
@@ -223,6 +258,7 @@ class _WanAttentionProcessor:
             return attn.to_out[1](attn.to_out[0](output.flatten(-2)))
 
         async_exchange = self._sp.async_exchange
+        swap = self.head_swap
         shared_quant = self._quantized_qkv_enabled
         if shared_quant:
             from xllm.python.kernels_npu.quantization import dynamic_quant
@@ -240,6 +276,8 @@ class _WanAttentionProcessor:
             # Wait after the next projection so only one exchange is in flight.
             if rotary_emb is not None:
                 query = self._rotary(query, rotary_emb)
+            if swap is not None:
+                _swap_heads(query, swap)
             wait_query = async_exchange(query, True)
             del query
         key = attn.norm_k(project(attn.to_k) if shared_quant else attn.to_k(hidden_states)).unflatten(
@@ -248,6 +286,8 @@ class _WanAttentionProcessor:
         if async_exchange is not None:
             if rotary_emb is not None:
                 key = self._rotary(key, rotary_emb)
+            if swap is not None:
+                _swap_heads(key, swap)
             query = wait_query()
             del wait_query
             wait_key = async_exchange(key, True)
@@ -257,6 +297,8 @@ class _WanAttentionProcessor:
             del tokens, scale
 
         if async_exchange is not None:
+            if swap is not None:
+                _swap_heads(value, swap)
             key = wait_key()
             del wait_key
         elif rotary_emb is not None:
@@ -274,6 +316,8 @@ class _WanAttentionProcessor:
             value = self._sp.exchange(value.contiguous(), True)
             output = _attention(query, key, value, self.live_rows, laser=self._laser, rainfusion=self.rainfusion)
             output = self._sp.exchange(output, False)
+            if swap is not None:
+                _swap_heads(output, swap)
         return attn.to_out[1](attn.to_out[0](output.flatten(-2)))
 
 
@@ -359,6 +403,7 @@ class WanI2VTransformer(WanTransformer3DModel):
     _sp: SequenceParallel
     _rainfusion: Callable[..., torch.Tensor] | None = None
     _rainfusion_start_step: int = 0
+    _rainfusion_head_swap: _RainFusionHeadSwap | None = None
     cache_stacks: dict[str, torch.nn.Module] | None = None
 
     def prepare_rotary(self, latents: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -428,6 +473,10 @@ class WanI2VTransformer(WanTransformer3DModel):
             and min(grid[1:]) >= 8
         ):
             rainfusion = partial(self._rainfusion, grid=grid)
+        swap = self._rainfusion_head_swap
+        if swap is not None:
+            processor = self.blocks[swap.block].attn1.processor
+            processor.head_swap = swap.heads if rainfusion is not None and grid == swap.grid else None
         temb, timestep_proj, text, image = self.condition_embedder(
             timestep, encoder_hidden_states, encoder_hidden_states_image
         )
@@ -590,7 +639,15 @@ def load_transformer(
         kernel = prepared["wan_rainfusion_attention"]
         model._rainfusion = partial(kernel.function, sparse_type=rainfusion.sparse_type, sparsity=rainfusion.sparsity)
         model._rainfusion_start_step = rainfusion.start_step
-        logger.info("Wan sparse self-attention kernel: %s, config=%s", kernel.spec.name, rainfusion)
+        model._rainfusion_head_swap = _RainFusionHeadSwap.select(
+            rainfusion, tp, sp, use_clip=use_clip, quantized=w8a8_enabled or bool(serialized)
+        )
+        logger.info(
+            "Wan sparse self-attention kernel: %s, config=%s, head_swap=%s",
+            kernel.spec.name,
+            rainfusion,
+            model._rainfusion_head_swap,
+        )
     for index, block in enumerate(model.blocks):
         for projection in projections:
             base = block.get_submodule(projection)
