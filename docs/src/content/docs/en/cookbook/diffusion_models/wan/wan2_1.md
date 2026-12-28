@@ -86,6 +86,28 @@ and `--enable_rolling_load=false`. xLLM configures the MindIE-SD operator
 paths before NPU initialization. Applications that initialize the NPU
 themselves must `import mindiesd` first.
 
+### Fused input preparation on Ascend 910B2
+
+Use unquantized BF16 weights, MindIE-SD 3.3.4 and `triton-ascend`. Set
+`ASCEND_RT_VISIBLE_DEVICES` to the IDs of the selected devices and replace the
+corresponding flags in the [server command](#server-configuration).
+
+| Devices | Server flags |
+|---|---|
+| 4 | `--nnodes=4 --tp_size=1 --sp_size=4 --dit_laser_attention_enabled=true` |
+| 8 | `--nnodes=8 --tp_size=1 --sp_size=8 --dit_laser_attention_enabled=true` |
+
+For these configurations, startup fails if the MindIE-SD plugin has not registered
+`torch.ops.mindiesd.la`. With the operator available, MindIE-SD 3.3.1 or an
+environment without `triton-ascend` uses standard preparation.
+
+The startup log shows `wan_packing=True` when fused preparation is available.
+Triton compiles the kernel on first use. Fusion applies to one video with 4,096
+to 219,600 live tokens and 5 or 10 heads of width 128 per rank. The server checks
+that Q, K and V have matching shapes and contiguous BF16 storage in BSND order.
+Other Laser inputs use standard preparation. Send the prompt and one complete
+image as described in the [request contract](#request-contract).
+
 ## MindIE-SD RainFusion
 
 For Python Wan2.1 I2V on Ascend 910B2, install a MindIE-SD package that
