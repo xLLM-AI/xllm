@@ -32,7 +32,6 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
-#include "core/common/global_flags.h"
 #include "core/framework/batch/forward_input_builder.h"
 #include "core/framework/config/execution_config.h"
 #include "core/framework/constrained/json_object_grammar.h"

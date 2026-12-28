@@ -34,6 +34,7 @@ limitations under the License.
 #include <torch_npu/csrc/aten/NPUNativeFunctions.h>
 #include <torch_npu/csrc/framework/utils/OpPreparation.h>
 #endif
+#include "core/common/logging.h"
 #include "core/common/metrics.h"
 #include "core/kernels/npu/npu_ops_api.h"
 #include "core/kernels/npu/paged_attention_tiling_layout.h"

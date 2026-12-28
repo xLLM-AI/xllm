@@ -22,7 +22,6 @@ limitations under the License.
 #include <cstdint>
 #include <vector>
 
-#include "core/common/global_flags.h"
 #include "core/platform/device.h"
 #include "core/platform/platform.h"
 #include "core/platform/shared_vmm_allocator.h"

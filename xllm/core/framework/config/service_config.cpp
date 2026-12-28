@@ -15,12 +15,12 @@ limitations under the License.
 
 #include "core/framework/config/service_config.h"
 
+#include <gflags/gflags.h>
 #include <glog/logging.h>
 
 #include <limits>
 #include <nlohmann/json.hpp>
 
-#include "core/common/global_flags.h"
 #include "core/framework/config/config_utils.h"
 
 DEFINE_string(host, "", "Host name for brpc server.");

@@ -18,7 +18,6 @@ limitations under the License.
 #include <ATen/Parallel.h>
 #include <folly/Unit.h>
 #include <folly/futures/Future.h>
-#include <gflags/gflags.h>
 #include <glog/logging.h>
 #include <torch/torch.h>
 
@@ -45,7 +44,6 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
-#include "common/global_flags.h"
 #include "common/metrics.h"
 #include "core/common/constants.h"
 #include "core/common/flash_comm1_context.h"

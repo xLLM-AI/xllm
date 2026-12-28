@@ -15,11 +15,11 @@ limitations under the License.
 
 #include "core/framework/config/disagg_pd_config.h"
 
+#include <gflags/gflags.h>
 #include <glog/logging.h>
 
 #include <string>
 
-#include "core/common/global_flags.h"
 #include "core/framework/config/config_utils.h"
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/scheduler_config.h"

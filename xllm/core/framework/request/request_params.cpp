@@ -19,7 +19,6 @@ limitations under the License.
 #include <algorithm>
 #include <cmath>
 
-#include "core/common/global_flags.h"
 #include "core/common/instance_name.h"
 #include "core/framework/config/model_config.h"
 #include "core/framework/request/request.h"

@@ -27,7 +27,6 @@ limitations under the License.
 #include <unordered_map>
 #include <vector>
 
-#include "common/global_flags.h"
 #include "core/framework/model/seq_lens.h"
 #include "core/util/linalg.h"
 #include "framework/model/model_params.h"
@@ -43,6 +42,7 @@ namespace layer {
 namespace {
 
 constexpr int64_t kCompressRatio = 4;
+constexpr int64_t kIndexCacheBlockSize = 1;
 
 struct TestConfig {
   int64_t dim = 32;
@@ -220,8 +220,6 @@ torch::Tensor sparse_slot_ref(const torch::Tensor& logical_topk,
                               const AttentionMetadata& metadata,
                               const torch::Tensor& block_table) {
   const DSAMetadata& dsa = *metadata.dsa_metadata;
-  const int64_t block_size = FLAGS_block_size;
-  CHECK_GT(block_size, 0);
   CHECK_EQ(logical_topk.dim(), 2);
   CHECK_EQ(context_lens.dim(), 1);
   CHECK_EQ(logical_topk.size(0), context_lens.size(0));
@@ -267,11 +265,11 @@ torch::Tensor sparse_slot_ref(const torch::Tensor& logical_topk,
       }
       CHECK_LT(seq_idx, static_cast<int64_t>(c4_offsets.size()));
       const int64_t seq_row = logical_row - c4_offsets[seq_idx];
-      const int64_t block_col = seq_row / block_size;
-      const int64_t block_offset = seq_row % block_size;
+      const int64_t block_col = seq_row / kIndexCacheBlockSize;
+      const int64_t block_offset = seq_row % kIndexCacheBlockSize;
       CHECK_LT(block_col, block_table_cpu.size(1));
       out_acc[row][col] = static_cast<int32_t>(
-          block_acc[seq_idx][block_col] * block_size + block_offset);
+          block_acc[seq_idx][block_col] * kIndexCacheBlockSize + block_offset);
     }
   }
   return out;
@@ -399,7 +397,6 @@ TEST(DeepseekV4DSAMetadataBuilderTest, SkipsC128MetadataForEmptyBatch) {
 class DeepseekV4IndexerTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    FLAGS_block_size = 1;
     torch::Device torch_device(Platform::type_torch(), 0);
     Device device(torch_device);
     device.set_seed();
@@ -657,8 +654,8 @@ class DeepseekV4IndexerTest : public ::testing::Test {
   // forward consumes the owning tensor directly; the reference path uses
   // split_index_state() to obtain narrow views of the same storage.
   std::tuple<torch::Tensor, torch::Tensor> make_states(int64_t batch_size) {
-    torch::Tensor index_cache =
-        torch::zeros({16, 1, 1, config_.index_head_dim}, options_);
+    torch::Tensor index_cache = torch::zeros(
+        {16, 1, kIndexCacheBlockSize, config_.index_head_dim}, options_);
     const int64_t idx_coff_dim = 2 * config_.index_head_dim;
     torch::Tensor compress_index_state = torch::zeros(
         {batch_size, 8, 2 * idx_coff_dim}, options_.dtype(torch::kFloat32));

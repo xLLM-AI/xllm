@@ -22,7 +22,6 @@ limitations under the License.
 #include <string>
 #include <vector>
 
-#include "core/common/global_flags.h"
 #include "core/framework/model/model_output.h"
 #include "core/kv_cache/layout/kv_shard_layout.h"
 #if defined(USE_DCU)

@@ -30,7 +30,6 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
-#include "core/common/global_flags.h"
 #include "core/framework/config/config_input.h"
 #include "core/framework/config/eplb_config.h"
 #include "core/util/json_reader.h"
@@ -263,9 +262,9 @@ TEST_F(EplbConfigInputTest, JsonWritebackDoesNotChangeCapturedInput) {
   merge_eplb_config_json(input, parse_json(R"({"enable_eplb":true})"));
   EPLBConfig effective;
   effective.initialize(input);
-  ASSERT_TRUE(FLAGS_enable_eplb);
   google::CommandLineFlagInfo flag_info;
   ASSERT_TRUE(google::GetCommandLineFlagInfo("enable_eplb", &flag_info));
+  ASSERT_EQ(flag_info.current_value, "true");
   EXPECT_FALSE(flag_info.is_default);
 
   EXPECT_FALSE(flags.is_specified("enable_eplb"));
@@ -307,17 +306,18 @@ TEST_F(EplbConfigInputTest, TypedSnapshotPreservesEveryFieldAfterWriteback) {
   EXPECT_EQ(original.eplb_prepare_timeout_seconds(), 45);
   EXPECT_EQ(original.expert_parallel_degree(), 4);
   EXPECT_EQ(original.rank_tablefile(), "captured.json");
-  EXPECT_FALSE(FLAGS_enable_eplb);
-  EXPECT_EQ(FLAGS_redundant_experts_num, 7);
-  EXPECT_EQ(FLAGS_eplb_update_interval, 13);
-  EXPECT_DOUBLE_EQ(FLAGS_eplb_min_peak_load_improvement, 0.3);
-  EXPECT_EQ(FLAGS_eplb_policy_kind, "greedy");
-  EXPECT_FALSE(FLAGS_eplb_use_decode_only_load);
-  EXPECT_EQ(google::GetCommandLineFlagInfoOrDie("eplb_prepare_timeout_seconds")
-                .current_value,
-            "60");
-  EXPECT_EQ(FLAGS_expert_parallel_degree, 8);
-  EXPECT_EQ(FLAGS_rank_tablefile, "replacement.json");
+
+  EPLBConfig flag_config;
+  flag_config.from_flags();
+  EXPECT_FALSE(flag_config.enable_eplb());
+  EXPECT_EQ(flag_config.redundant_experts_num(), 7);
+  EXPECT_EQ(flag_config.eplb_update_interval(), 13);
+  EXPECT_DOUBLE_EQ(flag_config.eplb_min_peak_load_improvement(), 0.3);
+  EXPECT_EQ(flag_config.eplb_policy_kind(), "greedy");
+  EXPECT_FALSE(flag_config.eplb_use_decode_only_load());
+  EXPECT_EQ(flag_config.eplb_prepare_timeout_seconds(), 60);
+  EXPECT_EQ(flag_config.expert_parallel_degree(), 8);
+  EXPECT_EQ(flag_config.rank_tablefile(), "replacement.json");
 }
 
 TEST_F(EplbConfigInputTest, JsonPreservesFalseZeroAndEmptyString) {
@@ -446,17 +446,18 @@ TEST_F(EplbConfigInputTest, ResolverDoesNotReadOrWriteGflags) {
   EXPECT_EQ(effective.eplb_prepare_timeout_seconds(), 30);
   EXPECT_EQ(effective.expert_parallel_degree(), 0);
   EXPECT_TRUE(effective.rank_tablefile().empty());
-  EXPECT_TRUE(FLAGS_enable_eplb);
-  EXPECT_EQ(FLAGS_redundant_experts_num, 3);
-  EXPECT_EQ(FLAGS_eplb_update_interval, 7);
-  EXPECT_DOUBLE_EQ(FLAGS_eplb_min_peak_load_improvement, 0.2);
-  EXPECT_EQ(FLAGS_eplb_policy_kind, "greedy");
-  EXPECT_TRUE(FLAGS_eplb_use_decode_only_load);
-  EXPECT_EQ(google::GetCommandLineFlagInfoOrDie("eplb_prepare_timeout_seconds")
-                .current_value,
-            "45");
-  EXPECT_EQ(FLAGS_expert_parallel_degree, 4);
-  EXPECT_EQ(FLAGS_rank_tablefile, "rank.json");
+
+  EPLBConfig flag_config;
+  flag_config.from_flags();
+  EXPECT_TRUE(flag_config.enable_eplb());
+  EXPECT_EQ(flag_config.redundant_experts_num(), 3);
+  EXPECT_EQ(flag_config.eplb_update_interval(), 7);
+  EXPECT_DOUBLE_EQ(flag_config.eplb_min_peak_load_improvement(), 0.2);
+  EXPECT_EQ(flag_config.eplb_policy_kind(), "greedy");
+  EXPECT_TRUE(flag_config.eplb_use_decode_only_load());
+  EXPECT_EQ(flag_config.eplb_prepare_timeout_seconds(), 45);
+  EXPECT_EQ(flag_config.expert_parallel_degree(), 4);
+  EXPECT_EQ(flag_config.rank_tablefile(), "rank.json");
   EXPECT_EQ(input.redundant_experts_num.source, ConfigInputSource::API);
   EXPECT_FALSE(input.enable_eplb.value.has_value());
 }
@@ -506,17 +507,18 @@ TEST_F(EplbConfigInputTest, InitializationWritesAllFieldsInLegacyDumpOrder) {
   effective.initialize(input);
 
   expect_sources(input, ConfigInputSource::JSON);
-  EXPECT_TRUE(FLAGS_enable_eplb);
-  EXPECT_EQ(FLAGS_redundant_experts_num, 3);
-  EXPECT_EQ(FLAGS_eplb_update_interval, 6000000000LL);
-  EXPECT_DOUBLE_EQ(FLAGS_eplb_min_peak_load_improvement, 0.2);
-  EXPECT_EQ(FLAGS_eplb_policy_kind, "greedy");
-  EXPECT_TRUE(FLAGS_eplb_use_decode_only_load);
-  EXPECT_EQ(google::GetCommandLineFlagInfoOrDie("eplb_prepare_timeout_seconds")
-                .current_value,
-            "45");
-  EXPECT_EQ(FLAGS_expert_parallel_degree, 4);
-  EXPECT_EQ(FLAGS_rank_tablefile, "rank.json");
+
+  EPLBConfig flag_config;
+  flag_config.from_flags();
+  EXPECT_TRUE(flag_config.enable_eplb());
+  EXPECT_EQ(flag_config.redundant_experts_num(), 3);
+  EXPECT_EQ(flag_config.eplb_update_interval(), 6000000000LL);
+  EXPECT_DOUBLE_EQ(flag_config.eplb_min_peak_load_improvement(), 0.2);
+  EXPECT_EQ(flag_config.eplb_policy_kind(), "greedy");
+  EXPECT_TRUE(flag_config.eplb_use_decode_only_load());
+  EXPECT_EQ(flag_config.eplb_prepare_timeout_seconds(), 45);
+  EXPECT_EQ(flag_config.expert_parallel_degree(), 4);
+  EXPECT_EQ(flag_config.rank_tablefile(), "rank.json");
   nlohmann::ordered_json dump = nlohmann::ordered_json::object();
   effective.append_config_json(dump);
   const nlohmann::ordered_json expected = {
@@ -551,9 +553,12 @@ TEST_F(EplbConfigInputTest, LegacyAdaptersKeepExplicitValuesAndJsonWriteback) {
   EXPECT_EQ(effective.eplb_prepare_timeout_seconds(), 45);
   EXPECT_EQ(effective.expert_parallel_degree(), 4);
   EXPECT_TRUE(effective.rank_tablefile().empty());
-  EXPECT_EQ(FLAGS_redundant_experts_num, 3);
-  EXPECT_EQ(FLAGS_eplb_policy_kind, "greedy");
-  EXPECT_TRUE(FLAGS_rank_tablefile.empty());
+
+  EPLBConfig flag_config;
+  flag_config.from_flags();
+  EXPECT_EQ(flag_config.redundant_experts_num(), 3);
+  EXPECT_EQ(flag_config.eplb_policy_kind(), "greedy");
+  EXPECT_TRUE(flag_config.rank_tablefile().empty());
 }
 
 TEST_F(EplbConfigInputTest, LegacyInitializeResolvesCurrentInputs) {
@@ -566,7 +571,10 @@ TEST_F(EplbConfigInputTest, LegacyInitializeResolvesCurrentInputs) {
   EXPECT_EQ(effective.eplb_update_interval(), 7);
   EXPECT_EQ(effective.redundant_experts_num(), 1);
   EXPECT_EQ(effective.eplb_policy_kind(), "balanced");
-  EXPECT_EQ(FLAGS_eplb_update_interval, 7);
+
+  EPLBConfig flag_config;
+  flag_config.from_flags();
+  EXPECT_EQ(flag_config.eplb_update_interval(), 7);
 }
 
 }  // namespace

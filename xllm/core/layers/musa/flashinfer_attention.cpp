@@ -15,11 +15,14 @@ limitations under the License.
 
 #include "layers/musa/flashinfer_attention.h"
 
+#include <glog/logging.h>
+
 #include <algorithm>
 #include <cstdlib>
 #include <string>
 #include <tuple>
 
+#include "core/common/logging.h"
 #include "core/framework/model/seq_lens.h"
 #include "core/kv_cache/storage/kv_cache.h"
 #include "kernels/musa/musa_ops_api.h"

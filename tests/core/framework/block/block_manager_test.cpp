@@ -25,12 +25,10 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
-#include "common/global_flags.h"
 #include "core/common/prefill_policy.h"
 #include "core/framework/batch/batch.h"
 #include "core/framework/block/block_manager_test_utils.h"
 #include "core/framework/config/kv_cache_config.h"
-#include "core/framework/config/scheduler_config.h"
 #include "core/kv_cache/block/block_manager_impl.h"
 #include "core/kv_cache/block/linear_state_block_manager.h"
 #include "core/kv_cache/layout/cache_partition_builder.h"
@@ -44,22 +42,6 @@ limitations under the License.
 namespace xllm {
 
 namespace {
-
-template <typename T>
-class ScopedValue final {
- public:
-  ScopedValue(T* target, T value) : target_(target), old_(*target) {
-    *target_ = value;
-  }
-  ~ScopedValue() { *target_ = old_; }
-
-  ScopedValue(const ScopedValue&) = delete;
-  ScopedValue& operator=(const ScopedValue&) = delete;
-
- private:
-  T* target_;
-  T old_;
-};
 
 XXH3Key make_prefix_hash(uint8_t tag) {
   XXH3Key hash;
@@ -980,13 +962,10 @@ TEST_F(KVCacheManagerTest, ManagerContractKeepsPermanentDecodeBound) {
 }
 
 TEST_F(KVCacheManagerTest, AllocateAssignsSingleBlockWhenEnabled) {
-  ScopedValue<int32_t> max_seqs_guard(
-      &SchedulerConfig::get_instance().max_seqs_per_batch(), 0);
-
   KVCacheManager::Options options;
   options.num_blocks(8).host_num_blocks(0).block_size(1).enable_prefix_cache(
       false);
-  options.num_embedding_blocks(FLAGS_max_seqs_per_batch + 2)
+  options.num_embedding_blocks(2)
       .num_speculative_tokens(1)
       .enable_linear_state(true)
       .linear_state_chunk_stride(4)
@@ -1082,13 +1061,10 @@ TEST_F(KVCacheManagerTest, DpSelectionCountsEvictablePrefixBlocksAsAvailable) {
 }
 
 TEST_F(KVCacheManagerTest, DeallocateReleasesSingleBlockId) {
-  ScopedValue<int32_t> max_seqs_guard(
-      &SchedulerConfig::get_instance().max_seqs_per_batch(), 0);
-
   KVCacheManager::Options options;
   options.num_blocks(8).host_num_blocks(0).block_size(1).enable_prefix_cache(
       false);
-  options.num_embedding_blocks(FLAGS_max_seqs_per_batch + 2)
+  options.num_embedding_blocks(2)
       .num_speculative_tokens(1)
       .enable_linear_state(true)
       .linear_state_chunk_stride(4)
@@ -1107,9 +1083,6 @@ TEST_F(KVCacheManagerTest, DeallocateReleasesSingleBlockId) {
 }
 
 TEST_F(KVCacheManagerTest, EmbeddingBlockCapacityUsesNumEmbeddingBlocks) {
-  ScopedValue<int32_t> max_seqs_guard(
-      &SchedulerConfig::get_instance().max_seqs_per_batch(), 0);
-
   KVCacheManager::Options options;
   // The EMBEDDING pool is sized directly by num_embedding_blocks (id 0 is
   // reserved for padding, so 5 exposes 4 usable ids for the 4 sequences).
@@ -1262,9 +1235,6 @@ TEST_F(KVCacheManagerTest, SingleBlockExhaustionBehavesLikeKvBlockExhaustion) {
 }
 
 TEST_F(KVCacheManagerTest, AllocateAssignsSingleBlockWhenLinearStateDisabled) {
-  ScopedValue<int32_t> max_seqs_guard(
-      &SchedulerConfig::get_instance().max_seqs_per_batch(), 2);
-
   KVCacheManager::Options options;
   options.num_blocks(8).host_num_blocks(0).block_size(1).enable_prefix_cache(
       false);
@@ -1277,8 +1247,6 @@ TEST_F(KVCacheManagerTest, AllocateAssignsSingleBlockWhenLinearStateDisabled) {
 }
 
 TEST_F(KVCacheManagerTest, CapacityReportsKvPoolWhenLinearStateEnabled) {
-  ScopedValue<int32_t> max_seqs_guard(&FLAGS_max_seqs_per_batch, 4);
-
   // KV blocks are coarse (block_size=8) while the LINEAR leaf's slot pool has
   // block_size=1 and many more slots. The scheduler-facing capacity must follow
   // the KV admission leaf; the LINEAR leaf is a per-sequence resource slot and
@@ -1292,8 +1260,7 @@ TEST_F(KVCacheManagerTest, CapacityReportsKvPoolWhenLinearStateEnabled) {
       .host_num_blocks(0)
       .block_size(8)
       .enable_prefix_cache(false);
-  options.num_embedding_blocks(FLAGS_max_seqs_per_batch + 2)
-      .enable_linear_state(true)
+  options.enable_linear_state(true)
       .linear_state_chunk_stride(8)
       .linear_state_num_slots(kLinearStateSlots);
   KVCacheManager pool(options, /*dp_size=*/1);
@@ -1308,8 +1275,6 @@ TEST_F(KVCacheManagerTest, CapacityReportsKvPoolWhenLinearStateEnabled) {
 }
 
 TEST_F(KVCacheManagerTest, AllocateAfterPrefixCacheHitAllocatesSuffixBlocks) {
-  ScopedValue<int32_t> max_seqs_guard(&FLAGS_max_seqs_per_batch, 2);
-
   KVCacheManager::Options options;
   options.num_blocks(16).host_num_blocks(0).block_size(4).enable_prefix_cache(
       true);
@@ -1373,13 +1338,10 @@ TEST_F(KVCacheManagerTest, PdDecodeCannotPublishUnconfirmedRemoteKv) {
 }
 
 TEST_F(KVCacheManagerTest, LinearStateBlockManagerMatchesOnlyCheckpointHashes) {
-  ScopedValue<int32_t> max_seqs_guard(&FLAGS_max_seqs_per_batch, 4);
-
   KVCacheManager::Options options;
   options.num_blocks(8).host_num_blocks(0).block_size(4).enable_prefix_cache(
       true);
-  options.num_embedding_blocks(FLAGS_max_seqs_per_batch + 2)
-      .enable_linear_state(true)
+  options.enable_linear_state(true)
       .linear_state_chunk_stride(4)
       .linear_state_num_slots(64);
   TestKVCacheManager pool(options, /*dp_size=*/1);
@@ -1426,13 +1388,10 @@ TEST_F(KVCacheManagerTest, LinearStateBlockManagerMatchesOnlyCheckpointHashes) {
 // back to the previous, uncheckpointed boundary (h1) and lose restorable state,
 // so prefix reuse must be 0 instead.
 TEST_F(KVCacheManagerTest, ExactPromptCannotReuseUncheckpointedTailBoundary) {
-  ScopedValue<int32_t> max_seqs_guard(&FLAGS_max_seqs_per_batch, 4);
-
   KVCacheManager::Options options;
   options.num_blocks(32).host_num_blocks(0).block_size(4).enable_prefix_cache(
       true);
-  options.num_embedding_blocks(FLAGS_max_seqs_per_batch + 2)
-      .enable_linear_state(true)
+  options.enable_linear_state(true)
       .linear_state_chunk_stride(4)
       .linear_state_num_slots(64);
   TestKVCacheManager pool(options, /*dp_size=*/1);
@@ -1461,13 +1420,10 @@ TEST_F(KVCacheManagerTest, ExactPromptCannotReuseUncheckpointedTailBoundary) {
 }
 
 TEST_F(KVCacheManagerTest, PromptPastCheckpointReusesCheckpointBoundary) {
-  ScopedValue<int32_t> max_seqs_guard(&FLAGS_max_seqs_per_batch, 4);
-
   KVCacheManager::Options options;
   options.num_blocks(32).host_num_blocks(0).block_size(4).enable_prefix_cache(
       true);
-  options.num_embedding_blocks(FLAGS_max_seqs_per_batch + 2)
-      .enable_linear_state(true)
+  options.enable_linear_state(true)
       .linear_state_chunk_stride(4)
       .linear_state_num_slots(64);
   TestKVCacheManager pool(options, /*dp_size=*/1);
@@ -1759,7 +1715,6 @@ TEST_F(KVCacheManagerTest,
 TEST_F(KVCacheManagerTest, PrefixUsesOnlyExactLinearStateCheckpoint) {
   constexpr int32_t kCanonicalBlockSize = 256;
   constexpr int32_t kChunkStride = 128;
-  ScopedValue<int32_t> max_seqs_guard(&FLAGS_max_seqs_per_batch, 4);
 
   const auto check_prefix = [this, kCanonicalBlockSize, kChunkStride](
                                 std::initializer_list<size_t> checkpoints,
@@ -1769,8 +1724,7 @@ TEST_F(KVCacheManagerTest, PrefixUsesOnlyExactLinearStateCheckpoint) {
         .host_num_blocks(0)
         .block_size(kCanonicalBlockSize)
         .enable_prefix_cache(true);
-    options.num_embedding_blocks(FLAGS_max_seqs_per_batch + 2)
-        .enable_linear_state(true)
+    options.enable_linear_state(true)
         .linear_state_chunk_stride(kChunkStride)
         .linear_state_num_slots(16);
     TestKVCacheManager pool(options, /*dp_size=*/1);
@@ -1818,13 +1772,10 @@ TEST_F(KVCacheManagerTest, PrefixUsesOnlyExactLinearStateCheckpoint) {
 }
 
 TEST_F(KVCacheManagerTest, SparseLinearStateCheckpointCannotExceedKVMatch) {
-  ScopedValue<int32_t> max_seqs_guard(&FLAGS_max_seqs_per_batch, 4);
-
   KVCacheManager::Options options;
   options.num_blocks(48).host_num_blocks(0).block_size(4).enable_prefix_cache(
       true);
-  options.num_embedding_blocks(FLAGS_max_seqs_per_batch + 2)
-      .enable_linear_state(true)
+  options.enable_linear_state(true)
       .linear_state_chunk_stride(4)
       .linear_state_num_slots(64);
   TestKVCacheManager pool(options, /*dp_size=*/1);
@@ -1863,13 +1814,10 @@ TEST_F(KVCacheManagerTest, SparseLinearStateCheckpointCannotExceedKVMatch) {
 }
 
 TEST_F(KVCacheManagerTest, ExactPromptStopsAtEarlierCheckpoint) {
-  ScopedValue<int32_t> max_seqs_guard(&FLAGS_max_seqs_per_batch, 4);
-
   KVCacheManager::Options options;
   options.num_blocks(32).host_num_blocks(0).block_size(4).enable_prefix_cache(
       true);
-  options.num_embedding_blocks(FLAGS_max_seqs_per_batch + 2)
-      .enable_linear_state(true)
+  options.enable_linear_state(true)
       .linear_state_chunk_stride(4)
       .linear_state_num_slots(64);
   TestKVCacheManager pool(options, /*dp_size=*/1);
@@ -1938,9 +1886,6 @@ TEST_F(KVCacheManagerTest, SequenceUpdateBlockHashes) {
 // the sequence's own tokens and registers just the complete blocks.
 TEST_F(KVCacheManagerTest,
        CachePrefixClampsToSequenceTokensWhenBudgetIsOverestimated) {
-  ScopedValue<int32_t> max_seqs_guard(
-      &SchedulerConfig::get_instance().max_seqs_per_batch(), 2);
-
   KVCacheManager::Options options;
   options.num_blocks(16).host_num_blocks(0).block_size(4).enable_prefix_cache(
       true);

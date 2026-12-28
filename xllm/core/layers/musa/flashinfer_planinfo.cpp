@@ -17,7 +17,7 @@ limitations under the License.
 
 #include <glog/logging.h>
 
-#include "core/common/global_flags.h"
+#include "core/common/logging.h"
 #include "core/kernels/flashinfer_attention_metadata.h"
 #include "core/platform/platform.h"
 #include "kernels/musa/musa_tvmffi_stream.h"

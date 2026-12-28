@@ -14,7 +14,6 @@ limitations under the License.
 #include "core/transport/packed_forward_codec.h"
 
 #include <butil/iobuf.h>
-#include <gflags/gflags.h>
 #include <glog/logging.h>
 
 #include <atomic>
@@ -28,7 +27,6 @@ limitations under the License.
 #include <stdexcept>
 #include <type_traits>
 
-#include "core/common/global_flags.h"
 #include "core/framework/config/execution_config.h"
 #include "core/framework/config/model_config.h"
 #include "core/framework/model/seq_lens.h"

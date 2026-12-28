@@ -18,7 +18,7 @@ limitations under the License.
 #include <optional>
 #include <string>
 
-#include "core/common/global_flags.h"
+#include "core/common/logging.h"
 #include "core/kernels/musa/musa_ops_api.h"
 #include "core/kernels/musa/musa_tvmffi_stream.h"
 

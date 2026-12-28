@@ -15,7 +15,8 @@ limitations under the License.
 
 #include "core/framework/config/distributed_config.h"
 
-#include "core/common/global_flags.h"
+#include <gflags/gflags.h>
+
 #include "core/framework/config/config_utils.h"
 
 DEFINE_string(master_node_addr,

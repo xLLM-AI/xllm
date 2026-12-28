@@ -15,10 +15,8 @@ limitations under the License.
 
 #include "framework/parallel_state/npu_dp_ep_padding.h"
 
-#include <gflags/gflags.h>
 #include <glog/logging.h>
 
-#include "common/global_flags.h"
 #include "core/framework/config/eplb_config.h"
 #include "core/util/tensor_helper.h"
 

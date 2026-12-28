@@ -22,7 +22,6 @@ limitations under the License.
 #include <cstddef>
 #include <cstdint>
 
-#include "common/global_flags.h"
 #include "core/distributed_runtime/kv_cache_allocation_codec.h"
 #include "core/distributed_runtime/worker_model_codec.h"
 #include "core/kv_cache/transfer/kv_transport_codec.h"

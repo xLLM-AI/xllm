@@ -19,7 +19,6 @@ limitations under the License.
 
 #include <algorithm>
 
-#include "core/common/global_flags.h"
 #include "core/framework/model/seq_lens.h"
 #include "core/kv_cache/storage/kv_cache.h"
 #include "core/layers/common/attention_metadata_builder.h"

@@ -29,7 +29,7 @@ limitations under the License.
 #include <unordered_map>
 
 #include "core/common/constants.h"
-#include "core/common/global_flags.h"
+#include "core/common/logging.h"
 #include "core/common/metrics.h"
 #include "core/common/types.h"
 #include "core/layers/common/attention_metadata.h"

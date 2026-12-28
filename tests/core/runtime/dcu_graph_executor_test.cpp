@@ -26,7 +26,6 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
-#include "core/common/global_flags.h"
 #include "core/framework/batch/batch_forward_type.h"
 #include "core/framework/config/execution_config.h"
 #include "core/framework/config/scheduler_config.h"
@@ -75,9 +74,6 @@ class DcuGraphExecutorTestEnvironment final : public ::testing::Environment {
       xllm::Device xllm_device(0);
       xllm_device.set_device();
     }
-
-    FLAGS_block_size = 1;
-    FLAGS_max_tokens_per_batch = 128;
 
     torch::manual_seed(0);
   }
