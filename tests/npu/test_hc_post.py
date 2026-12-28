@@ -68,6 +68,13 @@ def test_hc_post_aligned_columns(native_hc_post: HcPost, dtype: torch.dtype, hid
     _check(native_hc_post(*args), _reference(*args))
 
 
+@torch.inference_mode()
+def test_hc_post_strided_inputs(native_hc_post: HcPost) -> None:
+    x, residual, post, comb = _inputs(torch.float16, 256, 6)
+    args = (x[::2], residual[::2], post[::2], comb[::2].transpose(-2, -1))
+    _check(native_hc_post(*args), _reference(*args))
+
+
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("hidden", [128, 5120, 7168])
 @torch.inference_mode()

@@ -154,7 +154,12 @@ torch::Tensor hc_post(const torch::Tensor& x,
                       const torch::Tensor& comb) {
   check_hc_post_shape_and_dtype(x, residual, post, comb);
   torch::Tensor out = construct_hc_post_output_tensor(residual);
-  EXEC_NPU_CMD(aclnnXllmKernelHcPost, x, residual, post, comb, out);
+  const auto input = x.contiguous();
+  const auto residual_nd = residual.contiguous();
+  const auto post_nd = post.contiguous();
+  const auto comb_nd = comb.contiguous();
+  EXEC_NPU_CMD(
+      aclnnXllmKernelHcPost, input, residual_nd, post_nd, comb_nd, out);
   return out;
 }
 
