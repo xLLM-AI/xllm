@@ -165,7 +165,8 @@ def test_wan_cache_lifecycle_and_cfg_isolation(do_cfg: bool, device_name: str, m
             generation = dict(
                 enable_cache_dit=enabled, cache_dit_params=parameters | {"residual_diff_threshold": threshold}
             )
-            pipeline._begin_cache_request(generation, stage, do_cfg)
+            runtimes = []
+            pipeline._begin_cache_request(generation, stage, do_cfg, runtimes)
             checks = [
                 stack.register_forward_pre_hook(check_cache_input, with_kwargs=True)
                 for stack in model.cache_stacks.values()
@@ -179,7 +180,7 @@ def test_wan_cache_lifecycle_and_cfg_isolation(do_cfg: bool, device_name: str, m
                 for output in outputs:
                     torch.testing.assert_close(output, reference, rtol=0, atol=0)
             if enabled:
-                stats = {branch: pipeline._cache_runtimes[branch].end_request() for branch in branches}
+                stats = {branch: runtime.end_request() for branch, runtime in zip(branches, runtimes, strict=True)}
                 for branch in branches:
                     assert stats[branch]["stack_calls"] == 6
                     assert stats[branch]["block_calls"][0] == 6
@@ -195,7 +196,7 @@ def test_wan_cache_lifecycle_and_cfg_isolation(do_cfg: bool, device_name: str, m
                     assert positive._context_manager is not negative._context_manager
                     assert positive.blocks[0].block is negative.blocks[0].block
             torch.testing.assert_close(hidden, saved, rtol=0, atol=0)
-        pipeline._begin_cache_request(dict(enable_cache_dit=False), stage, do_cfg)
+        pipeline._begin_cache_request(dict(enable_cache_dit=False), stage, do_cfg, [])
     handle.remove()
     assert self_attention_calls == 25
     assert cached_results[0][1] == cached_results[1][1]
@@ -249,15 +250,16 @@ def test_rainfusion_switch_on_cached_step_and_reset() -> None:
         taylorseer_order=2,
     )
     stage = _DenoisingStage(model, slice(0, 3), 5.0)
-    pipeline._begin_cache_request(dict(enable_cache_dit=True, cache_dit_params=parameters), stage, True)
+    runtimes = []
+    pipeline._begin_cache_request(dict(enable_cache_dit=True, cache_dit_params=parameters), stage, True, runtimes)
     # One shared first block, then either one or three blocks per CFG branch.
     for step_idx, expected in enumerate((0, 3, 7)):
         model(**inputs, step_idx=step_idx)
         assert calls == [(8, 16, 32)] * expected
         calls.clear()
-    for runtime in pipeline._cache_runtimes.values():
+    for runtime in runtimes:
         assert runtime.end_request()["cached_steps"] == [1]
-    pipeline._begin_cache_request(dict(enable_cache_dit=False), _DenoisingStage(model, slice(0, 2), 5.0), True)
+    pipeline._begin_cache_request(dict(enable_cache_dit=False), _DenoisingStage(model, slice(0, 2), 5.0), True, [])
     model(**inputs, step_idx=0)
     assert not calls
     model(**inputs, step_idx=1)
@@ -457,7 +459,6 @@ def test_wan21_condition_kv_lifetime(
     torch.testing.assert_close(run(candidate, cached_count), run(baseline, 0), atol=0, rtol=0)
     if setting == "1" and tail == 1:
         end_request = CacheDiTRuntime.end_request
-        disable = CacheDiTRuntime.disable
         last = candidate._cache_runtimes["negative" if guidance > 1 else "positive"]
         block = last._stack.blocks[1]
         register = block.register_forward_pre_hook
@@ -467,17 +468,6 @@ def test_wan21_condition_kv_lifetime(
                 assert last._hooks
                 raise fault
             return register(*args, **kwargs)
-
-        def cleanup(runtime: CacheDiTRuntime) -> None:
-            active = bool(runtime._hooks)
-            disable(runtime)
-            if (
-                active
-                and runtime is candidate._cache_runtimes["positive"]
-                and fault is not None
-                and fault.args == ("scheduler",)
-            ):
-                raise RuntimeError("secondary cleanup failure")
 
         def check_trace(runtime: CacheDiTRuntime) -> dict[str, Any]:
             if runtime is last and fault is not None and fault.args == ("end",):
@@ -489,7 +479,6 @@ def test_wan21_condition_kv_lifetime(
             return stats
 
         monkeypatch.setattr(block, "register_forward_pre_hook", register_hook)
-        monkeypatch.setattr(CacheDiTRuntime, "disable", cleanup)
         monkeypatch.setattr(CacheDiTRuntime, "end_request", check_trace)
         for point, steps in (("begin", 0), ("hook", 2), ("scheduler", 1), ("end", 3)):
             fault = RuntimeError(point)
@@ -505,6 +494,38 @@ def test_wan21_condition_kv_lifetime(
             prompt.neg_()
             image.bitwise_not_()
             torch.testing.assert_close(run(candidate, cached_count), run(baseline, 0), atol=0, rtol=0)
+        if guidance > 1:
+            from cache_dit.caching.cache_adapters import CachedAdapter
+
+            positive = candidate._cache_stacks["positive"]
+            negative = candidate._cache_stacks["negative"]
+            release = CachedAdapter.maybe_release_hooks
+            failure = RuntimeError("secondary cleanup failure")
+            released = []
+
+            def fail_positive(adapter: Any) -> None:
+                released.append(adapter.transformer[0])
+                if released[-1] is positive:
+                    raise failure
+                release(adapter)
+
+            monkeypatch.setattr(CachedAdapter, "maybe_release_hooks", fail_positive)
+            if combination == "1":
+                fault = RuntimeError("scheduler")
+            else:
+                generation["enable_cache_dit"] = False
+            with pytest.raises(RuntimeError) as caught:
+                run(candidate, cached_count)
+            assert caught.value is (fault or failure)
+            assert released == [positive, negative]
+            assert positive._is_cached and not hasattr(negative, "_context_manager")
+            assert not model.cache_stacks and not positive._forward_hooks
+            assert all(not block._forward_pre_hooks for block in positive.blocks)
+            fault = None
+            generation["enable_cache_dit"] = True
+            with pytest.raises(RuntimeError, match="detach failed"):
+                run(candidate, cached_count)
+            assert not predictions and released == [positive, negative]
     generation["enable_cache_dit"] = False
     torch.testing.assert_close(run(candidate, count), run(baseline, 0), atol=0, rtol=0)
 

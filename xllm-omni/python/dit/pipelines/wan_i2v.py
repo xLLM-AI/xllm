@@ -308,18 +308,18 @@ class WanI2VPipeline:
         generation: Mapping[str, Any],
         stage: _DenoisingStage,
         do_cfg: bool,
-        runtimes: list["CacheDiTRuntime"] | None = None,
-    ) -> list["CacheDiTRuntime"]:
-        if runtimes is None:
-            runtimes = []
+        runtimes: list["CacheDiTRuntime"],
+    ) -> None:
         transformer = stage.transformer
         transformer.cache_stacks = {}
         if not generation["enable_cache_dit"]:
-            for runtime in self._cache_runtimes.values():
-                runtime.disable()
+            # Leave only unattempted branches for the request's exception handler.
+            runtimes.extend(reversed(self._cache_runtimes.values()))
+            while runtimes:
+                runtimes.pop().disable()
             self._cache_runtimes.clear()
             self._cache_stacks.clear()
-            return runtimes
+            return
 
         from xllm_omni.python.dit.cache_dit.adapters.wan_i2v import WanI2VCacheStack
         from xllm_omni.python.dit.cache_dit.runtime import CacheDiTRuntime
@@ -348,4 +348,3 @@ class WanI2VPipeline:
             runtimes.append(runtime)
             runtime.begin_request(self._cache_stacks[key], parameters, steps)
             transformer.cache_stacks[branch] = self._cache_stacks[key]
-        return runtimes
