@@ -237,6 +237,17 @@ EvalScope 会打印 `RUN_DIR`下的实际结果路径，写入 `benchmark.log`�
 `performance_summary.txt`。保留各次运行的请求数据库 `benchmark_data.db`，便于在结果
 异常时检查请求内容、失败原因、实际长度和耗时。
 
+### 推理服务的 FLOPs 估算
+
+启动服务时设置 `GLOG_vmodule=llm_engine=1`，可为使用全因果注意力的稠密版
+Qwen2、Qwen3 和 Llama 文本生成模型记录 `estimated_serving_flops`。每条日志标明
+批次、数据并行（DP）分片和前向类型。汇总时将各 DP 分片的记录相加即可，每条记录
+已包含张量并行和上下文并行各分片的计算量。
+
+估算将一次乘加计为两次浮点运算，覆盖注意力、门控前馈网络和选中 token 的输出投影。
+缓存前缀的键和值仍参与注意力计算，无需重新投影。该值表示批次的逻辑计算量，
+不含填充、逐元素运算和通信开销，不能直接用作设备吞吐量。预热和推测解码不计入统计。
+
 ### xLLM 参数兼容性
 
 xLLM 当前拒绝非空的请求字段 `seed` 和 `min_tokens`。EvalScope 的 `perf --seed`
