@@ -69,7 +69,14 @@ class RecordingStepWorker final : public WorkerClient {
     } else {
       ++llm_step_calls_;
     }
-    return record_step(input, std::move(encoding));
+    seen_input_ = &input;
+    seen_tokens_ = input.token_ids.defined() ? input.token_ids.numel() : 0;
+    encoding_ = std::move(encoding);
+    auto future = response();
+    if (after_dispatch_) {
+      after_dispatch_();
+    }
+    return future;
   }
 
   folly::SemiFuture<std::optional<RawForwardOutput>>
@@ -91,20 +98,6 @@ class RecordingStepWorker final : public WorkerClient {
   std::function<void()> after_dispatch_;
 
  private:
-  template <typename Input>
-  folly::SemiFuture<std::optional<RawForwardOutput>> record_step(
-      const Input& input,
-      std::shared_ptr<ForwardInputEncoding> encoding) {
-    seen_input_ = &input;
-    seen_tokens_ = input.token_ids.defined() ? input.token_ids.numel() : 0;
-    encoding_ = std::move(encoding);
-    auto future = response();
-    if (after_dispatch_) {
-      after_dispatch_();
-    }
-    return future;
-  }
-
   folly::SemiFuture<std::optional<RawForwardOutput>> response() {
     if (pending_) {
       return pending_->getSemiFuture();

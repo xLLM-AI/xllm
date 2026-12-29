@@ -43,19 +43,6 @@ limitations under the License.
 #include "server/xllm_server_registry.h"
 
 namespace xllm {
-namespace {
-
-WorkerType resolve_worker_type(const runtime::Options& options) {
-  const WorkerType type =
-      WorkerType::from_task(options.backend(), options.task_type());
-  CHECK(type != WorkerType::INVALID)
-      << "Unsupported task " << options.task_type() << " for backend "
-      << options.backend();
-  return type;
-}
-
-}  // namespace
-
 WorkerTransport& DistributedWorkerManager::worker_transport(size_t rank) const {
   auto* remote = dynamic_cast<RemoteWorker*>(worker_clients_.at(rank).get());
   CHECK(remote != nullptr) << "Rank " << rank << " has no remote transport";
@@ -114,15 +101,7 @@ void DistributedWorkerManager::connect_global_kv_store(
 }
 
 DistributedWorkerManager::DistributedWorkerManager(
-    const runtime::Options& options)
-    : DistributedWorkerManager(options,
-                               resolve_worker_type(options),
-                               /*factory=*/{},
-                               /*additional_collective=*/nullptr) {}
-
-DistributedWorkerManager::DistributedWorkerManager(
     const runtime::Options& options,
-    WorkerType worker_type,
     WorkerEndpointFactory factory,
     std::shared_ptr<google::protobuf::Service> additional_collective)
     : collective_server_name_("CollectiveServer" +
@@ -145,7 +124,15 @@ DistributedWorkerManager::DistributedWorkerManager(
     ready.store(false, std::memory_order_relaxed);
   }
 
-  start_worker_servers(options, worker_type, factory);
+  if (!factory) {
+    const auto& task = options.task_type();
+    CHECK(options.backend() == "llm" || options.backend() == "vlm")
+        << "Unsupported model backend " << options.backend();
+    CHECK(task == "generate" || task == "embed" ||
+          (task == "mm_embed" && options.backend() == "vlm"))
+        << "Unsupported task " << task << " for backend " << options.backend();
+  }
+  start_worker_servers(options, factory);
   if (options.node_rank() == 0) {
     connect_worker_clients(
         options, master_node_addr, std::move(additional_collective));
@@ -448,7 +435,6 @@ void setup_numa_affinity_and_isolation(
 
 void DistributedWorkerManager::start_worker_servers(
     const runtime::Options& options,
-    WorkerType worker_type,
     const WorkerEndpointFactory& factory) {
   const auto& devices = options.devices();
 
@@ -504,7 +490,6 @@ void DistributedWorkerManager::start_worker_servers(
                                        parallel_args,
                                        devices[i],
                                        worker_server_options,
-                                       worker_type,
                                        use_spawn_worker,
                                        factory));
   }

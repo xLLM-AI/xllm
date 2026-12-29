@@ -29,14 +29,12 @@ class Options;
 }
 struct ParallelArgs;
 class SharedMemoryTransport;
-class WorkerType;
 
 // The server must accept RPCs before rendezvous. Process groups can only be
 // constructed after every rank has registered its address.
 class WorkerEndpoint : public proto::DistributeWorker {
  public:
   virtual void initialize(const ParallelArgs& startup,
-                          WorkerType type,
                           std::unique_ptr<SharedMemoryTransport> input,
                           std::unique_ptr<SharedMemoryTransport> output) = 0;
   virtual void begin_shutdown() = 0;

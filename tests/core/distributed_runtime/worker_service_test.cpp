@@ -416,9 +416,7 @@ TEST(WorkerServiceTransferTest, IndependentStoreWritebacksCanOverlap) {
   const ParallelArgs parallel(
       /*rank=*/0, /*world_size=*/1, /*process_group=*/nullptr);
   WorkerService service(
-      options,
-      device,
-      std::make_unique<Worker>(parallel, device, options, WorkerType::LLM));
+      options, device, std::make_unique<Worker>(parallel, device, options));
   service.TransferBlocks(&controllers[0], &request, &responses[0], &first);
   ASSERT_EQ(first.entered.get_future().wait_for(5s), std::future_status::ready);
   block->set_src_block_id(1);

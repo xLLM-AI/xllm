@@ -44,9 +44,9 @@ int main(int argc, char* argv[]) {
     return 1;
   }
 
-  const xllm::WorkerType worker_type(argv[12]);
-  if (worker_type == xllm::WorkerType::INVALID) {
-    LOG(ERROR) << "Unsupported worker_type: " << argv[12];
+  const std::string backend(argv[protocol::kBackendArgumentIndex]);
+  if (backend != "llm" && backend != "vlm") {
+    LOG(ERROR) << "Unsupported model backend: " << backend;
     return 1;
   }
 
@@ -207,7 +207,7 @@ int main(int argc, char* argv[]) {
   int32_t max_seqs_per_batch = atoi(argv[8]);
   int32_t enable_shm = atoi(argv[9]);
   int32_t is_local = atoi(argv[10]);
-  std::string task_type = std::string(argv[11]);
+  const std::string task_type(argv[protocol::kTaskTypeArgumentIndex]);
   std::string speculative_algorithm = std::string(argv[14]);
   uint64_t input_shm_size = static_cast<uint64_t>(atoll(argv[15]));
   uint64_t output_shm_size = static_cast<uint64_t>(atoll(argv[16]));
@@ -228,7 +228,6 @@ int main(int argc, char* argv[]) {
   const bool enable_mtp_draft_body_tp1 =
       atoi(argv[protocol::kEnableMtpDraftBodyTp1ArgumentIndex]) > 0;
   xllm::runtime::Options runner_options;
-  const char* backend = worker_type.backend();
   const xllm::PrefillPolicy prefill_policy(max_tokens_per_batch,
                                            *prefill_chunk,
                                            *chunked_prefill,
@@ -300,8 +299,7 @@ int main(int argc, char* argv[]) {
       << ", is_local = " << (is_local > 0) << ", global_rank = " << global_rank
       << ", cp_size = " << cp_size << ", ep_size = " << ep_size
       << ", instance_role = " << instance_role.to_string()
-      << ", task_type = " << task_type
-      << ", worker_type = " << worker_type.to_string()
+      << ", task_type = " << task_type << ", backend = " << backend
       << ", num_speculative_tokens = " << *num_speculative_tokens
       << ", speculative_algorithm = " << speculative_algorithm
       << ", communication_backend = " << communication_backend
@@ -347,7 +345,6 @@ int main(int argc, char* argv[]) {
     xllm::SpawnWorkerServer worker(local_rank,
                                    global_rank,
                                    device_idx,
-                                   worker_type,
                                    runner_options,
                                    communication_backend,
                                    rank_tablefile);

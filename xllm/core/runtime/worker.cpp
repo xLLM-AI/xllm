@@ -46,15 +46,14 @@ limitations under the License.
 namespace xllm {
 Worker::Worker(const ParallelArgs& parallel_args,
                const torch::Device& device,
-               const runtime::Options& options,
-               WorkerType worker_type) {
+               const runtime::Options& options) {
   const std::string& extension_impl = options.extension_impl();
   CHECK(extension_impl.empty() ||
         ExtensionRegistry::get_instance().has_implementation(extension_impl))
       << "Unknown extension implementation: " << extension_impl;
+  const auto& task = options.task_type();
   if (options.num_speculative_tokens() > 0) {
-    CHECK(worker_type.is_generation())
-        << "Unsupported speculative target: " << worker_type.to_string();
+    CHECK_EQ(task, "generate") << "Unsupported speculative target: " << task;
     const std::string& algorithm = options.speculative_algorithm();
     LOG(INFO) << "Speculative decode is enabled, algorithm: " << algorithm;
     if (SpeculativeConfig::is_eagle3_algorithm(algorithm)) {
@@ -72,14 +71,14 @@ Worker::Worker(const ParallelArgs& parallel_args,
     } else {
       LOG(FATAL) << "Unsupported speculative decoding algorithm: " << algorithm;
     }
-  } else if (worker_type.is_generation()) {
+  } else if (task == "generate") {
     impl_ = new LLMWorkerImpl(parallel_args, device, options);
-  } else if (worker_type.is_embedding()) {
+  } else if (task == "embed") {
     impl_ = new EmbedLLMWorkerImpl(parallel_args, device, options);
-  } else if (worker_type == WorkerType::MMEVLM) {
+  } else if (task == "mm_embed") {
     impl_ = new MMEmbedLLMWorkerImpl(parallel_args, device, options);
   } else {
-    LOG(ERROR) << "Unknown worker type, please check logic";
+    LOG(FATAL) << "Unsupported worker task: " << task;
   }
 }
 

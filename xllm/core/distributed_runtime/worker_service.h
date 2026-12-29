@@ -37,7 +37,6 @@ class WorkerService final : public WorkerEndpoint {
   ~WorkerService() override;
 
   void initialize(const ParallelArgs& startup,
-                  WorkerType type,
                   std::unique_ptr<SharedMemoryTransport> input,
                   std::unique_ptr<SharedMemoryTransport> output) override;
 

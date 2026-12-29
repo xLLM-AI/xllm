@@ -373,7 +373,6 @@ void WorkerService::begin_shutdown() {
 }
 
 void WorkerService::initialize(const ParallelArgs& startup,
-                               WorkerType type,
                                std::unique_ptr<SharedMemoryTransport> input,
                                std::unique_ptr<SharedMemoryTransport> output) {
   communicator_ = std::make_unique<CollectiveCommunicator>(
@@ -404,8 +403,7 @@ void WorkerService::initialize(const ParallelArgs& startup,
             << ", cp_sharding_stage=" << cp_sharding_stage
             << ", instance_role=" << options_.instance_role().to_string();
 
-  set_worker(
-      std::make_unique<Worker>(worker_parallel_args, device_, options_, type));
+  set_worker(std::make_unique<Worker>(worker_parallel_args, device_, options_));
   if (options_.enable_shm() && input && output) {
     create_polling_shm_thread(std::move(input), std::move(output));
   }
