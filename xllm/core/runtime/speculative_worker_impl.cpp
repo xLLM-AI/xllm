@@ -148,12 +148,12 @@ SpeculativeWorkerImpl::SpeculativeWorkerImpl(const ParallelArgs& parallel_args,
     impl_->prepare_dp_ep_padding(params);
 #endif
   };
-  impl_ = DecoderWorkerImpl::create_for_speculation(parallel_args,
-                                                    device,
-                                                    target_options,
-                                                    parallel_args.dp_size() > 1,
-                                                    std::move(prepare_input),
-                                                    /*target_context=*/nullptr);
+  impl_ = LLMWorkerImpl::create_for_speculation(parallel_args,
+                                                device,
+                                                target_options,
+                                                parallel_args.dp_size() > 1,
+                                                std::move(prepare_input),
+                                                /*target_context=*/nullptr);
 }
 
 SpeculativeWorkerImpl::~SpeculativeWorkerImpl() {

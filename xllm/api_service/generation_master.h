@@ -22,7 +22,7 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
-#include "core/distributed_runtime/vlm_master.h"
+#include "core/distributed_runtime/llm_master.h"
 
 namespace xllm {
 
@@ -31,7 +31,7 @@ class GenerationMaster final {
  public:
   static std::optional<GenerationMaster> from(std::shared_ptr<Master> master) {
     if (auto decoder =
-            std::dynamic_pointer_cast<VLMMaster>(std::move(master))) {
+            std::dynamic_pointer_cast<LLMMaster>(std::move(master))) {
       return GenerationMaster(std::move(decoder));
     }
     return std::nullopt;
@@ -47,7 +47,7 @@ class GenerationMaster final {
     return master_->supports_multimodal();
   }
 
-  std::shared_ptr<VLMMaster> multimodal_chat_master() const {
+  std::shared_ptr<LLMMaster> multimodal_chat_master() const {
     return uses_multimodal_processor() ? master_ : nullptr;
   }
 
@@ -99,10 +99,10 @@ class GenerationMaster final {
   }
 
  private:
-  explicit GenerationMaster(std::shared_ptr<VLMMaster> master)
+  explicit GenerationMaster(std::shared_ptr<LLMMaster> master)
       : master_(std::move(master)) {}
 
-  std::shared_ptr<VLMMaster> master_;
+  std::shared_ptr<LLMMaster> master_;
 };
 
 }  // namespace xllm

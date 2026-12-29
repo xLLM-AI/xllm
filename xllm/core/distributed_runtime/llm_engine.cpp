@@ -14,21 +14,19 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "core/distributed_runtime/vlm_engine.h"
+#include "core/distributed_runtime/llm_engine.h"
 
-#include <absl/strings/str_format.h>
-#include <absl/time/clock.h>
 #include <glog/logging.h>
 
 #include <algorithm>
-#include <boost/algorithm/string.hpp>
 #include <chrono>
-#include <cstdlib>
+#include <cstdint>
 #include <memory>
+#include <string>
 #include <utility>
+#include <vector>
 
 #include "common/metrics.h"
-#include "common/types.h"
 #include "core/common/prefill_policy.h"
 #include "core/common/types.h"
 #include "core/distributed_runtime/distributed_vmm_coordinator.h"
@@ -37,7 +35,6 @@ limitations under the License.
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/load_config.h"
 #include "core/framework/config/model_config.h"
-#include "core/framework/config/service_config.h"
 #include "core/framework/config/speculative_config.h"
 #include "core/framework/model/model_type.h"
 #include "core/framework/model_loader/model_loader.h"
@@ -46,65 +43,105 @@ limitations under the License.
 #include "core/kv_cache/manager/kv_cache_manager_factory.h"
 #include "core/kv_cache/storage/host_cache_layout.h"
 #include "core/runtime/worker_client.h"
-#include "core/util/tensor_helper.h"
+#include "core/util/env_var.h"
 #include "core/util/tensor_options.h"
+#include "core/util/timer.h"
 #include "framework/model/model_args.h"
-#include "framework/parallel_state/parallel_state.h"
 #include "platform/platform.h"
 #include "runtime/forward_params.h"
-#include "runtime/worker.h"
 #include "util/pretty_print.h"
-#include "util/utils.h"
 
 namespace xllm {
 
-void VLMEngine::attach_embedding_output_metadata(
-    const std::vector<Sequence*>& sequences,
-    RawForwardOutput& output) const {
-  if (!options_.enable_return_embedding_modality_tags() ||
-      !options_.enable_return_mm_full_embeddings() ||
-      output.outputs.size() != sequences.size()) {
-    return;
+LLMEngine::LLMEngine(const runtime::Options& options)
+    : options_(options), dp_size_(options.dp_size()) {
+  options_.validate_startup();
+  CHECK(!options.master_node_addr().value_or("").empty())
+      << "Please set --master_node_addr.";
+  const auto& devices = options_.devices();
+  CHECK(!devices.empty()) << "At least one device is required";
+  CHECK(!devices.front().is_cpu()) << "CPU device is not supported";
+  for (const auto& device : devices) {
+    CHECK_EQ(device.type(), devices.front().type())
+        << "All devices should be the same type";
   }
 
-  for (size_t output_index = 0; output_index < output.outputs.size();
-       ++output_index) {
-    auto& sample_output = output.outputs[output_index];
-    const auto& embeddings = sample_output.mm_embeddings;
-    const auto& sequence = *sequences[output_index];
-    if (sequence.embedding_output_layout() == EmbeddingOutputLayout::PER_ITEM ||
-        embeddings.empty() ||
-        !std::all_of(embeddings.begin(),
-                     embeddings.end(),
-                     [&sequence](const torch::Tensor& embedding) {
-                       return embedding.defined() && embedding.dim() > 0 &&
-                              embedding.size(0) ==
-                                  static_cast<int64_t>(
-                                      sequence.num_prompt_tokens());
-                     })) {
-      continue;
-    }
+  distributed_worker_manager_ =
+      std::make_shared<DistributedWorkerManager>(options);
+  worker_clients_ = distributed_worker_manager_->get_worker_clients();
+  worker_clients_num_ = static_cast<uint32_t>(worker_clients_.size());
+  dp_local_size_ = get_workers_per_dp_rank(worker_clients_num_, dp_size_);
+  dp_local_tp_size_ = dp_local_size_ / options_.cp_size();
+  forward_input_factory_ =
+      std::make_unique<ForwardInputFactory>(ForwardInputFactoryOptions{
+          .dp_size = dp_size_,
+          .cp_size = static_cast<uint32_t>(options_.cp_size()),
+          .input_options = {.kv_split_size = options_.kv_split_size(),
+                            .build_execution_batch =
+                                ModelConfig::is_python_model_impl(
+                                    options_.model_impl()),
+                            .enable_json_object_output =
+                                options_.enable_json_object_output(),
+                            .build_eplb_decode_token_mask =
+                                options_.eplb_worker_config().enabled,
+                            .use_vlm_transport = options_.backend() == "vlm"},
+          .max_tokens_per_batch =
+              static_cast<int64_t>(options_.max_tokens_per_batch()),
+          .enable_graph = options_.enable_graph(),
+          .enable_shared_kv_cache_deltas =
+              KVCacheConfig::get_instance().enable_shared_kv_cache()});
 
-    std::vector<int64_t> modality_tags;
-    modality_tags.reserve(sequence.num_prompt_tokens());
-    const auto tokens = sequence.tokens();
-    for (size_t index = 0; index < sequence.num_prompt_tokens(); ++index) {
-      const int32_t token_id = tokens[index];
-      const bool is_vision_token = token_id == args_.vision_start_token_id() ||
-                                   token_id == args_.vision_end_token_id() ||
-                                   token_id == args_.image_token_id() ||
-                                   token_id == args_.video_token_id();
-      modality_tags.emplace_back(is_vision_token ? 0 : 1);
+#if !defined(USE_NPU)
+  if (worker_clients_num_ > 1) {
+    std::vector<folly::SemiFuture<folly::Unit>> futures;
+    futures.reserve(worker_clients_num_);
+    for (auto& worker : worker_clients_) {
+      futures.emplace_back(worker->process_group_test_async());
     }
-    sample_output.mm_embeddings_metadata["token_tags"] =
-        torch::tensor(modality_tags, torch::kInt64);
+    folly::collectAll(futures)
+        .within(std::chrono::seconds(
+            util::get_process_group_test_timeout_seconds()))
+        .get();
   }
+#endif
 }
 
-VLMEngine::VLMEngine(const runtime::Options& options)
-    : DecoderEngine(options, options.backend() == "vlm") {}
+bool LLMEngine::init(MasterStatus master_status) {
+  return init(master_status, /*prepare_model=*/{});
+}
 
-bool VLMEngine::init_model(MasterStatus master_status,
+bool LLMEngine::init(
+    MasterStatus master_status,
+    const ModelInitCallback& prepare_model,
+    std::shared_ptr<KVTransferCoordinatorBase> transfer_coordinator) {
+  if (!init_model(master_status, prepare_model)) {
+    LOG(ERROR) << "Failed to init model from: " << options_.model_path();
+    return false;
+  }
+  initialize_eplb();
+  return allocate_kv_cache(plan_kv_cache(), std::move(transfer_coordinator));
+}
+
+void LLMEngine::initialize_eplb() {
+  eplb_controller_ =
+      EplbController::create(args_,
+                             static_cast<int32_t>(worker_clients_num_),
+                             options_.ep_size(),
+                             options_.eplb_controller_config());
+  forward_input_factory_->set_eplb_controller(eplb_controller_.get());
+}
+
+KVCachePlan LLMEngine::plan_kv_cache(const KVCapacityPlanner* draft_planner) {
+  return KVCapacityPlanner(args_,
+                           options_,
+                           dtype_,
+                           dp_local_tp_size_,
+                           worker_clients_,
+                           initial_weight_reservation_bytes_)
+      .plan(draft_planner);
+}
+
+bool LLMEngine::init_model(MasterStatus master_status,
                            const ModelInitCallback& prepare_model) {
   const std::string& model_path = options_.model_path();
   auto model_loader = ModelLoader::create(
@@ -180,7 +217,7 @@ bool VLMEngine::init_model(MasterStatus master_status,
       model_path, options_.random_seed(), master_status);
 }
 
-bool VLMEngine::allocate_kv_cache(
+bool LLMEngine::allocate_kv_cache(
     const KVCachePlan& plan,
     std::shared_ptr<KVTransferCoordinatorBase> transfer_coordinator) {
   const auto& kv_cache_cap = plan.capacity;
@@ -317,7 +354,50 @@ bool VLMEngine::allocate_kv_cache(
   return true;
 }
 
-ForwardOutput VLMEngine::step(BatchGroup& batch) {
+void LLMEngine::attach_embedding_output_metadata(
+    const std::vector<Sequence*>& sequences,
+    RawForwardOutput& output) const {
+  if (!options_.enable_return_embedding_modality_tags() ||
+      !options_.enable_return_mm_full_embeddings() ||
+      output.outputs.size() != sequences.size()) {
+    return;
+  }
+
+  for (size_t output_index = 0; output_index < output.outputs.size();
+       ++output_index) {
+    auto& sample_output = output.outputs[output_index];
+    const auto& embeddings = sample_output.mm_embeddings;
+    const auto& sequence = *sequences[output_index];
+    if (sequence.embedding_output_layout() == EmbeddingOutputLayout::PER_ITEM ||
+        embeddings.empty() ||
+        !std::all_of(embeddings.begin(),
+                     embeddings.end(),
+                     [&sequence](const torch::Tensor& embedding) {
+                       return embedding.defined() && embedding.dim() > 0 &&
+                              embedding.size(0) ==
+                                  static_cast<int64_t>(
+                                      sequence.num_prompt_tokens());
+                     })) {
+      continue;
+    }
+
+    std::vector<int64_t> modality_tags;
+    modality_tags.reserve(sequence.num_prompt_tokens());
+    const auto tokens = sequence.tokens();
+    for (size_t index = 0; index < sequence.num_prompt_tokens(); ++index) {
+      const int32_t token_id = tokens[index];
+      const bool is_vision_token = token_id == args_.vision_start_token_id() ||
+                                   token_id == args_.vision_end_token_id() ||
+                                   token_id == args_.image_token_id() ||
+                                   token_id == args_.video_token_id();
+      modality_tags.emplace_back(is_vision_token ? 0 : 1);
+    }
+    sample_output.mm_embeddings_metadata["token_tags"] =
+        torch::tensor(modality_tags, torch::kInt64);
+  }
+}
+
+ForwardOutput LLMEngine::step(BatchGroup& batch) {
   if (worker_clients_.empty()) {
     // empty worker, return
     return {};
@@ -363,7 +443,7 @@ ForwardOutput VLMEngine::step(BatchGroup& batch) {
   return {};
 }
 
-std::vector<RawForwardOutput> VLMEngine::collect_step_outputs(
+std::vector<RawForwardOutput> LLMEngine::collect_step_outputs(
     const BatchGroup& batch) {
   CHECK_EQ(batch.size(), dp_size_);
   const bool is_graph_warmup = batch.contains_graph_warmup();
@@ -395,23 +475,23 @@ std::vector<RawForwardOutput> VLMEngine::collect_step_outputs(
   return raw_forward_outputs;
 }
 
-bool VLMEngine::start_profile() {
+bool LLMEngine::start_profile() {
   std::lock_guard<std::mutex> lock(profile_mutex_);
   if (!profile_workers(/*is_start=*/true)) {
     if (!profile_workers(/*is_start=*/false)) {
-      LOG(ERROR) << "Failed to stop partially started VLM profiling.";
+      LOG(ERROR) << "Failed to stop partially started LLM profiling.";
     }
     return false;
   }
   return true;
 }
 
-bool VLMEngine::stop_profile() {
+bool LLMEngine::stop_profile() {
   std::lock_guard<std::mutex> lock(profile_mutex_);
   return profile_workers(/*is_start=*/false);
 }
 
-bool VLMEngine::profile_workers(bool is_start) {
+bool LLMEngine::profile_workers(bool is_start) {
   if (worker_clients_.empty()) {
     LOG(ERROR) << "No worker clients available for profiling.";
     return false;

@@ -2,10 +2,10 @@ include(cc_test)
 
 cc_test(
   NAME
-    vlm_request_factory_test
+    llm_request_factory_test
   CPU_ONLY
   SRCS
-    vlm_request_factory_test.cpp
+    llm_request_factory_test.cpp
   DEPS
     :api_service
     :common
@@ -18,14 +18,14 @@ cc_test(
     $<$<BOOL:${USE_NPU}>:torch_npu>
     GTest::gtest_main
 )
-target_link_libraries(vlm_request_factory_test
+target_link_libraries(llm_request_factory_test
                       PUBLIC
                       Python::Python
                       $<$<BOOL:${USE_NPU}>:ascendcl>
                       $<$<BOOL:${USE_NPU}>:hccl>
                       $<$<BOOL:${USE_NPU}>:c_sec>
                       $<$<BOOL:${USE_NPU}>:nnopbase>)
-target_link_options(vlm_request_factory_test
+target_link_options(llm_request_factory_test
                     PRIVATE
                     $<$<BOOL:${USE_MLU}>:-Wl,--no-as-needed>)
 

@@ -32,8 +32,8 @@ limitations under the License.
 #include "core/framework/model/aux_hidden_capture.h"
 #include "core/framework/parallel_state/parallel_args.h"
 #include "core/platform/platform.h"
+#include "core/runtime/llm_worker_impl.h"
 #include "core/runtime/options.h"
-#include "core/runtime/vlm_worker_impl.h"
 #include "core/util/scope_guard.h"
 #include "models/model_registry.h"
 
@@ -91,9 +91,9 @@ class EplbLoadTestModel final : public CausalLM {
   bool supports_eplb_;
 };
 
-class EplbInitWorker final : public VLMWorkerImpl {
+class EplbInitWorker final : public LLMWorkerImpl {
  public:
-  using VLMWorkerImpl::VLMWorkerImpl;
+  using LLMWorkerImpl::LLMWorkerImpl;
   static constexpr const char* kModelType = "eplb_worker_load_test";
 
   bool initialize_model() {

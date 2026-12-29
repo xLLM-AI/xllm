@@ -102,7 +102,7 @@ cc_library (
     glog::glog
 )
 
-# Request-path hop 2: the chat-template render VLMRequestFactory performs on
+# Request-path hop 2: the chat-template render LLMRequestFactory performs on
 # Qwen2.5 Jinja and DeepSeek V3.2/V4 native templates. Compare Release builds.
 cc_binary(
   NAME

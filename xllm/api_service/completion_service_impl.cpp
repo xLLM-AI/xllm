@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "completion_service_impl.h"
+#include "api_service/completion_service_impl.h"
 
 #include <absl/time/clock.h>
 #include <absl/time/time.h>
@@ -36,8 +36,8 @@ limitations under the License.
 #include "completion.pb.h"
 #include "core/common/types.h"
 #include "core/disaggregation/pd_response.h"
+#include "core/distributed_runtime/llm_master.h"
 #include "core/distributed_runtime/master_manager.h"
-#include "core/distributed_runtime/vlm_master.h"
 #include "core/distributed_runtime/xservice_client.h"
 #include "core/framework/request/request_output.h"
 #include "core/util/utils.h"

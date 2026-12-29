@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "framework/request/vlm_request_factory.h"
+#include "framework/request/llm_request_factory.h"
 
 #include <butil/base64.h>
 #include <gtest/gtest.h>
@@ -151,7 +151,7 @@ class FakeChatTemplate final : public ChatTemplate {
   std::string rendered_prompt_ = "rendered prompt";
 };
 
-class VLMRequestFactoryTest : public ::testing::Test {
+class LLMRequestFactoryTest : public ::testing::Test {
  protected:
   void SetUp() override {
     // Simulate the caller (service entry) having acquired a rate-limit slot.
@@ -164,7 +164,7 @@ class VLMRequestFactoryTest : public ::testing::Test {
         previous_json_object_output_);
   }
 
-  std::unique_ptr<VLMRequestFactory> make_factory(int32_t vocab_size = 1000,
+  std::unique_ptr<LLMRequestFactory> make_factory(int32_t vocab_size = 1000,
                                                   int32_t max_position = 2048) {
     processor_ = std::make_unique<FakeProcessor>();
     chat_template_ = std::make_unique<FakeChatTemplate>();
@@ -175,7 +175,7 @@ class VLMRequestFactoryTest : public ::testing::Test {
     // enable_chunked_prefill defaults true; keep it so the prompt length limit
     // is exactly max_position_embeddings.
     options_.enable_service_routing(false).num_speculative_tokens(0);
-    return std::make_unique<VLMRequestFactory>(processor_.get(),
+    return std::make_unique<LLMRequestFactory>(processor_.get(),
                                                chat_template_.get(),
                                                tokenizer_.get(),
                                                &model_args_,
@@ -195,7 +195,7 @@ class VLMRequestFactoryTest : public ::testing::Test {
       ServiceConfig::get_instance().enable_json_object_output();
 };
 
-TEST_F(VLMRequestFactoryTest,
+TEST_F(LLMRequestFactoryTest,
        RejectsEmptyPromptAndMmDataReleasesRateLimitSlot) {
   auto factory = make_factory();
   CallbackCapture capture;
@@ -216,7 +216,7 @@ TEST_F(VLMRequestFactoryTest,
   EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
 }
 
-TEST_F(VLMRequestFactoryTest, FailsWhenProcessPromptFails) {
+TEST_F(LLMRequestFactoryTest, FailsWhenProcessPromptFails) {
   auto factory = make_factory();
   processor_->set_process_prompt_succeed(false);
   CallbackCapture capture;
@@ -234,7 +234,7 @@ TEST_F(VLMRequestFactoryTest, FailsWhenProcessPromptFails) {
   EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
 }
 
-TEST_F(VLMRequestFactoryTest, RejectsPromptLongerThanContext) {
+TEST_F(LLMRequestFactoryTest, RejectsPromptLongerThanContext) {
   auto factory = make_factory(/*vocab_size=*/1000, /*max_position=*/8);
   processor_->set_prompt_tokens(std::vector<int32_t>{1, 2, 3, 4, 5, 6, 7, 8});
   CallbackCapture capture;
@@ -251,7 +251,7 @@ TEST_F(VLMRequestFactoryTest, RejectsPromptLongerThanContext) {
   EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
 }
 
-TEST_F(VLMRequestFactoryTest, FailsWhenStopSequenceEncodingFails) {
+TEST_F(LLMRequestFactoryTest, FailsWhenStopSequenceEncodingFails) {
   auto factory = make_factory();
   CallbackCapture capture;
   RequestParams sp;
@@ -268,7 +268,7 @@ TEST_F(VLMRequestFactoryTest, FailsWhenStopSequenceEncodingFails) {
   EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
 }
 
-TEST_F(VLMRequestFactoryTest,
+TEST_F(LLMRequestFactoryTest,
        CreatesRequestForValidPromptAndKeepsRateLimitSlot) {
   auto factory = make_factory();
   CallbackCapture capture;
@@ -288,7 +288,7 @@ TEST_F(VLMRequestFactoryTest,
   EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 1);
 }
 
-TEST_F(VLMRequestFactoryTest, RetainsFirstTokenUsingInstanceOptions) {
+TEST_F(LLMRequestFactoryTest, RetainsFirstTokenUsingInstanceOptions) {
   DisaggPDConfig& config = DisaggPDConfig::get_instance();
   const bool previous_enabled = config.enable_disagg_pd();
   ScopeGuard restore([&] { config.enable_disagg_pd(previous_enabled); });
@@ -339,7 +339,7 @@ TEST_F(VLMRequestFactoryTest, RetainsFirstTokenUsingInstanceOptions) {
   }
 }
 
-TEST_F(VLMRequestFactoryTest, EmbeddingOutputLayoutUsesRequestInstanceTask) {
+TEST_F(LLMRequestFactoryTest, EmbeddingOutputLayoutUsesRequestInstanceTask) {
   ModelConfig& config = ModelConfig::get_instance();
   const std::string previous_task = config.task();
   ScopeGuard restore([&] { config.task(previous_task); });
@@ -422,7 +422,7 @@ TEST_F(VLMRequestFactoryTest, EmbeddingOutputLayoutUsesRequestInstanceTask) {
   }
 }
 
-TEST_F(VLMRequestFactoryTest,
+TEST_F(LLMRequestFactoryTest,
        InstanceJsonObjectOptionEnablesGrammarValidation) {
   ServiceConfig::get_instance().enable_json_object_output(false);
   options_.enable_json_object_output(true);
@@ -449,7 +449,7 @@ TEST_F(VLMRequestFactoryTest,
   EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
 }
 
-TEST_F(VLMRequestFactoryTest,
+TEST_F(LLMRequestFactoryTest,
        InstanceJsonObjectOptionDisablesGrammarValidation) {
   ServiceConfig::get_instance().enable_json_object_output(true);
   options_.enable_json_object_output(false);
@@ -474,7 +474,7 @@ TEST_F(VLMRequestFactoryTest,
   EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 1);
 }
 
-TEST_F(VLMRequestFactoryTest, MtpAcceptsMinimumLengthWithOverlap) {
+TEST_F(LLMRequestFactoryTest, MtpAcceptsMinimumLengthWithOverlap) {
   auto factory = make_factory();
   options_.enable_schedule_overlap(true)
       .num_speculative_tokens(4)
@@ -494,7 +494,7 @@ TEST_F(VLMRequestFactoryTest, MtpAcceptsMinimumLengthWithOverlap) {
   EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 1);
 }
 
-TEST_F(VLMRequestFactoryTest, MtpAcceptsSamplingControlsWithOverlap) {
+TEST_F(LLMRequestFactoryTest, MtpAcceptsSamplingControlsWithOverlap) {
   auto factory = make_factory();
   options_.enable_schedule_overlap(true)
       .num_speculative_tokens(4)
@@ -519,7 +519,7 @@ TEST_F(VLMRequestFactoryTest, MtpAcceptsSamplingControlsWithOverlap) {
   EXPECT_FALSE(sampling.bad_words_token_ids.empty());
 }
 
-TEST_F(VLMRequestFactoryTest, SamplingControlsAreIndependentOfRuntimeOptions) {
+TEST_F(LLMRequestFactoryTest, SamplingControlsAreIndependentOfRuntimeOptions) {
   auto factory = make_factory();
   options_.enable_schedule_overlap(true)
       .num_speculative_tokens(4)
@@ -551,7 +551,7 @@ TEST_F(VLMRequestFactoryTest, SamplingControlsAreIndependentOfRuntimeOptions) {
   EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 1);
 }
 
-TEST_F(VLMRequestFactoryTest, RuntimeOptionsDoNotBypassVocabularyValidation) {
+TEST_F(LLMRequestFactoryTest, RuntimeOptionsDoNotBypassVocabularyValidation) {
   auto factory = make_factory();
   options_.enable_schedule_overlap(true).num_speculative_tokens(4);
   CallbackCapture capture;
@@ -606,7 +606,7 @@ ImageURL solid_png(int64_t height, int64_t width, int64_t channel) {
   return ImageURL{"data:image/png;base64," + encoded};
 }
 
-TEST_F(VLMRequestFactoryTest,
+TEST_F(LLMRequestFactoryTest,
        DeepseekToolImagesStayAlignedThroughCacheAndChunking) {
   model_args_.model_type("deepseek_v41")
       .vocab_size(129280)
@@ -623,7 +623,7 @@ TEST_F(VLMRequestFactoryTest,
       std::make_unique<DeepseekV41MultimodalProcessor>(
           model_args_, tokenizer, TokenizerArgs{}),
       /*max_cache_items=*/2);
-  VLMRequestFactory factory(&processor,
+  LLMRequestFactory factory(&processor,
                             chat_template.get(),
                             tokenizer.get(),
                             &model_args_,
@@ -762,7 +762,7 @@ TEST(DeepseekV41ProcessorTest, ResizesWithinBudgetAndRejectsMissingImages) {
   EXPECT_FALSE(prompt_processor.process(prompt, MMData{}));
 }
 
-TEST_F(VLMRequestFactoryTest, MessageOverloadFailsWhenTemplateRejects) {
+TEST_F(LLMRequestFactoryTest, MessageOverloadFailsWhenTemplateRejects) {
   auto factory = make_factory();
   chat_template_->set_succeed(false);
   CallbackCapture capture;
@@ -784,7 +784,7 @@ TEST_F(VLMRequestFactoryTest, MessageOverloadFailsWhenTemplateRejects) {
   EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
 }
 
-TEST_F(VLMRequestFactoryTest,
+TEST_F(LLMRequestFactoryTest,
        CompletionPreservesAdmissionTimeBeforePromptProcessing) {
   auto factory = make_factory();
   CallbackCapture capture;
@@ -803,7 +803,7 @@ TEST_F(VLMRequestFactoryTest,
   EXPECT_DOUBLE_EQ(*elapsed, 7.0);
 }
 
-TEST_F(VLMRequestFactoryTest,
+TEST_F(LLMRequestFactoryTest,
        ChatPreservesAdmissionTimeBeforeMultimodalPreprocessing) {
   auto factory = make_factory();
   CallbackCapture capture;
@@ -833,7 +833,7 @@ TEST_F(VLMRequestFactoryTest,
   EXPECT_DOUBLE_EQ(*elapsed, 7.0);
 }
 
-TEST_F(VLMRequestFactoryTest, RoutedTextChatPreservesTokensAndRequestTrace) {
+TEST_F(LLMRequestFactoryTest, RoutedTextChatPreservesTokensAndRequestTrace) {
   auto factory = make_factory();
   CallbackCapture capture;
   proto::ChatRequest chat;
@@ -864,7 +864,7 @@ TEST_F(VLMRequestFactoryTest, RoutedTextChatPreservesTokensAndRequestTrace) {
   EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
 }
 
-TEST_F(VLMRequestFactoryTest, SuppliedTokensDoNotRequirePromptText) {
+TEST_F(LLMRequestFactoryTest, SuppliedTokensDoNotRequirePromptText) {
   auto factory = make_factory();
   CallbackCapture capture;
   RequestParams params;
@@ -881,7 +881,7 @@ TEST_F(VLMRequestFactoryTest, SuppliedTokensDoNotRequirePromptText) {
   EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
 }
 
-TEST_F(VLMRequestFactoryTest, RejectsSuppliedTokensOutsideVocabulary) {
+TEST_F(LLMRequestFactoryTest, RejectsSuppliedTokensOutsideVocabulary) {
   auto factory = make_factory();
   RequestParams params;
   params.service_request_id = "routed-request";
@@ -904,7 +904,7 @@ TEST_F(VLMRequestFactoryTest, RejectsSuppliedTokensOutsideVocabulary) {
   EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
 }
 
-TEST_F(VLMRequestFactoryTest, RequestObservesClientDisconnection) {
+TEST_F(LLMRequestFactoryTest, RequestObservesClientDisconnection) {
   auto factory = make_factory();
   brpc::Controller controller;
   DisconnectableCall call(&controller);
@@ -923,7 +923,7 @@ TEST_F(VLMRequestFactoryTest, RequestObservesClientDisconnection) {
   EXPECT_TRUE(request->cancelled());
 }
 
-TEST_F(VLMRequestFactoryTest, TokenCountAndGenerationUseSamePreparedPrompt) {
+TEST_F(LLMRequestFactoryTest, TokenCountAndGenerationUseSamePreparedPrompt) {
   auto factory = make_factory();
   RequestParams params;
   params.add_special_tokens = false;
@@ -942,7 +942,7 @@ TEST_F(VLMRequestFactoryTest, TokenCountAndGenerationUseSamePreparedPrompt) {
   EXPECT_EQ(count, 3);
 }
 
-TEST_F(VLMRequestFactoryTest, TokenCountIncludesMultimodalProcessorExpansion) {
+TEST_F(LLMRequestFactoryTest, TokenCountIncludesMultimodalProcessorExpansion) {
   auto factory = make_factory();
   processor_->set_processed_data(
       MMData(MMType::IMAGE, MMItemVec{MMDataItem(MMType::IMAGE)}));
@@ -964,7 +964,7 @@ TEST_F(VLMRequestFactoryTest, TokenCountIncludesMultimodalProcessorExpansion) {
   EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 1);
 }
 
-TEST_F(VLMRequestFactoryTest, CountingDoesNotApplyGenerationContextLimit) {
+TEST_F(LLMRequestFactoryTest, CountingDoesNotApplyGenerationContextLimit) {
   auto factory = make_factory(/*vocab_size=*/1000, /*max_position=*/8);
   processor_->set_prompt_tokens(std::vector<int32_t>(12, 1));
   std::vector<Message> messages;
@@ -986,7 +986,7 @@ TEST_F(VLMRequestFactoryTest, CountingDoesNotApplyGenerationContextLimit) {
   EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
 }
 
-TEST_F(VLMRequestFactoryTest, CountingFailureDoesNotReleaseGenerationSlot) {
+TEST_F(LLMRequestFactoryTest, CountingFailureDoesNotReleaseGenerationSlot) {
   auto factory = make_factory();
   processor_->set_process_prompt_succeed(false);
   int32_t count = 0;
@@ -998,7 +998,7 @@ TEST_F(VLMRequestFactoryTest, CountingFailureDoesNotReleaseGenerationSlot) {
   EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 1);
 }
 
-TEST_F(VLMRequestFactoryTest, SpeculativeTokensReserveModelContext) {
+TEST_F(LLMRequestFactoryTest, SpeculativeTokensReserveModelContext) {
   auto factory = make_factory(/*vocab_size=*/1000, /*max_position=*/8);
   options_.num_speculative_tokens(4);
   RequestParams params;
@@ -1012,13 +1012,13 @@ TEST_F(VLMRequestFactoryTest, SpeculativeTokensReserveModelContext) {
   EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
 }
 
-TEST_F(VLMRequestFactoryTest,
+TEST_F(LLMRequestFactoryTest,
        RoutedRequestKeepsResponseMetadataAndBatchCallback) {
   auto initial_factory = make_factory();
   initial_factory.reset();
   options_.enable_service_routing(true);
   size_t forwarded = 0;
-  VLMRequestFactory factory(
+  LLMRequestFactory factory(
       processor_.get(),
       chat_template_.get(),
       tokenizer_.get(),
@@ -1048,10 +1048,10 @@ TEST_F(VLMRequestFactoryTest,
   EXPECT_EQ(forwarded, 1);
 }
 
-class VLMChatTemplateTest
+class LLMChatTemplateTest
     : public ::testing::TestWithParam<std::tuple<std::string, bool>> {};
 
-TEST_P(VLMChatTemplateTest, GenerationAndCountingUseSelectedTemplate) {
+TEST_P(LLMChatTemplateTest, GenerationAndCountingUseSelectedTemplate) {
   const auto& [model_type, thinking] = GetParam();
 
   TokenizerArgs tokenizer_args;
@@ -1071,7 +1071,7 @@ TEST_P(VLMChatTemplateTest, GenerationAndCountingUseSelectedTemplate) {
   Options options;
   RateLimiter rate_limiter(/*max_concurrent_requests=*/0);
   ASSERT_TRUE(rate_limiter.acquire().ok());
-  VLMRequestFactory factory(&processor,
+  LLMRequestFactory factory(&processor,
                             chat_template.get(),
                             tokenizer.get(),
                             &model_args,
@@ -1114,7 +1114,7 @@ TEST_P(VLMChatTemplateTest, GenerationAndCountingUseSelectedTemplate) {
 }
 
 INSTANTIATE_TEST_SUITE_P(ModelTemplates,
-                         VLMChatTemplateTest,
+                         LLMChatTemplateTest,
                          ::testing::Combine(::testing::Values("deepseek_v32",
                                                               "deepseek_v4",
                                                               "deepseek_v41",
@@ -1179,9 +1179,9 @@ class BatchTextTokenizer final : public Tokenizer {
   mutable std::vector<bool> batch_special_;
 };
 
-class VLMTextBatchTest : public ::testing::Test {
+class LLMTextBatchTest : public ::testing::Test {
  protected:
-  std::unique_ptr<VLMRequestFactory> make_factory(int32_t max_context = 2048,
+  std::unique_ptr<LLMRequestFactory> make_factory(int32_t max_context = 2048,
                                                   int32_t pad_length = 0) {
     model_args_.vocab_size(1000)
         .max_position_embeddings(max_context)
@@ -1196,7 +1196,7 @@ class VLMTextBatchTest : public ::testing::Test {
             model_args_, tokenizer_, args, pad_length),
         8);
     chat_template_ = std::make_unique<RustChatTemplate>(args);
-    return std::make_unique<VLMRequestFactory>(processor_.get(),
+    return std::make_unique<LLMRequestFactory>(processor_.get(),
                                                chat_template_.get(),
                                                tokenizer_.get(),
                                                &model_args_,
@@ -1227,7 +1227,7 @@ class VLMTextBatchTest : public ::testing::Test {
   std::vector<int32_t> calls_;
 };
 
-TEST_F(VLMTextBatchTest, RenderedTextKeepsUtf8ValidationAndPadding) {
+TEST_F(LLMTextBatchTest, RenderedTextKeepsUtf8ValidationAndPadding) {
   auto factory = make_factory(/*max_context=*/128, /*pad_length=*/32);
   acquire_slots(1);
   CallbackCapture capture;
@@ -1249,7 +1249,7 @@ TEST_F(VLMTextBatchTest, RenderedTextKeepsUtf8ValidationAndPadding) {
   EXPECT_EQ(count, 32);
 }
 
-TEST_F(VLMTextBatchTest, RejectsImageUrlBeforeTryingToReadIt) {
+TEST_F(LLMTextBatchTest, RejectsImageUrlBeforeTryingToReadIt) {
   auto factory = make_factory();
   ChatMessages messages;
   messages.emplace_back(
@@ -1264,7 +1264,7 @@ TEST_F(VLMTextBatchTest, RejectsImageUrlBeforeTryingToReadIt) {
   EXPECT_TRUE(tokenizer_->attempted_texts().empty());
 }
 
-TEST_F(VLMTextBatchTest, LlmBackendPreservesPromptEncodingErrors) {
+TEST_F(LLMTextBatchTest, LlmBackendPreservesPromptEncodingErrors) {
   options_.backend("llm");
   auto factory = make_factory();
   acquire_slots(/*count=*/1);
@@ -1284,7 +1284,7 @@ TEST_F(VLMTextBatchTest, LlmBackendPreservesPromptEncodingErrors) {
   EXPECT_EQ(status.message(), "Failed to encode prompt");
 }
 
-TEST_F(VLMTextBatchTest, LlmBackendPreservesErrorsAndSlotsInMixedBatch) {
+TEST_F(LLMTextBatchTest, LlmBackendPreservesErrorsAndSlotsInMixedBatch) {
   options_.backend("llm");
   auto factory = make_factory();
   acquire_slots(/*count=*/3);
@@ -1309,7 +1309,7 @@ TEST_F(VLMTextBatchTest, LlmBackendPreservesErrorsAndSlotsInMixedBatch) {
   EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
 }
 
-TEST_F(VLMTextBatchTest, RejectsOnlyMediaRowsOnATextDecoder) {
+TEST_F(LLMTextBatchTest, RejectsOnlyMediaRowsOnATextDecoder) {
   auto factory = make_factory();
   acquire_slots(/*count=*/3);
   std::vector<MMData> data(3);
@@ -1332,7 +1332,7 @@ TEST_F(VLMTextBatchTest, RejectsOnlyMediaRowsOnATextDecoder) {
   EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
 }
 
-TEST_F(VLMTextBatchTest, RejectsMediaWhenCountingChatTokens) {
+TEST_F(LLMTextBatchTest, RejectsMediaWhenCountingChatTokens) {
   auto factory = make_factory();
   MMInputItem image;
   image.type = MMType::IMAGE;
@@ -1346,7 +1346,7 @@ TEST_F(VLMTextBatchTest, RejectsMediaWhenCountingChatTokens) {
   EXPECT_EQ(status.message(), "Media input requires a multimodal model.");
 }
 
-TEST_F(VLMTextBatchTest, JsonReasoningUsesInstanceDefaultsAndRequestOverrides) {
+TEST_F(LLMTextBatchTest, JsonReasoningUsesInstanceDefaultsAndRequestOverrides) {
   struct TestCase {
     const char* name;
     std::optional<std::string> reasoning_parser;
@@ -1458,7 +1458,7 @@ TEST_F(VLMTextBatchTest, JsonReasoningUsesInstanceDefaultsAndRequestOverrides) {
   }
 }
 
-TEST_F(VLMTextBatchTest, BatchMatchesSingleTokensPaddingSamplingAndStops) {
+TEST_F(LLMTextBatchTest, BatchMatchesSingleTokensPaddingSamplingAndStops) {
   auto factory = make_factory(/*max_context=*/2048, /*pad_length=*/8);
   const std::vector<std::string> prompts = {"a", "bb", "ccc", "dddd"};
   std::vector<RequestParams> params(prompts.size());
@@ -1509,7 +1509,7 @@ TEST_F(VLMTextBatchTest, BatchMatchesSingleTokensPaddingSamplingAndStops) {
   EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
 }
 
-TEST_F(VLMTextBatchTest,
+TEST_F(LLMTextBatchTest,
        FailuresKeepIndicesErrorPriorityAndRateLimitOwnership) {
   auto factory = make_factory(/*max_context=*/8);
   const std::vector<std::string> prompts = {
@@ -1556,7 +1556,7 @@ TEST_F(VLMTextBatchTest,
   EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
 }
 
-TEST_F(VLMTextBatchTest, ChatBatchPreservesGenerationModeAndJsonConstraints) {
+TEST_F(LLMTextBatchTest, ChatBatchPreservesGenerationModeAndJsonConstraints) {
   auto factory = make_factory();
   const std::vector<std::vector<Message>> conversations = {
       {Message("user", std::string("left"))},
@@ -1596,7 +1596,7 @@ TEST_F(VLMTextBatchTest, ChatBatchPreservesGenerationModeAndJsonConstraints) {
   EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
 }
 
-TEST_F(VLMTextBatchTest, StopEncodingFailureRejectsOnlyItsRequest) {
+TEST_F(LLMTextBatchTest, StopEncodingFailureRejectsOnlyItsRequest) {
   auto factory = make_factory();
   acquire_slots(2);
   std::vector<RequestParams> params(2);
@@ -1617,7 +1617,7 @@ TEST_F(VLMTextBatchTest, StopEncodingFailureRejectsOnlyItsRequest) {
   EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
 }
 
-TEST_F(VLMTextBatchTest, EmptyBatchesDoNotConsumeSlotsOrEncode) {
+TEST_F(LLMTextBatchTest, EmptyBatchesDoNotConsumeSlotsOrEncode) {
   auto factory = make_factory();
   auto cb = capture(0);
   EXPECT_TRUE(
@@ -1632,7 +1632,7 @@ TEST_F(VLMTextBatchTest, EmptyBatchesDoNotConsumeSlotsOrEncode) {
   EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
 }
 
-TEST_F(VLMRequestFactoryTest,
+TEST_F(LLMRequestFactoryTest,
        BatchPreservesMultimodalPayloadWithoutBatchingIt) {
   auto factory = make_factory();
   ASSERT_TRUE(rate_limiter_.acquire().ok());
@@ -1660,7 +1660,7 @@ TEST_F(VLMRequestFactoryTest,
   EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
 }
 
-TEST_F(VLMRequestFactoryTest, BatchReportsEachChatRenderingFailureOnce) {
+TEST_F(LLMRequestFactoryTest, BatchReportsEachChatRenderingFailureOnce) {
   auto factory = make_factory();
   chat_template_->set_succeed(false);
   ASSERT_TRUE(rate_limiter_.acquire().ok());
@@ -1681,7 +1681,7 @@ TEST_F(VLMRequestFactoryTest, BatchReportsEachChatRenderingFailureOnce) {
   EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
 }
 
-TEST_F(VLMRequestFactoryTest, BatchRejectsEmptyProcessedTokens) {
+TEST_F(LLMRequestFactoryTest, BatchRejectsEmptyProcessedTokens) {
   auto factory = make_factory();
   processor_->set_prompt_tokens({});
   ASSERT_TRUE(rate_limiter_.acquire().ok());

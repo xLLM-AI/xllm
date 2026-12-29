@@ -90,9 +90,9 @@ target_link_libraries(forward_input_factory_test
 
 cc_test(
   NAME
-    vlm_forward_input_factory_test
+    multimodal_forward_input_factory_test
   SRCS
-    vlm_forward_input_factory_test.cpp
+    multimodal_forward_input_factory_test.cpp
   DEPS
     :config
     :batch
@@ -102,7 +102,7 @@ cc_test(
     $<$<BOOL:${USE_MLU}>:torch_mlu>
     $<$<BOOL:${USE_NPU}>:torch_npu>
 )
-target_link_libraries(vlm_forward_input_factory_test
+target_link_libraries(multimodal_forward_input_factory_test
                       PUBLIC
                       Python::Python
                       $<$<BOOL:${USE_NPU}>:ascendcl>

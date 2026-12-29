@@ -10,7 +10,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "core/runtime/mm_embed_vlm_worker_impl.h"
+#include "core/runtime/mm_embed_llm_worker_impl.h"
 
 #include <c10/core/DeviceGuard.h>
 #include <glog/logging.h>
@@ -22,20 +22,20 @@ limitations under the License.
 
 #include "common/metrics.h"
 #include "core/kv_cache/storage/kv_cache.h"
+#include "core/runtime/options.h"
 #include "framework/model/causal_vlm.h"
 #include "framework/model/model_params.h"
 #include "models/model_registry.h"
-#include "options.h"
 #include "util/timer.h"
 
 namespace xllm {
 
-MMEmbedVLMWorkerImpl::MMEmbedVLMWorkerImpl(const ParallelArgs& parallel_args,
+MMEmbedLLMWorkerImpl::MMEmbedLLMWorkerImpl(const ParallelArgs& parallel_args,
                                            const torch::Device& device,
                                            const runtime::Options& options)
     : WorkerImpl(parallel_args, device, options) {}
 
-bool MMEmbedVLMWorkerImpl::init_model(ModelContext& context) {
+bool MMEmbedLLMWorkerImpl::init_model(ModelContext& context) {
   CHECK(model_ == nullptr) << "Model is already initialized.";
 
   context.set_encoder_embedding_mode(true);
@@ -46,7 +46,7 @@ bool MMEmbedVLMWorkerImpl::init_model(ModelContext& context) {
   return true;
 }
 
-std::optional<ForwardOutput> MMEmbedVLMWorkerImpl::step(
+std::optional<ForwardOutput> MMEmbedLLMWorkerImpl::step(
     const ForwardInput& input) {
   torch::DeviceGuard device_guard(device_);
   auto ret = device_.synchronize_default_stream();

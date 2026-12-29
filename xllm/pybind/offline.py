@@ -21,7 +21,7 @@ import weakref
 from collections.abc import Callable
 from typing import Any
 
-from xllm_export import LLMMaster, RequestOutput, VLMMaster
+from xllm_export import LLMMaster, RequestOutput
 
 from .errors import ValidationError
 from .params import SamplingParams, to_request_params_list
@@ -38,7 +38,7 @@ def _finish_models() -> None:
 
 
 class OfflineModel:
-    def __init__(self, master: LLMMaster | VLMMaster) -> None:
+    def __init__(self, master: LLMMaster) -> None:
         self.master = master
         _live_models.add(self)
 
@@ -65,7 +65,7 @@ def _get_tqdm(
 
 
 class GenerationModel(OfflineModel):
-    def __init__(self, master: LLMMaster | VLMMaster, backend: str) -> None:
+    def __init__(self, master: LLMMaster, backend: str) -> None:
         super().__init__(master)
         self._backend = backend
 

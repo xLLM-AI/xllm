@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "worker.h"
+#include "core/runtime/worker.h"
 
 #include <folly/Unit.h>
 #include <folly/futures/Future.h>
@@ -35,12 +35,12 @@ limitations under the License.
 #include "runtime/dflash_worker_impl.h"
 #include "runtime/dspark_worker_impl.h"
 #include "runtime/eagle3_worker_impl.h"
-#include "runtime/embed_vlm_worker_impl.h"
+#include "runtime/embed_llm_worker_impl.h"
 #include "runtime/forward_params.h"
-#include "runtime/mm_embed_vlm_worker_impl.h"
+#include "runtime/llm_worker_impl.h"
+#include "runtime/mm_embed_llm_worker_impl.h"
 #include "runtime/mtp_worker_impl.h"
 #include "runtime/suffix_worker_impl.h"
-#include "runtime/vlm_worker_impl.h"
 #include "util/timer.h"
 
 namespace xllm {
@@ -73,11 +73,11 @@ Worker::Worker(const ParallelArgs& parallel_args,
       LOG(FATAL) << "Unsupported speculative decoding algorithm: " << algorithm;
     }
   } else if (worker_type.is_generation()) {
-    impl_ = new VLMWorkerImpl(parallel_args, device, options);
+    impl_ = new LLMWorkerImpl(parallel_args, device, options);
   } else if (worker_type.is_embedding()) {
-    impl_ = new EmbedVLMWorkerImpl(parallel_args, device, options);
+    impl_ = new EmbedLLMWorkerImpl(parallel_args, device, options);
   } else if (worker_type == WorkerType::MMEVLM) {
-    impl_ = new MMEmbedVLMWorkerImpl(parallel_args, device, options);
+    impl_ = new MMEmbedLLMWorkerImpl(parallel_args, device, options);
   } else {
     LOG(ERROR) << "Unknown worker type, please check logic";
   }

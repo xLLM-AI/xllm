@@ -13,10 +13,10 @@ immediate callees before exploring platform-specific implementations.
 | --- | --- | --- |
 | 1 | [`xllm/entrypoints/xllm.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm/entrypoints/xllm.cpp): `main()`, `serve_language_model()` | How are configuration, the master, and the HTTP service connected? |
 | 2 | [`chat_service_impl.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm/api_service/chat_service_impl.cpp): `ChatServiceImpl::process_async_impl()` | How do chat messages become an internal request with an output callback? |
-| 3 | [`vlm_master.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/distributed_runtime/vlm_master.cpp): `VLMMaster::handle_request()`, `run()` | How does a request enter the scheduler, and what drives the scheduling loop? |
+| 3 | [`llm_master.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/distributed_runtime/llm_master.cpp): `LLMMaster::handle_request()`, `run()` | How does a request enter the scheduler, and what drives the scheduling loop? |
 | 4 | [`continuous_scheduler.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/scheduler/continuous_scheduler.cpp): `ContinuousSchedulerBase::step()` | How is one batch scheduled, executed, and processed? |
-| 5 | [`vlm_engine.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/distributed_runtime/vlm_engine.cpp): `VLMEngine::step()` | How does a batch reach the workers, and how are their results collected? |
-| 6 | [`decoder_worker_impl.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/runtime/decoder_worker_impl.cpp): `DecoderWorkerImpl::step_internal()` | Where do model execution, logits, and token sampling happen? |
+| 5 | [`llm_engine.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/distributed_runtime/llm_engine.cpp): `LLMEngine::step()` | How does a batch reach the workers, and how are their results collected? |
+| 6 | [`llm_worker_impl.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/runtime/llm_worker_impl.cpp): `LLMWorkerImpl::step_internal()` | Where do model execution, logits, and token sampling happen? |
 
 For the first read, follow the path without speculative decoding, PD
 disaggregation, or scheduling overlap. These features add branches to the
@@ -378,7 +378,7 @@ before starting any ranks. For a chat model, [`xllm/entrypoints/launch_server.py
 launches the native `xllm` executable. `server_main()` initializes the shared
 configuration and `serve_language_model()` creates the master through
 [`create_master()`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/distributed_runtime/master_factory.cpp).
-For both `llm` and `vlm`, `VLMMaster` sets up the engine, scheduler, tokenizer,
+For both `llm` and `vlm`, `LLMMaster` sets up the engine, scheduler, tokenizer,
 and request factory. `master->run()` starts its loop, and the serving rank
 starts `APIService` through
 [`server/xllm_server_api.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm/server/xllm_server_api.cpp).
@@ -392,13 +392,13 @@ stack. The scheduler repeats the execution step until generation finishes.
 ```text
 POST /v1/chat/completions
   -> HTTP route / APIService / ChatServiceImpl
-  -> VLMMaster / VLMRequestFactory
+  -> LLMMaster / LLMRequestFactory
        messages -> chat template -> prompt -> token IDs -> Request
   -> ContinuousSchedulerBase / SchedulerPolicy
        choose sequences and token budgets -> BatchGroup
-  -> VLMEngine
+  -> LLMEngine
        build inputs -> dispatch to worker ranks
-  -> VLMWorkerImpl / DecoderWorkerImpl / Executor
+  -> LLMWorkerImpl / Executor
        model forward -> logits -> sampling -> token results
   -> update sequences / RequestOutputDispatcher
        token IDs -> text -> RequestOutput
@@ -414,9 +414,9 @@ POST /v1/chat/completions
    internal protocol. `ChatServiceImpl` selects the model master and prepares
    messages, generation parameters, and an output callback.
 
-2. **Construct the inference request.** `VLMMaster::handle_request()` hands
+2. **Construct the inference request.** `LLMMaster::handle_request()` hands
    work to its request thread pool.
-   [`VLMRequestFactory`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/framework/request/vlm_request_factory.cpp)
+   [`LLMRequestFactory`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/framework/request/llm_request_factory.cpp)
    applies the chat template, tokenizes and validates the prompt, and creates
    request/sequence state. The master then calls `scheduler_->add_request()`.
 
@@ -428,14 +428,14 @@ POST /v1/chat/completions
    budgets and cache capacity. Read this file when investigating which
    requests run together; policy selection is separate from the loop itself.
 
-4. **Prepare inputs and dispatch.** `VLMEngine::step()` prepares inputs for
+4. **Prepare inputs and dispatch.** `LLMEngine::step()` prepares inputs for
    the DP batches and dispatches them through
    [`WorkerClient`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/runtime/worker_client.h).
    To inspect token positions, sequence lengths, and cache mappings, follow
    [`batch/`](https://github.com/xLLM-AI/xllm/tree/main/xllm/core/framework/batch),
    especially `ForwardInputBuilder`, rather than starting in a model layer.
 
-5. **Run the model and sample.** `DecoderWorkerImpl::step_internal()` invokes
+5. **Run the model and sample.** `LLMWorkerImpl::step_internal()` invokes
    [`Executor`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/runtime/executor.cpp),
    obtains model outputs and logits, and uses
    [`sampling/`](https://github.com/xLLM-AI/xllm/tree/main/xllm/core/framework/sampling)

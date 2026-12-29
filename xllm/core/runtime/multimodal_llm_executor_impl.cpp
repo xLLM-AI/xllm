@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "core/runtime/vlm_executor_impl.h"
+#include "core/runtime/multimodal_llm_executor_impl.h"
 
 #include <glog/logging.h>
 #include <torch/torch.h>
@@ -24,10 +24,11 @@ limitations under the License.
 
 namespace xllm {
 
-VlmExecutorImpl::VlmExecutorImpl(CausalLM* model,
-                                 const ModelArgs& args,
-                                 const torch::Device& device,
-                                 const runtime::Options& options)
+MultimodalLLMExecutorImpl::MultimodalLLMExecutorImpl(
+    CausalLM* model,
+    const ModelArgs& args,
+    const torch::Device& device,
+    const runtime::Options& options)
     : model_(dynamic_cast<CausalVLM*>(model)),
       args_(args),
       device_(device),
@@ -38,28 +39,28 @@ VlmExecutorImpl::VlmExecutorImpl(CausalLM* model,
   }
 
   if (options_.enable_graph() || options_.enable_prefill_piecewise_graph()) {
-    llm_executor_ = ExecutorImplFactory::get_instance().create_executor_impl(
+    graph_executor_ = ExecutorImplFactory::get_instance().create_executor_impl(
         model, args, device, options_, Platform::type_str());
   }
 }
 
-MMDict VlmExecutorImpl::encode(const ModelParams& params) {
+MMDict MultimodalLLMExecutorImpl::encode(const ModelParams& params) {
   return model_->encode(params);
 }
 
-void VlmExecutorImpl::clear_multimodal_cache() {
+void MultimodalLLMExecutorImpl::clear_multimodal_cache() {
   if (encoder_cache_ != nullptr) {
     encoder_cache_->clear();
   }
-  if (llm_executor_ != nullptr) {
-    llm_executor_->clear_multimodal_cache();
+  if (graph_executor_ != nullptr) {
+    graph_executor_->clear_multimodal_cache();
   }
 }
 
-ModelOutput VlmExecutorImpl::run(const torch::Tensor& tokens,
-                                 const torch::Tensor& positions,
-                                 std::vector<KVCache>& kv_caches,
-                                 ModelParams& params) {
+ModelOutput MultimodalLLMExecutorImpl::run(const torch::Tensor& tokens,
+                                           const torch::Tensor& positions,
+                                           std::vector<KVCache>& kv_caches,
+                                           ModelParams& params) {
   torch::NoGradGuard no_grad;
   if (params.has_multimodal_input()) {
     prepare_multimodal_embeddings(tokens, params);
@@ -69,22 +70,23 @@ ModelOutput VlmExecutorImpl::run(const torch::Tensor& tokens,
     // tokens.
     const torch::Tensor decode_positions =
         collapse_mrope_decode_positions(positions);
-    if (llm_executor_ && options_.enable_graph()) {
-      return llm_executor_->run(tokens, decode_positions, kv_caches, params);
+    if (graph_executor_ && options_.enable_graph()) {
+      return graph_executor_->run(tokens, decode_positions, kv_caches, params);
     }
     return model_->forward(tokens, decode_positions, kv_caches, params);
   }
 
-  if (llm_executor_ && (options_.enable_graph() ||
-                        params.meta.batch_forward_type.is_prefill())) {
-    return llm_executor_->run(tokens, positions, kv_caches, params);
+  if (graph_executor_ && (options_.enable_graph() ||
+                          params.meta.batch_forward_type.is_prefill())) {
+    return graph_executor_->run(tokens, positions, kv_caches, params);
   }
 
   return model_->forward(tokens, positions, kv_caches, params);
 }
 
-void VlmExecutorImpl::prepare_multimodal_embeddings(const torch::Tensor& tokens,
-                                                    ModelParams& params) {
+void MultimodalLLMExecutorImpl::prepare_multimodal_embeddings(
+    const torch::Tensor& tokens,
+    ModelParams& params) {
   auto& mm_data = params.multimodal->mm_data;
   if (encoder_cache_) {
     EncoderCacheLookupVisitor lookup(encoder_cache_.get());
@@ -116,25 +118,26 @@ void VlmExecutorImpl::prepare_multimodal_embeddings(const torch::Tensor& tokens,
       model_->get_input_embeddings(tokens, params);
 }
 
-void VlmExecutorImpl::prepare_graph_input(const torch::Tensor& tokens,
-                                          const torch::Tensor& positions,
-                                          std::vector<KVCache>& kv_caches,
-                                          ModelParams& params) {
+void MultimodalLLMExecutorImpl::prepare_graph_input(
+    const torch::Tensor& tokens,
+    const torch::Tensor& positions,
+    std::vector<KVCache>& kv_caches,
+    ModelParams& params) {
   // Decode-only double-buffer graph prewarm. A prefill-only graph executor
   // must not prewarm decode slots. The worker gates this on decode-phase input.
-  if (llm_executor_ && options_.enable_graph()) {
-    llm_executor_->prepare_graph_input(
+  if (graph_executor_ && options_.enable_graph()) {
+    graph_executor_->prepare_graph_input(
         tokens, collapse_mrope_decode_positions(positions), kv_caches, params);
   }
 }
 
-void VlmExecutorImpl::set_dp_process_group(ProcessGroup* group) {
-  if (llm_executor_) {
-    llm_executor_->set_dp_process_group(group);
+void MultimodalLLMExecutorImpl::set_dp_process_group(ProcessGroup* group) {
+  if (graph_executor_) {
+    graph_executor_->set_dp_process_group(group);
   }
 }
 
-torch::Tensor VlmExecutorImpl::collapse_mrope_decode_positions(
+torch::Tensor MultimodalLLMExecutorImpl::collapse_mrope_decode_positions(
     const torch::Tensor& positions) const {
   if (args_.rope_scaling_rope_type() == "mrope" && positions.dim() == 2) {
     return positions[0].contiguous();

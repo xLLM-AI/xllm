@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "core/runtime/vlm_executor_impl.h"
+#include "core/runtime/multimodal_llm_executor_impl.h"
 
 #include <gtest/gtest.h>
 #include <torch/torch.h>
@@ -104,7 +104,7 @@ class RoutingTestExecutor final : public ExecutorImpl {
   RoutingTestModel* model_;
 };
 
-TEST(VlmExecutorImplTest, ExecutorSelectionFollowsModelContext) {
+TEST(MultimodalLLMExecutorImplTest, ExecutorSelectionFollowsModelContext) {
   for (const std::string executor_type : {"python", "vlm", "explicit"}) {
     ASSERT_TRUE(ExecutorImplFactory::get_instance().register_creator(
         executor_type,
@@ -163,7 +163,7 @@ TEST(VlmExecutorImplTest, ExecutorSelectionFollowsModelContext) {
   }
 }
 
-TEST(VlmExecutorImplTest, RoutingUsesIndependentInstanceGraphModes) {
+TEST(MultimodalLLMExecutorImplTest, RoutingUsesIndependentInstanceGraphModes) {
   static const bool registered =
       ExecutorImplFactory::get_instance().register_creator(
           Platform::type_str(),
@@ -213,7 +213,7 @@ TEST(VlmExecutorImplTest, RoutingUsesIndependentInstanceGraphModes) {
         .enable_graph(enable_graph)
         .enable_prefill_piecewise_graph(test_case.prefill);
     RoutingTestModel model;
-    VlmExecutorImpl executor(&model, args, model.device(), options);
+    MultimodalLLMExecutorImpl executor(&model, args, model.device(), options);
     options.enable_graph(!enable_graph)
         .enable_prefill_piecewise_graph(!test_case.prefill);
     std::vector<KVCache> caches;

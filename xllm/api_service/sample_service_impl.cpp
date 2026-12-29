@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "sample_service_impl.h"
+#include "api_service/sample_service_impl.h"
 
 #include <absl/time/clock.h>
 #include <absl/time/time.h>
@@ -26,8 +26,8 @@ limitations under the License.
 
 #include "api_service/generation_master.h"
 #include "common/instance_name.h"
+#include "core/distributed_runtime/llm_master.h"
 #include "core/distributed_runtime/master_manager.h"
-#include "core/distributed_runtime/vlm_master.h"
 #include "core/framework/request/request_output.h"
 #include "core/framework/request/request_params.h"
 #include "core/framework/request/sample_slot.h"

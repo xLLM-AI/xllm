@@ -47,21 +47,18 @@ class Tokenizer;
 class Call;
 class JsonObjectGrammar;
 
-// Factory that assembles a domain Request aggregate for the VLM path from raw
-// user input (a text prompt with multimodal data, or chat messages plus a
-// multimodal payload) and RequestParams. It encapsulates multimodal
-// preprocessing, prompt tokenization via the processor, chat-template
-// rendering, length validation, and sampling/stopping parameter assembly.
+// Builds requests from text or chat messages, with optional media. The model
+// processor handles tokenization and any required media expansion.
 //
 // The factory holds non-owning references to model configuration owned by
-// VLMMaster (processor, chat template, tokenizer, model args, options, rate
+// LLMMaster (processor, chat template, tokenizer, model args, options, rate
 // limiter); the owner must outlive the factory.
-class VLMRequestFactory final {
+class LLMRequestFactory final {
  public:
   using RpcResponseHandler =
       std::function<std::vector<bool>(const std::vector<RequestOutput>&)>;
 
-  VLMRequestFactory(MultimodalProcessorBase* processor,
+  LLMRequestFactory(MultimodalProcessorBase* processor,
                     ChatTemplate* chat_template,
                     const Tokenizer* tokenizer,
                     const ModelArgs* model_args,

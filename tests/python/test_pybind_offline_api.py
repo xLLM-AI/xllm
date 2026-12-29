@@ -17,19 +17,47 @@
 import os
 import subprocess
 import sys
+from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
-from xllm_export import RequestOutput, Status, StatusCode, VLMMaster
+from xllm_export import LLMMaster, RequestOutput, Status, StatusCode, VLMMaster
 
+from xllm.pybind import llm, vlm
 from xllm.pybind.errors import ValidationError
 from xllm.pybind.offline import GenerationModel
 from xllm.pybind.params import SamplingParams
 
 
+def test_unified_offline_model_loading(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    (tmp_path / "config.json").write_text('{"model_type":"qwen2_vl"}', encoding="utf-8")
+    master = Mock()
+    monkeypatch.setattr(llm, "LLMMaster", master)
+    model_path = str(tmp_path)
+    llm.LLM(model_path, model_impl="python", max_encoder_cache_size=4096, max_processor_cache_items=12)
+    automatic = master.call_args.args[0]
+    assert automatic.backend == "vlm"
+    assert automatic.model_impl == "python"
+    assert (automatic.max_encoder_cache_size, automatic.max_processor_cache_items) == (4096, 12)
+
+    llm.LLM(model_path, backend="llm")
+    assert master.call_args.args[0].backend == "llm"
+
+    # VLM historically accepts the draft path as its third positional argument.
+    vlm.VLM(model_path, "generate", "draft", max_encoder_cache_size=8192)
+    legacy = master.call_args.args[0]
+    assert VLMMaster is LLMMaster
+    assert legacy.backend == "vlm"
+    assert legacy.draft_model_path == "draft"
+    assert legacy.max_encoder_cache_size == 8192
+
+    with pytest.raises(ValueError, match="unsupported backend"):
+        llm.LLM(model_path, backend="unknown")
+
+
 @pytest.mark.parametrize("backend", ["llm", "vlm"])
 def test_offline_text_preserves_rendered_prompts_and_batch_order(backend: str) -> None:
-    master = Mock(spec=VLMMaster)
+    master = Mock(spec=LLMMaster)
     model = GenerationModel(master, backend)
     prompts = ["<|im_start|>user\n你好<|im_end|>", "second prompt"]
 
@@ -50,7 +78,7 @@ def test_offline_text_preserves_rendered_prompts_and_batch_order(backend: str) -
 
 
 def test_offline_mixed_batch_preserves_image_positions() -> None:
-    master = Mock(spec=VLMMaster)
+    master = Mock(spec=LLMMaster)
     model = GenerationModel(master, "vlm")
     requests = [
         {"prompt": "plain"},
@@ -72,7 +100,7 @@ def test_offline_mixed_batch_preserves_image_positions() -> None:
 
 
 def test_offline_validation_error_does_not_terminate_the_process() -> None:
-    master = Mock(spec=VLMMaster)
+    master = Mock(spec=LLMMaster)
     model = GenerationModel(master, "vlm")
 
     def reject() -> None:

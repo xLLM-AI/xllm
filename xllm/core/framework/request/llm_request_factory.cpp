@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "core/framework/request/vlm_request_factory.h"
+#include "core/framework/request/llm_request_factory.h"
 
 #include <glog/logging.h>
 
@@ -95,7 +95,7 @@ std::optional<std::string> join_message_texts(
 
 }  // namespace
 
-VLMRequestFactory::VLMRequestFactory(MultimodalProcessorBase* processor,
+LLMRequestFactory::LLMRequestFactory(MultimodalProcessorBase* processor,
                                      ChatTemplate* chat_template,
                                      const Tokenizer* tokenizer,
                                      const ModelArgs* model_args,
@@ -130,7 +130,7 @@ VLMRequestFactory::VLMRequestFactory(MultimodalProcessorBase* processor,
   }
 }
 
-std::shared_ptr<Request> VLMRequestFactory::create(
+std::shared_ptr<Request> LLMRequestFactory::create(
     std::string prompt,
     MMData mm_data,
     const RequestParams& sp,
@@ -146,7 +146,7 @@ std::shared_ptr<Request> VLMRequestFactory::create(
                 arrival_time);
 }
 
-std::shared_ptr<Request> VLMRequestFactory::create(
+std::shared_ptr<Request> LLMRequestFactory::create(
     std::string prompt,
     std::optional<std::vector<int32_t>> prompt_tokens,
     MMData mm_data,
@@ -164,12 +164,12 @@ std::shared_ptr<Request> VLMRequestFactory::create(
       arrival_time);
 }
 
-const char* VLMRequestFactory::prompt_processing_error(
+const char* LLMRequestFactory::prompt_processing_error(
     const char* vlm_message) const {
   return options_->backend() == "llm" ? "Failed to encode prompt" : vlm_message;
 }
 
-std::optional<std::string> VLMRequestFactory::tokenize_prompt(
+std::optional<std::string> LLMRequestFactory::tokenize_prompt(
     PromptText prompt,
     MMData& mm_data,
     std::vector<int32_t>& tokens,
@@ -191,7 +191,7 @@ std::optional<std::string> VLMRequestFactory::tokenize_prompt(
   return text;
 }
 
-std::shared_ptr<Request> VLMRequestFactory::create_from_prompt(
+std::shared_ptr<Request> LLMRequestFactory::create_from_prompt(
     PreparedPrompt&& prepared,
     std::optional<std::vector<int32_t>> prompt_tokens,
     const RequestParams& sp,
@@ -272,7 +272,7 @@ std::shared_ptr<Request> VLMRequestFactory::create_from_prompt(
                        arrival_time);
 }
 
-std::shared_ptr<Request> VLMRequestFactory::build_request(
+std::shared_ptr<Request> LLMRequestFactory::build_request(
     std::string prompt,
     std::vector<int32_t> prompt_tokens,
     MMData mm_data,
@@ -450,7 +450,7 @@ std::shared_ptr<Request> VLMRequestFactory::build_request(
                                    rate_limiter_);
 }
 
-std::optional<StoppingChecker> VLMRequestFactory::build_stopping_checker(
+std::optional<StoppingChecker> LLMRequestFactory::build_stopping_checker(
     const RequestParams& sp,
     uint32_t max_tokens,
     int32_t max_context_len,
@@ -490,7 +490,7 @@ std::optional<StoppingChecker> VLMRequestFactory::build_stopping_checker(
                          sp.min_tokens);
 }
 
-bool VLMRequestFactory::apply_json_object_grammar(
+bool LLMRequestFactory::apply_json_object_grammar(
     RequestState& state,
     const RequestParams& sp,
     std::optional<ChatTemplateGenerationMode> generation_mode,
@@ -521,7 +521,7 @@ bool VLMRequestFactory::apply_json_object_grammar(
   return true;
 }
 
-std::shared_ptr<Request> VLMRequestFactory::create(
+std::shared_ptr<Request> LLMRequestFactory::create(
     const std::vector<Message>& messages,
     const RequestParams& sp,
     MMInput mm_input,
@@ -538,7 +538,7 @@ std::shared_ptr<Request> VLMRequestFactory::create(
                 arrival_time);
 }
 
-std::shared_ptr<Request> VLMRequestFactory::create(
+std::shared_ptr<Request> LLMRequestFactory::create(
     const std::vector<Message>& messages,
     std::optional<std::vector<int32_t>> prompt_tokens,
     const RequestParams& sp,
@@ -563,8 +563,8 @@ std::shared_ptr<Request> VLMRequestFactory::create(
                             arrival_time);
 }
 
-std::optional<VLMRequestFactory::PreparedPrompt>
-VLMRequestFactory::prepare_chat_prompt(const std::vector<Message>& messages,
+std::optional<LLMRequestFactory::PreparedPrompt>
+LLMRequestFactory::prepare_chat_prompt(const std::vector<Message>& messages,
                                        const RequestParams& sp,
                                        MMInput mm_inputs,
                                        bool use_prompt_as_is,
@@ -659,7 +659,7 @@ VLMRequestFactory::prepare_chat_prompt(const std::vector<Message>& messages,
       std::move(*prompt), std::move(mm_data), generation_mode};
 }
 
-Status VLMRequestFactory::count_chat_tokens(
+Status LLMRequestFactory::count_chat_tokens(
     const std::vector<Message>& messages,
     const RequestParams& sp,
     MMInput mm_input,
@@ -689,7 +689,7 @@ Status VLMRequestFactory::count_chat_tokens(
   return Status();
 }
 
-std::vector<std::shared_ptr<Request>> VLMRequestFactory::create_batch(
+std::vector<std::shared_ptr<Request>> LLMRequestFactory::create_batch(
     std::vector<std::string> prompts,
     std::vector<MMData> mm_data,
     const std::vector<RequestParams>& params,
@@ -708,7 +708,7 @@ std::vector<std::shared_ptr<Request>> VLMRequestFactory::create_batch(
       arrival_time);
 }
 
-std::vector<std::shared_ptr<Request>> VLMRequestFactory::create_batch(
+std::vector<std::shared_ptr<Request>> LLMRequestFactory::create_batch(
     const std::vector<std::vector<Message>>& conversations,
     const std::vector<RequestParams>& params,
     const BatchOutputCallback& callback,
@@ -728,7 +728,7 @@ std::vector<std::shared_ptr<Request>> VLMRequestFactory::create_batch(
       arrival_time);
 }
 
-std::vector<std::shared_ptr<Request>> VLMRequestFactory::create_batch(
+std::vector<std::shared_ptr<Request>> LLMRequestFactory::create_batch(
     size_t num_requests,
     const std::vector<RequestParams>& params,
     const BatchOutputCallback& batch_callback,

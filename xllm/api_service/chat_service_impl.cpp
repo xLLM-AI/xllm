@@ -35,8 +35,8 @@ limitations under the License.
 #include "core/common/macros.h"
 #include "core/common/types.h"
 #include "core/disaggregation/pd_response.h"
+#include "core/distributed_runtime/llm_master.h"
 #include "core/distributed_runtime/master_manager.h"
-#include "core/distributed_runtime/vlm_master.h"
 #include "core/distributed_runtime/xservice_client.h"
 #include "core/framework/request/request_params.h"
 
@@ -332,7 +332,7 @@ void ChatServiceImpl::process_http(std::shared_ptr<ChatCall> call,
 }
 
 void ChatServiceImpl::process_http(std::shared_ptr<MMChatCall> call,
-                                   std::shared_ptr<VLMMaster> master) {
+                                   std::shared_ptr<LLMMaster> master) {
   const auto& request = call->request();
   if (request.has_routing() &&
       (!master->options().enable_disagg_pd() ||

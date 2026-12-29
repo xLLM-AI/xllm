@@ -13,21 +13,21 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "embedding_service_impl.h"
+#include "api_service/embedding_service_impl.h"
 
 #include <glog/logging.h>
 
 #include <algorithm>
 #include <string>
 
+#include "api_service/embedding_output_builder.h"
 #include "api_service/generation_master.h"
+#include "api_service/mm_service_utils.h"
 #include "api_service/openai_batch.h"
 #include "common/instance_name.h"
 #include "core/common/types.h"
 #include "distributed_runtime/master_manager.h"
-#include "embedding_output_builder.h"
 #include "framework/request/request_params.h"
-#include "mm_service_utils.h"
 #include "util/scope_guard.h"
 #include "util/utils.h"
 #include "util/uuid.h"
@@ -194,7 +194,7 @@ void EmbeddingServiceImpl::process_async_impl(
 }
 
 MMEmbeddingServiceImpl::MMEmbeddingServiceImpl(
-    VLMMaster* master,
+    LLMMaster* master,
     const std::vector<std::string>& models)
     : APIServiceImpl(models), master_(master) {
   CHECK(master_ != nullptr);

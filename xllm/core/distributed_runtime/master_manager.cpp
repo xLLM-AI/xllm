@@ -20,9 +20,9 @@ limitations under the License.
 #include <mutex>
 #include <utility>
 
+#include "core/distributed_runtime/llm_master.h"
 #include "core/distributed_runtime/master.h"
 #include "core/distributed_runtime/master_factory.h"
-#include "core/distributed_runtime/vlm_master.h"
 
 namespace xllm {
 
@@ -37,8 +37,8 @@ bool dispatch_generation_master(Master* master,
                                 const char* unsupported_message,
                                 std::string* error_message,
                                 Function&& function) {
-  if (auto* vlm = dynamic_cast<VLMMaster*>(master)) {
-    return function(vlm);
+  if (auto* llm = dynamic_cast<LLMMaster*>(master)) {
+    return function(llm);
   }
   if (error_message != nullptr) {
     *error_message = unsupported_message;
@@ -153,10 +153,10 @@ bool MasterManager::fork_master(const Options& options,
 
   std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
   const MasterHandle primary_master = default_master();
-  const auto* vlm = dynamic_cast<const VLMMaster*>(primary_master.get());
+  const auto* llm = dynamic_cast<const LLMMaster*>(primary_master.get());
   const bool can_fork =
-      vlm != nullptr && (vlm->options().uses_python_model() ||
-                         !vlm->model_args()->supports_multimodal());
+      llm != nullptr && (llm->options().uses_python_model() ||
+                         !llm->model_args()->supports_multimodal());
   if (!can_fork) {
     if (error_message != nullptr) {
       *error_message =
@@ -435,7 +435,7 @@ Status MasterManager::start_profile() {
             "--enable_online_profile=true."};
   }
 
-  auto* decoder = dynamic_cast<VLMMaster*>(master.get());
+  auto* decoder = dynamic_cast<LLMMaster*>(master.get());
   if (decoder == nullptr || !decoder->start_profile()) {
     return {StatusCode::UNKNOWN, "Failed to start profiler"};
   }
@@ -454,7 +454,7 @@ Status MasterManager::stop_profile() {
             "--enable_online_profile=true."};
   }
 
-  auto* decoder = dynamic_cast<VLMMaster*>(master.get());
+  auto* decoder = dynamic_cast<LLMMaster*>(master.get());
   if (decoder == nullptr || !decoder->stop_profile()) {
     return {StatusCode::UNKNOWN, "Failed to stop profiler"};
   }

@@ -13,16 +13,14 @@
 # limitations under the License.
 # ==============================================================================
 
-import os
 from typing import Any
 
-from xllm_export import Options, VLMMaster
-
-from . import utils
-from .offline import GenerationModel
+from .llm import LLM
 
 
-class VLM(GenerationModel):
+class VLM(LLM):
+    """Compatibility entry point preserving the VLM argument order and loading mode."""
+
     def __init__(
         self,
         model: str,
@@ -76,59 +74,51 @@ class VLM(GenerationModel):
             unknown = ", ".join(sorted(kwargs.keys()))
             raise TypeError(f"Unexpected keyword arguments: {unknown}")
 
-        if not os.path.exists(model):
-            raise ValueError(f"model {model} not exists")
-        self.model = model
-
-        options = Options()
-        options.model_path = model
-        options.model_impl = model_impl
-        options.extension_impl = extension_impl
-        options.task_type = task
-        options.draft_model_path = draft_model
-        options.backend = "vlm"
-        options.limit_image_per_prompt = limit_image_per_prompt
-        options.block_size = block_size
-        options.max_cache_size = max_cache_size
-        options.max_memory_utilization = max_memory_utilization
-        options.enable_prefix_cache = enable_prefix_cache
-        options.max_encoder_cache_size = max_encoder_cache_size
-        options.max_processor_cache_items = max_processor_cache_items
-        options.max_tokens_per_batch = max_tokens_per_batch
-        options.max_seqs_per_batch = max_seqs_per_batch
-        options.max_tokens_per_chunk_for_prefill = max_tokens_per_chunk_for_prefill
-        options.num_speculative_tokens = num_speculative_tokens
-        options.speculative_algorithm = speculative_algorithm
-        options.num_request_handling_threads = num_request_handling_threads
-        options.communication_backend = communication_backend
-        options.rank_tablefile = rank_tablefile
-        options.expert_parallel_degree = expert_parallel_degree
-        options.enable_chunked_prefill = enable_chunked_prefill
-        free_port = utils.get_free_port()
-        options.master_node_addr = "127.0.0.1:" + str(free_port)
-        options.transfer_listen_port = transfer_listen_port
-        options.nnodes = nnodes
-        options.node_rank = node_rank
-        options.dp_size = dp_size
-        options.cp_size = cp_size
-        options.ep_size = ep_size
-        options.instance_name = instance_name
-        options.enable_disagg_pd = enable_disagg_pd
-        options.enable_schedule_overlap = enable_schedule_overlap
-        options.kv_cache_transfer_mode = kv_cache_transfer_mode
-        options.enable_graph = enable_graph
-        options.disable_graph_warmup = disable_graph_warmup
-        options.enable_graph_double_buffer = enable_graph_double_buffer
-        options.acl_graph_decode_batch_size_limit = acl_graph_decode_batch_size_limit
-        options.enable_graph_mode_decode_no_padding = enable_graph_mode_decode_no_padding
-        options.enable_prefill_piecewise_graph = enable_prefill_piecewise_graph
-        options.max_tokens_for_graph_mode = max_tokens_for_graph_mode
-        options.enable_offline_inference = True
-        options.max_concurrent_requests = 0
-        options.spawn_worker_path = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
-        options.enable_shm = enable_shm
-        options.is_local = is_local
-        options.input_shm_size = input_shm_size
-        options.output_shm_size = output_shm_size
-        options.disable_log_stats = disable_log_stats
-        super().__init__(VLMMaster(options), "vlm")
+        super().__init__(
+            backend="vlm",
+            model=model,
+            task=task,
+            draft_model=draft_model,
+            limit_image_per_prompt=limit_image_per_prompt,
+            block_size=block_size,
+            max_cache_size=max_cache_size,
+            max_memory_utilization=max_memory_utilization,
+            enable_prefix_cache=enable_prefix_cache,
+            max_encoder_cache_size=max_encoder_cache_size,
+            max_processor_cache_items=max_processor_cache_items,
+            max_tokens_per_batch=max_tokens_per_batch,
+            max_seqs_per_batch=max_seqs_per_batch,
+            max_tokens_per_chunk_for_prefill=max_tokens_per_chunk_for_prefill,
+            num_speculative_tokens=num_speculative_tokens,
+            speculative_algorithm=speculative_algorithm,
+            num_request_handling_threads=num_request_handling_threads,
+            communication_backend=communication_backend,
+            rank_tablefile=rank_tablefile,
+            expert_parallel_degree=expert_parallel_degree,
+            enable_chunked_prefill=enable_chunked_prefill,
+            instance_role=instance_role,
+            transfer_listen_port=transfer_listen_port,
+            nnodes=nnodes,
+            node_rank=node_rank,
+            dp_size=dp_size,
+            cp_size=cp_size,
+            ep_size=ep_size,
+            instance_name=instance_name,
+            enable_disagg_pd=enable_disagg_pd,
+            enable_schedule_overlap=enable_schedule_overlap,
+            kv_cache_transfer_mode=kv_cache_transfer_mode,
+            enable_graph=enable_graph,
+            enable_graph_mode_decode_no_padding=enable_graph_mode_decode_no_padding,
+            enable_prefill_piecewise_graph=enable_prefill_piecewise_graph,
+            max_tokens_for_graph_mode=max_tokens_for_graph_mode,
+            enable_shm=enable_shm,
+            is_local=is_local,
+            input_shm_size=input_shm_size,
+            output_shm_size=output_shm_size,
+            disable_log_stats=disable_log_stats,
+            extension_impl=extension_impl,
+            model_impl=model_impl,
+            enable_graph_double_buffer=enable_graph_double_buffer,
+            acl_graph_decode_batch_size_limit=acl_graph_decode_batch_size_limit,
+            disable_graph_warmup=disable_graph_warmup,
+        )

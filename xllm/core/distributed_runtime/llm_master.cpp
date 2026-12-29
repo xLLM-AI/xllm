@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "vlm_master.h"
+#include "core/distributed_runtime/llm_master.h"
 
 #include <glog/logging.h>
 
@@ -54,6 +54,7 @@ limitations under the License.
 #include "models/model_registry.h"
 #endif
 #include "core/common/types.h"
+#include "core/distributed_runtime/llm_engine.h"
 #include "distributed_runtime/xservice_client.h"
 #include "runtime/options.h"
 #include "scheduler/scheduler_factory.h"
@@ -61,7 +62,6 @@ limitations under the License.
 #include "util/scope_guard.h"
 #include "util/timer.h"
 #include "util/utils.h"
-#include "vlm_engine.h"
 
 namespace xllm {
 
@@ -135,7 +135,7 @@ std::optional<std::string> join_message_texts(
 
 }  // namespace
 
-VLMMaster::VLMMaster(const Options& options)
+LLMMaster::LLMMaster(const Options& options)
     : Master(options,
              options.backend() == "vlm" ? EngineType::VLM : EngineType::LLM),
       master_status_(options.master_status()) {
@@ -173,13 +173,13 @@ VLMMaster::VLMMaster(const Options& options)
           is_python_model)
         << "Co-located speculative VLM routing requires a Python model.";
   }
-  auto target = std::make_unique<VLMEngine>(engine_options);
+  auto target = std::make_unique<LLMEngine>(engine_options);
   distributed_worker_manager_ = target->get_distributed_worker_manager();
   if (engine_options.draft_model_path()) {
     speculative_engine_ =
         std::make_unique<SpeculativeEngine>(std::move(target));
   } else {
-    vlm_engine_ = std::move(target);
+    llm_engine_ = std::move(target);
   }
   model_residency_coordinator_ = std::make_shared<ModelResidencyCoordinator>(
       ModelResidencyCoordinator::Options{
@@ -198,7 +198,7 @@ VLMMaster::VLMMaster(const Options& options)
           .prefetch_batch_size = options_.prefetch_batch_size()},
       distributed_worker_manager_);
 
-  const DecoderEngine::ModelInitCallback prepare_model =
+  const LLMEngine::ModelInitCallback prepare_model =
       [this](const ModelLoader& model_loader,
              int64_t num_layers,
              int32_t dp_size,
@@ -213,7 +213,7 @@ VLMMaster::VLMMaster(const Options& options)
                                     prepare_model,
                                     kv_transfer_coordinator_));
   } else {
-    CHECK(vlm_engine_->init(
+    CHECK(llm_engine_->init(
         master_status_, prepare_model, kv_transfer_coordinator_));
     CHECK(model_residency_coordinator_->finish_initialization(master_status_));
   }
@@ -226,7 +226,7 @@ VLMMaster::VLMMaster(const Options& options)
         }
         model_args_ = engine->model_args();
       },
-      vlm_engine_.get(),
+      llm_engine_.get(),
       speculative_engine_.get());
   if (options_.enable_service_routing()) {
     xservice_client_ = XServiceClient::get_instance();
@@ -298,7 +298,7 @@ VLMMaster::VLMMaster(const Options& options)
             kv_transfer_coordinator_,
             make_pd_service_options(options_, model_args_));
       },
-      vlm_engine_.get(),
+      llm_engine_.get(),
       speculative_engine_.get());
 
   if (options_.enable_service_routing()) {
@@ -318,10 +318,10 @@ VLMMaster::VLMMaster(const Options& options)
                                         options_.max_processor_cache_items(),
                                         engine->tokenizer_args());
       },
-      vlm_engine_.get(),
+      llm_engine_.get(),
       speculative_engine_.get());
 
-  request_factory_ = std::make_unique<VLMRequestFactory>(
+  request_factory_ = std::make_unique<LLMRequestFactory>(
       processor_.get(),
       chat_template_.get(),
       tokenizer_.get(),
@@ -337,10 +337,10 @@ VLMMaster::VLMMaster(const Options& options)
       /*num_threads=*/options_.num_request_handling_threads(),
       [request_tokenizer]() { request_tokenizer->warmup(); },
       /*cpu_binding=*/false,
-      /*pool_name=*/"VLMMaster.request");
+      /*pool_name=*/"LLMMaster.request");
 }
 
-VLMMaster::~VLMMaster() {
+LLMMaster::~LLMMaster() {
   // Keep the scheduler alive while the admission pool drains.
   threadpool_.reset();
   stoped_.store(true, std::memory_order_release);
@@ -355,7 +355,7 @@ VLMMaster::~VLMMaster() {
   }
 }
 
-void VLMMaster::handle_request(
+void LLMMaster::handle_request(
     std::string prompt,
     std::optional<std::vector<int32_t>> prompt_tokens,
     RequestParams sp,
@@ -369,7 +369,7 @@ void VLMMaster::handle_request(
                       std::move(callback));
 }
 
-void VLMMaster::handle_request(std::string prompt,
+void LLMMaster::handle_request(std::string prompt,
                                MMData mm_data,
                                RequestParams sp,
                                OutputCallback callback) {
@@ -381,7 +381,7 @@ void VLMMaster::handle_request(std::string prompt,
                       std::move(callback));
 }
 
-void VLMMaster::schedule_completion(
+void LLMMaster::schedule_completion(
     std::string prompt,
     std::optional<std::vector<int32_t>> prompt_tokens,
     MMData mm_data,
@@ -441,7 +441,7 @@ void VLMMaster::schedule_completion(
   });
 }
 
-void VLMMaster::handle_request(
+void LLMMaster::handle_request(
     std::vector<Message> messages,
     std::optional<std::vector<int32_t>> prompt_tokens,
     RequestParams sp,
@@ -456,7 +456,7 @@ void VLMMaster::handle_request(
                  /*use_prompt_as_is=*/false);
 }
 
-void VLMMaster::handle_request(std::vector<Message> messages,
+void LLMMaster::handle_request(std::vector<Message> messages,
                                RequestParams sp,
                                MMInput mm_input,
                                OutputCallback callback,
@@ -470,7 +470,7 @@ void VLMMaster::handle_request(std::vector<Message> messages,
                  use_prompt_as_is);
 }
 
-void VLMMaster::handle_request(
+void LLMMaster::handle_request(
     std::vector<Message> messages,
     std::optional<std::vector<int32_t>> prompt_tokens,
     RequestParams sp,
@@ -538,7 +538,7 @@ void VLMMaster::handle_request(
 }
 
 template <typename Input>
-void VLMMaster::schedule_batch_request(Input inputs,
+void LLMMaster::schedule_batch_request(Input inputs,
                                        std::vector<RequestParams> params,
                                        BatchOutputCallback callback) {
   constexpr bool kIsCompletionBatch =
@@ -640,7 +640,7 @@ void VLMMaster::schedule_batch_request(Input inputs,
   });
 }
 
-void VLMMaster::handle_batch_request(std::vector<std::string> prompts,
+void LLMMaster::handle_batch_request(std::vector<std::string> prompts,
                                      std::vector<RequestParams> params,
                                      BatchOutputCallback callback) {
   std::vector<MMData> mm_data(prompts.size());
@@ -650,7 +650,7 @@ void VLMMaster::handle_batch_request(std::vector<std::string> prompts,
                        std::move(callback));
 }
 
-void VLMMaster::handle_batch_request(std::vector<std::string> prompts,
+void LLMMaster::handle_batch_request(std::vector<std::string> prompts,
                                      std::vector<MMData> mm_datas,
                                      std::vector<RequestParams> sps,
                                      BatchOutputCallback callback) {
@@ -665,7 +665,7 @@ void VLMMaster::handle_batch_request(std::vector<std::string> prompts,
 // the chat template again (double assembly duplicates the vision placeholders
 // and crashes prompt processing). This only affects offline inference; the
 // online serving path still applies the chat template.
-void VLMMaster::handle_batch_request_with_image_urls(
+void LLMMaster::handle_batch_request_with_image_urls(
     std::vector<std::string> prompts,
     std::vector<std::vector<std::string>> image_urls,
     std::vector<RequestParams> sps,
@@ -709,7 +709,7 @@ void VLMMaster::handle_batch_request_with_image_urls(
   }
 }
 
-void VLMMaster::handle_batch_request(
+void LLMMaster::handle_batch_request(
     std::vector<std::vector<Message>> conversations,
     std::vector<RequestParams> sps,
     BatchOutputCallback callback) {
@@ -717,7 +717,7 @@ void VLMMaster::handle_batch_request(
       std::move(conversations), std::move(sps), std::move(callback));
 }
 
-void VLMMaster::count_chat_tokens(
+void LLMMaster::count_chat_tokens(
     std::vector<Message> messages,
     RequestParams params,
     std::function<void(Status, int32_t)> callback) {
@@ -734,7 +734,7 @@ void VLMMaster::count_chat_tokens(
   });
 }
 
-bool VLMMaster::handle_rpc_response(const RequestOutput& output) {
+bool LLMMaster::handle_rpc_response(const RequestOutput& output) {
   if (xservice_client_ == nullptr) {
     return false;
   }
@@ -743,7 +743,7 @@ bool VLMMaster::handle_rpc_response(const RequestOutput& output) {
   return accepted.front();
 }
 
-std::vector<bool> VLMMaster::handle_rpc_responses(
+std::vector<bool> LLMMaster::handle_rpc_responses(
     const std::vector<RequestOutput>& outputs) {
   if (xservice_client_ == nullptr) {
     return std::vector<bool>(outputs.size(), false);
@@ -751,21 +751,21 @@ std::vector<bool> VLMMaster::handle_rpc_responses(
   return xservice_client_->generations(outputs);
 }
 
-bool VLMMaster::sleep() {
+bool LLMMaster::sleep() {
   if (speculative_engine_) {
     LOG(ERROR) << "Sleep is not supported with a separate draft engine.";
     return false;
   }
   return model_residency_coordinator_->sleep(master_status_,
-                                             *vlm_engine_->kv_cache_manager());
+                                             *llm_engine_->kv_cache_manager());
 }
 
-bool VLMMaster::requires_wakeup() const {
+bool LLMMaster::requires_wakeup() const {
   return model_residency_coordinator_ != nullptr &&
          model_residency_coordinator_->is_suspended();
 }
 
-bool VLMMaster::wakeup(const WakeupOptions& options) {
+bool LLMMaster::wakeup(const WakeupOptions& options) {
   if (speculative_engine_) {
     LOG(ERROR) << "Wakeup is not supported with a separate draft engine.";
     return false;
@@ -775,15 +775,15 @@ bool VLMMaster::wakeup(const WakeupOptions& options) {
   return model_residency_coordinator_->wakeup(restore_options);
 }
 
-bool VLMMaster::link_p2p(const std::vector<std::string>& remote_addrs) {
+bool LLMMaster::link_p2p(const std::vector<std::string>& remote_addrs) {
   return distributed_worker_manager_->link_p2p(remote_addrs);
 }
 
-bool VLMMaster::unlink_p2p(const std::vector<std::string>& remote_addrs) {
+bool LLMMaster::unlink_p2p(const std::vector<std::string>& remote_addrs) {
   return distributed_worker_manager_->unlink_p2p(remote_addrs);
 }
 
-void VLMMaster::run() {
+void LLMMaster::run() {
   if (!is_leader()) {
     Master::run();
     return;
@@ -791,7 +791,7 @@ void VLMMaster::run() {
 
   const bool already_running = running_.load(std::memory_order_relaxed);
   if (already_running) {
-    LOG(WARNING) << "VLMMaster is already running.";
+    LOG(WARNING) << "LLMMaster is already running.";
     return;
   }
 
@@ -814,7 +814,7 @@ void VLMMaster::run() {
   }
 }
 
-void VLMMaster::warmup_multimodal() {
+void LLMMaster::warmup_multimodal() {
   // Token-only graph warmup never runs image preprocessing, the vision
   // encoder or visual embedding injection. Use the serving path before ready.
   const int64_t image_size =
@@ -860,7 +860,7 @@ void VLMMaster::warmup_multimodal() {
   }
 }
 
-void VLMMaster::generate() {
+void LLMMaster::generate() {
   const bool already_running = running_.load(std::memory_order_relaxed);
   if (already_running) {
     LOG(WARNING) << "Generate is already running.";
@@ -876,15 +876,15 @@ void VLMMaster::generate() {
   running_.store(false, std::memory_order_relaxed);
 }
 
-bool VLMMaster::start_profile() {
+bool LLMMaster::start_profile() {
   return dispatch_engine([](auto* engine) { return engine->start_profile(); },
-                         vlm_engine_.get(),
+                         llm_engine_.get(),
                          speculative_engine_.get());
 }
 
-bool VLMMaster::stop_profile() {
+bool LLMMaster::stop_profile() {
   return dispatch_engine([](auto* engine) { return engine->stop_profile(); },
-                         vlm_engine_.get(),
+                         llm_engine_.get(),
                          speculative_engine_.get());
 }
 

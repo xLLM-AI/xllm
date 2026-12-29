@@ -42,7 +42,7 @@ limitations under the License.
 #include "core/common/message.h"
 #include "core/common/options.h"
 #include "core/common/types.h"
-#include "core/distributed_runtime/vlm_master.h"
+#include "core/distributed_runtime/llm_master.h"
 #include "core/framework/multimodal/mm_input.h"
 #include "core/framework/request/request_output.h"
 #include "core/framework/request/request_params.h"
@@ -210,7 +210,7 @@ Status load_speech_audio(const proto::SpeechToTextRequest& request,
 }  // namespace
 
 SpeechToTextServiceImpl::SpeechToTextServiceImpl(
-    VLMMaster* master,
+    LLMMaster* master,
     const std::vector<std::string>& models,
     SpeechToTextTask task)
     : APIServiceImpl(models), master_{master}, task_{task} {

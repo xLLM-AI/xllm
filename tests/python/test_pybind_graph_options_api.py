@@ -20,6 +20,7 @@ from types import ModuleType
 from unittest.mock import MagicMock
 
 import pytest
+from xllm_export import Options
 
 from xllm.pybind import embedding, llm, utils, vlm
 from xllm.pybind.args import ArgumentParser
@@ -66,7 +67,7 @@ def test_constructor_keeps_graph_options_per_instance(
         json.dumps({"model_type": "qwen2_vl" if backend == "vlm" else "qwen3"}), encoding="utf-8"
     )
     master = MagicMock()
-    monkeypatch.setattr(api_module, "VLMMaster" if backend == "vlm" else "LLMMaster", master)
+    monkeypatch.setattr(embedding if api_module is embedding else llm, "LLMMaster", master)
     monkeypatch.setattr(signal, "signal", MagicMock())
     monkeypatch.setattr(utils, "get_free_port", lambda: 26001)
     monkeypatch.setattr(utils.xllm_export, "get_model_backend", lambda _: backend)
@@ -85,8 +86,8 @@ def test_constructor_keeps_graph_options_per_instance(
 
     assert single_buffer.master is master.return_value
     assert double_buffer.master is master.return_value
-    assert isinstance(single_buffer_options, api_module.Options)
-    assert isinstance(double_buffer_options, api_module.Options)
+    assert isinstance(single_buffer_options, Options)
+    assert isinstance(double_buffer_options, Options)
     assert single_buffer_options is not double_buffer_options
     assert single_buffer_options.enable_graph is True
     assert double_buffer_options.enable_graph is True

@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-// Host-side VLMEngine input preparation, including per-rank builders and DP
+// Host-side LLMEngine input preparation, including per-rank builders and DP
 // metadata aggregation. Each case reuses the engine-owned factory/thread pool.
 // Sequence construction, KV block allocation, state restoration and output
 // destruction are excluded; no model execution or device copies are measured.

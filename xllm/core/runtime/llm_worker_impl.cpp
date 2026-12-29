@@ -1,4 +1,4 @@
-/* Copyright 2026 The xLLM Authors.
+/* Copyright 2025-2026 The xLLM Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -13,12 +13,13 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "core/runtime/decoder_worker_impl.h"
+#include "core/runtime/llm_worker_impl.h"
 
 #include <c10/core/StreamGuard.h>
 #include <glog/logging.h>
 #include <torch/torch.h>
 
+#include <functional>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -26,17 +27,21 @@ limitations under the License.
 #include "core/common/macros.h"
 #include "core/common/metrics.h"
 #include "core/framework/config/load_config.h"
+#include "core/framework/config/model_config.h"
 #include "core/framework/sampling/sampler.h"
 #include "core/kv_cache/transfer/kv_transfer_completion.h"
 #include "core/runtime/executor.h"
-#include "core/runtime/vlm_worker_impl.h"
+#include "core/util/env_var.h"
 #include "core/util/timer.h"
 #include "models/model_registry.h"
+#if defined(USE_CUDA) || defined(USE_MUSA)
+#include "core/layers/cuda/flashinfer_workspace.h"
+#endif
 
 namespace xllm {
 namespace {
 
-class SpeculativeModelWorkerImpl final : public VLMWorkerImpl {
+class SpeculativeModelWorkerImpl final : public LLMWorkerImpl {
  public:
   SpeculativeModelWorkerImpl(std::function<void(ForwardInput&)> prepare_input,
                              const ModelContext* target_context,
@@ -44,7 +49,7 @@ class SpeculativeModelWorkerImpl final : public VLMWorkerImpl {
                              const torch::Device& device,
                              const runtime::Options& options,
                              bool defer_input_release)
-      : VLMWorkerImpl(parallel_args, device, options, defer_input_release),
+      : LLMWorkerImpl(parallel_args, device, options, defer_input_release),
         prepare_input_(std::move(prepare_input)),
         target_context_(target_context) {}
 
@@ -52,11 +57,11 @@ class SpeculativeModelWorkerImpl final : public VLMWorkerImpl {
     if (target_context_ != nullptr) {
       context.inherit_cache_tables(*target_context_);
     }
-    return VLMWorkerImpl::init_model(context);
+    return LLMWorkerImpl::init_model(context);
   }
 
  protected:
-  using VLMWorkerImpl::prepare_model_input;
+  using LLMWorkerImpl::prepare_model_input;
 
   void prepare_model_input(ForwardInput& input) override {
     prepare_input_(input);
@@ -108,40 +113,49 @@ SampleOutput sample_decoder_tokens(torch::Tensor& logits,
 
 }  // namespace
 
-std::unique_ptr<DecoderWorkerImpl> DecoderWorkerImpl::create_for_speculation(
-    const ParallelArgs& parallel_args,
-    const torch::Device& device,
-    const runtime::Options& options,
-    bool defer_input_release,
-    std::function<void(ForwardInput&)> prepare_input,
-    const ModelContext* target_context) {
-  return std::make_unique<SpeculativeModelWorkerImpl>(std::move(prepare_input),
-                                                      target_context,
-                                                      parallel_args,
-                                                      device,
-                                                      options,
-                                                      defer_input_release);
+LLMWorkerImpl::LLMWorkerImpl(const ParallelArgs& parallel_args,
+                             const torch::Device& device,
+                             const runtime::Options& options,
+                             bool is_input_release_deferred)
+    : WorkerImpl(parallel_args, device, options, is_input_release_deferred) {
+  device_.set_device();
+#if defined(USE_CUDA) || defined(USE_MUSA)
+  if (!ModelConfig::is_python_model_impl(options_.model_impl())) {
+    threadpool_.schedule([this]() {
+      ::xllm::layer::flashinfer::FlashinferWorkspace::get_instance().initialize(
+          device_);
+    });
+  }
+#endif
 }
 
-#if defined(USE_NPU)
-void DecoderWorkerImpl::prepare_decode_graph_tasks(
-    const DecodeGraphTaskSignal& signal,
-    const Stream& signal_stream) {
-  if (model_executor_ != nullptr) {
-    model_executor_->prepare_decode_graph_tasks(signal, signal_stream);
+bool LLMWorkerImpl::init_model(ModelContext& context) {
+#if defined(USE_MUSA)
+  static const bool use_pool_compute_stream = util::get_bool_env(
+      "XLLM_MUSA_POOL_COMPUTE_STREAM", /*default_value=*/true);
+  const bool is_qwen3 = context.get_model_args().model_type() == "qwen3";
+  if (use_pool_compute_stream &&
+      !context.get_model_args().supports_multimodal() && !is_qwen3) {
+    compute_stream_ = device_.get_stream_from_pool();
+  } else if (use_pool_compute_stream && is_qwen3) {
+    LOG(WARNING) << "MUSA pool compute streams are not validated for Qwen3 "
+                    "attention; using the default compute stream.";
   }
-}
 #endif
 
-void DecoderWorkerImpl::write_context_kv(const torch::Tensor& target_hidden,
-                                         const torch::Tensor& positions,
-                                         const torch::Tensor& slots,
-                                         const ModelParams& params) {
-  model_executor_->write_context_kv(
-      target_hidden, positions, slots, kv_caches_, params);
-}
+#if defined(USE_CUDA) || defined(USE_MUSA)
+  // A speculative worker can construct layers on a different thread from
+  // its decoder pool. FlashInfer keeps the workspace thread-local. Python
+  // owns its own TVM-FFI registrations and must skip the native workspace.
+  if (!ModelConfig::is_python_model_impl(context.get_model_impl())) {
+    auto& ws = ::xllm::layer::flashinfer::FlashinferWorkspace::get_instance();
+    if (!ws.get_int_workspace_buffer().defined()) {
+      ws.initialize(device_);
+    }
+  }
+#endif
 
-bool DecoderWorkerImpl::init_decoder(ModelContext& context) {
+  context.set_encoder_embedding_mode(false);
   CHECK(model_ == nullptr) << "Model is already initialized.";
   model_ = create_decoder_model(context);
   CHECK(model_ != nullptr) << "Failed to create model.";
@@ -158,14 +172,51 @@ bool DecoderWorkerImpl::init_decoder(ModelContext& context) {
   return true;
 }
 
-std::optional<ForwardOutput> DecoderWorkerImpl::step(
-    const ForwardInput& input) {
+bool LLMWorkerImpl::virtual_memory_sleep(MasterStatus master_status) {
+  model_executor_->clear_multimodal_cache();
+  return WorkerImpl::virtual_memory_sleep(master_status);
+}
+
+std::unique_ptr<LLMWorkerImpl> LLMWorkerImpl::create_for_speculation(
+    const ParallelArgs& parallel_args,
+    const torch::Device& device,
+    const runtime::Options& options,
+    bool defer_input_release,
+    std::function<void(ForwardInput&)> prepare_input,
+    const ModelContext* target_context) {
+  return std::make_unique<SpeculativeModelWorkerImpl>(std::move(prepare_input),
+                                                      target_context,
+                                                      parallel_args,
+                                                      device,
+                                                      options,
+                                                      defer_input_release);
+}
+
+#if defined(USE_NPU)
+void LLMWorkerImpl::prepare_decode_graph_tasks(
+    const DecodeGraphTaskSignal& signal,
+    const Stream& signal_stream) {
+  if (model_executor_ != nullptr) {
+    model_executor_->prepare_decode_graph_tasks(signal, signal_stream);
+  }
+}
+#endif
+
+void LLMWorkerImpl::write_context_kv(const torch::Tensor& target_hidden,
+                                     const torch::Tensor& positions,
+                                     const torch::Tensor& slots,
+                                     const ModelParams& params) {
+  model_executor_->write_context_kv(
+      target_hidden, positions, slots, kv_caches_, params);
+}
+
+std::optional<ForwardOutput> LLMWorkerImpl::step(const ForwardInput& input) {
   std::unique_ptr<Stream> stream = device_.current_stream();
   wait_input_ready_events(input, *stream);
   return step_internal(input, std::nullopt, /*prepare_sampling=*/{});
 }
 
-std::optional<ForwardOutput> DecoderWorkerImpl::step_for_schedule_overlap(
+std::optional<ForwardOutput> LLMWorkerImpl::step_for_schedule_overlap(
     const ForwardInput& input,
     const std::function<void()>& prepare_sampling) {
   prepare_schedule_overlap(input);
@@ -175,7 +226,7 @@ std::optional<ForwardOutput> DecoderWorkerImpl::step_for_schedule_overlap(
                                    prepare_sampling);
 }
 
-std::optional<ForwardOutput> DecoderWorkerImpl::execute_no_sync_on_stream(
+std::optional<ForwardOutput> LLMWorkerImpl::execute_no_sync_on_stream(
     const ForwardInput& input,
     Stream& compute_stream,
     ForwardCompletion completion,
@@ -185,7 +236,7 @@ std::optional<ForwardOutput> DecoderWorkerImpl::execute_no_sync_on_stream(
   return step_internal(input, completion, prepare_sampling);
 }
 
-std::optional<ForwardOutput> DecoderWorkerImpl::step_internal(
+std::optional<ForwardOutput> LLMWorkerImpl::step_internal(
     const ForwardInput& input,
     std::optional<ForwardCompletion> completion,
     const std::function<void()>& prepare_sampling) {

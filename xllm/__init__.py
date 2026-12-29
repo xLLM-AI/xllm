@@ -143,11 +143,7 @@ def _load_public_api() -> None:
     from xllm.pybind.embedding import Embedding
     from xllm.pybind.llm import LLM
     from xllm.pybind.params import PoolingParams, SamplingParams
-
-    try:
-        from xllm.pybind.vlm import VLM
-    except Exception:
-        VLM = None
+    from xllm.pybind.vlm import VLM
 
     globals().update(
         {

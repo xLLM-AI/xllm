@@ -43,7 +43,7 @@ class ChatServiceImpl final {
                     GenerationMaster master,
                     std::string_view raw_body = {});
   void process_http(std::shared_ptr<MMChatCall> call,
-                    std::shared_ptr<VLMMaster> master);
+                    std::shared_ptr<LLMMaster> master);
   void process_async_rpc_impl(const proto::ChatRequest* request);
 
  private:

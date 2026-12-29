@@ -16,7 +16,7 @@ limitations under the License.
 // Hop 1 of the request path: api_service.
 //
 // Micro-benchmarks for the CPU work the API layer performs on every request
-// before it hands off to VLMMaster, and on every streamed token on the way
+// before it hands off to LLMMaster, and on every streamed token on the way
 // back out. None of this touches the model or a device.
 //
 //   Ingress (APIService::CompletionsHttp / ChatCompletionsHttp):

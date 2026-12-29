@@ -12,10 +12,10 @@ title: "代码架构与请求流程"
 | --- | --- | --- |
 | 1 | [`xllm/entrypoints/xllm.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm/entrypoints/xllm.cpp)：`main()`、`serve_language_model()` | 配置、master 和 HTTP 服务如何连接起来？ |
 | 2 | [`chat_service_impl.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm/api_service/chat_service_impl.cpp)：`ChatServiceImpl::process_async_impl()` | 聊天消息如何转换为内部请求，并绑定输出回调？ |
-| 3 | [`vlm_master.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/distributed_runtime/vlm_master.cpp)：`VLMMaster::handle_request()`、`run()` | 请求如何进入调度器？谁在驱动调度循环？ |
+| 3 | [`llm_master.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/distributed_runtime/llm_master.cpp)：`LLMMaster::handle_request()`、`run()` | 请求如何进入调度器？谁在驱动调度循环？ |
 | 4 | [`continuous_scheduler.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/scheduler/continuous_scheduler.cpp)：`ContinuousSchedulerBase::step()` | 一轮批次如何被调度、执行并处理结果？ |
-| 5 | [`vlm_engine.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/distributed_runtime/vlm_engine.cpp)：`VLMEngine::step()` | 批次如何发送到各个 worker，执行结果如何汇总？ |
-| 6 | [`decoder_worker_impl.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/runtime/decoder_worker_impl.cpp)：`DecoderWorkerImpl::step_internal()` | 模型执行、logits 计算和 token 采样发生在哪里？ |
+| 5 | [`llm_engine.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/distributed_runtime/llm_engine.cpp)：`LLMEngine::step()` | 批次如何发送到各个 worker，执行结果如何汇总？ |
+| 6 | [`llm_worker_impl.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/runtime/llm_worker_impl.cpp)：`LLMWorkerImpl::step_internal()` | 模型执行、logits 计算和 token 采样发生在哪里？ |
 
 第一遍先沿着未启用投机解码、PD 分离和调度重叠的路径阅读。这些功能是在基本流程
 上增加分支，理解主流程后再展开会更容易。
@@ -320,7 +320,7 @@ wheel 将这个入口安装为 `xllm.launch_server`。两类服务共用参数�
 聊天模型由 [`xllm/entrypoints/launch_server.py`](https://github.com/xLLM-AI/xllm/blob/main/xllm/entrypoints/launch_server.py)
 启动原生 `xllm` 程序。`server_main()` 初始化通用配置，`serve_language_model()`
 通过 [`create_master()`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/distributed_runtime/master_factory.cpp)
-创建 master。`llm` 与 `vlm` 共用 `VLMMaster`，由它建立 engine、scheduler、tokenizer
+创建 master。`llm` 与 `vlm` 共用 `LLMMaster`，由它建立 engine、scheduler、tokenizer
 和 request factory。`master->run()` 启动循环，提供服务的 rank 通过
 [`server/xllm_server_api.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm/server/xllm_server_api.cpp)
 启动 `APIService`。
@@ -333,13 +333,13 @@ wheel 将这个入口安装为 `xllm.launch_server`。两类服务共用参数�
 ```text
 POST /v1/chat/completions
   -> HTTP route / APIService / ChatServiceImpl
-  -> VLMMaster / VLMRequestFactory
+  -> LLMMaster / LLMRequestFactory
        messages -> chat template -> prompt -> token IDs -> Request
   -> ContinuousSchedulerBase / SchedulerPolicy
        choose sequences and token budgets -> BatchGroup
-  -> VLMEngine
+  -> LLMEngine
        build inputs -> dispatch to worker ranks
-  -> VLMWorkerImpl / DecoderWorkerImpl / Executor
+  -> LLMWorkerImpl / Executor
        model forward -> logits -> sampling -> token results
   -> update sequences / RequestOutputDispatcher
        token IDs -> text -> RequestOutput
@@ -353,8 +353,8 @@ POST /v1/chat/completions
    处理 HTTP 请求体、规范化、参数校验及内部协议转换。`ChatServiceImpl` 选择模型
    master，准备聊天消息、生成参数和输出回调。
 
-2. **构造推理请求。** `VLMMaster::handle_request()` 把工作交给请求线程池。
-   [`VLMRequestFactory`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/framework/request/vlm_request_factory.cpp)
+2. **构造推理请求。** `LLMMaster::handle_request()` 把工作交给请求线程池。
+   [`LLMRequestFactory`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/framework/request/llm_request_factory.cpp)
    应用聊天模板，对提示词分词并校验，创建请求和序列状态。随后 master 调用
    `scheduler_->add_request()` 将请求加入调度器。
 
@@ -364,13 +364,13 @@ POST /v1/chat/completions
    考虑 token/序列预算与缓存容量。想了解哪些请求会一起执行，应继续阅读策略文件；
    策略选择与调度循环本身是分开的。
 
-4. **构造输入并派发。** `VLMEngine::step()` 为各 DP batch 准备输入，通过
+4. **构造输入并派发。** `LLMEngine::step()` 为各 DP batch 准备输入，通过
    [`WorkerClient`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/runtime/worker_client.h)
    派发给 worker。定位 token 位置、序列长度和缓存映射等问题时，先阅读
    [`batch/`](https://github.com/xLLM-AI/xllm/tree/main/xllm/core/framework/batch)，
    尤其是 `ForwardInputBuilder`，再进入模型层。
 
-5. **执行模型并采样。** `DecoderWorkerImpl::step_internal()` 调用
+5. **执行模型并采样。** `LLMWorkerImpl::step_internal()` 调用
    [`Executor`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/runtime/executor.cpp)，
    获取模型输出和 logits，并通过
    [`sampling/`](https://github.com/xLLM-AI/xllm/tree/main/xllm/core/framework/sampling)

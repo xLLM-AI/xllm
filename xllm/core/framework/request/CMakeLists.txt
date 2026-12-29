@@ -9,7 +9,7 @@ cc_library(
     incremental_decoder.h
     request_base.h
     request.h
-    vlm_request_factory.h
+    llm_request_factory.h
     request_output.h
     usage.h
     request_params.h
@@ -26,7 +26,7 @@ cc_library(
     incremental_decoder.cpp
     request.cpp
     request_base.cpp
-    vlm_request_factory.cpp
+    llm_request_factory.cpp
     request_output.cpp
     request_params.cpp
     sample_slot.cpp
@@ -79,7 +79,7 @@ target_link_options(request_state_benchmark
                     PRIVATE
                     $<$<BOOL:${USE_MLU}>:-Wl,--no-as-needed>)
 
-# Request-path hop 2: VLMMaster thread-pool hand-off + VLMRequestFactory.
+# Request-path hop 2: LLMMaster thread-pool hand-off + LLMRequestFactory.
 cc_binary(
   NAME
     text_request_factory_benchmark

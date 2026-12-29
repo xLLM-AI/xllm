@@ -205,7 +205,7 @@ DraftModelSpecWorkerImpl::DraftModelSpecWorkerImpl(
                                 !draft_impl_->options().enable_graph());
 #endif
         };
-        return DecoderWorkerImpl::create_for_speculation(
+        return LLMWorkerImpl::create_for_speculation(
             draft_parallel_args,
             device,
             draft_opts,

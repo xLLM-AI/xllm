@@ -34,8 +34,7 @@ cc_library(
     distributed_runtime
   HDRS
     engine.h
-    decoder_engine.h
-    vlm_engine.h
+    llm_engine.h
     speculative_engine.h
     distributed_worker_manager.h
     remote_worker.h
@@ -50,8 +49,7 @@ cc_library(
     kv_capacity_planner.h
     worker_step_dispatch.h
   SRCS
-    decoder_engine.cpp
-    vlm_engine.cpp
+    llm_engine.cpp
     speculative_engine.cpp
     distributed_worker_manager.cpp
     kv_transfer_coordinator.cpp
@@ -133,12 +131,12 @@ cc_library(
     master.h
     master_manager.h
     master_factory.h
-    vlm_master.h
+    llm_master.h
   SRCS
     master.cpp
     master_manager.cpp
     master_factory.cpp
-    vlm_master.cpp
+    llm_master.cpp
   DEPS
     :runtime_options_creator
     :api_response

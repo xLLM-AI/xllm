@@ -1,4 +1,5 @@
-/* Copyright 2026 The xLLM Authors.
+/* Copyright 2025-2026 The xLLM Authors.
+Copyright 2024 The ScaleLLM Authors. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -18,6 +19,7 @@ limitations under the License.
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <vector>
 
 #include "core/distributed_runtime/distributed_worker_manager.h"
@@ -36,10 +38,12 @@ class KVCapacityPlanner;
 
 // A target owns the workers and the scheduler's cache manager. An external
 // draft shares those workers and contributes its own cache requirements.
-class DecoderEngine : public Engine {
+class LLMEngine final : public Engine {
  public:
   using ModelInitCallback = std::function<
       bool(const ModelLoader&, int64_t, int32_t, int32_t, MasterStatus)>;
+
+  explicit LLMEngine(const runtime::Options& options);
 
   const runtime::Options& options() const { return options_; }
   std::shared_ptr<DistributedWorkerManager> get_distributed_worker_manager()
@@ -53,12 +57,24 @@ class DecoderEngine : public Engine {
             std::shared_ptr<KVTransferCoordinatorBase> transfer_coordinator =
                 nullptr);
 
-  virtual ForwardOutput step(BatchGroup& batch) = 0;
-  virtual std::vector<RawForwardOutput> collect_step_outputs(
-      const BatchGroup& batch) = 0;
+  ForwardOutput step(BatchGroup& batch);
+  std::vector<RawForwardOutput> collect_step_outputs(const BatchGroup& batch);
+  bool start_profile() override;
+  bool stop_profile() override;
 
- protected:
-  DecoderEngine(const runtime::Options& options, bool use_vlm_transport);
+ private:
+  friend class SpeculativeEngine;
+
+  bool init_model(MasterStatus master_status,
+                  const ModelInitCallback& prepare_model);
+  void initialize_eplb();
+  KVCachePlan plan_kv_cache(const KVCapacityPlanner* draft_planner = nullptr);
+  bool allocate_kv_cache(
+      const KVCachePlan& plan,
+      std::shared_ptr<KVTransferCoordinatorBase> transfer_coordinator);
+  void attach_embedding_output_metadata(const std::vector<Sequence*>& sequences,
+                                        RawForwardOutput& output) const;
+  bool profile_workers(bool is_start);
 
   runtime::Options options_;
   torch::ScalarType dtype_;
@@ -71,16 +87,7 @@ class DecoderEngine : public Engine {
   uint32_t dp_local_tp_size_;
   std::unique_ptr<EplbController> eplb_controller_;
   std::unique_ptr<ForwardInputFactory> forward_input_factory_;
-
- private:
-  friend class SpeculativeEngine;
-  virtual bool init_model(MasterStatus master_status,
-                          const ModelInitCallback& prepare_model) = 0;
-  void initialize_eplb();
-  KVCachePlan plan_kv_cache(const KVCapacityPlanner* draft_planner = nullptr);
-  virtual bool allocate_kv_cache(
-      const KVCachePlan& plan,
-      std::shared_ptr<KVTransferCoordinatorBase> transfer_coordinator) = 0;
+  std::mutex profile_mutex_;
 };
 
 }  // namespace xllm

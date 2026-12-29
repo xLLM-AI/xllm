@@ -18,7 +18,7 @@ limitations under the License.
 #include <memory>
 #include <vector>
 
-#include "core/distributed_runtime/decoder_engine.h"
+#include "core/distributed_runtime/llm_engine.h"
 
 namespace xllm {
 
@@ -26,13 +26,13 @@ class KVCacheCapacity;
 
 class SpeculativeEngine final : public Engine {
  public:
-  explicit SpeculativeEngine(std::unique_ptr<DecoderEngine> target);
+  explicit SpeculativeEngine(std::unique_ptr<LLMEngine> target);
 
   bool init(MasterStatus master_status) override;
 
   bool init(MasterStatus master_status,
-            const DecoderEngine::ModelInitCallback& prepare_target,
-            const DecoderEngine::ModelInitCallback& prepare_draft,
+            const LLMEngine::ModelInitCallback& prepare_target,
+            const LLMEngine::ModelInitCallback& prepare_draft,
             std::shared_ptr<KVTransferCoordinatorBase> transfer_coordinator =
                 nullptr);
 
@@ -75,7 +75,7 @@ class SpeculativeEngine final : public Engine {
   int64_t calculate_kv_cache(const KVCacheCapacity& target_kv_cache_cap,
                              const KVCacheCapacity& draft_kv_cache_cap) const;
 
-  std::unique_ptr<DecoderEngine> engine_;
+  std::unique_ptr<LLMEngine> engine_;
   ModelArgs model_args_;
 };
 

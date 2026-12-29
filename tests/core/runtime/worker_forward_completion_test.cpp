@@ -46,8 +46,8 @@ limitations under the License.
 #include "core/platform/device.h"
 #include "core/platform/npu/npu_layer_synchronizer.h"
 #include "core/runtime/dflash_worker_impl.h"
+#include "core/runtime/llm_worker_impl.h"
 #include "core/runtime/speculative_worker_impl.h"
-#include "core/runtime/vlm_worker_impl.h"
 #include "models/model_registry.h"
 
 namespace xllm {
@@ -222,9 +222,9 @@ class DeferredPushTransfer final : public KVTransfer {
   std::shared_ptr<KVPushSynchronizerImpl> synchronizer_;
 };
 
-class PushTestWorker final : public VLMWorkerImpl {
+class PushTestWorker final : public LLMWorkerImpl {
  public:
-  using VLMWorkerImpl::VLMWorkerImpl;
+  using LLMWorkerImpl::LLMWorkerImpl;
 
   bool allocate_registered_cache(const KVCacheShape& shape,
                                  std::shared_ptr<KVTransfer> transfer) {
@@ -422,7 +422,7 @@ TEST(SpeculativeInputTest, IdleMtpPrefillProvidesPagedMlaTable) {
       .model_impl("python")
       .speculative_algorithm("MTP")
       .num_speculative_tokens(3);
-  VLMWorkerImpl target(parallel_args, device, options);
+  LLMWorkerImpl target(parallel_args, device, options);
   target.context_ = ModelContext(parallel_args,
                                  ModelArgs{},
                                  QuantArgs{},
@@ -462,7 +462,7 @@ class WorkerForwardCompletionTest
     options.backend(backend);
     options.enable_schedule_overlap(overlap_enabled);
     options.enable_graph(false);
-    VLMWorkerImpl worker(parallel_args, device, options);
+    LLMWorkerImpl worker(parallel_args, device, options);
     Device execution_device(device);
     std::unique_ptr<Stream> stream = execution_device.get_stream_from_pool();
 
@@ -538,7 +538,7 @@ class WorkerForwardCompletionTest
     options.backend(backend);
     options.enable_schedule_overlap(std::get<2>(GetParam()));
     options.enable_graph(false);
-    VLMWorkerImpl worker(parallel_args, device, options);
+    LLMWorkerImpl worker(parallel_args, device, options);
     Device execution_device(device);
     std::unique_ptr<Stream> stream = execution_device.get_stream_from_pool();
     auto observation = std::make_shared<ForwardObservation>();
@@ -620,7 +620,7 @@ class WorkerForwardCompletionTest
     runtime::Options options;
     options.backend(backend).enable_schedule_overlap(overlap).enable_graph(
         false);
-    VLMWorkerImpl worker(parallel_args, device, options);
+    LLMWorkerImpl worker(parallel_args, device, options);
     auto observation = std::make_shared<ForwardObservation>();
     ASSERT_TRUE(
         initialize_model(worker, parallel_args, device, backend, observation));
@@ -738,7 +738,7 @@ class WorkerForwardCompletionTest
         .enable_graph(/*value=*/false)
         .enable_schedule_overlap(std::get<2>(GetParam()))
         .num_speculative_tokens(/*value=*/1);
-    VLMWorkerImpl worker(parallel_args, device, options);
+    LLMWorkerImpl worker(parallel_args, device, options);
     Device execution_device(device);
     auto stream = execution_device.get_stream_from_pool();
     auto observation = std::make_shared<ForwardObservation>();

@@ -1,4 +1,4 @@
-/* Copyright 2026 The xLLM Authors.
+/* Copyright 2025-2026 The xLLM Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -23,11 +23,17 @@ limitations under the License.
 
 namespace xllm {
 
-class DecoderWorkerImpl : public WorkerImpl {
+class LLMWorkerImpl : public WorkerImpl {
  public:
-  using WorkerImpl::WorkerImpl;
+  LLMWorkerImpl(const ParallelArgs& parallel_args,
+                const torch::Device& device,
+                const runtime::Options& options,
+                bool is_input_release_deferred = false);
 
-  static std::unique_ptr<DecoderWorkerImpl> create_for_speculation(
+  using WorkerImpl::init_model;
+  bool init_model(ModelContext& context) override;
+
+  static std::unique_ptr<LLMWorkerImpl> create_for_speculation(
       const ParallelArgs& parallel_args,
       const torch::Device& device,
       const runtime::Options& options,
@@ -54,7 +60,7 @@ class DecoderWorkerImpl : public WorkerImpl {
       const std::function<void()>& prepare_sampling = {}) override;
 
  protected:
-  bool init_decoder(ModelContext& context);
+  bool virtual_memory_sleep(MasterStatus master_status) override;
 
   std::optional<ForwardOutput> step_for_schedule_overlap(
       const ForwardInput& input,

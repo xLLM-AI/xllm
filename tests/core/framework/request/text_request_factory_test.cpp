@@ -39,9 +39,9 @@ limitations under the License.
 #include "framework/chat_template/chat_template.h"
 #include "framework/config/service_config.h"
 #include "framework/model/model_args.h"
+#include "framework/request/llm_request_factory.h"
 #include "framework/request/request_output.h"
 #include "framework/request/request_params.h"
-#include "framework/request/vlm_request_factory.h"
 #include "processors/multimodal_processor_pipeline.h"
 #include "processors/text_prompt_processor.h"
 #include "tests/core/framework/request/request_factory_test_utils.h"
@@ -264,7 +264,7 @@ class TextRequestFactoryTest : public ::testing::Test {
         previous_json_object_output_);
   }
 
-  std::unique_ptr<VLMRequestFactory> make_factory(
+  std::unique_ptr<LLMRequestFactory> make_factory(
       int32_t vocab_size = 1000,
       int32_t max_position = 2048,
       std::string task = "generate") {
@@ -280,7 +280,7 @@ class TextRequestFactoryTest : public ::testing::Test {
         .enable_service_routing(false);
     processor_ = std::make_unique<MultimodalProcessor<TextPromptProcessor>>(
         model_args_, tokenizer_, TokenizerArgs{});
-    return std::make_unique<VLMRequestFactory>(
+    return std::make_unique<LLMRequestFactory>(
         processor_.get(),
         chat_template_.get(),
         tokenizer_.get(),

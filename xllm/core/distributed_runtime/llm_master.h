@@ -28,15 +28,15 @@ limitations under the License.
 
 #include "common/options.h"
 #include "common/types.h"
+#include "core/distributed_runtime/llm_engine.h"
+#include "core/distributed_runtime/master.h"
 #include "core/distributed_runtime/speculative_engine.h"
-#include "core/distributed_runtime/vlm_engine.h"
 #include "core/framework/multimodal/mm_input.h"
 #include "framework/chat_template/chat_template.h"
+#include "framework/request/llm_request_factory.h"
 #include "framework/request/request_output.h"
 #include "framework/request/request_params.h"
-#include "framework/request/vlm_request_factory.h"
 #include "framework/tokenizer/tokenizer.h"
-#include "master.h"
 #include "scheduler/continuous_scheduler.h"
 #include "xllm/processors/multimodal_processor.h"
 
@@ -47,10 +47,10 @@ class KVTransferCoordinator;
 class Call;
 class XServiceClient;
 
-class VLMMaster : public Master {
+class LLMMaster final : public Master {
  public:
-  explicit VLMMaster(const Options& options);
-  ~VLMMaster() override;
+  explicit LLMMaster(const Options& options);
+  ~LLMMaster() override;
 
   const ModelArgs* model_args() const override { return &model_args_; }
 
@@ -148,7 +148,7 @@ class VLMMaster : public Master {
 
   bool supports_multimodal() const { return processor_->supports_multimodal(); }
 
-  int get_image_limit() { return options_.limit_image_per_prompt(); }
+  int32_t get_image_limit() const { return options_.limit_image_per_prompt(); }
 
   const std::string& model_type() const { return model_args_.model_type(); }
 
@@ -178,9 +178,8 @@ class VLMMaster : public Master {
   std::shared_ptr<KVTransferCoordinator> kv_transfer_coordinator_;
   XServiceClient* xservice_client_ = nullptr;
 
-  // Exactly one of these owners is populated for VLM and VLM speculative
-  // execution respectively.
-  std::unique_ptr<VLMEngine> vlm_engine_;
+  // Only an external draft needs a SpeculativeEngine to own the target.
+  std::unique_ptr<LLMEngine> llm_engine_;
   std::unique_ptr<SpeculativeEngine> speculative_engine_;
 
   // Scheduler must be destroyed before the engine it references.
@@ -191,7 +190,7 @@ class VLMMaster : public Master {
 
   // thread pool for handling requests. Its worker lambdas dereference
   // request_factory_ and scheduler_, so the pool is explicitly reset
-  // (drained/joined) in ~VLMMaster before those members are destroyed.
+  // (drained/joined) in ~LLMMaster before those members are destroyed.
   std::unique_ptr<ThreadPool> threadpool_;
 
   std::unique_ptr<ChatTemplate> chat_template_;
@@ -199,7 +198,7 @@ class VLMMaster : public Master {
   std::shared_ptr<Tokenizer> tokenizer_;
 
   // builds Request aggregates from prompts/messages + multimodal data
-  std::unique_ptr<VLMRequestFactory> request_factory_;
+  std::unique_ptr<LLMRequestFactory> request_factory_;
 
   // thread for moving forward the scheduler
   std::thread loop_thread_;

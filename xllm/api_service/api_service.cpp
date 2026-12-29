@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "api_service.h"
+#include "api_service/api_service.h"
 
 #include <brpc/callback.h>
 #include <brpc/closure_guard.h>
@@ -30,6 +30,7 @@ limitations under the License.
 
 #include "api_service/anthropic_request_utils.h"
 #include "api_service/anthropic_service_impl.h"
+#include "api_service/call.h"
 #include "api_service/chat_json_parser.h"
 #include "api_service/chat_request_decoder.h"
 #include "api_service/chat_service_impl.h"
@@ -47,7 +48,6 @@ limitations under the License.
 #include "api_service/service_impl_factory.h"
 #include "api_service/serving_mode.h"
 #include "api_service/speech_to_text_service_impl.h"
-#include "call.h"
 #include "chat.pb.h"
 #include "common.pb.h"
 #include "completion.pb.h"
@@ -467,12 +467,12 @@ void APIService::ChatCompletionsHttp(
                                     "model");
     return;
   }
-  if (auto vlm = master->multimodal_chat_master()) {
+  if (auto multimodal_master = master->multimodal_chat_master()) {
     chat_completions_http_impl<MMChatCall>(*chat_service_impl_,
                                            done_guard,
                                            ctrl,
                                            std::move(normalized),
-                                           std::move(vlm),
+                                           std::move(multimodal_master),
                                            system_fingerprint_);
     return;
   }

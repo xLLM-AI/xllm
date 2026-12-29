@@ -65,7 +65,7 @@ class Options {
   PROPERTY(int32_t, random_seed) = -1;
 
   // Master captures the startup model implementation for validation and
-  // runtime. The offline VLM binding uses this field to select the startup
+  // runtime. The offline LLM binding uses this field to select the startup
   // implementation.
   PROPERTY(std::string, model_impl);
 

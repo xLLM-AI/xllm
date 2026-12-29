@@ -1,13 +1,10 @@
 # ASCEND_RT_VISIBLE_DEVICES=0 python generate_vlm.py --model /path/to/Qwen2.5-VL-7B-Instruct/ --max_seqs_per_batch 4 --enable_shm
 
-# from xllm import VLM
-
 from xllm import LLM, ArgumentParser, SamplingParams
 
 parser = ArgumentParser()
 args = parser.parse_args()
-# vlm = VLM(**vars(args))
-vlm = LLM(**vars(args))
+llm = LLM(**vars(args))
 
 
 image_1 = "./images/3.jpg"
@@ -47,11 +44,11 @@ sampling_params = SamplingParams(
     max_tokens=50,
 )
 
-outputs = vlm.generate(requests, sampling_params=sampling_params)
+outputs = llm.generate(requests, sampling_params=sampling_params)
 
 for output in outputs:
     prompt = output.prompt
     generated_text = output.outputs[0].text
     print(f"Prompt: {prompt!r}, Generated text: {generated_text!r}")
 
-vlm.finish()
+llm.finish()

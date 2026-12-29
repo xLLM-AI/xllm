@@ -31,7 +31,7 @@ limitations under the License.
 
 namespace xllm {
 
-SpeculativeEngine::SpeculativeEngine(std::unique_ptr<DecoderEngine> target)
+SpeculativeEngine::SpeculativeEngine(std::unique_ptr<LLMEngine> target)
     : engine_(std::move(target)) {}
 
 bool SpeculativeEngine::init(MasterStatus master_status) {
@@ -40,8 +40,8 @@ bool SpeculativeEngine::init(MasterStatus master_status) {
 
 bool SpeculativeEngine::init(
     MasterStatus master_status,
-    const DecoderEngine::ModelInitCallback& prepare_target,
-    const DecoderEngine::ModelInitCallback& prepare_draft,
+    const LLMEngine::ModelInitCallback& prepare_target,
+    const LLMEngine::ModelInitCallback& prepare_draft,
     std::shared_ptr<KVTransferCoordinatorBase> transfer_coordinator) {
   if (!engine_->init_model(master_status, prepare_target)) {
     return false;

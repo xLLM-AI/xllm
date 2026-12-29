@@ -15,7 +15,7 @@ limitations under the License.
 
 // Hop 4 of the request path: Batch -> ForwardInput -> worker -> output.
 //
-// Once the scheduler has built a Batch, VLMEngine::step turns it into a
+// Once the scheduler has built a Batch, LLMEngine::step turns it into a
 // ForwardInput (ForwardInputBuilder), serialises that for the remote worker
 // (packed proto), the worker unpacks it before the H2D copy, and after the
 // model + sampler have run the worker serialises the sampled tokens back

@@ -355,7 +355,7 @@ void DisaggPDConnector::release_remote(Request& request) {
     return;
   }
 
-  // This request has been removed from the scheduling queue. VLMEngine::step
+  // This request has been removed from the scheduling queue. LLMEngine::step
   // waits for every worker, whose step_internal waits for all PUSH futures
   // (also in overlap mode). Thus prior chunks cannot still write remote KV,
   // and this failed request cannot enter a later batch or FirstGeneration.

@@ -20,7 +20,7 @@ limitations under the License.
 //
 // glm5_next has no C++ VLM model object (the language model and the GlmOcr
 // vision tower both live in Python). The framework still requires a
-// multimodal processor to satisfy VLMMaster's create_multimodal_processor
+// multimodal processor to satisfy LLMMaster's create_multimodal_processor
 // CHECK, so this header registers one that:
 //   1. Expands the text prompt with GLM-family image placeholders via
 //      GLM4VPromptProcessor (token conventions: image_start_token_id /

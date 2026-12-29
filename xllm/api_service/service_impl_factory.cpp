@@ -17,8 +17,8 @@ limitations under the License.
 
 #include <glog/logging.h>
 
-#include "api_service.h"
 #include "api_service/anthropic_service_impl.h"
+#include "api_service/api_service.h"
 #include "api_service/chat_service_impl.h"
 #include "api_service/completion_service_impl.h"
 #include "api_service/embedding_service_impl.h"
@@ -28,7 +28,7 @@ limitations under the License.
 #include "api_service/sample_service_impl.h"
 #include "api_service/serving_mode.h"
 #include "api_service/speech_to_text_service_impl.h"
-#include "core/distributed_runtime/vlm_master.h"
+#include "core/distributed_runtime/llm_master.h"
 #include "core/framework/config/model_config.h"
 
 namespace xllm {
@@ -41,7 +41,7 @@ void ServiceImplFactory::create(
     const std::vector<std::string>& model_versions) {
   const ServingMode mode = to_serving_mode(master->engine_type());
   if (mode != ServingMode::DIT) {
-    auto* decoder = dynamic_cast<VLMMaster*>(master);
+    auto* decoder = dynamic_cast<LLMMaster*>(master);
     CHECK(decoder != nullptr);
     service->anthropic_service_impl_ = std::make_unique<AnthropicServiceImpl>(
         decoder, model_names, service->master_manager_);
