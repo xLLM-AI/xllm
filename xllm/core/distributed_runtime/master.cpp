@@ -120,6 +120,14 @@ Master::Master(const Options& options, EngineType engine_type)
   options_.model_impl(ModelConfig::get_instance().model_impl());
   options_.validate();
   options_.resolve_prefill_options();
+  // Embedding tasks can disable Suffix even when the launch flags request it.
+  if (options_.num_speculative_tokens() > 0) {
+    if (engine_type == EngineType::LLM) {
+      engine_type_ = EngineType::SSM;
+    } else if (engine_type == EngineType::VLM) {
+      engine_type_ = EngineType::VLMSSM;
+    }
+  }
   options_.initialize_eplb_options(EPLBConfig::get_instance());
   // Multi-process serving runs one worker per process. Select one runtime
   // logical device from the process-visible devices while keeping node_rank as

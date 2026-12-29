@@ -32,6 +32,15 @@ limitations under the License.
 
 namespace xllm::runtime {
 
+Options Options::for_draft() const {
+  Options draft = *this;
+  draft.model_path(draft_model_path().value())
+      .backend(/*value=*/"llm")
+      .enable_schedule_overlap(/*value=*/false)
+      .cache_namespace(CacheNamespace::SPEC_DRAFT);
+  return draft;
+}
+
 CacheNamespace Options::cache_namespace() const {
   return is_draft_engine() ? CacheNamespace::SPEC_DRAFT : CacheNamespace::MAIN;
 }

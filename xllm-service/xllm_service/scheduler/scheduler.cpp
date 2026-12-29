@@ -163,8 +163,9 @@ void Scheduler::start_kv_event_discovery() {
 
 bool Scheduler::schedule(std::shared_ptr<Request> request,
                          bool prefill_tokenizes) {
-  // apply chat template
-  if (!request->messages.empty()) {
+  // Supplied IDs are the final prompt for routing, accounting and inference.
+  const bool needs_tokenization = request->token_ids.empty();
+  if (needs_tokenization && !request->messages.empty()) {
     if (chat_template_ == nullptr) {
       LOG(ERROR) << "Chat template has not configured.";
       return false;
@@ -182,8 +183,7 @@ bool Scheduler::schedule(std::shared_ptr<Request> request,
     request->prompt = prompt.value();
   }
 
-  // encode prompt
-  if (!request->prompt.empty()) {
+  if (needs_tokenization && !request->prompt.empty()) {
     if (chat_template_ == nullptr) {
       LOG(ERROR) << "Chat template has not configured.";
       return false;
@@ -209,7 +209,7 @@ bool Scheduler::schedule(std::shared_ptr<Request> request,
   DLOG(INFO) << request->routing.debug_string();
 
   // Account for P/D requests even when Prefill determines the token count.
-  if (!request->prompt.empty() ||
+  if (!request->token_ids.empty() ||
       (prefill_tokenizes && !request->routing.decode_name.empty())) {
     instance_mgr_->update_request_metrics(request, RequestAction::SCHEDULE);
   }

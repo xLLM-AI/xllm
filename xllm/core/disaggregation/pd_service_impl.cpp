@@ -296,20 +296,13 @@ void PDServiceImpl::decode_recv_first_generation(
     }
     std::optional<PDPullSource> pull_source;
     if (gen.kv_cache_transfer_mode() == "PULL") {
-      auto& source = pull_source.emplace(PDPullSource{
+      pull_source.emplace(PDPullSource{
           .dp_size_ = gen.dp_size(),
           .dp_rank_ = gen.dp_rank(),
           .cluster_ids_ = {gen.cluster_ids().begin(), gen.cluster_ids().end()},
           .addrs_ = {gen.addrs().begin(), gen.addrs().end()},
-          .mappings_ = {},
+          .mappings_ = decode_pd_pull_source(gen),
       });
-      source.mappings_.reserve(gen.source_groups_size());
-      for (const auto& group : gen.source_groups()) {
-        KVTransferMapping mapping;
-        mapping.group_id = group.group_id();
-        mapping.remote_ids.assign(group.ids().begin(), group.ids().end());
-        source.mappings_.emplace_back(std::move(mapping));
-      }
     }
 
     if (!scheduler_.decode_recv_first_generation(

@@ -19,9 +19,19 @@ limitations under the License.
 #include <pybind11/stl_bind.h>
 #include <torch/python.h>
 
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
 #include "api_service/call.h"
+#include "core/common/message.h"
 #include "core/common/native_library.h"
 #include "core/common/options.h"
+#include "core/common/rate_limiter.h"
 #include "core/common/types.h"
 #include "core/distributed_runtime/llm_master.h"
 #include "core/distributed_runtime/vlm_master.h"
@@ -36,6 +46,113 @@ limitations under the License.
 namespace xllm {
 namespace py = pybind11;
 using namespace pybind11::literals;
+
+namespace {
+
+// Request handlers and output callbacks acquire the GIL. Joining those
+// threads while Python holds the GIL in tp_dealloc would deadlock.
+struct OfflineMasterDeleter {
+  void operator()(Master* master) const {
+    py::gil_scoped_release release;
+    delete master;
+  }
+};
+
+template <typename MasterType>
+using OfflineMaster = std::unique_ptr<MasterType, OfflineMasterDeleter>;
+
+// Like the HTTP entry point, each offline submission transfers one slot
+// per input to the request factory, including its error paths.
+void admit_requests(Master& master,
+                    size_t count,
+                    size_t param_count,
+                    std::optional<size_t> media_count = std::nullopt) {
+  if (param_count != 1 && param_count != count) {
+    throw std::invalid_argument(
+        "Expected one set of parameters or one per input.");
+  }
+  if (media_count && *media_count != count) {
+    throw std::invalid_argument("Expected one media payload per input.");
+  }
+  if (count == 0) {
+    return;
+  }
+  const Status status = master.get_rate_limiter()->acquire(count);
+  if (!status.ok()) {
+    throw std::runtime_error(status.message());
+  }
+}
+
+template <typename MasterType, typename Input>
+void submit_request(MasterType& master,
+                    Input input,
+                    std::optional<std::vector<int32_t>> tokens,
+                    RequestParams params,
+                    std::optional<Call*> call,
+                    OutputCallback callback) {
+  admit_requests(master, 1, 1);
+  master.handle_request(std::move(input),
+                        std::move(tokens),
+                        std::move(params),
+                        call,
+                        std::move(callback));
+}
+
+template <typename MasterType, typename Input>
+void submit_batch(MasterType& master,
+                  std::vector<Input> inputs,
+                  std::vector<RequestParams> params,
+                  BatchOutputCallback callback) {
+  admit_requests(master, inputs.size(), params.size());
+  master.handle_batch_request(
+      std::move(inputs), std::move(params), std::move(callback));
+}
+
+template <typename MasterType>
+void bind_generation_methods(
+    py::class_<MasterType, OfflineMaster<MasterType>>& master) {
+  master
+      .def("handle_request",
+           &submit_request<MasterType, std::string>,
+           py::call_guard<py::gil_scoped_release>())
+      .def("handle_request",
+           &submit_request<MasterType, ChatMessages>,
+           py::call_guard<py::gil_scoped_release>())
+      .def("handle_batch_request",
+           &submit_batch<MasterType, std::string>,
+           py::call_guard<py::gil_scoped_release>())
+      .def("handle_batch_request",
+           &submit_batch<MasterType, ChatMessages>,
+           py::call_guard<py::gil_scoped_release>())
+      .def("run", &MasterType::run, py::call_guard<py::gil_scoped_release>())
+      .def("generate",
+           &MasterType::generate,
+           py::call_guard<py::gil_scoped_release>())
+      .def("options",
+           &MasterType::options,
+           py::call_guard<py::gil_scoped_release>())
+      .def(
+          "build_sample_slots",
+          [](const MasterType& self,
+             const std::string& request_id,
+             const std::string& prompt,
+             const std::string& literal) {
+            std::vector<SampleSlot> sample_slots;
+            const bool ok = xllm::build_sample_slots(
+                request_id, prompt, literal, self.tokenizer(), &sample_slots);
+            return std::make_pair(ok, sample_slots);
+          },
+          py::arg("request_id"),
+          py::arg("prompt"),
+          py::arg("literal"),
+          py::call_guard<py::gil_scoped_release>())
+      .def("get_rate_limiter",
+           &MasterType::get_rate_limiter,
+           py::return_value_policy::reference_internal,
+           py::call_guard<py::gil_scoped_release>());
+}
+
+}  // namespace
 
 PYBIND11_MODULE(xllm_export, m) {
   load_native_libraries();
@@ -166,62 +283,23 @@ PYBIND11_MODULE(xllm_export, m) {
       .def_readwrite("kv_cache_dtype", &Options::kv_cache_dtype_)
       .def_readwrite("indexer_cache_dtype", &Options::indexer_cache_dtype_);
 
-  // 2. export LLMMaster
-  py::class_<LLMMaster>(m, "LLMMaster")
-      .def(py::init<const Options&>(),
-           py::arg("options"),
-           py::call_guard<py::gil_scoped_release>())
-      .def("handle_request",
-           py::overload_cast<std::string,
-                             std::optional<std::vector<int>>,
-                             RequestParams,
-                             std::optional<Call*>,
-                             OutputCallback>(&LLMMaster::handle_request),
-           py::call_guard<py::gil_scoped_release>())
-      .def("handle_request",
-           py::overload_cast<std::vector<Message>,
-                             std::optional<std::vector<int>>,
-                             RequestParams,
-                             std::optional<Call*>,
-                             OutputCallback>(&LLMMaster::handle_request),
-           py::call_guard<py::gil_scoped_release>())
-      .def("handle_batch_request",
-           py::overload_cast<std::vector<std::string>,
-                             std::vector<RequestParams>,
-                             BatchOutputCallback>(
-               &LLMMaster::handle_batch_request),
-           py::call_guard<py::gil_scoped_release>())
-      .def("handle_batch_request",
-           py::overload_cast<std::vector<std::vector<Message>>,
-                             std::vector<RequestParams>,
-                             BatchOutputCallback>(
-               &LLMMaster::handle_batch_request),
-           py::call_guard<py::gil_scoped_release>())
-      .def("run", &LLMMaster::run, py::call_guard<py::gil_scoped_release>())
-      .def("generate",
-           &LLMMaster::generate,
-           py::call_guard<py::gil_scoped_release>())
-      .def("options",
-           &LLMMaster::options,
-           py::call_guard<py::gil_scoped_release>())
-      .def(
-          "build_sample_slots",
-          [](const LLMMaster& self,
-             const std::string& request_id,
-             const std::string& prompt,
-             const std::string& literal) {
-            std::vector<SampleSlot> sample_slots;
-            const bool ok = xllm::build_sample_slots(
-                request_id, prompt, literal, self.tokenizer(), &sample_slots);
-            return std::make_pair(ok, sample_slots);
-          },
-          py::arg("request_id"),
-          py::arg("prompt"),
-          py::arg("literal"),
+  // Offline generation inputs and admission
+  py::class_<Message>(m, "Message")
+      .def(py::init<std::string, std::string>(),
+           py::arg("role"),
+           py::arg("content"))
+      .def_readwrite("role", &Message::role)
+      .def_readwrite("content", &Message::content)
+      .def_readwrite("reasoning_content", &Message::reasoning_content);
+  py::class_<RateLimiter>(m, "RateLimiter")
+      .def("is_sleeping", &RateLimiter::is_sleeping)
+      .def("get_num_concurrent_requests",
+           &RateLimiter::get_num_concurrent_requests);
+  py::class_<LLMMaster, OfflineMaster<LLMMaster>> llm(m, "LLMMaster");
+  bind_generation_methods(llm);
+  llm.def(py::init<const Options&>(),
+          py::arg("options"),
           py::call_guard<py::gil_scoped_release>())
-      .def("get_rate_limiter",
-           &LLMMaster::get_rate_limiter,
-           py::call_guard<py::gil_scoped_release>())
       .def("__repr__", [](const LLMMaster& self) {
         return "LLMMaster({})"_s.format(self.options());
       });
@@ -412,35 +490,47 @@ PYBIND11_MODULE(xllm_export, m) {
   // is the only way to select the Python model executor there. Mirror it into
   // startup ModelConfig before Master captures it. Legacy loaders still
   // read ModelConfig.
-  py::class_<VLMMaster>(m, "VLMMaster")
-      .def(py::init([](const Options& options) {
-             if (!options.model_impl().empty()) {
-               ModelConfig::get_instance().model_impl(options.model_impl());
-             }
-             return std::make_unique<VLMMaster>(options);
-           }),
-           py::arg("options"),
-           py::call_guard<py::gil_scoped_release>())
-      .def("handle_batch_request",
-           py::overload_cast<std::vector<std::string>,
-                             std::vector<MMData>,
-                             std::vector<RequestParams>,
-                             BatchOutputCallback>(
-               &VLMMaster::handle_batch_request),
-           py::call_guard<py::gil_scoped_release>())
+  py::class_<VLMMaster, OfflineMaster<VLMMaster>> vlm(m, "VLMMaster");
+  bind_generation_methods(vlm);
+  vlm.def(py::init([](const Options& options) {
+            if (!options.model_impl().empty()) {
+              ModelConfig::get_instance().model_impl(options.model_impl());
+            }
+            return OfflineMaster<VLMMaster>(new VLMMaster(options));
+          }),
+          py::arg("options"),
+          py::call_guard<py::gil_scoped_release>())
+      .def(
+          "handle_batch_request",
+          [](VLMMaster& master,
+             std::vector<std::string> prompts,
+             std::vector<MMData> data,
+             std::vector<RequestParams> params,
+             BatchOutputCallback callback) {
+            admit_requests(master, prompts.size(), params.size(), data.size());
+            master.handle_batch_request(std::move(prompts),
+                                        std::move(data),
+                                        std::move(params),
+                                        std::move(callback));
+          },
+          py::call_guard<py::gil_scoped_release>())
       // Offline-only entry aligned with vllm-ascend: prompts are used as-is
       // without re-applying the chat template. The online serving path keeps
       // applying the chat template via the messages-based request path.
-      .def("handle_batch_request_with_image_urls",
-           py::overload_cast<std::vector<std::string>,
-                             std::vector<std::vector<std::string>>,
-                             std::vector<RequestParams>,
-                             BatchOutputCallback>(
-               &VLMMaster::handle_batch_request_with_image_urls),
-           py::call_guard<py::gil_scoped_release>())
-      .def("generate",
-           &VLMMaster::generate,
-           py::call_guard<py::gil_scoped_release>())
+      .def(
+          "handle_batch_request_with_image_urls",
+          [](VLMMaster& master,
+             std::vector<std::string> prompts,
+             std::vector<std::vector<std::string>> urls,
+             std::vector<RequestParams> params,
+             BatchOutputCallback callback) {
+            admit_requests(master, prompts.size(), params.size(), urls.size());
+            master.handle_batch_request_with_image_urls(std::move(prompts),
+                                                        std::move(urls),
+                                                        std::move(params),
+                                                        std::move(callback));
+          },
+          py::call_guard<py::gil_scoped_release>())
       .def("__repr__", [](const VLMMaster& self) {
         return "VLMMaster({})"_s.format(self.options());
       });

@@ -141,7 +141,12 @@ Wan2.1 I2V reuses text and image keys and values across denoising steps by defau
 keep separate text KV. Retaining these tensors for every layer can increase peak
 device memory during denoising. To restore per-step projections, set
 `XLLM_WAN21_REUSE_CONDITION_KV=0` before starting or restarting the server.
-Cache-DiT requests and dual-transformer pipelines bypass this optimization.
+Cache-DiT requests bypass this optimization by default. To reuse KV on blocks
+that Cache-DiT executes, set `XLLM_WAN21_CACHE_DIT_REUSE_CONDITION_KV=1` before
+starting the server and leave `XLLM_WAN21_REUSE_CONDITION_KV` unset or set to
+`1`. This does not enable Cache-DiT or change its skip policy. KV is scoped to
+one denoising stage and is never reused across requests. Dual-transformer
+pipelines still bypass this optimization.
 
 ## Cache-DiT
 

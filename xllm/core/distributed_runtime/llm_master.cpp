@@ -40,7 +40,6 @@ limitations under the License.
 #include "core/framework/config/parallel_config.h"
 #include "core/framework/config/parallel_config_validation.h"
 #include "core/framework/config/service_config.h"
-#include "core/framework/config/speculative_config.h"
 #include "core/framework/model_loader/hf_model_args.h"
 #include "framework/chat_template/chat_template_factory.h"
 #include "framework/model/model_args.h"
@@ -62,9 +61,7 @@ limitations under the License.
 namespace xllm {
 
 LLMMaster::LLMMaster(const Options& options)
-    : Master(options,
-             options.num_speculative_tokens() > 0 ? EngineType::SSM
-                                                  : EngineType::LLM),
+    : Master(options, EngineType::LLM),
       master_status_(options.master_status()) {
 #if defined(USE_NPU)
   resolve_npu_kernel_backend(&options_, /*model_component=*/"causal_lm");
@@ -75,51 +72,20 @@ LLMMaster::LLMMaster(const Options& options)
   const std::string& model_type = model_args_.model_type();
   options_.validate(model_type);
   options_.enable_mla(model_args_.enable_mla());
-  const bool use_speculative_engine = engine_type() == EngineType::SSM;
   const std::optional<std::string> cp_error =
       validate_context_parallel_config(options_, engine_type(), model_type);
   CHECK(!cp_error.has_value()) << cp_error.value();
 
-  if (options_.host_blocks_factor() > 1.0) {
-    const bool supports_host_offload =
-        !use_speculative_engine || SpeculativeConfig::supports_host_kv_cache(
-                                       options_.speculative_algorithm());
-    CHECK(supports_host_offload)
-        << "Basic host KV cache offload supports the LLM engine and "
-           "model-based speculative engines only.";
-  }
-
-  if (!use_speculative_engine &&
-      (options_.task_type() == "embed" || options_.task_type() == "mm_embed")) {
-    options_.enable_schedule_overlap(false);
-    LOG(WARNING) << "Force to disable schedule overlap for embedding model, "
-                    "avoiding performance degradation.";
-  }
-
   runtime::Options engine_options = create_runtime_options(options_, devices_);
 
-  if (use_speculative_engine) {
-    engine_options.draft_model_path(options_.draft_model_path())
-        .num_speculative_tokens(options_.num_speculative_tokens())
-        .speculative_algorithm(options_.speculative_algorithm())
-        .enable_probabilistic_draft(options_.enable_probabilistic_draft())
-        .enable_mtp_draft_body_tp1(options_.enable_mtp_draft_body_tp1())
-        .speculative_suffix_cache_max_depth(
-            options_.speculative_suffix_cache_max_depth())
-        .speculative_suffix_max_cached_requests(
-            options_.speculative_suffix_max_cached_requests());
-  }
-  if (use_speculative_engine && !SpeculativeConfig::is_suffix_algorithm(
-                                    options_.speculative_algorithm())) {
+  auto target = std::make_unique<LLMEngine>(engine_options);
+  distributed_worker_manager_ = target->get_distributed_worker_manager();
+  if (engine_options.draft_model_path()) {
     speculative_engine_ =
-        std::make_unique<SpeculativeEngineBase<LLMEngine>>(engine_options);
+        std::make_unique<SpeculativeEngine>(std::move(target));
   } else {
-    llm_engine_ = std::make_unique<LLMEngine>(engine_options);
+    llm_engine_ = std::move(target);
   }
-  distributed_worker_manager_ = dispatch_engine(
-      [](auto* engine) { return engine->get_distributed_worker_manager(); },
-      llm_engine_.get(),
-      speculative_engine_.get());
   model_residency_coordinator_ = std::make_shared<ModelResidencyCoordinator>(
       ModelResidencyCoordinator::Options{
           .enabled = KVCacheConfig::get_instance().enable_vmm_kvcache() ||
@@ -137,7 +103,7 @@ LLMMaster::LLMMaster(const Options& options)
           .prefetch_batch_size = options_.prefetch_batch_size()},
       distributed_worker_manager_);
 
-  const LLMEngine::ModelInitCallback prepare_model =
+  const DecoderEngine::ModelInitCallback prepare_model =
       [this](const ModelLoader& model_loader,
              int64_t num_layers,
              int32_t dp_size,
@@ -146,32 +112,34 @@ LLMMaster::LLMMaster(const Options& options)
         return model_residency_coordinator_->initialize_model(
             model_loader, num_layers, dp_size, tp_size, master_status);
       };
-  auto initialize_engine = [this,
-                            &prepare_model,
-                            &engine_options,
-                            use_speculative_engine](auto* engine) {
-    CHECK(
-        engine->init(master_status_, prepare_model, kv_transfer_coordinator_));
-    if (!use_speculative_engine) {
-      CHECK(
-          model_residency_coordinator_->finish_initialization(master_status_));
-    }
-    if (auto* manager = engine->kv_cache_manager();
-        manager && manager->has_storage_prefetch()) {
-      distributed_worker_manager_->connect_global_kv_store(*manager,
-                                                           engine_options);
-    }
-    model_args_ = engine->model_args();
-    if (options_.enable_service_routing()) {
-      xservice_client_ = XServiceClient::get_instance();
-      CHECK(xservice_client_->init(options_.etcd_addr().value_or(""),
-                                   options_.instance_name().value_or(""),
-                                   options_.etcd_namespace().value_or("")))
-          << "XServiceClient init fail!";
-    }
-  };
+  if (speculative_engine_) {
+    CHECK(speculative_engine_->init(master_status_,
+                                    prepare_model,
+                                    prepare_model,
+                                    kv_transfer_coordinator_));
+  } else {
+    CHECK(llm_engine_->init(
+        master_status_, prepare_model, kv_transfer_coordinator_));
+    CHECK(model_residency_coordinator_->finish_initialization(master_status_));
+  }
   dispatch_engine(
-      initialize_engine, llm_engine_.get(), speculative_engine_.get());
+      [this, &engine_options](const Engine* engine) {
+        if (auto* manager = engine->kv_cache_manager();
+            manager && manager->has_storage_prefetch()) {
+          distributed_worker_manager_->connect_global_kv_store(*manager,
+                                                               engine_options);
+        }
+        model_args_ = engine->model_args();
+      },
+      llm_engine_.get(),
+      speculative_engine_.get());
+  if (options_.enable_service_routing()) {
+    xservice_client_ = XServiceClient::get_instance();
+    CHECK(xservice_client_->init(options_.etcd_addr().value_or(""),
+                                 options_.instance_name().value_or(""),
+                                 options_.etcd_namespace().value_or("")))
+        << "XServiceClient init fail!";
+  }
   task_type_ = options_.task_type();
 
   SchedulerOptions scheduler_options;
@@ -228,18 +196,16 @@ LLMMaster::LLMMaster(const Options& options)
       .server_idx(options_.server_idx());
   PDServiceOptions response_options =
       make_pd_service_options(options_, model_args_);
-  auto create_scheduler = [this,
-                           &scheduler_options,
-                           &response_options,
-                           use_speculative_engine](auto* engine) {
-    scheduler_ = create_continuous_scheduler(
-        engine,
-        scheduler_options,
-        distributed_worker_manager_,
-        use_speculative_engine ? nullptr : model_residency_coordinator_,
-        kv_transfer_coordinator_,
-        std::move(response_options));
-  };
+  auto create_scheduler =
+      [this, &scheduler_options, &response_options](auto* engine) {
+        scheduler_ = create_continuous_scheduler(
+            engine,
+            scheduler_options,
+            distributed_worker_manager_,
+            speculative_engine_ ? nullptr : model_residency_coordinator_,
+            kv_transfer_coordinator_,
+            std::move(response_options));
+      };
   dispatch_engine(
       create_scheduler, llm_engine_.get(), speculative_engine_.get());
 
@@ -275,25 +241,17 @@ LLMMaster::LLMMaster(const Options& options)
 }
 
 LLMMaster::~LLMMaster() {
-  LOG(INFO) << "LLMMaster stopping...";
-
-  // Drain and join the request thread pool before any of the members its
-  // worker lambdas touch are destroyed. Those lambdas dereference
-  // request_factory_ (as well as scheduler_ and the rate limiter), but
-  // request_factory_ is declared after threadpool_ in the header, so member
-  // destruction would otherwise free the factory while pool workers are still
-  // in flight. ~ThreadPool only signals/joins its workers when the pool is
-  // destroyed, so reset it here explicitly while all dependencies are alive.
-  // Done before joining loop_thread_ so the scheduler keeps advancing while the
-  // pool drains.
+  // Keep the scheduler alive while the admission pool drains.
   threadpool_.reset();
-  // Stop accepting work after request handlers have finished admission. The
-  // loop still drains prefetch callbacks before scheduler/engine destruction.
   stoped_.store(true, std::memory_order_release);
-
-  // wait for the loop thread to finish
   if (loop_thread_.joinable()) {
     loop_thread_.join();
+  }
+  // Offline run() can still have accepted requests when finish() releases
+  // the last Python reference. Drain them after the scheduling loop exits.
+  if (options_.enable_offline_inference() &&
+      get_rate_limiter()->get_num_concurrent_requests() > 0) {
+    generate();
   }
 }
 
@@ -557,8 +515,8 @@ std::vector<bool> LLMMaster::handle_rpc_responses(
 }
 
 bool LLMMaster::sleep() {
-  if (options_.num_speculative_tokens() > 0) {
-    LOG(ERROR) << "Sleep is not supported for speculative engines.";
+  if (speculative_engine_) {
+    LOG(ERROR) << "Sleep is not supported with a separate draft engine.";
     return false;
   }
   return model_residency_coordinator_->sleep(master_status_,
@@ -571,8 +529,8 @@ bool LLMMaster::requires_wakeup() const {
 }
 
 bool LLMMaster::wakeup(const WakeupOptions& options) {
-  if (options_.num_speculative_tokens() > 0) {
-    LOG(ERROR) << "Wakeup is not supported for speculative engines.";
+  if (speculative_engine_) {
+    LOG(ERROR) << "Wakeup is not supported with a separate draft engine.";
     return false;
   }
   WakeupOptions opts = options;

@@ -99,7 +99,9 @@ void ServiceImplFactory::create(
   }
 
   if (mode == ServingMode::LLM ||
-      (mode == ServingMode::VLM && master->options().uses_python_model())) {
+      (mode == ServingMode::VLM &&
+       (master->options().uses_python_model() ||
+        !master->model_args()->supports_multimodal()))) {
     if (mode == ServingMode::LLM || master->options().task_type() == "embed") {
       service->embedding_service_impl_ = std::make_unique<EmbeddingServiceImpl>(
           master, model_names, service->master_manager_);

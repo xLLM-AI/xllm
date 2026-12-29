@@ -95,6 +95,15 @@ class StreamCallData : public CallData {
     stream_ = stream;
     get_x_request_id(x_request_id, controller_);
     get_x_request_time(x_request_time, controller_);
+    // The model RPC has no HTTP headers. Calls such as /models have no body.
+    if (request_ != nullptr) {
+      if (!x_request_id.empty()) {
+        request_->set_x_request_id(x_request_id);
+      }
+      if (!x_request_time.empty()) {
+        request_->set_x_request_time(x_request_time);
+      }
+    }
 
     controller_->http_response().set_content_type(
         "application/json; charset=utf-8");

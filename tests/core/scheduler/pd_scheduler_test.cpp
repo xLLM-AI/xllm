@@ -1204,6 +1204,37 @@ TEST(PDSchedulerTest,
   engine.kv_cache_manager()->deallocate_without_cache(sequence);
 }
 
+TEST(PDSchedulerTest, MissingPullPartitionReleasesReservationBeforeWorkerIO) {
+  FakeEngine engine(/*num_blocks=*/8, /*block_size=*/2);
+  auto worker = std::make_shared<RecordingPullWorkerClient>();
+  TestPDScheduler scheduler(
+      &engine,
+      make_decode_options(),
+      PDSchedulerTestPeer::make_transfer_coordinator({worker}));
+  auto request = make_request({1, 2, 3, 4});
+  ASSERT_TRUE(scheduler.register_prepared(request));
+  const auto* sequence = request->sequences().front().get();
+  std::weak_ptr<PDCacheTransfer> receive = sequence->kv_state().pd_transfer();
+  EXPECT_FALSE(scheduler.decode_recv_first_generation(
+      "req",
+      /*reservation_id=*/"",
+      Token(/*id=*/42),
+      /*time_to_first_token_latency_seconds=*/0.1,
+      /*upstream_elapsed_seconds=*/0.0,
+      PDPullSource{.dp_size_ = 1,
+                   .dp_rank_ = 0,
+                   .cluster_ids_ = {1},
+                   .addrs_ = {"remote"},
+                   .mappings_ = {}}));
+  EXPECT_EQ(worker->pull_calls_, 0);
+  EXPECT_TRUE(receive.expired());
+  EXPECT_EQ(sequence->kv_state().kv_cache_tokens_num(), 0u);
+  EXPECT_EQ(engine.kv_cache_manager()->num_used_blocks(),
+            (std::vector<size_t>{0}));
+  std::shared_ptr<Request> queued;
+  EXPECT_FALSE(scheduler.pop_decode_request_for_test(&queued));
+}
+
 TEST(PDSchedulerTest, CancelledPullRetainsDestinationsUntilEveryWorkerReturns) {
   FakeEngine engine(/*num_blocks=*/8, /*block_size=*/2);
   auto first_worker = std::make_shared<RecordingPullWorkerClient>();

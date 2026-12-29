@@ -136,18 +136,13 @@ std::optional<std::string> join_message_texts(
 }  // namespace
 
 VLMMaster::VLMMaster(const Options& options)
-    : Master(options,
-             options.num_speculative_tokens() > 0 &&
-                     !SpeculativeConfig::is_suffix_algorithm(
-                         options.speculative_algorithm())
-                 ? EngineType::VLMSSM
-                 : EngineType::VLM),
+    : Master(options, EngineType::VLM),
       master_status_(options.master_status()) {
   const std::string model_type =
       get_model_type(options_.model_path(), options_.backend());
-#if defined(USE_NPU)
   const bool multimodal = xllm::supports_multimodal(
       model_type, model_load_mode(options_.backend()));
+#if defined(USE_NPU)
   resolve_npu_kernel_backend(&options_,
                              multimodal ? "causal_vlm" : "causal_lm");
 #endif
@@ -156,48 +151,30 @@ VLMMaster::VLMMaster(const Options& options)
   const bool is_python_model = options_.uses_python_model();
   CHECK(!options_.enable_disagg_pd() ||
         options_.kv_cache_transfer_mode() == "PUSH" ||
-        (is_python_model && options_.kv_cache_transfer_mode() == "PULL"))
-      << "Disaggregated VLM PULL requires a Python model implementation.";
-  const bool use_speculative_engine = engine_type() == EngineType::VLMSSM;
+        ((!multimodal || is_python_model) &&
+         options_.kv_cache_transfer_mode() == "PULL"))
+      << "Disaggregated PULL for multimodal models requires a Python model.";
   const std::optional<std::string> cp_error =
       validate_context_parallel_config(options_, engine_type(), model_type);
   CHECK(!cp_error.has_value()) << cp_error.value();
-  CHECK(options_.host_blocks_factor() <= 1.0 || !use_speculative_engine ||
-        SpeculativeConfig::supports_host_kv_cache(
-            options_.speculative_algorithm()))
-      << "Host KV cache requires ordinary generation or model-based "
-         "speculative decoding.";
-
-  if (is_python_model && !use_speculative_engine &&
-      (options_.task_type() == "embed" || options_.task_type() == "mm_embed")) {
-    options_.enable_schedule_overlap(false);
-    LOG(WARNING) << "Disable schedule overlap for embedding tasks.";
-  }
 
   runtime::Options engine_options = create_runtime_options(options_, devices_);
   engine_options.max_encoder_cache_size(options_.max_encoder_cache_size())
       .max_processor_cache_items(options_.max_processor_cache_items());
 
-  if (use_speculative_engine) {
-    CHECK(
-        !options_.enable_disagg_pd() ||
-        (Platform::is_npu() && is_python_model &&
-         SpeculativeConfig::is_mtp_algorithm(options_.speculative_algorithm())))
-        << "Disaggregated speculative VLM requires Python NPU MTP.";
-    CHECK(!options_.enable_service_routing() || options_.enable_disagg_pd() ||
-          is_python_model)
-        << "Co-located speculative VLM routing requires a Python model.";
-    engine_options.draft_model_path(options_.draft_model_path())
-        .num_speculative_tokens(options_.num_speculative_tokens())
-        .speculative_algorithm(options_.speculative_algorithm())
-        .enable_probabilistic_draft(options_.enable_probabilistic_draft())
-        .enable_mtp_draft_body_tp1(options_.enable_mtp_draft_body_tp1())
-        .speculative_suffix_cache_max_depth(
-            options_.speculative_suffix_cache_max_depth())
-        .speculative_suffix_max_cached_requests(
-            options_.speculative_suffix_max_cached_requests());
-    speculative_engine_ =
-        std::make_unique<SpeculativeEngineBase<VLMEngine>>(engine_options);
+  if (engine_options.draft_model_path()) {
+    if (multimodal) {
+      CHECK(!options_.enable_disagg_pd() ||
+            (Platform::is_npu() && is_python_model &&
+             SpeculativeConfig::is_mtp_algorithm(
+                 options_.speculative_algorithm())))
+          << "Disaggregated speculative VLM requires Python NPU MTP.";
+      CHECK(!options_.enable_service_routing() || options_.enable_disagg_pd() ||
+            is_python_model)
+          << "Co-located speculative VLM routing requires a Python model.";
+    }
+    speculative_engine_ = std::make_unique<SpeculativeEngine>(
+        std::make_unique<VLMEngine>(engine_options));
     draft_model_residency_coordinator_ =
         std::make_unique<ModelResidencyCoordinator>(
             ModelResidencyCoordinator::Options{
@@ -246,8 +223,8 @@ VLMMaster::VLMMaster(const Options& options)
           << "XServiceClient init fail!";
     }
   };
-  if (use_speculative_engine) {
-    const LLMEngine::ModelInitCallback prepare_draft =
+  if (speculative_engine_) {
+    const DecoderEngine::ModelInitCallback prepare_draft =
         [this](const ModelLoader& model_loader,
                int64_t num_layers,
                int32_t dp_size,
@@ -256,11 +233,13 @@ VLMMaster::VLMMaster(const Options& options)
           return draft_model_residency_coordinator_->initialize_model(
               model_loader, num_layers, dp_size, tp_size, master_status);
         };
-    CHECK(speculative_engine_->init(
-        options_.master_status(), prepare_draft, kv_transfer_coordinator_));
+    CHECK(speculative_engine_->init(master_status_,
+                                    /*prepare_target=*/{},
+                                    prepare_draft,
+                                    kv_transfer_coordinator_));
     finish_engine_initialization(speculative_engine_.get());
   } else {
-    const VLMEngine::ModelInitCallback prepare_model =
+    const DecoderEngine::ModelInitCallback prepare_model =
         [this](const ModelLoader& loader,
                int64_t num_layers,
                int32_t dp_size,
@@ -380,22 +359,17 @@ VLMMaster::VLMMaster(const Options& options)
 }
 
 VLMMaster::~VLMMaster() {
-  stoped_.store(true, std::memory_order_release);
-
-  // Drain and join the request thread pool before any of the members its
-  // worker lambdas touch are destroyed. Those lambdas dereference
-  // request_factory_ (as well as scheduler_ and the rate limiter), but
-  // request_factory_ is declared after threadpool_ in the header, so member
-  // destruction would otherwise free the factory while pool workers are still
-  // in flight. ~ThreadPool only signals/joins its workers when the pool is
-  // destroyed, so reset it here explicitly while all dependencies are alive.
-  // Done before joining loop_thread_ so the scheduler keeps advancing while the
-  // pool drains.
+  // Keep the scheduler alive while the admission pool drains.
   threadpool_.reset();
-
-  // wait for the loop thread to finish
+  stoped_.store(true, std::memory_order_release);
   if (loop_thread_.joinable()) {
     loop_thread_.join();
+  }
+  // Offline run() can still have accepted requests when finish() releases
+  // the last Python reference. Drain them after the scheduling loop exits.
+  if (options_.enable_offline_inference() &&
+      get_rate_limiter()->get_num_concurrent_requests() > 0) {
+    generate();
   }
 }
 
@@ -796,8 +770,8 @@ std::vector<bool> VLMMaster::handle_rpc_responses(
 }
 
 bool VLMMaster::sleep() {
-  if (vlm_engine_ == nullptr) {
-    LOG(ERROR) << "Sleep is not supported for speculative engines.";
+  if (speculative_engine_) {
+    LOG(ERROR) << "Sleep is not supported with a separate draft engine.";
     return false;
   }
   return model_residency_coordinator_->sleep(master_status_,
@@ -810,8 +784,8 @@ bool VLMMaster::requires_wakeup() const {
 }
 
 bool VLMMaster::wakeup(const WakeupOptions& options) {
-  if (vlm_engine_ == nullptr) {
-    LOG(ERROR) << "Wakeup is not supported for speculative engines.";
+  if (speculative_engine_) {
+    LOG(ERROR) << "Wakeup is not supported with a separate draft engine.";
     return false;
   }
   WakeupOptions restore_options = options;
@@ -852,7 +826,8 @@ void VLMMaster::run() {
 
   if (!is_sleeping() && !requires_wakeup() &&
       !options_.enable_offline_inference() && !options_.enable_disagg_pd() &&
-      !options_.disable_graph_warmup() && model_args_.image_token_id() != 0) {
+      !options_.disable_graph_warmup() && options_.task_type() == "generate" &&
+      supports_multimodal() && model_args_.image_token_id() != 0) {
     warmup_multimodal();
   }
 }

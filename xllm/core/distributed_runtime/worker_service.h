@@ -184,24 +184,29 @@ class WorkerService final : public WorkerEndpoint {
                          ::google::protobuf::Closure* done,
                          bool with_transfer);
 
-  void step_llm_model(
-      ForwardInput& input,
-      ForwardOutput& cpu_output,
-      std::vector<SpeculativeTokenStats>& speculative_token_stats);
-  void step_vlm_model(
+  template <typename Request, typename Response>
+  void execute_decoder_model(::google::protobuf::RpcController* controller,
+                             const Request* request,
+                             Response* response,
+                             ::google::protobuf::Closure* done);
+
+  template <typename Response>
+  void get_last_decoder_step_result(
+      ::google::protobuf::RpcController* controller,
+      Response* response,
+      ::google::protobuf::Closure* done);
+
+  void step_decoder_model(
       ForwardInput& input,
       ForwardOutput& cpu_output,
       std::vector<SpeculativeTokenStats>& speculative_token_stats);
 
-  void collect_llm_output(const ForwardOutput& output,
-                          ForwardOutput& cpu_output,
-                          std::vector<SpeculativeTokenStats>& stats);
-  void collect_vlm_output(const ForwardOutput& output,
-                          ForwardOutput& cpu_output,
-                          std::vector<SpeculativeTokenStats>& stats);
+  void collect_decoder_output(const ForwardOutput& output,
+                              ForwardOutput& cpu_output,
+                              std::vector<SpeculativeTokenStats>& stats);
 
-  void poll_llm_shm(std::unique_ptr<SharedMemoryTransport> output_shm_manager);
-  void poll_vlm_shm(std::unique_ptr<SharedMemoryTransport> output_shm_manager);
+  void poll_decoder_shm(
+      std::unique_ptr<SharedMemoryTransport> output_shm_manager);
 
   DISALLOW_COPY_AND_ASSIGN(WorkerService);
 

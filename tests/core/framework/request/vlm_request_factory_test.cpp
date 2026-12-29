@@ -30,6 +30,7 @@ limitations under the License.
 #include <vector>
 
 #include "api_service/call.h"
+#include "chat.pb.h"
 #include "common/options.h"
 #include "common/rate_limiter.h"
 #include "core/common/message.h"
@@ -830,6 +831,37 @@ TEST_F(VLMRequestFactoryTest,
       request->server_elapsed_seconds(arrival_time + std::chrono::seconds(7));
   ASSERT_TRUE(elapsed.has_value());
   EXPECT_DOUBLE_EQ(*elapsed, 7.0);
+}
+
+TEST_F(VLMRequestFactoryTest, RoutedTextChatPreservesTokensAndRequestTrace) {
+  auto factory = make_factory();
+  CallbackCapture capture;
+  proto::ChatRequest chat;
+  chat.set_service_request_id("gateway-attempt");
+  chat.set_source_xservice_addr("gateway");
+  chat.set_x_request_id("trace-id");
+  chat.set_x_request_time("12345");
+  chat.set_max_tokens(12);
+  chat.mutable_routing()->set_decode_name("decode");
+  chat.add_token_ids(8);
+  chat.add_token_ids(42);
+  RequestParams params(chat, /*x_rid=*/"", /*x_rtime=*/"");
+  params.decode_address = chat.routing().decode_name();
+  auto request = factory->create(
+      std::vector<Message>{Message("user", "hello")},
+      std::vector<int32_t>(chat.token_ids().begin(), chat.token_ids().end()),
+      params,
+      MMInput{},
+      std::nullopt,
+      make_capture_callback(&capture));
+  ASSERT_NE(request, nullptr);
+  EXPECT_FALSE(capture.called);
+  EXPECT_EQ(request->x_request_id(), "trace-id");
+  EXPECT_EQ(request->x_request_time(), "12345");
+  EXPECT_EQ(request->state().decode_address, "decode");
+  EXPECT_EQ(request->state().prompt_tokens, (std::vector<int32_t>{8, 42}));
+  request.reset();
+  EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
 }
 
 TEST_F(VLMRequestFactoryTest, SuppliedTokensDoNotRequirePromptText) {

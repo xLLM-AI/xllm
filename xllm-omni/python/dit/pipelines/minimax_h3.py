@@ -35,6 +35,7 @@ from xllm_omni.python.dit.models.transformers.minimax_h3 import (
     build_reference_layout,
     build_step_layouts,
     fill_audio_rope_positions,
+    supports_h3_tp_collectives,
     video_rope_time_positions,
 )
 from xllm_omni.python.dit.models.vaes.minimax_h3_vae import (
@@ -335,18 +336,7 @@ class MiniMaxH3Pipeline:
         comm_name: Callable[[], str],
         gather_tokens: Callable[[torch.Tensor], torch.Tensor],
     ) -> None:
-        if (
-            self._tp.size not in (2, 4, 8)
-            or self._device.type != "npu"
-            or not torch.npu.get_device_name(self._device).startswith("Ascend910B")
-        ):
-            return
-        from xllm.python import _load_kernel_package
-
-        _load_kernel_package()
-        from xllm_kernel.ops.collectives import has_matmul_all_reduce, has_matmul_reduce_scatter
-
-        if has_matmul_all_reduce() and has_matmul_reduce_scatter():
+        if supports_h3_tp_collectives(self._device, self._tp.size):
             self._tp_collectives = comm_name, gather_tokens
 
     def checkpoint_components(self) -> tuple[ComponentLoad, ...]:
@@ -359,6 +349,24 @@ class MiniMaxH3Pipeline:
             ComponentLoad("scheduler", required=False, load_weights=False),
             ComponentLoad("audio_scheduler", required=False, load_weights=False),
         )
+
+    @contextmanager
+    def _encoder_on_device(self) -> Iterator[None]:
+        if not self._offload_encoder:
+            yield
+            return
+        try:
+            # Module.to can fail after moving only part of the encoder.
+            self._encoder.to(self._device)
+            yield
+        except BaseException:
+            try:
+                self._encoder.cpu()
+            except Exception:
+                logger.exception("MiniMax-H3 encoder offload also failed")
+            raise
+        else:
+            self._encoder.cpu()
 
     @torch.no_grad()
     def prepare_conditioning(
@@ -385,14 +393,10 @@ class MiniMaxH3Pipeline:
         if probe or (progress_callback and progress_callback(0, 0)):
             return False
         inputs = {name: value.to(self._device) for name, value in inputs.items()}
-        if self._offload_encoder:
-            self._encoder.to(self._device)
-            if progress_callback and progress_callback(0, 0):
-                self._encoder.cpu()
+        with self._encoder_on_device():
+            if self._offload_encoder and progress_callback and progress_callback(0, 0):
                 return False
-        hidden = self._encoder(**inputs, use_cache=False).last_hidden_state.contiguous()
-        if self._offload_encoder:
-            self._encoder.cpu()
+            hidden = self._encoder(**inputs, use_cache=False).last_hidden_state.contiguous()
         if progress_callback and progress_callback(0, 0):
             return False
         if hidden.dtype != torch.bfloat16 or hidden.shape != (1, inputs["input_ids"].shape[1], 5120):

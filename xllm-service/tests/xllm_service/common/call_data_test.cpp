@@ -19,8 +19,10 @@ limitations under the License.
 #include <google/protobuf/util/json_util.h>
 #include <gtest/gtest.h>
 
+#include <memory>
 #include <nlohmann/json.hpp>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace xllm_service {
@@ -46,6 +48,27 @@ TEST(CallDataTest, ChatRequestParsesJsonObjectResponseFormat) {
   ASSERT_TRUE(status.ok());
   ASSERT_TRUE(request.has_response_format());
   EXPECT_EQ(request.response_format().type(), "json_object");
+}
+
+TEST(CallDataTest, ForwardsTraceHeadersAndKeepsPretokenizedChat) {
+  brpc::Controller controller;
+  controller.http_request().SetHeader("x-ms-client-request-id", "upstream-id");
+  controller.http_request().SetHeader("x-request-timems", "13579");
+  auto request = std::make_unique<xllm::proto::ChatRequest>();
+  request->set_x_request_id("body-id");
+  request->add_token_ids(17);
+  request->add_token_ids(23);
+  TestClosure done;
+  ChatCallData call(&controller,
+                    /*stream=*/false,
+                    &done,
+                    std::move(request),
+                    std::make_unique<xllm::proto::ChatResponse>());
+  EXPECT_EQ(call.request().x_request_id(), "upstream-id");
+  EXPECT_EQ(call.request().x_request_time(), "13579");
+  ASSERT_EQ(call.request().token_ids_size(), 2);
+  EXPECT_EQ(call.request().token_ids(0), 17);
+  EXPECT_EQ(call.request().token_ids(1), 23);
 }
 
 TEST(CallDataTest, NonStreamWriteAndFinishTracesAttachment) {
