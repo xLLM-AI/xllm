@@ -1360,7 +1360,6 @@ bool WorkerImpl::init_model_impl(const std::string& model_weights_path,
   }
 
   uses_tensor_weight_storage_ =
-      options_.backend() == "vlm" &&
       LoadConfig::get_instance().enable_vmm_weights() &&
       model_->supports_tensor_weight_storage();
   release_model_after_kv_init_ =

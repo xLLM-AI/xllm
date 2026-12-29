@@ -360,6 +360,21 @@ TEST(OptionsTest, ResolvePrefillPreservesDisabledAndMultimodalEmbeddingModes) {
   EXPECT_EQ(embedding.max_tokens_per_chunk_for_prefill(), 256);
 }
 
+TEST(OptionsTest, SuffixProposalsAreOnlyUsedForGeneration) {
+  Options options;
+  options.task_type("generate")
+      .speculative_algorithm("Suffix")
+      .num_speculative_tokens(3);
+  options.resolve_prefill_options();
+  EXPECT_EQ(options.num_speculative_tokens(), 3);
+
+  for (const auto* task : {"embed", "mm_embed"}) {
+    options.task_type(task).num_speculative_tokens(3);
+    options.resolve_prefill_options();
+    EXPECT_EQ(options.num_speculative_tokens(), 0) << task;
+  }
+}
+
 TEST(PrefillPolicyTest, FairBudgetPreservesChunkFloorAndRoleSemantics) {
   const PrefillPolicy chunked(/*max_batch_tokens=*/10,
                               /*requested_chunk_tokens=*/2,

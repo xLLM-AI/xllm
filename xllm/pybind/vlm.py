@@ -14,39 +14,15 @@
 # ==============================================================================
 
 import os
-import signal
-import sys
-import threading
-from collections.abc import Callable
 from typing import Any
 
-from xllm_export import Options, RequestOutput, VLMMaster
+from xllm_export import Options, VLMMaster
 
 from . import utils
-from .errors import ValidationError
-from .params import (
-    SamplingParams,
-    to_request_params_list,
-)
+from .offline import GenerationModel
 
 
-def _get_tqdm(
-    use_tqdm: bool | Callable[..., Any],
-) -> Callable[..., Any] | None:
-    if not use_tqdm:
-        return None
-    if callable(use_tqdm):
-        return use_tqdm
-    try:
-        from tqdm import tqdm
-    except ImportError as exc:
-        raise ImportError(
-            "tqdm is required when use_tqdm=True. Set use_tqdm=False to disable the progress bar."
-        ) from exc
-    return tqdm
-
-
-class VLM:
+class VLM(GenerationModel):
     def __init__(
         self,
         model: str,
@@ -96,9 +72,6 @@ class VLM:
         disable_graph_warmup: bool = False,
         **kwargs: Any,
     ) -> None:
-        signal.signal(signal.SIGTERM, lambda s, f: sys.exit(0))
-        signal.signal(signal.SIGINT, lambda s, f: sys.exit(0))
-
         if kwargs:
             unknown = ", ".join(sorted(kwargs.keys()))
             raise TypeError(f"Unexpected keyword arguments: {unknown}")
@@ -151,88 +124,11 @@ class VLM:
         options.enable_prefill_piecewise_graph = enable_prefill_piecewise_graph
         options.max_tokens_for_graph_mode = max_tokens_for_graph_mode
         options.enable_offline_inference = True
+        options.max_concurrent_requests = 0
         options.spawn_worker_path = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
         options.enable_shm = enable_shm
         options.is_local = is_local
         options.input_shm_size = input_shm_size
         options.output_shm_size = output_shm_size
         options.disable_log_stats = disable_log_stats
-        self.master = VLMMaster(options)
-
-    def finish(self) -> None:
-        try:
-            # os.kill(os.getpid(), signal.SIGTERM)
-            # os.kill(os.getpid(), signal.SIGKILL)
-            utils.terminate_process(os.getpid())
-        except Exception:
-            pass
-
-    def generate(
-        self,
-        prompts: str | list[str] | dict[str, Any] | list[dict[str, Any]],
-        sampling_params: SamplingParams | list[SamplingParams] | None = None,
-        wait_for_schedule: bool = True,
-        use_tqdm: bool | Callable[..., Any] = True,
-        **kwargs: Any,
-    ) -> list[RequestOutput]:
-        from . import mm_utils
-
-        prompts, mm_datas, image_urls = mm_utils.normalize_vllm_style_inputs(prompts)
-
-        request_params = kwargs.pop("request_params", None)
-        if kwargs:
-            unknown = ", ".join(kwargs.keys())
-            raise TypeError(f"Unexpected keyword arguments: {unknown}")
-        if request_params is None:
-            request_params = sampling_params
-        elif sampling_params is not None:
-            raise ValueError("sampling_params and request_params cannot both be set")
-
-        request_params_list = to_request_params_list(request_params, default_cls=SamplingParams)
-        if len(request_params_list) not in (1, len(prompts)):
-            raise ValueError("The number of request_params must be 1 or equal to the number of prompts.")
-
-        outputs = [None] * len(prompts)
-        progress_bar = None
-        progress_bar_lock = threading.Lock()
-        tqdm_cls = _get_tqdm(use_tqdm)
-        if tqdm_cls is not None:
-            progress_bar = tqdm_cls(total=len(prompts), desc="Processed prompts")
-
-        def callback(index: int, output: RequestOutput) -> bool:
-            outputs[index] = output
-            if progress_bar is not None:
-                with progress_bar_lock:
-                    progress_bar.update(1)
-            return True
-
-        try:
-            # schedule the batch requests
-            if image_urls is not None:
-                # Aligned with vllm-ascend offline behavior: prompts are used
-                # as-is without re-applying the chat template. This only
-                # affects offline inference; online serving still applies the
-                # chat template.
-                self.master.handle_batch_request_with_image_urls(prompts, image_urls, request_params_list, callback)
-            else:
-                self.master.handle_batch_request(prompts, mm_datas, request_params_list, callback)
-
-            # wait for batch request to be scheduled
-            if wait_for_schedule:
-                pass
-
-            # run until all scheduled requests complete
-            self.master.generate()
-
-            # throw an exception if there is any error
-            for index, output in enumerate(outputs):
-                if output is None:
-                    raise RuntimeError("Request failed, no output received")
-                if output.status is not None and not output.status.ok:
-                    raise ValidationError(output.status.code, output.status.message)
-                # carry over the prompt to the output
-                output.prompt = prompts[index]
-        finally:
-            if progress_bar is not None:
-                progress_bar.close()
-        return outputs
+        super().__init__(VLMMaster(options), "vlm")

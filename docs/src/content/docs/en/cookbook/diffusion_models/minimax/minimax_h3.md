@@ -64,9 +64,68 @@ xllm serve \
   requires `--dit_minimax_h3_vae_decoder_partition=false`. Audio decoding stays
   in FP32.
 
+## ComfyUI Server Mode
+
+Start xLLM with the [server configuration](#server-configuration) above.
+ComfyUI sends text conditioning to `/v1/video/generation`. The Ascend server runs
+diffusion and decodes the video and audio. You can leave `--dit_video_encoder_device`
+unset and run ComfyUI without installing xLLM on the client.
+
+### Install the nodes
+
+Use ComfyUI with the V3 node API, native `VIDEO` support and MiniMax-H3 text
+encoding. On the ComfyUI host, run these commands from the xLLM repository root
+to install the
+[custom nodes](https://github.com/xLLM-AI/xllm/tree/main/xllm-omni/apps/comfyui)
+and check the server connection.
+
+```bash
+export COMFYUI_DIR=/path/to/ComfyUI
+cp -R xllm-omni/apps/comfyui/xllm_nodes "$COMFYUI_DIR/custom_nodes/"
+curl -fsS http://127.0.0.1:8000/health
+```
+
+The server above listens on localhost. If ComfyUI runs on a different host,
+forward port 8000 to that host or use an xLLM address it can reach.
+
+### Run a workflow
+
+Choose one of the following inputs. Restart ComfyUI after placing the file.
+
+- For **text prompts**, save the [MiniMax-H3 video text encoder](https://huggingface.co/Comfy-Org/MiniMax-H3/blob/main/text_encoders/qwen3vl_32b_minimax_h3_bf16.safetensors)
+  as `ComfyUI/models/text_encoders/minimax_h3_text_encoder.safetensors`.
+  Connect **Load CLIP** (`type=minimax`) to **xLLM MiniMax-H3 Text Encode** and
+  enter your prompt. The example uses CPU encoding. If you keep another filename,
+  update `clip_name` in the workflow.
+- For **saved conditioning**, copy a trusted [conditioning.pt](#request-format)
+  to `ComfyUI/input/` and select it in **xLLM MiniMax-H3 Conditioning Loader**.
+  This path skips the local text encoder.
+
+In **xLLM Server**, set `base_url` to `http://127.0.0.1:8000` without `/v1`
+and `model` to the server's `--model_id` (`minimax-h3`). Connect the server
+and conditioning to **xLLM Generate MiniMax-H3**, then connect its `VIDEO`
+output to **Save Video**.
+
+To skip wiring nodes in the UI, submit an API workflow to ComfyUI with `jq`
+and `curl`. For saved conditioning, set `WORKFLOW=minimax_h3_conditioning_api.json`.
+If the server address or model ID differs, edit `base_url` or `model` in the JSON first.
+
+```bash
+WORKFLOW=minimax_h3_text_to_video_api.json
+jq '{prompt: .}' "xllm-omni/apps/comfyui/workflows/$WORKFLOW" |
+  curl -fsS http://127.0.0.1:8188/api/prompt \
+    -H 'Content-Type: application/json' --data-binary @-
+```
+
+Use the returned `prompt_id` to query `GET /api/history/{prompt_id}` on ComfyUI.
+The examples save a 1344×768 MP4 with 124 frames at 24 FPS and 32 kHz stereo
+audio under `ComfyUI/output/video/`. Change the seed to generate another sample.
+Interrupting ComfyUI stops the client from waiting. The server may still finish
+the current generation.
+
 ## Raw prompt video generation
 
-Install `pydantic>=2` and add `--dit_video_encoder_device=cpu` to the command above
+Install `pydantic>=2` and add `--dit_video_encoder_device=cpu` to the [server command](#server-configuration)
 to load Qwen3-VL on the leader. A dedicated device can replace `cpu`.
 
 ```bash

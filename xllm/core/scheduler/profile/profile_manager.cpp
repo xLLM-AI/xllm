@@ -69,6 +69,11 @@ ProfileManager::ProfileManager(
         << "Skip profiling and warmup while model weights are not resident.";
     return;
   }
+  // Decoder probes contain no media. An encoder-only worker cannot run
+  // them and has no language model weights.
+  if (engine_->model_args().encoder_embedding_mode()) {
+    return;
+  }
   if (options.enable_profile_step_time()) {
     LOG(INFO) << "Starting profiliing step time.";
     profile_step_time();

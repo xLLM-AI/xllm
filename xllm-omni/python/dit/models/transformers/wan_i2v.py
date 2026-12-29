@@ -496,6 +496,7 @@ class WanI2VTransformer(WanTransformer3DModel):
                 live_rows=live_rows,
                 rainfusion=rainfusion,
                 shared_first_block=shared_first_block,
+                **({"stage_conditions": stage_conditions, "branch": branch} if stage_conditions is not None else {}),
             )
         else:
             for index, block in enumerate(self.blocks):

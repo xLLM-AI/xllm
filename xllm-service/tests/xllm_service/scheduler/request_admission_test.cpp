@@ -26,6 +26,7 @@ limitations under the License.
 #include <thread>
 #include <utility>
 
+#include "scheduler/loadbalance_policy/round_robin.h"
 #include "scheduler/scheduler.h"
 
 namespace xllm_service {
@@ -39,6 +40,7 @@ class SchedulerTestPeer final {
     auto manager = std::shared_ptr<InstanceMgr>(new InstanceMgr());
     manager->scheduler_ = scheduler.get();
     manager->options_.load_balance_policy("SLO_AWARE");
+    scheduler->lb_policy_ = std::make_unique<RoundRobin>(manager);
     scheduler->instance_mgr_ = std::move(manager);
     return scheduler;
   }
@@ -160,6 +162,31 @@ class RequestAdmissionTest : public testing::Test {
 
   std::unique_ptr<Scheduler> scheduler_;
 };
+
+TEST_F(RequestAdmissionTest, RoutesPretokenizedChatWithoutRenderingOrEncoding) {
+  auto request = make_request("pretokenized-chat");
+  request->messages.emplace_back("user", "not the encoded input");
+  const auto ids = request->token_ids;
+  ASSERT_TRUE(scheduler_->schedule(request));
+  EXPECT_TRUE(request->prompt.empty());
+  EXPECT_EQ(request->token_ids, ids);
+  EXPECT_EQ(
+      SchedulerTestPeer::metrics(*scheduler_, "prefill").prefill_token_num,
+      ids.size());
+  EXPECT_EQ(SchedulerTestPeer::metrics(*scheduler_, "decode").decode_token_num,
+            ids.size());
+}
+
+TEST_F(RequestAdmissionTest, PretokenizedCompletionOverridesPromptText) {
+  auto request = make_request("pretokenized-completion");
+  request->prompt = "different text";
+  const auto ids = request->token_ids;
+  ASSERT_TRUE(scheduler_->schedule(request));
+  EXPECT_EQ(request->token_ids, ids);
+  EXPECT_EQ(
+      SchedulerTestPeer::metrics(*scheduler_, "prefill").prefill_token_num,
+      ids.size());
+}
 
 TEST(InstanceReadinessTest, MixedWorkerCanFillEitherSideOfDedicatedPair) {
   for (const auto dedicated : {InstanceType::DECODE, InstanceType::PREFILL}) {

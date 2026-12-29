@@ -80,6 +80,42 @@ TEST(DiTRequestParamsTest, RejectsNonpositiveVideoCountsBeforeBatching) {
   }
 }
 
+TEST(DiTRequestParamsTest,
+     ImageDefaultsRespectExplicitFieldsAndSkipVideoRules) {
+  xllm::proto::ImageGenerationRequest request = MakeImageRequest();
+  request.set_model("MiniMax-H3-Image");
+  DiTGenerationParams defaults;
+  defaults.num_inference_steps = 6;
+  defaults.guidance_scale = 1.0f;
+  defaults.max_sequence_length = 4096;
+  defaults.num_frames = 0;
+  request.mutable_parameters()->set_size("1280*720");
+  request.mutable_parameters()->set_seed(0);
+  const DiTRequestParams image(request,
+                               /*x_rid=*/"rid",
+                               /*x_rtime=*/"rtime",
+                               /*request_payload=*/{},
+                               defaults);
+  EXPECT_TRUE(image.validate().ok());
+  EXPECT_EQ(image.generation_params.width, 1280);
+  EXPECT_EQ(image.generation_params.height, 720);
+  EXPECT_TRUE(image.generation_params.seed_is_set);
+  EXPECT_EQ(image.generation_params.num_inference_steps, 6);
+  EXPECT_FLOAT_EQ(image.generation_params.guidance_scale, 1.0f);
+  EXPECT_EQ(image.generation_params.max_sequence_length, 4096);
+
+  // The model policy needs to see unsupported overrides to reject them.
+  request.mutable_parameters()->set_num_inference_steps(7);
+  request.mutable_parameters()->set_guidance_scale(2.0f);
+  const DiTRequestParams custom(request,
+                                /*x_rid=*/"rid",
+                                /*x_rtime=*/"rtime",
+                                /*request_payload=*/{},
+                                defaults);
+  EXPECT_EQ(custom.generation_params.num_inference_steps, 7);
+  EXPECT_FLOAT_EQ(custom.generation_params.guidance_scale, 2.0f);
+}
+
 TEST(DiTRequestParamsTest, LegacyImagesMapToOrderedUnknownSources) {
   xllm::proto::ImageGenerationRequest request = MakeImageRequest();
   request.mutable_input()->add_images(kTinyPngBase64);

@@ -75,6 +75,8 @@ class CacheDiTRuntime:
         self._trace: list[dict[str, Any]] = []
 
     def begin_request(self, stack: nn.Module, parameters: Mapping[str, Any], steps: int) -> None:
+        if getattr(stack, "_xllm_cache_detach_failed", False):
+            raise RuntimeError("Cache-DiT detach failed; discard this stack before starting another request")
         if self._library is None:
             self._library = load_cache_dit()
         library = self._library
@@ -211,8 +213,7 @@ class CacheDiTRuntime:
 
     def disable(self) -> None:
         self._remove_request_hooks()
-        if self._adapter is not None and self._library.BlockAdapter.is_normalized(self._adapter):
-            self._library.disable_cache(self._adapter)
+        adapter, stack = self._adapter, self._stack
         self._adapter = None
         self._stack = None
         self._signature = None
@@ -221,3 +222,10 @@ class CacheDiTRuntime:
         self._steps = 0
         self._block_counts = []
         self._trace = []
+        if adapter is not None and self._library.BlockAdapter.is_normalized(adapter):
+            try:
+                self._library.disable_cache(adapter)
+            except BaseException:
+                # The library may leave forward wrapped even if a new runtime owns the stack next time.
+                stack._xllm_cache_detach_failed = True
+                raise

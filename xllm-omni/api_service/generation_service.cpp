@@ -126,12 +126,15 @@ bool send_result(VideoGenerationCall& call,
                            : call.write_and_finish(response);
 }
 
-template <typename CallT>
-void submit_generation(DiTMaster& master, std::shared_ptr<CallT> call) {
+template <typename CallT, typename... RequestArgs>
+void submit_generation(DiTMaster& master,
+                       std::shared_ptr<CallT> call,
+                       const RequestArgs&... request_args) {
   DiTRequestParams params(call->request(),
                           call->get_x_request_id(),
                           call->get_x_request_time(),
-                          xllm::BinaryPayload(call->take_request_iobuf()));
+                          xllm::BinaryPayload(call->take_request_iobuf()),
+                          request_args...);
   auto callback = [call,
                    request_id = params.request_id,
                    model = call->request().model(),
@@ -198,7 +201,7 @@ void GenerationService::process_async(
         "The number of concurrent requests has reached the limit.");
     return;
   }
-  submit_generation(*master_, std::move(call));
+  submit_generation(*master_, std::move(call), master_->image_defaults());
 }
 
 void GenerationService::process_async(

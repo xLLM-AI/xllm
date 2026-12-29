@@ -40,6 +40,9 @@ class DiTMaster final : public xllm::Master {
   const VideoRequestPolicy& video_request_policy() const {
     return request_policy_.video_request_policy.value();
   }
+  const DiTGenerationParams& image_defaults() const {
+    return request_policy_.image_defaults;
+  }
 
   const xllm::ModelArgs* model_args() const override { return nullptr; }
 

@@ -64,6 +64,9 @@ TEST(MluCpCapabilityTest, SupportsGlmPcpDcpAndRejectsLegacyDraftTargets) {
   parallel_config.kv_split_size(/*value=*/3).cp_size(/*value=*/3);
   constexpr int32_t kWorldSize = 8;
   const Options options = make_cp_options(kWorldSize);
+  EXPECT_FALSE(
+      validate_context_parallel_config(options, EngineType::VLMSSM, kGlm52)
+          .has_value());
   Options glm_options = options;
   glm_options.enable_schedule_overlap(false);
 

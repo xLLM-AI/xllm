@@ -190,6 +190,7 @@ class KVCacheState {
 
   // Adapt sequence storage at the transfer boundary. The operation owns wire
   // mappings and progress; it never borrows the Sequence or this state.
+  std::vector<PDCacheTransfer::Partition> pd_partitions() const;
   void start_pd_send(TransferKVInfo info);
   void start_pd_receive(size_t target_tokens);
   PDCacheTransfer::Chunk prepare_pd_push(uint32_t seq_len,
@@ -209,7 +210,6 @@ class KVCacheState {
   void reset();
 
  private:
-  std::vector<PDCacheTransfer::BlockGroup> pd_block_groups() const;
   const CachePartitionId& partition_id(BlockType type) const;
   const CachePartitionId& writable_partition_id(BlockType type);
   void remember_restore_point(const CachePartitionId& id,

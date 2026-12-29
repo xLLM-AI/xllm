@@ -18,12 +18,13 @@ limitations under the License.
 #include <cstddef>
 #include <cstdint>
 #include <future>
+#include <map>
 #include <memory>
-#include <unordered_map>
 #include <vector>
 
 #include "core/common/types.h"
 #include "core/kv_cache/block/block.h"
+#include "core/kv_cache/layout/cache_partition.h"
 #include "core/util/slice.h"
 
 namespace xllm {
@@ -33,9 +34,13 @@ namespace xllm {
 // without releasing active I/O.
 class PDCacheTransfer final {
  public:
-  struct BlockGroup {
+  // The slot is shared with the peer. Only the local partition owns blocks
+  // and transfer progress. Block views are borrowed during preparation.
+  struct Partition {
+    CachePartitionId id;
     BlockType type;
     Slice<Block> blocks;
+    size_t shared_blocks = 0;
   };
 
   // A prepared chunk pins source pages. The operation records progress
@@ -43,23 +48,24 @@ class PDCacheTransfer final {
   struct Chunk {
     TransferKVInfo info;
     std::shared_ptr<KVCacheBlockLease> lease;
-    std::unordered_map<int32_t, size_t> next_block_indices;
+    std::map<CachePartitionId, size_t> next_block_indices;
   };
 
   explicit PDCacheTransfer(TransferKVInfo info);
   PDCacheTransfer(size_t target_tokens,
-                  Slice<BlockGroup> groups,
+                  Slice<Partition> partitions,
                   std::shared_ptr<KVCacheBlockLease> lease);
 
   PDCacheTransfer(const PDCacheTransfer&) = delete;
   PDCacheTransfer& operator=(const PDCacheTransfer&) = delete;
 
-  Chunk build_push(Slice<BlockGroup> groups,
+  Chunk build_push(Slice<Partition> partitions,
                    uint32_t seq_len,
                    uint32_t kv_split_size,
-                   std::shared_ptr<KVCacheBlockLease> lease) const;
+                   std::shared_ptr<KVCacheBlockLease> lease);
   void submit_push(const Chunk& chunk, std::shared_future<void> receipt);
-  void wait_for_push() const;
+  bool wait_for_push() const;
+  bool push_failed() const { return state_ == State::SEND_FAILED; }
   bool prepare_pull(std::vector<KVTransferMapping> mappings);
 
   bool retire();
@@ -70,12 +76,24 @@ class PDCacheTransfer final {
   const TransferKVInfo& info() const { return info_; }
 
  private:
-  enum class State { SENDING, RECEIVING, SEND_RETIRED, RECEIVE_RETIRED };
+  struct Destination {
+    CachePartitionId id;
+    BlockType type;
+    std::vector<int32_t> ids;
+  };
+
+  enum class State {
+    SENDING,
+    SEND_FAILED,
+    RECEIVING,
+    SEND_RETIRED,
+    RECEIVE_RETIRED
+  };
   State state_;
   const size_t target_tokens_;
   TransferKVInfo info_;
-  std::unordered_map<int32_t, size_t> next_block_indices_;
-  std::unordered_map<int32_t, std::vector<int32_t>> destination_ids_;
+  std::map<CachePartitionId, size_t> next_block_indices_;
+  std::vector<Destination> destinations_;
   std::shared_ptr<KVCacheBlockLease> lease_;
   std::vector<std::shared_future<void>> push_receipts_;
 };

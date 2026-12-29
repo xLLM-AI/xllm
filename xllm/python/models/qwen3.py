@@ -383,8 +383,10 @@ class Qwen3ForCausalLM(PyModelBase):
 
         tp = self.cfg.tp_size
         dp = self.cfg.dp_size
-        if tp * dp != int(parallel_config.get("world_size", tp * dp)):
-            raise ValueError("world_size must equal tp_size * dp_size")
+        cp = int(parallel_config.get("cp_size", 1))
+        world_size = tp * dp * cp
+        if world_size != int(parallel_config.get("world_size", world_size)):
+            raise ValueError("world_size must equal tp_size * dp_size * cp_size")
         if not 0 <= self.cfg.dp_rank < dp:
             raise ValueError("dp_rank must be in [0, dp_size)")
         self.model = Qwen3Model(self.cfg, device)  # pyright: ignore[reportIncompatibleVariableOverride]
