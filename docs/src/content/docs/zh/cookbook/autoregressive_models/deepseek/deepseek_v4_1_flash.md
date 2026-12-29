@@ -63,7 +63,7 @@ xllm serve "$MODEL_DIR" \
 
 ### 图片输入
 
-如果权重包含视觉模块，可在启动命令中加入 `--backend=vlm`。每个目标模型 rank 会各自加载一份视觉编码器和投影层。纯文本后端跳过这些权重。视觉编码器仅支持图片。设置 `--limit_image_per_prompt` 时，请计入整段对话里的图片，包括工具返回的图片。
+如果模型配置包含视觉模块，每个目标模型 rank 默认加载一份视觉编码器和投影层。传入 `--language_model_only` 可跳过这些权重。视觉编码器仅支持图片。设置 `--limit_image_per_prompt` 时，请计入整段对话里的图片，包括工具返回的图片。
 
 使用 OpenAI Chat 时，在工具消息的 `content` 数组中放入 `image_url` 块，保留对应的 `tool_call_id`。使用 Anthropic Messages 时，把图片放入 `tool_result.content`，保留对应的 `tool_use_id`。
 

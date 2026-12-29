@@ -60,7 +60,7 @@ export HCCL_OP_EXPANSION_MODE=CCU_SCHED
 export GLOO_SOCKET_IFNAME="$INTERFACE"
 
 xllm serve "$MODEL_PATH" \
-  --model_id=glm-5.4 --backend=llm --model_impl=python --npu_kernel_backend=TORCH \
+  --model_id=glm-5.4 --language_model_only --model_impl=python --npu_kernel_backend=TORCH \
   --host="$LOCAL_IP" --port=18631 --master_node_addr="${MASTER_IP}:28631" \
   --nnodes=16 --machine-rank="$MACHINE_RANK" --log-dir="log/glm54-${MACHINE_RANK}" \
   --communication_backend=hccl --dp_size=1 --cp_size=2 --ep_size=16 \

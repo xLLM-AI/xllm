@@ -14,12 +14,15 @@ from xllm import LLM
 model = LLM(model="/path/to/checkpoint")
 ```
 
-- The [text generation example](https://github.com/xLLM-AI/xllm/blob/main/examples/generate.py) takes strings as input.
-- The [multimodal example](https://github.com/xLLM-AI/xllm/blob/main/examples/generate_vlm.py) passes images in `multi_modal_data` and includes the image placeholders required by the model in the prompt.
+The [generation example](https://github.com/xLLM-AI/xllm/blob/main/examples/generate.py) accepts text or one or more local images. For Qwen vision models, it puts one image placeholder in the prompt for each image in `multi_modal_data`.
 
-For checkpoints that support both modes, `backend="llm"` loads only the language model and `backend="vlm"` allows the registered multimodal components to load. Both modes use `LLMMaster`, `LLMEngine`, and `LLMWorkerImpl`. A text-only model still rejects images in `vlm` mode.
+```bash
+python examples/generate.py --model /path/to/Qwen3
+python examples/generate.py --model /path/to/Qwen3-VL --model_impl python --image a.jpg
+python examples/generate.py --model /path/to/Qwen3-VL --model_impl python --image a.jpg b.jpg
+```
 
-Use `model_impl` to select the model implementation and `max_encoder_cache_size` and `max_processor_cache_items` to configure multimodal caching. The existing `xllm.VLM` entry point preserves its argument order and selects `vlm` loading.
+For text-only inference on a supported multimodal checkpoint, pass `language_model_only=True` to `LLM`. Use `model_impl` to select the model implementation. Set `max_encoder_cache_size` and `max_processor_cache_items` to configure multimodal caching.
 
 ## Embeddings
 

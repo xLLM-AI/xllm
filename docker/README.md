@@ -83,7 +83,7 @@ docker run --rm --privileged --network=host --shm-size=32g \
   -v /etc/ascend_install.info:/etc/ascend_install.info:ro \
   -v /home/models:/models:ro \
   xllm-ai/xllm:v0.12.0-a2-arm64 /models/Qwen3.8-27B \
-  --nnodes=2 --model_impl=python --backend=vlm \
+  --nnodes=2 --model_impl=python \
   --enable_graph=true
 ```
 

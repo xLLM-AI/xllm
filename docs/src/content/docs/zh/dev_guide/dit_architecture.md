@@ -32,7 +32,7 @@ Omni 将全部扩散模型协议编译进 `libxllm_omni.so`，包括图像和视
 顶层 CMake 在各平台上都会加载 `xllm-omni` 目录。Omni 只在 NPU 构建中注册原生目标和测试。
 单独构建 `xllm` 目标时，不会生成 DiT 协议代码，也不会编译 Omni 动态库。
 
-所有模型都使用 `xllm serve`。启动扩散模型时省略 `--backend`，保留 `--model_impl=python`。
+`xllm serve` 自动识别扩散模型。启动时传入 `--model_impl=python` 选择 Python 实现。
 运行 `xllm serve <模型路径> --help` 可查看该模型的参数。
 
 [统一启动入口](https://github.com/xLLM-AI/xllm/blob/main/launch_server.py) 在创建进程前调用

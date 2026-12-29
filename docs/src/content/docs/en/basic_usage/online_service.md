@@ -5,6 +5,8 @@ sidebar:
 ---
 First, start the xllm service according to the [xllm launch documentation](/en/getting_started/launch_xllm/). Below are examples of client calls for LLM and VLM. Please modify the parameters according to your actual situation.
 
+`xllm serve` detects diffusion pipelines, language models, and multimodal models from the checkpoint. To skip the vision encoder on a supported multimodal checkpoint, pass `--language_model_only` or set `{"language_model_only": true}` in the server configuration. Use `--model_impl` to select the implementation.
+
 For SDK setup, streaming, tool use, and compatibility details, see the [OpenAI-compatible API guide](/en/basic_usage/openai_api/) and [Anthropic-compatible API guide](/en/basic_usage/anthropic_api/). Dedicated guides cover [vision inputs](/en/basic_usage/openai_api_vision/) and [embeddings](/en/basic_usage/openai_api_embeddings/).
 
 ## LLM Client Calls
@@ -100,7 +102,7 @@ Typical response:
 
 `/v1/sample` notes:
 
-- Only `--backend=llm` is supported. VLM/DiT are not supported yet.
+- The sample endpoint accepts text prompts only.
 - `selector.type` is currently fixed to `literal`. `selector.value` is matched against prompt text in full and in order.
 - `logprobs` defaults to `5`, with an allowed range of `[1, 5]`.
 - `choices[i].index` is the matched `sample_id`, corresponding one-to-one with the matched order in prompt.
@@ -110,7 +112,7 @@ Typical response:
 `/v1/sample` common error semantics:
 
 - Missing `model/prompt/selector/selector.value`, `selector.type != literal`, or out-of-range `logprobs` returns `INVALID_ARGUMENT`.
-- If the model does not exist or the backend is not `llm`, it returns `UNKNOWN`.
+- An unknown model or a model that does not support sampling returns `UNKNOWN`.
 - When concurrency reaches the upper limit, it returns `RESOURCE_EXHAUSTED`.
 - When the model is in sleep state, it returns `UNAVAILABLE`.
 

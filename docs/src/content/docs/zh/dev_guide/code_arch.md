@@ -318,10 +318,9 @@ heartbeat 消费方需要一起升级，不能混用重命名前后的 RPC 路�
 统一处理 `xllm serve` 和 `python -m xllm serve`，在创建各个 rank 前识别模型。
 wheel 将这个入口安装为 `xllm.launch_server`。两类服务共用参数解析和进程管理逻辑。
 聊天模型由 [`xllm/entrypoints/launch_server.py`](https://github.com/xLLM-AI/xllm/blob/main/xllm/entrypoints/launch_server.py)
-启动原生 `xllm` 程序。`server_main()` 初始化通用配置，`serve_language_model()`
-通过 [`create_master()`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/distributed_runtime/master_factory.cpp)
-创建 master。`llm` 与 `vlm` 共用 `LLMMaster`，由它建立 engine、scheduler、tokenizer
-和 request factory。`master->run()` 启动循环，提供服务的 rank 通过
+启动原生 `xllm` 程序。`server_main()` 初始化通用配置，[`serve_language_model()`](https://github.com/xLLM-AI/xllm/blob/main/xllm/entrypoints/xllm.cpp)
+直接创建 `LLMMaster`。文本模型和多模态模型共用这个入口，由它建立 engine、scheduler、tokenizer
+和 request factory。`master.run()` 启动循环，提供服务的 rank 通过
 [`server/xllm_server_api.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm/server/xllm_server_api.cpp)
 启动 `APIService`。
 
@@ -400,10 +399,9 @@ POST /v1/chat/completions
 
 跟踪配置时，请区分三个选择：
 
-- **模型识别**由 `launch_server.py` 发起。扩散模型交给 Omni 的 C++ 服务。
-  其他模型由 `xllm/entrypoints/xllm.cpp` 查询注册表来选择加载模式。
-  `--backend=llm` 和 `--backend=vlm` 共用解码器的 master 和 engine，
-  入口见 `master_factory.cpp`。
+- **模型识别**由 `launch_server.py` 发起。已注册的扩散模型交给 Omni 服务。
+  对其他模型，`resolve_checkpoint_model()` 根据模型配置和注册信息选择加载模式。
+  文本和多模态请求共用 `LLMMaster` 和 `LLMEngine`。`--language_model_only` 可跳过多模态组件的加载。
 - **模型实现**（`native` 或 `python`）决定模型执行路径，从
   `core/runtime/executor.cpp` 和
   [`model_config.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/framework/config/model_config.cpp)

@@ -11,7 +11,7 @@ sidebar:
 
 + Weights: [modelscope-Qwen3-VL-8B-Instruct](https://www.modelscope.cn/models/Qwen/Qwen3-VL-8B-Instruct)
 
-This page covers the Qwen3-VL dense models on Ascend A2 (910B2). The commands use the Python implementation, `--backend=vlm --model_impl=python`, which the vision encoder graph of section 3 needs. For the text-only models see [Qwen3](/en/cookbook/autoregressive_models/qwen/qwen3/).
+This page covers the Qwen3-VL dense models on Ascend A2 (910B2). The commands use the Python implementation, `--model_impl=python`, which the vision encoder graph of section 3 needs. For the text-only models see [Qwen3](/en/cookbook/autoregressive_models/qwen/qwen3/).
 
 ## 1. Environment and Installation
 
@@ -30,7 +30,6 @@ MODEL_PATH=/path/to/Qwen3-VL-8B-Instruct
 
 xllm serve "$MODEL_PATH" \
   --model_id=Qwen3-VL-8B-Instruct \
-  --backend=vlm \
   --model_impl=python \
   --python_graph_backend=aclgraph \
   --port=8010 \

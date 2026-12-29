@@ -184,7 +184,7 @@ if tool_uses:
 
 ### 在工具结果中返回图片
 
-用 `--backend=vlm` 启动视觉语言模型。工具返回截图时，把 `image_result(block.id, png_path)` 返回的块放入下一条用户消息的 `content` 数组，并在历史消息中保留助手发出的原始工具调用。
+启动视觉语言模型。工具返回截图时，把 `image_result(block.id, png_path)` 返回的块放入下一条用户消息的 `content` 数组，并在历史消息中保留助手发出的原始工具调用。
 
 ```python
 import base64
@@ -276,7 +276,7 @@ claude --model "${MODEL}"
 | `tools`、`tool_choice` | 函数定义与选择方式（`auto`、`none`、`any` 或带名称的 `tool`）；输出质量取决于模型及解析器。 |
 | `chat_template_kwargs` | xLLM 扩展参数，传入模型特定的模板选项。 |
 
-- 如需输入图片，请使用 `--backend=vlm` 部署视觉语言模型。在用户消息中，`image` 块可与 `text` 块混排，也可放入带有对应 `tool_use_id` 的 `tool_result.content` 数组。将 `source.type` 设为 `base64`，`source.media_type` 设为 `image/png` 或 `image/jpeg`，`source.data` 填入不带 data URL 前缀的 Base64 内容。也可以将 `source.type` 设为 `url` 并在 `source.url` 中填写图片地址。计数接口会计入模型展开后的图像 token。
+- 如需输入图片，请部署视觉语言模型。在用户消息中，`image` 块可与 `text` 块混排，也可放入带有对应 `tool_use_id` 的 `tool_result.content` 数组。将 `source.type` 设为 `base64`，`source.media_type` 设为 `image/png` 或 `image/jpeg`，`source.data` 填入不带 data URL 前缀的 Base64 内容。也可以将 `source.type` 设为 `url` 并在 `source.url` 中填写图片地址。计数接口会计入模型展开后的图像 token。
 - LLM 后端拒绝图片输入。两个后端均不支持工具结果中的工具引用。
 - 不支持非空的 `output_config.format.schema` 约束和 `kv_transfer_params`，会返回 HTTP 400。接受工具 schema 不代表具有受约束 JSON 生成能力。
 - `stop_reason="end_turn"` 表示正常结束，`max_tokens` 表示达到长度上限，`tool_use` 表示工具调用。

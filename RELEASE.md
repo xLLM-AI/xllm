@@ -50,7 +50,7 @@
 
 - Replace `--enable_kvcache_store` and the individual `--store_*` flags with `--kv_store_config`. Enable prefix caching and set `--host_blocks_factor` above 1. See the [Global KV Store configuration](https://docs.xllm-ai.com/en/features/global_kvcache/#kv_store_config) for backend-specific settings.
 - With a draft checkpoint, omitting `--num_speculative_tokens` lets DFlash and DFlash2 use the checkpoint block size minus one and DSpark use the full block size. Set it to `0` to disable speculative decoding explicitly.
-- Switch MiniMax-H3, Wan I2V, FLUX and Qwen Image Edit deployments to `--backend=dit --model_impl=python`. The corresponding LibTorch pipelines have been removed.
+- Switch MiniMax-H3, Wan I2V, FLUX and Qwen Image Edit deployments to `--model_impl=python`. The corresponding LibTorch pipelines have been removed.
 - Remove beam-search and xlite settings from launch configurations. Legacy ATB-based model implementations and native DFlash2 have been retired. Use the Python executor for DFlash2.
 - Check deployments that relied on removed models, including Phi-3, RWKV-7-World, LongCat-Image, LongCat-Image-Edit, LongCat-AudioDiT, JoyAI ASR, JoyAI LLM Flash and JoyImage Edit Plus.
 

@@ -14,12 +14,15 @@ from xllm import LLM
 model = LLM(model="/path/to/checkpoint")
 ```
 
-- [文本生成示例](https://github.com/xLLM-AI/xllm/blob/main/examples/generate.py)使用字符串作为输入。
-- [图文生成示例](https://github.com/xLLM-AI/xllm/blob/main/examples/generate_vlm.py)通过 `multi_modal_data` 传入图片，提示词中需保留模型要求的图片占位符。
+[生成示例](https://github.com/xLLM-AI/xllm/blob/main/examples/generate.py)支持纯文本、单图和多图输入。对于 Qwen 视觉模型，示例按 `multi_modal_data` 中的图片顺序为每张图插入一个占位符。
 
-对于支持两种加载模式的权重，`backend="llm"` 只加载语言模型，`backend="vlm"` 允许加载已注册的多模态组件。两种模式共用 `LLMMaster`、`LLMEngine` 和 `LLMWorkerImpl`。纯文本模型即使以 `vlm` 模式加载也无法处理图片。
+```bash
+python examples/generate.py --model /path/to/Qwen3
+python examples/generate.py --model /path/to/Qwen3-VL --model_impl python --image a.jpg
+python examples/generate.py --model /path/to/Qwen3-VL --model_impl python --image a.jpg b.jpg
+```
 
-`LLM` 支持通过 `model_impl` 指定模型实现，通过 `max_encoder_cache_size` 和 `max_processor_cache_items` 配置多模态缓存。原有的 `xllm.VLM` 保留原参数顺序，并使用 `vlm` 加载模式。
+使用支持纯语言推理的多模态权重时，给 `LLM` 传入 `language_model_only=True` 即可只加载语言模型。使用 `model_impl` 选择模型实现，通过 `max_encoder_cache_size` 和 `max_processor_cache_items` 配置多模态缓存。
 
 ## 向量生成
 

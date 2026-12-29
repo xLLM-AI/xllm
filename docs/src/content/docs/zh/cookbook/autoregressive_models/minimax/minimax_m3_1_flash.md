@@ -23,7 +23,7 @@ export TL_PLATFORM=A3 ASCEND_COMPUTE_UNIT=ascend910_93 HCCL_DETERMINISTIC=strict
 MASTER_IP=$(python -c 'import socket; print(socket.gethostbyname(socket.gethostname()))')
 
 xllm serve "$MODEL_PATH" \
-  --model_id=minimax-m3.1-flash --backend=llm --model_impl=python \
+  --model_id=minimax-m3.1-flash --language_model_only --model_impl=python \
   --host=127.0.0.1 --port=28200 --master_node_addr="$MASTER_IP:28299" \
   --nnodes=16 --communication_backend=hccl --dp_size=4 --cp_size=1 --ep_size=16 \
   --enable_graph=true --enable_mega_moe=false --num_speculative_tokens=0 \
@@ -60,7 +60,7 @@ BF16 草稿模型使用 xLLM 的固定长度 DSpark 流程，每轮提出 7 个�
 
 ## VLM
 
-处理图片和视频请求时，将文本生成命令中的 `--backend=llm` 改为 `--backend=vlm` 后重新启动服务。
+处理图片和视频请求时，移除文本生成命令中的 `--language_model_only` 后重新启动服务。
 保留 `--num_speculative_tokens=0` 及其余参数。MiniMax-M3.1-Flash 复用 MiniMax-M3 的视觉编码器和投影层实现，加载 Flash 自身的配置和权重。
 
 以下示例将本地 PNG 图片作为 `image_url` 发送，请将 `image.png` 换成实际文件路径。
