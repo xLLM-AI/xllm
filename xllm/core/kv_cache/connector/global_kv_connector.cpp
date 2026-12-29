@@ -16,45 +16,37 @@ limitations under the License.
 #include "core/kv_cache/connector/global_kv_connector.h"
 
 #include <folly/executors/InlineExecutor.h>
+#include <glog/logging.h>
 
 #include <algorithm>
 #include <chrono>
-
-#include "core/framework/request/request.h"
 
 namespace xllm {
 
 class GlobalKVConnector::ReadPlan final : public TransferPlan {
  public:
-  ReadPlan(GlobalKVConnector& owner, ReadOption&& option)
-      : TransferPlan(owner, option.rank, std::nullopt),
-        owner_(owner),
-        request_(std::move(option.request)),
-        dest_(std::move(option.dest)),
-        lease_(std::move(option.lease)),
-        executor_(std::move(option.executor)) {}
+  ReadPlan(GlobalKVConnector& owner, ReadOption read)
+      : TransferPlan(owner, read.rank, std::nullopt),
+        workers_(owner.workers_),
+        read_(std::move(read)) {}
 
  private:
   void dispatch(Done done) const override {
-    auto stop = [this] {
-      return owner_.stopping_.load() || request_->finished() ||
-             request_->cancelled();
-    };
-    if (!dest_ || stop()) {
+    if (!read_.transfers || read_.stop_requested()) {
       retire(std::move(done), {Outcome::CANCELLED, 0});
       return;
     }
-    owner_.workers_->prefetch_from_storage(
+    workers_->prefetch_from_storage(
         dp_rank,
-        dest_->transfers(),
-        std::move(stop),
+        read_.transfers,
+        read_.stop_requested,
         [this, done = std::move(done)](PrefetchSummary summary,
                                        bool quiescent) {
-          const size_t units = dest_->transfers()->units.size();
+          const size_t units = read_.transfers->unit_count();
           const auto count = static_cast<size_t>(std::count(
               summary.gated_hits.begin(), summary.gated_hits.end(), 1));
           const bool read = quiescent && count == units &&
-                            (!dest_->transfers()->units.back().has_non_gated ||
+                            (!read_.transfers->units.back().has_non_gated ||
                              (!summary.non_gated_hits.empty() &&
                               summary.non_gated_hits.back()));
           summary_ = std::move(summary);
@@ -69,12 +61,14 @@ class GlobalKVConnector::ReadPlan final : public TransferPlan {
   // Lookup locks cover all Workers, including cancellation after lookup
   // and reservations that could not be satisfied. Publish only after release.
   void retire(Done done, Result result) const {
-    if (!lease_) {
+    if (!read_.lease) {
       done(result);
       return;
     }
-    lease_->finish().via(executor_).thenTry(
-        [this, done = std::move(done), result](folly::Try<bool> ok) noexcept {
+    read_.lease->finish()
+        .via(read_.executor)
+        .thenTry([this, done = std::move(done), result](
+                     folly::Try<bool> ok) noexcept {
           if (!std::move(ok).value()) {
             summary_.failed = true;
             done({Outcome::FAILED, 0});
@@ -83,20 +77,13 @@ class GlobalKVConnector::ReadPlan final : public TransferPlan {
           done(result);
         });
   }
-  void finish(const Result& result) const override {
-    if (!dest_) {
-      return;
-    }
-    dest_->finish(summary_,
-                  quiescent_,
-                  result.outcome == Outcome::CANCELLED ||
-                      request_->cancelled() || request_->finished());
+
+  void finish(const Result&) const override {
+    read_.on_read(summary_, quiescent_);
   }
-  GlobalKVConnector& owner_;
-  const std::shared_ptr<Request> request_;
-  const std::unique_ptr<HostKVConnector::StoreReservation> dest_;
-  const std::unique_ptr<StoreReadLease> lease_;
-  const KVCacheLookupExecutor executor_;
+
+  std::shared_ptr<KVTransferCoordinatorBase> workers_;
+  const ReadOption read_;
   mutable PrefetchSummary summary_;
   mutable bool quiescent_ = true;
 };
@@ -164,7 +151,8 @@ void GlobalKVConnector::configure_lookup(KVStoreLookupConfig config) {
 
 KVStoreMetadata::LookupFuture GlobalKVConnector::match_store_prefix(
     uint32_t dp_rank,
-    const HostKVConnector::StoreProbe& probe,
+    const StoragePrefetchRequest& keys,
+    size_t required_tail_units,
     StoreLookupContext::Clock::time_point start,
     PrefetchResult::StopPredicate stop_requested) const {
   CHECK(metadata_);
@@ -178,8 +166,7 @@ KVStoreMetadata::LookupFuture GlobalKVConnector::match_store_prefix(
   }
   const auto deadline = context.deadline;
   return metadata_
-      ->lookup_prefix(
-          dp_rank, probe.keys, probe.required_tail_units, std::move(context))
+      ->lookup_prefix(dp_rank, keys, required_tail_units, std::move(context))
       .deferValue([start, deadline](StorePrefixMatch result) {
         const auto now = StoreLookupContext::Clock::now();
         const auto elapsed =
@@ -193,9 +180,6 @@ KVStoreMetadata::LookupFuture GlobalKVConnector::match_store_prefix(
       });
 }
 
-void GlobalKVConnector::wait_for_io() {
-  stopping_.store(true);
-  wait_for_transfers();
-}
+void GlobalKVConnector::wait_for_io() { wait_for_transfers(); }
 
 }  // namespace xllm

@@ -18,6 +18,7 @@ limitations under the License.
 #include <functional>
 #include <map>
 #include <memory>
+#include <stop_token>
 
 #include "core/common/types.h"
 #include "core/kv_cache/connector/kv_cache_lookup_executor.h"
@@ -82,7 +83,7 @@ class HierarchyCacheConnector final {
   std::unique_ptr<HostKVConnector> host_;
   std::unique_ptr<GlobalKVConnector> global_;
   size_t pending_lookups_ = 0;
-  bool stopping_ = false;
+  std::stop_source shutdown_;
 };
 
 }  // namespace xllm
