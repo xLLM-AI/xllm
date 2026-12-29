@@ -47,7 +47,7 @@ class WorkerServiceOutputTest : public ::testing::Test {
                const ForwardOutput& source,
                ForwardOutput& destination) {
     std::vector<SpeculativeTokenStats> stats;
-    service.collect_decoder_output(source, destination, stats);
+    service.collect_output(source, destination, stats);
   }
 
   void collect(const ForwardOutput& source, ForwardOutput& destination) {

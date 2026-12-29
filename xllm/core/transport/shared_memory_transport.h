@@ -126,12 +126,12 @@ class SharedMemoryTransport final {
                   InputDeviceMaterializationPolicy policy =
                       InputDeviceMaterializationPolicy::MATERIALIZE_ON_READ);
 
-  bool decoder_output_write(
+  bool output_write(
       const ForwardOutput& output,
       const std::vector<SpeculativeTokenStats>& speculative_token_stats);
 
   // Read into owned storage and replace the destination only on success.
-  bool decoder_output_read(RawForwardOutput& output);
+  bool output_read(RawForwardOutput& output);
 
   // Permanently cancel input reads on this transport without publishing
   // a synthetic request or changing the shared segment for other readers.

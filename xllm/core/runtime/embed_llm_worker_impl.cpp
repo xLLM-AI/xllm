@@ -42,7 +42,7 @@ bool EmbedLLMWorkerImpl::init_model(ModelContext& context) {
   CHECK(model_ == nullptr) << "Model is already initialized.";
 
   context.set_encoder_embedding_mode(false);
-  model_ = create_decoder_model(context);
+  model_ = create_llm_model(context);
   CHECK(model_ != nullptr) << "Failed to create model.";
   model_executor_ = std::make_unique<Executor>(model_.get(), context, options_);
 

@@ -260,7 +260,7 @@ bool write_shared_tokens(
   output.sample_output.next_tokens = tokens;
   output.prepared_token = prepared_token;
   output.json_object_errors = errors;
-  return writer.decoder_output_write(output, stats);
+  return writer.output_write(output, stats);
 }
 
 void expect_original_output(const RawForwardOutput& output) {
@@ -969,7 +969,7 @@ TEST(TransportCodecTest,
       /*prepared_token=*/37,
       {{"sequence-2", "error after round stats"}}));
   RawForwardOutput decoded;
-  ASSERT_TRUE(reader.decoder_output_read(decoded));
+  ASSERT_TRUE(reader.output_read(decoded));
   ASSERT_EQ(decoded.outputs.size(), stats.size());
   for (size_t row = 0; row < stats.size(); ++row) {
     EXPECT_EQ(

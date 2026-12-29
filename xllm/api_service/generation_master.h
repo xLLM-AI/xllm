@@ -26,13 +26,13 @@ limitations under the License.
 
 namespace xllm {
 
-// Keeps the selected decoder alive through asynchronous API callbacks.
+// Keeps the selected master alive through asynchronous API callbacks.
 class GenerationMaster final {
  public:
   static std::optional<GenerationMaster> from(std::shared_ptr<Master> master) {
-    if (auto decoder =
+    if (auto llm_master =
             std::dynamic_pointer_cast<LLMMaster>(std::move(master))) {
-      return GenerationMaster(std::move(decoder));
+      return GenerationMaster(std::move(llm_master));
     }
     return std::nullopt;
   }

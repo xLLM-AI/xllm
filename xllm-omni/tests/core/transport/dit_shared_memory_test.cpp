@@ -219,7 +219,7 @@ TEST_F(SharedMemoryOutputTest, TokenReaderRejectsDiTOutputWithoutMutation) {
   ASSERT_TRUE(DiTSharedMemoryTransport(*writer_).output_write(source));
   xllm::RawForwardOutput output;
   output.prepared_token = 81;
-  EXPECT_FALSE(reader_->decoder_output_read(output));
+  EXPECT_FALSE(reader_->output_read(output));
   EXPECT_EQ(output.prepared_token, 81);
 }
 
@@ -247,7 +247,7 @@ TEST_F(SharedMemoryOutputTest, MalformedTensorSizeFailsWithoutMutation) {
 TEST_F(SharedMemoryOutputTest, DiTReaderRejectsTokenOutputWithoutMutation) {
   xllm::ForwardOutput source;
   source.sample_output.next_tokens = torch::tensor({7}, torch::kInt32);
-  ASSERT_TRUE(writer_->decoder_output_write(source, {}));
+  ASSERT_TRUE(writer_->output_write(source, {}));
   DiTForwardOutput output;
   output.audio_tensors = {torch::tensor({9.0f})};
   EXPECT_FALSE(DiTSharedMemoryTransport(*reader_).output_read(output));

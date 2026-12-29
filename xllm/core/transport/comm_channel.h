@@ -80,7 +80,7 @@ class CommChannel {
       const std::string& src_addr,
       const std::vector<KVTransferMapping>& mappings) = 0;
 
-  virtual void execute_decoder_model_async(
+  virtual void execute_model_async(
       const ForwardInput& input,
       folly::Promise<std::optional<RawForwardOutput>>& promise,
       ForwardInputEncoding* encoding = nullptr) = 0;

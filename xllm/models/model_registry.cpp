@@ -578,6 +578,10 @@ std::unique_ptr<MultimodalProcessorBase> create_multimodal_processor(
 }
 
 std::unique_ptr<CausalLM> create_llm_model(const ModelContext& context) {
+  // A checkpoint can have both text and multimodal factories.
+  if (context.get_model_args().supports_multimodal()) {
+    return create_vlm_model(context);
+  }
   if (!validate_implementation_selection(context)) {
     return nullptr;
   }
@@ -635,13 +639,6 @@ std::unique_ptr<CausalLM> create_llm_model(const ModelContext& context) {
              << " for model_impl=" << canonical_model_impl(model_impl);
 
   return nullptr;
-}
-
-std::unique_ptr<CausalLM> create_decoder_model(const ModelContext& context) {
-  // Both factories can be registered for the same checkpoint.
-  return context.get_model_args().supports_multimodal()
-             ? create_vlm_model(context)
-             : create_llm_model(context);
 }
 
 std::unique_ptr<CausalVLM> create_vlm_model(const ModelContext& context) {

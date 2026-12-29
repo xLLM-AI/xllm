@@ -52,10 +52,10 @@ namespace xllm {
 namespace {
 
 template <typename Response>
-bool encode_decoder_output(const ForwardOutput& output,
-                           const std::vector<SpeculativeTokenStats>& stats,
-                           Response* response,
-                           butil::IOBuf* attachment) {
+bool encode_output(const ForwardOutput& output,
+                   const std::vector<SpeculativeTokenStats>& stats,
+                   Response* response,
+                   butil::IOBuf* attachment) {
   if constexpr (std::is_same_v<Response, proto::VLMForwardResponse>) {
     return encode_vlm_output(output, stats, response, attachment);
   } else {
@@ -423,7 +423,7 @@ void WorkerService::create_polling_shm_thread(
   input_shm_manager_ = std::move(input_shm_manager);
   if (options_.backend() == "llm" || options_.backend() == "vlm") {
     polling_thread_ = std::make_unique<std::thread>(
-        &WorkerService::poll_decoder_shm, this, std::move(output_shm_manager));
+        &WorkerService::poll_shm, this, std::move(output_shm_manager));
   } else {
     LOG(FATAL) << "Unsupported worker backend " << options_.backend();
   }
@@ -468,10 +468,9 @@ void WorkerService::InitModel(::google::protobuf::RpcController* controller,
   return;
 }
 
-void WorkerService::collect_decoder_output(
-    const ForwardOutput& output,
-    ForwardOutput& cpu_output,
-    std::vector<SpeculativeTokenStats>& stats) {
+void WorkerService::collect_output(const ForwardOutput& output,
+                                   ForwardOutput& cpu_output,
+                                   std::vector<SpeculativeTokenStats>& stats) {
   cpu_output.prepared_token = output.prepared_token;
   cpu_output.json_object_errors = output.json_object_errors;
   const auto& sample = output.sample_output;
@@ -519,7 +518,7 @@ void WorkerService::collect_decoder_output(
     c10::StreamGuard stream_guard = stream_->set_stream_guard();
     if (output.ready_event != nullptr) {
       CHECK(stream_->wait_event(output.ready_event))
-          << "wait decoder output ready event failed";
+          << "Failed to wait for worker output";
     }
     copy_output_to_host();
     stream_->synchronize();
@@ -528,7 +527,7 @@ void WorkerService::collect_decoder_output(
       record_speculative_metrics(output, cpu_output.sample_output.next_tokens);
 }
 
-void WorkerService::step_decoder_model(
+void WorkerService::run_step(
     ForwardInput& input,
     ForwardOutput& cpu_output,
     std::vector<SpeculativeTokenStats>& speculative_token_stats) {
@@ -551,7 +550,7 @@ void WorkerService::step_decoder_model(
     if (!output.has_value()) {
       return;
     }
-    collect_decoder_output(*output, cpu_output, speculative_token_stats);
+    collect_output(*output, cpu_output, speculative_token_stats);
     return;
   }
   const auto int_options = torch::TensorOptions().device(torch::kCPU);
@@ -565,7 +564,7 @@ void WorkerService::step_decoder_model(
       torch::zeros({1, 1}, int_options.dtype(torch::kInt64));
 }
 
-void WorkerService::poll_decoder_shm(
+void WorkerService::poll_shm(
     std::unique_ptr<SharedMemoryTransport> output_shm_manager) {
   device_.set_device();
   // Graph updates must stay on the ordered worker stream.
@@ -583,10 +582,10 @@ void WorkerService::poll_decoder_shm(
     Timer timer;
     ForwardOutput cpu_output;
     std::vector<SpeculativeTokenStats> speculative_token_stats;
-    step_decoder_model(input, cpu_output, speculative_token_stats);
-    const bool write_ok = output_shm_manager->decoder_output_write(
-        cpu_output, speculative_token_stats);
-    CHECK(write_ok) << "Decoder worker output shared memory write failed";
+    run_step(input, cpu_output, speculative_token_stats);
+    const bool write_ok =
+        output_shm_manager->output_write(cpu_output, speculative_token_stats);
+    CHECK(write_ok) << "Failed to write worker output to shared memory";
     COUNTER_ADD(worker_service_latency_seconds, timer.elapsed_seconds());
   }
 }
@@ -596,7 +595,7 @@ void WorkerService::ExecuteLLMModel(
     const proto::LLMForwardRequest* request,
     proto::LLMForwardResponse* response,
     ::google::protobuf::Closure* done) {
-  execute_decoder_model(controller, request, response, done);
+  execute_model(controller, request, response, done);
 }
 
 void WorkerService::GetLastLLMStepResult(
@@ -604,7 +603,7 @@ void WorkerService::GetLastLLMStepResult(
     const proto::Empty* /*request*/,
     proto::LLMForwardResponse* response,
     ::google::protobuf::Closure* done) {
-  get_last_decoder_step_result(controller, response, done);
+  get_last_step_result(controller, response, done);
 }
 
 void WorkerService::ExecuteVLMModel(
@@ -612,7 +611,7 @@ void WorkerService::ExecuteVLMModel(
     const proto::VLMForwardRequest* request,
     proto::VLMForwardResponse* response,
     ::google::protobuf::Closure* done) {
-  execute_decoder_model(controller, request, response, done);
+  execute_model(controller, request, response, done);
 }
 
 void WorkerService::GetLastVLMStepResult(
@@ -620,15 +619,14 @@ void WorkerService::GetLastVLMStepResult(
     const proto::Empty* /*request*/,
     proto::VLMForwardResponse* response,
     ::google::protobuf::Closure* done) {
-  get_last_decoder_step_result(controller, response, done);
+  get_last_step_result(controller, response, done);
 }
 
 template <typename Request, typename Response>
-void WorkerService::execute_decoder_model(
-    ::google::protobuf::RpcController* controller,
-    const Request* request,
-    Response* response,
-    ::google::protobuf::Closure* done) {
+void WorkerService::execute_model(::google::protobuf::RpcController* controller,
+                                  const Request* request,
+                                  Response* response,
+                                  ::google::protobuf::Closure* done) {
   threadpool_->schedule([this, controller, request, response, done]() mutable {
     brpc::ClosureGuard done_guard(done);
     if (!initialized_) {
@@ -639,12 +637,12 @@ void WorkerService::execute_decoder_model(
         std::is_same_v<Response, proto::VLMForwardResponse>;
     if (options_.backend() != (use_vlm_transport ? "vlm" : "llm")) {
       controller->SetFailed(
-          "Decoder RPC does not match the configured backend");
+          "Forward RPC does not match the configured backend");
       return;
     }
     Timer timer;
     if (!request->has_packed_input()) {
-      controller->SetFailed("Decoder requires a packed input payload");
+      controller->SetFailed("Forward RPC requires a packed input payload");
       return;
     }
     ForwardInput input(use_vlm_transport);
@@ -656,18 +654,18 @@ void WorkerService::execute_decoder_model(
             ? input.from_packed_proto(request->packed_input())
             : input.from_packed_attachment(request->packed_input(), attachment);
     if (!decoded || input.uses_vlm_transport() != use_vlm_transport) {
-      controller->SetFailed("Invalid decoder input domain, schema, or layout");
+      controller->SetFailed("Invalid forward input domain, schema, or layout");
       return;
     }
     ForwardOutput cpu_output;
     std::vector<SpeculativeTokenStats> speculative_token_stats;
-    step_decoder_model(input, cpu_output, speculative_token_stats);
-    if (!encode_decoder_output(cpu_output,
-                               speculative_token_stats,
-                               response,
-                               &static_cast<brpc::Controller*>(controller)
-                                    ->response_attachment())) {
-      controller->SetFailed("Failed to serialize decoder model output");
+    run_step(input, cpu_output, speculative_token_stats);
+    if (!encode_output(cpu_output,
+                       speculative_token_stats,
+                       response,
+                       &static_cast<brpc::Controller*>(controller)
+                            ->response_attachment())) {
+      controller->SetFailed("Failed to serialize model output");
       return;
     }
     COUNTER_ADD(worker_service_latency_seconds, timer.elapsed_seconds());
@@ -675,7 +673,7 @@ void WorkerService::execute_decoder_model(
 }
 
 template <typename Response>
-void WorkerService::get_last_decoder_step_result(
+void WorkerService::get_last_step_result(
     ::google::protobuf::RpcController* controller,
     Response* response,
     ::google::protobuf::Closure* done) {
@@ -690,22 +688,22 @@ void WorkerService::get_last_decoder_step_result(
     if (options_.backend() != (use_vlm_transport ? "vlm" : "llm") ||
         !options_.enable_schedule_overlap()) {
       controller->SetFailed(
-          "Decoder last-step results require the matching overlap backend");
+          "Last-step results require the matching overlap backend");
       return;
     }
     auto output = std::move(worker_->get_last_step_result_async()).get();
     ForwardOutput cpu_output;
     std::vector<SpeculativeTokenStats> speculative_token_stats;
     if (output.has_value()) {
-      collect_decoder_output(*output, cpu_output, speculative_token_stats);
+      collect_output(*output, cpu_output, speculative_token_stats);
     }
     // Embedding-only results are valid completed outputs.
-    if (!encode_decoder_output(cpu_output,
-                               speculative_token_stats,
-                               response,
-                               &static_cast<brpc::Controller*>(controller)
-                                    ->response_attachment())) {
-      controller->SetFailed("Failed to serialize decoder last-step output");
+    if (!encode_output(cpu_output,
+                       speculative_token_stats,
+                       response,
+                       &static_cast<brpc::Controller*>(controller)
+                            ->response_attachment())) {
+      controller->SetFailed("Failed to serialize last-step output");
     }
   });
 }

@@ -41,25 +41,25 @@ void ServiceImplFactory::create(
     const std::vector<std::string>& model_versions) {
   const ServingMode mode = to_serving_mode(master->engine_type());
   if (mode != ServingMode::DIT) {
-    auto* decoder = dynamic_cast<LLMMaster*>(master);
-    CHECK(decoder != nullptr);
+    auto* llm_master = dynamic_cast<LLMMaster*>(master);
+    CHECK(llm_master != nullptr);
     service->anthropic_service_impl_ = std::make_unique<AnthropicServiceImpl>(
-        decoder, model_names, service->master_manager_);
+        llm_master, model_names, service->master_manager_);
     service->completion_service_impl_ = std::make_unique<CompletionServiceImpl>(
-        decoder, model_names, service->master_manager_);
+        llm_master, model_names, service->master_manager_);
     service->sample_service_impl_ = std::make_unique<SampleServiceImpl>(
-        decoder, model_names, service->master_manager_);
+        llm_master, model_names, service->master_manager_);
     service->chat_service_impl_ =
         std::make_unique<ChatServiceImpl>(service->master_manager_);
     if (mode == ServingMode::VLM) {
       service->mm_embedding_service_impl_ =
-          std::make_unique<MMEmbeddingServiceImpl>(decoder, model_names);
+          std::make_unique<MMEmbeddingServiceImpl>(llm_master, model_names);
       service->audio_transcription_service_impl_ =
           std::make_unique<SpeechToTextServiceImpl>(
-              decoder, model_names, SpeechToTextTask::TRANSCRIBE);
+              llm_master, model_names, SpeechToTextTask::TRANSCRIBE);
       service->audio_translation_service_impl_ =
           std::make_unique<SpeechToTextServiceImpl>(
-              decoder, model_names, SpeechToTextTask::TRANSLATE);
+              llm_master, model_names, SpeechToTextTask::TRANSLATE);
     }
   }
 

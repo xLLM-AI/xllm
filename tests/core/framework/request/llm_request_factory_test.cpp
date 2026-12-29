@@ -1309,7 +1309,7 @@ TEST_F(LLMTextBatchTest, LlmBackendPreservesErrorsAndSlotsInMixedBatch) {
   EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
 }
 
-TEST_F(LLMTextBatchTest, RejectsOnlyMediaRowsOnATextDecoder) {
+TEST_F(LLMTextBatchTest, RejectsOnlyMediaRowsOnATextOnlyModel) {
   auto factory = make_factory();
   acquire_slots(/*count=*/3);
   std::vector<MMData> data(3);

@@ -370,7 +370,7 @@ TEST_F(RpcChannelTest, RoutesLLMInputToItsOwnRpc) {
   ForwardInput input;
   folly::Promise<std::optional<RawForwardOutput>> promise;
   auto future = promise.getSemiFuture();
-  channel_.execute_decoder_model_async(input, promise);
+  channel_.execute_model_async(input, promise);
   const auto output = std::move(future).get();
   ASSERT_TRUE(output.has_value());
   ASSERT_EQ(output->outputs.size(), 1);
@@ -440,7 +440,7 @@ TEST_F(RpcChannelTest, RoutesVLMInputToItsOwnRpc) {
   ForwardInput input(/*is_multimodal=*/true);
   folly::Promise<std::optional<RawForwardOutput>> promise;
   auto future = promise.getSemiFuture();
-  channel_.execute_decoder_model_async(input, promise);
+  channel_.execute_model_async(input, promise);
   const auto output = std::move(future).get();
   ASSERT_TRUE(output.has_value());
   ASSERT_EQ(output->outputs.size(), 1);

@@ -106,18 +106,18 @@ PackedForwardCodec SharedMemoryTransport::codec() const {
   return PackedForwardCodec(payload_data(), payload_capacity(), stream_.get());
 }
 
-bool SharedMemoryTransport::decoder_output_write(
+bool SharedMemoryTransport::output_write(
     const ForwardOutput& output,
     const std::vector<SpeculativeTokenStats>& stats) {
-  if (!codec().write_token_output(output, stats, "decoder")) {
+  if (!codec().write_token_output(output, stats, "LLM")) {
     return false;
   }
   publish();
   return true;
 }
-bool SharedMemoryTransport::decoder_output_read(RawForwardOutput& output) {
+bool SharedMemoryTransport::output_read(RawForwardOutput& output) {
   wait_for_output();
-  return codec().read_token_output(output, "decoder");
+  return codec().read_token_output(output, "LLM");
 }
 
 void SharedMemoryTransport::clear() { std::memset(base_address(), 0, size()); }

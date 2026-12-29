@@ -102,7 +102,7 @@ constexpr int32_t kBlockSize = 128;
 constexpr uint32_t kNumBlocks = 16384;
 constexpr uint32_t kMaxSeqsPerBatch = 1024;
 constexpr size_t kDecodePromptTokens = 512;
-// Match the thread pool that ForwardInputFactory uses to build decoder inputs.
+// Match the thread pool that ForwardInputFactory uses to build model inputs.
 constexpr size_t kForwardInputThreads = 16;
 
 // Token ids that do not repeat for ~4M requests (ids are never fed to a model

@@ -129,7 +129,7 @@ RemoteWorker::step_remote_async(
                         input = input.clone(),
                         encoding = std::move(encoding),
                         promise = std::move(promise)]() mutable {
-    transport_->execute_decoder_model_async(input, promise, encoding.get());
+    transport_->execute_model_async(input, promise, encoding.get());
   });
   return future;
 }

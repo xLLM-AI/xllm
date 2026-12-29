@@ -574,14 +574,14 @@ void RpcChannel::prefetch_from_storage(const StoragePrefetchRequest& request,
 
 namespace {
 
-using DecoderPromise = folly::Promise<std::optional<RawForwardOutput>>;
+using ForwardPromise = folly::Promise<std::optional<RawForwardOutput>>;
 
 template <typename Response>
-bool finish_decoder_rpc(brpc::Controller& controller,
+bool finish_forward_rpc(brpc::Controller& controller,
                         const Response& response,
-                        DecoderPromise& promise) {
+                        ForwardPromise& promise) {
   if (controller.Failed()) {
-    LOG(ERROR) << "Decoder RPC failed: " << controller.ErrorText();
+    LOG(ERROR) << "Forward RPC failed: " << controller.ErrorText();
     promise.setValue(std::nullopt);
     return false;
   }
@@ -604,30 +604,30 @@ bool finish_decoder_rpc(brpc::Controller& controller,
 }
 
 template <typename Response>
-class DecoderClosure final : public google::protobuf::Closure {
+class ForwardClosure final : public google::protobuf::Closure {
  public:
   void Run() override {
-    std::unique_ptr<DecoderClosure> self(this);
-    finish_decoder_rpc(controller, response, promise);
+    std::unique_ptr<ForwardClosure> self(this);
+    finish_forward_rpc(controller, response, promise);
   }
 
   Response response;
   brpc::Controller controller;
-  DecoderPromise promise;
+  ForwardPromise promise;
 };
 
 template <typename Request, typename Response>
-void submit_decoder_rpc(proto::DistributeWorker_Stub& stub,
+void submit_forward_rpc(proto::DistributeWorker_Stub& stub,
                         void (proto::DistributeWorker_Stub::*method)(
                             google::protobuf::RpcController*,
                             const Request*,
                             Response*,
                             google::protobuf::Closure*),
                         const ForwardInput& input,
-                        DecoderPromise& promise,
+                        ForwardPromise& promise,
                         ForwardInputEncoding* encoding) {
   Request request;
-  auto done = std::make_unique<DecoderClosure<Response>>();
+  auto done = std::make_unique<ForwardClosure<Response>>();
   auto& attachment = done->controller.request_attachment();
   const bool encoded =
       encoding
@@ -646,17 +646,17 @@ void submit_decoder_rpc(proto::DistributeWorker_Stub& stub,
 
 }  // namespace
 
-void RpcChannel::execute_decoder_model_async(const ForwardInput& input,
-                                             DecoderPromise& promise,
-                                             ForwardInputEncoding* encoding) {
+void RpcChannel::execute_model_async(const ForwardInput& input,
+                                     ForwardPromise& promise,
+                                     ForwardInputEncoding* encoding) {
   if (input.uses_vlm_transport()) {
-    submit_decoder_rpc(*stub_,
+    submit_forward_rpc(*stub_,
                        &proto::DistributeWorker_Stub::ExecuteVLMModel,
                        input,
                        promise,
                        encoding);
   } else {
-    submit_decoder_rpc(*stub_,
+    submit_forward_rpc(*stub_,
                        &proto::DistributeWorker_Stub::ExecuteLLMModel,
                        input,
                        promise,
@@ -664,7 +664,7 @@ void RpcChannel::execute_decoder_model_async(const ForwardInput& input,
   }
 }
 
-bool RpcChannel::get_last_step_result_async(DecoderPromise& promise) {
+bool RpcChannel::get_last_step_result_async(ForwardPromise& promise) {
   // Overlap retrieval has no input payload. Use the wire format configured
   // when this worker's channel was opened.
   proto::Empty request;
@@ -672,11 +672,11 @@ bool RpcChannel::get_last_step_result_async(DecoderPromise& promise) {
   if (use_vlm_transport_) {
     proto::VLMForwardResponse response;
     stub_->GetLastVLMStepResult(&controller, &request, &response, nullptr);
-    return finish_decoder_rpc(controller, response, promise);
+    return finish_forward_rpc(controller, response, promise);
   }
   proto::LLMForwardResponse response;
   stub_->GetLastLLMStepResult(&controller, &request, &response, nullptr);
-  return finish_decoder_rpc(controller, response, promise);
+  return finish_forward_rpc(controller, response, promise);
 }
 
 void InitModelClosure::Run() {

@@ -222,8 +222,6 @@ std::unique_ptr<CausalLM> create_llm_model(const ModelContext& context);
 
 std::unique_ptr<CausalVLM> create_vlm_model(const ModelContext& context);
 
-std::unique_ptr<CausalLM> create_decoder_model(const ModelContext& context);
-
 // Macro to register a model with the ModelRegistry
 #define REGISTER_CAUSAL_MODEL_WITH_VARNAME(                        \
     VarName, ModelType, ModelClass, ...)                           \

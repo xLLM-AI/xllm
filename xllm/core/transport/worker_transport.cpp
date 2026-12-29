@@ -115,11 +115,11 @@ bool WorkerTransport::pull_kv_blocks(
   return channel_->pull_kv_blocks(src_cluster_id, src_addr, mappings);
 }
 
-void WorkerTransport::execute_decoder_model_async(
+void WorkerTransport::execute_model_async(
     const ForwardInput& input,
     folly::Promise<std::optional<RawForwardOutput>>& promise,
     ForwardInputEncoding* encoding) {
-  channel_->execute_decoder_model_async(input, promise, encoding);
+  channel_->execute_model_async(input, promise, encoding);
 }
 
 bool WorkerTransport::process_group_test() {

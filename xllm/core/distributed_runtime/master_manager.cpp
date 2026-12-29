@@ -160,7 +160,7 @@ bool MasterManager::fork_master(const Options& options,
   if (!can_fork) {
     if (error_message != nullptr) {
       *error_message =
-          "fork master requires a text decoder or a Python multimodal model";
+          "fork master requires a text-only model or a Python multimodal model";
     }
     return false;
   }
@@ -435,8 +435,8 @@ Status MasterManager::start_profile() {
             "--enable_online_profile=true."};
   }
 
-  auto* decoder = dynamic_cast<LLMMaster*>(master.get());
-  if (decoder == nullptr || !decoder->start_profile()) {
+  auto* llm_master = dynamic_cast<LLMMaster*>(master.get());
+  if (llm_master == nullptr || !llm_master->start_profile()) {
     return {StatusCode::UNKNOWN, "Failed to start profiler"};
   }
   return {};
@@ -454,8 +454,8 @@ Status MasterManager::stop_profile() {
             "--enable_online_profile=true."};
   }
 
-  auto* decoder = dynamic_cast<LLMMaster*>(master.get());
-  if (decoder == nullptr || !decoder->stop_profile()) {
+  auto* llm_master = dynamic_cast<LLMMaster*>(master.get());
+  if (llm_master == nullptr || !llm_master->stop_profile()) {
     return {StatusCode::UNKNOWN, "Failed to stop profiler"};
   }
   return {};

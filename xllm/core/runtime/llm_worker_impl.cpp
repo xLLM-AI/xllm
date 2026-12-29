@@ -98,8 +98,7 @@ torch::Tensor selected_token_positions(const ForwardInput& input) {
   return indices + offsets.index_select(/*dim=*/0, sequences);
 }
 
-SampleOutput sample_decoder_tokens(torch::Tensor& logits,
-                                   const ForwardInput& input) {
+SampleOutput sample_tokens(torch::Tensor& logits, const ForwardInput& input) {
   const auto& params = input.sampling_params;
   if (!params.min_token_positions().defined()) {
     return sample(logits, params);
@@ -145,7 +144,7 @@ bool LLMWorkerImpl::init_model(ModelContext& context) {
 
 #if defined(USE_CUDA) || defined(USE_MUSA)
   // A speculative worker can construct layers on a different thread from
-  // its decoder pool. FlashInfer keeps the workspace thread-local. Python
+  // its worker thread pool. FlashInfer keeps the workspace thread-local. Python
   // owns its own TVM-FFI registrations and must skip the native workspace.
   if (!ModelConfig::is_python_model_impl(context.get_model_impl())) {
     auto& ws = ::xllm::layer::flashinfer::FlashinferWorkspace::get_instance();
@@ -157,7 +156,7 @@ bool LLMWorkerImpl::init_model(ModelContext& context) {
 
   context.set_encoder_embedding_mode(false);
   CHECK(model_ == nullptr) << "Model is already initialized.";
-  model_ = create_decoder_model(context);
+  model_ = create_llm_model(context);
   CHECK(model_ != nullptr) << "Failed to create model.";
   // Only the target consumes expert migration commands.
   if (options_.eplb_worker_config().enabled && !options_.is_draft_engine()) {
@@ -326,7 +325,7 @@ std::optional<ForwardOutput> LLMWorkerImpl::step_internal(
           prepare_sampling();
         }
         AUTO_COUNTER(execution_latency_seconds_sampling);
-        output.sample_output = sample_decoder_tokens(logits, input);
+        output.sample_output = sample_tokens(logits, input);
       }
       output.logits = logits;
     }
