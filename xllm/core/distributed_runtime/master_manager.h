@@ -28,6 +28,7 @@ limitations under the License.
 
 namespace xllm {
 
+class LLMMaster;
 class Master;
 
 // Owns and routes the masters hosted by one API service process. A model id is
@@ -50,6 +51,7 @@ class MasterManager final {
 
   bool has_master(const std::string& model_id) const;
   MasterHandle find_master(const std::string& model_id) const;
+  std::shared_ptr<LLMMaster> find_llm_master(const std::string& model_id) const;
   MasterHandle default_master() const;
   std::vector<std::string> model_ids() const;
 

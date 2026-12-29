@@ -21,6 +21,7 @@ limitations under the License.
 #include <glog/logging.h>
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <unordered_set>
 #include <utility>
@@ -101,7 +102,7 @@ bool send_result_to_client_brpc(const std::shared_ptr<ChatCall>& call,
 }
 
 OutputCallback make_service_chat_callback(
-    std::shared_ptr<Master> master,
+    std::shared_ptr<LLMMaster> master,
     const std::string& service_request_id,
     const std::string& target_xservice_addr,
     bool stream) {
@@ -127,7 +128,7 @@ bool has_tool_call_parser(const Options& options) {
 template <typename CallType>
 OutputCallback make_http_chat_callback(const std::shared_ptr<CallType>& call,
                                        const RequestParams& params,
-                                       std::shared_ptr<Master> master) {
+                                       std::shared_ptr<LLMMaster> master) {
   const auto& options = master->options();
   const auto& request = call->request();
   const std::string tool_call_parser_format =
@@ -197,28 +198,21 @@ ChatServiceImpl::ChatServiceImpl(std::shared_ptr<MasterManager> master_manager)
   CHECK(master_manager_ != nullptr);
 }
 
-std::optional<GenerationMaster> ChatServiceImpl::get_model_master(
-    const std::string& model) const {
-  return GenerationMaster::from(master_manager_->find_master(model));
-}
-
 void ChatServiceImpl::process_async_rpc_impl(
     const proto::ChatRequest* request) {
-  process_request_from_service(*request, get_model_master(request->model()));
+  process_request_from_service(
+      *request, master_manager_->find_llm_master(request->model()));
 }
 
 void ChatServiceImpl::process_request_from_service(
     const proto::ChatRequest& rpc_request,
-    std::optional<GenerationMaster> master,
+    std::shared_ptr<LLMMaster> master,
     const std::string& x_request_id,
     const std::string& x_request_time) {
   const auto& service_request_id = rpc_request.service_request_id();
   const auto& target_xservice_addr = rpc_request.source_xservice_addr();
-  auto callback =
-      make_service_chat_callback(master ? master->handle() : nullptr,
-                                 service_request_id,
-                                 target_xservice_addr,
-                                 rpc_request.stream());
+  auto callback = make_service_chat_callback(
+      master, service_request_id, target_xservice_addr, rpc_request.stream());
   if (!master) {
     CALLBACK_WITH_ERROR(StatusCode::UNKNOWN,
                         "Model not supported",
@@ -287,7 +281,7 @@ void ChatServiceImpl::process_request_from_service(
 }
 
 void ChatServiceImpl::process_http(std::shared_ptr<ChatCall> call,
-                                   GenerationMaster master,
+                                   std::shared_ptr<LLMMaster> master,
                                    std::string_view raw_body) {
   const auto& request = call->request();
   if (request.has_routing()) {
@@ -298,7 +292,7 @@ void ChatServiceImpl::process_http(std::shared_ptr<ChatCall> call,
     call->accept_async();
     return;
   }
-  const Status admission = master.get_rate_limiter()->acquire();
+  const Status admission = master->get_rate_limiter()->acquire();
   if (!admission.ok()) {
     call->finish_with_error(admission.code(), admission.message());
     return;
@@ -306,8 +300,8 @@ void ChatServiceImpl::process_http(std::shared_ptr<ChatCall> call,
   RequestParams params(request,
                        call->get_x_request_id(),
                        call->get_x_request_time(),
-                       has_tool_call_parser(master.options()));
-  auto callback = make_http_chat_callback(call, params, master.handle());
+                       has_tool_call_parser(master->options()));
+  auto callback = make_http_chat_callback(call, params, master);
   // Keep the parser's protobuf tools. Only rendering needs the original
   // JSON key order and integer types lost in protobuf Struct.
   if (!raw_body.empty() && params.tools.size() == request.tools_size()) {
@@ -324,11 +318,11 @@ void ChatServiceImpl::process_http(std::shared_ptr<ChatCall> call,
       }
     }
   }
-  master.handle_request(mm_service_utils::build_text_messages(request),
-                        /*tokens=*/std::nullopt,
-                        std::move(params),
-                        call.get(),
-                        std::move(callback));
+  master->handle_request(mm_service_utils::build_text_messages(request),
+                         /*tokens=*/std::nullopt,
+                         std::move(params),
+                         call.get(),
+                         std::move(callback));
 }
 
 void ChatServiceImpl::process_http(std::shared_ptr<MMChatCall> call,

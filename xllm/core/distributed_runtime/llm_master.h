@@ -146,7 +146,19 @@ class LLMMaster final : public Master {
   bool link_p2p(const std::vector<std::string>& remote_addrs);
   bool unlink_p2p(const std::vector<std::string>& remote_addrs);
 
-  bool supports_multimodal() const { return processor_->supports_multimodal(); }
+  bool supports_multimodal() const {
+    return processor_ && processor_->supports_multimodal();
+  }
+
+  bool supports_image_input() const {
+    return supports_multimodal() && model_args_.image_token_id() != 0;
+  }
+
+  bool supports_text_embeddings() const {
+    return options_.task_type() == "embed" &&
+           (!supports_multimodal() ||
+            !options_.enable_return_mm_full_embeddings());
+  }
 
   int32_t get_image_limit() const { return options_.limit_image_per_prompt(); }
 

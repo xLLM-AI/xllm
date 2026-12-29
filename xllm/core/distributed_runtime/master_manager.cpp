@@ -153,6 +153,11 @@ MasterManager::MasterHandle MasterManager::find_master(
   return it->second;
 }
 
+std::shared_ptr<LLMMaster> MasterManager::find_llm_master(
+    const std::string& model_id) const {
+  return std::dynamic_pointer_cast<LLMMaster>(find_master(model_id));
+}
+
 MasterManager::MasterHandle MasterManager::default_master() const {
   std::shared_lock<std::shared_mutex> lock(mutex_);
   if (default_model_.empty()) {

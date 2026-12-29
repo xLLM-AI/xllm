@@ -25,6 +25,7 @@ limitations under the License.
 #include <json2pb/json_to_pb.h>
 #include <json2pb/pb_to_json.h>
 
+#include <memory>
 #include <type_traits>
 #include <utility>
 
@@ -46,7 +47,6 @@ limitations under the License.
 #include "api_service/rpc_request_metrics.h"
 #include "api_service/sample_service_impl.h"
 #include "api_service/service_impl_factory.h"
-#include "api_service/serving_mode.h"
 #include "api_service/speech_to_text_service_impl.h"
 #include "chat.pb.h"
 #include "common.pb.h"
@@ -54,6 +54,7 @@ limitations under the License.
 #include "core/common/constants.h"
 #include "core/common/metrics.h"
 #include "core/common/types.h"
+#include "core/distributed_runtime/llm_master.h"
 #include "core/distributed_runtime/master_manager.h"
 #include "core/distributed_runtime/xservice_client.h"
 #include "core/framework/config/distributed_config.h"
@@ -306,18 +307,18 @@ void APIService::SampleHttp(::google::protobuf::RpcController* controller,
 
 namespace {
 
-template <typename ChatCall, typename SelectedMaster>
+template <typename ChatCall>
 void chat_completions_http_impl(ChatServiceImpl& service,
                                 xllm::ClosureGuard& guard,
                                 brpc::Controller* ctrl,
                                 std::string normalized,
-                                SelectedMaster master,
+                                std::shared_ptr<LLMMaster> master,
                                 const std::string& system_fingerprint) {
-  constexpr ServingMode mode = std::is_same_v<ChatCall, MMChatCall>
-                                   ? ServingMode::VLM
-                                   : ServingMode::LLM;
+  using Parser = std::conditional_t<std::is_same_v<ChatCall, MMChatCall>,
+                                    MultimodalChatJsonParser,
+                                    TextChatJsonParser>;
   auto [preprocess_status, processed_json] =
-      ChatJsonParser::get(mode).preprocess(std::move(normalized));
+      Parser{}.preprocess(std::move(normalized));
   if (!preprocess_status.ok()) {
     api_service::write_openai_error(
         ctrl, preprocess_status.code(), preprocess_status.message());
@@ -459,7 +460,7 @@ void APIService::ChatCompletionsHttp(
     return;
   }
 
-  auto master = chat_service_impl_->get_model_master(model);
+  auto master = master_manager_->find_llm_master(model);
   if (!master) {
     api_service::write_openai_error(ctrl,
                                     StatusCode::NOT_FOUND,
@@ -467,12 +468,12 @@ void APIService::ChatCompletionsHttp(
                                     "model");
     return;
   }
-  if (auto multimodal_master = master->multimodal_chat_master()) {
+  if (master->supports_multimodal()) {
     chat_completions_http_impl<MMChatCall>(*chat_service_impl_,
                                            done_guard,
                                            ctrl,
                                            std::move(normalized),
-                                           std::move(multimodal_master),
+                                           std::move(master),
                                            system_fingerprint_);
     return;
   }
@@ -487,7 +488,7 @@ void APIService::ChatCompletionsHttp(
                                        done_guard,
                                        ctrl,
                                        std::move(normalized),
-                                       std::move(*master),
+                                       std::move(master),
                                        system_fingerprint_);
 }
 

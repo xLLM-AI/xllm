@@ -23,12 +23,12 @@ limitations under the License.
 
 #include <algorithm>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <utility>
 
 #include "api_service/completion_response_builder.h"
-#include "api_service/generation_master.h"
 #include "api_service/openai_batch.h"
 #include "api_service/openai_json.h"
 #include "api_service/response_usage.h"
@@ -107,11 +107,6 @@ CompletionServiceImpl::CompletionServiceImpl(
   CHECK(master_manager_ != nullptr);
 }
 
-std::optional<GenerationMaster> CompletionServiceImpl::get_model_master(
-    const std::string& model) const {
-  return GenerationMaster::from(master_manager_->find_master(model));
-}
-
 // complete_async for brpc from xllm_service
 void CompletionServiceImpl::process_async_rpc_impl(
     const proto::CompletionRequest* request) {
@@ -137,7 +132,7 @@ void CompletionServiceImpl::process_request_from_service(
     return results.size() == 1 && results.front();
   };
   const auto& model = rpc_request.model();
-  auto master = get_model_master(model);
+  auto master = master_manager_->find_llm_master(model);
   if (unlikely(!master)) {
     CALLBACK_WITH_ERROR(StatusCode::UNKNOWN,
                         "Model not supported",
@@ -220,7 +215,7 @@ void CompletionServiceImpl::process_async_impl(
     return;
   }
   const auto& model = rpc_request.model();
-  auto master = get_model_master(model);
+  auto master = master_manager_->find_llm_master(model);
   if (unlikely(!master)) {
     call->finish_with_error(StatusCode::NOT_FOUND,
                             "The model `" + model + "` does not exist.",

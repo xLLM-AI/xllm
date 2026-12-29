@@ -18,14 +18,11 @@ limitations under the License.
 #include <string>
 #include <utility>
 
-#include "api_service/serving_mode.h"
 #include "core/common/types.h"
 
 namespace xllm {
 
-// Normalizes OpenAI-style chat JSON before protobuf parsing. LLM backends
-// collapse text-only content arrays into a single string; VLM backends pass
-// JSON through for downstream multimodal handling.
+// Normalizes chat JSON for the request's protobuf schema.
 class ChatJsonParser {
  public:
   virtual ~ChatJsonParser() = default;
@@ -33,24 +30,18 @@ class ChatJsonParser {
   [[nodiscard]] virtual std::pair<Status, std::string> preprocess(
       std::string json_str) const = 0;
 
-  // Returns the singleton parser for the given serving mode.
-  // LLM → LlmChatJsonParser, VLM → VlmChatJsonParser.
-  static const ChatJsonParser& get(ServingMode mode);
-
-  // Returns the Anthropic protocol parser (separate from serving mode).
   static const ChatJsonParser& anthropic();
 };
 
-// Text-only backend: combines array content items of type "text" into one
-// string; rejects non-text parts (e.g. image_url).
-class LlmChatJsonParser final : public ChatJsonParser {
+// Combine text parts into one string and reject non-text parts.
+class TextChatJsonParser final : public ChatJsonParser {
  public:
   std::pair<Status, std::string> preprocess(
       std::string json_str) const override;
 };
 
-// Multimodal backend: no preprocessing; array content stays as-is.
-class VlmChatJsonParser final : public ChatJsonParser {
+// Preserve multimodal content arrays and wrap plain text as a text part.
+class MultimodalChatJsonParser final : public ChatJsonParser {
  public:
   std::pair<Status, std::string> preprocess(
       std::string json_str) const override;

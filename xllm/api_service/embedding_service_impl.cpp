@@ -18,10 +18,10 @@ limitations under the License.
 #include <glog/logging.h>
 
 #include <algorithm>
+#include <optional>
 #include <string>
 
 #include "api_service/embedding_output_builder.h"
-#include "api_service/generation_master.h"
 #include "api_service/mm_service_utils.h"
 #include "api_service/openai_batch.h"
 #include "common/instance_name.h"
@@ -103,7 +103,7 @@ void EmbeddingServiceImpl::process_async_impl(
   const auto& rpc_request = call->request();
   // check if model is supported
   const auto& model = rpc_request.model();
-  auto master = GenerationMaster::from(master_manager_->find_master(model));
+  auto master = master_manager_->find_llm_master(model);
   if (!master) {
     call->finish_with_error(StatusCode::NOT_FOUND,
                             "The model `" + model + "` does not exist.",

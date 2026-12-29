@@ -17,17 +17,16 @@ limitations under the License.
 #pragma once
 
 #include <memory>
-#include <optional>
 #include <string>
 #include <string_view>
 
-#include "api_service/generation_master.h"
 #include "api_service/stream_call.h"
 #include "chat.pb.h"
 #include "multimodal.pb.h"
 
 namespace xllm {
 
+class LLMMaster;
 class MasterManager;
 
 using ChatCall = StreamCall<proto::ChatRequest, proto::ChatResponse>;
@@ -37,10 +36,8 @@ class ChatServiceImpl final {
  public:
   explicit ChatServiceImpl(std::shared_ptr<MasterManager> master_manager);
 
-  std::optional<GenerationMaster> get_model_master(
-      const std::string& model) const;
   void process_http(std::shared_ptr<ChatCall> call,
-                    GenerationMaster master,
+                    std::shared_ptr<LLMMaster> master,
                     std::string_view raw_body = {});
   void process_http(std::shared_ptr<MMChatCall> call,
                     std::shared_ptr<LLMMaster> master);
@@ -48,7 +45,7 @@ class ChatServiceImpl final {
 
  private:
   void process_request_from_service(const proto::ChatRequest& request,
-                                    std::optional<GenerationMaster> master,
+                                    std::shared_ptr<LLMMaster> master,
                                     const std::string& x_request_id = "",
                                     const std::string& x_request_time = "");
 
