@@ -116,13 +116,7 @@ void Device::init_device_context() const {
     // the interpreter state. The master constructors release the GIL
     // during engine init, so acquiring it here cannot deadlock. Standalone
     // binaries without a live interpreter keep the legacy behavior.
-    if (Py_IsInitialized()) {
-      PyGILState_STATE gil_state = PyGILState_Ensure();
-      torch_npu::init_npu(index());
-      PyGILState_Release(gil_state);
-    } else {
-      torch_npu::init_npu(index());
-    }
+    c10_npu::SetDevice(index());
   }
 #endif
 }

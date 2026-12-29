@@ -19,8 +19,10 @@ limitations under the License.
 #include <torch/torch.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -37,6 +39,8 @@ limitations under the License.
 #if defined(USE_NPU)
 #include "core/layers/npu/loader/rolling_weight_buffer.h"
 #endif
+#include "models/dit/acceleration/h3_acceleration.h"
+#include "models/dit/acceleration/h3_evaluation.h"
 #include "models/dit/autoencoders/autoencoder_kl_minimax_h3_audio.h"
 #include "models/dit/autoencoders/autoencoder_kl_minimax_h3_video.h"
 #include "models/dit/processors/minimax_h3_audio_processor.h"
@@ -61,6 +65,9 @@ class MiniMaxH3PipelineImpl final : public torch::nn::Module {
   explicit MiniMaxH3PipelineImpl(const DiTModelContext& context)
       : options_(context.get_tensor_options()),
         tp_group_(context.get_parallel_args().dit_tp_group_),
+        sp_group_(context.get_parallel_args().dit_sp_group_),
+        cfg_group_(context.get_parallel_args().dit_cfg_group_),
+        rank_(context.get_parallel_args().rank()),
         vae_group_(context.get_parallel_args().dit_vae_group_),
         is_tp_driver_(tp_group_ == nullptr || tp_group_->rank() == 0),
         is_vae_parallel_enabled_(vae_group_ != nullptr &&
@@ -136,6 +143,46 @@ class MiniMaxH3PipelineImpl final : public torch::nn::Module {
 
   DiTForwardOutput forward(const DiTModelParams& input) {
     torch::NoGradGuard no_grad;
+    std::unique_ptr<h3::Evaluation> evaluation;
+    int64_t cache_after_bytes = 0;
+    const int64_t request_id = request_sequence_.fetch_add(1);
+    const char* directory = std::getenv("XLLM_H3_EVAL_DIR");
+    if (task_type_ == "fl2va" && directory != nullptr && *directory != '\0') {
+      const auto embed = input.tensor_sources.get_named_tensor("prompt_embed");
+      if (embed.has_value()) {
+        const int64_t* id = get_tensor_parameter<int64_t>(
+            embed->get().parameters, "h3_eval_id");
+        if (id != nullptr) {
+          const auto& params = input.generation_params;
+          evaluation = std::make_unique<h3::Evaluation>(
+              *id,
+              rank_,
+              params.seed_is_set ? params.seed : 42,
+              audio_processor_->sampling_rate(),
+              acceleration_.enabled,
+              acceleration_.threshold,
+              acceleration_.power,
+              options_.device());
+        }
+      }
+    }
+    DiTForwardOutput result =
+        run_request(input, request_id, evaluation.get(), cache_after_bytes);
+    if (evaluation) {
+      evaluation->write(cache_after_bytes);
+      if (rank_ == 0) {
+        evaluation->write_media(result.tensors.at(0),
+                                result.audio_tensors.at(0));
+      }
+    }
+    return result;
+  }
+
+ private:
+  DiTForwardOutput run_request(const DiTModelParams& input,
+                               int64_t request_id,
+                               h3::Evaluation* evaluation,
+                               int64_t& cache_after_bytes) {
     CHECK_EQ(input.batch_size, 1)
         << "MiniMax-H3 native T2VA currently supports batch_size=1";
     // The request boundary already rejects num_videos_per_prompt != 1; this
@@ -289,17 +336,20 @@ class MiniMaxH3PipelineImpl final : public torch::nn::Module {
         transformer_->prepare_conditioning(prompt_embeds, layout.position_ids);
 
     const int64_t num_inference_steps = generation_params.num_inference_steps;
-    scheduler_.set_timesteps(num_inference_steps, options_.device());
-    audio_scheduler_.set_timesteps(num_inference_steps, options_.device());
-    CHECK_EQ(scheduler_.timesteps().numel(),
-             audio_scheduler_.timesteps().numel());
+    // Copy the loaded shifts, keeping both native cursors request-local.
+    MiniMaxH3Scheduler video_solver = scheduler_;
+    MiniMaxH3Scheduler audio_solver = audio_scheduler_;
+    video_solver.set_timesteps(num_inference_steps, options_.device());
+    audio_solver.set_timesteps(num_inference_steps, options_.device());
+    CHECK_EQ(video_solver.timesteps().numel(),
+             audio_solver.timesteps().numel());
     // Keep layout decisions on host scalars.  The schedules are fixed for the
     // denoising pass, so copying them once avoids a device synchronization on
     // every diffusion step.
     const torch::Tensor video_timesteps_cpu =
-        scheduler_.timesteps().to(torch::kCPU);
+        video_solver.timesteps().to(torch::kCPU);
     const torch::Tensor audio_timesteps_cpu =
-        audio_scheduler_.timesteps().to(torch::kCPU);
+        audio_solver.timesteps().to(torch::kCPU);
     std::function<void(int32_t)> before_layer_cb;
     std::function<void(int32_t)> after_layer_cb;
 #if defined(USE_NPU)
@@ -312,42 +362,128 @@ class MiniMaxH3PipelineImpl final : public torch::nn::Module {
       };
     }
 #endif
-    for (int64_t step = 0; step < scheduler_.timesteps().numel(); ++step) {
-      torch::Tensor video_timestep = scheduler_.timesteps()[step];
-      torch::Tensor audio_timestep = audio_scheduler_.timesteps()[step];
+    if (evaluation) {
+      for (ProcessGroup* group : {tp_group_, sp_group_, cfg_group_}) {
+        if (group != nullptr && group->world_size() > 1) {
+          group->barrier();
+        }
+      }
+      evaluation->begin(video_rows, audio_rows, prompt_embeds, text_token_tags);
+    }
+    std::unique_ptr<h3::Strategy> strategy;
+    if (acceleration_.enabled) {
+      h3::Request request{
+          request_id,
+          {latent_frames, latent_height / patch_h_, latent_width / patch_w_},
+          layout.num_condition_video_rows,
+          layout.num_condition_audio_rows};
+      strategy = h3::Strategy::initialize(
+          request,
+          acceleration_,
+          h3::solver_grid(video_timesteps_cpu),
+          h3::solver_grid(audio_timesteps_cpu),
+          [this](torch::Tensor& votes) { reduce_votes(votes); });
+    }
+    for (int64_t step = 0; step < video_solver.timesteps().numel(); ++step) {
+      torch::Tensor video_timestep = video_solver.timesteps()[step];
+      torch::Tensor audio_timestep = audio_solver.timesteps()[step];
       const double video_timestep_value =
           video_timesteps_cpu[step].item<double>();
       const double audio_timestep_value =
           audio_timesteps_cpu[step].item<double>();
-      MiniMaxH3TimestepLayout timestep_layout =
-          build_minimax_h3_timestep_layout(layout,
-                                           video_timestep,
-                                           audio_timestep,
-                                           video_timestep_value,
-                                           audio_timestep_value);
-      MiniMaxH3TransformerOutput prediction =
-          transformer_->forward(video_rows,
-                                audio_rows,
-                                conditioning,
-                                timestep_layout.timesteps,
-                                timestep_layout.indices,
-                                layout.position_ids,
-                                layout.token_tags,
-                                layout.video_indices,
-                                layout.audio_indices,
-                                layout.text_indices,
-                                before_layer_cb,
-                                after_layer_cb);
-      video_rows = step_generated_rows(video_rows,
-                                       prediction.sample,
-                                       layout.num_condition_video_rows,
-                                       scheduler_,
-                                       video_timestep);
-      audio_rows = step_generated_rows(audio_rows,
-                                       prediction.audio_sample,
-                                       layout.num_condition_audio_rows,
-                                       audio_scheduler_,
-                                       audio_timestep);
+      if (evaluation) {
+        evaluation->start_step(
+            step, video_timestep_value, audio_timestep_value);
+      }
+      const auto forward_dit = [&]() -> h3::Pair {
+        MiniMaxH3TimestepLayout timestep_layout =
+            build_minimax_h3_timestep_layout(layout,
+                                             video_timestep,
+                                             audio_timestep,
+                                             video_timestep_value,
+                                             audio_timestep_value);
+        MiniMaxH3TransformerOutput prediction =
+            transformer_->forward(video_rows,
+                                  audio_rows,
+                                  conditioning,
+                                  timestep_layout.timesteps,
+                                  timestep_layout.indices,
+                                  layout.position_ids,
+                                  layout.token_tags,
+                                  layout.video_indices,
+                                  layout.audio_indices,
+                                  layout.text_indices,
+                                  before_layer_cb,
+                                  after_layer_cb);
+        return {std::move(prediction.sample),
+                std::move(prediction.audio_sample)};
+      };
+      const auto mark_gate = [evaluation]() {
+        if (evaluation) {
+          evaluation->mark_gate();
+        }
+      };
+      if (!strategy) {
+        mark_gate();
+        const h3::Pair prediction = forward_dit();
+        if (evaluation) {
+          evaluation->mark_dit();
+          evaluation->mark_estimate();
+        }
+        video_rows = step_generated_rows(video_rows,
+                                         prediction.video,
+                                         layout.num_condition_video_rows,
+                                         video_solver,
+                                         video_timestep);
+        audio_rows = step_generated_rows(audio_rows,
+                                         prediction.audio,
+                                         layout.num_condition_audio_rows,
+                                         audio_solver,
+                                         audio_timestep);
+        if (evaluation) {
+          evaluation->mark_scheduler();
+          evaluation->mark_correction();
+          evaluation->mark_verify(true, "disabled", false, 0);
+        }
+        continue;
+      }
+      h3::Pair rows{video_rows, audio_rows};
+      const auto probe = [this, &video_timestep](const torch::Tensor& suffix) {
+        return transformer_->video_probe(suffix, video_timestep);
+      };
+      const h3::Decision decision =
+          strategy->before_step(step, rows, probe, mark_gate, forward_dit);
+      if (evaluation) {
+        evaluation->mark_dit();
+      }
+      const h3::Pair velocity = strategy->after_step(rows, decision);
+      const int64_t cache_bytes = evaluation ? strategy->bytes() : 0;
+      if (evaluation) {
+        evaluation->mark_estimate();
+      }
+      strategy->scheduler_step(rows, velocity, video_solver, audio_solver);
+      if (evaluation) {
+        evaluation->mark_scheduler();
+      }
+      const bool corrected = strategy->apply_correction(rows);
+      if (evaluation) {
+        evaluation->mark_correction();
+      }
+      CHECK(strategy->verify_step(step)) << "H3 solver divergence at " << step;
+      video_rows = std::move(rows.video);
+      audio_rows = std::move(rows.audio);
+      if (evaluation) {
+        evaluation->mark_verify(
+            decision.refresh, decision.reason, corrected, cache_bytes);
+      }
+    }
+    if (evaluation) {
+      evaluation->end();
+    }
+    if (strategy) {
+      strategy->reset();
+      cache_after_bytes = strategy->bytes();
+      strategy.reset();
     }
 
     if (!is_video_vae_worker_) {
@@ -403,6 +539,7 @@ class MiniMaxH3PipelineImpl final : public torch::nn::Module {
     return output;
   }
 
+ public:
   void load_model(std::unique_ptr<DiTModelLoader> loader) {
     CHECK(loader != nullptr) << "MiniMax-H3 loader must not be null";
     LOG(INFO) << "MiniMax-H3 " << task_type_ << " loading model from "
@@ -442,10 +579,44 @@ class MiniMaxH3PipelineImpl final : public torch::nn::Module {
     if (is_tp_driver_) {
       audio_vae_->to(options_.device(), torch::kFloat32);
     }
+    if (task_type_ == "fl2va") {
+      acceleration_ = h3::read_config();
+      validate_acceleration();
+    }
     LOG(INFO) << "MiniMax-H3 " << task_type_ << " native components loaded";
   }
 
  private:
+  void reduce_votes(torch::Tensor& votes) const {
+    for (ProcessGroup* group : {tp_group_, sp_group_, cfg_group_}) {
+      if (group != nullptr && group->world_size() > 1) {
+        group->allreduce(votes);
+      }
+    }
+  }
+
+  void validate_acceleration() const {
+    // Fan out the exact parameter bits once at load time. A mismatched
+    // enable switch must be caught before ranks enter different loops.
+    const torch::Tensor local =
+        torch::tensor({static_cast<double>(acceleration_.enabled),
+                       acceleration_.threshold,
+                       acceleration_.power},
+                      torch::kFloat64)
+            .view(torch::kInt32);
+    torch::Tensor root =
+        local.to(options_.device(), torch::kInt32, false, true);
+    for (ProcessGroup* group : {tp_group_, sp_group_, cfg_group_}) {
+      if (group != nullptr && group->world_size() > 1) {
+        group->broadcast(root, /*root_rank=*/0);
+      }
+    }
+    CHECK(torch::equal(local, root.cpu()))
+        << "Inconsistent H3 acceleration config";
+    CHECK(!acceleration_.enabled || !use_rolling_load_)
+        << "H3 gate needs resident first-block weights; disable rolling load";
+  }
+
   void validate_media_sources(const DiTMediaSources& media_sources) const {
     size_t image_count = 0;
     size_t video_count = 0;
@@ -1359,6 +1530,11 @@ class MiniMaxH3PipelineImpl final : public torch::nn::Module {
   }
 
   ProcessGroup* tp_group_ = nullptr;
+  ProcessGroup* sp_group_ = nullptr;
+  ProcessGroup* cfg_group_ = nullptr;
+  int32_t rank_ = 0;
+  std::atomic<int64_t> request_sequence_{0};
+  h3::Config acceleration_;
   ProcessGroup* vae_group_ = nullptr;
   bool is_tp_driver_ = true;
   bool use_rolling_load_ = false;
