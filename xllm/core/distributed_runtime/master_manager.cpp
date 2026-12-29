@@ -17,12 +17,16 @@ limitations under the License.
 
 #include <glog/logging.h>
 
+#include <atomic>
+#include <cstdint>
+#include <memory>
 #include <mutex>
 #include <utility>
 
 #include "core/distributed_runtime/llm_master.h"
 #include "core/distributed_runtime/master.h"
-#include "core/distributed_runtime/master_factory.h"
+#include "core/framework/config/load_config.h"
+#include "core/framework/model_loader/hf_model_config.h"
 
 namespace xllm {
 
@@ -30,6 +34,44 @@ namespace {
 
 MasterManager::MasterHandle make_external_master_handle(Master* master) {
   return MasterManager::MasterHandle(master, [](Master* /*unused*/) {});
+}
+
+std::shared_ptr<LLMMaster> fork_llm_master(const LLMMaster& master,
+                                           const Options& options) {
+  // Forked models share virtual weight storage.
+  if (!LoadConfig::get_instance().enable_vmm_weights()) {
+    LOG(WARNING) << "fork_master requires --enable_vmm_weights=true";
+    return nullptr;
+  }
+
+  static std::atomic<int64_t> server_idx{1};
+  Options new_options = master.options();
+
+  new_options.model_id() = options.model_id();
+  if (!options.model_path().empty()) {
+    new_options.model_path() = options.model_path();
+    if (!new_options.uses_python_model() && new_options.backend() == "vlm") {
+      const auto model_type =
+          get_model_type(new_options.model_path(), new_options.backend());
+      if (supports_multimodal(model_type, ModelLoadMode::ALLOW_MULTIMODAL)) {
+        LOG(WARNING) << "Cannot fork native multimodal weights: " << model_type;
+        return nullptr;
+      }
+    }
+  }
+  new_options.master_node_addr() = options.master_node_addr();
+  new_options.server_idx() = server_idx.fetch_add(1, std::memory_order_relaxed);
+  new_options.master_status() = options.master_status();
+  // Set nnodes and dp_size from fork request (tp_size * dp_size = nnodes)
+  if (options.nnodes() > 0 && new_options.nnodes() >= options.nnodes()) {
+    new_options.nnodes() = options.nnodes();
+  }
+  if (options.dp_size() > 0 && new_options.dp_size() >= options.dp_size()) {
+    new_options.dp_size() = options.dp_size();
+  }
+  auto new_master = std::make_shared<LLMMaster>(new_options);
+  new_master->run();
+  return new_master;
 }
 
 template <typename Function>
@@ -180,7 +222,7 @@ bool MasterManager::fork_master(const Options& options,
     }
   }
 
-  auto master = fork_generation_master(*primary_master, options);
+  auto master = fork_llm_master(*llm, options);
   if (master == nullptr) {
     if (error_message != nullptr) {
       *error_message = "Failed to fork master: " + options.model_id();
@@ -190,12 +232,8 @@ bool MasterManager::fork_master(const Options& options,
 
   // A forked master may start in a sleeping state. Reserve the sleeping
   // sentinel before publishing it so requests cannot race initialization.
-  const bool is_sleeping = dispatch_generation_master(
-      master.get(),
-      "Forked master does not support generation",
-      error_message,
-      [](auto* generation_master) { return generation_master->is_sleeping(); });
-  if (is_sleeping && !master->get_rate_limiter()->try_set_sleeping()) {
+  if (master->is_sleeping() &&
+      !master->get_rate_limiter()->try_set_sleeping()) {
     const int32_t num_requests =
         master->get_rate_limiter()->get_num_concurrent_requests();
     LOG(ERROR) << "Cannot sleep model " << options.model_id() << " with "
@@ -206,7 +244,6 @@ bool MasterManager::fork_master(const Options& options,
     return false;
   }
 
-  MasterHandle handle(std::move(master));
   std::unique_lock<std::shared_mutex> lock(mutex_);
   if (shutdown_started_) {
     if (error_message != nullptr) {
@@ -214,7 +251,7 @@ bool MasterManager::fork_master(const Options& options,
     }
     return false;
   }
-  if (!masters_.emplace(options.model_id(), std::move(handle)).second) {
+  if (!masters_.emplace(options.model_id(), std::move(master)).second) {
     LOG(INFO) << "Master for model " << options.model_id() << " already exists";
   }
   return true;

@@ -130,12 +130,10 @@ cc_library(
   HDRS
     master.h
     master_manager.h
-    master_factory.h
     llm_master.h
   SRCS
     master.cpp
     master_manager.cpp
-    master_factory.cpp
     llm_master.cpp
   DEPS
     :runtime_options_creator

@@ -45,7 +45,7 @@ class MasterManager final {
   bool register_master(std::string model_id, std::unique_ptr<Master> master);
 
   // Registers a non-owning master. This is used for the process' primary
-  // master, whose lifetime is still owned by xllm.cpp during the migration.
+  // master, whose lifetime is managed by the server entry point.
   bool register_external_master(const std::string& model_id, Master* master);
 
   bool has_master(const std::string& model_id) const;

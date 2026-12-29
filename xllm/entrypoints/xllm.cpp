@@ -19,8 +19,7 @@ limitations under the License.
 #include <filesystem>
 #include <string>
 
-#include "core/distributed_runtime/master.h"
-#include "core/distributed_runtime/master_factory.h"
+#include "core/distributed_runtime/llm_master.h"
 #include "core/framework/config/config_utils.h"
 #include "core/framework/config/load_config.h"
 #include "core/framework/config/model_config.h"
@@ -55,16 +54,16 @@ int32_t serve_language_model() {
   if (options->node_rank() == 0) {
     config::dump_startup_config();
   }
-  auto master = create_master(*options);
-  master->run();
+  LLMMaster master(*options);
+  master.run();
   if (options->node_rank() != 0 &&
       !LoadConfig::get_instance().enable_vmm_weights()) {
-    master->wait();
+    master.wait();
     return 0;
   }
 
   XllmServer server;
-  return server.start(*master) ? 0 : 1;
+  return server.start(master) ? 0 : 1;
 }
 
 }  // namespace
