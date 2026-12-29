@@ -40,10 +40,10 @@ def fusion_attention(
     key: torch.Tensor,
     value: torch.Tensor,
     *,
-    scale: float,
+    scale: float | None = None,
     layout: AttentionLayout = "BSND",
 ) -> torch.Tensor:
-    """Apply self- or cross-attention and preserve the input layout."""
+    """Preserve the input layout and default to 1/sqrt(head_dim) for self- or cross-attention."""
     return FUSION_ATTENTION.get_prepared().function(query, key, value, scale=scale, layout=layout)
 
 

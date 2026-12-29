@@ -105,7 +105,7 @@ def _attention(
             positions[: encoder_hidden_states.size(1)],
         )
         query, key, value = (torch.cat(pair, dim=1) for pair in zip(text, (query, key, value), strict=True))
-    output = fusion_attention(query, key, value, scale=attn.head_dim**-0.5).flatten(2)
+    output = fusion_attention(query, key, value).flatten(2)
     if encoder_hidden_states is None:
         return output
     text_out, image_out = output.split((encoder_hidden_states.size(1), hidden_states.size(1)), dim=1)

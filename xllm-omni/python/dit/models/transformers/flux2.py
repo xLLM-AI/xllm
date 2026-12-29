@@ -94,7 +94,7 @@ class _Step(NamedTuple):
 
 
 def _attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
-    return fusion_attention(q, k, v, scale=q.size(3) ** -0.5).flatten(2)
+    return fusion_attention(q, k, v).flatten(2)
 
 
 def _update(

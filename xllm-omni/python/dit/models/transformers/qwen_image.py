@@ -140,7 +140,7 @@ class _JointAttention:
         query, key, value = (torch.cat(pair, dim=1) for pair in zip(text, image, strict=True))
         query = interleaved_rotary_mul(query, (rotary.cos, rotary.sin), output_dtype=value.dtype)
         key = interleaved_rotary_mul(key, (rotary.cos, rotary.sin), output_dtype=value.dtype)
-        output = fusion_attention(query, key, value, scale=attn.scale)
+        output = fusion_attention(query, key, value)
         text_output, image_output = output.split((rotary.text_tokens, rotary.image_tokens), dim=1)
         return attn.to_out[0](self._restore_sequence(image_output)), attn.to_add_out(
             self._restore_sequence(text_output)

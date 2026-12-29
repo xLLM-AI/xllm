@@ -15,7 +15,7 @@ if current_platform.is_npu():
         contract=FUSION_ATTENTION.contract,
         platform=PlatformEnum.NPU,
         execution_modes=("eager", "aclgraph"),
-        input_domain="Unmasked BSND or BNSD tensors with a caller-provided attention scale.",
+        input_domain="Unmasked BSND or BNSD tensors with an optional attention scale.",
         solution="torch",
         binding="torch_npu",
     )
@@ -24,7 +24,7 @@ if current_platform.is_npu():
         key: torch.Tensor,
         value: torch.Tensor,
         *,
-        scale: float,
+        scale: float | None = None,
         layout: AttentionLayout = "BSND",
     ) -> torch.Tensor:
         return torch.ops.npu.npu_fusion_attention(
@@ -33,7 +33,7 @@ if current_platform.is_npu():
             value,
             head_num=query.size(2 if layout == "BSND" else 1),
             input_layout=layout,
-            scale=scale,
+            scale=query.size(-1) ** -0.5 if scale is None else scale,
             pre_tockens=65535,
             next_tockens=65535,
             # ACL Graph requires the auxiliary mask stream to rejoin the capture stream.

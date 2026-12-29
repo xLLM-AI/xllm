@@ -144,7 +144,7 @@ def _attention(
     else:
         if not bsnd:
             query, key, value = (tensor.transpose(1, 2) for tensor in (query, key, value))
-        output = fusion_attention(query, key, value, scale=head_dim**-0.5, layout="BSND" if bsnd else "BNSD")
+        output = fusion_attention(query, key, value, layout="BSND" if bsnd else "BNSD")
         if not bsnd:
             output = output.transpose(1, 2)
     return F.pad(output, (0, 0, 0, 0, 0, padding)) if padding else output
