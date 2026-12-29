@@ -45,7 +45,7 @@ class QWen3ModelImpl : public LlmModelImplBase<layer::Qwen3DecoderLayer> {
     embed_tokens_ = register_module(
         /*name=*/"embed_tokens", layer::WordEmbedding(context));
     for (int32_t i = 0; i < model_args.n_layers(); ++i) {
-      layers_.emplace_back(context, i);
+      add_decoder_layer(layer::Qwen3DecoderLayer(context, i));
     }
   }
 

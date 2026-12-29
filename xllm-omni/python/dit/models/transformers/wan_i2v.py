@@ -362,7 +362,7 @@ def agree_wan_load(
 ) -> bool:
     # Only the native topology is shared before inspection. Do not gate this
     # exchange on any local model option, environment variable or callback.
-    if device.type != "npu" or tp.size != 2 or sp.size not in (2, 4):
+    if tp.size <= 1:
         return False
     error = None
     try:
@@ -379,52 +379,31 @@ def agree_wan_load(
     rows = sp.gather(tp.gather(local)).reshape(tp.size * sp.size, len(record)).tolist()
     if any(row[0] < 0 or row[1:] != rows[0][1:] for row in rows):
         raise RuntimeError("Wan load failed or inconsistent settings across TP/SP ranks") from error
-    return all(row[0] for row in rows)
+    return device.type == "npu" and all(row[0] for row in rows)
 
 
-def _supports_mmar(device: torch.device) -> bool:
+def _supports_mmar() -> bool:
     _load_kernel_package()
     from xllm_kernel.ops.collectives import has_matmul_all_reduce
 
-    return torch.npu.get_device_name(device).startswith("Ascend910B2") and has_matmul_all_reduce()
+    return has_matmul_all_reduce()
 
 
 class _WanDownMMAR:
-    def __init__(self, comm_name: str, sp_size: int) -> None:
+    def __init__(self, comm_name: str, kernel: Callable[[torch.Tensor, torch.Tensor, str], torch.Tensor]) -> None:
         self._comm_name = comm_name
-        self._rows = 5 * 30 * 52 // sp_size
-        self._selected = False
+        self._kernel = kernel
 
-    def select(self, frames: int, height: int, width: int, *, cache_dit: bool) -> None:
-        # Eager single-request execution: all ranks receive the same generation
-        # parameters. Refresh the decision even after a supported request.
-        self._selected = (frames, height, width) == (17, 480, 832) and not cache_dit
-
-    def __call__(self, states: torch.Tensor, weight: torch.Tensor) -> torch.Tensor | None:
-        if not self._selected:
-            return None
-        # 5 x 30 x 52 patches / SP; 13824 channels / TP2. Local contract
-        # violations must never switch one peer to a different collective.
-        if (
-            states.shape != (1, self._rows, 6912)
-            or weight.shape != (5120, 6912)
-            or states.device.type != "npu"
-            or states.device != weight.device
-            or states.dtype != torch.bfloat16
-            or weight.dtype != torch.bfloat16
-            or not states.is_contiguous()
-            or not weight.is_contiguous()
-            or torch.is_grad_enabled()
-            or torch.compiler.is_compiling()
-        ):
-            raise RuntimeError("Invalid Wan FFN MMAR operands or execution mode")
-        from xllm_kernel.ops.collectives import matmul_all_reduce
-
-        return matmul_all_reduce(states.squeeze(0), weight.t(), self._comm_name).unsqueeze(0)
+    def __call__(self, states: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+        # Never switch collectives locally after the load vote. ParallelLinear adds bias after SUM.
+        if states.dtype not in (torch.float16, torch.bfloat16) or states.dtype != weight.dtype:
+            raise RuntimeError("Wan FFN MMAR requires matching FP16 or BF16 operands")
+        matrix = states.reshape(-1, states.shape[-1]).contiguous()
+        result = self._kernel(matrix, weight.contiguous().t(), self._comm_name)
+        return result.reshape(*states.shape[:-1], weight.shape[0])
 
 
 class WanI2VTransformer(WanTransformer3DModel):
-    down_mmar: _WanDownMMAR | None = None
     _sp: SequenceParallel
     _rainfusion: Callable[..., torch.Tensor] | None = None
     _rainfusion_start_step: int = 0
@@ -565,6 +544,7 @@ class WanI2VTransformer(WanTransformer3DModel):
                 live_rows=live_rows,
                 rainfusion=rainfusion,
                 shared_first_block=shared_first_block,
+                **({"stage_conditions": stage_conditions, "branch": branch} if stage_conditions is not None else {}),
             )
         else:
             for index, block in enumerate(self.blocks):
@@ -603,16 +583,11 @@ def load_transformer(
     def inspect_transformer() -> tuple[object, bool]:
         nonlocal config, comm_name
         config = WanI2VTransformer.load_config(path)
-        if (
-            use_clip
-            and not w8a8_enabled
-            and not serialized_w8a8_tensors
-            and not laser_attention_enabled
-            and rainfusion is None
-            and config.get("ffn_dim") == 13824
-            and tp_comm_name is not None
-            and _supports_mmar(device)
-        ):
+        # Online W8A8 leaves the down projection unquantized. Serialized weights vary by block.
+        has_down = any(
+            f"blocks.{index}.ffn.net.2.weight" not in serialized_w8a8_tensors for index in range(config["num_layers"])
+        )
+        if tp_comm_name is not None and has_down and _supports_mmar():
             # The pipeline's first gather has already initialized TP on all ranks.
             comm_name = tp_comm_name()
         settings = (
@@ -625,7 +600,7 @@ def load_transformer(
         )
         return settings, bool(comm_name)
 
-    enable_mmar = agree_wan_load(device, tp, sp, inspect_transformer)
+    enable_mmar = device.type == "npu" and agree_wan_load(device, tp, sp, inspect_transformer)
     if config is None:
         config = WanI2VTransformer.load_config(path)
     if (
@@ -653,7 +628,6 @@ def load_transformer(
         if unsupported:
             raise ValueError(f"Unsupported Wan2.1 I2V W8A8 projection: {min(unsupported)}")
     operations = ("wan_layer_norm_modulation", "wan_gated_residual", "wan_rotary_mul")
-    down_matmul = _WanDownMMAR(comm_name, sp.size) if enable_mmar else None
     if enable_mmar:
         operations += ("matmul_all_reduce",)
     if w8a8_enabled or serialized:
@@ -665,6 +639,7 @@ def load_transformer(
     if rainfusion is not None:
         operations += ("wan_rainfusion_attention",)
     prepared = _load_kernel_package().initialize(device="npu", execution_mode="eager", operations=operations)
+    down_matmul = _WanDownMMAR(comm_name, prepared["matmul_all_reduce"].function) if enable_mmar else None
     norm_modulation = prepared["wan_layer_norm_modulation"]
     gated_residual = prepared["wan_gated_residual"].function
     rotary = prepared["wan_rotary_mul"].function
@@ -689,7 +664,6 @@ def load_transformer(
         for block in model.blocks
     )
     model._sp = sp
-    model.down_mmar = down_matmul
     if rainfusion is not None:
         kernel = prepared["wan_rainfusion_attention"]
         model._rainfusion = partial(kernel.function, sparse_type=rainfusion.sparse_type, sparsity=rainfusion.sparsity)

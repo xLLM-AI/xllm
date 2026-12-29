@@ -360,7 +360,29 @@ folly::Expected<DiTModelIndex, xllm::Status> read_dit_model_index(
         xllm::Status(xllm::StatusCode::INVALID_ARGUMENT,
                      "Invalid pipeline index " + path.string()));
   }
-  return DiTModelIndex{.model_type = index.value("_class_name", ""),
+  std::string model_type = index.value("_class_name", "");
+  // H3-Image publishes native and Diffusers weights side by side. Keep the
+  // public pipeline name and load the components from the Diffusers index.
+  if (model_type == "MiniMaxH3ImagePipeline") {
+    const auto modular_path = root / "modular_model_index.json";
+    std::ifstream modular_file(modular_path);
+    if (!modular_file) {
+      return folly::makeUnexpected(
+          xllm::Status(xllm::StatusCode::NOT_FOUND,
+                       "Missing pipeline index " + modular_path.string()));
+    }
+    index = nlohmann::json::parse(
+        modular_file, /*cb=*/nullptr, /*allow_exceptions=*/false);
+    const auto pipeline = index.find("_class_name");
+    if (pipeline == index.end() ||
+        *pipeline != "MiniMaxH3ImageModularPipeline") {
+      return folly::makeUnexpected(xllm::Status(
+          xllm::StatusCode::INVALID_ARGUMENT,
+          "Invalid MiniMax-H3-Image index " + modular_path.string()));
+    }
+    index.erase("sample_sigmas");
+  }
+  return DiTModelIndex{.model_type = std::move(model_type),
                        .components = std::move(index)};
 }
 
@@ -374,7 +396,11 @@ DiTModelLoader::DiTModelLoader(const std::string& model_root_path) {
       continue;
     }
     CHECK(spec[1].is_string()) << "Invalid component type for " << name;
-    const auto path = root / name;
+    const std::string& subfolder =
+        model_type_ == "MiniMaxH3ImagePipeline"
+            ? spec.at(2).at("subfolder").get_ref<const std::string&>()
+            : name;
+    const auto path = root / subfolder;
     CHECK(std::filesystem::is_directory(path))
         << "Missing DiT component directory " << path;
     name_to_loader_.emplace(

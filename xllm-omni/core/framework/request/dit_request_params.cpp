@@ -388,7 +388,9 @@ DiTRequestParams::DiTRequestParams(
     const xllm::proto::ImageGenerationRequest& request,
     const std::string& x_rid,
     const std::string& x_rtime,
-    const xllm::BinaryPayload& request_payload) {
+    const xllm::BinaryPayload& request_payload,
+    const DiTGenerationParams& defaults)
+    : generation_params(defaults) {
   request_kind = DiTRequestKind::kImage;
   request_id = request.has_request_id() ? request.request_id()
                                         : generate_request_id("imggen-");
@@ -596,9 +598,11 @@ xllm::Status DiTRequestParams::validate() const {
     return {xllm::StatusCode::INVALID_ARGUMENT,
             "num_videos_per_prompt must be greater than 0."};
   }
-  if (const char* reason = minimax_h3_video_reject_reason(
-          model, input_params, generation_params)) {
-    return {xllm::StatusCode::INVALID_ARGUMENT, reason};
+  if (request_kind == DiTRequestKind::kVideo) {
+    if (const char* reason = minimax_h3_video_reject_reason(
+            model, input_params, generation_params)) {
+      return {xllm::StatusCode::INVALID_ARGUMENT, reason};
+    }
   }
 
   const int64_t limit =

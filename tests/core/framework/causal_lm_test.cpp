@@ -59,6 +59,23 @@ class TwoArgLogitsModel {
   void update_expert_weight(int32_t) {}
 };
 
+TEST(CausalLMWeightStorageTest, ReturnsLiveNestedModuleParameters) {
+  class NativeModel : public TwoArgLogitsModel, public torch::nn::Module {};
+  auto model = std::make_shared<NativeModel>();
+  auto projection = model->register_module(
+      "projection",
+      torch::nn::Linear(torch::nn::LinearOptions(3, 1).bias(false)));
+  CausalLMImpl<std::shared_ptr<NativeModel>> lm(model, torch::TensorOptions());
+
+  ASSERT_TRUE(lm.supports_tensor_weight_storage());
+  auto weights = lm.weight_parameters();
+  ASSERT_EQ(weights.size(), 1);
+  auto replacement = torch::ones({1, 3});
+  weights.front().set_data(replacement);
+  EXPECT_EQ(projection->weight.data_ptr(), replacement.data_ptr());
+  EXPECT_EQ(projection->forward(torch::ones({1, 3})).item<float>(), 3.0f);
+}
+
 class CausalLMImplLogitsWithHiddenTest : public ::testing::Test {
  protected:
   CausalLMImpl<std::shared_ptr<TwoArgLogitsModel>> lm_{

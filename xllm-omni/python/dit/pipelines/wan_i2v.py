@@ -27,6 +27,7 @@ from transformers import (
     UMT5EncoderModel,
 )
 
+from scripts.logger import logger
 from xllm_omni.python.dit import ComponentLoad
 from xllm_omni.python.dit.models.transformers.wan_i2v import (
     WanI2VTransformer,
@@ -100,6 +101,9 @@ class WanI2VPipeline:
         self._tp = TensorParallel(tp_rank, tp_size, tp_reduce, tp_gather)
         self._sp = SequenceParallel(sp_rank, sp_size, sp_gather, sp_exchange, sp_exchange_async)
         self._reuse_condition_kv = not dual_transformer and os.getenv("XLLM_WAN21_REUSE_CONDITION_KV", "1") == "1"
+        self._reuse_cache_dit_kv = (
+            self._reuse_condition_kv and os.getenv("XLLM_WAN21_CACHE_DIT_REUSE_CONDITION_KV") == "1"
+        )
         # Compare native options before parsing can reject a single rank or
         # change the component list, projection types or attention exchanges.
         settings = (
@@ -112,6 +116,7 @@ class WanI2VPipeline:
             vae_size,
             sp_exchange_async is not None,
             self._reuse_condition_kv,
+            self._reuse_cache_dit_kv,
         )
         requested = agree_wan_load(
             self._device,
@@ -262,10 +267,6 @@ class WanI2VPipeline:
         frames = generation["num_frames"] // pipeline.vae_scale_factor_temporal
         frames = frames * pipeline.vae_scale_factor_temporal + 1
         height, width = generation["height"], generation["width"]
-        if pipeline.transformer.down_mmar is not None:
-            pipeline.transformer.down_mmar.select(
-                generation["num_frames"], height, width, cache_dit=generation["enable_cache_dit"]
-            )
         pixels = pipeline.video_processor.preprocess(image.float() / 255, height=height, width=width).to(self._device)
         generator = torch.Generator(device="cpu").manual_seed(generation["seed"])
         latents, condition = pipeline.prepare_latents(
@@ -287,9 +288,11 @@ class WanI2VPipeline:
             timesteps = scheduler.timesteps[stage.steps]
             if len(timesteps) == 0:
                 continue
-            runtimes = self._begin_cache_request(generation, stage, do_cfg)
-            stage_conditions = {} if self._reuse_condition_kv and not generation["enable_cache_dit"] else None
+            runtimes: list[CacheDiTRuntime] = []
+            reuse = self._reuse_cache_dit_kv if generation["enable_cache_dit"] else self._reuse_condition_kv
+            stage_conditions = {} if reuse else None
             try:
+                self._begin_cache_request(generation, stage, do_cfg, runtimes)
                 for step_idx, timestep in enumerate(timesteps, start=stage.steps.start):
                     model_input = torch.cat((latents.to(transformer_dtype), condition), dim=1)
                     noise = stage.transformer(
@@ -305,12 +308,21 @@ class WanI2VPipeline:
                         stage_conditions=stage_conditions,
                     )[0]
                     latents = scheduler.step(noise, timestep, latents, return_dict=False)[0]
+                for runtime in runtimes:
+                    runtime.end_request()
+            except BaseException:
+                stage.transformer.cache_stacks = {}
+                for runtime in runtimes:
+                    try:
+                        runtime.disable()
+                    except Exception:
+                        # Continue unwinding the other CFG branch without masking the request failure.
+                        logger.exception("Cache-DiT cleanup failed")
+                raise
             finally:
                 # A retained traceback can keep the transformer's arguments alive.
                 if stage_conditions is not None:
                     stage_conditions.clear()
-            for runtime in runtimes:
-                runtime.end_request()
 
         if not self._participates_in_decode:
             return [], []
@@ -322,16 +334,22 @@ class WanI2VPipeline:
         return [_to_rgb8(video)], []
 
     def _begin_cache_request(
-        self, generation: Mapping[str, Any], stage: _DenoisingStage, do_cfg: bool
-    ) -> list["CacheDiTRuntime"]:
+        self,
+        generation: Mapping[str, Any],
+        stage: _DenoisingStage,
+        do_cfg: bool,
+        runtimes: list["CacheDiTRuntime"],
+    ) -> None:
         transformer = stage.transformer
         transformer.cache_stacks = {}
         if not generation["enable_cache_dit"]:
-            for runtime in self._cache_runtimes.values():
-                runtime.disable()
+            # Leave only unattempted branches for the request's exception handler.
+            runtimes.extend(reversed(self._cache_runtimes.values()))
+            while runtimes:
+                runtimes.pop().disable()
             self._cache_runtimes.clear()
             self._cache_stacks.clear()
-            return []
+            return
 
         from xllm_omni.python.dit.cache_dit.adapters.wan_i2v import WanI2VCacheStack
         from xllm_omni.python.dit.cache_dit.runtime import CacheDiTRuntime
@@ -343,7 +361,6 @@ class WanI2VPipeline:
             # An expert cannot reuse residuals computed with different weights.
             parameters = {**parameters, "static_step_mask": "1" + mask[stage.steps][1:]}
         steps = stage.steps.stop - stage.steps.start
-        runtimes = []
         # Each expert and CFG branch owns its residuals and TaylorSeer history.
         for branch in ("positive", "negative") if do_cfg else ("positive",):
             key = branch if transformer is self._pipeline.transformer else f"transformer_2.{branch}"
@@ -357,7 +374,7 @@ class WanI2VPipeline:
                     branch=key,
                 )
             runtime = self._cache_runtimes[key]
+            # A partial begin may already own hooks when it raises.
+            runtimes.append(runtime)
             runtime.begin_request(self._cache_stacks[key], parameters, steps)
             transformer.cache_stacks[branch] = self._cache_stacks[key]
-            runtimes.append(runtime)
-        return runtimes

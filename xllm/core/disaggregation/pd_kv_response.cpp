@@ -20,7 +20,7 @@ limitations under the License.
 #include <cstddef>
 #include <cstdint>
 #include <limits>
-#include <span>
+#include <utility>
 #include <vector>
 
 #include "core/framework/request/sequence_kv_state.h"
@@ -29,18 +29,71 @@ limitations under the License.
 namespace xllm {
 namespace {
 
-constexpr auto kFlatBlockType = BlockType::KV;
-constexpr auto kLinearBlockType = BlockType::LINEAR;
-constexpr size_t kLinearSlotCount = 1;
+using TransferGroups =
+    google::protobuf::RepeatedPtrField<proto::KVTransferGroup>;
 
-proto::KVTransferGroup& add_transfer_group(
-    google::protobuf::RepeatedPtrField<proto::KVTransferGroup>& groups,
-    BlockType block_type,
-    size_t count) {
-  auto& group = *groups.Add();
-  group.set_group_id(cache_group_id(block_type));
-  group.mutable_ids()->Reserve(static_cast<int32_t>(count));
-  return group;
+void append_groups(const KVCacheState& state,
+                   bool include_linear,
+                   TransferGroups& groups,
+                   bool destination,
+                   std::vector<int32_t>* virtual_memory_block_ids) {
+  bool has_linear = false;
+  for (const auto& partition : state.pd_partitions()) {
+    const BlockType type = partition.type;
+    if (type == BlockType::EMBEDDING ||
+        (type == BlockType::LINEAR && !include_linear)) {
+      continue;
+    }
+    auto& group = *groups.Add();
+    group.set_group_id(cache_group_id(type));
+    auto blocks = partition.blocks;
+    if (type == BlockType::LINEAR) {
+      const Block& live = blocks.back();
+      CHECK(live.is_valid()) << "Missing linear-state slot";
+      group.add_ids(static_cast<uint64_t>(live.id()));
+      has_linear = true;
+      continue;
+    }
+    if (destination) {
+      group.set_remote_shared_num(
+          static_cast<uint32_t>(partition.shared_blocks));
+      if (type == BlockType::KV) {
+        blocks = blocks.slice(partition.shared_blocks);
+        if (virtual_memory_block_ids) {
+          virtual_memory_block_ids->reserve(virtual_memory_block_ids->size() +
+                                            blocks.size());
+        }
+      }
+    }
+    group.mutable_ids()->Reserve(static_cast<int32_t>(blocks.size()));
+    for (const auto& block : blocks) {
+      if (!block.is_valid()) {
+        CHECK(type == BlockType::SWA) << "Invalid block under a non-SWA leaf";
+        // Decode advertises logical positions. Prefill sends only live IDs.
+        if (destination) {
+          group.add_ids(std::numeric_limits<uint64_t>::max());
+        }
+        continue;
+      }
+      group.add_ids(static_cast<uint64_t>(block.id()));
+      if (type == BlockType::KV && virtual_memory_block_ids) {
+        virtual_memory_block_ids->push_back(block.id());
+      }
+    }
+  }
+  CHECK(!include_linear || has_linear) << "Missing linear-state slot";
+}
+
+std::vector<KVTransferMapping> decode_groups(const TransferGroups& groups) {
+  std::vector<KVTransferMapping> mappings;
+  mappings.reserve(groups.size());
+  for (const auto& group : groups) {
+    auto& mapping = mappings.emplace_back();
+    mapping.group_id = group.group_id();
+    mapping.remote_ids.assign(group.ids().begin(), group.ids().end());
+    mapping.remote_shared_num = group.remote_shared_num();
+  }
+  return mappings;
 }
 
 }  // namespace
@@ -50,87 +103,70 @@ void append_pd_kv_transfer_groups(
     bool include_linear_state,
     proto::DisaggResponse* response,
     std::vector<int32_t>* virtual_memory_block_ids) {
-  int32_t linear_id = -1;
-  if (include_linear_state) {
-    linear_id = kv_state.get_linear_block_id();
-    CHECK_GE(linear_id, 0) << "Decode did not allocate a linear-state slot.";
-  }
-
-  auto& groups = *response->mutable_groups();
-  if (kv_state.has_multi_block_export()) {
-    for (const BlockType block_type : kMultiBlockExportOrder) {
-      const auto blocks = kv_state.blocks(block_type);
-      if (blocks.empty()) {
-        continue;
-      }
-      auto& group = add_transfer_group(groups, block_type, blocks.size());
-      group.set_remote_shared_num(
-          static_cast<uint32_t>(kv_state.shared_blocks_num(block_type)));
-      for (const auto& block : blocks) {
-        const bool valid = block.is_valid();
-        CHECK(valid || block_type == BlockType::SWA)
-            << "Decode allocated an invalid grouped KV block under a "
-            << "non-SWA leaf, group_id=" << group.group_id();
-        group.add_ids(valid ? static_cast<uint64_t>(block.id())
-                            : std::numeric_limits<uint64_t>::max());
-      }
-    }
-  } else {
-    const size_t shared_num = kv_state.shared_blocks_num(kFlatBlockType);
-    const auto blocks = kv_state.blocks(kFlatBlockType).slice(shared_num);
-    auto& group = add_transfer_group(groups, kFlatBlockType, blocks.size());
-    group.set_remote_shared_num(static_cast<uint32_t>(shared_num));
-    if (virtual_memory_block_ids != nullptr) {
-      virtual_memory_block_ids->reserve(virtual_memory_block_ids->size() +
-                                        blocks.size());
-    }
-    for (const auto& block : blocks) {
-      const int32_t block_id = block.id();
-      group.add_ids(static_cast<uint64_t>(block_id));
-      if (virtual_memory_block_ids != nullptr) {
-        virtual_memory_block_ids->push_back(block_id);
-      }
-    }
-  }
-  if (linear_id >= 0) {
-    add_transfer_group(groups, kLinearBlockType, kLinearSlotCount)
-        .add_ids(static_cast<uint64_t>(linear_id));
-  }
+  append_groups(kv_state,
+                include_linear_state,
+                *response->mutable_groups(),
+                /*destination=*/true,
+                virtual_memory_block_ids);
 }
 
 void append_pd_kv_transfer_groups(const KVCacheState& kv_state,
                                   bool include_linear_state,
                                   proto::DisaggGenerationsRequest* request) {
-  int32_t linear_id = -1;
-  if (include_linear_state) {
-    linear_id = kv_state.get_linear_block_id();
-    CHECK_GE(linear_id, 0) << "Prefill did not allocate a linear-state slot.";
-  }
+  append_groups(kv_state,
+                include_linear_state,
+                *request->mutable_source_groups(),
+                /*destination=*/false,
+                /*virtual_memory_block_ids=*/nullptr);
+}
 
-  auto& groups = *request->mutable_source_groups();
-  constexpr BlockType kFlatBlockExportOrder[] = {kFlatBlockType};
-  const bool grouped = kv_state.has_multi_block_export();
-  const auto block_types =
-      grouped ? std::span<const BlockType>(kMultiBlockExportOrder)
-              : std::span<const BlockType>(kFlatBlockExportOrder);
-  for (const BlockType block_type : block_types) {
-    const auto blocks = kv_state.blocks(block_type);
-    if (grouped && blocks.empty()) {
-      continue;
+std::optional<TransferKVInfo> decode_pd_push_destination(
+    const proto::DisaggResponse& response,
+    int32_t kv_split_size) {
+  TransferKVInfo info;
+  info.dp_rank = response.dp_rank();
+  info.rank_local_mapping = kv_split_size > 1;
+  info.mappings = decode_groups(response.groups());
+  if (info.mappings.empty()) {
+    return std::nullopt;
+  }
+  int32_t flat_blocks = 0;
+  for (const auto& mapping : info.mappings) {
+    const auto type = block_type_from_cache_group_id(mapping.group_id);
+    if (!type) {
+      return std::nullopt;
     }
-    auto& group = add_transfer_group(groups, block_type, blocks.size());
-    for (const auto& block : blocks) {
-      if (!block.is_valid()) {
-        CHECK(grouped);
-        continue;
-      }
-      group.add_ids(static_cast<uint64_t>(block.id()));
+    if (*type == BlockType::KV) {
+      flat_blocks = static_cast<int32_t>(mapping.remote_ids.size());
+    } else if (is_kv_split_cache_block_type(*type)) {
+      info.rank_local_mapping = false;
     }
   }
-  if (linear_id >= 0) {
-    add_transfer_group(groups, kLinearBlockType, kLinearSlotCount)
-        .add_ids(static_cast<uint64_t>(linear_id));
+  const auto& remote_offsets = response.virtual_kv_cache_layer_global_offsets();
+  auto& offsets = info.dst_virtual_kv_cache_layer_global_offsets;
+  offsets.reserve(remote_offsets.size());
+  for (const auto& layer_offsets : remote_offsets) {
+    if (layer_offsets.k_offsets().size() != flat_blocks ||
+        layer_offsets.v_offsets().size() != flat_blocks ||
+        (!layer_offsets.index_offsets().empty() &&
+         layer_offsets.index_offsets().size() != flat_blocks)) {
+      return std::nullopt;
+    }
+    VirtualKVCacheLayerGlobalOffsets layer;
+    layer.k_offsets.assign(layer_offsets.k_offsets().begin(),
+                           layer_offsets.k_offsets().end());
+    layer.v_offsets.assign(layer_offsets.v_offsets().begin(),
+                           layer_offsets.v_offsets().end());
+    layer.index_offsets.assign(layer_offsets.index_offsets().begin(),
+                               layer_offsets.index_offsets().end());
+    offsets.emplace_back(std::move(layer));
   }
+  return info;
+}
+
+std::vector<KVTransferMapping> decode_pd_pull_source(
+    const proto::DisaggGenerationsRequest& request) {
+  return decode_groups(request.source_groups());
 }
 
 }  // namespace xllm

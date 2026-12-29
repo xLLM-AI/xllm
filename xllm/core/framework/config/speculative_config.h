@@ -83,9 +83,6 @@ class SpeculativeConfig final {
            is_block_diffusion_algorithm(algorithm);
   }
 
-  // Aux-capture drafts share the target's KV layout, so they are included.
-  static bool supports_host_kv_cache(std::string_view algorithm);
-
   void validate() const;
 
   void append_config_json(nlohmann::ordered_json& config_json) const;

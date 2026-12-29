@@ -148,7 +148,13 @@ class LlmModelImplBase : public torch::nn::Module {
   layer::WordEmbedding embed_tokens_{nullptr};
   layer::RMSNorm norm_{nullptr};
 
-  // hold same data but different type as blocks_ to avoid type cast
+  // VMM visits registered parameters recursively. Keep the typed handles for
+  // the forward pass and register the same layers with the module.
+  void add_decoder_layer(DecoderLayerType layer) {
+    register_module("layer_" + std::to_string(layers_.size()), layer);
+    layers_.push_back(std::move(layer));
+  }
+
   std::vector<DecoderLayerType> layers_;
 };
 

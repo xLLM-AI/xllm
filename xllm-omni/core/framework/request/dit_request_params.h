@@ -46,7 +46,8 @@ class DiTRequestParams final {
   DiTRequestParams(const xllm::proto::ImageGenerationRequest& request,
                    const std::string& x_rid,
                    const std::string& x_rtime,
-                   const xllm::BinaryPayload& request_payload = {});
+                   const xllm::BinaryPayload& request_payload = {},
+                   const DiTGenerationParams& defaults = {});
   DiTRequestParams(const xllm::proto::VideoGenerationRequest& request,
                    const std::string& x_rid,
                    const std::string& x_rtime,

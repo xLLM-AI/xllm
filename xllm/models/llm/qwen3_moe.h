@@ -52,8 +52,7 @@ class Qwen3MoeModelImpl : public LlmModelImplBase<layer::Qwen3MoeDecoderLayer> {
         options.device(), options.dtype().toScalarType(), mask_value);
 #endif
     for (int32_t i = 0; i < model_args.n_layers(); ++i) {
-      auto layer = layer::Qwen3MoeDecoderLayer(context, i);
-      layers_.push_back(layer);
+      add_decoder_layer(layer::Qwen3MoeDecoderLayer(context, i));
     }
   }
 

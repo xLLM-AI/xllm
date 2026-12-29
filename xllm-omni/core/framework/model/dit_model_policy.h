@@ -21,6 +21,7 @@ limitations under the License.
 #include <optional>
 #include <string>
 
+#include "xllm-omni/core/framework/request/dit_request_state.h"
 #include "xllm/core/common/options.h"
 #include "xllm/core/common/types.h"
 
@@ -28,9 +29,6 @@ namespace xllm_omni {
 
 class DiTRequestParams;
 struct DiTModelContext;
-class DiTGenerationParams;
-struct DiTInputParams;
-class DiTTensorSources;
 
 struct VideoRequestPolicy {
   const char* module;
@@ -48,6 +46,7 @@ class DiTRequestPolicy final {
   DiTRequestValidator validator = nullptr;
   std::optional<int32_t> required_batch_size;
   std::optional<VideoRequestPolicy> video_request_policy;
+  DiTGenerationParams image_defaults;
   int64_t image_cache_blocks_ = 0;
 
   const char* validate(const DiTRequestParams& params) const;
@@ -67,6 +66,7 @@ struct DiTModelPolicy {
   bool sp_communication_overlap = false;
   bool dual_transformer = false;
   bool minimax_h3 = false;
+  bool minimax_h3_image = false;
   bool image_vae_options = false;
   bool wan_vae = false;
   int64_t (*image_cache_blocks)(const xllm::Options&) = nullptr;

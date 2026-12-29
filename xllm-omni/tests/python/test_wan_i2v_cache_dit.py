@@ -30,7 +30,7 @@ from xllm_omni.python.dit.models.transformers.wan_i2v import (
     _WanAttentionProcessor,
     _WanDownMMAR,
 )
-from xllm_omni.python.dit.parallel import SequenceParallel
+from xllm_omni.python.dit.parallel import ParallelLinear, SequenceParallel, TensorParallel
 from xllm_omni.python.dit.pipelines.wan_i2v import WanI2VPipeline, _DenoisingStage, _to_rgb8
 
 
@@ -109,9 +109,13 @@ def _make_pipeline(device: torch.device) -> tuple[WanI2VPipeline, WanI2VTransfor
 
 @pytest.mark.parametrize("do_cfg", [False, True])
 @pytest.mark.parametrize("device_name", ["cpu", "npu:0"])
-def test_wan_cache_lifecycle_and_cfg_isolation(do_cfg: bool, device_name: str) -> None:
+def test_wan_cache_lifecycle_and_cfg_isolation(do_cfg: bool, device_name: str, monkeypatch: pytest.MonkeyPatch) -> None:
     device = torch.device(device_name)
     pipeline, model = _make_pipeline(device)
+    if device.type == "cpu":
+        monkeypatch.setattr("xllm_omni.python.dit.models.transformers.wan_i2v._attention", _sdpa)
+        for block in model.blocks:
+            block.attn2.set_processor(_WanAttentionProcessor(model._sp))
     dtype = model.dtype
     stage = _DenoisingStage(model, slice(0, 6), 5.0 if do_cfg else 1.0)
     hidden = torch.randn(1, 36, 1, 4, 4, device=device, dtype=dtype)
@@ -146,7 +150,12 @@ def test_wan_cache_lifecycle_and_cfg_isolation(do_cfg: bool, device_name: str) -
     with torch.no_grad():
         block_inputs = model.patch_embedding(hidden).flatten(2).transpose(1, 2)
 
-        def check_cache_input(module: torch.nn.Module, args: tuple[Any, ...]) -> None:
+        def check_cache_input(module: torch.nn.Module, args: tuple[Any, ...], kwargs: dict[str, Any]) -> None:
+            if conditions is None:
+                assert "stage_conditions" not in kwargs and "branch" not in kwargs
+            else:
+                assert kwargs["stage_conditions"] is conditions
+                assert model.cache_stacks[kwargs["branch"]] is module
             # Fn measures whole-block residuals, including shared self-attention.
             torch.testing.assert_close(args[0], block_inputs, rtol=0, atol=0)
 
@@ -157,16 +166,22 @@ def test_wan_cache_lifecycle_and_cfg_isolation(do_cfg: bool, device_name: str) -
             generation = dict(
                 enable_cache_dit=enabled, cache_dit_params=parameters | {"residual_diff_threshold": threshold}
             )
-            pipeline._begin_cache_request(generation, stage, do_cfg)
-            checks = [stack.register_forward_pre_hook(check_cache_input) for stack in model.cache_stacks.values()]
-            outputs = [model(**kwargs)[0] for _ in range(6)]
+            runtimes = []
+            pipeline._begin_cache_request(generation, stage, do_cfg, runtimes)
+            checks = [
+                stack.register_forward_pre_hook(check_cache_input, with_kwargs=True)
+                for stack in model.cache_stacks.values()
+            ]
+            # Repeat the dynamic hit sequence with stage-local K/V reuse.
+            conditions = {} if enabled and cached_results and device.type == "cpu" else None
+            outputs = [model(**kwargs, stage_conditions=conditions)[0] for _ in range(6)]
             for check in checks:
                 check.remove()
             if not enabled or threshold == 0:
                 for output in outputs:
                     torch.testing.assert_close(output, reference, rtol=0, atol=0)
             if enabled:
-                stats = {branch: pipeline._cache_runtimes[branch].end_request() for branch in branches}
+                stats = {branch: runtime.end_request() for branch, runtime in zip(branches, runtimes, strict=True)}
                 for branch in branches:
                     assert stats[branch]["stack_calls"] == 6
                     assert stats[branch]["block_calls"][0] == 6
@@ -182,7 +197,7 @@ def test_wan_cache_lifecycle_and_cfg_isolation(do_cfg: bool, device_name: str) -
                     assert positive._context_manager is not negative._context_manager
                     assert positive.blocks[0].block is negative.blocks[0].block
             torch.testing.assert_close(hidden, saved, rtol=0, atol=0)
-        pipeline._begin_cache_request(dict(enable_cache_dit=False), stage, do_cfg)
+        pipeline._begin_cache_request(dict(enable_cache_dit=False), stage, do_cfg, [])
     handle.remove()
     assert self_attention_calls == 25
     assert cached_results[0][1] == cached_results[1][1]
@@ -190,47 +205,65 @@ def test_wan_cache_lifecycle_and_cfg_isolation(do_cfg: bool, device_name: str) -
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("sp_size", [2, 4])
-def test_mmar_request_switch_in_forward(sp_size: int) -> None:
-    pipeline = WanI2VPipeline(
-        "cpu", True, 0, 2, 0, sp_size, 0, 1, _identity, _identity, _identity, _exchange, _identity
+@torch.no_grad()
+def test_mmar_executes_only_computed_cache_blocks(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("xllm_omni.python.dit.models.transformers.wan_i2v._attention", _sdpa)
+    monkeypatch.setenv("XLLM_WAN21_REUSE_CONDITION_KV", "1")
+    monkeypatch.setenv("XLLM_WAN21_CACHE_DIT_REUSE_CONDITION_KV", "1")
+    pipeline, model = _make_pipeline(torch.device("cpu"))
+    model.bfloat16()
+    model.rope.float()
+    for block in model.blocks:
+        block.attn2.set_processor(_WanAttentionProcessor(model._sp))
+    keys = []
+    model.blocks[1].attn2.to_k.register_forward_pre_hook(lambda module, args: keys.append(module))
+    calls = []
+
+    def fused(x: torch.Tensor, weight: torch.Tensor, comm: str) -> torch.Tensor:
+        calls.append(x.shape[0])
+        return x @ weight
+
+    # Exercise the real cache adapter with a CPU stand-in for the prepared collective.
+    base = model.blocks[1].ffn.net[2]
+    tp = TensorParallel(0, 1, _identity, _identity)
+    down = ParallelLinear(base, tp, row=True, row_matmul=_WanDownMMAR("native", fused))
+    down.load_state_dict(base.state_dict(), assign=True)
+    model.blocks[1].ffn.net[2] = down
+    stage = _DenoisingStage(model, slice(0, 3), 1.0)
+    params = dict(
+        Fn_compute_blocks=1,
+        Bn_compute_blocks=1,
+        max_warmup_steps=0,
+        residual_diff_threshold=0.2,
+        max_continuous_cached_steps=3,
+        enable_taylorseer=False,
+        taylorseer_order=1,
+        static_step_mask="101",
     )
-    down = _WanDownMMAR("native", sp_size)
-    model = SimpleNamespace(dtype=torch.float32, down_mmar=down)
-    pipeline._components["scheduler"] = UniPCMultistepScheduler(use_flow_sigmas=True)
-    image = torch.zeros(1, 3, 32, 32)
-    prompt = torch.ones(1, 1, 32)
-
-    class Selected(Exception):
-        pass
-
-    def preprocess(*args: Any, **kwargs: Any) -> None:
-        # Stop after request selection, before allocating full-resolution latents.
-        if enabled:
-            with pytest.raises(RuntimeError, match="Invalid Wan FFN MMAR"):
-                down(prompt, prompt)
+    for cache, width in [(False, 4), (True, 6), (False, 8)]:
+        calls.clear()
+        keys.clear()
+        runtimes = []
+        pipeline._begin_cache_request(dict(enable_cache_dit=cache, cache_dit_params=params), stage, False, runtimes)
+        conditions = {} if cache and pipeline._reuse_cache_dit_kv else None
+        text = torch.randn(1, 512, 32, dtype=model.dtype)
+        image = torch.randn(1, 257, 8, dtype=model.dtype)
+        for step in range(3):
+            model(
+                hidden_states=torch.randn(1, 36, 1, 4, width, dtype=model.dtype),
+                timestep=torch.ones(1, dtype=model.dtype),
+                encoder_hidden_states=text,
+                encoder_hidden_states_image=image,
+                stage_conditions=conditions,
+                step_idx=step,
+                return_dict=False,
+            )
+        if cache:
+            assert runtimes[0].end_request()["cached_steps"] == [1]
         else:
-            assert down(prompt, prompt) is None
-        raise Selected
-
-    pipeline._pipeline = SimpleNamespace(
-        transformer=model,
-        vae_scale_factor_temporal=4,
-        encode_image=lambda *args, **kw: prompt,
-        encode_prompt=lambda **kw: (prompt, None),
-        video_processor=SimpleNamespace(preprocess=preprocess),
-    )
-    generation = dict(width=832, height=480, guidance_scale=1, flow_shift=3, num_inference_steps=2)
-    batch = dict(
-        generation_params=generation,
-        tensor_sources=[("prompt_embed", prompt, {})],
-        media_sources=[("image", "image", image)],
-        negative_prompts=[],
-    )
-    for frames, cache, enabled in [(17, False, True), (9, False, False), (17, False, True), (17, True, False)]:
-        generation.update(num_frames=frames, enable_cache_dit=cache)
-        with pytest.raises(Selected):
-            pipeline.forward(batch)
+            assert not model.cache_stacks and not pipeline._cache_runtimes
+        assert len(keys) == (1 if cache else 3)
+        assert calls == [width] * (2 if cache else 3)
 
 
 def test_wan_rainfusion_options() -> None:
@@ -279,15 +312,16 @@ def test_rainfusion_switch_on_cached_step_and_reset() -> None:
         taylorseer_order=2,
     )
     stage = _DenoisingStage(model, slice(0, 3), 5.0)
-    pipeline._begin_cache_request(dict(enable_cache_dit=True, cache_dit_params=parameters), stage, True)
+    runtimes = []
+    pipeline._begin_cache_request(dict(enable_cache_dit=True, cache_dit_params=parameters), stage, True, runtimes)
     # One shared first block, then either one or three blocks per CFG branch.
     for step_idx, expected in enumerate((0, 3, 7)):
         model(**inputs, step_idx=step_idx)
         assert calls == [(8, 16, 32)] * expected
         calls.clear()
-    for runtime in pipeline._cache_runtimes.values():
+    for runtime in runtimes:
         assert runtime.end_request()["cached_steps"] == [1]
-    pipeline._begin_cache_request(dict(enable_cache_dit=False), _DenoisingStage(model, slice(0, 2), 5.0), True)
+    pipeline._begin_cache_request(dict(enable_cache_dit=False), _DenoisingStage(model, slice(0, 2), 5.0), True, [])
     model(**inputs, step_idx=0)
     assert not calls
     model(**inputs, step_idx=1)
@@ -311,9 +345,18 @@ def _sdpa(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, *, bsnd: 
 
 
 @pytest.mark.parametrize("guidance", [1.0, 3.5])
-@pytest.mark.parametrize("setting", [None, "1"])
-def test_wan21_condition_kv_lifetime(monkeypatch: pytest.MonkeyPatch, guidance: float, setting: str | None) -> None:
+@pytest.mark.parametrize("setting", [None, "0", "1"])
+@pytest.mark.parametrize("combination,tail", [(None, 0), ("0", 1), ("1", 0), ("1", 1)])
+def test_wan21_condition_kv_lifetime(
+    monkeypatch: pytest.MonkeyPatch, guidance: float, setting: str | None, combination: str | None, tail: int
+) -> None:
+    from xllm_omni.python.dit.cache_dit.runtime import CacheDiTRuntime
+
     monkeypatch.setattr("xllm_omni.python.dit.models.transformers.wan_i2v._attention", _sdpa)
+    if combination is None:
+        monkeypatch.delenv("XLLM_WAN21_CACHE_DIT_REUSE_CONDITION_KV", raising=False)
+    else:
+        monkeypatch.setenv("XLLM_WAN21_CACHE_DIT_REUSE_CONDITION_KV", combination)
     monkeypatch.setenv("XLLM_WAN21_REUSE_CONDITION_KV", "0")
     baseline, model = _make_pipeline(torch.device("cpu"))
     for block in model.blocks:
@@ -366,16 +409,25 @@ def test_wan21_condition_kv_lifetime(monkeypatch: pytest.MonkeyPatch, guidance: 
     refs = []
     predictions = []
     projections = []
+    queries = []
     block_inputs = []
     block_outputs = []
     fault = None
+    caches = []
+    slots = []
+
+    def observe_block(module: torch.nn.Module, args: tuple[Any, ...], kwargs: dict[str, Any]) -> None:
+        block_inputs.append(module)
+        if generation["enable_cache_dit"]:
+            slots.append("condition_slot" in kwargs)
 
     def count_projection(module: torch.nn.Module, args: tuple[Any, ...]) -> None:
         projections.append(module)
 
     for block in model.blocks:
-        block.register_forward_pre_hook(lambda module, args: block_inputs.append(module))
+        block.register_forward_pre_hook(observe_block, with_kwargs=True)
         block.register_forward_hook(lambda module, args, output: block_outputs.append(module))
+        block.attn2.to_q.register_forward_pre_hook(lambda module, args: queries.append(module))
         block.attn2.to_k.register_forward_pre_hook(count_projection)
         block.attn2.to_v.register_forward_pre_hook(count_projection)
         block.attn2.add_k_proj.register_forward_pre_hook(count_projection)
@@ -386,8 +438,7 @@ def test_wan21_condition_kv_lifetime(monkeypatch: pytest.MonkeyPatch, guidance: 
     ) -> None:
         predictions.append(result[0].clone())
         cache = kwargs["stage_conditions"]
-        if generation["enable_cache_dit"]:
-            assert cache is None
+        caches.append(cache)
         if cache is not None and len(predictions) == 1:
             for item in cache.values():
                 refs.extend(weakref.ref(tensor) for tensor in (item.text_key, item.text_value, *item.image_kv))
@@ -402,32 +453,39 @@ def test_wan21_condition_kv_lifetime(monkeypatch: pytest.MonkeyPatch, guidance: 
     model.register_forward_hook(observe, with_kwargs=True)
 
     def run(pipeline: WanI2VPipeline, expected: int) -> tuple[torch.Tensor, torch.Tensor]:
+        slots.clear()
+        caches.clear()
         refs.clear()
         predictions.clear()
         projections.clear()
+        queries.clear()
         block_inputs.clear()
         block_outputs.clear()
         video = pipeline.forward(batch)[0][0]
+        assert len(caches) == 3 and all(cache is caches[0] for cache in caches)
+        assert caches[0] == ({} if expected else None)
+        if generation["enable_cache_dit"]:
+            assert slots == [bool(expected)] * len(block_inputs)
         assert len(refs) == expected and all(ref() is None for ref in refs)
-        if not generation["enable_cache_dit"]:
-            branches = 2 if guidance > 1 else 1
-            per_step = branches * generation["num_inference_steps"]
-            # CFG prepares the first block once and finishes it separately for each branch.
-            expected_blocks = list(model.blocks)[int(guidance > 1) :] * per_step
-            assert block_inputs == block_outputs == expected_blocks
-            for block in model.blocks:
-                attn = block.attn2
-                assert (
-                    projections.count(attn.to_k) == projections.count(attn.to_v) == (branches if expected else per_step)
-                )
-                assert (
-                    projections.count(attn.add_k_proj)
-                    == projections.count(attn.add_v_proj)
-                    == (1 if expected else per_step)
-                )
+        branches = 2 if guidance > 1 else 1
+        blocks = list(model.blocks)
+        middle_step = blocks
+        if generation["enable_cache_dit"]:
+            middle_step = [blocks[0], blocks[-1]] if tail else [blocks[0]]
+        executed = blocks * branches + middle_step * branches + blocks * branches
+        assert queries == [block.attn2.to_q for block in executed]
+        # CFG finishes block zero directly after sharing self-attention.
+        assert block_inputs == block_outputs == [b for b in executed if branches == 1 or b is not blocks[0]]
+        for block in blocks:
+            attn = block.attn2
+            calls = executed.count(block)
+            assert projections.count(attn.to_k) == projections.count(attn.to_v) == (branches if expected else calls)
+            assert (
+                projections.count(attn.add_k_proj) == projections.count(attn.add_v_proj) == (1 if expected else calls)
+            )
         return torch.stack(predictions), video
 
-    count = len(model.blocks) * 4 * (2 if guidance > 1 else 1)
+    count = 0 if setting == "0" else len(model.blocks) * 4 * (2 if guidance > 1 else 1)
     torch.testing.assert_close(run(candidate, count), run(baseline, 0), atol=0, rtol=0)
     step = UniPCMultistepScheduler.step
 
@@ -450,7 +508,7 @@ def test_wan21_condition_kv_lifetime(monkeypatch: pytest.MonkeyPatch, guidance: 
         enable_cache_dit=True,
         cache_dit_params=dict(
             Fn_compute_blocks=1,
-            Bn_compute_blocks=0,
+            Bn_compute_blocks=tail,
             max_warmup_steps=0,
             residual_diff_threshold=0.2,
             max_continuous_cached_steps=3,
@@ -459,13 +517,84 @@ def test_wan21_condition_kv_lifetime(monkeypatch: pytest.MonkeyPatch, guidance: 
             static_step_mask="101",
         ),
     )
-    torch.testing.assert_close(run(candidate, 0), run(baseline, 0), atol=0, rtol=0)
+    cached_count = count if combination == "1" else 0
+    torch.testing.assert_close(run(candidate, cached_count), run(baseline, 0), atol=0, rtol=0)
+    if setting == "1" and tail == 1:
+        end_request = CacheDiTRuntime.end_request
+        last = candidate._cache_runtimes["negative" if guidance > 1 else "positive"]
+        block = last._stack.blocks[1]
+        register = block.register_forward_pre_hook
+
+        def register_hook(*args: Any, **kwargs: Any) -> Any:
+            if fault is not None and fault.args == ("begin",):
+                assert last._hooks
+                raise fault
+            return register(*args, **kwargs)
+
+        def check_trace(runtime: CacheDiTRuntime) -> dict[str, Any]:
+            if runtime is last and fault is not None and fault.args == ("end",):
+                raise fault
+            stats = end_request(runtime)
+            assert stats["cached_steps"] == [1]
+            assert stats["computed_steps"] == [0, 2]
+            assert stats["block_calls"] == [3, 2, 2, 2 + tail]
+            return stats
+
+        monkeypatch.setattr(block, "register_forward_pre_hook", register_hook)
+        monkeypatch.setattr(CacheDiTRuntime, "end_request", check_trace)
+        for point, steps in (("begin", 0), ("hook", 2), ("scheduler", 1), ("end", 3)):
+            fault = RuntimeError(point)
+            with pytest.raises(RuntimeError) as caught:
+                run(candidate, cached_count)
+            assert caught.value is fault and fault.__traceback__ is not None
+            assert len(caches) == steps and all(not cache for cache in caches)
+            assert len(refs) == (cached_count if steps else 0) and all(ref() is None for ref in refs)
+            assert not model.cache_stacks
+            for runtime in candidate._cache_runtimes.values():
+                assert not runtime._hooks and runtime._adapter is None and runtime._stack is None
+            fault = None
+            prompt.neg_()
+            image.bitwise_not_()
+            torch.testing.assert_close(run(candidate, cached_count), run(baseline, 0), atol=0, rtol=0)
+        if guidance > 1:
+            from cache_dit.caching.cache_adapters import CachedAdapter
+
+            positive = candidate._cache_stacks["positive"]
+            negative = candidate._cache_stacks["negative"]
+            release = CachedAdapter.maybe_release_hooks
+            failure = RuntimeError("secondary cleanup failure")
+            released = []
+
+            def fail_positive(adapter: Any) -> None:
+                released.append(adapter.transformer[0])
+                if released[-1] is positive:
+                    raise failure
+                release(adapter)
+
+            monkeypatch.setattr(CachedAdapter, "maybe_release_hooks", fail_positive)
+            if combination == "1":
+                fault = RuntimeError("scheduler")
+            else:
+                generation["enable_cache_dit"] = False
+            with pytest.raises(RuntimeError) as caught:
+                run(candidate, cached_count)
+            assert caught.value is (fault or failure)
+            assert released == [positive, negative]
+            assert positive._is_cached and not hasattr(negative, "_context_manager")
+            assert not model.cache_stacks and not positive._forward_hooks
+            assert all(not block._forward_pre_hooks for block in positive.blocks)
+            fault = None
+            generation["enable_cache_dit"] = True
+            with pytest.raises(RuntimeError, match="detach failed"):
+                run(candidate, cached_count)
+            assert not predictions and released == [positive, negative]
     generation["enable_cache_dit"] = False
     torch.testing.assert_close(run(candidate, count), run(baseline, 0), atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("cache", [False, True])
 def test_wan22_matches_diffusers_across_expert_switch(cache: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("XLLM_WAN21_CACHE_DIT_REUSE_CONDITION_KV", "1")
     monkeypatch.setattr("xllm_omni.python.dit.models.transformers.wan_i2v._attention", _sdpa)
     monkeypatch.setenv("XLLM_WAN21_REUSE_CONDITION_KV", "1")
     if cache and find_spec("cache_dit") is None:
@@ -513,8 +642,13 @@ def test_wan22_matches_diffusers_across_expert_switch(cache: bool, monkeypatch: 
         "cpu", True, 0, 1, 0, 1, 0, 1, _identity, _identity, _identity, _exchange, _identity, dual_transformer=True
     )
     pipeline.set_cache_reduce_mean(_identity)
+
+    def check_bypass(module: torch.nn.Module, args: tuple[Any, ...], kwargs: dict[str, Any]) -> None:
+        assert kwargs["stage_conditions"] is None
+
     for name in ("transformer", "transformer_2"):
         model = WanI2VTransformer(**config).eval()
+        model.register_forward_pre_hook(check_bypass, with_kwargs=True)
         model.load_state_dict(getattr(reference, name).state_dict())
         model._sp = SequenceParallel(0, 1, _identity, _exchange)
         model.blocks = torch.nn.ModuleList(

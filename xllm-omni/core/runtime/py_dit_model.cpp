@@ -118,9 +118,7 @@ PyDiTModel::PyDiTModel(const DiTModelContext& context)
   pipeline_args["laser_attention_enabled"] =
       config.dit_laser_attention_enabled();
 #if defined(USE_NPU)
-  if (policy.wan_vae && group_size(tp) == 2 &&
-      ((parallel.world_size == 4 && group_size(sp) == 2) ||
-       (parallel.world_size == 8 && group_size(sp) == 4))) {
+  if (policy.wan_vae && group_size(tp) > 1) {
     pipeline_args["tp_comm_name"] = py::cpp_function([tp]() {
       py::gil_scoped_release release;
       return tp->hccl_comm_name(/*init_comm=*/true);
@@ -152,6 +150,18 @@ PyDiTModel::PyDiTModel(const DiTModelContext& context)
     pipeline_args["video_vae_fp16"] = config.dit_vae_decode_dtype() == "fp16";
   }
 #endif
+  auto bind_encoder_tp = [&pipeline_args](xllm::ProcessGroup* group) {
+    pipeline_args["encoder_tp"] =
+        py::make_tuple(group_rank(group),
+                       group_size(group),
+                       py::cpp_function([group](torch::Tensor input) {
+                         py::gil_scoped_release release;
+                         return xllm::parallel_state::reduce(input, group);
+                       }));
+  };
+  if (policy.minimax_h3_image) {
+    bind_encoder_tp(parallel.world.get());
+  }
   if (minimax_h3) {
     if (config.dit_video_encoder_device() == "shared") {
       const int32_t size = config.encoder_group_size(
@@ -172,13 +182,7 @@ PyDiTModel::PyDiTModel(const DiTModelContext& context)
                                         ? parallel.world.get()
                                         : parallel.text_encoder_tp.get();
         CHECK_EQ(group_size(group), size);
-        pipeline_args["encoder_tp"] =
-            py::make_tuple(group_rank(group),
-                           size,
-                           py::cpp_function([group](torch::Tensor input) {
-                             py::gil_scoped_release release;
-                             return xllm::parallel_state::reduce(input, group);
-                           }));
+        bind_encoder_tp(group);
       }
     }
     pipeline_args["rainfusion_enabled"] =
@@ -264,7 +268,7 @@ PyDiTModel::PyDiTModel(const DiTModelContext& context)
       }),
       **pipeline_args);
 #if defined(USE_NPU)
-  if (minimax_h3 && group_size(tp) > 1) {
+  if ((minimax_h3 || policy.minimax_h3_image) && group_size(tp) > 1) {
     pipeline_.attr("set_tp_collectives")(
         py::cpp_function([tp]() {
           py::gil_scoped_release release;

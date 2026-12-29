@@ -62,6 +62,31 @@ TEST(NpuCpCapabilityTest, VlmTextDecoderRetainsLlmCpCapabilityChecks) {
                   .has_value());
 }
 
+TEST(NpuCpCapabilityTest, VlmSpeculationUsesTextTargetRestrictions) {
+  Options options;
+  options.model_impl(/*value=*/"python")
+      .nnodes(/*value=*/4)
+      .task_type(/*value=*/"generate")
+      .cp_size(/*value=*/2)
+      .kv_split_size(/*value=*/1)
+      .dp_size(/*value=*/1)
+      .ep_size(/*value=*/1)
+      .num_speculative_tokens(/*value=*/1)
+      .speculative_algorithm(/*value=*/"MTP");
+  EXPECT_FALSE(
+      validate_context_parallel_config(options, EngineType::VLMSSM, kGlm52)
+          .has_value());
+  EXPECT_TRUE(
+      validate_context_parallel_config(options, EngineType::VLMSSM, kQwen35)
+          .has_value());
+
+  options.speculative_algorithm(/*value=*/"DFlash");
+  const auto error =
+      validate_context_parallel_config(options, EngineType::VLMSSM, kGlm52);
+  ASSERT_TRUE(error.has_value());
+  EXPECT_NE(error->find("aux-hidden-capture"), std::string::npos);
+}
+
 TEST(NpuCpCapabilityTest, VlmNativeDcpUsesTextDecoderLimits) {
   ExecutionConfig& execution_config = ExecutionConfig::get_instance();
   const bool original_fia = execution_config.enable_fia_decode();

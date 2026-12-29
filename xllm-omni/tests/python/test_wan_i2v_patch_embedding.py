@@ -27,13 +27,44 @@ from xllm_omni.python.dit.parallel import ParallelLinear, SequenceParallel, Tens
 from xllm_omni.python.dit.pipelines import wan_i2v as pipeline
 
 
-@pytest.mark.parametrize("sp_size", [2, 4])
+@pytest.mark.parametrize("tp_size", [1, 2])
+def test_wan_kv_constructor_vote(tp_size: int, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("XLLM_WAN21_CACHE_DIT_REUSE_CONDITION_KV", "1")
+    calls = []
+
+    def gather(value: torch.Tensor, axis: int) -> torch.Tensor:
+        calls.append(axis)
+        return torch.cat([value, value], dim=axis)
+
+    pipeline.WanI2VPipeline(
+        "cpu",
+        True,
+        0,
+        tp_size,
+        0,
+        2,
+        0,
+        1,
+        lambda x: x,
+        lambda x: gather(x, -1),
+        lambda x: gather(x, 1),
+        lambda x, _: x,
+        lambda x: x,
+    )
+    assert calls == ([] if tp_size == 1 else [-1, 1])
+
+
+@pytest.mark.parametrize("tp_size,sp_size", [(2, 1), (4, 1), (2, 2), (2, 4)])
 @pytest.mark.parametrize(
     "case",
     [
         "on",
         "off",
         "mixed",
+        "kv_parent",
+        "kv_cached",
+        "kv_sp",
+        "kv_inert",
         "missing",
         "empty",
         "comm_error",
@@ -48,10 +79,16 @@ from xllm_omni.python.dit.pipelines import wan_i2v as pipeline
         "rainfusion",
         "invalid_rain",
         "uniform_w8a8",
+        "uniform_partial",
+        "uniform_all_down",
+        "uniform_laser",
+        "uniform_rain",
+        "uniform_dual",
+        "uniform_width",
     ],
 )
-def test_wan_load_consensus(sp_size: int, case: str, monkeypatch: pytest.MonkeyPatch) -> None:
-    world = 2 * sp_size
+def test_wan_load_consensus(tp_size: int, sp_size: int, case: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    world = tp_size * sp_size
     peer = local()
     barrier = Barrier(world, timeout=5)
     calls = [[] for _ in range(world)]
@@ -63,7 +100,8 @@ def test_wan_load_consensus(sp_size: int, case: str, monkeypatch: pytest.MonkeyP
         calls[rank].append(axis)
         values[step, rank] = value
         barrier.wait()
-        ranks = range(rank & ~1, (rank & ~1) + 2) if axis == "tp" else range(rank % 2, world, 2)
+        start = rank - rank % tp_size
+        ranks = range(start, start + tp_size) if axis == "tp" else range(rank % tp_size, world, tp_size)
         return torch.cat([values[step, i] for i in ranks], dim=-1 if axis == "tp" else 1)
 
     def config(path: str) -> dict[str, Any]:
@@ -72,18 +110,18 @@ def test_wan_load_consensus(sp_size: int, case: str, monkeypatch: pytest.MonkeyP
         return dict(
             in_channels=36,
             out_channels=16,
-            image_dim=1280,
-            added_kv_proj_dim=5120,
+            image_dim=None if case == "uniform_dual" else 1280,
+            added_kv_proj_dim=None if case == "uniform_dual" else 5120,
             num_attention_heads=40,
             attention_head_dim=128,
             num_layers=40,
             text_dim=4096,
             patch_size=[1, 2, 2],
-            ffn_dim=8192 if peer.case == "width" else 13824,
+            ffn_dim=8192 if peer.case in ("width", "uniform_width") else 13824,
         )
 
-    def capable(device: torch.device) -> bool:
-        assert case not in ("off", "mixed", "missing", "uniform_w8a8")
+    def capable() -> bool:
+        assert case not in ("off", "mixed", "missing", "uniform_all_down")
         if peer.case == "probe_error":
             raise RuntimeError("probe failed")
         return peer.case != "unsupported"
@@ -105,8 +143,14 @@ def test_wan_load_consensus(sp_size: int, case: str, monkeypatch: pytest.MonkeyP
     )
 
     def getenv(key: str, default: str | None = None) -> str | None:
+        if key == "XLLM_WAN21_REUSE_CONDITION_KV":
+            return "0" if case == "kv_inert" or peer.case == "kv_parent" else "1"
+        if key == "XLLM_WAN21_CACHE_DIT_REUSE_CONDITION_KV":
+            if case == "kv_sp":
+                return str(int(peer.rank >= (sp_size - 1) * tp_size))
+            return "1" if peer.case in ("kv_cached", "kv_inert", "uniform_dual") else "0"
         if key == "XLLM_WAN21_FFN_MMAR":
-            return "0" if peer.case in ("off", "mixed") else "1"
+            return "0" if case == "kv_cached" or peer.case in ("off", "mixed") else "1"
         return default
 
     def comm_name() -> str:
@@ -121,21 +165,22 @@ def test_wan_load_consensus(sp_size: int, case: str, monkeypatch: pytest.MonkeyP
 
     def run(rank: int) -> str:
         peer.rank = rank
-        peer.case = case if rank == world - 1 or case in ("off", "uniform_w8a8") else "on"
+        peer.case = case if rank == world - 1 or case == "off" or case.startswith("uniform_") else "on"
         quant = None
         rain = None
-        if peer.case in ("serialized", "invalid_quant"):
-            names = {"blocks.0.ffn.net.2.weight": "w8a8_dynamic"} if peer.case == "serialized" else {}
+        if peer.case in ("serialized", "invalid_quant", "uniform_partial", "uniform_all_down"):
+            count = {"invalid_quant": 0, "uniform_all_down": 40}.get(peer.case, 1)
+            names = {f"blocks.{i}.ffn.net.2.weight": "w8a8_dynamic" for i in range(count)}
             quant = {"transformer": ("ascend_int8", names)}
-        if peer.case in ("rainfusion", "invalid_rain"):
+        if peer.case in ("rainfusion", "invalid_rain", "uniform_rain"):
             rain = dict(version="rain_fusion", sparsity=0.5, start_step=-1 if peer.case == "invalid_rain" else 1)
         try:
             model = pipeline.WanI2VPipeline(
                 "cpu",
                 rank == 0,
-                rank % 2,
-                2,
-                rank // 2,
+                rank % tp_size,
+                tp_size,
+                rank // tp_size,
                 sp_size,
                 0,
                 1,
@@ -147,10 +192,11 @@ def test_wan_load_consensus(sp_size: int, case: str, monkeypatch: pytest.MonkeyP
                 tp_comm_name=None if peer.case == "missing" else comm_name,
                 w8a8_enabled=peer.case in ("online", "uniform_w8a8"),
                 component_quantization=quant,
-                laser_attention_enabled=peer.case == "laser",
+                dual_transformer=case == "uniform_dual",
+                laser_attention_enabled=peer.case in ("laser", "uniform_laser"),
                 rainfusion=rain,
             )
-            model.load_component("transformer", "unused", [])
+            model.load_component("transformer_2" if case == "uniform_dual" else "transformer", "unused", [])
         except Prepared as result:
             return "fused" if result.args[0] else "ordinary"
         except RuntimeError as error:
@@ -161,25 +207,41 @@ def test_wan_load_consensus(sp_size: int, case: str, monkeypatch: pytest.MonkeyP
     with ThreadPoolExecutor(world) as pool:
         results = list(pool.map(run, range(world)))
     incompatible = case in ("online", "serialized", "invalid_quant", "laser", "rainfusion", "invalid_rain")
+    incompatible |= case in ("kv_parent", "kv_cached") or (case == "kv_sp" and sp_size > 1)
     reject = incompatible or case in ("width", "config_error", "probe_error", "comm_error")
-    assert results == ["reject" if reject else "fused" if case == "on" else "ordinary"] * world
+    fused = case in (
+        "on",
+        "kv_inert",
+        "kv_sp",
+        "uniform_w8a8",
+        "uniform_partial",
+        "uniform_laser",
+        "uniform_rain",
+        "uniform_dual",
+        "uniform_width",
+    )
+    assert results == ["reject" if reject else "fused" if fused else "ordinary"] * world
     assert calls == [["tp", "sp"] * (1 if incompatible else 2)] * world
 
 
-@pytest.mark.parametrize("sp_size", [2, 4])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @torch.no_grad()
-def test_wan_down_collective_follows_request_not_local_operands(sp_size: int) -> None:
-    down = _WanDownMMAR("native", sp_size)
-    tp = TensorParallel(0, 2, lambda y: y * 2, lambda y: y)
-    module = ParallelLinear(torch.nn.Linear(4, 3), tp, row=True, row_matmul=down)
-    module.load_state_dict({"weight": torch.ones(3, 2), "bias": torch.ones(3)}, assign=True)
-    states = torch.ones(1, 2)
-    for frames, height, width, cache_dit in ((9, 480, 832, False), (17, 832, 480, False), (17, 480, 832, True)):
-        down.select(17, 480, 832, cache_dit=False)
-        with pytest.raises(RuntimeError, match="Invalid Wan FFN MMAR"):
-            module(states)
-        down.select(frames, height, width, cache_dit=cache_dit)
-        torch.testing.assert_close(module(states), torch.full((1, 3), 5.0))
+def test_wan_down_dynamic_sum_and_bias(dtype: torch.dtype) -> None:
+    def fused(x: torch.Tensor, weight: torch.Tensor, comm: str) -> torch.Tensor:
+        assert comm == "native" and x.ndim == 2 and x.is_contiguous() and weight.t().is_contiguous()
+        return (x @ weight) * 4
+
+    down = _WanDownMMAR("native", fused)
+    tp = TensorParallel(0, 4, lambda _: pytest.fail("unexpected ordinary reduce"), lambda y: y)
+    for k, n in [(2, 3), (7, 5)]:
+        module = ParallelLinear(torch.nn.Linear(4 * k, n), tp, row=True, row_matmul=down)
+        weight = torch.arange(n * k, dtype=dtype).reshape(k, n).t()
+        module.load_state_dict({"weight": weight, "bias": torch.ones(n, dtype=dtype)}, assign=True)
+        for prefix in [(3,), (2, 5), (1, 3, 4)]:
+            states = torch.arange(2 * k, dtype=dtype)[::2].expand(*prefix, k)
+            torch.testing.assert_close(module(states), F.linear(states, weight) * 4 + 1, rtol=0, atol=0)
+        with pytest.raises(RuntimeError, match="matching FP16 or BF16"):
+            module(states.float())
 
 
 @pytest.mark.parametrize("use_clip", [True, False], ids=["wan21", "wan22"])
