@@ -139,10 +139,18 @@ server URL/model ID and, for MiniMax-H3 text input, replace the example `clip_na
 actual filename offered by Load CLIP. Build the same node chain in the UI for
 interactive use.
 
-## Adding a video model
+## Test the Wan nodes
 
-Run `python -m pytest tests/python/test_wan_i2v.py` from `xllm-omni/apps/comfyui/`
-to check the Wan workflow parameters and RGB encoding with PyTorch and Pillow on CPU.
+From the repository root, run `python -m pytest xllm-omni/apps/comfyui/tests/python`
+with PyTorch and Pillow to check the request parameters and RGB encoding on CPU.
+To include node registration, HTTP requests and native video output, run the
+same tests in the ComfyUI environment with its checkout on `PYTHONPATH`.
+
+```bash
+PYTHONPATH=/path/to/ComfyUI python -m pytest xllm-omni/apps/comfyui/tests/python
+```
+
+## Adding a video model
 
 Keep model inputs and parameter validation together, as in
 [`minimax_h3/`](xllm_nodes/minimax_h3/). Define the ComfyUI nodes alongside

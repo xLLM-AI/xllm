@@ -74,6 +74,15 @@ def test_wan22_preserves_expert_settings() -> None:
     assert parameters["seed"] == 0
 
 
+def test_wan22_keeps_distinct_expert_scales() -> None:
+    settings = _settings("wan22_i2v_api.json")
+    settings.update(guidance_scale=5.0, guidance_scale_2=3.0, boundary_ratio=0.8)
+    parameters = build_parameters(**settings)
+    assert parameters["guidance_scale"] == 5.0
+    assert parameters["guidance_scale_2"] == 3.0
+    assert parameters["boundary_ratio"] == 0.8
+
+
 @pytest.mark.parametrize(
     ("name", "value"),
     [("width", 833), ("num_frames", 0), ("flow_shift", 0), ("guidance_scale_2", math.nan), ("boundary_ratio", 1.1)],

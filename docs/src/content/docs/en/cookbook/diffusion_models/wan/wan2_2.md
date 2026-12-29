@@ -56,6 +56,7 @@ response = requests.post(
         "model": "wan22-i2v",
         "input": {
             "prompt": "The camera moves slowly toward the subject.",
+            "negative_prompt": "blurry, distorted, flickering",
             "media_sources": [{"type": "base64", "name": "image", "modality": "image", "base64": image}],
         },
         "parameters": {
