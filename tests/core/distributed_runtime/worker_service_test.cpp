@@ -549,7 +549,7 @@ void expect_last_step_rejections(const std::string& backend,
       /*initialized=*/true,
       request,
       rpc,
-      "last-step results require the matching overlap backend");
+      "Last-step results require the matching overlap backend");
 
   options.backend(backend).enable_schedule_overlap(false);
   expect_rpc_rejection(
@@ -557,7 +557,7 @@ void expect_last_step_rejections(const std::string& backend,
       /*initialized=*/true,
       request,
       rpc,
-      "last-step results require the matching overlap backend");
+      "Last-step results require the matching overlap backend");
 }
 
 TEST(WorkerServiceModelRpcTest, LastLLMStepRequiresInitializedOverlapBackend) {
