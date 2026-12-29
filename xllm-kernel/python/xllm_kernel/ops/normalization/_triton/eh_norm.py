@@ -25,10 +25,6 @@ import torch
 import triton
 import triton.language as tl
 
-from xllm_kernel.ops.normalization import FUSED_EH_NORM
-from xllm_kernel.platform import PlatformEnum
-from xllm_kernel.registry import register_kernel
-
 
 @triton.jit
 def _fused_eh_norm_kernel(
@@ -75,15 +71,6 @@ def _fused_eh_norm_kernel(
     )
 
 
-@register_kernel(
-    name=FUSED_EH_NORM.implementations[0],
-    contract=FUSED_EH_NORM.contract,
-    platform=PlatformEnum.NPU,
-    execution_modes=("eager", "aclgraph"),
-    input_domain="Embedding and carried states with identical shape and dtype.",
-    solution="triton",
-    binding="python",
-)
 def fused_eh_norm(
     embed: torch.Tensor,
     carried: torch.Tensor,

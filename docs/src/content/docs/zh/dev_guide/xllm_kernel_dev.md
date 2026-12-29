@@ -75,9 +75,14 @@ Python 模型使用的原生实现位于 `xllm-kernel/csrc/npu/`。主工程的 
 
 ### 3.1 实现与注册
 
-实现放在 `ops/<operation>/`，通常按 `<solution>.py` 组织，也可按绑定或变体拆分模块。
-在模块顶层用 `@register_kernel(...)` 声明 callable；导入时登记到共享注册表，原样返回 callable，
-不增加 forward 包装。
+在 `ops/<group>/<solution>.py` 中注册算子，文件名与 `register_kernel` 的 `solution` 字段一致。
+同一组内使用相同方案的算子共用注册入口。例如，滑窗注意力使用 `solution="aclnn"`，
+注册入口为 `ops/attention/dsv4/aclnn.py`。`BackendModule.module` 指向该入口。
+按算子或变体拆分的私有实现可以放在 `_triton/` 等子目录，由注册入口导入。
+
+把 NPU 专用依赖的导入和算子注册放在模块级 `if current_platform.is_npu():` 内。
+这样，CPU 和 CUDA 环境导入模块时不会加载 NPU 依赖或注册 NPU 实现。
+`@register_kernel(...)` 将 callable 登记到共享注册表并原样返回，前向执行时没有额外包装。
 
 `name` 采用以下命名规则：
 
@@ -96,16 +101,14 @@ Python 模型使用的原生实现位于 `xllm-kernel/csrc/npu/`。主工程的 
 下面以 RMSNorm 复用厂商接口为例：
 
 ```python
-import torch
-
-from xllm_kernel import Platform, PlatformEnum, register_kernel
+from xllm_kernel import PlatformEnum, current_platform, register_kernel
 from xllm_kernel.ops.normalization import RMS_NORM_CONTRACT
 
-if Platform.is_npu():
+if current_platform.is_npu():
+    import torch
     import torch_npu
 
     _native_rms_norm = torch_npu.npu_rms_norm
-
 
     @register_kernel(
         name="npu.torch.rms_norm",

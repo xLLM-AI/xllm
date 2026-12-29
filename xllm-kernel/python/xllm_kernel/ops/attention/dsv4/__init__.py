@@ -40,7 +40,7 @@ SWA_OPERATIONS = tuple(
         OpContract(name, 1, (), False, name),
         (
             BackendModule(
-                module="xllm_kernel.ops.attention.dsv4.swa",
+                module="xllm_kernel.ops.attention.dsv4.aclnn",
                 platform=PlatformEnum.NPU,
                 requires=("torch_npu",),
                 implementations=(f"npu.aclnn.{name}",),

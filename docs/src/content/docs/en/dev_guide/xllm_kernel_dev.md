@@ -101,10 +101,18 @@ equality by default.
 
 ### 3.1 Implementation and registration
 
-Place implementations in `ops/<operation>/`, usually in `<solution>.py`; separate
-modules may distinguish bindings or variants. Declare the callable at module scope
-with `@register_kernel(...)`. Importing the module registers it in the shared
-registry and returns the callable unchanged, without a forward wrapper.
+Register kernels in `ops/<group>/<solution>.py`. Match the filename to the
+`solution` field of `register_kernel`. Operators in the same group that use the same
+solution share a registration module. For example, sliding-window attention uses
+`solution="aclnn"` and registers in `ops/attention/dsv4/aclnn.py`. Point
+`BackendModule.module` at that module. It can import private implementations
+organized by operator or variant from subdirectories such as `_triton/`.
+
+Put NPU-specific imports and registrations inside a module-level
+`if current_platform.is_npu():` block. Importing the module on CPU or CUDA then
+loads no NPU dependencies and registers no NPU kernels. `@register_kernel(...)`
+adds the callable to the shared registry and returns it unchanged, without a
+forward wrapper.
 
 Use this naming convention for `name`:
 
@@ -126,16 +134,14 @@ metadata, so declare the corresponding fields separately.
 The following example registers RMSNorm through a vendor API:
 
 ```python
-import torch
-
-from xllm_kernel import Platform, PlatformEnum, register_kernel
+from xllm_kernel import PlatformEnum, current_platform, register_kernel
 from xllm_kernel.ops.normalization import RMS_NORM_CONTRACT
 
-if Platform.is_npu():
+if current_platform.is_npu():
+    import torch
     import torch_npu
 
     _native_rms_norm = torch_npu.npu_rms_norm
-
 
     @register_kernel(
         name="npu.torch.rms_norm",

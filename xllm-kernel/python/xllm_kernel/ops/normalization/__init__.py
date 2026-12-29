@@ -216,7 +216,7 @@ RMS_NORM_SIGMOID_GATED = Operation(
     OpContract("rms_norm_sigmoid_gated", 1, (), False, "fp32_rms_norm_sigmoid_gate"),
     (
         BackendModule(
-            module="xllm_kernel.ops.normalization._triton.rms_norm",
+            module="xllm_kernel.ops.normalization.triton",
             platform=PlatformEnum.NPU,
             requires=("torch_npu", "triton"),
             implementations=("npu.triton.rms_norm_sigmoid_gated",),
@@ -228,7 +228,7 @@ FUSED_EH_NORM = Operation(
     OpContract("fused_eh_norm", 1, (), False, "fp32_dual_rms_norm_concat"),
     (
         BackendModule(
-            module="xllm_kernel.ops.normalization._triton.eh_norm",
+            module="xllm_kernel.ops.normalization.triton",
             platform=PlatformEnum.NPU,
             requires=("torch_npu", "triton"),
             implementations=("npu.triton.fused_eh_norm",),

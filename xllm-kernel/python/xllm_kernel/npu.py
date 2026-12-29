@@ -50,17 +50,17 @@ from xllm_kernel.ops.attention.gdn.mega import (
 from xllm_kernel.ops.attention.mla import (
     has_mla_preprocess_v2,
 )
-from xllm_kernel.ops.attention.mla.npu.decode import (
+from xllm_kernel.ops.attention.mla.npu.weights import (
+    prepare_mla_preprocess_v2_q_b,
+    prepare_mla_preprocess_v2_qkv,
+)
+from xllm_kernel.ops.attention.mla.torch import (
     MLA_PREPROCESS_V2_MAX_TOKENS,
     deepseek_mla_preprocess_decode,
     deepseek_mla_preprocess_decode_dynamic,
     deepseek_mla_preprocess_decode_v2,
     supports_mla_kv_cache_slot_reuse,
     supports_mla_preprocess_v2,
-)
-from xllm_kernel.ops.attention.mla.npu.weights import (
-    prepare_mla_preprocess_v2_q_b,
-    prepare_mla_preprocess_v2_qkv,
 )
 from xllm_kernel.ops.gemm import (
     quant_matmul,
@@ -83,7 +83,7 @@ from xllm_kernel.ops.moe import (
     moe_finalize_routing,
     moe_gating_top_k_hash,
 )
-from xllm_kernel.ops.moe.experts import (
+from xllm_kernel.ops.moe.torch import (
     cutlass_fused_moe,
     encode_mega_moe_scale,
     ep_moe_w8a8,

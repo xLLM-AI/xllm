@@ -302,12 +302,18 @@ def test_torch_backend_modules_register_unique_variants_and_execute_public_bindi
 
 
 @pytest.mark.parametrize("platform", [PlatformEnum.CPU, PlatformEnum.CUDA])
-def test_torch_modules_do_not_import_or_register_npu_on_other_platforms(
+def test_backend_modules_do_not_import_or_register_npu_on_other_platforms(
     monkeypatch: pytest.MonkeyPatch, platform: PlatformEnum
 ) -> None:
     import importlib.abc
 
-    blocked_imports = {"torch_npu", "xllm_kernel._npu_binding", "xllm_kernel.ops._tilelang"}
+    blocked_imports = {
+        "torch_npu",
+        "triton",
+        "xllm_kernel._ascendc_opp",
+        "xllm_kernel._npu_binding",
+        "xllm_kernel.ops._tilelang",
+    }
 
     class _BlockNpuImports(importlib.abc.MetaPathFinder):
         def find_spec(self, fullname: str, path: Any = None, target: Any = None) -> None:
@@ -321,21 +327,31 @@ def test_torch_modules_do_not_import_or_register_npu_on_other_platforms(
     monkeypatch.setitem(sys.modules, "tilelang", SimpleNamespace(compile=compile_kernel))
     for name in blocked_imports:
         monkeypatch.delitem(sys.modules, name, raising=False)
+    monkeypatch.delattr(xllm_kernel, "_ascendc_opp", raising=False)
     monkeypatch.delattr(xllm_kernel, "_npu_binding", raising=False)
     monkeypatch.setattr(sys, "meta_path", [_BlockNpuImports(), *sys.meta_path])
     modules = (
         "xllm_kernel.ops.activation.torch",
-        "xllm_kernel.ops.attention.mha.torch",
-        "xllm_kernel.ops.normalization.torch",
-        "xllm_kernel.ops.normalization.triton",
+        "xllm_kernel.ops.activation.triton",
+        "xllm_kernel.ops.attention.dcp.triton",
+        "xllm_kernel.ops.attention.dsa.indexer.triton",
+        "xllm_kernel.ops.attention.dsa.tilelang",
+        "xllm_kernel.ops.attention.dsv4.aclnn",
+        "xllm_kernel.ops.attention.dsv4.ascendc",
         "xllm_kernel.ops.attention.gdn.triton",
         "xllm_kernel.ops.attention.kda.triton",
+        "xllm_kernel.ops.attention.mha.torch",
+        "xllm_kernel.ops.attention.mla.torch",
         "xllm_kernel.ops.gemm.ascendc",
-        "xllm_kernel.ops.attention.dsa.tilelang",
         "xllm_kernel.ops.kv_cache.decode_metadata",
         "xllm_kernel.ops.kv_cache.tilelang",
-        "xllm_kernel.ops.speculative.tilelang",
+        "xllm_kernel.ops.moe.torch",
+        "xllm_kernel.ops.normalization.torch",
+        "xllm_kernel.ops.normalization.triton",
+        "xllm_kernel.ops.positional_encoding.torch",
+        "xllm_kernel.ops.quantization.torch",
         "xllm_kernel.ops.sampling.npu",
+        "xllm_kernel.ops.speculative.tilelang",
     )
     for name in modules:
         monkeypatch.delitem(sys.modules, name, raising=False)
@@ -343,7 +359,10 @@ def test_torch_modules_do_not_import_or_register_npu_on_other_platforms(
         for name in modules:
             importlib.import_module(name)
         compile_kernel.assert_not_called()
-        assert not registry.specs()
+        assert {spec.name for spec in registry.specs()} == {
+            "cpu.torch.partial_rotary_embedding",
+            "cuda.torch.partial_rotary_embedding",
+        }
         assert blocked_imports.isdisjoint(sys.modules)
     finally:
         for name in modules:

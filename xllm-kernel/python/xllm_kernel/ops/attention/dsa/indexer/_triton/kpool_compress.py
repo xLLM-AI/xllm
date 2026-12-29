@@ -24,10 +24,6 @@ import torch
 import triton
 import triton.language as tl
 
-from xllm_kernel.ops.attention.dsa.indexer import KPOOL
-from xllm_kernel.platform import PlatformEnum
-from xllm_kernel.registry import register_kernel
-
 
 @triton.jit
 def _update_compact_kpool_kernel(
@@ -281,15 +277,6 @@ def _update_compact_kpool_kernel(
         )
 
 
-@register_kernel(
-    name=KPOOL.implementations[0],
-    contract=KPOOL.contract,
-    platform=PlatformEnum.NPU,
-    execution_modes=("eager", "aclgraph"),
-    input_domain="Per-request compact KPool blocks and per-sequence tail slots.",
-    solution="triton",
-    binding="python",
-)
 def update_compact_kpool_fast(
     raw_k: torch.Tensor,
     gate_scores: torch.Tensor,

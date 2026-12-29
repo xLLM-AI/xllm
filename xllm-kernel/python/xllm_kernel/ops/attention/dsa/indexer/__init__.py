@@ -68,7 +68,7 @@ KPOOL = Operation(
     OpContract("update_compact_kpool_fast", 1, ("compressed_cache", "tail_cache"), False, "fp32_softmax_pool"),
     (
         BackendModule(
-            module="xllm_kernel.ops.attention.dsa.indexer._triton.kpool_compress",
+            module="xllm_kernel.ops.attention.dsa.indexer.triton",
             platform=PlatformEnum.NPU,
             requires=("torch_npu", "triton"),
             implementations=("npu.triton.update_compact_kpool_fast",),

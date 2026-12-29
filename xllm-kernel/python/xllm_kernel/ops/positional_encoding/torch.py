@@ -18,15 +18,11 @@ def _partial_rotary_embedding(value: torch.Tensor, cos_half: torch.Tensor, sin_h
     return torch.cat((first * cos + (-second) * sin, second * cos + first * sin, passthrough), dim=-1)
 
 
-for _platform, _modes in (
-    (PlatformEnum.CPU, ("eager",)),
-    (PlatformEnum.CUDA, ("eager", "cudagraph")),
-    (PlatformEnum.NPU, ("eager", "aclgraph")),
-):
+def _register_partial_rotary_embedding(platform: PlatformEnum, modes: tuple[str, ...]) -> None:
     register_kernel(
-        name=f"{_platform.value}.torch.partial_rotary_embedding",
-        platform=_platform,
-        execution_modes=_modes,
+        name=f"{platform.value}.torch.partial_rotary_embedding",
+        platform=platform,
+        execution_modes=modes,
         input_domain="[T,H,D] with [T,R] cosine and sine tables; 0 < 2*R <= D.",
         solution="torch",
         binding="torch",
@@ -34,10 +30,15 @@ for _platform, _modes in (
     )(_partial_rotary_embedding)
 
 
+_register_partial_rotary_embedding(PlatformEnum.CPU, ("eager",))
+_register_partial_rotary_embedding(PlatformEnum.CUDA, ("eager", "cudagraph"))
+
 if current_platform.is_npu():
     import torch_npu
 
     from xllm_kernel.ops.positional_encoding import TORCH_NPU_ROTARY_OPERATIONS
+
+    _register_partial_rotary_embedding(PlatformEnum.NPU, ("eager", "aclgraph"))
 
     def apply_rotary_embedding(
         q: torch.Tensor, k: torch.Tensor, cos_sin_cache: torch.Tensor, positions: torch.Tensor

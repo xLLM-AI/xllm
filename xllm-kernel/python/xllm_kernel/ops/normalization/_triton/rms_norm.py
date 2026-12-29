@@ -20,10 +20,6 @@ import torch
 import triton
 import triton.language as tl
 
-from xllm_kernel.ops.normalization import RMS_NORM_SIGMOID_GATED
-from xllm_kernel.platform import PlatformEnum
-from xllm_kernel.registry import register_kernel
-
 
 @triton.jit
 def _rms_norm_sigmoid_gated_kernel(
@@ -68,15 +64,6 @@ def _rms_norm_sigmoid_gated_kernel(
     tl.store(output_ptr + output_offsets, output, mask=mask)
 
 
-@register_kernel(
-    name=RMS_NORM_SIGMOID_GATED.implementations[0],
-    contract=RMS_NORM_SIGMOID_GATED.contract,
-    platform=PlatformEnum.NPU,
-    execution_modes=("eager", "aclgraph"),
-    input_domain="Same-shaped value and sigmoid gate with a last-dimension RMSNorm weight.",
-    solution="triton",
-    binding="python",
-)
 def rms_norm_sigmoid_gated(
     value: torch.Tensor,
     gate: torch.Tensor,

@@ -47,7 +47,7 @@ MXFP_OPERATIONS = tuple(
         OpContract(name, 1, (), False, "mxfp8_e4m3_ue8m0"),
         (
             BackendModule(
-                module="xllm_kernel.ops.quantization.mxfp",
+                module="xllm_kernel.ops.quantization.torch",
                 platform=PlatformEnum.NPU,
                 requires=("torch_npu",),
                 implementations=(f"npu.torch.{name}",),
