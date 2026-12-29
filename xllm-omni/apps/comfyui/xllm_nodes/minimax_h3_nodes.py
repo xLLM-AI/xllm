@@ -18,7 +18,8 @@ from __future__ import annotations
 
 import hashlib
 from pathlib import Path
-from typing import TYPE_CHECKING
+from types import MethodType
+from typing import TYPE_CHECKING, Any
 
 import folder_paths
 from comfy_api.latest import io
@@ -29,6 +30,7 @@ from .minimax_h3 import H3Conditioning, build_parameters
 from .server import SERVER
 
 if TYPE_CHECKING:
+    import torch
     from comfy.sd import CLIP
 
 _CONDITIONING = io.Custom("XLLM_H3_CONDITIONING")
@@ -114,3 +116,60 @@ class XLLMH3Generate(io.ComfyNode):
             width=width, height=height, num_frames=num_frames, fps=fps, steps=steps, seed=seed
         )
         return generate_video(server, inputs=conditioning.to_input(), parameters=parameters)
+
+
+class XLLMH3Loader(io.ComfyNode):
+    @classmethod
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="XLLMH3Loader",
+            display_name="xLLM MiniMax-H3 DiT Loader",
+            category="xLLM/integrated",
+            inputs=[
+                io.String.Input("transformer_dir", tooltip="Local Diffusers MiniMax-H3 transformer directory"),
+                io.Int.Input("cpu_offload_blocks", default=16, min=0, max=50, optional=True),
+            ],
+            outputs=[io.Model.Output()],
+        )
+
+    @classmethod
+    def execute(cls, transformer_dir: str, cpu_offload_blocks: int = 16) -> io.NodeOutput:
+        from .h3_dit import load_model
+
+        return io.NodeOutput(load_model(Path(transformer_dir), cpu_offload_blocks))
+
+
+class XLLMH3VideoVAELoader(io.ComfyNode):
+    @classmethod
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="XLLMH3VideoVAELoader",
+            display_name="xLLM MiniMax-H3 Video VAE Loader",
+            category="xLLM/integrated",
+            inputs=[io.Combo.Input("vae_name", options=folder_paths.get_filename_list("vae"))],
+            outputs=[io.Vae.Output()],
+        )
+
+    @classmethod
+    def execute(cls, vae_name: str) -> io.NodeOutput:
+        import torch
+        from comfy.ldm.minimax.vae import MiniMaxH3VideoVAE
+        from comfy.ops import disable_weight_init
+        from nodes import VAELoader
+
+        vae = VAELoader().load_vae(vae_name)[0]
+        if not isinstance(vae.first_stage_model, MiniMaxH3VideoVAE):
+            raise ValueError("Expected a MiniMax-H3 video VAE")
+        module_cast = getattr(torch.nn.Module, "cast_weight", None)
+        if getattr(module_cast, "__module__", None) == "torch_npu.utils._module":
+            # torch_npu's Module.to and Comfy's RMSNorm share a method name.
+            # Keep tensor casting intact and restrict dispatch to this VAE.
+            def cast_weight(self: torch.nn.Module, input: Any) -> Any:
+                if input is None or isinstance(input, torch.device):
+                    return module_cast(self, input)
+                return type(self).cast_weight(self, input)
+
+            for layer in vae.first_stage_model.modules():
+                if isinstance(layer, disable_weight_init.RMSNorm):
+                    layer.cast_weight = MethodType(cast_weight, layer)
+        return io.NodeOutput(vae)
