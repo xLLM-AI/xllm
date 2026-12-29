@@ -243,12 +243,19 @@ def split_qkv_rmsnorm_rope(
     q_head_num = q_hidden_size // head_dim
     kv_head_num = kv_hidden_size // head_dim
 
-    UB_SIZE = 87040
-    factor = 5 * q_hidden_size + 3 * kv_hidden_size + rope_dim * 2 + q_head_num * rope_dim // 2
-    batch_size_per_iter_per_vec = max(1, int(UB_SIZE / qkv.element_size()) // factor)
+    if batch_size == 1:
+        # Only one row is valid. Avoid loading rotary positions for padded rows.
+        num_vectorcore = 1
+        batch_size_per_iter_per_vec = 1
+        v_batch_size_per_iter_per_vec = 1
+    else:
+        UB_SIZE = 87040
+        factor = 5 * q_hidden_size + 3 * kv_hidden_size + rope_dim * 2 + q_head_num * rope_dim // 2
+        batch_size_per_iter_per_vec = max(1, int(UB_SIZE / qkv.element_size()) // factor)
+        v_batch_size_per_iter_per_vec = int(UB_SIZE / torch.bfloat16.itemsize // (kv_hidden_size + 1))
+
     qk_head_num_sum = q_head_num + kv_head_num
     qk_head_nums_per_iter_per_vec = batch_size_per_iter_per_vec * qk_head_num_sum
-    v_batch_size_per_iter_per_vec = int(UB_SIZE / torch.bfloat16.itemsize // (kv_hidden_size + 1))
 
     grid = (num_vectorcore, 1, 1)
     _split_qkv_rmsnorm_rope_kernel[grid](
