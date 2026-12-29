@@ -50,15 +50,18 @@ def test_dynamic_quant_replays_new_scales() -> None:
 def test_mxfp_expert_projections_on_meta_tensors(tmp_path: Path) -> None:
     if not hasattr(torch_npu, "float8_e8m0fnu") or not hasattr(torch_npu, "npu_swiglu_mx_quant"):
         pytest.skip("TorchNPU lacks the MXFP8 operator interfaces")
-    # A separate process can prepare the A5 contracts without changing the
-    # device suite's frozen registry. Meta tensors also exercise this ABI on A2.
+    # Simulate A5 discovery only in the child process. TorchNPU handles the
+    # actual meta tensors, and the parent keeps its device-specific bindings.
     script = """
+from unittest.mock import patch
+
 import torch
 import torch_npu
-from xllm_kernel import initialize
+from xllm_kernel import current_platform, initialize
 from xllm_kernel.ops.quantization import MXFP_OPERATIONS, grouped_matmul_mx, quant_matmul_mx, swiglu_mx_quant
 
-initialize(device="npu", operations=tuple(op.contract.operation for op in MXFP_OPERATIONS))
+with patch.object(current_platform, "get_ascend_soc_generation", return_value="a5"):
+    initialize(device="npu", operations=tuple(op.contract.operation for op in MXFP_OPERATIONS))
 with torch.device("meta"):
     x = torch.empty(8, 256, dtype=torch.bfloat16)
     groups = torch.empty(3, dtype=torch.int64)
