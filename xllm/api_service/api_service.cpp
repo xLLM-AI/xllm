@@ -366,8 +366,8 @@ void chat_completions_http_impl(ChatServiceImpl& service,
   }
   call->set_system_fingerprint(system_fingerprint);
   if constexpr (!std::is_same_v<ChatCall, MMChatCall>) {
-    if (req_pb->tools_size() > 0 && master.model_args() &&
-        master.model_args()->model_type() == "glm_loop") {
+    if (req_pb->tools_size() > 0 &&
+        master->model_args()->model_type() == "glm_loop") {
       service.process_http(std::move(call),
                            std::move(master),
                            ctrl->request_attachment().to_string());
