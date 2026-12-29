@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING
 
 from xllm_kernel.catalog import BackendModule, Operation
 from xllm_kernel.platform import PlatformEnum
@@ -11,8 +11,6 @@ from xllm_kernel.registry import OpContract
 
 if TYPE_CHECKING:
     import torch
-
-AttentionType = Literal["joint", "self", "cross"]
 
 
 def _operation(name: str, numerical_mode: str) -> Operation:
@@ -41,10 +39,9 @@ def fusion_attention(
     value: torch.Tensor,
     *,
     scale: float | None = None,
-    attention_type: AttentionType = "joint",
 ) -> torch.Tensor:
-    """Attend over [batch, tokens, heads, head_dim] tensors with a default scale of 1/sqrt(head_dim)."""
-    return FUSION_ATTENTION.get_prepared().function(query, key, value, scale=scale, attention_type=attention_type)
+    """Preserve [batch, tokens, heads, head_dim] order and default to a scale of 1/sqrt(head_dim)."""
+    return FUSION_ATTENTION.get_prepared().function(query, key, value, scale=scale)
 
 
 def packed_attention(

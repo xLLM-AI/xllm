@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from xllm_kernel.ops.attention.mha import FUSION_ATTENTION, PACKED_ATTENTION, AttentionType
+from xllm_kernel.ops.attention.mha import FUSION_ATTENTION, PACKED_ATTENTION
 from xllm_kernel.platform import PlatformEnum, current_platform
 from xllm_kernel.registry import register_kernel
 
@@ -15,7 +15,7 @@ if current_platform.is_npu():
         contract=FUSION_ATTENTION.contract,
         platform=PlatformEnum.NPU,
         execution_modes=("eager", "aclgraph"),
-        input_domain="Unmasked joint, self- or cross-attention on [batch, tokens, heads, head_dim] tensors.",
+        input_domain="Unmasked attention on [batch, tokens, heads, head_dim] tensors.",
         solution="torch",
         binding="torch_npu",
     )
@@ -25,11 +25,10 @@ if current_platform.is_npu():
         value: torch.Tensor,
         *,
         scale: float | None = None,
-        attention_type: AttentionType = "joint",
     ) -> torch.Tensor:
         heads = query.size(2)
-        # Q and KV can have equal lengths in cross-attention, so lengths cannot determine the layout.
-        head_first = attention_type == "self"
+        # BSND views of head-first storage have a smaller token stride than head stride.
+        head_first = all(tensor.stride(1) < tensor.stride(2) for tensor in (query, key, value))
         if head_first:
             query, key, value = (tensor.transpose(1, 2) for tensor in (query, key, value))
         output = torch.ops.npu.npu_fusion_attention(

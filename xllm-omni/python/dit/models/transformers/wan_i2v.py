@@ -26,7 +26,7 @@ from diffusers import WanTransformer3DModel
 from diffusers.models.modeling_outputs import Transformer2DModelOutput
 from diffusers.models.transformers.transformer_wan import WanAttention, WanRotaryPosEmbed, WanTransformerBlock
 from torch.nn import functional as F
-from xllm_kernel.ops.attention.mha import AttentionType, fusion_attention
+from xllm_kernel.ops.attention.mha import fusion_attention
 from xllm_kernel.ops.collectives import has_matmul_all_reduce
 from xllm_kernel.ops.positional_encoding.npu import interleaved_rotary_mul
 
@@ -127,7 +127,6 @@ def _attention(
     *,
     laser: _LaserAttention | None = None,
     rainfusion: WanSparseAttention | None = None,
-    attention_type: AttentionType = "self",
 ) -> torch.Tensor:
     query_rows, _, head_dim = query.shape[1:]
     padding = 0
@@ -142,7 +141,7 @@ def _attention(
             1, 2
         )
     else:
-        output = fusion_attention(query, key, value, attention_type=attention_type)
+        output = fusion_attention(query, key, value)
     return F.pad(output, (0, 0, 0, 0, 0, padding)) if padding else output
 
 
@@ -238,11 +237,9 @@ class _WanAttentionProcessor:
             query = attn.norm_q(attn.to_q(hidden_states)).unflatten(-1, (attn.heads, -1))
             if projected_condition is None:
                 projected_condition = _ProjectedCondition.project(attn, encoder_hidden_states)
-            output = _attention(
-                query, projected_condition.text_key, projected_condition.text_value, attention_type="cross"
-            )
+            output = _attention(query, projected_condition.text_key, projected_condition.text_value)
             if projected_condition.image_kv is not None:
-                output = output + _attention(query, *projected_condition.image_kv, attention_type="cross")
+                output = output + _attention(query, *projected_condition.image_kv)
             return attn.to_out[1](attn.to_out[0](output.flatten(-2)))
 
         async_exchange = self._sp.async_exchange
