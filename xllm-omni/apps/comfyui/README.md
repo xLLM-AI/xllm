@@ -15,9 +15,10 @@ limitations under the License.
 
 # xLLM Server Mode for ComfyUI
 
-Generate video with audio on an xLLM Ascend server and return a native ComfyUI
-`VIDEO`. The nodes send MiniMax-H3 text conditioning to the server, which runs
-the diffusion model and decoders. ComfyUI needs no local xLLM installation.
+Generate video on an xLLM Ascend server and return a native ComfyUI `VIDEO`
+and JSON metadata. Wan2.1 and Wan2.2 animate an input image. MiniMax-H3
+generates video with audio from text conditioning. ComfyUI needs no local
+xLLM installation.
 
 ## Install
 
@@ -28,17 +29,54 @@ restart ComfyUI. From the xLLM repository root, run
 cp -R xllm-omni/apps/comfyui/xllm_nodes /path/to/ComfyUI/custom_nodes/
 ```
 
-Use a ComfyUI version with the V3 API (`comfy_api.latest`), native `VIDEO`
-and MiniMax-H3 text encoding. ComfyUI already includes `torch` and `aiohttp`.
+Use a ComfyUI version with the V3 API (`comfy_api.latest`) and native `VIDEO`.
+Set **xLLM Server** to the server's `--model_id` and base URL, for example
+`http://127.0.0.1:8000` without `/v1`.
+
+## Wan image to video
+
+Start the Python server for the matching checkpoint. The examples use these settings.
+
+| Model | Server ID | Width × height | Flow shift | Guidance | API workflow |
+| --- | --- | --- | --- | --- | --- |
+| [Wan2.1 I2V 14B](../../../docs/src/content/docs/en/cookbook/diffusion_models/wan/wan2_1.md) | `wan21-i2v` | 1280×720 | 5.0 | 5.0 | [Wan2.1](workflows/wan21_i2v_api.json) |
+| [Wan2.2 I2V A14B](../../../docs/src/content/docs/en/cookbook/diffusion_models/wan/wan2_2.md) | `wan22-i2v` | 832×480 | 3.0 | 3.5 / 3.5 | [Wan2.2](workflows/wan22_i2v_api.json) |
+
+1. Connect **Load Image** and **xLLM Server** to **xLLM Wan2.1 Image to Video**
+   or **xLLM Wan2.2 Image to Video**. Enter a prompt and an optional negative prompt.
+2. Choose dimensions divisible by 16. For the Wan2.1 480P checkpoint, use
+   832×480 and `flow_shift=3.0`. Both nodes default to 81 frames at 16 FPS.
+   The server aligns the frame count to `4 * floor(num_frames / 4) + 1`.
+3. Connect `VIDEO` to **Save Video**. Wan returns a silent MP4. The `metadata`
+   output contains the actual frame count, size, FPS, seed and request ID.
+
+The node sends one RGB image as a Base64 PNG and both prompts to xLLM. The
+server handles text and image encoding, denoising and VAE decoding. On Wan2.2,
+`guidance_scale` controls the high-noise expert and `guidance_scale_2` controls
+the low-noise expert. A negative second scale reuses the first. Set the first
+scale above 1 to enable CFG for both stages. `boundary_ratio` defaults to 0.9
+of the training timestep range. Both experts run in one request.
+
+For the API examples, put `input.jpg` in `ComfyUI/input/` and submit the
+workflow from the repository root. For Wan2.2, use `wan22_i2v_api.json`.
+
+```bash
+jq '{prompt: .}' xllm-omni/apps/comfyui/workflows/wan21_i2v_api.json |
+  curl -sS -H 'Content-Type: application/json' --data-binary @- http://127.0.0.1:8188/api/prompt
+```
+
+Use the returned `prompt_id` to query `GET /api/history/{prompt_id}` on ComfyUI.
+The examples save the MP4 under `ComfyUI/output/video/`.
+
+## MiniMax-H3
 
 Follow the [MiniMax-H3 cookbook](../../../docs/src/content/docs/en/cookbook/diffusion_models/minimax/minimax_h3.md#comfyui-server-mode)
 to start `xllm serve`, prepare the text encoder and submit an example workflow.
 Use `--model_impl=python` and `--dit_h3_task_type=fl2va` without keyframes.
 Both workflows send precomputed conditioning, so the server can run without
-a text encoder. Set **xLLM Server** to the server's `--model_id` and base URL,
-for example `http://127.0.0.1:8000` without `/v1`.
+a text encoder.
 
-## Generate from text
+### Generate from text
 
 1. Use ComfyUI's **Load CLIP** with `type=minimax` and the matching **MiniMax-H3
    video text-encoder** weights. These are the H3 Qwen3-VL-32B encoder weights
@@ -54,7 +92,7 @@ for example `http://127.0.0.1:8000` without `/v1`.
 The text node forwards the H3 encoder's `minimax_token_tags` with the embeddings.
 It accepts one unscheduled, text-only conditioning.
 
-## Generate from existing conditioning
+### Generate from existing conditioning
 
 Put a trusted `conditioning.pt` in `ComfyUI/input/` and use **xLLM MiniMax-H3
 Conditioning Loader**. Save these fields in a PyTorch dictionary.
@@ -67,7 +105,7 @@ Loading uses `torch.load(..., weights_only=True)` on CPU. Changing file contents
 invalidates the loader's cache. This route is useful for comparing a known
 conditioning against a direct HTTP request.
 
-## Parameters and results
+### Parameters and results
 
 The initial settings are 1344×768, 124 frames, 24 FPS, 50 steps and seed 42.
 Each request produces one video with 32 kHz audio. xLLM aligns the dimensions and
@@ -77,6 +115,8 @@ a multiple of 17, and the resulting duration must be at most 15 seconds.
 
 The nodes support text-to-video with audio. Reference media, custom samplers,
 negative prompts and CFG controls are outside this workflow.
+
+## Execution and caching
 
 The HTTP client uses `/v1/video/generation` and base64 MP4 output. It preserves
 server errors and never retries a generation automatically. Cancel stops the
@@ -91,15 +131,18 @@ nodes and cached `VIDEO` objects. Use Save Video for durable output.
 
 ## Example API workflows
 
-The [conditioning](workflows/minimax_h3_conditioning_api.json) and
-[text-to-video](workflows/minimax_h3_text_to_video_api.json) examples are
+The Wan workflows above and the MiniMax-H3 [conditioning](workflows/minimax_h3_conditioning_api.json)
+and [text-to-video](workflows/minimax_h3_text_to_video_api.json) examples are
 ComfyUI **API prompt dictionaries**, for submission in the `prompt` field to
 ComfyUI's `/api/prompt` endpoint. They are not UI-exported canvas layouts. Set the
-server URL/model ID and, for text input, replace the example `clip_name` with the
+server URL/model ID and, for MiniMax-H3 text input, replace the example `clip_name` with the
 actual filename offered by Load CLIP. Build the same node chain in the UI for
 interactive use.
 
 ## Adding a video model
+
+Run `python -m pytest tests/python/test_wan_i2v.py` from `xllm-omni/apps/comfyui/`
+to check the Wan workflow parameters and RGB encoding with PyTorch and Pillow on CPU.
 
 Keep model inputs and parameter validation together, as in
 [`minimax_h3/`](xllm_nodes/minimax_h3/). Define the ComfyUI nodes alongside

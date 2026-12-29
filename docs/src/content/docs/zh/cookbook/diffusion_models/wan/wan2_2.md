@@ -78,3 +78,13 @@ PYTHON
 
 可选的 [Cache-DiT](/zh/cookbook/diffusion_models/wan/wan2_1/#cache-dit)
 为每个专家的正负分支分别维护缓存。静态掩码覆盖整个请求，每个专家的第一步都执行完整计算。
+
+## ComfyUI Server Mode
+
+按上文启动服务，在 ComfyUI 所在机器上[安装 xLLM 节点](https://github.com/xLLM-AI/xllm/tree/main/xllm-omni/apps/comfyui#install)。
+将 **Load Image** 和 **xLLM Server**（`http://127.0.0.1:8000`，`wan22-i2v`）
+接入 **xLLM Wan2.2 Image to Video**，填写提示词，将 `VIDEO` 接到 **Save Video**。
+节点一次提交首帧、提示词和两段引导系数，服务端按 `boundary_ratio` 切换专家。
+
+使用 [API 工作流](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/apps/comfyui/workflows/wan22_i2v_api.json)
+时，将首帧保存为 `ComfyUI/input/input.jpg`。示例参数与上方 HTTP 请求一致。

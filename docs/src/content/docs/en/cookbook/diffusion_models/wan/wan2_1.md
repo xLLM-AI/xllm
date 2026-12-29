@@ -134,6 +134,17 @@ retains xLLM's default of 1.0. Results use the existing MP4 encoding and
 Base64/binary response contract. This model does not generate audio.
 
 
+## ComfyUI Server Mode
+
+Start the server above and [install the xLLM nodes](https://github.com/xLLM-AI/xllm/tree/main/xllm-omni/apps/comfyui#install)
+on the ComfyUI host. Connect **Load Image** and **xLLM Server** (`http://127.0.0.1:8000`,
+`wan21-i2v`) to **xLLM Wan2.1 Image to Video**. Enter a prompt and connect `VIDEO`
+to **Save Video**. The server encodes the text and first frame and generates the video.
+
+For the [720P API workflow](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/apps/comfyui/workflows/wan21_i2v_api.json),
+place the first frame at `ComfyUI/input/input.jpg`. For the 480P checkpoint,
+set the dimensions to 832×480 and `flow_shift` to 3.0.
+
 ## Static cross-attention KV reuse
 
 Wan2.1 I2V reuses text and image keys and values across denoising steps by default
