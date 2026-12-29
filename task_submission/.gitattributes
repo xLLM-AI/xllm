@@ -1,0 +1,4 @@
+# Copyright 2026 The xLLM Authors.
+vbench50_seed42.json -text
+*.sh text eol=lf
+*.py text eol=lf

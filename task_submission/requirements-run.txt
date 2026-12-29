@@ -1,0 +1,8 @@
+# Copyright 2026 The xLLM Authors. Licensed under the Apache License, Version 2.0.
+# Install alongside the target torch==2.10.0 and torch_npu==2.10.0, never a replacement torch wheel.
+numpy>=1.26,<3
+transformers==4.57.3
+accelerate==1.12.0
+huggingface-hub==0.36.0
+tokenizers==0.22.1
+safetensors==0.6.2

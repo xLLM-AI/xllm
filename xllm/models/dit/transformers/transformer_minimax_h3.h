@@ -606,6 +606,14 @@ class H3TransformerBlockImpl final : public torch::nn::Module {
         H3AdaLayerNormModulation(time_embed_dim, hidden_size, context));
   }
 
+  // All generated video rows use tag 0 and one common video timestep.
+  // Do not materialize the other token rows or enter attention.
+  torch::Tensor video_probe(const torch::Tensor& embeddings,
+                            const torch::Tensor& temb) {
+    const auto parts = adaln_->forward(temb).select(0, 0).chunk(6, -1);
+    return norm1_->forward(embeddings) * (1.0 + parts[1]) + parts[0];
+  }
+
   torch::Tensor forward(const torch::Tensor& hidden_states,
                         const torch::Tensor& temb,
                         const torch::Tensor& adaln_indices,
@@ -912,6 +920,19 @@ class MiniMaxH3Transformer3DModelImpl final
     rotary.first = rotary.first.to(attention_dtype_);
     rotary.second = rotary.second.to(attention_dtype_);
     return {std::move(text_embeds), std::move(rotary)};
+  }
+
+  torch::Tensor video_probe(const torch::Tensor& generated_video,
+                            const torch::Tensor& video_timestep) {
+    torch::Tensor projected =
+        proj_in_->forward(generated_video.to(proj_in_->weight.scalar_type()));
+    torch::Tensor time =
+        dit::get_timestep_embedding(video_timestep.flatten(),
+                                    freq_dim_,
+                                    /*flip_sin_to_cos=*/true,
+                                    /*downscale_freq_shift=*/0.0);
+    return blocks_->at<minimax_h3::H3TransformerBlockImpl>(0).video_probe(
+        projected.to(attention_dtype_), time_embedder_->forward(time));
   }
 
   MiniMaxH3TransformerOutput forward(

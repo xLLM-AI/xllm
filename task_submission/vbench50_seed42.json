@@ -1,0 +1,583 @@
+{
+  "source_name": "VBench_full_info.json",
+  "source_sha256": "12d720a3f5ec60d7640edadd2272876056da098632171fc30356be25674c4deb",
+  "source_rows": 946,
+  "unique_prompts": 944,
+  "sampling": "Python random.Random(seed).sample, without replacement, deduplicated prompt_en",
+  "selection_seed": 42,
+  "count": 50,
+  "samples": [
+    {
+      "index": 0,
+      "id": 654,
+      "prompt": "A couple in formal evening wear going home get caught in a heavy downpour with umbrellas, zoom in",
+      "source_indices": [
+        654
+      ],
+      "dimensions": [
+        "temporal_style"
+      ]
+    },
+    {
+      "index": 1,
+      "id": 114,
+      "prompt": "an airplane and a train",
+      "source_indices": [
+        114
+      ],
+      "dimensions": [
+        "multiple_objects"
+      ]
+    },
+    {
+      "index": 2,
+      "id": 25,
+      "prompt": "A tranquil tableau of a cup",
+      "source_indices": [
+        25
+      ],
+      "dimensions": [
+        "temporal_flickering"
+      ]
+    },
+    {
+      "index": 3,
+      "id": 759,
+      "prompt": "A panda cooking in the kitchen",
+      "source_indices": [
+        761
+      ],
+      "dimensions": [
+        "overall_consistency",
+        "aesthetic_quality",
+        "imaging_quality"
+      ]
+    },
+    {
+      "index": 4,
+      "id": 281,
+      "prompt": "a bus turning a corner",
+      "source_indices": [
+        281
+      ],
+      "dimensions": [
+        "subject_consistency",
+        "dynamic_degree",
+        "motion_smoothness"
+      ]
+    },
+    {
+      "index": 5,
+      "id": 250,
+      "prompt": "A person is counting money",
+      "source_indices": [
+        250
+      ],
+      "dimensions": [
+        "human_action"
+      ]
+    },
+    {
+      "index": 6,
+      "id": 228,
+      "prompt": "A person is motorcycling",
+      "source_indices": [
+        228
+      ],
+      "dimensions": [
+        "human_action"
+      ]
+    },
+    {
+      "index": 7,
+      "id": 142,
+      "prompt": "a hot dog and a handbag",
+      "source_indices": [
+        142
+      ],
+      "dimensions": [
+        "multiple_objects"
+      ]
+    },
+    {
+      "index": 8,
+      "id": 754,
+      "prompt": "A cute happy Corgi playing in park, sunset",
+      "source_indices": [
+        756
+      ],
+      "dimensions": [
+        "overall_consistency",
+        "aesthetic_quality",
+        "imaging_quality"
+      ]
+    },
+    {
+      "index": 9,
+      "id": 104,
+      "prompt": "skis and a snowboard",
+      "source_indices": [
+        104
+      ],
+      "dimensions": [
+        "multiple_objects"
+      ]
+    },
+    {
+      "index": 10,
+      "id": 692,
+      "prompt": "An astronaut flying in space.",
+      "source_indices": [
+        692
+      ],
+      "dimensions": [
+        "overall_consistency",
+        "aesthetic_quality",
+        "imaging_quality"
+      ]
+    },
+    {
+      "index": 11,
+      "id": 758,
+      "prompt": "A modern art museum, with colorful paintings",
+      "source_indices": [
+        760
+      ],
+      "dimensions": [
+        "overall_consistency",
+        "aesthetic_quality",
+        "imaging_quality"
+      ]
+    },
+    {
+      "index": 12,
+      "id": 913,
+      "prompt": "a toaster on the bottom of a microwave, front view",
+      "source_indices": [
+        915
+      ],
+      "dimensions": [
+        "spatial_relationship"
+      ]
+    },
+    {
+      "index": 13,
+      "id": 558,
+      "prompt": "A couple in formal evening wear going home get caught in a heavy downpour with umbrellas by Hokusai, in the style of Ukiyo",
+      "source_indices": [
+        558
+      ],
+      "dimensions": [
+        "appearance_style"
+      ]
+    },
+    {
+      "index": 14,
+      "id": 89,
+      "prompt": "a laptop and a remote",
+      "source_indices": [
+        89
+      ],
+      "dimensions": [
+        "multiple_objects"
+      ]
+    },
+    {
+      "index": 15,
+      "id": 604,
+      "prompt": "a shark is swimming in the ocean, zoom in",
+      "source_indices": [
+        604
+      ],
+      "dimensions": [
+        "temporal_style"
+      ]
+    },
+    {
+      "index": 16,
+      "id": 432,
+      "prompt": "a pink bird",
+      "source_indices": [
+        432
+      ],
+      "dimensions": [
+        "color"
+      ]
+    },
+    {
+      "index": 17,
+      "id": 32,
+      "prompt": "A tranquil tableau of an exquisite mahogany dining table",
+      "source_indices": [
+        32
+      ],
+      "dimensions": [
+        "temporal_flickering"
+      ]
+    },
+    {
+      "index": 18,
+      "id": 30,
+      "prompt": "A tranquil tableau of a beautiful, handcrafted ceramic bowl",
+      "source_indices": [
+        30
+      ],
+      "dimensions": [
+        "temporal_flickering"
+      ]
+    },
+    {
+      "index": 19,
+      "id": 95,
+      "prompt": "a backpack and an umbrella",
+      "source_indices": [
+        95
+      ],
+      "dimensions": [
+        "multiple_objects"
+      ]
+    },
+    {
+      "index": 20,
+      "id": 223,
+      "prompt": "A person is reading book",
+      "source_indices": [
+        223
+      ],
+      "dimensions": [
+        "human_action"
+      ]
+    },
+    {
+      "index": 21,
+      "id": 238,
+      "prompt": "A person is playing chess",
+      "source_indices": [
+        238
+      ],
+      "dimensions": [
+        "human_action"
+      ]
+    },
+    {
+      "index": 22,
+      "id": 517,
+      "prompt": "a shark is swimming in the ocean, animated style",
+      "source_indices": [
+        517
+      ],
+      "dimensions": [
+        "appearance_style"
+      ]
+    },
+    {
+      "index": 23,
+      "id": 616,
+      "prompt": "A panda drinking coffee in a cafe in Paris, pan left",
+      "source_indices": [
+        616
+      ],
+      "dimensions": [
+        "temporal_style"
+      ]
+    },
+    {
+      "index": 24,
+      "id": 27,
+      "prompt": "In a still frame, a pear",
+      "source_indices": [
+        27
+      ],
+      "dimensions": [
+        "temporal_flickering"
+      ]
+    },
+    {
+      "index": 25,
+      "id": 574,
+      "prompt": "Snow rocky mountains peaks canyon. snow blanketed rocky mountains surround and shadow deep canyons. the canyons twist and bend through the high elevated mountain peaks, Van Gogh style",
+      "source_indices": [
+        574
+      ],
+      "dimensions": [
+        "appearance_style"
+      ]
+    },
+    {
+      "index": 26,
+      "id": 203,
+      "prompt": "A person is robot dancing",
+      "source_indices": [
+        203
+      ],
+      "dimensions": [
+        "human_action"
+      ]
+    },
+    {
+      "index": 27,
+      "id": 733,
+      "prompt": "A corgi's head depicted as an explosion of a nebula",
+      "source_indices": [
+        733
+      ],
+      "dimensions": [
+        "overall_consistency",
+        "aesthetic_quality",
+        "imaging_quality"
+      ]
+    },
+    {
+      "index": 28,
+      "id": 665,
+      "prompt": "An astronaut flying in space, zoom out",
+      "source_indices": [
+        665
+      ],
+      "dimensions": [
+        "temporal_style"
+      ]
+    },
+    {
+      "index": 29,
+      "id": 718,
+      "prompt": "Busy freeway at night.",
+      "source_indices": [
+        718
+      ],
+      "dimensions": [
+        "overall_consistency",
+        "aesthetic_quality",
+        "imaging_quality"
+      ]
+    },
+    {
+      "index": 30,
+      "id": 429,
+      "prompt": "a yellow bird",
+      "source_indices": [
+        429
+      ],
+      "dimensions": [
+        "color"
+      ]
+    },
+    {
+      "index": 31,
+      "id": 225,
+      "prompt": "A person is massaging legs",
+      "source_indices": [
+        225
+      ],
+      "dimensions": [
+        "human_action"
+      ]
+    },
+    {
+      "index": 32,
+      "id": 459,
+      "prompt": "a blue bowl",
+      "source_indices": [
+        459
+      ],
+      "dimensions": [
+        "color"
+      ]
+    },
+    {
+      "index": 33,
+      "id": 603,
+      "prompt": "a shark is swimming in the ocean, in super slow motion",
+      "source_indices": [
+        603
+      ],
+      "dimensions": [
+        "temporal_style"
+      ]
+    },
+    {
+      "index": 34,
+      "id": 284,
+      "prompt": "a train speeding down the tracks",
+      "source_indices": [
+        284
+      ],
+      "dimensions": [
+        "subject_consistency",
+        "dynamic_degree",
+        "motion_smoothness"
+      ]
+    },
+    {
+      "index": 35,
+      "id": 828,
+      "prompt": "indoor movie theater",
+      "source_indices": [
+        830
+      ],
+      "dimensions": [
+        "scene",
+        "background_consistency"
+      ]
+    },
+    {
+      "index": 36,
+      "id": 890,
+      "prompt": "a vase on the right of scissors, front view",
+      "source_indices": [
+        892
+      ],
+      "dimensions": [
+        "spatial_relationship"
+      ]
+    },
+    {
+      "index": 37,
+      "id": 6,
+      "prompt": "A tranquil tableau of bathroom",
+      "source_indices": [
+        6
+      ],
+      "dimensions": [
+        "temporal_flickering"
+      ]
+    },
+    {
+      "index": 38,
+      "id": 777,
+      "prompt": "arch",
+      "source_indices": [
+        779
+      ],
+      "dimensions": [
+        "scene",
+        "background_consistency"
+      ]
+    },
+    {
+      "index": 39,
+      "id": 825,
+      "prompt": "mansion",
+      "source_indices": [
+        827
+      ],
+      "dimensions": [
+        "scene",
+        "background_consistency"
+      ]
+    },
+    {
+      "index": 40,
+      "id": 163,
+      "prompt": "A person is petting animal (not cat)",
+      "source_indices": [
+        163
+      ],
+      "dimensions": [
+        "human_action"
+      ]
+    },
+    {
+      "index": 41,
+      "id": 714,
+      "prompt": "A 3D model of a 1800s victorian house.",
+      "source_indices": [
+        714
+      ],
+      "dimensions": [
+        "overall_consistency",
+        "aesthetic_quality",
+        "imaging_quality"
+      ]
+    },
+    {
+      "index": 42,
+      "id": 348,
+      "prompt": "a cow",
+      "source_indices": [
+        348
+      ],
+      "dimensions": [
+        "object_class"
+      ]
+    },
+    {
+      "index": 43,
+      "id": 159,
+      "prompt": "A person is roller skating",
+      "source_indices": [
+        159
+      ],
+      "dimensions": [
+        "human_action"
+      ]
+    },
+    {
+      "index": 44,
+      "id": 220,
+      "prompt": "A person is grooming dog",
+      "source_indices": [
+        220
+      ],
+      "dimensions": [
+        "human_action"
+      ]
+    },
+    {
+      "index": 45,
+      "id": 781,
+      "prompt": "ballroom",
+      "source_indices": [
+        783
+      ],
+      "dimensions": [
+        "scene",
+        "background_consistency"
+      ]
+    },
+    {
+      "index": 46,
+      "id": 344,
+      "prompt": "a cat",
+      "source_indices": [
+        344
+      ],
+      "dimensions": [
+        "object_class"
+      ]
+    },
+    {
+      "index": 47,
+      "id": 94,
+      "prompt": "a clock and a backpack",
+      "source_indices": [
+        94
+      ],
+      "dimensions": [
+        "multiple_objects"
+      ]
+    },
+    {
+      "index": 48,
+      "id": 389,
+      "prompt": "a dining table",
+      "source_indices": [
+        389
+      ],
+      "dimensions": [
+        "object_class"
+      ]
+    },
+    {
+      "index": 49,
+      "id": 99,
+      "prompt": "a suitcase and a vase",
+      "source_indices": [
+        99
+      ],
+      "dimensions": [
+        "multiple_objects"
+      ]
+    }
+  ]
+}
