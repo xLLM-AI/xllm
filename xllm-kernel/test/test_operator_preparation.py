@@ -352,6 +352,7 @@ def test_backend_modules_do_not_import_or_register_npu_on_other_platforms(
     blocked_imports = {
         "torch_npu",
         "cann_ops_transformer",
+        "mindiesd",
         "triton",
         "xllm_kernel._ascendc_opp",
         "xllm_kernel._npu_binding",
@@ -384,8 +385,10 @@ def test_backend_modules_do_not_import_or_register_npu_on_other_platforms(
         "xllm_kernel.ops.attention.dsv41.ascendc",
         "xllm_kernel.ops.attention.gdn.triton",
         "xllm_kernel.ops.attention.kda.triton",
+        "xllm_kernel.ops.attention.laser.mindiesd",
         "xllm_kernel.ops.attention.mha.torch",
         "xllm_kernel.ops.attention.mla.torch",
+        "xllm_kernel.ops.attention.rainfusion.mindiesd",
         "xllm_kernel.ops.collectives.hccl",
         "xllm_kernel.ops.collectives.torch",
         "xllm_kernel.ops.gemm.aclnn",
