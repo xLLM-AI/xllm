@@ -15,9 +15,10 @@
 """Python kernel contracts for xLLM; import does not load Torch or a device SDK."""
 
 from collections.abc import Mapping
-from functools import cache
+from importlib import import_module
 from types import ModuleType
 
+from xllm_kernel.catalog import operation_groups
 from xllm_kernel.ops.normalization import prepare_rms_norm
 from xllm_kernel.platform import CpuArchEnum, Platform, PlatformEnum, current_platform
 from xllm_kernel.registry import PreparedKernel, register_kernel
@@ -32,7 +33,6 @@ __all__ = [
     "bind_model_ops",
     "current_platform",
     "initialize",
-    "initialize_model_ops",
     "prepare_rms_norm",
     "register_kernel",
     "select_kernel",
@@ -41,21 +41,30 @@ __all__ = [
 
 def bind_model_ops(backend: ModuleType) -> None:
     """Expose the active backend's public functions after device preparation."""
-    exports = {name: getattr(backend, name) for name in backend.__all__}
+    _publish({name: getattr(backend, name) for name in backend.__all__})
+
+
+def _publish(exports: Mapping[str, object]) -> None:
     globals().update(exports)
     __all__.extend(exports)
 
 
-@cache
-def initialize_model_ops() -> Mapping[str, PreparedKernel]:
-    """Prepare the NPU model API once per worker after native registration."""
-    if not current_platform.is_npu():
-        raise ImportError(f"no model operators for platform '{current_platform.device_type()}'")
-
-    from xllm_kernel._model_ops import npu_model_operations
-
-    prepared = initialize(device="npu", operations=npu_model_operations())
-    from xllm_kernel import npu
-
-    bind_model_ops(npu)
-    return prepared
+def _bind_npu_ops(bindings: Mapping[str, PreparedKernel]) -> None:
+    """Prefer each group's semantic API over the selected implementation."""
+    exports: dict[str, object] = {name: plan.function for name, plan in bindings.items()}
+    for group in operation_groups():
+        names = {op.contract.operation for op in group.OPERATIONS}
+        selected = names & bindings.keys()
+        if not selected:
+            continue
+        for name in selected:
+            exports[name] = getattr(group, name, exports[name])
+        # Composite operators and weight preparation have no independent
+        # selection policy. Load them only with the group that owns them.
+        for path in getattr(group, "NPU_API_MODULES", ()):
+            module = import_module(path)
+            exports.update({name: getattr(module, name) for name in module.__all__})
+        for name, api in getattr(group, "NPU_EXPORTS", {}).items():
+            if name not in names or name in selected:
+                exports[name] = api
+    _publish(exports)

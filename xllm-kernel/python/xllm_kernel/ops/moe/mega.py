@@ -24,7 +24,7 @@ CANN_OPERATIONS = tuple(
         OpContract(name, 1, mutates, False, name),
         (
             BackendModule(
-                module="xllm_kernel.ops.moe.cann",
+                module="xllm_kernel.ops.ops_transformer",
                 platform=PlatformEnum.NPU,
                 requires=("torch_npu", "cann_ops_transformer"),
                 implementations=(f"npu.ops_transformer.{name}",),
@@ -167,3 +167,6 @@ def mega_moe(
             topk_weights_type=topk_weights_type,
         )
     )
+
+
+transformer_mega_moe = mega_moe

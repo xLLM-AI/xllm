@@ -1196,3 +1196,26 @@ if current_platform.is_npu():
             sorted_indices=expanded_row_idx.abs(),
             probs=_unpermute_probs(topk_weights, output),
         )
+
+    __all__ = [
+        "cutlass_fused_moe",
+        "encode_mega_moe_scale",
+        "ep_moe_w8a8",
+        "format_cast_nz",
+        "fused_moe",
+        "grouped_moe",
+        "grouped_moe_bf16",
+        "grouped_moe_with_routing",
+        "grouped_moe_with_selected_experts",
+        "mega_moe",
+        "moe_expert_compute",
+        "moe_expert_compute_with_routing",
+        "moe_fused_topk",
+        "moe_gate_routing",
+        "moe_gmm1",
+        "moe_gmm2_combine",
+        "moe_token_dispatch",
+        "prepare_grouped_moe_weights",
+        "supports_cutlass_moe",
+        "supports_fused_moe_gmm1",
+    ]

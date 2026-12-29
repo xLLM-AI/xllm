@@ -282,6 +282,21 @@ def test_fused_attention_prepares_optional_split_rope_and_preserves_graph_buffer
         sys.modules.pop(module_name, None)
 
 
+def test_partial_cann_installation_registers_only_available_operators(monkeypatch: pytest.MonkeyPatch) -> None:
+    registry = KernelRegistry()
+    monkeypatch.setattr(KernelRegistry, "_instance", registry)
+    monkeypatch.setattr(Platform, "enum", classmethod(lambda cls: PlatformEnum.NPU))
+    monkeypatch.setitem(sys.modules, "cann_ops_transformer", SimpleNamespace(mla_prolog=abs, sparse_flash_mla=None))
+    module = "xllm_kernel.ops.ops_transformer"
+    monkeypatch.delitem(sys.modules, module, raising=False)
+    try:
+        importlib.import_module(module)
+        assert [spec.contract.operation for spec in registry.specs()] == ["mla_prolog_v3"]
+    finally:
+        sys.modules.pop(module, None)
+        vars(xllm_kernel.ops).pop("ops_transformer", None)
+
+
 def test_torch_backend_modules_register_unique_variants_and_execute_public_binding(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -291,7 +306,8 @@ def test_torch_backend_modules_register_unique_variants_and_execute_public_bindi
     vendor = _Vendor()
     monkeypatch.setitem(sys.modules, "torch_npu", vendor)
     monkeypatch.setattr(torch.ops.npu, "npu_grouped_matmul", vendor.npu_grouped_matmul, raising=False)
-    monkeypatch.setattr(torch, "npu", SimpleNamespace(get_device_name=lambda: "Ascend910B2"), raising=False)
+    monkeypatch.setattr(Platform, "get_ascend_soc_generation", classmethod(lambda cls: "a5"))
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(get_device_name=lambda: "Ascend950"), raising=False)
     operations = tuple(
         operation
         for operation in load_operations()
@@ -335,6 +351,7 @@ def test_backend_modules_do_not_import_or_register_npu_on_other_platforms(
 
     blocked_imports = {
         "torch_npu",
+        "cann_ops_transformer",
         "triton",
         "xllm_kernel._ascendc_opp",
         "xllm_kernel._npu_binding",
@@ -364,6 +381,7 @@ def test_backend_modules_do_not_import_or_register_npu_on_other_platforms(
         "xllm_kernel.ops.attention.dsa.tilelang",
         "xllm_kernel.ops.attention.dsv4.aclnn",
         "xllm_kernel.ops.attention.dsv4.ascendc",
+        "xllm_kernel.ops.attention.dsv41.ascendc",
         "xllm_kernel.ops.attention.gdn.triton",
         "xllm_kernel.ops.attention.kda.triton",
         "xllm_kernel.ops.attention.mha.torch",
@@ -376,6 +394,7 @@ def test_backend_modules_do_not_import_or_register_npu_on_other_platforms(
         "xllm_kernel.ops.kv_cache.decode_metadata",
         "xllm_kernel.ops.kv_cache.tilelang",
         "xllm_kernel.ops.moe.torch",
+        "xllm_kernel.ops.ops_transformer",
         "xllm_kernel.ops.normalization.torch",
         "xllm_kernel.ops.normalization.triton",
         "xllm_kernel.ops.positional_encoding.ascendc",

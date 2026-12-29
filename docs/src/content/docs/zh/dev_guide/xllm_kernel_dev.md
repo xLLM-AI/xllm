@@ -20,8 +20,7 @@ alias、支持设备与输入域；实现既可以复用厂商算子，也可以
 
 | 位置 | 职责与接入点 |
 | --- | --- |
-| `python/xllm_kernel/{__init__,_model_ops}.py` | 在启动时选择算子并向 `xllm_kernel` 导出模型接口 |
-| `python/xllm_kernel/npu.py` | 在 `__all__` 中声明 NPU 模型使用的公开函数 |
+| `python/xllm_kernel/__init__.py` | 在启动时将选中的 NPU 算子自动导出到 `xllm_kernel` |
 | `python/xllm_kernel/ops/<operation>/` | 算子契约、公共 API、实现与注册 |
 | `python/xllm_kernel/registry.py` | `OpContract`、`KernelSpec`、`PreparedKernel` 与注册表 |
 | `python/xllm_kernel/{catalog,runtime,selection}.py` | 发现算子、加载依赖、选择实现并发布绑定 |
@@ -40,7 +39,7 @@ alias、支持设备与输入域；实现既可以复用厂商算子，也可以
 xLLM runtime。算子接收准备好的输入，不在 solution 内另建请求调度或 cache 生命周期。
 
 模型使用 `import xllm_kernel`。NPU worker 在注册原生算子并初始化设备后调用
-`xllm_kernel.initialize_model_ops()`。模型随后可以调用 `xllm_kernel.rms_norm(hidden, weight, eps)`，
+`xllm_kernel.initialize()`。模型随后可以调用 `xllm_kernel.rms_norm(hidden, weight, eps)`，
 也可以从 `xllm_kernel.ops` 下的算子族导入公开接口。
 
 主工程通过 `xllm/core/kernels/npu/CMakeLists.txt` 构建 `npu_kernels`、`xllm_ops` 和
@@ -50,7 +49,7 @@ Python 模型使用的原生实现位于 `xllm-kernel/csrc/npu/`。主工程的 
 和 `torch.ops.xllm_kernel`，各自的 schema 由对应入口维护。扩展 SDK 安装两侧需要的头文件。
 
 算子的输入、shape、reference、容差和支持域由对应模块定义；公共注册表、runner 和报告通过接口复用。
-公共 API 导出、catalog 模块名单和扩展源文件名单是新增算子的接入点。
+在已有算子族中添加契约和实现后，worker 会自动发现并导出可用算子。
 
 ## 2. 先定义契约，再实现 kernel
 
@@ -131,7 +130,7 @@ if current_platform.is_npu():
 ```python
 from xllm_kernel import initialize
 
-bindings = initialize(device="npu", operations=("rms_norm",))
+bindings = initialize(device="npu")
 plan = bindings["rms_norm"]
 ```
 
@@ -139,8 +138,10 @@ plan = bindings["rms_norm"]
 发现算子定义 → 按需导入并注册实现 → 冻结注册表 → 筛选实现 → 发布绑定
 ```
 
-- `operations` 一次声明本进程所需的完整算子集合，省略时准备 catalog 中的默认算子。可选算子需显式指定。
-  实现先按契约、设备和执行模式过滤，再按 priority 从高到低选择，同优先级按名称排序。
+- NPU 默认准备并导出符合当前设备、依赖和执行模式的全部算子。默认执行模式为 `aclgraph`。
+  需要使用仅支持 eager 的算子时，传入 `execution_mode="eager"`。
+- 仅需部分算子的工具可显式传入 `operations=("rms_norm",)`。显式请求的算子和指定的实现必须可用。
+  选择器先按契约、设备和执行模式过滤，再按 priority 从高到低选择，同优先级按名称排序。
 - 可用 `overrides` 或 `XLLM_KERNEL_OVERRIDE_<OPERATION>` 指定完整实现名或 solution；环境变量优先。
 - 同一配置复用原绑定，forward/replay 不再选择实现；更改配置须重启 worker。
 - 缺失依赖的实现被排除，已安装实现的加载错误直接抛出；所需算子全部准备成功后才发布绑定。
@@ -178,16 +179,19 @@ native_op = register_custom_op("my_native_op")
    ```
 
    包含多个算子的分组应在元组中列出所有声明，例如 `ops/normalization/__init__.py` 中的多个归一化算子。
-2. 将分组模块加入 `catalog._BUILTINS`，调用方直接从该分组模块导入公共 API。
-3. 公共 API 通过对应的 `OPERATION.get_prepared()` 获取固定绑定；模型初始化时将算子名称而非分组名称加入 `operations`。
+2. 仅在新建算子族时将分组模块加入 `catalog._BUILTINS`。组内新增算子只需更新本组的 `OPERATIONS`。
+3. worker 按契约名自动导出同名公开函数。该函数通过 `OPERATION.get_prepared()` 调用固定实现。
+   如果组内没有同名函数，worker 直接导出选中的实现。参数不同的模型入口和辅助函数由所属分组
+   通过 `NPU_EXPORTS` 声明。依赖设备的组合算子由分组的 `NPU_API_MODULES` 延迟加载，模块用
+   `__all__` 声明公开接口。
 4. 接入模型或 layer 调用点。自定义 kernel 需要数值或性能验证时，再添加离线 suite；原生 Torch 适配器无需重复添加数值对比 suite。
 
 初始化完成后的公共调用示例：
 
 ```python
-from xllm_kernel.ops.normalization import rms_norm
+import xllm_kernel
 
-output = rms_norm(input, weight, eps)
+output = xllm_kernel.rms_norm(input, weight, eps)
 ```
 
 模型也可保留 `bindings[operation].function`，在 graph 的整个生命周期中复用。

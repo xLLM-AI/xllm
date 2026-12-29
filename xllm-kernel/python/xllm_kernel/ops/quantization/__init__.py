@@ -53,7 +53,6 @@ MXFP_OPERATIONS = tuple(
                 implementations=(f"npu.torch.{name}",),
             ),
         ),
-        include_by_default=False,
     )
     for name in ("dynamic_mx_quant", "quant_matmul_mx", "swiglu_mx_quant", "grouped_matmul_mx")
 )

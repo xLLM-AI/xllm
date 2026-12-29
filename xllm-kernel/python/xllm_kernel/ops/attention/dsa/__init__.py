@@ -44,6 +44,7 @@ SFA_DCP_REMAP_OUT_OPERATION = Operation(
 )
 
 OPERATIONS = (*ASCENDC_OPERATIONS, SFA_DCP_REMAP_OUT_OPERATION)
+NPU_API_MODULES = ("xllm_kernel.ops.attention.dsa.npu",)
 
 
 def has_sfa_dcp_remap_out() -> bool:

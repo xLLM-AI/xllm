@@ -39,14 +39,14 @@ The worker selects the implementation once at startup.
 
 | Device | Backend | Source |
 | --- | --- | --- |
-| NPU | `xllm_kernel.npu` | `xllm-kernel/python/xllm_kernel/ops/` and `xllm-kernel/csrc/npu/` |
+| NPU | `xllm_kernel` | `xllm-kernel/python/xllm_kernel/ops/` and `xllm-kernel/csrc/npu/` |
 | CUDA | `xllm.python.kernels_cuda` | `xllm/python/kernels_cuda/` |
 
-NPU implementations are grouped by operator family. Public modules declare
-contracts and startup selects implementations for the device and installed
-dependencies. `xllm_kernel.npu` collects the model-facing API. Device-specific
-models can also import public functions from `xllm_kernel.ops`. The xLLM wheel
-includes `xllm_kernel`.
+The xLLM wheel includes `xllm_kernel`. Each operator family declares its NPU
+contracts in `OPERATIONS`. At startup, the worker selects all implementations
+compatible with the device, installed dependencies and execution mode, and
+exports one binding per operator. Models can also import public APIs from
+the corresponding family under `xllm_kernel.ops`.
 
 The executor owns the forward context, graph workspaces, process groups and
 attention caches. For device-resident KV lengths the executor creates one
@@ -119,11 +119,10 @@ library. Each entry point owns the ordering described below.
 ### Shared runtime initialization
 
 Call `initialize_runtime()` after native operator registration and device
-setup. On NPU, `xllm_kernel.initialize_model_ops()` prepares the operations
-selected by `xllm_kernel._model_ops`. On CUDA, the worker loads the existing
-`xllm.python.kernels_cuda` package, which ships only in CUDA wheels.
-Both paths use `xllm_kernel.bind_model_ops()` to expose the active backend's
-functions on `xllm_kernel` once per interpreter.
+setup. On NPU, `xllm_kernel.initialize()` prepares and exports the available
+operators once per interpreter. On CUDA, the worker calls
+`xllm_kernel.bind_model_ops()` with `xllm.python.kernels_cuda`, which ships
+only in CUDA wheels.
 Model creation, weight loading and process-group setup happen separately.
 
 ### Build time and AOT compilation
@@ -215,9 +214,9 @@ and cache addressing. `disable_graph_warmup` skips synthetic startup capture.
 ## Adding an operator
 
 1. Declare the NPU contract and register the implementation in the appropriate
-   family under `xllm-kernel/python/xllm_kernel/ops/`. Add it to the operation
-   set in `xllm_kernel._model_ops` and export it from `xllm_kernel.npu` if
-   models need it on `xllm_kernel`.
+   family under `xllm-kernel/python/xllm_kernel/ops/`. Include the contract in
+   the family's `OPERATIONS` tuple. The worker automatically exports the public
+   function with the same name, or the selected callable if there is no wrapper.
 2. Put native NPU implementations used by Python in `xllm-kernel/csrc/npu/`
    and their ACLNN wrappers in `xllm-kernel/csrc/npu/aclnn/`.
    Update CMake and `xllm-kernel/setup.py` for the targets that build them.

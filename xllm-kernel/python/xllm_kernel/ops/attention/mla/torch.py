@@ -414,3 +414,12 @@ if current_platform.is_npu():
             slot_mapping_int64,
         )
         return q_c, q_c_scale, q_latent, q_pe
+
+    __all__ = [
+        "MLA_PREPROCESS_V2_MAX_TOKENS",
+        "deepseek_mla_preprocess_decode",
+        "deepseek_mla_preprocess_decode_dynamic",
+        "deepseek_mla_preprocess_decode_v2",
+        "supports_mla_kv_cache_slot_reuse",
+        "supports_mla_preprocess_v2",
+    ]

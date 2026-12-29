@@ -60,7 +60,9 @@ def initialize_runtime() -> None:
 
     from scripts.logger import logger
 
-    prepared = xllm_kernel.initialize_model_ops()
+    if not xllm_kernel.current_platform.is_npu():
+        raise ImportError(f"no model operators for platform '{xllm_kernel.current_platform.device_type()}'")
+    prepared = xllm_kernel.initialize()
     for operation, kernel in prepared.items():
         logger.info("Python kernel %s: %s (generation=%s)", operation, kernel.spec.name, kernel.generation)
 

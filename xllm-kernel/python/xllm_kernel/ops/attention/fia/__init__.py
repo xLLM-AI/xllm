@@ -28,6 +28,7 @@ FUSED_ATTENTION_OPERATION = Operation(
     ),
 )
 OPERATIONS = (FUSED_ATTENTION_OPERATION,)
+NPU_API_MODULES = ("xllm_kernel.ops.attention.fia.mask",)
 
 
 @dataclass(frozen=True, slots=True)

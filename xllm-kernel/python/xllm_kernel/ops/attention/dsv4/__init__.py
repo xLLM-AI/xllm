@@ -46,7 +46,6 @@ SWA_OPERATIONS = tuple(
                 implementations=(f"npu.aclnn.{name}",),
             ),
         ),
-        include_by_default=False,
     )
     for name in ("sparse_flash_mla_swa_metadata", "sparse_flash_mla_swa")
 )
@@ -226,3 +225,8 @@ def sparse_flash_mla_swa(
     return _SWA.get_prepared().function(
         q, ori_kv, ori_block_table, cu_seqlens_q, kv_seq_lens, ori_sparse_indices, ori_topk_length, sinks, metadata
     )
+
+
+NPU_EXPORTS = {
+    "supports_sparse_flash_mla_swa": supports_sparse_flash_mla_swa,
+}

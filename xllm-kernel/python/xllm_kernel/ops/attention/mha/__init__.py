@@ -24,7 +24,6 @@ def _operation(name: str, numerical_mode: str) -> Operation:
                 implementations=(f"npu.torch.{name}",),
             ),
         ),
-        include_by_default=False,
     )
 
 

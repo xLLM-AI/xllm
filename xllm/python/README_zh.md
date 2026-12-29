@@ -48,12 +48,12 @@ decoder layer 实现。后端选择不能进入前向计算的热路径，各平
 
 | 设备 | 后端模块 | 源码位置 |
 | --- | --- | --- |
-| NPU | `xllm_kernel.npu` | `xllm-kernel/python/xllm_kernel/ops/`、`xllm-kernel/csrc/npu/` |
+| NPU | `xllm_kernel` | `xllm-kernel/python/xllm_kernel/ops/`、`xllm-kernel/csrc/npu/` |
 | CUDA | `xllm.python.kernels_cuda` | `xllm/python/kernels_cuda/` |
 
-NPU 算子按算子族组织。公共模块声明契约，启动时按设备和依赖选择实现。
-`xllm_kernel.npu` 汇总模型使用的入口。模型专属代码也可从 `xllm_kernel.ops`
-下的公开模块导入算子。`setup.py` 把 `xllm_kernel` 和 xLLM 一起打包。
+各算子族用 `OPERATIONS` 声明算子契约。worker 启动时按设备、依赖和执行模式为每个
+可用算子选择一个实现，并将入口导出到 `xllm_kernel`。模型也可以从 `xllm_kernel.ops`
+下的算子族直接导入公开接口。`setup.py` 把 `xllm_kernel` 和 xLLM 一起打包。
 
 执行器持有前向上下文、图工作区、通信组和注意力缓存。算子只接收执行所需的参数。
 当 KV 长度保存在设备上时，执行器为每次前向创建一个
@@ -112,9 +112,9 @@ server 启动时已经具备原生代码，随后才嵌入 Python；构建流程
 ### 公共 runtime 初始化
 
 注册原生算子并初始化设备后，worker 调用 `initialize_runtime()`。
-在 NPU 上，`xllm_kernel.initialize_model_ops()` 按照 `xllm_kernel._model_ops` 中的清单准备算子。
-在 CUDA 上，worker 加载原有的 `xllm.python.kernels_cuda`，该模块只随 CUDA wheel 分发。
-两条路径都通过 `xllm_kernel.bind_model_ops()` 把公开函数导出到 `xllm_kernel`，每个解释器只绑定一次。
+在 NPU 上，`xllm_kernel.initialize()` 默认准备并导出全部可用算子，每个解释器只绑定一次。
+在 CUDA 上，worker 将仅随 CUDA wheel 分发的 `xllm.python.kernels_cuda`
+传给 `xllm_kernel.bind_model_ops()`。
 模型加载、权重准备和进程组初始化由各自的运行时组件完成。
 
 ### 构建阶段的 AOT 编译
@@ -183,7 +183,8 @@ layer 的修改。修改 C++ 或编译为原生 AOT 产物的 Python DSL kernel 
 ## 新增算子
 
 1. 在 `xllm-kernel/python/xllm_kernel/ops/` 对应算子族声明 NPU 契约并注册实现。
-   在 `xllm_kernel._model_ops` 中加入算子。需要从包顶层调用时，更新 `xllm_kernel.npu` 的导出。
+   把算子加入该组的 `OPERATIONS` 元组，worker 自动导出组内同名公开函数。如果没有同名函数，
+   则直接导出选中的实现。
 2. Python 使用的 NPU 原生实现放在 `xllm-kernel/csrc/npu/`，其中 ACLNN 封装放在 `aclnn/` 子目录。
    按使用方更新 CMake 和 `xllm-kernel/setup.py`。
    仅供 LibTorch 组图的算子与 AOT 封装留在 `xllm/core/kernels/npu/`。

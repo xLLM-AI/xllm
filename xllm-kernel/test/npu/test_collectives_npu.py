@@ -89,7 +89,7 @@ def test_matmul_reduce_scatter_transposed_weight(hccl_group: dist.ProcessGroup) 
 
 @torch.inference_mode()
 def test_ep_moe_round_trip_with_an_empty_source_rank(hccl_group: dist.ProcessGroup) -> None:
-    from xllm_kernel.npu import ep_moe_w8a8, prepare_grouped_moe_weights
+    from xllm_kernel import ep_moe_w8a8, prepare_grouped_moe_weights
 
     # Only rank 0 has live tokens and both tokens use rank 1's expert.
     # This exercises zero-length sends and receives in both exchanges.

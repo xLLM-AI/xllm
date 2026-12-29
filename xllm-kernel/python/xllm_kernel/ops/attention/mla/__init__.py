@@ -41,7 +41,7 @@ CANN_OPERATIONS = tuple(
         OpContract(name, 1, mutates, False, name),
         (
             BackendModule(
-                module="xllm_kernel.ops.attention.mla.cann",
+                module="xllm_kernel.ops.ops_transformer",
                 platform=PlatformEnum.NPU,
                 requires=("torch_npu", "cann_ops_transformer"),
                 implementations=(f"npu.ops_transformer.{name}",),
@@ -53,6 +53,10 @@ CANN_OPERATIONS = tuple(
 _CANN_OPERATIONS = {operation.contract.operation: operation for operation in CANN_OPERATIONS}
 
 OPERATIONS = (MLA_PREPROCESS_V2_OPERATION, *CANN_OPERATIONS)
+NPU_API_MODULES = (
+    "xllm_kernel.ops.attention.mla.torch",
+    "xllm_kernel.ops.attention.mla.npu.weights",
+)
 
 
 def has_prepared_sparse_flash_mla() -> bool:
@@ -465,3 +469,8 @@ def mla_prolog_v3(
             kv_cache_dtype=kv_cache_dtype,
         )
     )
+
+
+NPU_EXPORTS = {
+    "has_mla_preprocess_v2": has_mla_preprocess_v2,
+}

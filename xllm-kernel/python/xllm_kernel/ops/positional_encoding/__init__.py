@@ -67,7 +67,6 @@ RMS_NORM_ROTARY_OPERATION = Operation(
             implementations=("npu.triton.rms_norm_rotary",),
         ),
     ),
-    include_by_default=False,
 )
 WAN_ROTARY_MUL_CONTRACT = OpContract("wan_rotary_mul", 1, (), False, "fp32_interleaved_rope_bf16_output")
 WAN_ROTARY_MUL_OPERATION = Operation(
@@ -80,7 +79,6 @@ WAN_ROTARY_MUL_OPERATION = Operation(
             implementations=("npu.triton.wan_rotary_mul",),
         ),
     ),
-    include_by_default=False,
 )
 SPLIT_QKV_RMSNORM_MROPE_CONTRACT = OpContract("split_qkv_rmsnorm_mrope", 1, (), False, "fp32_rmsnorm_partial_mrope")
 SPLIT_QKV_RMSNORM_MROPE_OPERATION = Operation(
@@ -373,3 +371,11 @@ def interleaved_rotary_mul(
 ) -> torch.Tensor:
     """Apply interleaved RoPE to BSND states in FP32 before the attention cast."""
     return INTERLEAVED_ROTARY_MUL_OPERATION.get_prepared().function(states, rotary, output_dtype=output_dtype)
+
+
+NPU_EXPORTS = {
+    "build_split_qkv_rmsnorm_mrope_gather_pattern": build_split_qkv_rmsnorm_mrope_gather_pattern,
+    "has_fused_qk_rotary": has_fused_qk_rotary,
+    "has_split_qkv_rmsnorm_mrope_specialization": has_split_qkv_rmsnorm_mrope_specialization,
+    "npu_inplace_partial_rotary_mul": npu_inplace_partial_rotary_mul,
+}

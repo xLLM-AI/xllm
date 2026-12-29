@@ -128,3 +128,8 @@ def vision_fusion_attention(
         scale=head_dim**-0.5,
     )
     return output[..., :head_dim]
+
+
+__all__ = [
+    "vision_fusion_attention",
+]

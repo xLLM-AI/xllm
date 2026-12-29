@@ -106,15 +106,16 @@ if current_platform.is_npu():
             scale_dtype=E8M0,
         )[0]
 
-    for operation, function in zip(
-        MXFP_OPERATIONS, (dynamic_mx_quant, quant_matmul_mx, swiglu_mx_quant, grouped_matmul_mx), strict=True
-    ):
-        register_kernel(
-            name=operation.implementations[0],
-            contract=operation.contract,
-            platform=PlatformEnum.NPU,
-            execution_modes=("eager", "aclgraph"),
-            input_domain="Ascend A5 E4M3 values with UE8M0 scales per group of 32.",
-            solution="torch",
-            binding="torch_npu",
-        )(function)
+    if current_platform.get_ascend_soc_generation() == "a5" and E8M0 is not None:
+        for operation, function in zip(
+            MXFP_OPERATIONS, (dynamic_mx_quant, quant_matmul_mx, swiglu_mx_quant, grouped_matmul_mx), strict=True
+        ):
+            register_kernel(
+                name=operation.implementations[0],
+                contract=operation.contract,
+                platform=PlatformEnum.NPU,
+                execution_modes=("eager", "aclgraph"),
+                input_domain="Ascend A5 E4M3 values with UE8M0 scales per group of 32.",
+                solution="torch",
+                binding="torch_npu",
+            )(function)

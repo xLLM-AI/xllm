@@ -411,7 +411,9 @@ def test_main_wheel_includes_independent_package(tmp_path: Path, monkeypatch: py
     command.build_lib = str(tmp_path / "lib")
     command.run()
     package = Path(command.build_lib) / "xllm_kernel"
-    assert (package / "npu.py").is_file()
+    assert (package / "ops/ops_transformer.py").is_file()
+    assert not (package / "npu.py").exists()
+    assert not (package / "_model_ops.py").exists()
     assert not (package / "cuda").exists()
     env = dict(os.environ, PYTHONPATH=command.build_lib)
     subprocess.run(
@@ -419,7 +421,7 @@ def test_main_wheel_includes_independent_package(tmp_path: Path, monkeypatch: py
             sys.executable,
             "-S",
             "-c",
-            "import xllm_kernel, xllm_kernel.ops; assert xllm_kernel.__version__ == '0.1.0'",
+            "from xllm_kernel.catalog import load_operations; assert load_operations()",
         ],
         cwd=tmp_path,
         env=env,

@@ -54,7 +54,7 @@ CANN_OPERATIONS = tuple(
         OpContract(name, 1, mutates, False, name),
         (
             BackendModule(
-                module="xllm_kernel.ops.attention.dsa.indexer.cann",
+                module="xllm_kernel.ops.ops_transformer",
                 platform=PlatformEnum.NPU,
                 requires=("torch_npu", "cann_ops_transformer"),
                 implementations=(f"npu.ops_transformer.{name}",),
@@ -74,7 +74,6 @@ KPOOL = Operation(
             implementations=("npu.triton.update_compact_kpool_fast",),
         ),
     ),
-    include_by_default=False,
 )
 OPERATIONS = (*ASCENDC_OPERATIONS, *LIGHTNING_INDEXER_OPERATIONS, *CANN_OPERATIONS, KPOOL)
 

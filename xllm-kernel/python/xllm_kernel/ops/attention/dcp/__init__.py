@@ -23,7 +23,6 @@ OPERATIONS = tuple(
                 implementations=(f"npu.triton.{name}",),
             ),
         ),
-        include_by_default=False,
     )
     for name, output, mode in (
         ("pack_dcp_output_lse", "send", "lossless_fp32_lse_pack"),

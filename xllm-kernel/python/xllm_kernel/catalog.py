@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from importlib import import_module
+from types import ModuleType
 
 from xllm_kernel.platform import PlatformEnum
 from xllm_kernel.registry import OpContract, PreparedKernel
@@ -86,6 +87,10 @@ _BUILTINS = (
 )
 
 
+def operation_groups() -> tuple[ModuleType, ...]:
+    """Import public APIs and contracts without importing device backends."""
+    return tuple(import_module(module) for module in _BUILTINS)
+
+
 def load_operations() -> tuple[Operation, ...]:
-    """Import operation definitions without importing their device backends."""
-    return tuple(operation for module in _BUILTINS for operation in import_module(module).OPERATIONS)
+    return tuple(operation for group in operation_groups() for operation in group.OPERATIONS)

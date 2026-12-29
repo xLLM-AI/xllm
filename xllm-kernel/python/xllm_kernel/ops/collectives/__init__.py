@@ -24,7 +24,6 @@ OPERATIONS = tuple(
                 implementations=(f"npu.{provider}.{name}",),
             ),
         ),
-        include_by_default=name not in {"matmul_all_reduce", "all_gather_matmul", "all_to_all_single"},
     )
     for name, mutates, provider in (
         ("all_reduce", ("x",), "hccl"),
@@ -193,3 +192,6 @@ def w8a8_matmul_collective(
         )
         return output
     return _MATMUL_REDUCE_SCATTER.get_prepared().function(input, weight, hcom, world_size, **options)
+
+
+all_to_all_single = all_to_all_single_

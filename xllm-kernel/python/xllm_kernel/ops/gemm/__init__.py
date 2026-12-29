@@ -228,3 +228,9 @@ def prepare_quant_weight(
     if weight.device.type == "cpu":
         return transposed
     return pack_fractal_nz(transposed)
+
+
+NPU_EXPORTS = {
+    "grouped_linear": grouped_linear,
+    "prepare_quant_weight": prepare_quant_weight,
+}

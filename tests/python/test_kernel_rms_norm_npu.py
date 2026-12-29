@@ -94,11 +94,9 @@ def test_dynamic_quant_uses_packaged_operator_abi() -> None:
 
 
 def test_mla_and_glm_shared_layer_use_same_binding() -> None:
-    from xllm_kernel import npu
     from xllm_kernel.ops import normalization
     from xllm_kernel.ops.attention.mla.torch import rms_norm as mla_rms_norm
 
-    assert all(getattr(xllm_kernel, name) is getattr(npu, name) for name in npu.__all__)
     assert xllm_kernel.rms_norm is rms_norm
     assert normalization.rms_norm is rms_norm
     assert mla_rms_norm is rms_norm
@@ -110,6 +108,11 @@ def test_mla_and_glm_shared_layer_use_same_binding() -> None:
 def test_initialization_is_idempotent_and_policy_is_fixed() -> None:
     plan = prepare_rms_norm()
     initialize_runtime()
+    bindings = initialize()
+    assert bindings["rms_norm"] is plan
+    assert bindings.keys() <= set(xllm_kernel.__all__)
+    assert all(callable(getattr(xllm_kernel, name)) for name in bindings)
+    assert len(xllm_kernel.__all__) == len(set(xllm_kernel.__all__))
     with pytest.raises(RuntimeError, match="restart"):
         initialize(device="cuda")
     with pytest.raises(RuntimeError, match="restart"):

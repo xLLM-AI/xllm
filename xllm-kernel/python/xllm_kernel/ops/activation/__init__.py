@@ -36,7 +36,6 @@ SWIGLU_OPERATION = Operation(
             implementations=("npu.triton.swiglu",),
         ),
     ),
-    include_by_default=False,
 )
 
 
@@ -51,7 +50,6 @@ def _torch_swiglu(name: str, numerical_mode: str) -> Operation:
                 implementations=(f"npu.torch.{name}",),
             ),
         ),
-        include_by_default=False,
     )
 
 
@@ -69,7 +67,6 @@ FUSED_SIGMOID_MUL = Operation(
             implementations=("npu.triton.fused_sigmoid_mul",),
         ),
     ),
-    include_by_default=False,
 )
 
 OPERATIONS = (OPERATION, SWIGLU_OPERATION, CLIPPED_SWIGLU, CLIPPED_SWIGLU_WITH_BIAS, SWIGLU_W4A8, FUSED_SIGMOID_MUL)

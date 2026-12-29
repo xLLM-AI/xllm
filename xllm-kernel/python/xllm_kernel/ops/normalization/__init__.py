@@ -41,7 +41,6 @@ WAN_LAYER_NORM_MODULATION_OPERATION, WAN_GATED_RESIDUAL_OPERATION = (
                 implementations=implementations,
             ),
         ),
-        include_by_default=False,
     )
     for contract, implementations in (
         (
@@ -75,7 +74,6 @@ INDEXED_ADALN_OPERATION, INDEXED_GATED_RESIDUAL_OPERATION = (
                 implementations=(f"npu.triton.{contract.operation}",),
             ),
         ),
-        include_by_default=False,
     )
     for contract in (INDEXED_ADALN_CONTRACT, INDEXED_GATED_RESIDUAL_CONTRACT)
 )
@@ -136,7 +134,6 @@ WAN_RMS_NORM_OPERATION = Operation(
             implementations=("npu.triton.wan_rms_norm",),
         ),
     ),
-    include_by_default=False,
 )
 
 FUSED_ADD_GEMMA_RMS_NORM_OPERATION = Operation(
@@ -198,7 +195,6 @@ FUSED_ADD_RMS_NORM_DYNAMIC_QUANT = Operation(
             implementations=("npu.torch.fused_add_rms_norm_dynamic_quant",),
         ),
     ),
-    include_by_default=False,
 )
 TP_ADD_RMS_NORM = Operation(
     OpContract("tp_add_rms_norm", 1, (), False, "fp32_tp_sum_add_rms_norm"),
@@ -210,7 +206,6 @@ TP_ADD_RMS_NORM = Operation(
             implementations=("npu.torch.tp_add_rms_norm",),
         ),
     ),
-    include_by_default=False,
 )
 RMS_NORM_SIGMOID_GATED = Operation(
     OpContract("rms_norm_sigmoid_gated", 1, (), False, "fp32_rms_norm_sigmoid_gate"),
@@ -222,7 +217,6 @@ RMS_NORM_SIGMOID_GATED = Operation(
             implementations=("npu.triton.rms_norm_sigmoid_gated",),
         ),
     ),
-    include_by_default=False,
 )
 FUSED_EH_NORM = Operation(
     OpContract("fused_eh_norm", 1, (), False, "fp32_dual_rms_norm_concat"),
@@ -234,7 +228,6 @@ FUSED_EH_NORM = Operation(
             implementations=("npu.triton.fused_eh_norm",),
         ),
     ),
-    include_by_default=False,
 )
 
 OPERATIONS = (

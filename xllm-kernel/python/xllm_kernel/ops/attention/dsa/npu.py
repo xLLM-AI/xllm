@@ -146,3 +146,11 @@ def paged_sparse_flash_attention_v2(
     return torch.ops.xllm_kernel.paged_sparse_flash_attention_v2(
         query, key, selection, table, q_cu_seq_lens, kv_seq_lens, query_rope, key_rope, scale
     )
+
+
+__all__ = [
+    "kv_quant_sparse_flash_attention",
+    "sparse_flash_attention",
+    "supports_pool_key_indexer",
+    "write_mla_c8_kv_cache",
+]

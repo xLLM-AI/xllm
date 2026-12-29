@@ -369,3 +369,9 @@ def fused_gdn_gating(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute FP32 decay and BF16 beta from [tokens, heads] gate projections."""
     return FUSED_GDN_GATING_OPERATION.get_prepared().function(a_log, a, b, dt_bias)
+
+
+NPU_EXPORTS = {
+    "causal_conv1d_prefill": causal_conv1d_prefill_with_tensor_metadata,
+    "causal_conv1d_qkv_prefill": causal_conv1d_qkv_prefill_with_tensor_metadata,
+}
