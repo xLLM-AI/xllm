@@ -128,7 +128,7 @@ BatchInputData BatchState::prepare_batch_input() {
     std::vector<Slice<Block>> histories;
     for (const auto* sequence : sequence_plan_.sequences()) {
       const auto& state = sequence->kv_state();
-      if (!state.pd_transfer()) {
+      if (!state.pd_transfer() || state.pd_transfer()->push_failed()) {
         state.collect_virtual_history(histories);
       }
     }

@@ -27,20 +27,42 @@ limitations under the License.
 namespace xllm {
 namespace {
 
-Slice<Block> blocks_for(Slice<PDCacheTransfer::BlockGroup> groups,
-                        BlockType type) {
-  for (const PDCacheTransfer::BlockGroup& group : groups) {
-    if (group.type == type) {
-      return group.blocks;
+// Match the complete peer table before constructing any worker mappings.
+// The peer can list the slots in a different order. Embeddings normally
+// travel with the first token, outside the KV protocol.
+template <typename Partition>
+std::vector<const Partition*> bind_partitions(
+    Slice<Partition> partitions,
+    const std::vector<KVTransferMapping>& mappings) {
+  std::vector<const Partition*> bindings;
+  bindings.reserve(mappings.size());
+  for (const auto& mapping : mappings) {
+    const auto* partition =
+        std::ranges::find_if(partitions, [&](const Partition& local) {
+          return cache_group_id(local.type) == mapping.group_id;
+        });
+    if (partition == partitions.end() ||
+        std::ranges::find(bindings, partition) != bindings.end()) {
+      LOG(ERROR) << "Missing or duplicate PD partition binding, group_id="
+                 << mapping.group_id;
+      return {};
+    }
+    bindings.push_back(partition);
+  }
+  for (const auto& partition : partitions) {
+    if (partition.type != BlockType::EMBEDDING &&
+        std::ranges::find(bindings, &partition) == bindings.end()) {
+      LOG(ERROR) << "Missing PD mapping for cache partition "
+                 << partition.id.model_id << "/" << partition.id.ordinal;
+      return {};
     }
   }
-  return {};
+  return bindings;
 }
 
 void append_virtual_kv_cache_global_offsets(
     TransferKVInfo* info,
     const TransferKVInfo& full_info,
-    size_t remote_id_count,
     const std::vector<size_t>& remote_idxs) {
   if (full_info.dst_virtual_kv_cache_layer_global_offsets.empty()) {
     return;
@@ -50,10 +72,6 @@ void append_virtual_kv_cache_global_offsets(
       full_info.dst_virtual_kv_cache_layer_global_offsets.size());
   for (const VirtualKVCacheLayerGlobalOffsets& full_layer :
        full_info.dst_virtual_kv_cache_layer_global_offsets) {
-    CHECK_EQ(full_layer.k_offsets.size(), remote_id_count);
-    CHECK_EQ(full_layer.v_offsets.size(), remote_id_count);
-    CHECK(full_layer.index_offsets.empty() ||
-          full_layer.index_offsets.size() == remote_id_count);
     VirtualKVCacheLayerGlobalOffsets layer;
     layer.k_offsets.reserve(remote_idxs.size());
     layer.v_offsets.reserve(remote_idxs.size());
@@ -75,34 +93,27 @@ void append_virtual_kv_cache_global_offsets(
 }  // namespace
 
 PDCacheTransfer::PDCacheTransfer(TransferKVInfo info)
-    : state_(State::SENDING), target_tokens_(0), info_(std::move(info)) {
-  next_block_indices_.reserve(info_.mappings.size());
-  for (const KVTransferMapping& mapping : info_.mappings) {
-    next_block_indices_.emplace(mapping.group_id, mapping.remote_shared_num);
-  }
-}
+    : state_(State::SENDING), target_tokens_(0), info_(std::move(info)) {}
 
 PDCacheTransfer::PDCacheTransfer(size_t target_tokens,
-                                 Slice<BlockGroup> groups,
+                                 Slice<Partition> partitions,
                                  std::shared_ptr<KVCacheBlockLease> lease)
     : state_(State::RECEIVING),
       target_tokens_(target_tokens),
       lease_(std::move(lease)) {
-  destination_ids_.reserve(groups.size());
-  for (const BlockGroup& group : groups) {
-    std::vector<int32_t>& ids = destination_ids_[cache_group_id(group.type)];
-    if (group.type == BlockType::LINEAR || group.type == BlockType::EMBEDDING) {
-      if (!group.blocks.empty()) {
-        const Block& block = group.type == BlockType::LINEAR
-                                 ? group.blocks.back()
-                                 : group.blocks.front();
-        ids.emplace_back(block.is_valid() ? block.id() : -1);
-      }
-      continue;
+  destinations_.reserve(partitions.size());
+  for (const auto& partition : partitions) {
+    auto& destination = destinations_.emplace_back(
+        Destination{partition.id, partition.type, {}});
+    auto blocks = partition.blocks;
+    if (!blocks.empty() && partition.type == BlockType::LINEAR) {
+      blocks = blocks.slice(blocks.size() - 1);
+    } else if (!blocks.empty() && partition.type == BlockType::EMBEDDING) {
+      blocks = blocks.slice(0, 1);
     }
-    ids.reserve(group.blocks.size());
-    for (const Block& block : group.blocks) {
-      ids.emplace_back(block.is_valid() ? block.id() : -1);
+    destination.ids.reserve(blocks.size());
+    for (const Block& block : blocks) {
+      destination.ids.emplace_back(block.is_valid() ? block.id() : -1);
     }
   }
 }
@@ -119,28 +130,16 @@ bool PDCacheTransfer::prepare_pull(std::vector<KVTransferMapping> mappings) {
   if (state_ != State::RECEIVING) {
     return false;
   }
-  for (KVTransferMapping& mapping : mappings) {
-    const std::optional<BlockType> block_type =
-        block_type_from_cache_group_id(mapping.group_id);
-    if (!block_type.has_value()) {
-      LOG(ERROR) << "Unknown source KV transfer group, group_id="
-                 << mapping.group_id;
-      return false;
-    }
-
-    const auto ids_it = destination_ids_.find(mapping.group_id);
-    if (ids_it == destination_ids_.end()) {
-      if (mapping.remote_ids.empty()) {
-        mapping.local_ids.clear();
-        continue;
-      }
-      LOG(ERROR) << "Missing local KV transfer group, group_id="
-                 << mapping.group_id;
-      return false;
-    }
-    const std::vector<int32_t>& ids = ids_it->second;
+  const auto bindings = bind_partitions<Destination>(destinations_, mappings);
+  if (bindings.empty()) {
+    return false;
+  }
+  for (size_t i = 0; i < mappings.size(); ++i) {
+    auto& mapping = mappings[i];
+    const Destination& destination = *bindings[i];
+    const auto& ids = destination.ids;
     size_t local_begin = 0;
-    if (block_type.value() == BlockType::SWA &&
+    if (destination.type == BlockType::SWA && !mapping.remote_ids.empty() &&
         mapping.remote_ids.size() < ids.size()) {
       local_begin = ids.size() - mapping.remote_ids.size();
     }
@@ -163,18 +162,23 @@ bool PDCacheTransfer::prepare_pull(std::vector<KVTransferMapping> mappings) {
 }
 
 PDCacheTransfer::Chunk PDCacheTransfer::build_push(
-    Slice<BlockGroup> groups,
+    Slice<Partition> partitions,
     uint32_t seq_len,
     uint32_t kv_split_size,
-    std::shared_ptr<KVCacheBlockLease> lease) const {
+    std::shared_ptr<KVCacheBlockLease> lease) {
   if (state_ != State::SENDING) {
     return {};
   }
   const TransferKVInfo& full_info = info_;
 
+  const auto bindings = bind_partitions(partitions, full_info.mappings);
+  if (bindings.empty()) {
+    state_ = State::SEND_FAILED;
+    return {};
+  }
+
   Chunk chunk;
   chunk.lease = std::move(lease);
-  chunk.next_block_indices.reserve(full_info.mappings.size());
   TransferKVInfo& info = chunk.info;
   info.mappings.reserve(full_info.mappings.size());
   info.request_id = full_info.request_id;
@@ -182,67 +186,51 @@ PDCacheTransfer::Chunk PDCacheTransfer::build_push(
   info.dp_rank = full_info.dp_rank;
   info.remote_instance_info = full_info.remote_instance_info;
 
-  for (const KVTransferMapping& full_mapping : full_info.mappings) {
-    const std::optional<BlockType> block_type =
-        block_type_from_cache_group_id(full_mapping.group_id);
-    if (!block_type.has_value()) {
-      LOG(ERROR) << "Unknown KV cache transfer group: "
-                 << full_mapping.group_id;
-      continue;
-    }
-
+  for (size_t i = 0; i < bindings.size(); ++i) {
+    const Partition& partition = *bindings[i];
+    const auto& full_mapping = full_info.mappings[i];
+    const auto blocks = partition.blocks;
+    const BlockType block_type = partition.type;
     KVTransferMapping step_mapping;
     step_mapping.group_id = full_mapping.group_id;
     step_mapping.remote_shared_num = full_mapping.remote_shared_num;
-    if (block_type.value() == BlockType::LINEAR ||
-        block_type.value() == BlockType::EMBEDDING) {
-      const Slice<Block> blocks = blocks_for(groups, block_type.value());
-      if (blocks.empty() || full_mapping.remote_ids.empty()) {
-        info.mappings.emplace_back(std::move(step_mapping));
-        continue;
+    if (blocks.empty()) {
+      LOG(ERROR) << "Missing PD source blocks, group_id="
+                 << full_mapping.group_id;
+      state_ = State::SEND_FAILED;
+      return {};
+    }
+    if (block_type == BlockType::LINEAR || block_type == BlockType::EMBEDDING) {
+      const Block& block =
+          block_type == BlockType::LINEAR ? blocks.back() : blocks.front();
+      if (!block.is_valid() || full_mapping.remote_ids.size() != 1) {
+        LOG(ERROR) << "Invalid sequence-scoped PD mapping, group_id="
+                   << full_mapping.group_id;
+        state_ = State::SEND_FAILED;
+        return {};
       }
-      const Block& block = block_type.value() == BlockType::LINEAR
-                               ? blocks.back()
-                               : blocks.front();
-      if (!block.is_valid()) {
-        info.mappings.emplace_back(std::move(step_mapping));
-        continue;
-      }
-      CHECK_EQ(full_mapping.remote_ids.size(), static_cast<size_t>(1))
-          << "Sequence-scoped KV mapping must contain exactly one remote id, "
-          << "group_id=" << full_mapping.group_id;
       step_mapping.local_ids.emplace_back(static_cast<uint64_t>(block.id()));
       step_mapping.remote_ids = full_mapping.remote_ids;
       info.mappings.emplace_back(std::move(step_mapping));
       continue;
     }
 
-    const Slice<Block> blocks = blocks_for(groups, block_type.value());
-    if (blocks.empty() || full_mapping.remote_ids.empty()) {
-      info.mappings.emplace_back(std::move(step_mapping));
-      continue;
-    }
-    uint32_t block_size = 0;
-    std::vector<int32_t> local_ids;
-    local_ids.reserve(blocks.size());
-    for (const Block& block : blocks) {
-      local_ids.emplace_back(block.id());
-      if (block.is_valid()) {
-        block_size = block.size();
-      }
-    }
+    const auto* live = std::ranges::find_if(blocks, &Block::is_valid);
+    const uint32_t block_size = live == blocks.end() ? 0 : live->size();
     if (block_size == 0) {
       info.mappings.emplace_back(std::move(step_mapping));
       continue;
     }
 
-    const bool is_flat_kv = block_type.value() == BlockType::KV;
-    const bool uses_kv_split = is_kv_split_cache_block_type(block_type.value());
-    const size_t next_transfer_idx =
-        next_block_indices_.at(full_mapping.group_id);
+    const bool is_flat_kv = block_type == BlockType::KV;
+    const bool uses_kv_split = is_kv_split_cache_block_type(block_type);
+    const auto cursor = next_block_indices_.find(partition.id);
+    const size_t next_transfer_idx = cursor == next_block_indices_.end()
+                                         ? full_mapping.remote_shared_num
+                                         : cursor->second;
     const size_t win_end =
         static_cast<size_t>(util::ceil_div(seq_len, block_size));
-    const size_t map_end = std::min(win_end, local_ids.size());
+    const size_t map_end = std::min(win_end, blocks.size());
     const size_t remote_stride = uses_kv_split && !full_info.rank_local_mapping
                                      ? static_cast<size_t>(kv_split_size)
                                      : 1;
@@ -260,20 +248,20 @@ PDCacheTransfer::Chunk PDCacheTransfer::build_push(
     const size_t remote_origin = is_flat_kv ? remote_shared_num : 0;
     const size_t remote_end =
         map_end > remote_origin ? (map_end - remote_origin) * remote_stride : 0;
-    CHECK_GE(util::align_up(full_mapping.remote_ids.size(), remote_stride),
-             remote_end)
-        << "KV remote id coverage shortage, request_id=" << full_info.request_id
-        << ", group_id=" << full_mapping.group_id
-        << ", remote_size=" << full_mapping.remote_ids.size()
-        << ", remote_end=" << remote_end << ", remote_stride=" << remote_stride
-        << ", remote_shared_num=" << remote_shared_num;
+    if (util::align_up(full_mapping.remote_ids.size(), remote_stride) <
+        remote_end) {
+      LOG(ERROR) << "Insufficient PD destination blocks, request_id="
+                 << full_info.request_id
+                 << ", group_id=" << full_mapping.group_id;
+      state_ = State::SEND_FAILED;
+      return {};
+    }
 
     const size_t stable_end = static_cast<size_t>(seq_len / block_size);
     const size_t advanced_transfer_idx =
         std::max(next_transfer_idx, std::min(stable_end, map_end));
     if (advanced_transfer_idx != next_transfer_idx) {
-      chunk.next_block_indices.emplace(full_mapping.group_id,
-                                       advanced_transfer_idx);
+      chunk.next_block_indices.emplace(partition.id, advanced_transfer_idx);
     }
     if (next_transfer_idx >= map_end || map_end <= remote_origin) {
       info.mappings.emplace_back(std::move(step_mapping));
@@ -287,7 +275,7 @@ PDCacheTransfer::Chunk PDCacheTransfer::build_push(
     remote_idxs.reserve(block_count * remote_stride);
     for (size_t local_idx = next_transfer_idx; local_idx < map_end;
          ++local_idx) {
-      if (local_ids[local_idx] < 0) {
+      if (!blocks[local_idx].is_valid()) {
         continue;
       }
       const size_t remote_ids_begin = step_mapping.remote_ids.size();
@@ -315,15 +303,14 @@ PDCacheTransfer::Chunk PDCacheTransfer::build_push(
         continue;
       }
       step_mapping.local_ids.emplace_back(
-          static_cast<uint64_t>(local_ids[local_idx]));
+          static_cast<uint64_t>(blocks[local_idx].id()));
     }
     if (step_mapping.local_ids.empty()) {
       info.mappings.emplace_back(std::move(step_mapping));
       continue;
     }
     if (is_flat_kv) {
-      append_virtual_kv_cache_global_offsets(
-          &info, full_info, full_mapping.remote_ids.size(), remote_idxs);
+      append_virtual_kv_cache_global_offsets(&info, full_info, remote_idxs);
     }
     info.mappings.emplace_back(std::move(step_mapping));
   }
@@ -332,16 +319,21 @@ PDCacheTransfer::Chunk PDCacheTransfer::build_push(
 
 void PDCacheTransfer::submit_push(const Chunk& chunk,
                                   std::shared_future<void> receipt) {
-  for (const auto& [group_id, next] : chunk.next_block_indices) {
-    next_block_indices_.at(group_id) = next;
+  for (const auto& [id, next] : chunk.next_block_indices) {
+    next_block_indices_.insert_or_assign(id, next);
   }
   push_receipts_.emplace_back(std::move(receipt));
 }
 
-void PDCacheTransfer::wait_for_push() const {
+bool PDCacheTransfer::wait_for_push() const {
+  // A failed chunk must not release the reservation while other writes run.
+  for (const auto& receipt : push_receipts_) {
+    receipt.wait();
+  }
   for (const auto& receipt : push_receipts_) {
     receipt.get();
   }
+  return !push_failed();
 }
 
 }  // namespace xllm

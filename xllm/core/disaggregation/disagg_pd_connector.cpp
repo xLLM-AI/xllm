@@ -98,62 +98,6 @@ void send_reservation_release(const std::string& req_id,
              << "; reservation may remain allocated";
 }
 
-bool has_rank_preserving_kv_groups(const proto::DisaggResponse& response) {
-  const auto& groups = response.groups();
-  return std::all_of(
-      groups.begin(), groups.end(), [](const proto::KVTransferGroup& group) {
-        const std::optional<BlockType> block_type =
-            block_type_from_cache_group_id(group.group_id());
-        return block_type.has_value() &&
-               (*block_type == BlockType::KV ||
-                !is_kv_split_cache_block_type(*block_type));
-      });
-}
-
-void install_push_destination(Request& request,
-                              InstanceInfo remote_info,
-                              const proto::DisaggResponse& resp,
-                              int32_t kv_split_size) {
-  TransferKVInfo info;
-  info.request_id = request.request_id();
-  info.rank_local_mapping =
-      kv_split_size > 1 && has_rank_preserving_kv_groups(resp);
-  info.mappings.reserve(resp.groups_size());
-  for (const proto::KVTransferGroup& proto_group : resp.groups()) {
-    KVTransferMapping mapping;
-    mapping.group_id = proto_group.group_id();
-    mapping.remote_ids.assign(proto_group.ids().begin(),
-                              proto_group.ids().end());
-    mapping.remote_shared_num = proto_group.remote_shared_num();
-    info.mappings.emplace_back(std::move(mapping));
-  }
-  info.dp_rank = resp.dp_rank();
-  info.remote_instance_info = std::move(remote_info);
-
-  const auto& remote_offsets = resp.virtual_kv_cache_layer_global_offsets();
-  auto& offsets = info.dst_virtual_kv_cache_layer_global_offsets;
-  offsets.reserve(remote_offsets.size());
-  for (const auto& layer_offsets : remote_offsets) {
-    VirtualKVCacheLayerGlobalOffsets layer;
-    layer.k_offsets.assign(layer_offsets.k_offsets().begin(),
-                           layer_offsets.k_offsets().end());
-    layer.v_offsets.assign(layer_offsets.v_offsets().begin(),
-                           layer_offsets.v_offsets().end());
-    layer.index_offsets.assign(layer_offsets.index_offsets().begin(),
-                               layer_offsets.index_offsets().end());
-    offsets.emplace_back(std::move(layer));
-  }
-  VLOG_IF(5, !offsets.empty())
-      << "Received VirtualMemory offsets from D-node for request "
-      << info.request_id << ", num_layers=" << offsets.size();
-
-  const auto& sequences = request.sequences();
-  for (const auto& sequence : sequences) {
-    sequence->kv_state().start_pd_send(
-        &sequence == &sequences.back() ? std::move(info) : info);
-  }
-}
-
 }  // namespace
 
 DisaggPDConnector::DisaggPDConnector(
@@ -249,7 +193,20 @@ folly::Expected<int32_t, Status> DisaggPDConnector::reserve_decode(
                "The Decode instance does not support image handoff."});
   }
   if (transfer_mode_ == "PUSH") {
-    install_push_destination(request, decode, *response, prefill.kv_split_size);
+    auto destination =
+        decode_pd_push_destination(*response, prefill.kv_split_size);
+    if (!destination) {
+      return folly::makeUnexpected(Status{StatusCode::INVALID_ARGUMENT,
+                                          "Invalid Decode cache mappings"});
+    }
+    destination->request_id = request.request_id();
+    destination->remote_instance_info = decode;
+    const auto& sequences = request.sequences();
+    for (const auto& sequence : sequences) {
+      sequence->kv_state().start_pd_send(&sequence == &sequences.back()
+                                             ? std::move(*destination)
+                                             : *destination);
+    }
   }
   VLOG(1) << "Prefill Decode allocation request_id=" << request.request_id()
           << ", request_count=1"
@@ -267,8 +224,16 @@ Status DisaggPDConnector::send_first_generation(
     bool requires_bootstrap_hidden) {
   auto& sequence = *request.sequences().front();
   const auto source_operation = sequence.kv_state().pd_transfer();
-  if (source_operation) {
-    source_operation->wait_for_push();
+  bool push_succeeded = true;
+  for (const auto& source : request.sequences()) {
+    const auto& transfer = source->kv_state().pd_transfer();
+    if (transfer && !transfer->wait_for_push()) {
+      push_succeeded = false;
+    }
+  }
+  if (!push_succeeded) {
+    return {StatusCode::INVALID_ARGUMENT,
+            "Incompatible PD cache partition mappings"};
   }
   if (request.cancelled()) {
     return {StatusCode::CANCELLED, "Request cancelled before decode handoff"};
