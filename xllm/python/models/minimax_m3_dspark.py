@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING, Any
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from xllm_kernel.ops.activation.npu import clipped_swiglu_with_bias
+from xllm_kernel.ops.activation import clipped_swiglu_with_bias
 from xllm_kernel.ops.kv_cache import reshape_paged_cache
 from xllm_kernel.ops.positional_encoding import partial_rotary_embedding
 

@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING
 import torch
 import xllm_kernel
 from torch import nn
-from xllm_kernel.ops.activation.npu import clipped_swiglu_with_bias
+from xllm_kernel.ops.activation import clipped_swiglu_with_bias
 
 from xllm.python.layers.linear import ColumnParallelLinear, RowParallelLinear
 from xllm.python.layers.moe_parallel import (

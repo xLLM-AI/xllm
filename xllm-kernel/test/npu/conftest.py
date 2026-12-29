@@ -80,6 +80,8 @@ def _prepare_kernels() -> None:
             "gemma_rms_norm",
             "rms_norm_gated",
             "clipped_swiglu",
+            "clipped_swiglu_with_bias",
+            "swiglu_w4a8",
             "fused_sigmoid_mul",
             "fused_add_rms_norm_dynamic_quant",
             "rms_norm_sigmoid_gated",

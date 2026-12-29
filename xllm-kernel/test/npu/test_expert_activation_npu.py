@@ -3,7 +3,7 @@
 
 import pytest
 import torch
-from xllm_kernel.ops.activation.npu import clipped_swiglu_with_bias, swiglu_w4a8
+from xllm_kernel.ops.activation import clipped_swiglu_with_bias, swiglu_w4a8
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])

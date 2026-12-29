@@ -40,7 +40,7 @@ from typing import TYPE_CHECKING, Any, Sequence, TypeVar, cast
 
 import torch
 import torch.nn as nn
-from xllm_kernel.ops.activation.npu import swiglu_w4a8
+from xllm_kernel.ops.activation import swiglu_w4a8
 from xllm_kernel.ops.gemm import grouped_matmul, pack_fractal_nz
 from xllm_kernel.ops.moe import moe_init_routing_v2, moe_token_unpermute
 
