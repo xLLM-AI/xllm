@@ -27,11 +27,11 @@ namespace {
 
 // Store lookup already selected the writable pages, including sparse window
 // tails. Preserve their absolute positions and leave absent tails unallocated.
-void reserve_store_pages(const HostKVConnector::StoreReadOption& option,
-                         const CompositeBlockManager& host) {
-  auto& state = option.sequence.host_kv_state();
-  const auto& probe = option.probe;
-  const auto& present = option.present;
+void reserve_store_pages(Sequence& sequence,
+                         const HostKVConnector::StoreProbe& probe,
+                         const StoragePrefetchRequest& present) {
+  auto& state = sequence.host_kv_state();
+  const auto& host = *probe.host;
   const size_t target_tokens =
       probe.base_tokens + present.units.size() * probe.unit_tokens;
   std::vector<const BlockTransferInfo*> missing;
@@ -219,22 +219,21 @@ HostKVConnector::StoreReservation::~StoreReservation() {
   Block::release(std::move(checkpoint_));
 }
 
-KVConnector::Allocation HostKVConnector::reserve_store_read(
-    StoreReadOption& option) {
-  auto& sequence = option.sequence;
-  const auto& probe = option.probe;
-  const auto& present = option.present;
+std::unique_ptr<HostKVConnector::StoreReservation>
+HostKVConnector::reserve_store_read(Sequence& sequence,
+                                    const StoreProbe& probe,
+                                    const StoragePrefetchRequest& present) {
   auto* host = host_manager(sequence.dp_rank());
   if (host != probe.host || !probe.unit_tokens ||
       quarantined_reads_.contains(sequence.dp_rank())) {
-    return folly::makeUnexpected(NoAllocation::UNSUPPORTED);
+    return nullptr;
   }
   const size_t selected = present.units.size();
   if (!selected) {
-    return folly::makeUnexpected(NoAllocation::NO_WRITABLE_RANGE);
+    return nullptr;
   }
   auto reservation = std::make_unique<StoreReservation>(*this, sequence, probe);
-  reserve_store_pages(option, *host);
+  reserve_store_pages(sequence, probe, present);
   auto& state = sequence.host_kv_state();
   auto& read = *reservation->transfers_;
   read.units.reserve(selected);
@@ -276,7 +275,7 @@ KVConnector::Allocation HostKVConnector::reserve_store_read(
       (recurrent ? present : read)
           .readable_unit_count(read.units.size(), probe.required_tail_units);
   if (!feasible) {
-    return folly::makeUnexpected(NoAllocation::NO_CAPACITY);
+    return nullptr;
   }
   read.units.resize(feasible);
   read.transfer_infos.erase(read.transfer_infos.begin() + read.units.back().end,
@@ -290,7 +289,7 @@ KVConnector::Allocation HostKVConnector::reserve_store_read(
                     .at(recurrent->partition_id())
                     .leaf->allocate(1);
     if (slot.empty()) {
-      return folly::makeUnexpected(NoAllocation::NO_CAPACITY);
+      return nullptr;
     }
     reservation->checkpoint_ = std::move(slot);
     auto checkpoint =
@@ -314,7 +313,7 @@ KVConnector::Allocation HostKVConnector::reserve_store_read(
   reservation->lease_ =
       std::make_shared<KVCacheBlockLease>(std::move(retained));
   state.set_prefix_cache_matched(false);
-  return std::unique_ptr<Reservation>(std::move(reservation));
+  return reservation;
 }
 
 void HostKVConnector::StoreReservation::finish(const PrefetchSummary& summary,

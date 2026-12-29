@@ -15,12 +15,16 @@ limitations under the License.
 
 #pragma once
 
+#include <folly/Function.h>
+
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "core/kv_cache/connector/kv_connector.h"
@@ -38,6 +42,7 @@ class BatchKVTransfers;
 class KVCacheManagerOptions;
 class PrefillRestoreBatch;
 class PrefillRestoreSources;
+class Sequence;
 
 struct HostPrefixWrite {
   Block src;
@@ -50,7 +55,7 @@ struct HostPrefixWrite {
 // Owns the Host prefix cache and its pending reads and writes. Loads reuse
 // existing prefixes in Device memory; writes save computed prefixes for later
 // requests. Physical transfers retain both tiers until completion.
-class HostKVConnector final : public KVConnector {
+class HostKVConnector final : private KVConnector {
  public:
   HostKVConnector(
       SchedulerTaskQueue& scheduler_tasks,
@@ -89,21 +94,14 @@ class HostKVConnector final : public KVConnector {
     size_t required_tail_units = 0;
   };
   StoreProbe store_prefix_keys(Sequence& sequence, size_t base_tokens) const;
-  struct StoreReadOption final : AllocationOption {
-    StoreReadOption(Sequence& sequence,
-                    const StoreProbe& probe,
-                    const StoragePrefetchRequest& present)
-        : sequence(sequence), probe(probe), present(present) {}
-    Sequence& sequence;
-    const StoreProbe& probe;
-    const StoragePrefetchRequest& present;
-  };
-  class StoreReservation final : public Reservation {
+  class StoreReservation final {
    public:
     StoreReservation(HostKVConnector& owner,
                      Sequence& sequence,
                      const StoreProbe& probe);
-    ~StoreReservation() override;
+    ~StoreReservation();
+    StoreReservation(const StoreReservation&) = delete;
+    StoreReservation& operator=(const StoreReservation&) = delete;
     void finish(const PrefetchSummary& summary,
                 bool workers_quiescent,
                 bool cancelled);
@@ -125,10 +123,24 @@ class HostKVConnector final : public KVConnector {
     bool finished_ = false;
   };
 
+  std::unique_ptr<StoreReservation> reserve_store_read(
+      Sequence& sequence,
+      const StoreProbe& probe,
+      const StoragePrefetchRequest& present);
+
+  class PrefixMatch final {
+   public:
+    PrefixMatch(size_t tokens, folly::Function<void(Sequence&)> mount)
+        : tokens_(tokens), mount_(std::move(mount)) {}
+    size_t tokens() const { return tokens_; }
+    void mount(Sequence& sequence) &&;
+
+   private:
+    size_t tokens_ = 0;
+    folly::Function<void(Sequence&)> mount_;
+  };
   bool needs_match(Sequence* sequence) const;
-  PrefixMatch lookup_prefix(Sequence& sequence, size_t hbm_tokens) override;
-  Allocation allocate_cache(AllocationOption& option) override;
-  BuildResult build_transfer_plan(TransferOption&& option) override;
+  PrefixMatch lookup_prefix(Sequence& sequence, size_t hbm_tokens);
 
   HostCacheRestorePoint select_load(
       Sequence* sequence,
@@ -149,13 +161,6 @@ class HostKVConnector final : public KVConnector {
   void save(Sequence* sequence, bool defer_checkpoint = false);
   bool is_loading(Sequence* sequence) const;
   bool cancel_load(Sequence* sequence);
-  struct RestoreOption final : TransferOption {
-    RestoreOption(uint32_t rank, Batch& batch) : dp_rank(rank), batch(&batch) {}
-    explicit RestoreOption(Sequence& sequence);
-    uint32_t dp_rank;
-    Batch* batch = nullptr;
-    Sequence* sequence = nullptr;
-  };
   bool submit_restore(Sequence& sequence);
   void submit_restore(Batch& batch, uint32_t dp_rank);
   void prepare_prefill_writeback(int32_t dp_rank, Batch& batch);
@@ -193,14 +198,13 @@ class HostKVConnector final : public KVConnector {
     std::shared_ptr<KVCacheBlockLease> lease;
   };
 
-  class WriteRequest;
   class WriteReservation;
   class SlotReservation;
-  std::unique_ptr<SlotReservation> reserve_slot(const Block& source,
-                                                Block& slot,
-                                                const uint8_t* hash);
-  class TransferRequest;
-  class HostPlan;
+  std::optional<SlotReservation> reserve_slot(const Block& source,
+                                              Block& slot,
+                                              const uint8_t* hash);
+  class RestorePlan;
+  class WritePlan;
 
   using PendingWriteQueue =
       moodycamel::BlockingConcurrentQueue<std::shared_ptr<HostPrefixWrite>>;
@@ -210,7 +214,6 @@ class HostKVConnector final : public KVConnector {
   }
 
   friend class CacheTierTestPeer;
-  Allocation reserve_store_read(StoreReadOption& option);
   SnapshotCallback snapshot_callback_;
   bool store_prefix_required_ = false;
   std::shared_ptr<const proto::StorePrefix> store_prefix(
@@ -220,8 +223,14 @@ class HostKVConnector final : public KVConnector {
   void complete_write(int32_t dp_rank,
                       WriteReservation& reservation,
                       const Result& result);
-  void start_plan(TransferRequest request);
-  bool submit_restore(RestoreOption&& option);
+  void copy_blocks(uint32_t dp_rank,
+                   std::optional<uint64_t> batch_id,
+                   const std::vector<BlockTransferInfo>& blocks,
+                   Done done);
+  Plan build_restore(Batch& batch, uint32_t dp_rank);
+  void submit_write(uint32_t dp_rank,
+                    std::shared_ptr<WriteReservation> write,
+                    Batch* batch = nullptr);
   void prepare_load(
       Sequence* sequence,
       size_t restore_tokens,
