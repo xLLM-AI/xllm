@@ -75,6 +75,8 @@ def _prepare_kernels() -> None:
         device="npu",
         operations=(
             *(("laser_attention",) if _HAS_MINDIESD else ()),
+            "fusion_attention",
+            "packed_attention",
             "l2_norm",
             "fused_add_gemma_rms_norm",
             "gemma_rms_norm",

@@ -16,11 +16,12 @@ from collections.abc import Sequence
 from typing import NamedTuple
 
 import torch
+import xllm_kernel
 from diffusers import QwenImageTransformer2DModel
 from diffusers.models.attention_processor import Attention
 from diffusers.models.transformers.transformer_qwenimage import QwenEmbedRope
 from torch.nn import functional as F
-from xllm_kernel.ops.attention.dit import fusion_attention
+from xllm_kernel.ops.attention.mha import FUSION_ATTENTION, fusion_attention
 from xllm_kernel.ops.positional_encoding.npu import interleaved_rotary_mul
 
 from xllm_omni.python.dit.parallel import (
@@ -238,4 +239,6 @@ def load_transformer(
                     ParallelLinear(block.get_submodule(name), tp, row=name in _ROW_PROJECTIONS),
                 )
     load_component_weights(model, shards, device, lambda _: torch.bfloat16)
+    if device.type in ("npu", "privateuseone") and FUSION_ATTENTION.prepared is None:
+        xllm_kernel.initialize(device="npu", execution_mode="eager", operations=("fusion_attention",))
     return model

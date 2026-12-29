@@ -74,6 +74,7 @@ _BUILTINS = (
     "xllm_kernel.ops.attention.gdn.mega",
     "xllm_kernel.ops.attention.kda",
     "xllm_kernel.ops.attention.laser",
+    "xllm_kernel.ops.attention.mha",
     "xllm_kernel.ops.attention.mla",
     "xllm_kernel.ops.attention.msa",
     "xllm_kernel.ops.attention.rainfusion",

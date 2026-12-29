@@ -27,7 +27,7 @@ from diffusers.models.transformers.transformer_minimax_h3 import (
 )
 from torch import nn
 from torch.nn import functional as F
-from xllm_kernel.ops.attention.dit import packed_attention
+from xllm_kernel.ops.attention.mha import PACKED_ATTENTION, packed_attention
 
 from xllm_omni.python.dit.models.transformers.minimax_h3_weights import (
     MINIMAX_H3_BLOCK_PROJECTIONS,
@@ -696,9 +696,13 @@ class _MiniMaxH3Backbone(nn.Module):
                     operations.append("all_gather_matmul")
         if self._fuse_block:
             operations.extend(("indexed_adaln", "indexed_gated_residual", "rms_norm_rotary", "swiglu"))
+        kernel_device = "npu" if device.type == "privateuseone" else device.type
+        # Repeated standalone loads must request the same set. A general worker already has dense attention.
+        if kernel_device == "npu" and (operations or PACKED_ATTENTION.prepared is None):
+            operations.append("packed_attention")
         if operations:
             xllm_kernel.initialize(
-                device="npu" if device.type == "privateuseone" else device.type,
+                device=kernel_device,
                 execution_mode="eager",
                 operations=tuple(operations),
             )

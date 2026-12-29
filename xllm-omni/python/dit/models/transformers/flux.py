@@ -19,7 +19,7 @@ import torch
 import xllm_kernel
 from diffusers import FluxTransformer2DModel
 from diffusers.models.transformers.transformer_flux import FluxAttention
-from xllm_kernel.ops.attention.dit import fusion_attention
+from xllm_kernel.ops.attention.mha import fusion_attention
 
 from xllm_omni.python.dit.parallel import StateDictShard, load_component_weights
 
@@ -210,9 +210,11 @@ def load_transformer(
     load_component_weights(model, shards, device, lambda _: torch.bfloat16)
     from xllm_kernel.ops.positional_encoding import FUSED_QK_NORM_ROPE_OPERATION
 
-    # The general Python runtime already prepares this operation. A standalone DiT worker does not.
+    # The general Python runtime already prepares both operations.
     if FUSED_QK_NORM_ROPE_OPERATION.prepared is None:
-        xllm_kernel.initialize(device="npu", execution_mode="eager", operations=("fused_qk_norm_rope",))
+        xllm_kernel.initialize(
+            device="npu", execution_mode="eager", operations=("fused_qk_norm_rope", "fusion_attention")
+        )
     for block in (*model.transformer_blocks, *model.single_transformer_blocks):
         attn = block.attn
         _pack_rotary_pairs(attn.to_q, attn.norm_q)

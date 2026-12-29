@@ -47,7 +47,7 @@ from xllm_kernel.ops.attention.gdn import (
     fused_sigmoid_gating_delta_rule_update,
 )
 from xllm_kernel.ops.attention.kda import OPERATIONS as KDA_OPERATIONS, causal_conv1d_update_v2
-from xllm_kernel.ops.attention import dsa, mla
+from xllm_kernel.ops.attention import dsa, mha, mla
 from xllm_kernel.ops.attention.dsa import indexer
 from xllm_kernel.ops.attention.mla import mla_preprocess_v2
 from xllm_kernel.ops.moe import mega
@@ -63,7 +63,7 @@ from xllm_kernel.ops.kv_cache import convert_xqa_pages, reshape_paged_cache, wri
 from xllm_kernel.ops.quantization import quantize_query_fp8
 from xllm_kernel.ops.positional_encoding import partial_rotary_embedding
 catalog = {operation.contract.operation: operation for operation in load_operations()}
-for family in (indexer, dsa, mla, mega):
+for family in (indexer, dsa, mha, mla, mega):
     for operation in family.OPERATIONS:
         assert catalog[operation.contract.operation] is operation
         assert operation.prepared is None
@@ -325,6 +325,7 @@ def test_torch_modules_do_not_import_or_register_npu_on_other_platforms(
     monkeypatch.setattr(sys, "meta_path", [_BlockNpuImports(), *sys.meta_path])
     modules = (
         "xllm_kernel.ops.activation.torch",
+        "xllm_kernel.ops.attention.mha.torch",
         "xllm_kernel.ops.normalization.torch",
         "xllm_kernel.ops.normalization.triton",
         "xllm_kernel.ops.attention.gdn.triton",

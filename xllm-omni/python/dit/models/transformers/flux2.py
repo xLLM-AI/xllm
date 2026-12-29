@@ -20,7 +20,7 @@ import xllm_kernel
 from diffusers import Flux2Transformer2DModel
 from torch import nn
 from torch.nn import functional as F
-from xllm_kernel.ops.attention.dit import fusion_attention
+from xllm_kernel.ops.attention.mha import fusion_attention
 
 from xllm_omni.python.dit.parallel import ParallelLinear, StateDictShard, TensorParallel, load_component_weights
 
@@ -193,7 +193,7 @@ def load_transformer(
     from xllm_kernel.ops.positional_encoding import WAN_ROTARY_MUL_OPERATION
 
     if WAN_ROTARY_MUL_OPERATION.prepared is None:
-        xllm_kernel.initialize(device="npu", execution_mode="eager", operations=("wan_rotary_mul",))
+        xllm_kernel.initialize(device="npu", execution_mode="eager", operations=("wan_rotary_mul", "fusion_attention"))
     model._rotary = WAN_ROTARY_MUL_OPERATION.get_prepared().function
     _prepare_attention(model)
     return model

@@ -155,5 +155,7 @@ def npu_model_operations() -> tuple[str, ...]:
             else ()
         ),
         *((op.contract.operation for op in MSA_OPERATIONS) if has_minimax_m3_sparse_attention() else ()),
+        "fusion_attention",
+        "packed_attention",
         "fused_attention",
     )

@@ -26,7 +26,7 @@ from diffusers import WanTransformer3DModel
 from diffusers.models.modeling_outputs import Transformer2DModelOutput
 from diffusers.models.transformers.transformer_wan import WanAttention, WanRotaryPosEmbed, WanTransformerBlock
 from torch.nn import functional as F
-from xllm_kernel.ops.attention.dit import fusion_attention
+from xllm_kernel.ops.attention.mha import fusion_attention
 from xllm_kernel.ops.collectives import has_matmul_all_reduce
 from xllm_kernel.ops.positional_encoding.npu import interleaved_rotary_mul
 
@@ -657,7 +657,7 @@ def load_transformer(
         )
         if unsupported:
             raise ValueError(f"Unsupported Wan2.1 I2V W8A8 projection: {min(unsupported)}")
-    operations = ("wan_layer_norm_modulation", "wan_gated_residual", "wan_rotary_mul")
+    operations = ("wan_layer_norm_modulation", "wan_gated_residual", "wan_rotary_mul", "fusion_attention")
     if enable_mmar:
         operations += ("matmul_all_reduce",)
     if w8a8_enabled or serialized:

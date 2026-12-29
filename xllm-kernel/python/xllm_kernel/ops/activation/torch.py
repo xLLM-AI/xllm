@@ -4,10 +4,10 @@
 from __future__ import annotations
 
 from xllm_kernel.ops.activation import CLIPPED_SWIGLU, CLIPPED_SWIGLU_WITH_BIAS, CONTRACT, SWIGLU_W4A8
-from xllm_kernel.platform import Platform, PlatformEnum
+from xllm_kernel.platform import PlatformEnum, current_platform
 from xllm_kernel.registry import register_kernel
 
-if Platform.is_npu():
+if current_platform.is_npu():
     import torch
     import torch_npu
 
