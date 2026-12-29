@@ -220,11 +220,11 @@ class DequantSwigluQuantVecRow {
     DataCopyPadExtParams<float> ppAct{false, 0, 0, 0};
 
     event_t eidM2V[2] = {
-        static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::MTE2_V)),
-        static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::MTE2_V))};
+        static_cast<event_t>(GetTPipePtr()->AllocEventID<HardEvent::MTE2_V>()),
+        static_cast<event_t>(GetTPipePtr()->AllocEventID<HardEvent::MTE2_V>())};
     event_t eidV2M2[2] = {
-        static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::V_MTE2)),
-        static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::V_MTE2))};
+        static_cast<event_t>(GetTPipePtr()->AllocEventID<HardEvent::V_MTE2>()),
+        static_cast<event_t>(GetTPipePtr()->AllocEventID<HardEvent::V_MTE2>())};
     bool pendingV2M2[2] = {false, false};
     event_t eidM3V =
         static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::MTE3_V));
@@ -319,6 +319,10 @@ class DequantSwigluQuantVecRow {
     }
     if (pendingV2M2[0]) WaitFlag<HardEvent::V_MTE2>(eidV2M2[0]);
     if (pendingV2M2[1]) WaitFlag<HardEvent::V_MTE2>(eidV2M2[1]);
+    GetTPipePtr()->ReleaseEventID<HardEvent::MTE2_V>(eidM2V[0]);
+    GetTPipePtr()->ReleaseEventID<HardEvent::MTE2_V>(eidM2V[1]);
+    GetTPipePtr()->ReleaseEventID<HardEvent::V_MTE2>(eidV2M2[0]);
+    GetTPipePtr()->ReleaseEventID<HardEvent::V_MTE2>(eidV2M2[1]);
 #undef DSQ_VECROW_ISSUE_LOAD
   }
 

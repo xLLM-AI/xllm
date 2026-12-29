@@ -89,12 +89,13 @@ class KernelGammaAddRmsNormSingleN {
 
     DataCopyCustom<T>(x1Local, x1Gm, numCol);
     event_t eventMTE2V1 =
-        static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::MTE2_V));
+        static_cast<event_t>(GetTPipePtr()->AllocEventID<HardEvent::MTE2_V>());
     SetFlag<HardEvent::MTE2_V>(eventMTE2V1);
     DataCopyCustom<T>(x2Local, x2Gm, numCol);
     event_t eventMTE2V2 =
-        static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::MTE2_V));
+        static_cast<event_t>(GetTPipePtr()->AllocEventID<HardEvent::MTE2_V>());
     WaitFlag<HardEvent::MTE2_V>(eventMTE2V1);
+    GetTPipePtr()->ReleaseEventID<HardEvent::MTE2_V>(eventMTE2V1);
     SetFlag<HardEvent::MTE2_V>(eventMTE2V2);
     WaitFlag<HardEvent::MTE2_V>(eventMTE2V2);
     Add(x1Local, x1Local, x2Local, numCol);
@@ -163,6 +164,7 @@ class KernelGammaAddRmsNormSingleN {
     Cast(x1Local, xFp32Local, RoundMode::CAST_NONE, this->numCol);
     PipeBarrier<PIPE_V>();
     WaitFlag<HardEvent::MTE2_V>(eventMTE2V2);
+    GetTPipePtr()->ReleaseEventID<HardEvent::MTE2_V>(eventMTE2V2);
     if (addGammaOffset != 0U) {
       Adds(x2Local, x2Local, static_cast<half>(1.0), this->numCol);
       PipeBarrier<PIPE_V>();
@@ -182,13 +184,14 @@ class KernelGammaAddRmsNormSingleN {
 
     DataCopyCustom<T>(x1Local, x1Gm, numCol);
     event_t eventMTE2V1 =
-        static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::MTE2_V));
+        static_cast<event_t>(GetTPipePtr()->AllocEventID<HardEvent::MTE2_V>());
     SetFlag<HardEvent::MTE2_V>(eventMTE2V1);
     DataCopyCustom<T>(x2Local, x2Gm, numCol);
     event_t eventMTE2V2 =
-        static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::MTE2_V));
+        static_cast<event_t>(GetTPipePtr()->AllocEventID<HardEvent::MTE2_V>());
     SetFlag<HardEvent::MTE2_V>(eventMTE2V2);
     WaitFlag<HardEvent::MTE2_V>(eventMTE2V1);
+    GetTPipePtr()->ReleaseEventID<HardEvent::MTE2_V>(eventMTE2V1);
     WaitFlag<HardEvent::MTE2_V>(eventMTE2V2);
     Add(x1Local, x1Local, x2Local, numCol);
     PipeBarrier<PIPE_V>();
@@ -246,6 +249,7 @@ class KernelGammaAddRmsNormSingleN {
     Muls(x1Local, x1Local, rstdValue, numCol);
     PipeBarrier<PIPE_V>();
     WaitFlag<HardEvent::MTE2_V>(eventMTE2V2);
+    GetTPipePtr()->ReleaseEventID<HardEvent::MTE2_V>(eventMTE2V2);
     if (addGammaOffset != 0U) {
       Adds(x2Local, x2Local, static_cast<float>(1.0), numCol);
       PipeBarrier<PIPE_V>();

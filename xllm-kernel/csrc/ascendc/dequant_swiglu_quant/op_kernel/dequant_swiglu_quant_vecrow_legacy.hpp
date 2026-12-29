@@ -244,8 +244,8 @@ class DequantSwigluQuantVecRowLegacy {
     DataCopyPadExtParams<float> ppAct{false, 0, 0, 0};
 
     event_t eidM2V[2] = {
-        static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::MTE2_V)),
-        static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::MTE2_V))};
+        static_cast<event_t>(GetTPipePtr()->AllocEventID<HardEvent::MTE2_V>()),
+        static_cast<event_t>(GetTPipePtr()->AllocEventID<HardEvent::MTE2_V>())};
     event_t eidM3M2 =
         static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::MTE3_MTE2));
     event_t eidV2M3 =
@@ -328,6 +328,8 @@ class DequantSwigluQuantVecRowLegacy {
 
       half = nextHalf;
     }
+    GetTPipePtr()->ReleaseEventID<HardEvent::MTE2_V>(eidM2V[0]);
+    GetTPipePtr()->ReleaseEventID<HardEvent::MTE2_V>(eidM2V[1]);
 #undef DSQ_VECROW_ISSUE_LOAD
   }
 
