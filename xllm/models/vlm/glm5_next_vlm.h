@@ -15,7 +15,7 @@ limitations under the License.
 #pragma once
 
 // Multimodal-processor registration for glm5_next served as a VLM via
-// --backend=vlm --model_impl=python (PyCausalLM + the pure-torch
+// --model_impl=python (PyCausalLM + the pure-torch
 // xllm.python.models.glm5_next_vl.Glm5NextVLModel).
 //
 // glm5_next has no C++ VLM model object (the language model and the GlmOcr

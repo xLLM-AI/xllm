@@ -27,6 +27,7 @@ limitations under the License.
 #include "xllm-omni/server/xllm_omni_server.h"
 #include "xllm/core/framework/config/config_utils.h"
 #include "xllm/core/framework/config/model_config.h"
+#include "xllm/core/framework/model_loader/hf_model_config.h"
 #include "xllm/server/server_startup.h"
 
 namespace xllm_omni {
@@ -53,11 +54,6 @@ bool configure_attention(const DiTConfig& config) {
 
 int32_t serve_diffusion_model() {
   const auto& model = xllm::ModelConfig::get_instance();
-  if (!model.backend().empty()) {
-    LOG(ERROR)
-        << "Use the xllm executable for language and vision-language models.";
-    return 1;
-  }
   const auto status = validate_dit_checkpoint(model.model(), model.model_id());
   if (!status.ok()) {
     LOG(ERROR) << status.message();
@@ -70,7 +66,7 @@ int32_t serve_diffusion_model() {
     return 1;
   }
 
-  auto options = xllm::prepare_server_options(/*model_type=*/"");
+  auto options = xllm::prepare_server_options({});
   if (!options) {
     return 1;
   }

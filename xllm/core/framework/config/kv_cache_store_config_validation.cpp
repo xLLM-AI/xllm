@@ -29,7 +29,7 @@ limitations under the License.
 
 namespace xllm {
 
-void validate_kv_cache_store_config(const std::string& model_type,
+void validate_kv_cache_store_config(const std::string& backend,
                                     const ModelConfig& model_config,
                                     const KVCacheConfig& kv_cache_config,
                                     const KVCacheStoreConfig& store_config) {
@@ -46,10 +46,9 @@ void validate_kv_cache_store_config(const std::string& model_type,
   if (store_config.enable_fabric_host_kv()) {
     CHECK(Platform::is_npu()) << "Fabric Host KV requires an Ascend NPU.";
   }
-  if (!model_type.empty()) {
+  if (!backend.empty()) {
     ModelArgs model_args;
-    CHECK(load_hf_model_args(
-        model_config.model(), model_config.backend(), &model_args))
+    CHECK(load_hf_model_args(model_config.model(), backend, &model_args))
         << "Failed to load model args from " << model_config.model();
     if (model_args.index_kpool_compress()) {
       CHECK_LE(store_config.host_blocks_factor(), 1.0)

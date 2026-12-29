@@ -160,13 +160,52 @@ TEST_F(HFModelLoaderBackendTest, BlockTargetCaptureRequiresCheckpointLayers) {
                "requires.*target_layer_ids");
 }
 
-TEST_F(HFModelLoaderBackendTest, ExplicitVlmAndTextLoadersCanCoexist) {
+TEST_F(HFModelLoaderBackendTest, TextCheckpointDoesNotCreateAVisionEncoder) {
+  std::ofstream(model_path_ / "config.json")
+      << R"({"model_type":"qwen3_5","text_config":{"model_type":"qwen3_5_text"},"vision_config":null})";
+  const ResolvedModel model =
+      resolve_checkpoint_model(model_path_, /*language_model_only=*/false);
+  EXPECT_EQ(model.model_type, "qwen3_5_text");
+  EXPECT_EQ(model.backend, "llm");
+}
+
+#if defined(USE_NPU)
+TEST_F(HFModelLoaderBackendTest, MultimodalAliasesHonorCheckpointCapabilities) {
+  const auto config_path = model_path_ / "config.json";
+  std::ofstream(config_path) << R"({"model_type":"glm5_3_flash"})";
+  EXPECT_EQ(resolve_checkpoint_model(model_path_, /*language_model_only=*/false)
+                .backend,
+            "llm");
+  std::ofstream(config_path)
+      << R"({"model_type":"glm5_3_flash","vision_config":{"depth":24}})";
+  EXPECT_EQ(resolve_checkpoint_model(model_path_, /*language_model_only=*/false)
+                .backend,
+            "vlm");
+  EXPECT_EQ(resolve_checkpoint_model(model_path_, /*language_model_only=*/true)
+                .backend,
+            "llm");
+
+  std::ofstream(config_path)
+      << R"({"model_type":"deepseek_vl_v2","architectures":["DeepseekOCRForCausalLM"]})";
+  EXPECT_EQ(resolve_checkpoint_model(model_path_, /*language_model_only=*/false)
+                .backend,
+            "vlm");
+}
+#endif
+
+TEST_F(HFModelLoaderBackendTest, DetectedAndTextOnlyLoadersCanCoexist) {
   if (!ModelRegistry::get_causalvlm_factory(/*name=*/"qwen3_5",
                                             /*implementation=*/"native")) {
     GTEST_SKIP() << "Requires Qwen3.5 vision model registration";
   }
-  auto visual = ModelLoader::create(model_path_.string(), /*backend=*/"vlm");
-  auto text = ModelLoader::create(model_path_.string(), /*backend=*/"llm");
+  const ResolvedModel detected =
+      resolve_checkpoint_model(model_path_, /*language_model_only=*/false);
+  const ResolvedModel language =
+      resolve_checkpoint_model(model_path_, /*language_model_only=*/true);
+  EXPECT_EQ(detected.model_type, "qwen3_5");
+  EXPECT_EQ(language.model_type, "qwen3_5_text");
+  auto visual = ModelLoader::create(model_path_.string(), detected.backend);
+  auto text = ModelLoader::create(model_path_.string(), language.backend);
 
   EXPECT_TRUE(visual->model_args().supports_multimodal());
   EXPECT_FALSE(text->model_args().supports_multimodal());

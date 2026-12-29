@@ -40,6 +40,9 @@ def test_unified_offline_model_loading(monkeypatch: pytest.MonkeyPatch, tmp_path
     assert automatic.model_impl == "python"
     assert (automatic.max_encoder_cache_size, automatic.max_processor_cache_items) == (4096, 12)
 
+    llm.LLM(model_path, language_model_only=True)
+    assert master.call_args.args[0].backend == "llm"
+
     llm.LLM(model_path, backend="llm")
     assert master.call_args.args[0].backend == "llm"
 
@@ -53,6 +56,8 @@ def test_unified_offline_model_loading(monkeypatch: pytest.MonkeyPatch, tmp_path
 
     with pytest.raises(ValueError, match="unsupported backend"):
         llm.LLM(model_path, backend="unknown")
+    with pytest.raises(ValueError, match="language_model_only"):
+        llm.LLM(model_path, backend="vlm", language_model_only=True)
 
 
 @pytest.mark.parametrize("backend", ["llm", "vlm"])

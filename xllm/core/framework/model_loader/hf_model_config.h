@@ -37,6 +37,12 @@ std::string get_model_type(const JsonReader& reader,
 std::string get_model_type(const std::filesystem::path& model_path,
                            std::string_view backend = {});
 
-std::string get_model_backend(const std::filesystem::path& model_path);
+struct ResolvedModel {
+  std::string model_type;
+  std::string backend;
+};
+
+ResolvedModel resolve_checkpoint_model(const std::filesystem::path& model_path,
+                                       bool language_model_only);
 
 }  // namespace xllm

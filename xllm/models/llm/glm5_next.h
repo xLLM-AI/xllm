@@ -165,8 +165,7 @@ inline bool load_model_args(const JsonReader& json, ModelArgs* args) {
     SET_ARG(layer_types, std::move(derived));
   }
 
-  // VLM (vision) config + multimodal token ids. Plumbed so that
-  // --backend=vlm --model_impl=python forwards the real GlmOcr vision
+  // With vision weights, the Python executor forwards the GlmOcr vision
   // dims to the Python ViT (xllm.python.models.glm5_next_vl) via the flat
   // mm_-prefixed ModelArgs dict, and so the C++ multimodal processor
   // (GLM4VPromptProcessor, registered in vlm/glm5_next_vlm.h) resolves the

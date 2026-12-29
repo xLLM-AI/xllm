@@ -28,7 +28,7 @@ namespace runtime {
 class Options;
 }
 
-void validate_kv_cache_store_config(const std::string& model_type,
+void validate_kv_cache_store_config(const std::string& backend,
                                     const ModelConfig& model_config,
                                     const KVCacheConfig& kv_cache_config,
                                     const KVCacheStoreConfig& store_config);

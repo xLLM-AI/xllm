@@ -47,7 +47,7 @@ class ModelConfig final {
         {"model_id",
          "model",
          "model_impl",
-         "backend",
+         "language_model_only",
          "task",
          "enable_engram_host_offload",
          "enable_return_embedding_modality_tags",
@@ -76,7 +76,7 @@ class ModelConfig final {
 
   PROPERTY(std::string, python_model_path);
 
-  PROPERTY(std::string, backend);
+  PROPERTY(bool, language_model_only) = false;
 
   PROPERTY(std::string, task) = "generate";
 

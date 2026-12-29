@@ -35,6 +35,7 @@ limitations under the License.
 #include "core/common/types.h"
 #include "core/distributed_runtime/llm_master.h"
 #include "core/framework/config/model_config.h"
+#include "core/framework/model_loader/hf_model_config.h"
 #include "core/framework/multimodal/mm_data.h"
 #include "core/framework/request/request_output.h"
 #include "core/framework/request/request_params.h"
@@ -526,6 +527,21 @@ PYBIND11_MODULE(xllm_export, m) {
   m.attr("VLMMaster") = m.attr("LLMMaster");
 
   // Export helpers
+  m.def(
+      "infer_model_backend",
+      [](const std::string& model_path, bool language_model_only) {
+        ResolvedModel model =
+            resolve_checkpoint_model(model_path, language_model_only);
+        if (model.model_type.empty()) {
+          throw py::value_error("LLM requires a config.json with model_type");
+        }
+        if (model.backend.empty()) {
+          throw py::value_error("Unsupported model_type: " + model.model_type);
+        }
+        return std::move(model.backend);
+      },
+      py::arg("model_path"),
+      py::arg("language_model_only") = false);
   m.def("get_model_backend",
         &ModelRegistry::get_model_backend,
         py::arg("model_type"));

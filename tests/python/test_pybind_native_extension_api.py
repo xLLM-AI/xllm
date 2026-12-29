@@ -46,7 +46,6 @@ def test_constructor_keeps_extension_selection_per_instance(
     monkeypatch.setattr(embedding if api_module is embedding else llm, "LLMMaster", master)
     monkeypatch.setattr(signal, "signal", MagicMock())
     monkeypatch.setattr(utils, "get_free_port", lambda: 26001)
-    monkeypatch.setattr(utils.xllm_export, "get_model_backend", lambda _: backend)
     constructor = getattr(api_module, api_name)
 
     selected = constructor(model=str(tmp_path), extension_impl="custom")

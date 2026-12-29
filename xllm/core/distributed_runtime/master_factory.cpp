@@ -20,7 +20,6 @@ limitations under the License.
 #include <atomic>
 #include <cstdint>
 #include <memory>
-#include <string>
 
 #include "core/distributed_runtime/llm_master.h"
 #include "core/framework/config/load_config.h"
@@ -28,13 +27,8 @@ limitations under the License.
 
 namespace xllm {
 
-std::unique_ptr<Master> create_master(const std::string& backend,
-                                      const Options& options) {
-  if (backend == "llm" || backend == "vlm") {
-    return std::make_unique<LLMMaster>(options);
-  }
-  LOG(FATAL) << "Failed to create master, backend is " << backend;
-  return nullptr;
+std::unique_ptr<Master> create_master(const Options& options) {
+  return std::make_unique<LLMMaster>(options);
 }
 
 std::unique_ptr<Master> fork_generation_master(const Master& master,
@@ -72,7 +66,7 @@ std::unique_ptr<Master> fork_generation_master(const Master& master,
   if (options.dp_size() > 0 && new_options.dp_size() >= options.dp_size()) {
     new_options.dp_size() = options.dp_size();
   }
-  auto new_master = create_master(new_options.backend(), new_options);
+  auto new_master = create_master(new_options);
   new_master->run();
   return new_master;
 }

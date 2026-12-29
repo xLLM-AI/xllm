@@ -19,7 +19,7 @@ import uuid
 from collections.abc import Callable, Sequence
 from typing import Any
 
-from xllm_export import LLMMaster, Options, RequestOutput, RequestParams
+from xllm_export import LLMMaster, Options, RequestOutput, RequestParams, infer_model_backend
 
 from . import utils
 from .offline import GenerationModel
@@ -52,8 +52,8 @@ class EmbeddingOutput:
 class LLM(GenerationModel):
     """Run a text or multimodal checkpoint with the same generation API.
 
-    By default the model registry selects the loading mode. Use backend="llm"
-    for text only or backend="vlm" to allow registered multimodal components.
+    The checkpoint and registry determine the loading mode. Set
+    language_model_only=True to skip the multimodal components.
     """
 
     def __init__(
@@ -105,6 +105,7 @@ class LLM(GenerationModel):
         acl_graph_decode_batch_size_limit: int = 16,
         disable_graph_warmup: bool = False,
         *,
+        language_model_only: bool = False,
         backend: str | None = None,
         model_impl: str = "",
         max_encoder_cache_size: int = 0,
@@ -125,9 +126,11 @@ class LLM(GenerationModel):
 
         self.model = model
         if backend is None:
-            backend = utils._infer_backend(model)
+            backend = infer_model_backend(os.fspath(model), language_model_only)
         elif backend not in ("llm", "vlm"):
             raise ValueError(f"unsupported backend: {backend}")
+        elif language_model_only and backend == "vlm":
+            raise ValueError("language_model_only cannot be combined with backend='vlm'")
 
         options = Options()
         options.model_path = model

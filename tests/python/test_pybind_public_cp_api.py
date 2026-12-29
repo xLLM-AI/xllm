@@ -47,7 +47,6 @@ def test_constructor_context_parallel_options(
     monkeypatch.setattr(embedding if api_module is embedding else llm, "LLMMaster", master)
     monkeypatch.setattr(signal, "signal", MagicMock())
     monkeypatch.setattr(utils, "get_free_port", lambda: 26001)
-    monkeypatch.setattr(utils.xllm_export, "get_model_backend", lambda _: "vlm" if is_vlm else "llm")
     constructor = getattr(api_module, api_name)
     for kwargs, expected in (({}, 1), ({"cp_size": 4}, 4)):
         master.reset_mock()
