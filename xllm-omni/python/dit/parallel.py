@@ -178,7 +178,7 @@ class W8A8ParallelLinear(ParallelLinear):
         return scale if self._row else self.shard(scale, key)
 
     def prepare_weight(self, weight: torch.Tensor) -> torch.Tensor:
-        from xllm_kernel.ops.gemm.linear import prepare_quant_weight
+        from xllm_kernel.ops.gemm import prepare_quant_weight
 
         if not self.serialized:
             from xllm_kernel.ops.quantization import dynamic_quant

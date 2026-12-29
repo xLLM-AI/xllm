@@ -51,7 +51,11 @@ from xllm_kernel.ops.attention import dsa, mha, mla
 from xllm_kernel.ops.attention.dsa import indexer
 from xllm_kernel.ops.attention.mla import mla_preprocess_v2
 from xllm_kernel.ops.moe import mega
+from xllm_kernel.ops.collectives import all_to_all_single_
 from xllm_kernel.ops.gemm import (
+    grouped_linear,
+    prepare_quant_weight,
+    prepare_row_parallel_weight,
     MATMUL_EIN_SUM_OPERATION,
     MATMUL_EIN_SUM_OUT_OPERATION,
     matmul_ein_sum,
@@ -61,7 +65,16 @@ from xllm_kernel.ops.gemm import (
 from xllm_kernel.ops.hyper_connection import hc_post, hc_pre
 from xllm_kernel.ops.kv_cache import convert_xqa_pages, reshape_paged_cache, write_fp8_kv
 from xllm_kernel.ops.quantization import quantize_query_fp8
-from xllm_kernel.ops.positional_encoding import partial_rotary_embedding
+from xllm_kernel.ops.positional_encoding import (
+    has_fused_qk_rotary,
+    interleaved_rotary_mul,
+    npu_inplace_partial_rotary_mul,
+    partial_rotary_embedding,
+)
+assert all(callable(fn) for fn in (
+    all_to_all_single_, grouped_linear, prepare_quant_weight, prepare_row_parallel_weight,
+    has_fused_qk_rotary, interleaved_rotary_mul, npu_inplace_partial_rotary_mul,
+))
 catalog = {operation.contract.operation: operation for operation in load_operations()}
 for family in (indexer, dsa, mha, mla, mega):
     for operation in family.OPERATIONS:
@@ -152,6 +165,17 @@ assert not KernelRegistry.get().specs()
 """
     env = {**os.environ, "PYTHONPATH": str(Path(xllm_kernel.__file__).resolve().parent.parent)}
     subprocess.run([sys.executable, "-S", "-c", script], cwd=tmp_path, env=env, check=True)
+
+
+def test_weight_preparation_on_cpu_preserves_checkpoint_layout_without_npu() -> None:
+    from xllm_kernel.ops.gemm import prepare_quant_weight, prepare_row_parallel_weight
+
+    weight = torch.arange(24, dtype=torch.int8).reshape(4, 6)
+    original, transposed = prepare_row_parallel_weight(weight)
+    assert original is weight and not transposed
+    packed = prepare_quant_weight(weight)
+    assert packed.is_contiguous()
+    torch.testing.assert_close(packed, weight.t())
 
 
 @pytest.mark.parametrize("generation", ["a2", "a3", "a5"])
@@ -264,7 +288,9 @@ def test_torch_backend_modules_register_unique_variants_and_execute_public_bindi
     monkeypatch.setattr(Platform, "enum", classmethod(lambda cls: PlatformEnum.NPU))
     registry = KernelRegistry()
     monkeypatch.setattr(KernelRegistry, "_instance", registry)
-    monkeypatch.setitem(sys.modules, "torch_npu", _Vendor())
+    vendor = _Vendor()
+    monkeypatch.setitem(sys.modules, "torch_npu", vendor)
+    monkeypatch.setattr(torch.ops.npu, "npu_grouped_matmul", vendor.npu_grouped_matmul, raising=False)
     monkeypatch.setattr(torch, "npu", SimpleNamespace(get_device_name=lambda: "Ascend910B2"), raising=False)
     operations = tuple(
         operation
@@ -342,12 +368,17 @@ def test_backend_modules_do_not_import_or_register_npu_on_other_platforms(
         "xllm_kernel.ops.attention.kda.triton",
         "xllm_kernel.ops.attention.mha.torch",
         "xllm_kernel.ops.attention.mla.torch",
+        "xllm_kernel.ops.collectives.hccl",
+        "xllm_kernel.ops.collectives.torch",
+        "xllm_kernel.ops.gemm.aclnn",
         "xllm_kernel.ops.gemm.ascendc",
+        "xllm_kernel.ops.gemm.torch",
         "xllm_kernel.ops.kv_cache.decode_metadata",
         "xllm_kernel.ops.kv_cache.tilelang",
         "xllm_kernel.ops.moe.torch",
         "xllm_kernel.ops.normalization.torch",
         "xllm_kernel.ops.normalization.triton",
+        "xllm_kernel.ops.positional_encoding.ascendc",
         "xllm_kernel.ops.positional_encoding.torch",
         "xllm_kernel.ops.quantization.torch",
         "xllm_kernel.ops.sampling.npu",

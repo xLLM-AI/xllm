@@ -112,9 +112,17 @@ TORCH_NPU_ROTARY_OPERATIONS = tuple(
         ("mrope", (), False),
         ("vision_rotary_mul", (), False),
         ("interleaved_rotary_embedding", (), False),
+        ("interleaved_rotary_mul", (), False),
     )
 )
-_APPLY_ROTARY, _APPLY_QK_ROTARY, _MROPE, _VISION_ROTARY, _INTERLEAVED_ROTARY = TORCH_NPU_ROTARY_OPERATIONS
+(
+    _APPLY_ROTARY,
+    _APPLY_QK_ROTARY,
+    _MROPE,
+    _VISION_ROTARY,
+    _INTERLEAVED_ROTARY,
+    INTERLEAVED_ROTARY_MUL_OPERATION,
+) = TORCH_NPU_ROTARY_OPERATIONS
 OPERATIONS = (
     PARTIAL_ROTARY_EMBEDDING_OPERATION,
     INPLACE_PARTIAL_ROTARY_MUL_OPERATION,
@@ -164,16 +172,42 @@ def partial_rotary_embedding(value: torch.Tensor, cos_half: torch.Tensor, sin_ha
     return PARTIAL_ROTARY_EMBEDDING_OPERATION.get_prepared().function(value, cos_half, sin_half)
 
 
+def has_fused_qk_rotary(head_dim: int, dtype: torch.dtype, device: torch.device) -> bool:
+    import torch
+
+    return device.type == "npu" and dtype in (torch.float16, torch.bfloat16, torch.float32) and head_dim in (64, 128)
+
+
 def inplace_partial_rotary_mul(
     value: torch.Tensor, cosine: torch.Tensor, sine: torch.Tensor, start: int, end: int
 ) -> None:
     """Apply interleaved RoPE to the half-open slice [start, end) in place.
 
-    Value and coefficient tables are 4D NPU tensors of the same dtype.
+    The native operation expects a 4D value. Insert singleton axes for
+    token matrices and token-by-head inputs without copying their storage.
     Coefficients span the slice width and broadcast over the leading axes.
-    The rest of value and both coefficient tables are read only.
     """
+    if value.ndim == 2:
+        value = value.unsqueeze(1).unsqueeze(1)
+    elif value.ndim == 3:
+        value = value.unsqueeze(1)
+    elif value.ndim != 4:
+        raise ValueError("inplace_partial_rotary_mul expects a 2D, 3D or 4D tensor")
     INPLACE_PARTIAL_ROTARY_MUL_OPERATION.get_prepared().function(value, cosine, sine, start, end)
+
+
+def npu_inplace_partial_rotary_mul(
+    x: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    rope_start_dim: int,
+) -> torch.Tensor:
+    """Rotate the slice starting at `rope_start_dim` using per-token RoPE rows."""
+    x4d = x.unsqueeze(2)
+    cos4d = cos.view(cos.size(0), 1, 1, cos.size(1))
+    sin4d = sin.view(sin.size(0), 1, 1, sin.size(1))
+    inplace_partial_rotary_mul(x4d, cos4d, sin4d, rope_start_dim, rope_start_dim + cos.size(1))
+    return x
 
 
 def has_split_qkv_rmsnorm_mrope_specialization(num_q_heads: int, num_kv_heads: int, head_size: int) -> bool:
@@ -329,3 +363,13 @@ def fused_qk_norm_rope(
 def interleaved_rotary_embedding(value: torch.Tensor, cosine: torch.Tensor, sine: torch.Tensor) -> torch.Tensor:
     """Apply RoPE with interleaved halves to [tokens, heads, head_dim]."""
     return _INTERLEAVED_ROTARY.get_prepared().function(value, cosine, sine)
+
+
+def interleaved_rotary_mul(
+    states: torch.Tensor,
+    rotary: tuple[torch.Tensor, torch.Tensor],
+    *,
+    output_dtype: torch.dtype | None = None,
+) -> torch.Tensor:
+    """Apply interleaved RoPE to BSND states in FP32 before the attention cast."""
+    return INTERLEAVED_ROTARY_MUL_OPERATION.get_prepared().function(states, rotary, output_dtype=output_dtype)

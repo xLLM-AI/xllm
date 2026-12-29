@@ -5,7 +5,7 @@ import pytest
 import torch
 from torch.nn.functional import scaled_dot_product_attention
 from xllm_kernel.ops.attention.mha import fusion_attention, packed_attention
-from xllm_kernel.ops.positional_encoding.npu import interleaved_rotary_mul
+from xllm_kernel.ops.positional_encoding import interleaved_rotary_mul
 
 
 @pytest.mark.parametrize("kv_tokens", [77, 129])

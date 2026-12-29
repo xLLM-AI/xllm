@@ -24,7 +24,7 @@ if current_platform.is_npu():
     from torch.distributed.distributed_c10d import _resolve_process_group
 
     from xllm_kernel.ops.activation import clipped_swiglu, silu_and_mul
-    from xllm_kernel.ops.collectives.all_to_all import all_to_all_single_
+    from xllm_kernel.ops.collectives import all_to_all_single_
     from xllm_kernel.ops.gemm import grouped_matmul, grouped_matmul_out, has_grouped_matmul_out, pack_fractal_nz
     from xllm_kernel.ops.moe import (
         dequant_swiglu_quant,

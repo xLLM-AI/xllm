@@ -157,9 +157,27 @@ if current_platform.is_npu():
         output = torch_npu.npu_interleave_rope(value.view(num_tokens, num_heads, 1, head_dim), cosine, sine)
         return output.view(num_tokens, num_heads, head_dim)
 
+    def interleaved_rotary_mul(
+        states: torch.Tensor,
+        rotary: tuple[torch.Tensor, torch.Tensor],
+        *,
+        output_dtype: torch.dtype | None = None,
+    ) -> torch.Tensor:
+        """Apply interleaved RoPE to BSND states in FP32 before the attention cast."""
+        cosine, sine = rotary
+        rotated = torch.ops.npu.npu_rotary_mul(states.float(), cosine, sine, rotary_mode="interleave")
+        return rotated.to(output_dtype or states.dtype)
+
     for operation, function in zip(
         TORCH_NPU_ROTARY_OPERATIONS,
-        (apply_rotary_embedding, apply_qk_rotary, mrope, vision_rotary_mul, interleaved_rotary_embedding),
+        (
+            apply_rotary_embedding,
+            apply_qk_rotary,
+            mrope,
+            vision_rotary_mul,
+            interleaved_rotary_embedding,
+            interleaved_rotary_mul,
+        ),
         strict=True,
     ):
         register_kernel(

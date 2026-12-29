@@ -139,7 +139,7 @@ def test_real_native_mtp_checkpoint_loads(tp_rank: int, monkeypatch: pytest.Monk
     """Check real tensor loading on CPU, excluding the device-only NZ layout cast."""
     import xllm_kernel
     from safetensors import safe_open
-    from xllm_kernel.ops.gemm.linear import prepare_quant_weight
+    from xllm_kernel.ops.gemm import prepare_quant_weight
 
     def _cpu_format_cast(tensor: torch.Tensor) -> torch.Tensor:
         assert tensor.device.type == "cpu"

@@ -35,7 +35,7 @@ from typing import NamedTuple
 import torch
 import torch.distributed as dist
 from torch.distributed import ProcessGroup
-from xllm_kernel.ops.collectives.all_to_all import all_to_all_single_
+from xllm_kernel.ops.collectives import all_to_all_single_
 
 from xllm.python.platform import current_platform
 

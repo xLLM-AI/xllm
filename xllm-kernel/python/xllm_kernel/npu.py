@@ -63,13 +63,11 @@ from xllm_kernel.ops.attention.mla.torch import (
     supports_mla_preprocess_v2,
 )
 from xllm_kernel.ops.gemm import (
-    quant_matmul,
-    quant_matmul_out,
-)
-from xllm_kernel.ops.gemm.linear import (
     grouped_linear,
     prepare_quant_weight,
     prepare_row_parallel_weight,
+    quant_matmul,
+    quant_matmul_out,
 )
 from xllm_kernel.ops.hyper_connection import (
     hc_post,
@@ -121,15 +119,13 @@ from xllm_kernel.ops.positional_encoding import (
     apply_rotary_embedding,
     build_split_qkv_rmsnorm_mrope_gather_pattern,
     fused_qk_norm_rope,
+    has_fused_qk_rotary,
     has_split_qkv_rmsnorm_mrope_specialization,
     interleaved_rotary_embedding,
     mrope,
+    npu_inplace_partial_rotary_mul,
     split_qkv_rmsnorm_mrope,
     vision_rotary_mul,
-)
-from xllm_kernel.ops.positional_encoding.npu import (
-    has_fused_qk_rotary,
-    npu_inplace_partial_rotary_mul,
 )
 from xllm_kernel.ops.quantization import (
     dynamic_quant,
