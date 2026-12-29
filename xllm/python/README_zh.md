@@ -51,8 +51,8 @@ decoder layer 实现。后端选择不能进入前向计算的热路径，各平
 | NPU | `xllm_kernel` | `xllm-kernel/python/xllm_kernel/ops/`、`xllm-kernel/csrc/npu/` |
 | CUDA | `xllm.python.kernels_cuda` | `xllm/python/kernels_cuda/` |
 
-各算子族用 `OPERATIONS` 声明算子契约。worker 启动时按设备、依赖和执行模式为每个
-可用算子选择一个实现，并将入口导出到 `xllm_kernel`。模型也可以从 `xllm_kernel.ops`
+各算子族用 `OPERATIONS` 声明算子契约。worker 启动时将公开接口导出到 `xllm_kernel`，
+并按设备、依赖和执行模式为每个可用算子选择一个实现。模型也可以从 `xllm_kernel.ops`
 下的算子族直接导入公开接口。`setup.py` 把 `xllm_kernel` 和 xLLM 一起打包。
 
 执行器持有前向上下文、图工作区、通信组和注意力缓存。算子只接收执行所需的参数。
@@ -112,7 +112,7 @@ server 启动时已经具备原生代码，随后才嵌入 Python；构建流程
 ### 公共 runtime 初始化
 
 注册原生算子并初始化设备后，worker 调用 `initialize_runtime()`。
-在 NPU 上，`xllm_kernel.initialize()` 默认准备并导出全部可用算子，每个解释器只绑定一次。
+在 NPU 上，`xllm_kernel.initialize()` 默认导出公开接口并准备全部可用算子，每个解释器只绑定一次。
 在 CUDA 上，worker 将仅随 CUDA wheel 分发的 `xllm.python.kernels_cuda`
 传给 `xllm_kernel.bind_model_ops()`。
 模型加载、权重准备和进程组初始化由各自的运行时组件完成。

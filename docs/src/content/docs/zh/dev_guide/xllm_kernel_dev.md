@@ -20,7 +20,7 @@ alias、支持设备与输入域；实现既可以复用厂商算子，也可以
 
 | 位置 | 职责与接入点 |
 | --- | --- |
-| `python/xllm_kernel/__init__.py` | 在启动时将选中的 NPU 算子自动导出到 `xllm_kernel` |
+| `python/xllm_kernel/__init__.py` | 在启动时将 NPU 算子接口自动导出到 `xllm_kernel` |
 | `python/xllm_kernel/ops/<operation>/` | 算子契约、公共 API、实现与注册 |
 | `python/xllm_kernel/registry.py` | `OpContract`、`KernelSpec`、`PreparedKernel` 与注册表 |
 | `python/xllm_kernel/{catalog,runtime,selection}.py` | 发现算子、加载依赖、选择实现并发布绑定 |
@@ -138,7 +138,9 @@ plan = bindings["rms_norm"]
 发现算子定义 → 按需导入并注册实现 → 冻结注册表 → 筛选实现 → 发布绑定
 ```
 
-- NPU 默认准备并导出符合当前设备、依赖和执行模式的全部算子。默认执行模式为 `aclgraph`。
+- NPU 默认导出全部公开接口，并准备符合设备、依赖和执行模式的全部算子。
+  `initialize()` 返回的绑定表列出当前可执行的算子。模型可先导入可选算子的公开函数，
+  再检查设备能力，例如 `supports_sparse_flash_mla_swa()`。默认执行模式为 `aclgraph`。
   需要使用仅支持 eager 的算子时，传入 `execution_mode="eager"`。
 - 仅需部分算子的工具可显式传入 `operations=("rms_norm",)`。显式请求的算子和指定的实现必须可用。
   选择器先按契约、设备和执行模式过滤，再按 priority 从高到低选择，同优先级按名称排序。

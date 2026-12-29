@@ -49,22 +49,28 @@ def _publish(exports: Mapping[str, object]) -> None:
     __all__.extend(exports)
 
 
-def _bind_npu_ops(bindings: Mapping[str, PreparedKernel]) -> None:
-    """Prefer each group's semantic API over the selected implementation."""
+def _bind_npu_ops(bindings: Mapping[str, PreparedKernel], requested: tuple[str, ...]) -> None:
+    """Export the public API independently of device-specific availability."""
     exports: dict[str, object] = {name: plan.function for name, plan in bindings.items()}
+    requested_names = set(requested)
     for group in operation_groups():
-        names = {op.contract.operation for op in group.OPERATIONS}
-        selected = names & bindings.keys()
-        if not selected:
+        names = tuple(op.contract.operation for op in group.OPERATIONS)
+        if requested_names.isdisjoint(names):
             continue
-        for name in selected:
-            exports[name] = getattr(group, name, exports[name])
+        # Models can import a public wrapper before testing the device's
+        # capabilities. Only a prepared implementation may actually run.
+        for name in names:
+            if name not in requested_names:
+                continue
+            api = getattr(group, name, None)
+            if callable(api):
+                exports[name] = api
         # Composite operators and weight preparation have no independent
         # selection policy. Load them only with the group that owns them.
         for path in getattr(group, "NPU_API_MODULES", ()):
             module = import_module(path)
             exports.update({name: getattr(module, name) for name in module.__all__})
         for name, api in getattr(group, "NPU_EXPORTS", {}).items():
-            if name not in names or name in selected:
+            if name not in names or name in requested_names:
                 exports[name] = api
     _publish(exports)

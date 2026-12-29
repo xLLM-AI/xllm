@@ -28,7 +28,7 @@ Directories are organized by responsibility:
 
 | Location | Responsibility and integration point |
 | --- | --- |
-| `python/xllm_kernel/__init__.py` | Automatically exports selected NPU operators on `xllm_kernel` at startup |
+| `python/xllm_kernel/__init__.py` | Automatically exports public NPU APIs on `xllm_kernel` at startup |
 | `python/xllm_kernel/ops/<operation>/` | Operator contracts, public APIs, implementations, and registration |
 | `python/xllm_kernel/registry.py` | `OpContract`, `KernelSpec`, `PreparedKernel`, and the registry |
 | `python/xllm_kernel/{catalog,runtime,selection}.py` | Discover operators, load dependencies, select implementations, and publish bindings |
@@ -173,8 +173,10 @@ Discover definitions → Import/register required implementations → Freeze the
                      → Select implementations → Publish bindings
 ```
 
-- On NPU, the default prepares and exports every operator available for the device,
-  installed dependencies and execution mode. The default mode is `aclgraph`.
+- On NPU, the default exports the public API and prepares every operator compatible
+  with the device, installed dependencies and execution mode. The returned mapping
+  lists runnable operators. Models can import optional wrappers before checking
+  capabilities such as `supports_sparse_flash_mla_swa()`. The default mode is `aclgraph`.
   Pass `execution_mode="eager"` for operators that support only eager execution.
 - Tools can request a subset with `operations=("rms_norm",)`. Explicit requests
   and overrides must be available. The selector filters by contract, device and

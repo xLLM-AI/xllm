@@ -43,9 +43,9 @@ The worker selects the implementation once at startup.
 | CUDA | `xllm.python.kernels_cuda` | `xllm/python/kernels_cuda/` |
 
 The xLLM wheel includes `xllm_kernel`. Each operator family declares its NPU
-contracts in `OPERATIONS`. At startup, the worker selects all implementations
-compatible with the device, installed dependencies and execution mode, and
-exports one binding per operator. Models can also import public APIs from
+contracts in `OPERATIONS`. At startup, the worker exports the public API
+and selects one implementation for each operator supported by the device,
+installed dependencies and execution mode. Models can also import public APIs from
 the corresponding family under `xllm_kernel.ops`.
 
 The executor owns the forward context, graph workspaces, process groups and
@@ -119,7 +119,7 @@ library. Each entry point owns the ordering described below.
 ### Shared runtime initialization
 
 Call `initialize_runtime()` after native operator registration and device
-setup. On NPU, `xllm_kernel.initialize()` prepares and exports the available
+setup. On NPU, `xllm_kernel.initialize()` exports the API and prepares available
 operators once per interpreter. On CUDA, the worker calls
 `xllm_kernel.bind_model_ops()` with `xllm.python.kernels_cuda`, which ships
 only in CUDA wheels.

@@ -53,8 +53,10 @@ def initialize(
     Environment overrides take precedence over the mapping. Repeating the same
     effective configuration returns the same read-only mapping. A policy change
     requires a new worker, and forward execution never reselects or falls back.
-    By default, NPU workers select and export every registered operation for
-    this execution mode. Explicit requests and overrides must be satisfied.
+    By default, NPU workers export the public NPU APIs and select every
+    registered operation compatible with this execution mode. The returned
+    mapping lists executable bindings. Explicit requests and overrides must
+    be satisfied.
     Standalone tools can request a subset to avoid loading unrelated backends.
     """
     global _prepared, _configuration
@@ -138,7 +140,7 @@ def initialize(
         if platform == PlatformEnum.NPU:
             from xllm_kernel import _bind_npu_ops
 
-            _bind_npu_ops(bindings)
+            _bind_npu_ops(bindings, requested)
         for operation in selected:
             operation.prepared = bindings[operation.contract.operation]
         _configuration = configuration
