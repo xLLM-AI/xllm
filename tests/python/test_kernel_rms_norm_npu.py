@@ -96,12 +96,12 @@ def test_dynamic_quant_uses_packaged_operator_abi() -> None:
 def test_mla_and_glm_shared_layer_use_same_binding() -> None:
     from xllm_kernel import npu
     from xllm_kernel.ops import normalization
-    from xllm_kernel.ops.attention.mla.npu import decode as mla
+    from xllm_kernel.ops.attention.mla.torch import rms_norm as mla_rms_norm
 
     assert all(getattr(xllm_kernel, name) is getattr(npu, name) for name in npu.__all__)
     assert xllm_kernel.rms_norm is rms_norm
     assert normalization.rms_norm is rms_norm
-    assert mla.rms_norm is rms_norm
+    assert mla_rms_norm is rms_norm
     layer = RMSNorm(6144, 1e-5, dtype=torch.bfloat16, device="npu")
     value = torch.randn(3, 6144, dtype=torch.bfloat16, device="npu")
     torch.testing.assert_close(layer(value), torch.ops.xllm_ops.rms_norm(value, layer.weight, 1e-5), rtol=0, atol=0)
