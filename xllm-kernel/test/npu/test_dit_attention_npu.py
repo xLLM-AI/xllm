@@ -9,6 +9,7 @@ from xllm_kernel.ops.positional_encoding.npu import interleaved_rotary_mul
 
 
 @pytest.mark.parametrize("layout", ["BSND", "BNSD"])
+@torch.inference_mode()
 def test_cross_attention_preserves_layout_and_scale(layout: str) -> None:
     generator = torch.Generator().manual_seed(265)
     heads = [torch.randn(2, 3, tokens, 64, generator=generator).bfloat16() for tokens in (77, 129, 129)]
@@ -17,8 +18,17 @@ def test_cross_attention_preserves_layout_and_scale(layout: str) -> None:
     if layout == "BSND":
         heads = [x.transpose(1, 2).contiguous() for x in heads]
         expected = expected.transpose(1, 2)
-    actual = fusion_attention(*(x.npu() for x in heads), layout=layout, scale=scale)
+    query, key, value = (x.npu() for x in heads)
+    actual = fusion_attention(query, key, value, layout=layout, scale=scale)
     torch.testing.assert_close(actual.cpu(), expected.bfloat16(), atol=0.01, rtol=0.01)
+
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        captured = fusion_attention(query, key, value, layout=layout, scale=scale)
+    # Negating V changes the output sign without changing the attention weights.
+    value.neg_()
+    graph.replay()
+    torch.testing.assert_close(captured.cpu(), -expected.bfloat16(), atol=0.01, rtol=0.01)
 
 
 def test_packed_attention_does_not_mix_segments() -> None:

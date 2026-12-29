@@ -36,6 +36,8 @@ if current_platform.is_npu():
             scale=scale,
             pre_tockens=65535,
             next_tockens=65535,
+            # ACL Graph requires the auxiliary mask stream to rejoin the capture stream.
+            sync=torch.npu.is_current_stream_capturing(),
         )[0]
 
     @register_kernel(
