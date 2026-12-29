@@ -298,6 +298,55 @@ def causal_conv1d_prefill(
     )
 
 
+def _prepare_conv1d_prefill(
+    weight: torch.Tensor,
+    state_indices: torch.Tensor,
+    has_initial_state: torch.Tensor,
+    query_start_loc: torch.Tensor,
+) -> tuple[torch.Tensor, list[int], list[int], list[int]]:
+    """Convert model weights and tensor metadata to the packed prefill layout."""
+    if weight.size(0) > weight.size(1):
+        weight = weight.t().contiguous()
+    return (
+        weight,
+        query_start_loc.reshape(-1).tolist(),
+        state_indices.reshape(-1).tolist(),
+        has_initial_state.long().reshape(-1).tolist(),
+    )
+
+
+def causal_conv1d_prefill_with_tensor_metadata(
+    value: torch.Tensor,
+    weight: torch.Tensor,
+    conv_state: torch.Tensor,
+    state_indices: torch.Tensor,
+    has_initial_state: torch.Tensor,
+    query_start_loc: torch.Tensor,
+) -> torch.Tensor:
+    """Adapt the model's tensor metadata for eager convolution prefill."""
+    weight, starts, slots, flags = _prepare_conv1d_prefill(weight, state_indices, has_initial_state, query_start_loc)
+    return causal_conv1d_prefill(value, weight, conv_state, starts, slots, flags)
+
+
+def causal_conv1d_qkv_prefill_with_tensor_metadata(
+    value: torch.Tensor,
+    weight: torch.Tensor,
+    conv_state: torch.Tensor,
+    state_indices: torch.Tensor,
+    has_initial_state: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    num_qk_heads: int,
+    num_v_heads: int,
+    head_k_dim: int,
+    head_v_dim: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Adapt the model's tensor metadata for eager convolution and Q/K/V splitting."""
+    weight, starts, slots, flags = _prepare_conv1d_prefill(weight, state_indices, has_initial_state, query_start_loc)
+    return causal_conv1d_qkv_prefill(
+        value, weight, conv_state, starts, slots, flags, num_qk_heads, num_v_heads, head_k_dim, head_v_dim
+    )
+
+
 def causal_conv1d_decode(
     value: torch.Tensor,
     weight: torch.Tensor,

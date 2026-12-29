@@ -37,9 +37,11 @@ from xllm_kernel.ops.attention.gdn import (
     chunk_gated_delta_rule,
     fused_gdn_gating,
 )
-from xllm_kernel.ops.attention.gdn.convolution import (
-    causal_conv1d_prefill,
-    causal_conv1d_qkv_prefill,
+from xllm_kernel.ops.attention.gdn import (
+    causal_conv1d_prefill_with_tensor_metadata as causal_conv1d_prefill,
+)
+from xllm_kernel.ops.attention.gdn import (
+    causal_conv1d_qkv_prefill_with_tensor_metadata as causal_conv1d_qkv_prefill,
 )
 from xllm_kernel.ops.attention.gdn.mega import (
     mega_gdn_decode,
