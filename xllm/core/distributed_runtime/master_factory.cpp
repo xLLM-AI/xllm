@@ -25,6 +25,7 @@ limitations under the License.
 #include "core/distributed_runtime/llm_master.h"
 #include "core/distributed_runtime/vlm_master.h"
 #include "core/framework/config/load_config.h"
+#include "core/framework/model_loader/hf_model_config.h"
 
 namespace xllm {
 
@@ -56,6 +57,14 @@ std::unique_ptr<Master> fork_generation_master(const Master& master,
   }
   if (!options.model_path().empty()) {
     new_options.model_path() = options.model_path();
+    if (!new_options.uses_python_model() && new_options.backend() == "vlm") {
+      const auto model_type =
+          get_model_type(new_options.model_path(), new_options.backend());
+      if (supports_multimodal(model_type, ModelLoadMode::ALLOW_MULTIMODAL)) {
+        LOG(WARNING) << "Cannot fork native multimodal weights: " << model_type;
+        return nullptr;
+      }
+    }
   }
   new_options.master_node_addr() = options.master_node_addr();
   new_options.server_idx() = server_idx.fetch_add(1, std::memory_order_relaxed);

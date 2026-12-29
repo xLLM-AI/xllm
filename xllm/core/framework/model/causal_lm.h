@@ -172,6 +172,18 @@ class CausalLMImpl : public CausalLM {
   CausalLMImpl(ModelType model, const torch::TensorOptions& options)
       : model_(std::move(model)), options_(options) {}
 
+  bool supports_tensor_weight_storage() const override {
+    return !detail::has_lazy_load_model<ModelType>::value &&
+           requires { model_->parameters(); };
+  }
+
+  std::vector<torch::Tensor> weight_parameters() override {
+    if constexpr (requires { model_->parameters(); }) {
+      return model_->parameters();
+    }
+    return {};
+  }
+
   ModelOutput forward(const torch::Tensor& tokens,
                       const torch::Tensor& positions,
                       std::vector<KVCache>& kv_caches,

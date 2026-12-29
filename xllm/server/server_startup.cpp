@@ -54,6 +54,7 @@ namespace py = pybind11;
 #include "core/framework/config/scheduler_config.h"
 #include "core/framework/config/service_config.h"
 #include "core/framework/config/speculative_config.h"
+#include "core/framework/model_loader/hf_model_config.h"
 #if defined(USE_NPU) || defined(USE_MLU) || defined(USE_DCU)
 #include "core/framework/transfer/mooncake_transfer_engine.h"
 #endif
@@ -285,10 +286,15 @@ void validate_config(const std::string& model_type) {
   if (model_config.max_processor_cache_items() < 0) {
     LOG(FATAL) << "max_processor_cache_items must be >= 0.";
   }
+#if defined(USE_MLU) || defined(USE_DCU) || defined(USE_NPU)
+  const bool text_decoder =
+      model_config.backend() == "llm" ||
+      (model_config.backend() == "vlm" &&
+       !supports_multimodal(model_type, ModelLoadMode::ALLOW_MULTIMODAL));
+#endif
 #if defined(USE_MLU)
-  // Disable enable_schedule_overlap for VLM models on MLU backend
   if (scheduler_config.enable_schedule_overlap() &&
-      model_config.backend() == "vlm") {
+      model_config.backend() == "vlm" && !text_decoder) {
     LOG(WARNING) << "enable_schedule_overlap is not supported for VLM models "
                     "on MLU backend. "
                  << "Disabling enable_schedule_overlap.";
@@ -301,9 +307,7 @@ void validate_config(const std::string& model_type) {
                   "support other block sizes in the future.";
   }
   if (disagg_pd_config.enable_disagg_pd()) {
-    if (model_config.backend() != "llm") {
-      LOG(FATAL) << "MLU disaggregated PD only supports backend=llm.";
-    }
+    CHECK(text_decoder) << "MLU disaggregated PD requires a text decoder.";
     disagg_pd_config.normalize_mlu(kv_cache_config, scheduler_config);
   }
 #endif
@@ -316,18 +320,16 @@ void validate_config(const std::string& model_type) {
                    << "Disabling enable_schedule_overlap.";
       scheduler_config.enable_schedule_overlap(false);
     }
-    if (model_config.backend() != "llm") {
-      LOG(FATAL) << "DCU disaggregated PD only supports backend=llm.";
-    }
+    CHECK(text_decoder) << "DCU disaggregated PD requires a text decoder.";
     disagg_pd_config.normalize_dcu(scheduler_config);
   }
 #endif
 
 #if defined(USE_NPU)
-  CHECK(!load_config.enable_vmm_weights() || model_config.backend() == "llm" ||
+  CHECK(!load_config.enable_vmm_weights() || text_decoder ||
         (model_config.backend() == "vlm" &&
          ModelConfig::is_python_model_impl(model_config.model_impl())))
-      << "Weight VMM requires the LLM backend or Python VLM models.";
+      << "Weight VMM requires a text decoder or a Python multimodal model.";
   CHECK(!load_config.enable_vmm_weights() ||
         kv_cache_config.enable_vmm_kvcache() || kv_cache_config.vmm_elastic())
       << "Weight-only VMM requires --vmm_elastic=true so ordinary KV cache "

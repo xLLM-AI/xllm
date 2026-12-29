@@ -157,13 +157,15 @@ bool MasterManager::fork_master(const Options& options,
 
   std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
   const MasterHandle primary_master = default_master();
-  const bool is_python_vlm =
-      dynamic_cast<VLMMaster*>(primary_master.get()) != nullptr &&
-      primary_master->options().uses_python_model();
+  const auto* vlm = dynamic_cast<const VLMMaster*>(primary_master.get());
+  const bool can_fork_vlm =
+      vlm != nullptr && (vlm->options().uses_python_model() ||
+                         !vlm->model_args()->supports_multimodal());
   if (dynamic_cast<LLMMaster*>(primary_master.get()) == nullptr &&
-      !is_python_vlm) {
+      !can_fork_vlm) {
     if (error_message != nullptr) {
-      *error_message = "fork master requires an LLM or Python VLM master";
+      *error_message =
+          "fork master requires a text decoder or a Python multimodal model";
     }
     return false;
   }
