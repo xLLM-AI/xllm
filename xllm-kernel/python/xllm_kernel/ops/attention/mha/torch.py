@@ -10,6 +10,11 @@ from xllm_kernel.registry import register_kernel
 if current_platform.is_npu():
     import torch
 
+    def _is_head_first(tensor: torch.Tensor) -> bool:
+        # BSND views of head-first storage have a smaller token stride than head stride.
+        strides = tensor.stride()
+        return strides[1] < strides[2]
+
     @register_kernel(
         name=FUSION_ATTENTION.implementations[0],
         contract=FUSION_ATTENTION.contract,
@@ -27,8 +32,7 @@ if current_platform.is_npu():
         scale: float | None = None,
     ) -> torch.Tensor:
         heads = query.size(2)
-        # BSND views of head-first storage have a smaller token stride than head stride.
-        head_first = all(tensor.stride(1) < tensor.stride(2) for tensor in (query, key, value))
+        head_first = _is_head_first(query) and _is_head_first(key) and _is_head_first(value)
         if head_first:
             query, key, value = (tensor.transpose(1, 2) for tensor in (query, key, value))
         output = torch.ops.npu.npu_fusion_attention(
