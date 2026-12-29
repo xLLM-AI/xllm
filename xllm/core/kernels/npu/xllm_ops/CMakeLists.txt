@@ -10,7 +10,7 @@ cc_library(
     "${npu_src}/utils.h"
     "${npu_src}/sampling.h"
     "${npu_src}/sparse_flash_mla_swa.h"
-    "${npu_src}/aclnn/model_ops.h"
+    "${npu_src}/aclnn/aclnn_ops.h"
   SRCS
     "${npu_src}/utils.cpp"
     "${npu_src}/replace_token.cpp"

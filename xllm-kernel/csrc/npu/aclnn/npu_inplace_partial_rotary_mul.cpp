@@ -17,7 +17,7 @@ limitations under the License.
 
 #include <unordered_map>
 
-#include "csrc/npu/aclnn/model_ops.h"
+#include "csrc/npu/aclnn/aclnn_ops.h"
 #include "csrc/npu/aclnn/pytorch_npu_helper.hpp"
 
 namespace xllm::kernel::npu {

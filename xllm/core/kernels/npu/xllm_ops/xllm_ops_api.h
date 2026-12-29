@@ -32,7 +32,7 @@ limitations under the License.
 #include <tuple>
 #include <vector>
 
-#include "csrc/npu/aclnn/model_ops.h"
+#include "csrc/npu/aclnn/aclnn_ops.h"
 #include "csrc/npu/sampling.h"
 #include "csrc/npu/sparse_flash_mla_swa.h"
 
