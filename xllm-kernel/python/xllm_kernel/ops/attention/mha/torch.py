@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from xllm_kernel.ops.attention.mha import FUSION_ATTENTION, PACKED_ATTENTION, AttentionLayout
+from xllm_kernel.ops.attention.mha import FUSION_ATTENTION, PACKED_ATTENTION, AttentionType
 from xllm_kernel.platform import PlatformEnum, current_platform
 from xllm_kernel.registry import register_kernel
 
@@ -15,7 +15,7 @@ if current_platform.is_npu():
         contract=FUSION_ATTENTION.contract,
         platform=PlatformEnum.NPU,
         execution_modes=("eager", "aclgraph"),
-        input_domain="Unmasked BSND or BNSD tensors with an optional attention scale.",
+        input_domain="Unmasked joint, self- or cross-attention on [batch, tokens, heads, head_dim] tensors.",
         solution="torch",
         binding="torch_npu",
     )
@@ -25,20 +25,26 @@ if current_platform.is_npu():
         value: torch.Tensor,
         *,
         scale: float | None = None,
-        layout: AttentionLayout = "BSND",
+        attention_type: AttentionType = "joint",
     ) -> torch.Tensor:
-        return torch.ops.npu.npu_fusion_attention(
+        heads = query.size(2)
+        # Q and KV can have equal lengths in cross-attention, so lengths cannot determine the layout.
+        head_first = attention_type == "self"
+        if head_first:
+            query, key, value = (tensor.transpose(1, 2) for tensor in (query, key, value))
+        output = torch.ops.npu.npu_fusion_attention(
             query,
             key,
             value,
-            head_num=query.size(2 if layout == "BSND" else 1),
-            input_layout=layout,
+            head_num=heads,
+            input_layout="BNSD" if head_first else "BSND",
             scale=query.size(-1) ** -0.5 if scale is None else scale,
             pre_tockens=65535,
             next_tockens=65535,
             # ACL Graph requires the auxiliary mask stream to rejoin the capture stream.
             sync=torch.npu.is_current_stream_capturing(),
         )[0]
+        return output.transpose(1, 2) if head_first else output
 
     @register_kernel(
         name=PACKED_ATTENTION.implementations[0],

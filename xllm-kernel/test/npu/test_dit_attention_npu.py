@@ -4,28 +4,27 @@
 import pytest
 import torch
 from torch.nn.functional import scaled_dot_product_attention
-from xllm_kernel.ops.attention.mha import fusion_attention, packed_attention
+from xllm_kernel.ops.attention.mha import AttentionType, fusion_attention, packed_attention
 from xllm_kernel.ops.positional_encoding.npu import interleaved_rotary_mul
 
 
-@pytest.mark.parametrize("layout", ["BSND", "BNSD"])
+@pytest.mark.parametrize(("attention_type", "kv_tokens"), [("joint", 77), ("self", 77), ("cross", 77), ("cross", 129)])
 @pytest.mark.parametrize("scale", [None, 0.19], ids=["default", "custom"])
 @torch.inference_mode()
-def test_cross_attention_preserves_layout_and_scale(layout: str, scale: float | None) -> None:
+def test_dense_attention_preserves_layout_and_scale(
+    attention_type: AttentionType, kv_tokens: int, scale: float | None
+) -> None:
     generator = torch.Generator().manual_seed(265)
-    heads = [torch.randn(2, 3, tokens, 64, generator=generator).bfloat16() for tokens in (77, 129, 129)]
+    heads = [torch.randn(2, 3, tokens, 64, generator=generator).bfloat16() for tokens in (77, kv_tokens, kv_tokens)]
     options = {} if scale is None else {"scale": scale}
-    expected = scaled_dot_product_attention(*(x.float() for x in heads), scale=scale)
-    if layout == "BSND":
-        heads = [x.transpose(1, 2).contiguous() for x in heads]
-        expected = expected.transpose(1, 2)
-    query, key, value = (x.npu() for x in heads)
-    actual = fusion_attention(query, key, value, layout=layout, **options)
+    expected = scaled_dot_product_attention(*(x.float() for x in heads), scale=scale).transpose(1, 2)
+    query, key, value = (x.transpose(1, 2).contiguous().npu() for x in heads)
+    actual = fusion_attention(query, key, value, attention_type=attention_type, **options)
     torch.testing.assert_close(actual.cpu(), expected.bfloat16(), atol=0.01, rtol=0.01)
 
     graph = torch.npu.NPUGraph()
     with torch.npu.graph(graph):
-        captured = fusion_attention(query, key, value, layout=layout, **options)
+        captured = fusion_attention(query, key, value, attention_type=attention_type, **options)
     # Negating V changes the output sign without changing the attention weights.
     value.neg_()
     graph.replay()

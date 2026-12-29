@@ -12,7 +12,7 @@ from xllm_kernel.registry import OpContract
 if TYPE_CHECKING:
     import torch
 
-AttentionLayout = Literal["BSND", "BNSD"]
+AttentionType = Literal["joint", "self", "cross"]
 
 
 def _operation(name: str, numerical_mode: str) -> Operation:
@@ -41,10 +41,10 @@ def fusion_attention(
     value: torch.Tensor,
     *,
     scale: float | None = None,
-    layout: AttentionLayout = "BSND",
+    attention_type: AttentionType = "joint",
 ) -> torch.Tensor:
-    """Preserve the input layout and default to 1/sqrt(head_dim) for self- or cross-attention."""
-    return FUSION_ATTENTION.get_prepared().function(query, key, value, scale=scale, layout=layout)
+    """Attend over [batch, tokens, heads, head_dim] tensors with a default scale of 1/sqrt(head_dim)."""
+    return FUSION_ATTENTION.get_prepared().function(query, key, value, scale=scale, attention_type=attention_type)
 
 
 def packed_attention(
