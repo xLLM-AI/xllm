@@ -77,3 +77,25 @@ class XLLMServer:
         metadata = {key: value for key, value in output.items() if key != "video"}
         metadata.update(request_id=result.get("id", ""), model=result.get("model", self.model))
         return output["video"]["base64"], metadata
+
+    async def generate_image(
+        self,
+        *,
+        inputs: dict[str, Any],
+        parameters: dict[str, Any],
+    ) -> tuple[str, dict[str, Any]]:
+        result = await self._post(
+            "/v1/image/generation",
+            {
+                "model": self.model,
+                "input": inputs,
+                "parameters": {**parameters, "num_images_per_prompt": 1, "output_type": "base64"},
+            },
+        )
+        outputs = result["output"]["results"]
+        if len(outputs) != 1:
+            raise ValueError("Expected exactly one image from xLLM")
+        output = outputs[0]
+        metadata = {key: value for key, value in output.items() if key != "image"}
+        metadata.update(request_id=result.get("id", ""), model=result.get("model", self.model))
+        return output["image"], metadata

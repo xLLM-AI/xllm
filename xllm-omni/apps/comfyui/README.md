@@ -17,7 +17,7 @@ limitations under the License.
 
 ## Server Mode
 
-Generate video on an xLLM Ascend server and return a native ComfyUI `VIDEO`
+Generate images with [FLUX.1-dev](#flux1-dev), or generate video on an xLLM Ascend server and return a native ComfyUI `VIDEO`
 and JSON metadata. [Wan2.1](../../../docs/src/content/docs/en/cookbook/diffusion_models/wan/wan2_1.md#comfyui-server-mode)
 and [Wan2.2](../../../docs/src/content/docs/en/cookbook/diffusion_models/wan/wan2_2.md#comfyui-server-mode)
 animate an input image. MiniMax-H3 generates video with audio from text
@@ -40,6 +40,52 @@ Use a ComfyUI version with the V3 API (`comfy_api.latest`) and native `VIDEO`.
 ComfyUI already includes `torch` and `aiohttp`.
 Set **xLLM Server** to the server's `--model_id` and base URL, for example
 `http://127.0.0.1:8000` without `/v1`.
+
+## FLUX.1-dev
+
+Both examples return a native `IMAGE` to Save Image. Submit the API prompt
+dictionaries below to ComfyUI or connect the nodes in the UI.
+
+### Server mode
+
+Start the [FLUX.1-dev service](../../../docs/src/content/docs/en/cookbook/diffusion_models/flux/flux.md#start-the-service).
+Connect **xLLM Server** to **xLLM FLUX.1-dev Generate**. Set the server URL
+without `/v1` and match the model ID to `--model_id`. ComfyUI needs no local
+weights or xLLM installation. Use multiples of 16 for width and height.
+The node returns one RGB image and JSON metadata.
+
+[Server workflow](workflows/flux_server_api.json)
+
+### Integrated mode
+
+Install xLLM in ComfyUI's Python environment on a single Ascend NPU.
+Use the BF16 Diffusers transformer directory, including `config.json`,
+the safetensors files and their index if sharded. The example expects
+these paths relative to `ComfyUI/models/`.
+
+| Path | Component |
+| --- | --- |
+| `diffusion_models/flux1-dev/` | Contents of `FLUX.1-dev/transformer/` |
+| `text_encoders/clip_l.safetensors` | CLIP-L |
+| `text_encoders/t5xxl.safetensors` | T5-XXL in one file |
+| `vae/ae.safetensors` | FLUX.1 autoencoder |
+
+Select `flux1-dev` in **xLLM FLUX.1-dev DiT Loader** and connect its
+`MODEL` output to KSampler. Use batch size 1, CFG 1 and FluxGuidance.
+ComfyUI runs both text encoders, scheduling and VAE decoding. The xLLM
+transformer stays resident until ComfyUI evicts the model. LoRA, ControlNet,
+reference images and custom RoPE settings are unsupported.
+
+[Integrated workflow](workflows/flux_integrated_api.json)
+
+To run either example from this directory, adjust the filenames or server
+address in the JSON and set `workflow` to the desired file.
+
+```bash
+workflow=workflows/flux_integrated_api.json
+jq '{prompt: .}' "$workflow" | curl -fsS http://127.0.0.1:8188/api/prompt \
+  -H 'Content-Type: application/json' --data-binary @-
+```
 
 ## MiniMax-H3
 

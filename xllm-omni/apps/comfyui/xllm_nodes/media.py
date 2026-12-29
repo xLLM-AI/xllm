@@ -12,12 +12,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Materialize video results for ComfyUI's file-backed VIDEO objects."""
+"""Convert xLLM media results to ComfyUI objects."""
 
 import base64
+import io
 import os
 import tempfile
 from pathlib import Path
+
+import numpy as np
+import torch
+from PIL import Image
 
 
 def save_video(encoded: str, output_directory: Path) -> Path:
@@ -37,3 +42,9 @@ def save_video(encoded: str, output_directory: Path) -> Path:
         path.unlink(missing_ok=True)
         raise
     return path
+
+
+def decode_image(encoded: str) -> torch.Tensor:
+    with Image.open(io.BytesIO(base64.b64decode(encoded, validate=True))) as image:
+        pixels = np.array(image.convert("RGB"), dtype=np.float32)
+    return torch.from_numpy(pixels).div_(255).unsqueeze(0)

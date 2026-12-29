@@ -70,6 +70,34 @@ curl http://127.0.0.1:8000/v1/image/generation \
   }'
 ```
 
+## Generate with ComfyUI
+
+Copy [xllm_nodes](https://github.com/xLLM-AI/xllm/tree/main/xllm-omni/apps/comfyui/xllm_nodes)
+to `ComfyUI/custom_nodes/` and restart ComfyUI. Both workflows send an
+`IMAGE` to Save Image.
+
+- **Server mode** uses the service above. Set **xLLM Server** to
+  `http://127.0.0.1:8000` and model ID `flux-dev`. Connect it to
+  **xLLM FLUX.1-dev Generate**. Only the server needs xLLM and weights.
+- **Integrated mode** uses a local Ascend NPU. Install xLLM in ComfyUI's
+  Python environment and link `$MODEL_PATH/transformer` as
+  `ComfyUI/models/diffusion_models/flux1-dev`. Put CLIP-L and T5-XXL
+  in `models/text_encoders` and `ae.safetensors` in `models/vae`.
+  Connect **xLLM FLUX.1-dev DiT Loader** to KSampler with batch size 1,
+  CFG 1 and FluxGuidance. ComfyUI handles text encoding, sampling and
+  decoding. No HTTP service is needed.
+
+Update the filenames or server address in the
+[example workflows](https://github.com/xLLM-AI/xllm/tree/main/xllm-omni/apps/comfyui/workflows).
+From the repository root, submit one workflow to ComfyUI. For server mode,
+replace `flux_integrated_api.json` with `flux_server_api.json`.
+
+```bash
+workflow=xllm-omni/apps/comfyui/workflows/flux_integrated_api.json
+jq '{prompt: .}' "$workflow" | curl -fsS http://127.0.0.1:8188/api/prompt \
+  -H 'Content-Type: application/json' --data-binary @-
+```
+
 ## Inpaint with FLUX.1 Fill
 
 Point `MODEL_PATH` at a complete `FLUX.1-Fill-dev` checkpoint with
