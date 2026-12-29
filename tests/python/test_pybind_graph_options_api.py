@@ -22,7 +22,7 @@ from unittest.mock import MagicMock
 import pytest
 from xllm_export import Options
 
-from xllm.pybind import embedding, llm, utils, vlm
+from xllm.pybind import embedding, llm, utils
 from xllm.pybind.args import ArgumentParser
 
 
@@ -53,21 +53,19 @@ def test_graph_decode_limit_cli(arguments: list[str], expected: int) -> None:
 
 
 @pytest.mark.parametrize(
-    "api_module,api_name,backend",
-    [(llm, "LLM", "llm"), (llm, "LLM", "vlm"), (vlm, "VLM", "vlm"), (embedding, "Embedding", "llm")],
+    "api_module,api_name,model_type",
+    [(llm, "LLM", "qwen3"), (llm, "LLM", "qwen2_vl"), (embedding, "Embedding", "qwen3")],
 )
 def test_constructor_keeps_graph_options_per_instance(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     api_module: ModuleType,
     api_name: str,
-    backend: str,
+    model_type: str,
 ) -> None:
-    (tmp_path / "config.json").write_text(
-        json.dumps({"model_type": "qwen2_vl" if backend == "vlm" else "qwen3"}), encoding="utf-8"
-    )
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": model_type}), encoding="utf-8")
     master = MagicMock()
-    monkeypatch.setattr(embedding if api_module is embedding else llm, "LLMMaster", master)
+    monkeypatch.setattr(api_module, "LLMMaster", master)
     monkeypatch.setattr(signal, "signal", MagicMock())
     monkeypatch.setattr(utils, "get_free_port", lambda: 26001)
     constructor = getattr(api_module, api_name)

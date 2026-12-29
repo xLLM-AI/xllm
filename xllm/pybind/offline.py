@@ -97,7 +97,7 @@ class GenerationModel(OfflineModel):
             if not any(image_urls or []):
                 image_urls = None
             if self._backend != "vlm" and (mm_datas is not None or image_urls is not None):
-                raise ValueError("multi_modal_data is only supported for VLM models")
+                raise ValueError("multi_modal_data requires a multimodal model")
         else:
             if isinstance(prompts, str):
                 prompts = [prompts]

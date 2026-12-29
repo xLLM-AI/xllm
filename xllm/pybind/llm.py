@@ -106,7 +106,6 @@ class LLM(GenerationModel):
         disable_graph_warmup: bool = False,
         *,
         language_model_only: bool = False,
-        backend: str | None = None,
         model_impl: str = "",
         max_encoder_cache_size: int = 0,
         max_processor_cache_items: int = 256,
@@ -125,20 +124,13 @@ class LLM(GenerationModel):
             raise ValueError(f"model {model} not exists")
 
         self.model = model
-        if backend is None:
-            backend = infer_model_backend(os.fspath(model), language_model_only)
-        elif backend not in ("llm", "vlm"):
-            raise ValueError(f"unsupported backend: {backend}")
-        elif language_model_only and backend == "vlm":
-            raise ValueError("language_model_only cannot be combined with backend='vlm'")
-
         options = Options()
         options.model_path = model
         options.model_impl = model_impl
         options.extension_impl = extension_impl
         options.task_type = task
         options.draft_model_path = draft_model
-        options.backend = backend
+        options.backend = infer_model_backend(os.fspath(model), language_model_only)
         options.limit_image_per_prompt = limit_image_per_prompt
         options.block_size = block_size
         options.max_cache_size = max_cache_size
@@ -188,7 +180,7 @@ class LLM(GenerationModel):
         options.output_shm_size = output_shm_size
         options.kv_cache_dtype = kv_cache_dtype
         options.disable_log_stats = disable_log_stats
-        super().__init__(LLMMaster(options), backend)
+        super().__init__(LLMMaster(options), options.backend)
 
     def embed(
         self,

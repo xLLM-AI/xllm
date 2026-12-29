@@ -523,9 +523,6 @@ PYBIND11_MODULE(xllm_export, m) {
         return "LLMMaster({})"_s.format(self.options());
       });
 
-  // Preserve existing imports while both loading modes use LLMMaster.
-  m.attr("VLMMaster") = m.attr("LLMMaster");
-
   // Export helpers
   m.def(
       "infer_model_backend",

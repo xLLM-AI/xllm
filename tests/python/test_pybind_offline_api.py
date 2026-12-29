@@ -21,9 +21,9 @@ from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
-from xllm_export import LLMMaster, RequestOutput, Status, StatusCode, VLMMaster
+from xllm_export import LLMMaster, RequestOutput, Status, StatusCode
 
-from xllm.pybind import llm, vlm
+from xllm.pybind import llm
 from xllm.pybind.errors import ValidationError
 from xllm.pybind.offline import GenerationModel
 from xllm.pybind.params import SamplingParams
@@ -43,21 +43,9 @@ def test_unified_offline_model_loading(monkeypatch: pytest.MonkeyPatch, tmp_path
     llm.LLM(model_path, language_model_only=True)
     assert master.call_args.args[0].backend == "llm"
 
-    llm.LLM(model_path, backend="llm")
-    assert master.call_args.args[0].backend == "llm"
-
-    # VLM historically accepts the draft path as its third positional argument.
-    vlm.VLM(model_path, "generate", "draft", max_encoder_cache_size=8192)
-    legacy = master.call_args.args[0]
-    assert VLMMaster is LLMMaster
-    assert legacy.backend == "vlm"
-    assert legacy.draft_model_path == "draft"
-    assert legacy.max_encoder_cache_size == 8192
-
-    with pytest.raises(ValueError, match="unsupported backend"):
-        llm.LLM(model_path, backend="unknown")
-    with pytest.raises(ValueError, match="language_model_only"):
-        llm.LLM(model_path, backend="vlm", language_model_only=True)
+    (tmp_path / "config.json").write_text('{"model_type":"unknown_model"}', encoding="utf-8")
+    with pytest.raises(ValueError, match="unknown_model"):
+        llm.LLM(model_path)
 
 
 @pytest.mark.parametrize("backend", ["llm", "vlm"])
@@ -122,20 +110,20 @@ def test_offline_validation_error_does_not_terminate_the_process() -> None:
 
 
 @pytest.mark.skipif(not os.getenv("XLLM_OFFLINE_MODEL_PATH"), reason="offline checkpoint not configured")
-@pytest.mark.parametrize("model_class", ["LLM", "VLM"])
-def test_finish_drains_in_flight_python_callbacks(model_class: str) -> None:
+@pytest.mark.parametrize("enable_shm", [False, True])
+def test_finish_drains_in_flight_python_callbacks(enable_shm: bool) -> None:
     # Isolate the device runtime and bound a possible GIL deadlock in teardown.
     script = """
 import os
 import signal
 import sys
 
-from xllm import LLM, VLM, RequestParams
+from xllm import LLM, RequestParams
 
 received = []
 signal.signal(signal.SIGTERM, lambda signum, frame: received.append(signum))
 
-model = {"LLM": LLM, "VLM": VLM}[sys.argv[1]](
+model = LLM(
     model=os.environ["XLLM_OFFLINE_MODEL_PATH"],
     max_cache_size=1 << 30,
     block_size=128,
@@ -143,7 +131,7 @@ model = {"LLM": LLM, "VLM": VLM}[sys.argv[1]](
     max_seqs_per_batch=8,
     enable_graph=False,
     enable_prefix_cache=False,
-    enable_shm=sys.argv[1] == "VLM",
+    enable_shm=bool(int(sys.argv[1])),
 )
 signal.raise_signal(signal.SIGTERM)
 assert received == [signal.SIGTERM], received
@@ -165,6 +153,6 @@ print("callbacks drained")
 """
     # A worker-installed signal handler could terminate the child with status 0.
     result = subprocess.run(
-        [sys.executable, "-c", script, model_class], check=True, timeout=300, stdout=subprocess.PIPE, text=True
+        [sys.executable, "-c", script, str(int(enable_shm))], check=True, timeout=300, stdout=subprocess.PIPE, text=True
     )
     assert "callbacks drained" in result.stdout
