@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "xllm-omni/core/framework/model/dit_model_policy.h"
 
+#include <absl/strings/str_join.h>
 #include <glog/logging.h>
 
 #include <algorithm>
@@ -712,11 +713,7 @@ std::string supported_pipelines(bool DiTModelPolicy::* feature = nullptr) {
     }
   }
   std::sort(names.begin(), names.end());
-  std::string result;
-  for (const auto& name : names) {
-    result.append(result.empty() ? "" : ", ").append(name);
-  }
-  return result;
+  return absl::StrJoin(names, ", ");
 }
 
 }  // namespace
