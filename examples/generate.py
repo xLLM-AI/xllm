@@ -15,7 +15,11 @@ if images:
         parser.parser.error("--image cannot be used with --language_model_only")
     # Qwen requires one image placeholder for each image, in input order.
     placeholders = "<|vision_start|><|image_pad|><|vision_end|>" * len(images)
-    question = "Describe this image." if len(images) == 1 else "Compare these images."
+    question = (
+        "Describe this image in one short sentence."
+        if len(images) == 1
+        else "Compare these images in one short sentence, referring to them in order."
+    )
     prompts = [
         {
             "prompt": (
@@ -26,6 +30,7 @@ if images:
             "multi_modal_data": {"image": [image.read_bytes() for image in images]},
         }
     ]
+    sampling_params = SamplingParams(temperature=0.0, max_tokens=128)
 else:
     prompts = [
         "Hello, my name is",
@@ -33,9 +38,9 @@ else:
         "The capital of France is",
         "The future of AI is",
     ]
+    sampling_params = SamplingParams(temperature=0.8, top_p=0.95, max_tokens=10)
 
 llm = LLM(**args)
-sampling_params = SamplingParams(temperature=0.8, top_p=0.95, max_tokens=50 if images else 10)
 for output in llm.generate(prompts, sampling_params=sampling_params):
     print(f"Prompt: {output.prompt!r}, Generated text: {output.outputs[0].text!r}")
 
