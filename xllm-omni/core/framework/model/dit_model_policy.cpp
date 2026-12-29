@@ -701,6 +701,24 @@ const std::unordered_map<std::string, DiTModelPolicy>& policy_table() {
   return table;
 }
 
+// Only build the diagnostic on rejection. Feature support may still depend
+// on the checkpoint components and worker topology.
+std::string supported_pipelines(bool DiTModelPolicy::* feature = nullptr) {
+  std::vector<std::string> names;
+  names.reserve(policy_table().size());
+  for (const auto& [name, policy] : policy_table()) {
+    if (feature == nullptr || policy.*feature) {
+      names.emplace_back(name);
+    }
+  }
+  std::sort(names.begin(), names.end());
+  std::string result;
+  for (const auto& name : names) {
+    result.append(result.empty() ? "" : ", ").append(name);
+  }
+  return result;
+}
+
 }  // namespace
 
 DiTTensorSources prepare_encoder_input(DiTInputParams& inputs,
@@ -742,21 +760,18 @@ void validate_dit_vae_decode_dtype(const DiTModelPolicy* policy,
   }
 }
 
-const DiTModelPolicy& resolve_dit_model_policy(const DiTModelContext& context) {
-  const auto& config = DiTConfig::get_instance();
-  const bool python_impl =
-      xllm::ModelConfig::is_python_model_impl(context.model_impl);
-  const DiTModelPolicy* policy =
-      python_impl ? find_dit_model_policy(context.model_type) : nullptr;
-  const bool python_npu =
-      python_impl && xllm::Platform::is_npu() &&
-      context.tensor_options.device().type() == xllm::Platform::type_torch();
+namespace {
+
+void validate_pipeline_options(const DiTModelPolicy* policy,
+                               const DiTConfig& config,
+                               bool python_npu) {
   validate_dit_vae_decode_dtype(
       policy, config.dit_vae_decode_dtype(), python_npu);
   if (config.w8a8_dynamic_enabled()) {
     CHECK(python_npu && policy != nullptr && policy->online_quantization)
         << "dit_online_quantization=w8a8_dynamic requires a Python pipeline "
-           "that implements it on Ascend NPU";
+           "that implements it on Ascend NPU: "
+        << supported_pipelines(&DiTModelPolicy::online_quantization);
   }
   if (config.dit_minimax_h3_rainfusion_enabled()) {
     CHECK(python_npu && policy != nullptr && policy->minimax_h3)
@@ -764,12 +779,26 @@ const DiTModelPolicy& resolve_dit_model_policy(const DiTModelContext& context) {
   }
   if (config.enable_cache_dit()) {
     CHECK(policy != nullptr && policy->cache_dit)
-        << "Cache-DiT requires a Python pipeline that implements it";
+        << "Cache-DiT requires a Python pipeline that implements it: "
+        << supported_pipelines(&DiTModelPolicy::cache_dit);
   }
   if (config.dit_minimax_h3_vae_decoder_partition()) {
     CHECK(policy != nullptr && policy->minimax_h3)
         << "dit_minimax_h3_vae_decoder_partition requires Python MiniMax-H3";
   }
+}
+
+}  // namespace
+
+const DiTModelPolicy& resolve_dit_model_policy(const DiTModelContext& context) {
+  const bool python_impl =
+      xllm::ModelConfig::is_python_model_impl(context.model_impl);
+  const DiTModelPolicy* policy =
+      python_impl ? find_dit_model_policy(context.model_type) : nullptr;
+  const bool python_npu =
+      python_impl && xllm::Platform::is_npu() &&
+      context.tensor_options.device().type() == xllm::Platform::type_torch();
+  validate_pipeline_options(policy, DiTConfig::get_instance(), python_npu);
   CHECK(policy != nullptr && python_npu)
       << "Unsupported DiT pipeline " << context.model_type
       << " for model_impl=" << context.model_impl << " on "
@@ -797,7 +826,8 @@ xllm::Status validate_dit_checkpoint(const std::filesystem::path& root,
   }
   return {xllm::StatusCode::INVALID_ARGUMENT,
           "Unsupported diffusion pipeline '" + index->model_type + "' in " +
-              root.string()};
+              root.string() +
+              ". Registered pipelines: " + supported_pipelines()};
 }
 
 const char* DiTRequestPolicy::validate(const DiTRequestParams& params) const {
@@ -827,8 +857,7 @@ DiTRequestPolicy resolve_dit_request_policy(const xllm::Options& options) {
         resolve_dit_model_type(index->model_type, options.model_id()));
   }
   const auto& config = DiTConfig::get_instance();
-  validate_dit_vae_decode_dtype(
-      policy, config.dit_vae_decode_dtype(), xllm::Platform::is_npu());
+  validate_pipeline_options(policy, config, xllm::Platform::is_npu());
   if (policy == nullptr) {
     return {};
   }
