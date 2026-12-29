@@ -297,6 +297,8 @@ std::shared_ptr<Request> XllmHttpServiceImpl::generate_request(
     const std::string& method) {
   auto request = std::make_shared<Request>();
   request->model = req_pb->model();
+  request->token_ids.assign(req_pb->token_ids().begin(),
+                            req_pb->token_ids().end());
 
   // TODO: add `created_time` fields etc.
   // create xllm_service request_id: service_request_id
@@ -422,7 +424,7 @@ void XllmHttpServiceImpl::Completions(
 
   auto service_request = generate_request(req_pb, "/v1/completions");
 
-  if (!req_pb->prompt().empty()) {
+  if (!req_pb->prompt().empty() || !service_request->token_ids.empty()) {
     service_request->prompt = req_pb->prompt();
     // select instance for request
     if (!scheduler_->schedule(service_request)) {
@@ -439,8 +441,8 @@ void XllmHttpServiceImpl::Completions(
   // update request protobuf
   req_pb->set_service_request_id(service_request->service_request_id);
   req_pb->set_source_xservice_addr(options_.service_name());
-  req_pb->mutable_token_ids()->Add(service_request->token_ids.begin(),
-                                   service_request->token_ids.end());
+  req_pb->mutable_token_ids()->Assign(service_request->token_ids.begin(),
+                                      service_request->token_ids.end());
   req_pb->clear_routing();
   if (!service_request->routing.decode_name.empty()) {
     req_pb->mutable_routing()->set_prefill_name(
@@ -535,7 +537,7 @@ void XllmHttpServiceImpl::ChatCompletions(
       service_request->tool_choice = req_pb->tool_choice();
     }
 
-  } else if (!image_chat) {
+  } else if (!image_chat && service_request->token_ids.empty()) {
     cntl->SetFailed("Messages is empty!");
     LOG(ERROR) << "Messages is empty!";
     return;
@@ -577,8 +579,8 @@ void XllmHttpServiceImpl::ChatCompletions(
   // update request protobuf
   req_pb->set_service_request_id(service_request->service_request_id);
   req_pb->set_source_xservice_addr(options_.service_name());
-  req_pb->mutable_token_ids()->Add(service_request->token_ids.begin(),
-                                   service_request->token_ids.end());
+  req_pb->mutable_token_ids()->Assign(service_request->token_ids.begin(),
+                                      service_request->token_ids.end());
   req_pb->clear_routing();
   if (disagg_pd) {
     req_pb->mutable_routing()->set_prefill_name(
@@ -665,8 +667,8 @@ void XllmHttpServiceImpl::AnthropicMessages(
 
   req_pb->set_service_request_id(service_request->service_request_id);
   req_pb->set_source_xservice_addr(options_.service_name());
-  req_pb->mutable_token_ids()->Add(service_request->token_ids.begin(),
-                                   service_request->token_ids.end());
+  req_pb->mutable_token_ids()->Assign(service_request->token_ids.begin(),
+                                      service_request->token_ids.end());
   req_pb->clear_routing();
   if (!service_request->routing.decode_name.empty()) {
     req_pb->mutable_routing()->set_prefill_name(
@@ -682,12 +684,6 @@ void XllmHttpServiceImpl::AnthropicMessages(
                                           req_pb,
                                           resp_pb,
                                           service_request->trace_callback);
-  if (!call_data->x_request_id.empty()) {
-    req_pb->set_x_request_id(call_data->x_request_id);
-  }
-  if (!call_data->x_request_time.empty()) {
-    req_pb->set_x_request_time(call_data->x_request_time);
-  }
   handle(call_data, service_request);
 }
 

@@ -176,7 +176,7 @@ void CompletionServiceImpl::process_request_from_service(
 
   // check if model is supported
   RequestParams request_params(rpc_request, x_request_id, x_request_time);
-  if (!rpc_request.has_routing() && master->options().uses_python_model()) {
+  if (!rpc_request.has_routing()) {
     request_params.response_formatter = make_service_output_formatter(
         request_params,
         /*tool_parser_format=*/"",

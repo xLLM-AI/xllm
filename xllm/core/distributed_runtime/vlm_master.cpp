@@ -359,22 +359,17 @@ VLMMaster::VLMMaster(const Options& options)
 }
 
 VLMMaster::~VLMMaster() {
-  stoped_.store(true, std::memory_order_release);
-
-  // Drain and join the request thread pool before any of the members its
-  // worker lambdas touch are destroyed. Those lambdas dereference
-  // request_factory_ (as well as scheduler_ and the rate limiter), but
-  // request_factory_ is declared after threadpool_ in the header, so member
-  // destruction would otherwise free the factory while pool workers are still
-  // in flight. ~ThreadPool only signals/joins its workers when the pool is
-  // destroyed, so reset it here explicitly while all dependencies are alive.
-  // Done before joining loop_thread_ so the scheduler keeps advancing while the
-  // pool drains.
+  // Keep the scheduler alive while the admission pool drains.
   threadpool_.reset();
-
-  // wait for the loop thread to finish
+  stoped_.store(true, std::memory_order_release);
   if (loop_thread_.joinable()) {
     loop_thread_.join();
+  }
+  // Offline run() can still have accepted requests when finish() releases
+  // the last Python reference. Drain them after the scheduling loop exits.
+  if (options_.enable_offline_inference() &&
+      get_rate_limiter()->get_num_concurrent_requests() > 0) {
+    generate();
   }
 }
 

@@ -1113,6 +1113,7 @@ if __name__ == "__main__":
             "xllm/_npu_runtime",
             "xllm/__init__",
             "xllm/pybind/llm",
+            "xllm/pybind/offline",
             "xllm/pybind/vlm",
             "xllm/pybind/embedding",
             "xllm/pybind/utils",
