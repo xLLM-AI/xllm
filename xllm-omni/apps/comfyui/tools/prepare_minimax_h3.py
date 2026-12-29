@@ -16,11 +16,17 @@
 
 import argparse
 import json
+import sys
 from pathlib import Path
 from typing import Any
 
 import torch
-from safetensors.torch import load_file, save_file
+from safetensors.torch import save_file
+
+if __name__ == "__main__" and not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from xllm_nodes.integrated.checkpoint import Checkpoint
 
 
 def _text_encoder(state: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
@@ -145,15 +151,9 @@ def main() -> None:
         target = args.output / filename
         config = json.loads((path / "config.json").read_text(encoding="utf-8"))
         index = next(path.glob("*.safetensors.index.json"), None)
-        if index is None:
-            state = load_file(path / "diffusion_pytorch_model.safetensors")
-        else:
-            mapping = json.loads(index.read_text(encoding="utf-8"))["weight_map"]
-            state = {}
-            for name in sorted(set(mapping.values())):
-                state.update(load_file(path / name))
-            if not mapping or state.keys() != mapping.keys():
-                raise ValueError(f"Incomplete checkpoint: {index}")
+        checkpoint = Checkpoint(path, index_name=index.name) if index else Checkpoint(path)
+        with checkpoint.open() as shards:
+            state = {key: shard.get_tensor(key) for shard in shards for key in shard.keys()}
         target.parent.mkdir(parents=True, exist_ok=True)
         save_file(convert_component(component, state, config), target)
         del state

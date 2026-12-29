@@ -15,7 +15,6 @@
 """MiniMax-H3 joint audio/video text-to-video adapter."""
 
 import json
-from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -25,13 +24,11 @@ from comfy import model_management, supported_models
 from comfy.ldm import common_dit
 from comfy.ldm.minimax import model as h3
 from comfy.model_patcher import ModelPatcher
-from comfy.patcher_extension import CallbacksMP
-from safetensors import safe_open
 
 from xllm_omni.python.dit.models.transformers.minimax_h3 import MiniMaxH3Denoiser, PackedConditioning, PackedLayout
-from xllm_omni.python.dit.parallel import SequenceParallel, TensorParallel
 
-from .integrated import IntegratedDiT, bind_model
+from ..integrated.base import IntegratedDiT, bind_model, single_device_parallel
+from ..integrated.checkpoint import Checkpoint
 
 
 @dataclass
@@ -69,40 +66,24 @@ class _Session:
         return self.packed
 
 
-def _identity(tensor: torch.Tensor, scatter_heads: bool = False) -> torch.Tensor:
-    return tensor
-
-
 class _H3DiT(IntegratedDiT):
     dtype = torch.float32
     patch_size = (1, 2, 2)
 
-    def __init__(self, path: Path, device: torch.device, cpu_offload_blocks: int) -> None:
+    def __init__(self, checkpoint: Checkpoint, device: torch.device, cpu_offload_blocks: int) -> None:
         super().__init__()
-        self._path = path
+        self._checkpoint = checkpoint
         self._device = device
         self._cpu_offload_blocks = cpu_offload_blocks
         self._session: _Session | None = None
 
     def load(self) -> None:
-        index = self._path / "diffusion_pytorch_model.safetensors.index.json"
-        files = ["diffusion_pytorch_model.safetensors"]
-        if index.is_file():
-            weight_map = json.loads(index.read_text(encoding="utf-8"))["weight_map"]
-            files = sorted(set(weight_map.values()))
-            if not files or any(Path(name).name != name or not name.endswith(".safetensors") for name in files):
-                raise ValueError(f"Invalid transformer shard index: {index}")
-        with ExitStack() as stack:
-            shards = []
-            for name in files:
-                self.check_interrupt()
-                shards.append(stack.enter_context(safe_open(self._path / name, framework="pt", device="cpu")))
+        with self._checkpoint.open(self.check_interrupt) as shards:
             denoiser = MiniMaxH3Denoiser(
-                str(self._path),
+                str(self._checkpoint.directory),
                 shards,
                 self._device,
-                TensorParallel(0, 1, _identity, _identity),
-                SequenceParallel(0, 1, _identity, _identity),
+                *single_device_parallel(),
                 cpu_offload_blocks=self._cpu_offload_blocks,
             )
         self._session = _Session(denoiser.eval())
@@ -172,9 +153,8 @@ def load_model(path: Path, cpu_offload_blocks: int) -> ModelPatcher:
     model = config.get_model({}, device=device)
     # The empty shell has no parameters. Report checkpoint bytes so ComfyUI
     # evicts the text encoder before the adapter starts its own transfers.
-    size = sum(file.stat().st_size for file in path.glob("*.safetensors"))
-    patcher = ModelPatcher(model, load_device=device, offload_device=model_management.unet_offload_device(), size=size)
-    adapter = _H3DiT(path, device, cpu_offload_blocks)
-    # External DiT weights are invisible to ComfyUI's VAE memory planner.
-    patcher.add_callback(CallbacksMP.ON_CLEANUP, lambda _: adapter.close())
-    return bind_model(patcher, adapter)
+    checkpoint = Checkpoint(path)
+    patcher = ModelPatcher(
+        model, load_device=device, offload_device=model_management.unet_offload_device(), size=checkpoint.size
+    )
+    return bind_model(patcher, _H3DiT(checkpoint, device, cpu_offload_blocks))

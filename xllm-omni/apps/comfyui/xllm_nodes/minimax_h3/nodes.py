@@ -18,19 +18,18 @@ from __future__ import annotations
 
 import hashlib
 from pathlib import Path
-from types import MethodType
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 import folder_paths
 from comfy_api.latest import io
 
-from .client import XLLMServer
-from .execution import generate_video
-from .minimax_h3 import H3Conditioning, build_parameters
-from .server import SERVER
+from ..client import XLLMServer
+from ..execution import generate_video
+from ..server import SERVER
+from .conditioning import H3Conditioning
+from .request import build_parameters
 
 if TYPE_CHECKING:
-    import torch
     from comfy.sd import CLIP
 
 _CONDITIONING = io.Custom("XLLM_H3_CONDITIONING")
@@ -134,7 +133,7 @@ class XLLMH3Loader(io.ComfyNode):
 
     @classmethod
     def execute(cls, transformer_dir: str, cpu_offload_blocks: int = 16) -> io.NodeOutput:
-        from .h3_dit import load_model
+        from .dit import load_model
 
         return io.NodeOutput(load_model(Path(transformer_dir), cpu_offload_blocks))
 
@@ -152,24 +151,9 @@ class XLLMH3VideoVAELoader(io.ComfyNode):
 
     @classmethod
     def execute(cls, vae_name: str) -> io.NodeOutput:
-        import torch
-        from comfy.ldm.minimax.vae import MiniMaxH3VideoVAE
-        from comfy.ops import disable_weight_init
-        from nodes import VAELoader
+        from .vae import load_video_vae
 
-        vae = VAELoader().load_vae(vae_name)[0]
-        if not isinstance(vae.first_stage_model, MiniMaxH3VideoVAE):
-            raise ValueError("Expected a MiniMax-H3 video VAE")
-        module_cast = getattr(torch.nn.Module, "cast_weight", None)
-        if getattr(module_cast, "__module__", None) == "torch_npu.utils._module":
-            # torch_npu's Module.to and Comfy's RMSNorm share a method name.
-            # Keep tensor casting intact and restrict dispatch to this VAE.
-            def cast_weight(self: torch.nn.Module, input: Any) -> Any:
-                if input is None or isinstance(input, torch.device):
-                    return module_cast(self, input)
-                return type(self).cast_weight(self, input)
+        return io.NodeOutput(load_video_vae(vae_name))
 
-            for layer in vae.first_stage_model.modules():
-                if isinstance(layer, disable_weight_init.RMSNorm):
-                    layer.cast_weight = MethodType(cast_weight, layer)
-        return io.NodeOutput(vae)
+
+NODES = [XLLMH3TextEncode, XLLMH3ConditioningLoader, XLLMH3Generate, XLLMH3Loader, XLLMH3VideoVAELoader]

@@ -104,14 +104,16 @@ interactive use.
 ## Adding a video model
 
 Keep model inputs and parameter validation together, as in
-[`minimax_h3/`](xllm_nodes/minimax_h3/). Define the ComfyUI nodes alongside
-[`minimax_h3_nodes.py`](xllm_nodes/minimax_h3_nodes.py). Register classes in
-[`XLLMExtension.get_node_list`](xllm_nodes/nodes.py) with model-prefixed node IDs.
+[`minimax_h3/`](xllm_nodes/minimax_h3/). Define nodes in the model's
+[`nodes.py`](xllm_nodes/minimax_h3/nodes.py). Export `NODES` with model-prefixed
+node IDs. [`XLLMExtension.get_node_list`](xllm_nodes/nodes.py) combines the lists.
 Keep local backend imports inside loader execution so Server Mode
 works without xLLM. For server nodes use the shared `SERVER`
 input and pass the model's `inputs` and `parameters` to
 [`execution.generate_video`](xllm_nodes/execution.py). It handles interruption
 and returns a native `VIDEO` and metadata for a single Base64 MP4 response.
+The `wan/` and `flux/` directories reserve the model layout only. Neither
+registers nodes or introduces a backend dependency.
 
 ## Integrated Mode: MiniMax-H3
 
@@ -124,7 +126,7 @@ For the original unquantized release, prepare the three native ComfyUI
 components offline from this directory (no model download):
 
 ```bash
-python prepare_h3.py /models/MiniMax-H3 /private/h3-models
+python tools/prepare_minimax_h3.py /models/MiniMax-H3 /private/h3-models
 ```
 
 Add the output `text_encoders` and `vae` directories to ComfyUI's extra model
@@ -153,8 +155,10 @@ This adapter targets one sample and one device (TP1/SP1). The workflow keeps
 16 of the 50 DiT blocks in CPU memory and transfers one at a time during each
 forward. Set `cpu_offload_blocks` to zero for full residency only when weights
 and activations fit. CPU execution is for small correctness tests.
-With the original 61.73 GiB DiT and 16 offloaded blocks, device weights alone
-peak near 43.69 GiB. This excludes workspace, activations and runtime overhead.
+`ModelPatcher` accounts for file bytes of the selected checkpoint shards, not
+actual device residency. For the original 61.73 GiB DiT with 16 blocks offloaded,
+resident weights plus one staged block are estimated at 43.69 GiB. This is not
+a measured memory peak and excludes workspace, activations and runtime overhead.
 For a smoke check use 64x64, five frames and two steps; these settings do not
 measure production quality. For a native comparison replace only node 1 with
 `UNETLoader` (`unet_name=minimax_h3.safetensors`, `weight_dtype=default`).
@@ -168,8 +172,8 @@ or HTTP generation endpoint participates in this workflow.
 Return a `MODEL` instead of a generated video. In the loader's `execute` method:
 
 ```python
-from .integrated import bind_model
-from .my_model import LocalDiT, make_empty_patcher
+from ..integrated.base import bind_model
+from .dit import LocalDiT, make_empty_patcher
 
 patcher = make_empty_patcher(path, dtype)  # model-specific ComfyUI shell
 return io.NodeOutput(bind_model(patcher, LocalDiT(path, dtype)))
@@ -179,11 +183,19 @@ Implement `LocalDiT` as an `IntegratedDiT` subclass. Call `super().__init__()`,
 set `dtype` and expose any metadata or preprocessing methods the model shell
 needs. Bind a fresh shell before cloning. Only the local backend loads DiT
 weights; keep its modules outside ComfyUI's parameter tree. The adapter owns
-checkpoint validation, format conversion, device placement and sharding.
+model-specific validation, format conversion and device placement. For a
+Diffusers transformer, construct one `Checkpoint` from `integrated.checkpoint`.
+Pass its `size` to `ModelPatcher` and use `with checkpoint.open(self.check_interrupt)`
+in `load()` so placement and loading use the same unique shards. Use
+`single_device_parallel()` from `integrated.base` for local TP1/SP1 operations.
+Clones share a backend. ComfyUI's `pre_run()` selects one active patcher at a
+time; detaching an idle clone does not interrupt the active sampling run.
 
 - `load()` opens the backend on first use. Wrap pre-sampling work that needs
-  weights in `with self.execution():` as in `h3_dit.py`. `unload()` must also release a
-  partial load. Detach, forward failure or interruption closes the backend;
+  weights in `with self.execution():` as in [`minimax_h3/dit.py`](xllm_nodes/minimax_h3/dit.py).
+  `unload()` must also release a partial load. `bind_model` closes the backend
+  on sampling cleanup even without a detach, so external weights are released
+  before VAE placement. Detach, forward failure or interruption also closes it;
   the next invocation loads it again. Explicit `close()` is idempotent.
 - `forward_step(x, timestep, **conditions)` runs one local DiT evaluation.
   Handle `context`, `control`, `transformer_options` and extra conditions in
@@ -192,3 +204,15 @@ checkpoint validation, format conversion, device placement and sharding.
 - Reject unsupported inputs explicitly. Interrupts are checked around local
   execution; call `self.check_interrupt()` during long operations. Let errors
   propagate without retries or HTTP fallback.
+
+### CPU regression checks
+
+From the repository root, use a CPU environment with ComfyUI (`cf82f2a`),
+its dependencies and pytest. Run the plugin independently of the native
+xLLM test runtime. No model downloads or server are needed. The H3 placement
+test also needs the Integrated Mode dependencies; it skips without `xllm_omni`.
+
+```bash
+PYTHONPATH="xllm-omni/apps/comfyui:$COMFYUI_DIR" python -m pytest --noconftest -q \
+  xllm-omni/tests/python/test_comfyui_integrated.py
+```

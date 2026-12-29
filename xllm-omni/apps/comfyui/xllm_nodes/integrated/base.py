@@ -20,6 +20,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
+from weakref import ref
 
 import torch
 from comfy.model_management import throw_exception_if_processing_interrupted
@@ -27,6 +28,19 @@ from comfy.patcher_extension import CallbacksMP
 
 if TYPE_CHECKING:
     from comfy.model_patcher import ModelPatcher
+
+    from xllm_omni.python.dit.parallel import SequenceParallel, TensorParallel
+
+
+def _identity(tensor: torch.Tensor, scatter_heads: bool = False) -> torch.Tensor:
+    return tensor
+
+
+def single_device_parallel() -> tuple[TensorParallel, SequenceParallel]:
+    """Use local tensors for TP1/SP1 without initializing distributed communication."""
+    from xllm_omni.python.dit.parallel import SequenceParallel, TensorParallel
+
+    return TensorParallel(0, 1, _identity, _identity), SequenceParallel(0, 1, _identity, _identity)
 
 
 class IntegratedDiT(torch.nn.Module, ABC):
@@ -85,9 +99,22 @@ class IntegratedDiT(torch.nn.Module, ABC):
 def bind_model(patcher: ModelPatcher, adapter: IntegratedDiT) -> ModelPatcher:
     """Bind once to a new weightless model shell, before any patcher clones."""
 
-    def _detach(model: ModelPatcher, unpatch_all: bool) -> None:
-        adapter.close()
+    # Clones share the model and callbacks. An idle clone detaches during destruction.
+    original = active = ref(patcher)
+
+    def _activate(model: ModelPatcher) -> None:
+        nonlocal active
+        active = ref(model)
+
+    def _close(model: ModelPatcher, unpatch_all: bool = False) -> None:
+        nonlocal active
+        if active() is model:
+            active = original
+            adapter.close()
 
     patcher.model.diffusion_model = adapter.eval()
-    patcher.add_callback(CallbacksMP.ON_DETACH, _detach)
+    patcher.add_callback(CallbacksMP.ON_PRE_RUN, _activate)
+    # Sampling may finish without detach. Release external weights before VAE placement.
+    patcher.add_callback(CallbacksMP.ON_CLEANUP, _close)
+    patcher.add_callback(CallbacksMP.ON_DETACH, _close)
     return patcher
