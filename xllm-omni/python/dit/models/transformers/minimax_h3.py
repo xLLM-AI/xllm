@@ -16,7 +16,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from functools import cache, partial
 from importlib.util import find_spec
-from math import lcm, sqrt
+from math import lcm, prod, sqrt
 from typing import TYPE_CHECKING
 
 import torch
@@ -28,8 +28,11 @@ from torch import nn
 from torch.nn import functional as F
 
 from xllm.python import _load_kernel_package
+from xllm_omni.python.dit.models.transformers.minimax_h3_vsa import FastH3VSA, VideoGrid
 from xllm_omni.python.dit.models.transformers.minimax_h3_weights import (
     MINIMAX_H3_BLOCK_PROJECTIONS,
+    MINIMAX_H3_VSA_PROJECTIONS,
+    PDDParallelLinear,
     minimax_h3_w8a8_weight_names,
 )
 from xllm_omni.python.dit.parallel import (
@@ -50,6 +53,7 @@ AUDIO_CHANNELS = 2
 ROPE_FRAME_SCALE = 5 / 3
 
 _LaserAttention = Callable[[torch.Tensor, torch.Tensor, torch.Tensor, float], torch.Tensor]
+_PDDBlock = tuple[int, torch.Tensor, torch.Tensor]
 
 # Rows per SP rank. Pure TP keeps the full 64-row aligned sequence.
 _TP_FFN_ROWS = range(37760, 131072 + 1, 64)
@@ -145,6 +149,7 @@ class PackedLayout:
     num_condition_video_rows: int = 0
     num_condition_audio_rows: int = 0
     text_audio_video_order: bool = False
+    reference_segments: tuple[int | VideoGrid, ...] = ()
 
     @property
     def video_start(self) -> int:
@@ -161,6 +166,7 @@ class PackedConditioning:
     local_start: int
     local_rows: int
     padded_rows: int
+    vsa: FastH3VSA | None = None
 
     def local_indices(self, indices: torch.Tensor) -> torch.Tensor:
         padding = self.padded_rows - self.layout.tags.numel()
@@ -209,21 +215,24 @@ def build_step_layouts(
     video_times: torch.Tensor,
     step_layouts: tuple[tuple[torch.Tensor, int], ...],
     min_video_timestep: float,
+    *,
+    target_audio_times: torch.Tensor | None = None,
 ) -> tuple[tuple[torch.Tensor, torch.Tensor], ...]:
     if layout.timestep_indices is not None:
         return tuple((times, layout.timestep_indices[mode]) for times, mode in step_layouts)
 
-    # With media conditions, generated rows share the video timestep.
+    # Native H3 shares the target clock; Omni retains separate audio times.
     video_times = video_times.to(device="cpu", dtype=torch.float32)
     condition_video = video_times.clamp_min(min_video_timestep) if layout.num_condition_video_rows else video_times
     condition_audio = torch.ones_like(video_times) if layout.num_condition_audio_rows else video_times
     row_kinds = torch.zeros_like(layout.tags)
     row_kinds[layout.video_indices[: layout.num_condition_video_rows]] = 1
     row_kinds[layout.audio_indices[: layout.num_condition_audio_rows]] = 2
-    step_timesteps = [
-        torch.unique(values, sorted=True, return_inverse=True)
-        for values in torch.stack((video_times, condition_video, condition_audio), dim=1)
-    ]
+    clocks = [video_times, condition_video, condition_audio]
+    if target_audio_times is not None:
+        row_kinds[layout.audio_indices[layout.num_condition_audio_rows :]] = 3
+        clocks.append(target_audio_times.cpu())
+    step_timesteps = [torch.unique(values, sorted=True, return_inverse=True) for values in torch.stack(clocks, dim=1)]
     packed_times = torch.cat([times for times, _ in step_timesteps]).to(layout.tags.device)
     times_on_device = packed_times.split([times.numel() for times, _ in step_timesteps])
     indices_by_mode: dict[tuple[int, ...], torch.Tensor] = {}
@@ -274,10 +283,12 @@ def build_reference_layout(
     audio_blocks = []
     cursor = text_rows
     rotary_time = float(text_rows)
+    segments: list[int | VideoGrid] = []
     for block in references:
         if block.kind == "image":
             frame_rows = (block.latent_height // geometry.patch_height) * (block.latent_width // geometry.patch_width)
             rows = block.latent_frames * frame_rows
+            segments.append(rows)
             video_blocks.append(torch.arange(cursor, cursor + rows, dtype=torch.long))
             block_grid, _ = frame_grid(block.latent_height, block.latent_width)
             time, _ = video_rope_time_positions(block.latent_frames, rotary_time, geometry)
@@ -287,6 +298,7 @@ def build_reference_layout(
             rotary_time += 1.0
         elif block.kind == "audio":
             rows = AUDIO_CHANNELS * block.audio_latents
+            segments.append(rows)
             audio_blocks.append(torch.arange(cursor, cursor + rows, dtype=torch.long))
             fill_audio_rope_positions(
                 positions[cursor : cursor + rows], block.audio_latents, rotary_time, target_width_grid
@@ -298,7 +310,15 @@ def build_reference_layout(
             block_audio_rows = AUDIO_CHANNELS * block.audio_latents
             video_rows = block.latent_frames * frame_rows
             if block_audio_rows:
+                segments.append(block_audio_rows)
                 audio_blocks.append(torch.arange(cursor, cursor + block_audio_rows, dtype=torch.long))
+            segments.append(
+                (
+                    block.latent_frames,
+                    block.latent_height // geometry.patch_height,
+                    block.latent_width // geometry.patch_width,
+                )
+            )
             video_blocks.append(
                 torch.arange(cursor + block_audio_rows, cursor + block_audio_rows + video_rows, dtype=torch.long)
             )
@@ -336,6 +356,7 @@ def build_reference_layout(
         timestep_indices=None,
         num_condition_video_rows=reference_video_rows,
         num_condition_audio_rows=reference_audio_rows,
+        reference_segments=tuple(segments),
     )
 
 
@@ -366,7 +387,7 @@ def _tnd_head_groups(query: torch.Tensor, live_rows: int, sp_size: int) -> int:
     return 2
 
 
-def _dense_attention(
+def _project_attention(
     attn: MiniMaxH3Attention,
     states: torch.Tensor,
     rotary: tuple[torch.Tensor, torch.Tensor] | None = None,
@@ -377,6 +398,7 @@ def _dense_attention(
     fuse_qk: bool = False,
     token_ffn: _TokenShardedFFN | None = None,
     local_input: bool = False,
+    vsa: FastH3VSA | None = None,
     rainfusion: "MinimaxH3RainfusionRequest | None" = None,
 ) -> torch.Tensor:
     fuse_rotary = fuse_qk and rotary is not None and attn.head_dim == 128 and rotary[0].size(-1) == 96
@@ -426,7 +448,11 @@ def _dense_attention(
     key_work = _exchange(_normalize(project(attn.to_k).unflatten(-1, (-1, attn.head_dim)), attn.norm_k))
     value_work = _exchange(project(attn.to_v).unflatten(-1, (-1, attn.head_dim)))
     query, key, value = query_work(), key_work(), value_work()
-    attended = _apply_attention(query, key, value, live_rows, sp.size if sp is not None else 1, laser, rainfusion)
+    if vsa is not None:
+        gate = _exchange(project(attn.to_gate_compress).unflatten(-1, (-1, attn.head_dim)))()
+        attended = vsa.attention(query, key, value, gate)
+    else:
+        attended = _apply_attention(query, key, value, live_rows, sp.size if sp is not None else 1, laser, rainfusion)
     if sp is not None:
         attended = sp.exchange(attended, False)
         if head_padding:
@@ -551,6 +577,7 @@ def _forward_block(
     rainfusion: "MinimaxH3RainfusionRequest | None" = None,
     layer_index: int = 0,
     local_outputs: range = range(0),
+    vsa: FastH3VSA | None = None,
 ) -> torch.Tensor:
     if adaln_params is None:
         adaln_params = block.adaln_proj(temb)
@@ -581,7 +608,7 @@ def _forward_block(
         hidden, attn_input = indexed_adaln(
             hidden, modulation_indices, shift_attn, scale_attn, block.norm1.weight, block.norm1.eps
         )
-        attended = _dense_attention(
+        attended = _project_attention(
             block.attn,
             attn_input,
             rotary,
@@ -592,6 +619,7 @@ def _forward_block(
             rainfusion=rainfusion,
             token_ffn=token_ffn,
             local_input=local_input,
+            vsa=vsa,
         )
         if token_ffn is not None and not local_input:
             # Reduce-scatter writes consecutive token ranges in TP rank order.
@@ -625,7 +653,7 @@ def _forward_block(
     attn_scale = scale_attn.index_select(0, modulation_indices)
     attn_shift = shift_attn.index_select(0, modulation_indices)
     attn_input = block.norm1(hidden) * (1 + attn_scale) + attn_shift
-    attended = _dense_attention(block.attn, attn_input, rotary, sp, live_rows, laser, rainfusion=rainfusion)
+    attended = _project_attention(block.attn, attn_input, rotary, sp, live_rows, laser, rainfusion=rainfusion, vsa=vsa)
     hidden = hidden + gate_attn.index_select(0, modulation_indices) * attended
     ff_scale = scale_ff.index_select(0, modulation_indices)
     ff_shift = shift_ff.index_select(0, modulation_indices)
@@ -645,7 +673,7 @@ class _RefinerAttention:
         rotary_emb: tuple[torch.Tensor, torch.Tensor] | None = None,
         attention_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        return _dense_attention(attn, hidden_states, rotary_emb, laser=self._laser)
+        return _project_attention(attn, hidden_states, rotary_emb, laser=self._laser)
 
 
 class _MiniMaxH3Backbone(nn.Module):
@@ -664,6 +692,7 @@ class _MiniMaxH3Backbone(nn.Module):
         rainfusion_enabled: bool = False,
         w8a8_enabled: bool = False,
         serialized_w8a8_tensors: frozenset[str] = frozenset(),
+        vsa_tile_size: int | None = None,
     ) -> None:
         super().__init__()
         self._tp = tp
@@ -671,6 +700,18 @@ class _MiniMaxH3Backbone(nn.Module):
         self._laser: _LaserAttention | None = None
         self._fuse_block = _supports_fused_block(device)
         config = self._model_class.load_config(path)
+        self._vsa_tile_size = vsa_tile_size
+        self._pdd_steps = None
+        if vsa_tile_size is not None:
+            config = dict(config)
+            self._pdd_steps = config.pop("pdd_steps", None)
+            if (vsa_tile_size, self._pdd_steps) not in ((64, None), (128, 32)):
+                raise ValueError("FastH3 requires V2 tile 64 or Omni tile 128 with 32 PDD heads")
+            if laser_attention_enabled or rainfusion_enabled or w8a8_enabled or serialized_w8a8_tensors:
+                raise ValueError("FastH3 VSA cannot be combined with Laser, RainFusion or W8A8")
+        elif any(name.endswith(".attn.to_gate_compress.weight") for shard in shards for name in shard.keys()):
+            # The generic loader ignores extra tensors, and V2 otherwise looks like dense H3.
+            raise ValueError("FastH3 gate weights require fastvideo_inference.json")
         with torch.device("meta"):
             model = self._model_class.from_config(config)
         image = isinstance(model, MiniMaxH3ImageTransformer2DModel)
@@ -768,7 +809,11 @@ class _MiniMaxH3Backbone(nn.Module):
             )
             if shard_tokens:
                 block._token_sharded_ffn = token_ffn
-            for projection in MINIMAX_H3_BLOCK_PROJECTIONS:
+            projections = MINIMAX_H3_BLOCK_PROJECTIONS
+            if is_transformer_block and vsa_tile_size is not None:
+                attn.to_gate_compress = nn.Linear(cfg.hidden_size, attn.to_q.out_features, bias=False, device="meta")
+                projections = MINIMAX_H3_VSA_PROJECTIONS
+            for projection in projections:
                 base = block.get_submodule(projection.path)
                 weight_name = f"transformer_blocks.{index}.{projection.path}.weight"
                 # Keep attention output in BF16 for its fused matmul/reduce-scatter.
@@ -806,6 +851,9 @@ class _MiniMaxH3Backbone(nn.Module):
             # one block at a time when preparing the fixed six-step schedule.
             if tp.size == 1:
                 cpu_prefixes = tuple(f"transformer_blocks.{i}.adaln_proj." for i in range(cfg.num_layers))
+        elif self._pdd_steps is not None:
+            model.proj_out = PDDParallelLinear(model.proj_out, tp, self._pdd_steps)
+            model.audio_proj_out = PDDParallelLinear(model.audio_proj_out, tp, self._pdd_steps)
         else:
             model.proj_out = ParallelLinear(model.proj_out, tp)
             model.audio_proj_out = ParallelLinear(model.audio_proj_out, tp)
@@ -827,7 +875,25 @@ class _MiniMaxH3Backbone(nn.Module):
     def _batch_block_adaln(self, temb: torch.Tensor) -> tuple[tuple[torch.Tensor, ...], ...]:
         return batch_block_adaln(self.model.transformer_blocks, temb, self._tp)
 
-    def prepare_conditioning(self, prompt_embed: torch.Tensor, layout: PackedLayout) -> PackedConditioning:
+    def prepare_conditioning(
+        self, prompt_embed: torch.Tensor, layout: PackedLayout, *, video_grid: VideoGrid | None = None
+    ) -> PackedConditioning:
+        vsa = None
+        if self._vsa_tile_size is not None:
+            if (
+                video_grid is None
+                or min(video_grid) <= 0
+                or prod(video_grid) != layout.tags.numel() - layout.video_start
+            ):
+                raise ValueError("FastH3 VSA requires the target video patch grid")
+            if self.cache_stack is not None:
+                raise ValueError("FastH3 VSA does not support Cache-DiT")
+            if self._vsa_tile_size == 64 and layout.reference_segments:
+                raise ValueError("Multi-region references require FastH3 Omni")
+            refs = layout.reference_segments or (layout.num_condition_video_rows,)
+            audio_rows = layout.audio_indices.numel() - layout.num_condition_audio_rows
+            segments = (layout.text_indices.numel(), *refs, audio_rows, video_grid)
+            vsa = FastH3VSA(segments, self._vsa_tile_size, layout.tags.device)
         text = self.model.token_refiner(self.model.context_embedder(prompt_embed.to(torch.bfloat16)))
         alignment = lcm(64, self._sp.size)
         rows = layout.tags.numel()
@@ -844,6 +910,7 @@ class _MiniMaxH3Backbone(nn.Module):
             local_start,
             local_rows,
             padded_rows,
+            vsa,
         )
 
     def _pack_hidden(self, video: torch.Tensor, audio: torch.Tensor, conditioning: PackedConditioning) -> torch.Tensor:
@@ -921,7 +988,10 @@ class MiniMaxH3Denoiser(_MiniMaxH3Backbone):
         conditioning: PackedConditioning,
         *,
         rainfusion: "MinimaxH3RainfusionRequest | None" = None,
+        pdd_block: _PDDBlock | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        if (self._pdd_steps is None) != (pdd_block is None):
+            raise ValueError("A PDD integration block is required only for Omni")
         model = self.model
         layout = conditioning.layout
         hidden = self._pack_hidden(video, audio, conditioning)
@@ -950,10 +1020,11 @@ class MiniMaxH3Denoiser(_MiniMaxH3Backbone):
                     adaln_params=adaln_params[layer_index] if adaln_params is not None else None,
                     rainfusion=rainfusion,
                     layer_index=layer_index,
+                    vsa=conditioning.vsa,
                     **block_kwargs,
                 )
 
-        return self._project_output(hidden, temb, timestep_indices, conditioning)
+        return self._project_output(hidden, temb, timestep_indices, conditioning, pdd_block)
 
     def _project_output(
         self,
@@ -961,13 +1032,19 @@ class MiniMaxH3Denoiser(_MiniMaxH3Backbone):
         temb: torch.Tensor,
         timestep_indices: torch.Tensor,
         conditioning: PackedConditioning,
+        pdd_block: _PDDBlock | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         model = self.model
         layout = conditioning.layout
         local_timesteps = conditioning.local_indices(timestep_indices)
         hidden = model.norm_out(hidden, temb, local_timesteps).float()
-        video = model.proj_out(hidden)
-        audio = model.audio_proj_out(hidden)
+        if pdd_block is None:
+            video = model.proj_out(hidden)
+            audio = model.audio_proj_out(hidden)
+        else:
+            start, video_weights, audio_weights = pdd_block
+            video = model.proj_out(hidden, start, video_weights)
+            audio = model.audio_proj_out(hidden, start, audio_weights)
         # Equal-length SP shards retain packed row order, including text and
         # padding. Gather only TP-local predictions, then discard unused rows
         # before gathering the output columns across TP ranks.

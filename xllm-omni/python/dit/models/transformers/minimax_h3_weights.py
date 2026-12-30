@@ -14,6 +14,12 @@
 
 from typing import NamedTuple
 
+import torch
+from torch import nn
+from torch.nn import functional as F
+
+from xllm_omni.python.dit.parallel import ParallelLinear, TensorParallel
+
 
 class MiniMaxH3Projection(NamedTuple):
     path: str
@@ -29,6 +35,27 @@ MINIMAX_H3_BLOCK_PROJECTIONS = (
     MiniMaxH3Projection("ff.net.0.proj", packed=True),
     MiniMaxH3Projection("ff.net.2", row=True),
 )
+
+MINIMAX_H3_VSA_PROJECTIONS = (*MINIMAX_H3_BLOCK_PROJECTIONS, MiniMaxH3Projection("attn.to_gate_compress"))
+
+
+class PDDParallelLinear(ParallelLinear):
+    """Shard channels within each fine-grid head, then fuse only the current block."""
+
+    def __init__(self, base: nn.Linear, tp: TensorParallel, steps: int) -> None:
+        super().__init__(nn.Linear(base.in_features, base.out_features * steps, device="meta"), tp)
+        self._steps = steps
+
+    def shard(self, value: torch.Tensor, parameter: str) -> torch.Tensor:
+        heads = value.unflatten(0, (self._steps, -1))
+        return heads.chunk(self._group.size, dim=1)[self._group.rank].flatten(0, 1)
+
+    def forward(self, hidden_states: torch.Tensor, start: int, weights: torch.Tensor) -> torch.Tensor:
+        def fuse(parameter: torch.Tensor) -> torch.Tensor:
+            heads = parameter.unflatten(0, (self._steps, -1)).narrow(0, start, weights.numel())
+            return torch.einsum("n,n...->...", weights, heads)
+
+        return F.linear(hidden_states, fuse(self.weight), fuse(self.bias))
 
 
 def minimax_h3_w8a8_weight_names(num_layers: int) -> frozenset[str]:

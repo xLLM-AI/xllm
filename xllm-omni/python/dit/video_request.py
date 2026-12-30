@@ -28,6 +28,8 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from .fasth3 import load_fasth3
+
 if TYPE_CHECKING:
     import torch
 
@@ -125,6 +127,7 @@ class VideoRequestProcessor:
     def __init__(self, path: str, model: str, device: str, task: str, max_area: int, cache_mib: int) -> None:
         from .minimax_h3_conditioning import MiniMaxH3Conditioner
 
+        self._fasth3 = load_fasth3(Path(path), task)
         self._encoder = MiniMaxH3Conditioner(Path(path), device)
         self._model = model
         self._task = task
@@ -157,6 +160,15 @@ class VideoRequestProcessor:
             raise ValueError("Unknown model")
         if (spec.task == "ref2va") != (self._task == "ref2va"):
             raise ValueError("Task does not match the loaded pipeline")
+        if self._fasth3 is not None:
+            if "num_inference_steps" not in spec.model_fields_set:
+                spec.num_inference_steps = 8
+            self._fasth3.validate_request(
+                spec.num_inference_steps,
+                bool(spec.enable_cache_dit or spec.cache_dit_params),
+                [source.modality for source in spec.media_sources],
+            )
+            spec.enable_cache_dit = False
         width, height = spec.dimensions
         if width * height > self._max_area:
             raise ValueError("Video exceeds the configured image area")

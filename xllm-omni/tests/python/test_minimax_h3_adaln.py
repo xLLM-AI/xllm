@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Run with four or eight idle NPUs using torchrun and XLLM_TEST_NPU=1."""
+"""FastH3 CPU checks and distributed AdaLN checks (torchrun with XLLM_TEST_NPU=1)."""
 
 import os
 from collections.abc import Callable
@@ -30,6 +30,7 @@ from xllm_omni.python.dit.models.transformers.minimax_h3 import (
     PackedLayout,
     _forward_block,
 )
+from xllm_omni.python.dit.models.transformers.minimax_h3_vsa import FastH3VSA
 from xllm_omni.python.dit.parallel import SequenceParallel, TensorParallel
 
 
@@ -42,6 +43,95 @@ class _TensorShard:
 
     def get_tensor(self, name: str) -> torch.Tensor:
         return self._tensors[name]
+
+
+@pytest.mark.parametrize("tile_size", [64, 128])
+def test_fasth3_routing_and_compression(tile_size: int) -> None:
+    # Two dense segments, an optional reference video, target audio and a
+    # 2x3xW target. The last spatial tile has just one column per row.
+    width = tile_size // 16
+    refs = ((1, 1, 9),) if tile_size == 128 else ()
+    segments = (2, 3, *refs, 1, (2, 3, width * 5 + 1))
+    target_start = 15 if refs else 6
+    grid = torch.arange(target_start, target_start + 6 * (width * 5 + 1)).view(6, -1)
+    target = [columns.flatten() for columns in grid.split(width, 1)]
+    prefix = [torch.arange(2), torch.arange(2, 5), torch.tensor([target_start - 1])]
+    reference = [torch.arange(5, 13), torch.tensor([13])] if refs else []
+    tiles = prefix + reference + target
+    live = target_start + grid.numel()
+    generator = torch.Generator().manual_seed(72)
+    q, k, v, gate = torch.randn(4, 1, live + 7, 2, 4, generator=generator).unbind()
+    q.fill_(1)
+    # The heads rank keys oppositely. Even a low-scoring reference region
+    # must contribute its own best tile, independent of the target budget.
+    for index, rows in enumerate(tiles):
+        k[:, rows, 0] = index / 10
+        k[:, rows, 1] = -index / 10
+    actual = FastH3VSA(segments, tile_size, q.device).attention(q, k, v, gate)
+    expected = torch.zeros_like(actual)
+    for head in range(2):
+        keep = 1 if refs else 2
+        chosen = reference[-1:] + target[-keep:] if head == 0 else reference[:1] + target[:keep]
+        pooled_keys = torch.stack([k[0, rows, head].mean(0) for rows in tiles])
+        pooled_values = torch.stack([v[0, rows, head].mean(0) for rows in tiles])
+        coarse = torch.nn.functional.scaled_dot_product_attention(q[0, :1, head], pooled_keys, pooled_values)
+        for queries, keys in ((prefix, tiles), (reference + target, prefix + chosen)):
+            qr, kr = torch.cat(queries), torch.cat(keys)
+            fine = torch.nn.functional.scaled_dot_product_attention(q[0, qr, head], k[0, kr, head], v[0, kr, head])
+            expected[0, qr, head] = fine + gate[0, qr, head] * coarse
+    torch.testing.assert_close(actual, expected)
+
+
+def test_fasth3_rejects_gates_without_inference_contract(tmp_path: Path) -> None:
+    (tmp_path / "config.json").write_text("{}")
+    shards = [_TensorShard({}), _TensorShard({"transformer_blocks.1.attn.to_gate_compress.weight": torch.empty(1)})]
+    tp = TensorParallel(0, 1, torch.clone, torch.clone)
+    sp = SequenceParallel(0, 1, torch.clone, lambda x, _: x)
+    with pytest.raises(ValueError, match="fastvideo_inference"):
+        MiniMaxH3Denoiser(str(tmp_path), shards, torch.device("cpu"), tp, sp)
+
+
+def test_fasth3_omni_shards_gates_and_fuses_pdd_heads(tmp_path: Path) -> None:
+    model = MiniMaxH3Transformer3DModel(
+        num_attention_heads=4,
+        attention_head_dim=32,
+        hidden_size=128,
+        num_layers=1,
+        num_refiner_layers=1,
+        ffn_dim=256,
+        in_channels=4,
+        audio_in_channels=8,
+        patch_size=(1, 2, 2),
+        freq_dim=32,
+        time_embed_hidden_dim=128,
+        time_embed_dim=64,
+        rope_freq_dim=4,
+    )
+    model.register_to_config(pdd_steps=32)
+    model.save_config(tmp_path)
+    tensors = model.state_dict()
+    generator = torch.Generator().manual_seed(72)
+    gate = torch.randn(model.transformer_blocks[0].attn.to_q.weight.shape, generator=generator)
+    tensors["transformer_blocks.0.attn.to_gate_compress.weight"] = gate
+    for name in ("proj_out", "audio_proj_out"):
+        for field in ("weight", "bias"):
+            key = f"{name}.{field}"
+            tensors[key] = torch.randn(32, *tensors[key].shape, generator=generator).flatten(0, 1)
+    tp = TensorParallel(1, 2, torch.clone, torch.clone)
+    sp = SequenceParallel(0, 1, torch.clone, lambda x, _: x)
+    denoiser = MiniMaxH3Denoiser(str(tmp_path), [_TensorShard(tensors)], torch.device("cpu"), tp, sp, vsa_tile_size=128)
+    attn = denoiser.model.transformer_blocks[0].attn
+    torch.testing.assert_close(attn.to_gate_compress.weight, gate.chunk(2)[1].bfloat16())
+    hidden = torch.randn(1, 3, 128, generator=generator)
+    for name in ("proj_out", "audio_proj_out"):
+        all_heads = torch.nn.functional.linear(hidden, tensors[f"{name}.weight"], tensors[f"{name}.bias"])
+        local = all_heads.unflatten(-1, (32, -1)).chunk(2, dim=-1)[1]
+        expected = local[..., 5, :] * 0.25 + local[..., 6, :] * 0.75
+        actual = getattr(denoiser.model, name)(hidden, 5, torch.tensor([0.25, 0.75]))
+        torch.testing.assert_close(actual, expected, atol=2e-5, rtol=1e-5)
+    del tensors["transformer_blocks.0.attn.to_gate_compress.weight"]
+    with pytest.raises(ValueError, match="to_gate_compress"):
+        MiniMaxH3Denoiser(str(tmp_path), [_TensorShard(tensors)], torch.device("cpu"), tp, sp, vsa_tile_size=128)
 
 
 def _gather(tensor: torch.Tensor, group: dist.ProcessGroup, axis: int) -> torch.Tensor:
