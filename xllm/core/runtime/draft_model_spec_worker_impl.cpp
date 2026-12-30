@@ -22,6 +22,7 @@ limitations under the License.
 #include <algorithm>
 #include <cstddef>
 #include <filesystem>
+#include <memory>
 #include <mutex>
 #include <system_error>
 #include <tuple>
@@ -47,6 +48,7 @@ limitations under the License.
 #include "core/platform/npu/device_capture_lock.h"
 #include "core/platform/platform.h"
 #include "core/runtime/forward_params.h"
+#include "core/runtime/speculative_model_worker_impl.h"
 #include "core/util/tensor_helper.h"
 #include "models/model_registry.h"
 #include "runtime/worker_memory_resources.h"
@@ -174,7 +176,6 @@ DraftModelSpecWorkerImpl::DraftModelSpecWorkerImpl(
     const ParallelArgs& parallel_args,
     const torch::Device& device,
     const runtime::Options& options,
-    WorkerType worker_type,
     ParallelArgs draft_parallel_args,
     const runtime::Options& draft_opts)
     : SpeculativeWorkerImpl(
@@ -188,8 +189,7 @@ DraftModelSpecWorkerImpl::DraftModelSpecWorkerImpl(
                 .enable_graph_aux_hidden_states(
                     /*enable_graph_aux_hidden_states=*/true);
             return target_opts;
-          }(),
-          worker_type),
+          }()),
       draft_impl_([&] {
         draft_parallel_args.layerwise_split_size(/*value=*/1);
         auto& mapping = draft_parallel_args.mapping_data();
@@ -207,8 +207,7 @@ DraftModelSpecWorkerImpl::DraftModelSpecWorkerImpl(
                                 !draft_impl_->options().enable_graph());
 #endif
         };
-        return DecoderWorkerImpl::create_for_speculation(
-            worker_type,
+        return std::make_unique<SpeculativeModelWorkerImpl>(
             draft_parallel_args,
             device,
             draft_opts,

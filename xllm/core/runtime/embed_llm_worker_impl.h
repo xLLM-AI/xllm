@@ -15,17 +15,24 @@ limitations under the License.
 
 #pragma once
 
-#include <memory>
-#include <string>
+#include <optional>
 
-#include "core/distributed_runtime/master.h"
+#include "core/runtime/forward_params.h"
+#include "runtime/worker_impl.h"
 
 namespace xllm {
 
-std::unique_ptr<Master> create_master(const std::string& backend,
-                                      const Options& options);
+class EmbedLLMWorkerImpl final : public WorkerImpl {
+ public:
+  EmbedLLMWorkerImpl(const ParallelArgs& parallel_args,
+                     const torch::Device& device,
+                     const runtime::Options& options);
 
-std::unique_ptr<Master> fork_generation_master(const Master& master,
-                                               const Options& options);
+  ~EmbedLLMWorkerImpl() override = default;
+
+  bool init_model(ModelContext& context) override;
+
+  std::optional<ForwardOutput> step(const ForwardInput& input) override;
+};
 
 }  // namespace xllm

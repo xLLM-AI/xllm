@@ -21,7 +21,7 @@ import weakref
 from collections.abc import Callable
 from typing import Any
 
-from xllm_export import LLMMaster, RequestOutput, VLMMaster
+from xllm_export import LLMMaster, RequestOutput
 
 from .errors import ValidationError
 from .params import SamplingParams, to_request_params_list
@@ -38,7 +38,7 @@ def _finish_models() -> None:
 
 
 class OfflineModel:
-    def __init__(self, master: LLMMaster | VLMMaster) -> None:
+    def __init__(self, master: LLMMaster) -> None:
         self.master = master
         _live_models.add(self)
 
@@ -65,10 +65,6 @@ def _get_tqdm(
 
 
 class GenerationModel(OfflineModel):
-    def __init__(self, master: LLMMaster | VLMMaster, backend: str) -> None:
-        super().__init__(master)
-        self._backend = backend
-
     def generate(
         self,
         prompts: str | list[str] | dict[str, object] | list[dict[str, object]],
@@ -96,8 +92,8 @@ class GenerationModel(OfflineModel):
             prompts, mm_datas, image_urls = mm_utils.normalize_vllm_style_inputs(prompts)
             if not any(image_urls or []):
                 image_urls = None
-            if self._backend != "vlm" and (mm_datas is not None or image_urls is not None):
-                raise ValueError("multi_modal_data is only supported for VLM models")
+            if (mm_datas is not None or image_urls is not None) and not self.master.supports_multimodal():
+                raise ValueError("multi_modal_data requires a multimodal model")
         else:
             if isinstance(prompts, str):
                 prompts = [prompts]

@@ -37,7 +37,7 @@ xLLM uses gflags to manage service startup parameters. `--model <PATH>` is the o
 |:----------|:-----|:--------|:------------|
 | `model_id` | `string` | `""` | Hugging Face model name, not a path. |
 | `model` | `string` | `""` | Hugging Face model name or model path. |
-| `backend` | `string` | `""` | Optional override for `llm` or `vlm`. Omit it to detect the model from the checkpoint. Diffusion models always use automatic detection. |
+| `language_model_only` | `bool` | `false` | Load only the language model from a multimodal checkpoint. By default, xLLM detects multimodal support from the checkpoint and model registry. |
 | `task` | `string` | `"generate"` | Model task, for example `generate`, `embed`, or `mm_embed`. |
 | `enable_engram_host_offload` | `bool` | `true` | Store DeepSeek-V4.1 Ascend INT8 Engram tables in host memory shared by local DP peers. Prefer huge pages and prefetch the TP-gathered embeddings on an auxiliary stream. |
 | `enable_return_embedding_modality_tags` | `bool` | `false` | Whether full sequence embeddings include per-token modality tags. |

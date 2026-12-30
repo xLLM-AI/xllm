@@ -80,12 +80,7 @@ class CommChannel {
       const std::string& src_addr,
       const std::vector<KVTransferMapping>& mappings) = 0;
 
-  virtual void execute_llm_model_async(
-      const ForwardInput& input,
-      folly::Promise<std::optional<RawForwardOutput>>& promise,
-      ForwardInputEncoding* encoding = nullptr) = 0;
-
-  virtual void execute_vlm_model_async(
+  virtual void execute_model_async(
       const ForwardInput& input,
       folly::Promise<std::optional<RawForwardOutput>>& promise,
       ForwardInputEncoding* encoding = nullptr) = 0;
@@ -110,10 +105,7 @@ class CommChannel {
                                      std::shared_ptr<PrefetchResult> result,
                                      size_t worker_index) = 0;
 
-  virtual bool get_last_llm_step_result_async(
-      folly::Promise<std::optional<RawForwardOutput>>& promise) = 0;
-
-  virtual bool get_last_vlm_step_result_async(
+  virtual bool get_last_step_result_async(
       folly::Promise<std::optional<RawForwardOutput>>& promise) = 0;
 
   virtual bool check_health() = 0;

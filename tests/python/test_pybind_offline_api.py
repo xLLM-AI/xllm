@@ -17,20 +17,40 @@
 import os
 import subprocess
 import sys
+from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
-from xllm_export import RequestOutput, Status, StatusCode, VLMMaster
+from xllm_export import LLMMaster, RequestOutput, Status, StatusCode
 
+from xllm.pybind import llm
 from xllm.pybind.errors import ValidationError
 from xllm.pybind.offline import GenerationModel
 from xllm.pybind.params import SamplingParams
 
 
-@pytest.mark.parametrize("backend", ["llm", "vlm"])
-def test_offline_text_preserves_rendered_prompts_and_batch_order(backend: str) -> None:
-    master = Mock(spec=VLMMaster)
-    model = GenerationModel(master, backend)
+def test_unified_offline_model_loading(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    (tmp_path / "config.json").write_text('{"model_type":"qwen3_vl"}', encoding="utf-8")
+    master = Mock()
+    monkeypatch.setattr(llm, "LLMMaster", master)
+    model_path = str(tmp_path)
+    llm.LLM(model_path, model_impl="python", max_encoder_cache_size=4096, max_processor_cache_items=12)
+    automatic = master.call_args.args[0]
+    assert automatic.multimodal
+    assert automatic.model_impl == "python"
+    assert (automatic.max_encoder_cache_size, automatic.max_processor_cache_items) == (4096, 12)
+
+    llm.LLM(model_path, language_model_only=True)
+    assert not master.call_args.args[0].multimodal
+
+    (tmp_path / "config.json").write_text('{"model_type":"unknown_model"}', encoding="utf-8")
+    with pytest.raises(ValueError, match="unknown_model"):
+        llm.LLM(model_path)
+
+
+def test_offline_text_preserves_rendered_prompts_and_batch_order() -> None:
+    master = Mock(spec=LLMMaster)
+    model = GenerationModel(master)
     prompts = ["<|im_start|>user\n你好<|im_end|>", "second prompt"]
 
     def complete() -> None:
@@ -50,8 +70,9 @@ def test_offline_text_preserves_rendered_prompts_and_batch_order(backend: str) -
 
 
 def test_offline_mixed_batch_preserves_image_positions() -> None:
-    master = Mock(spec=VLMMaster)
-    model = GenerationModel(master, "vlm")
+    master = Mock(spec=LLMMaster)
+    master.supports_multimodal.return_value = True
+    model = GenerationModel(master)
     requests = [
         {"prompt": "plain"},
         {"prompt": "<image> describe", "multi_modal_data": {"image": "image.png"}},
@@ -67,13 +88,14 @@ def test_offline_mixed_batch_preserves_image_positions() -> None:
     master.generate.side_effect = complete
     outputs = model.generate(requests, use_tqdm=False)
     assert [output.prompt for output in outputs] == ["plain", "<image> describe"]
+    master.supports_multimodal.return_value = False
     with pytest.raises(ValueError, match="multi_modal_data"):
-        GenerationModel(master, "llm").generate(requests, use_tqdm=False)
+        model.generate(requests, use_tqdm=False)
 
 
 def test_offline_validation_error_does_not_terminate_the_process() -> None:
-    master = Mock(spec=VLMMaster)
-    model = GenerationModel(master, "vlm")
+    master = Mock(spec=LLMMaster)
+    model = GenerationModel(master)
 
     def reject() -> None:
         _, _, callback = master.handle_batch_request.call_args.args
@@ -89,20 +111,20 @@ def test_offline_validation_error_does_not_terminate_the_process() -> None:
 
 
 @pytest.mark.skipif(not os.getenv("XLLM_OFFLINE_MODEL_PATH"), reason="offline checkpoint not configured")
-@pytest.mark.parametrize("model_class", ["LLM", "VLM"])
-def test_finish_drains_in_flight_python_callbacks(model_class: str) -> None:
+@pytest.mark.parametrize("enable_shm", [False, True])
+def test_finish_drains_in_flight_python_callbacks(enable_shm: bool) -> None:
     # Isolate the device runtime and bound a possible GIL deadlock in teardown.
     script = """
 import os
 import signal
 import sys
 
-from xllm import LLM, VLM, RequestParams
+from xllm import LLM, RequestParams
 
 received = []
 signal.signal(signal.SIGTERM, lambda signum, frame: received.append(signum))
 
-model = {"LLM": LLM, "VLM": VLM}[sys.argv[1]](
+model = LLM(
     model=os.environ["XLLM_OFFLINE_MODEL_PATH"],
     max_cache_size=1 << 30,
     block_size=128,
@@ -110,7 +132,7 @@ model = {"LLM": LLM, "VLM": VLM}[sys.argv[1]](
     max_seqs_per_batch=8,
     enable_graph=False,
     enable_prefix_cache=False,
-    enable_shm=sys.argv[1] == "VLM",
+    enable_shm=bool(int(sys.argv[1])),
 )
 signal.raise_signal(signal.SIGTERM)
 assert received == [signal.SIGTERM], received
@@ -132,6 +154,6 @@ print("callbacks drained")
 """
     # A worker-installed signal handler could terminate the child with status 0.
     result = subprocess.run(
-        [sys.executable, "-c", script, model_class], check=True, timeout=300, stdout=subprocess.PIPE, text=True
+        [sys.executable, "-c", script, str(int(enable_shm))], check=True, timeout=300, stdout=subprocess.PIPE, text=True
     )
     assert "callbacks drained" in result.stdout

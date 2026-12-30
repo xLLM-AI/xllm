@@ -918,8 +918,7 @@ class DeepseekOCRModel(nn.Module):
 
 
 class DeepseekOCRForCausalLM(PyModelBase):
-    """DeepSeek-OCR for the Python model executor (``--backend=vlm
-    --model_impl=python``)."""
+    """DeepSeek-OCR for the Python model executor (``--model_impl=python``)."""
 
     def __init__(self, config: dict[str, Any], parallel_config: dict[str, Any], device: torch.device) -> None:
         super().__init__()

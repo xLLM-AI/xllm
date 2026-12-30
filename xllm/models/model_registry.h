@@ -87,7 +87,7 @@ struct ModelMeta {
 };
 
 // Model config names may be aliases, but registry lookups use one canonical
-// key across backend, args-loader, and multimodal registrations.
+// key for argument loaders and multimodal processors.
 inline std::string canonical_model_registration_name(
     std::string_view model_type) {
   if (model_type == "glm5_3_flash") {
@@ -131,9 +131,6 @@ class ModelRegistry {
                                          CausalVLMFactory factory,
                                          int32_t priority = 0);
 
-  static void register_model_backend(const std::string& name,
-                                     const std::string& backend);
-
   static void register_model_args_loader(const std::string& name,
                                          ModelArgsLoader loader);
 
@@ -174,11 +171,8 @@ class ModelRegistry {
 
   static SpeechModelFactory get_speech_model_factory(const std::string& name);
 
-  static std::string get_model_backend(const std::string& name);
-
  private:
   std::unordered_map<std::string, ModelMeta> model_registry_;
-  std::unordered_map<std::string, std::string> model_backend_;
 };
 
 bool resolve_model_registration_name(const std::string& model_type,
@@ -221,8 +215,6 @@ void resolve_npu_kernel_backend(Options* options,
 std::unique_ptr<CausalLM> create_llm_model(const ModelContext& context);
 
 std::unique_ptr<CausalVLM> create_vlm_model(const ModelContext& context);
-
-std::unique_ptr<CausalLM> create_decoder_model(const ModelContext& context);
 
 // Macro to register a model with the ModelRegistry
 #define REGISTER_CAUSAL_MODEL_WITH_VARNAME(                        \
@@ -306,15 +298,6 @@ std::unique_ptr<CausalLM> create_decoder_model(const ModelContext& context);
       ModelType,                                                             \
       Implementation,                                                        \
       ModelClass __VA_OPT__(, ) __VA_ARGS__)
-
-#define REGISTER_MODEL_BACKEND_WITH_VARNAME(VarName, ModelType, Backend) \
-  const bool VarName##_backend_registered = []() {                       \
-    ModelRegistry::register_model_backend(#ModelType, Backend);          \
-    return true;                                                         \
-  }()
-
-#define REGISTER_MODEL_BACKEND(ModelType, Backend) \
-  REGISTER_MODEL_BACKEND_WITH_VARNAME(ModelType, ModelType, Backend)
 
 #define REGISTER_MULTIMODAL_PROCESSOR_WITH_VARNAME(                     \
     VarName, ModelType, ProcessorClass)                                 \

@@ -61,13 +61,13 @@ void configure_disaggregated_pd_options(Options* options) {
   }
 }
 
-void print_startup_banner(const std::filesystem::path& model_path,
-                          EngineType engine_type,
-                          int32_t node_rank) {
-  if (node_rank != 0) {
+void print_startup_banner(const Options& options) {
+  if (options.node_rank() != 0) {
     return;
   }
 
+  const auto model_path =
+      std::filesystem::path(options.model_path()).lexically_normal();
   constexpr std::string_view kAnsiRed = "\033[31m";
   constexpr std::string_view kAnsiReset = "\033[0m";
   const bool use_color = ::isatty(::fileno(stderr));
@@ -87,13 +87,13 @@ void print_startup_banner(const std::filesystem::path& model_path,
     LOG(INFO) << kAnsiRed << x_logo[2] << kAnsiReset << llm_logo[2]
               << "  model   " << model_path.string();
     LOG(INFO) << kAnsiRed << x_logo[3] << kAnsiReset << llm_logo[3]
-              << "  engine  " << engine_type.to_string();
+              << "  impl    " << options.model_impl();
   } else {
     LOG(INFO) << x_logo[1] << llm_logo[1] << "  version " << XLLM_BUILD_VERSION;
     LOG(INFO) << x_logo[2] << llm_logo[2] << "  model   "
               << model_path.string();
-    LOG(INFO) << x_logo[3] << llm_logo[3] << "  engine  "
-              << engine_type.to_string();
+    LOG(INFO) << x_logo[3] << llm_logo[3] << "  impl    "
+              << options.model_impl();
   }
   LOG(INFO) << "";
 }
@@ -113,21 +113,11 @@ void validate_rank_tablefile_backend() {
 
 }  // namespace
 
-Master::Master(const Options& options, EngineType engine_type)
-    : options_(options),
-      rate_limiter_(options.max_concurrent_requests()),
-      engine_type_(engine_type) {
+Master::Master(const Options& options)
+    : options_(options), rate_limiter_(options.max_concurrent_requests()) {
   options_.model_impl(ModelConfig::get_instance().model_impl());
   options_.validate();
   options_.resolve_prefill_options();
-  // Embedding tasks can disable Suffix even when the launch flags request it.
-  if (options_.num_speculative_tokens() > 0) {
-    if (engine_type == EngineType::LLM) {
-      engine_type_ = EngineType::SSM;
-    } else if (engine_type == EngineType::VLM) {
-      engine_type_ = EngineType::VLMSSM;
-    }
-  }
   options_.initialize_eplb_options(EPLBConfig::get_instance());
   // Multi-process serving runs one worker per process. Select one runtime
   // logical device from the process-visible devices while keeping node_rank as
@@ -137,10 +127,7 @@ Master::Master(const Options& options, EngineType engine_type)
       options_.node_rank(), options_.nnodes(), visible_device_count);
   const auto visible_devices = DeviceNameUtils::parse_devices("auto");
   devices_ = {visible_devices[device_idx]};
-  print_startup_banner(
-      std::filesystem::path(options_.model_path()).lexically_normal(),
-      engine_type_,
-      options_.node_rank());
+  print_startup_banner(options_);
   configure_disaggregated_pd_options(&options_);
   LOG(INFO) << "Master init options: " << options_.to_string();
   ParallelConfig::get_instance().cp_size(options_.cp_size());

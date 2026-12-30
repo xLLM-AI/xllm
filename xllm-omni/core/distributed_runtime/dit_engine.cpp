@@ -39,7 +39,6 @@ DiTEngine::DiTEngine(const xllm::runtime::Options& options,
   collective_ = std::make_shared<DiTCollectiveService>();
   workers_ = std::make_unique<xllm::DistributedWorkerManager>(
       options,
-      xllm::WorkerType::DIT,
       [sizes](const xllm::runtime::Options& worker_options,
               const torch::Device& device) {
         return std::make_shared<DiTWorkerService>(

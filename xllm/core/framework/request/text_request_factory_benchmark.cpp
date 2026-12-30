@@ -39,8 +39,8 @@ limitations under the License.
 //                                          number of messages.
 //
 // Build & run (example):
-//   python setup.py test --test-name llm_request_factory_benchmark
-//   ./llm_request_factory_benchmark --benchmark_min_time=0.2s
+//   python setup.py test --test-name text_request_factory_benchmark
+//   ./text_request_factory_benchmark --benchmark_min_time=0.2s
 
 #include <benchmark/benchmark.h>
 
@@ -63,7 +63,10 @@ limitations under the License.
 #include "core/framework/request/request_output.h"
 #include "core/framework/request/request_params.h"
 #include "core/framework/tokenizer/tokenizer.h"
+#include "core/framework/tokenizer/tokenizer_args.h"
 #include "core/util/threadpool.h"
+#include "processors/multimodal_processor_pipeline.h"
+#include "processors/text_prompt_processor.h"
 
 namespace xllm {
 namespace {
@@ -139,13 +142,15 @@ class FactoryFixture final {
         .max_position_embeddings(kMaxPositionEmbeddings)
         .eos_token_id(2);
     options_.enable_service_routing(false).num_speculative_tokens(0);
+    processor_ = std::make_unique<MultimodalProcessor<TextPromptProcessor>>(
+        model_args_, tokenizer_, TokenizerArgs{});
     factory_ = std::make_unique<LLMRequestFactory>(
-        &tokenizer_,
+        processor_.get(),
         &chat_template_,
+        tokenizer_.get(),
         &model_args_,
         &options_,
         &rate_limiter_,
-        /*task_type=*/"generate",
         [](const std::vector<RequestOutput>&) { return std::vector<bool>{}; });
   }
 
@@ -153,7 +158,8 @@ class FactoryFixture final {
   RateLimiter& rate_limiter() { return rate_limiter_; }
 
  private:
-  FakeTokenizer tokenizer_;
+  std::shared_ptr<FakeTokenizer> tokenizer_ = std::make_shared<FakeTokenizer>();
+  std::unique_ptr<MultimodalProcessorBase> processor_;
   FakeChatTemplate chat_template_;
   ModelArgs model_args_;
   Options options_;
@@ -213,6 +219,7 @@ void BM_RequestFactory_CreateFromPrompt(benchmark::State& state) {
     std::shared_ptr<Request> request =
         fixture.factory().create(prompt,
                                  /*prompt_tokens=*/std::nullopt,
+                                 MMData{},
                                  params,
                                  /*call=*/std::nullopt,
                                  callback);
@@ -236,6 +243,7 @@ void BM_RequestFactory_CreateFromTokens(benchmark::State& state) {
     std::shared_ptr<Request> request =
         fixture.factory().create(/*prompt=*/"",
                                  prompt_tokens,
+                                 MMData{},
                                  params,
                                  /*call=*/std::nullopt,
                                  callback);
@@ -259,6 +267,7 @@ void BM_RequestFactory_CreateFromMessages(benchmark::State& state) {
         fixture.factory().create(messages,
                                  /*prompt_tokens=*/std::nullopt,
                                  params,
+                                 MMInput{},
                                  /*call=*/std::nullopt,
                                  callback);
     do_not_optimize(request.get());

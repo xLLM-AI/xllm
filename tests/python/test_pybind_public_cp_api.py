@@ -20,8 +20,9 @@ from types import ModuleType
 from unittest.mock import MagicMock
 
 import pytest
+from xllm_export import Options
 
-from xllm.pybind import embedding, llm, utils, vlm
+from xllm.pybind import embedding, llm, utils
 from xllm.pybind.args import ArgumentParser
 
 
@@ -34,26 +35,25 @@ def test_context_parallel_cli() -> None:
     assert error.value.code == 2
 
 
-@pytest.mark.parametrize("api_module,api_name", [(llm, "LLM"), (embedding, "Embedding"), (vlm, "VLM")])
+@pytest.mark.parametrize(
+    "api_module,api_name,model_type",
+    [(llm, "LLM", "qwen3"), (llm, "LLM", "qwen3_vl"), (embedding, "Embedding", "qwen3")],
+)
 def test_constructor_context_parallel_options(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, api_module: ModuleType, api_name: str
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, api_module: ModuleType, api_name: str, model_type: str
 ) -> None:
-    is_vlm = api_module is vlm
-    (tmp_path / "config.json").write_text(
-        json.dumps({"model_type": "qwen2_vl" if is_vlm else "qwen3"}), encoding="utf-8"
-    )
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": model_type}), encoding="utf-8")
     master = MagicMock()
-    monkeypatch.setattr(api_module, "VLMMaster" if is_vlm else "LLMMaster", master)
+    monkeypatch.setattr(api_module, "LLMMaster", master)
     monkeypatch.setattr(signal, "signal", MagicMock())
     monkeypatch.setattr(utils, "get_free_port", lambda: 26001)
-    monkeypatch.setattr(utils.xllm_export, "get_model_backend", lambda _: "vlm" if is_vlm else "llm")
     constructor = getattr(api_module, api_name)
     for kwargs, expected in (({}, 1), ({"cp_size": 4}, 4)):
         master.reset_mock()
         instance = constructor(model=str(tmp_path), **kwargs)
         master.assert_called_once()
         options = master.call_args.args[0]
-        assert isinstance(options, api_module.Options)
+        assert isinstance(options, Options)
         assert (options.model_path, options.cp_size) == (str(tmp_path), expected)
         assert instance.master is master.return_value
     master.reset_mock()

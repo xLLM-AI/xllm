@@ -244,7 +244,7 @@ KV 扩展 service，不解释其消息。schema 仍包含 KV 消息，因此当�
 权重加载并隐式启用 manual loader。两者默认为 `false`，可以独立启用：仅启用
 KV VMM 时继续使用配置的权重加载器，仅启用权重 VMM 时继续使用物理 KV Cache。
 任一开关启用后都会初始化共享 VMM 资源，并应用 VMM 配置；两者同时启用时共享
-物理页池和页预算。模型休眠、唤醒和 fork 需要 `enable_vmm_weights=true`。权重 VMM 支持 LLM 后端，以及 VLM 后端的 Python 模型。仅启用权重 VMM 时要求 `vmm_elastic=true`，避免固定权重页池占用物理 KV Cache 所需的显存。
+物理页池和页预算。模型休眠、唤醒和 fork 需要 `enable_vmm_weights=true`。文本解码器在两种加载模式下均支持权重 VMM。多模态模型使用权重 VMM 时需要 Python 实现。仅启用权重 VMM 时要求 `vmm_elastic=true`，避免固定权重页池占用物理 KV Cache 所需的显存。
 
 任一 VMM 开关启用且 `nnodes > 1` 时，rank 0 在 `worker_memory_master_node_addr`
 监听，收集各 worker 的内存 RPC 服务地址。各 worker 在此注册自己的服务地址，
@@ -318,10 +318,9 @@ heartbeat 消费方需要一起升级，不能混用重命名前后的 RPC 路�
 统一处理 `xllm serve` 和 `python -m xllm serve`，在创建各个 rank 前识别模型。
 wheel 将这个入口安装为 `xllm.launch_server`。两类服务共用参数解析和进程管理逻辑。
 聊天模型由 [`xllm/entrypoints/launch_server.py`](https://github.com/xLLM-AI/xllm/blob/main/xllm/entrypoints/launch_server.py)
-启动原生 `xllm` 程序。`server_main()` 初始化通用配置，`serve_language_model()`
-通过 [`create_master()`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/distributed_runtime/master_factory.cpp)
-创建 master。对于 `llm` 后端，`LLMMaster` 建立 engine、scheduler、tokenizer
-和 request factory。`master->run()` 启动循环，提供服务的 rank 通过
+启动原生 `xllm` 程序。`server_main()` 初始化通用配置，[`serve_language_model()`](https://github.com/xLLM-AI/xllm/blob/main/xllm/entrypoints/xllm.cpp)
+直接创建 `LLMMaster`。文本模型和多模态模型共用这个入口，由它建立 engine、scheduler、tokenizer
+和 request factory。`master.run()` 启动循环，提供服务的 rank 通过
 [`server/xllm_server_api.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm/server/xllm_server_api.cpp)
 启动 `APIService`。
 
@@ -400,9 +399,9 @@ POST /v1/chat/completions
 
 跟踪配置时，请区分三个选择：
 
-- **模型识别**由 `launch_server.py` 发起。扩散模型交给 Omni 的 C++ 服务。
-  其他模型由 `xllm/entrypoints/xllm.cpp` 查询 LLM/VLM 注册表。
-  `--backend` 仅支持手动指定 `llm` 或 `vlm`。
+- **模型识别**由 `launch_server.py` 发起。已注册的扩散模型交给 Omni 服务。
+  对其他模型，`resolve_checkpoint_model()` 根据模型配置和注册信息选择加载模式。
+  文本和多模态请求共用 `LLMMaster` 和 `LLMEngine`。`--language_model_only` 可跳过多模态组件的加载。
 - **模型实现**（`native` 或 `python`）决定模型执行路径，从
   `core/runtime/executor.cpp` 和
   [`model_config.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/framework/config/model_config.cpp)

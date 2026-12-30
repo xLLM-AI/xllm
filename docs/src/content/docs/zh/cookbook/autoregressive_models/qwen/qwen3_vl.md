@@ -12,7 +12,7 @@ sidebar:
 + 权重下载: [modelscope-Qwen3-VL-8B-Instruct](https://www.modelscope.cn/models/Qwen/Qwen3-VL-8B-Instruct)
 
 本页覆盖 Qwen3-VL 稠密模型，示例硬件为昇腾 A2（910B2）。下面的命令用 Python 实现，即
-`--backend=vlm --model_impl=python`，第 3 节的视觉编码器组图只在这条实现上生效。纯文本模型的部署见
+`--model_impl=python`，第 3 节的视觉编码器组图只在这条实现上生效。纯文本模型的部署见
 [Qwen3](/zh/cookbook/autoregressive_models/qwen/qwen3/)。
 
 ## 1.环境与安装
@@ -32,7 +32,6 @@ MODEL_PATH=/path/to/Qwen3-VL-8B-Instruct
 
 xllm serve "$MODEL_PATH" \
   --model_id=Qwen3-VL-8B-Instruct \
-  --backend=vlm \
   --model_impl=python \
   --python_graph_backend=aclgraph \
   --port=8010 \

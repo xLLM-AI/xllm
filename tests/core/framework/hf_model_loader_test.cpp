@@ -50,11 +50,11 @@ namespace xllm {
 
 namespace {
 
-class HFModelLoaderBackendTest : public ::testing::Test {
+class CheckpointLoaderTest : public ::testing::Test {
  protected:
   void SetUp() override {
     std::string directory_template =
-        (std::filesystem::temp_directory_path() / "xllm_loader_backend_XXXXXX")
+        (std::filesystem::temp_directory_path() / "xllm_checkpoint_XXXXXX")
             .string();
     ASSERT_NE(mkdtemp(directory_template.data()), nullptr);
     model_path_ = directory_template;
@@ -94,7 +94,7 @@ class HFModelLoaderBackendTest : public ::testing::Test {
   std::filesystem::path model_path_;
 };
 
-TEST_F(HFModelLoaderBackendTest, ReadsSpeculatorsCaptureLayerBoundaries) {
+TEST_F(CheckpointLoaderTest, ReadsSpeculatorsCaptureLayerBoundaries) {
   const auto config_path = model_path_ / "config.json";
   std::ofstream(config_path)
       << R"json({"mask_token_id":1,"eagle_aux_hidden_state_layer_ids":[2,32,61]})json";
@@ -109,7 +109,7 @@ TEST_F(HFModelLoaderBackendTest, ReadsSpeculatorsCaptureLayerBoundaries) {
 }
 
 #if defined(USE_NPU)
-TEST_F(HFModelLoaderBackendTest, EagleTargetCaptureUsesCheckpointBoundaries) {
+TEST_F(CheckpointLoaderTest, EagleTargetCaptureUsesCheckpointBoundaries) {
   std::ofstream(model_path_ / "config.json")
       << R"json({"eagle_aux_hidden_state_layer_ids":[2,32,61]})json";
   const auto adapt_args = build_target_model_args_adapter(
@@ -125,7 +125,7 @@ TEST_F(HFModelLoaderBackendTest, EagleTargetCaptureUsesCheckpointBoundaries) {
   }
 }
 
-TEST_F(HFModelLoaderBackendTest, EagleTargetCaptureDefaultsAndExplicitLayers) {
+TEST_F(CheckpointLoaderTest, EagleTargetCaptureDefaultsAndExplicitLayers) {
   std::ofstream(model_path_ / "config.json") << "{}";
   const auto adapt_args = build_target_model_args_adapter(
       /*algorithm=*/"Eagle3", model_path_.string());
@@ -144,7 +144,7 @@ TEST_F(HFModelLoaderBackendTest, EagleTargetCaptureDefaultsAndExplicitLayers) {
 }
 #endif
 
-TEST_F(HFModelLoaderBackendTest, BlockTargetCaptureRequiresCheckpointLayers) {
+TEST_F(CheckpointLoaderTest, BlockTargetCaptureRequiresCheckpointLayers) {
   std::ofstream(model_path_ / "config.json")
       << R"json({"mask_token_id":1,"target_layer_ids":[5,19,33,47,61]})json";
   ModelArgs args;
@@ -160,13 +160,60 @@ TEST_F(HFModelLoaderBackendTest, BlockTargetCaptureRequiresCheckpointLayers) {
                "requires.*target_layer_ids");
 }
 
-TEST_F(HFModelLoaderBackendTest, ExplicitVlmAndTextLoadersCanCoexist) {
+TEST_F(CheckpointLoaderTest, TextCheckpointDoesNotCreateAVisionEncoder) {
+  std::ofstream(model_path_ / "config.json")
+      << R"({"model_type":"qwen3_5","text_config":{"model_type":"qwen3_5_text"},"vision_config":null})";
+  const ResolvedModel model =
+      resolve_checkpoint_model(model_path_, /*language_model_only=*/false);
+  EXPECT_EQ(model.model_type, "qwen3_5_text");
+  EXPECT_FALSE(model.multimodal);
+}
+
+#if defined(USE_NPU)
+TEST_F(CheckpointLoaderTest,
+       OptionalVisionUsesCheckpointConfigAndLanguageOverride) {
+  const auto config_path = model_path_ / "config.json";
+  for (const char* type : {"glm5_3_flash", "deepseek_v41", "minimax_m3_vl"}) {
+    SCOPED_TRACE(type);
+    nlohmann::json config = {{"model_type", type}};
+    std::ofstream(config_path) << config;
+    EXPECT_FALSE(
+        resolve_checkpoint_model(model_path_, /*language_model_only=*/false)
+            .multimodal);
+    config["vision_config"] = {{"depth", 24}};
+    std::ofstream(config_path) << config;
+    EXPECT_TRUE(
+        resolve_checkpoint_model(model_path_, /*language_model_only=*/false)
+            .multimodal);
+    EXPECT_FALSE(
+        resolve_checkpoint_model(model_path_, /*language_model_only=*/true)
+            .multimodal);
+  }
+}
+
+TEST_F(CheckpointLoaderTest, DeepSeekOcrAliasWorksWithoutVisionConfig) {
+  const auto config_path = model_path_ / "config.json";
+  std::ofstream(config_path)
+      << R"({"model_type":"deepseek_vl_v2","architectures":["DeepseekOCRForCausalLM"]})";
+  EXPECT_TRUE(
+      resolve_checkpoint_model(model_path_, /*language_model_only=*/false)
+          .multimodal);
+}
+#endif
+
+TEST_F(CheckpointLoaderTest, DetectedAndTextOnlyLoadersCanCoexist) {
   if (!ModelRegistry::get_causalvlm_factory(/*name=*/"qwen3_5",
                                             /*implementation=*/"native")) {
     GTEST_SKIP() << "Requires Qwen3.5 vision model registration";
   }
-  auto visual = ModelLoader::create(model_path_.string(), /*backend=*/"vlm");
-  auto text = ModelLoader::create(model_path_.string(), /*backend=*/"llm");
+  const ResolvedModel detected =
+      resolve_checkpoint_model(model_path_, /*language_model_only=*/false);
+  const ResolvedModel language =
+      resolve_checkpoint_model(model_path_, /*language_model_only=*/true);
+  EXPECT_EQ(detected.model_type, "qwen3_5");
+  EXPECT_EQ(language.model_type, "qwen3_5_text");
+  auto visual = ModelLoader::create(model_path_.string(), detected.multimodal);
+  auto text = ModelLoader::create(model_path_.string(), language.multimodal);
 
   EXPECT_TRUE(visual->model_args().supports_multimodal());
   EXPECT_FALSE(text->model_args().supports_multimodal());
@@ -178,7 +225,7 @@ TEST_F(HFModelLoaderBackendTest, ExplicitVlmAndTextLoadersCanCoexist) {
   EXPECT_EQ(text->model_args().mm_hidden_size(), 0);
 }
 
-TEST_F(HFModelLoaderBackendTest, ValidatesResolvedLinearAttentionHeadDims) {
+TEST_F(CheckpointLoaderTest, ValidatesResolvedLinearAttentionHeadDims) {
   const auto config_path = model_path_ / "config.json";
   JsonReader reader;
   ASSERT_TRUE(reader.parse(config_path.string()));
@@ -186,7 +233,7 @@ TEST_F(HFModelLoaderBackendTest, ValidatesResolvedLinearAttentionHeadDims) {
   auto& text_config = config.at("text_config");
 
   ModelArgs defaults;
-  ASSERT_TRUE(load_hf_model_args(model_path_, /*backend=*/"llm", &defaults));
+  ASSERT_TRUE(load_hf_model_args(model_path_, /*multimodal=*/false, &defaults));
   EXPECT_EQ(defaults.linear_key_head_dim(), 128);
   EXPECT_EQ(defaults.linear_value_head_dim(), 128);
 
@@ -194,7 +241,8 @@ TEST_F(HFModelLoaderBackendTest, ValidatesResolvedLinearAttentionHeadDims) {
   text_config["linear_value_head_dim"] = 128;
   std::ofstream(config_path) << config;
   ModelArgs asymmetric;
-  ASSERT_TRUE(load_hf_model_args(model_path_, /*backend=*/"llm", &asymmetric));
+  ASSERT_TRUE(
+      load_hf_model_args(model_path_, /*multimodal=*/false, &asymmetric));
   EXPECT_EQ(asymmetric.linear_key_head_dim(), 64);
   EXPECT_EQ(asymmetric.linear_value_head_dim(), 128);
 
@@ -202,17 +250,17 @@ TEST_F(HFModelLoaderBackendTest, ValidatesResolvedLinearAttentionHeadDims) {
   std::ofstream(config_path) << config;
   ModelArgs invalid_key;
   EXPECT_FALSE(
-      load_hf_model_args(model_path_, /*backend=*/"llm", &invalid_key));
+      load_hf_model_args(model_path_, /*multimodal=*/false, &invalid_key));
 
   text_config["linear_key_head_dim"] = 64;
   text_config["linear_value_head_dim"] = -1;
   std::ofstream(config_path) << config;
   ModelArgs invalid_value;
   EXPECT_FALSE(
-      load_hf_model_args(model_path_, /*backend=*/"llm", &invalid_value));
+      load_hf_model_args(model_path_, /*multimodal=*/false, &invalid_value));
 }
 
-TEST_F(HFModelLoaderBackendTest, ResolvesCompleteAttentionLayerTypes) {
+TEST_F(CheckpointLoaderTest, ResolvesCompleteAttentionLayerTypes) {
   const auto config_path = model_path_ / "config.json";
   JsonReader reader;
   ASSERT_TRUE(reader.parse(config_path.string()));
@@ -223,7 +271,7 @@ TEST_F(HFModelLoaderBackendTest, ResolvesCompleteAttentionLayerTypes) {
   std::ofstream(config_path) << config;
 
   ModelArgs implicit;
-  ASSERT_TRUE(load_hf_model_args(model_path_, /*backend=*/"llm", &implicit));
+  ASSERT_TRUE(load_hf_model_args(model_path_, /*multimodal=*/false, &implicit));
   EXPECT_EQ(implicit.layer_types(),
             (std::vector<std::string>{"linear_attention", "full_attention"}));
 
@@ -231,12 +279,12 @@ TEST_F(HFModelLoaderBackendTest, ResolvesCompleteAttentionLayerTypes) {
   std::ofstream(config_path) << config;
   ModelArgs explicit_types;
   ASSERT_TRUE(
-      load_hf_model_args(model_path_, /*backend=*/"llm", &explicit_types));
+      load_hf_model_args(model_path_, /*multimodal=*/false, &explicit_types));
   EXPECT_EQ(explicit_types.layer_types(),
             (std::vector<std::string>{"full_attention", "linear_attention"}));
 }
 
-TEST_F(HFModelLoaderBackendTest, RejectsInvalidAttentionLayerTypes) {
+TEST_F(CheckpointLoaderTest, RejectsInvalidAttentionLayerTypes) {
   const auto config_path = model_path_ / "config.json";
   JsonReader reader;
   ASSERT_TRUE(reader.parse(config_path.string()));
@@ -251,11 +299,11 @@ TEST_F(HFModelLoaderBackendTest, RejectsInvalidAttentionLayerTypes) {
     text_config["layer_types"] = layer_types;
     std::ofstream(config_path) << config;
     ModelArgs args;
-    EXPECT_FALSE(load_hf_model_args(model_path_, /*backend=*/"llm", &args));
+    EXPECT_FALSE(load_hf_model_args(model_path_, /*multimodal=*/false, &args));
   }
 }
 
-TEST_F(HFModelLoaderBackendTest, VlmBackendKeepsTextOnlyCheckpointTextOnly) {
+TEST_F(CheckpointLoaderTest, LoadsTextCheckpointWithoutVision) {
   std::ofstream(model_path_ / "config.json") << R"json({
     "architectures": ["Qwen3_5ForCausalLM"],
     "model_type": "qwen3_5_text",
@@ -266,7 +314,9 @@ TEST_F(HFModelLoaderBackendTest, VlmBackendKeepsTextOnlyCheckpointTextOnly) {
     "head_dim": 4,
     "vocab_size": 32
   })json";
-  auto loader = ModelLoader::create(model_path_.string(), /*backend=*/"vlm");
+  const auto model =
+      resolve_checkpoint_model(model_path_, /*language_model_only=*/false);
+  auto loader = ModelLoader::create(model_path_.string(), model.multimodal);
 
   EXPECT_FALSE(loader->model_args().supports_multimodal());
   EXPECT_EQ(loader->model_args().model_type(), "qwen3_5_text");
@@ -285,7 +335,7 @@ TEST(HFModelLoaderTest, DisplayNameDoesNotOverrideNestedModelType) {
   EXPECT_EQ(get_model_type(reader, "/tmp/draft-checkpoint"), "qwen3");
 }
 
-TEST(HFModelLoaderTest, Qwen35DenseBackendAwareModelTypeSelection) {
+TEST(HFModelLoaderTest, Qwen35DenseModelTypeSelection) {
   JsonReader reader;
   ASSERT_TRUE(reader.parse_text(R"json(
     {
@@ -304,15 +354,14 @@ TEST(HFModelLoaderTest, Qwen35DenseBackendAwareModelTypeSelection) {
 
   const std::filesystem::path fake_model_path("/tmp/Qwen3.5-9B");
   EXPECT_EQ(get_model_type(reader, fake_model_path), "qwen3_5_text");
-  EXPECT_EQ(get_model_type(reader, fake_model_path, ModelLoadMode::TEXT_ONLY),
+  EXPECT_EQ(get_model_type(reader, fake_model_path, /*multimodal=*/false),
             "qwen3_5_text");
-  EXPECT_EQ(
-      get_model_type(reader, fake_model_path, ModelLoadMode::ALLOW_MULTIMODAL),
-      "qwen3_5");
-  EXPECT_EQ(ModelRegistry::get_model_backend("qwen3_5_text"), "llm");
+  EXPECT_EQ(get_model_type(reader, fake_model_path, /*multimodal=*/true),
+            "qwen3_5");
+  EXPECT_NE(ModelRegistry::get_model_args_loader("qwen3_5_text"), nullptr);
 }
 
-TEST(HFModelLoaderTest, Qwen35MoeBackendAwareModelTypeSelection) {
+TEST(HFModelLoaderTest, Qwen35MoeModelTypeSelection) {
   JsonReader reader;
   ASSERT_TRUE(reader.parse_text(R"json(
     {
@@ -333,12 +382,11 @@ TEST(HFModelLoaderTest, Qwen35MoeBackendAwareModelTypeSelection) {
 
   const std::filesystem::path fake_model_path("/tmp/Qwen3.5-MoE");
   EXPECT_EQ(get_model_type(reader, fake_model_path), "qwen3_5_moe_text");
-  EXPECT_EQ(get_model_type(reader, fake_model_path, ModelLoadMode::TEXT_ONLY),
+  EXPECT_EQ(get_model_type(reader, fake_model_path, /*multimodal=*/false),
             "qwen3_5_moe_text");
-  EXPECT_EQ(
-      get_model_type(reader, fake_model_path, ModelLoadMode::ALLOW_MULTIMODAL),
-      "qwen3_5_moe");
-  EXPECT_EQ(ModelRegistry::get_model_backend("qwen3_5_moe_text"), "llm");
+  EXPECT_EQ(get_model_type(reader, fake_model_path, /*multimodal=*/true),
+            "qwen3_5_moe");
+  EXPECT_NE(ModelRegistry::get_model_args_loader("qwen3_5_moe_text"), nullptr);
 }
 
 #if defined(USE_MLU)
@@ -376,7 +424,7 @@ TEST(HFModelLoaderTest, Glm5NextRootArgsLoadNativeMluFields) {
 }
 
 TEST(HFModelLoaderTest, Glm5NextRootTypeHasNativeMluRegistration) {
-  EXPECT_EQ(ModelRegistry::get_model_backend("glm5_next"), "llm");
+  EXPECT_NE(ModelRegistry::get_model_args_loader("glm5_next"), nullptr);
   CausalLMFactory factory = ModelRegistry::get_causallm_factory(
       /*name=*/"glm5_next", /*implementation=*/"native");
   EXPECT_TRUE(static_cast<bool>(factory));
@@ -476,7 +524,7 @@ TEST(HFModelLoaderTest, Eagle3DraftVocabSizeWinsOverFullVocab) {
 #endif
 
 #if defined(USE_NPU)
-TEST_F(HFModelLoaderBackendTest, RejectsInvalidIndexerSchedules) {
+TEST_F(CheckpointLoaderTest, RejectsInvalidIndexerSchedules) {
   const auto config_path = model_path_ / "config.json";
   for (const std::vector<std::string>& types :
        {std::vector<std::string>{"full"},
@@ -491,29 +539,29 @@ TEST_F(HFModelLoaderBackendTest, RejectsInvalidIndexerSchedules) {
           {"linear_attn_config", {{"num_heads", 4}, {"head_dim", 128}}},
           {"indexer_types", types}}}};
     ModelArgs args;
-    EXPECT_FALSE(load_hf_model_args(model_path_, /*backend=*/"llm", &args));
+    EXPECT_FALSE(load_hf_model_args(model_path_, /*multimodal=*/false, &args));
   }
 }
 
-TEST_F(HFModelLoaderBackendTest, ValidatesLayerAndIndexerCounts) {
+TEST_F(CheckpointLoaderTest, ValidatesLayerAndIndexerCounts) {
   const auto config_path = model_path_ / "config.json";
   nlohmann::json config = {{"model_type", "glm_moe_dsa_mtp"},
                            {"num_hidden_layers", 0},
                            {"index_n_heads", 32}};
   std::ofstream(config_path) << config;
   ModelArgs empty;
-  EXPECT_FALSE(load_hf_model_args(model_path_, /*backend=*/"llm", &empty));
+  EXPECT_FALSE(load_hf_model_args(model_path_, /*multimodal=*/false, &empty));
 
   config["num_hidden_layers"] = 1;
   config["index_n_heads"] = -1;
   std::ofstream(config_path) << config;
   ModelArgs invalid;
-  EXPECT_FALSE(load_hf_model_args(model_path_, /*backend=*/"llm", &invalid));
+  EXPECT_FALSE(load_hf_model_args(model_path_, /*multimodal=*/false, &invalid));
 
   config["index_n_heads"] = 0;
   std::ofstream(config_path) << config;
   ModelArgs dense;
-  ASSERT_TRUE(load_hf_model_args(model_path_, /*backend=*/"llm", &dense));
+  ASSERT_TRUE(load_hf_model_args(model_path_, /*multimodal=*/false, &dense));
   CacheLayoutOptions options;
   options.block_size = 128;
   const ModelCacheLayout layout(dense, options);
@@ -521,7 +569,7 @@ TEST_F(HFModelLoaderBackendTest, ValidatesLayerAndIndexerCounts) {
   EXPECT_TRUE(layout.indexer_layers().empty());
 }
 
-TEST_F(HFModelLoaderBackendTest, KeepsStepReuseSeparateFromLayerSharing) {
+TEST_F(CheckpointLoaderTest, KeepsStepReuseSeparateFromLayerSharing) {
   std::ofstream(model_path_ / "config.json") << R"json({
     "model_type": "glm_moe_dsa_mtp",
     "num_hidden_layers": 1,
@@ -529,7 +577,7 @@ TEST_F(HFModelLoaderBackendTest, KeepsStepReuseSeparateFromLayerSharing) {
     "index_share_for_mtp_iteration": true
   })json";
   ModelArgs args;
-  ASSERT_TRUE(load_hf_model_args(model_path_, /*backend=*/"llm", &args));
+  ASSERT_TRUE(load_hf_model_args(model_path_, /*multimodal=*/false, &args));
   EXPECT_EQ(args.index_topk_pattern(), "S");
   EXPECT_TRUE(args.index_share_for_mtp_iteration());
   CacheLayoutOptions options;
@@ -563,7 +611,7 @@ TEST(HFModelLoaderTest, AppendedMtpDoesNotInheritBackboneIndexerSharing) {
   EXPECT_EQ(layout.layer(1).topk_source, 1);
 }
 
-TEST_F(HFModelLoaderBackendTest, ResolvesGlmPagedAttentionLabels) {
+TEST_F(CheckpointLoaderTest, ResolvesGlmPagedAttentionLabels) {
   std::ofstream(model_path_ / "config.json") << R"json({
     "model_type": "glm5_next",
     "text_config": {
@@ -576,7 +624,7 @@ TEST_F(HFModelLoaderBackendTest, ResolvesGlmPagedAttentionLabels) {
     }
   })json";
   ModelArgs args;
-  ASSERT_TRUE(load_hf_model_args(model_path_, /*backend=*/"llm", &args));
+  ASSERT_TRUE(load_hf_model_args(model_path_, /*multimodal=*/false, &args));
   EXPECT_EQ(args.layer_types(),
             (std::vector<std::string>{"linear_attention",
                                       "deepseek_sparse_attention",
@@ -584,8 +632,7 @@ TEST_F(HFModelLoaderBackendTest, ResolvesGlmPagedAttentionLabels) {
                                       "deepseek_sparse_attention"}));
 }
 
-TEST_F(HFModelLoaderBackendTest,
-       Glm5NextAppendedMtpMatchesExportedCacheLayout) {
+TEST_F(CheckpointLoaderTest, Glm5NextAppendedMtpMatchesExportedCacheLayout) {
   const auto adapt_args =
       build_draft_model_args_adapter(/*algorithm=*/"mTp", /*model_impl=*/{});
   std::ofstream(model_path_ / "config.json") << R"json({
@@ -602,8 +649,8 @@ TEST_F(HFModelLoaderBackendTest,
       }
     }
   })json";
-  auto appended =
-      ModelLoader::create(model_path_.string(), /*backend=*/"llm", adapt_args);
+  auto appended = ModelLoader::create(
+      model_path_.string(), /*multimodal=*/false, adapt_args);
   const ModelArgs& appended_args = appended->model_args();
   EXPECT_EQ(appended_args.model_type(), "glm5_next_mtp");
   EXPECT_EQ(appended_args.mtp_start_layer_idx(), 45);
@@ -626,8 +673,8 @@ TEST_F(HFModelLoaderBackendTest,
       }
     }
   })json";
-  auto exported =
-      ModelLoader::create(model_path_.string(), /*backend=*/"llm", adapt_args);
+  auto exported = ModelLoader::create(
+      model_path_.string(), /*multimodal=*/false, adapt_args);
   const ModelArgs& exported_args = exported->model_args();
   EXPECT_EQ(exported_args.mtp_start_layer_idx(), -1);
 
@@ -656,8 +703,7 @@ TEST_F(HFModelLoaderBackendTest,
   EXPECT_EQ(appended_shape.index_cache_shape(),
             exported_shape.index_cache_shape());
 }
-TEST_F(HFModelLoaderBackendTest,
-       Glm5NextNativeMtpRejectsUnsupportedLayerCount) {
+TEST_F(CheckpointLoaderTest, Glm5NextNativeMtpRejectsUnsupportedLayerCount) {
   std::ofstream(model_path_ / "config.json") << R"json({
     "model_type": "glm5_next",
     "text_config": {
@@ -668,12 +714,12 @@ TEST_F(HFModelLoaderBackendTest,
   })json";
   const auto adapt_args =
       build_draft_model_args_adapter(/*algorithm=*/"MTP", /*model_impl=*/{});
-  EXPECT_DEATH(
-      ModelLoader::create(model_path_.string(), /*backend=*/"llm", adapt_args),
-      "exactly one");
+  EXPECT_DEATH(ModelLoader::create(
+                   model_path_.string(), /*multimodal=*/false, adapt_args),
+               "exactly one");
 }
 #if defined(USE_NPU)
-TEST_F(HFModelLoaderBackendTest, Glm5DSparkSpeculatorsArgsPreserveMlaGeometry) {
+TEST_F(CheckpointLoaderTest, Glm5DSparkSpeculatorsArgsPreserveMlaGeometry) {
   std::ofstream(model_path_ / "config.json") << R"json({
     "architectures": ["Glm5DSparkForCausalLM"],
     "speculators_model_type": "dspark",
@@ -697,7 +743,7 @@ TEST_F(HFModelLoaderBackendTest, Glm5DSparkSpeculatorsArgsPreserveMlaGeometry) {
     }
   })json";
   ModelArgs args;
-  ASSERT_TRUE(load_hf_model_args(model_path_, /*backend=*/"llm", &args));
+  ASSERT_TRUE(load_hf_model_args(model_path_, /*multimodal=*/false, &args));
   EXPECT_EQ(args.model_type(), "glm5_dspark");
   EXPECT_EQ(args.dtype(), "bfloat16");
   EXPECT_EQ(args.n_layers(), 5);
@@ -713,7 +759,7 @@ TEST_F(HFModelLoaderBackendTest, Glm5DSparkSpeculatorsArgsPreserveMlaGeometry) {
 }
 #endif
 
-TEST_F(HFModelLoaderBackendTest, Qwen3DSparkLoadsSlidingWindow) {
+TEST_F(CheckpointLoaderTest, Qwen3DSparkLoadsSlidingWindow) {
   const auto adapt_args =
       build_draft_model_args_adapter(/*algorithm=*/"dspark", /*model_impl=*/{});
   using Case = std::tuple<int32_t, std::optional<bool>, int32_t>;
@@ -729,7 +775,7 @@ TEST_F(HFModelLoaderBackendTest, Qwen3DSparkLoadsSlidingWindow) {
         {"speculators_model_type", "dspark"},
         {"transformer_layer_config", std::move(layer_config)}};
     auto loader = ModelLoader::create(
-        model_path_.string(), /*backend=*/"llm", adapt_args);
+        model_path_.string(), /*multimodal=*/false, adapt_args);
     EXPECT_EQ(loader->model_args().sliding_window(), expected_window);
     EXPECT_EQ(loader->model_args().attention_args().causal(),
               causal.value_or(false));
@@ -839,7 +885,7 @@ TEST(HFModelLoaderTest, GlmMoeDsaMtpPreservesLayerTypeMetadata) {
   EXPECT_EQ(args.mlp_layer_types(), std::vector<std::string>({"dense"}));
   EXPECT_EQ(args.index_topk_pattern(), "S");
 }
-TEST_F(HFModelLoaderBackendTest, DeepseekV4DSparkModelArgsFrom0731Config) {
+TEST_F(CheckpointLoaderTest, DeepseekV4DSparkModelArgsFrom0731Config) {
   std::ofstream(model_path_ / "config.json") << R"json(
     {
       "model_type": "deepseek_v4",
@@ -856,8 +902,8 @@ TEST_F(HFModelLoaderBackendTest, DeepseekV4DSparkModelArgsFrom0731Config) {
   )json";
   const auto adapt_args =
       build_draft_model_args_adapter(/*algorithm=*/"dspark", /*model_impl=*/{});
-  auto loader =
-      ModelLoader::create(model_path_.string(), /*backend=*/"llm", adapt_args);
+  auto loader = ModelLoader::create(
+      model_path_.string(), /*multimodal=*/false, adapt_args);
   const auto& args = loader->model_args();
   EXPECT_EQ(args.model_type(), "deepseek_v4_dspark");
   EXPECT_EQ(args.n_layers(), 3);
@@ -947,7 +993,7 @@ TEST(HFModelLoaderDeathTest, DeepseekV41RejectsMismatchedSwaWindow) {
 #endif
 
 #if defined(USE_NPU) || defined(USE_MLU)
-TEST_F(HFModelLoaderBackendTest, Qwen35MtpModelArgsFromDraftConfig) {
+TEST_F(CheckpointLoaderTest, Qwen35MtpModelArgsFromDraftConfig) {
   for (const auto& [model_type, n_layers] :
        {std::pair{"qwen3_5_mtp", 1}, std::pair{"qwen3_5_moe_mtp", 2}}) {
     SCOPED_TRACE(model_type);
@@ -960,7 +1006,7 @@ TEST_F(HFModelLoaderBackendTest, Qwen35MtpModelArgsFromDraftConfig) {
                                     /*value=*/"linear_attention")}}}};
 
     ModelArgs args;
-    ASSERT_TRUE(load_hf_model_args(model_path_, /*backend=*/"llm", &args));
+    ASSERT_TRUE(load_hf_model_args(model_path_, /*multimodal=*/false, &args));
     EXPECT_EQ(args.model_type(), model_type);
     EXPECT_EQ(args.num_nextn_predict_layers(), n_layers);
     EXPECT_EQ(args.n_layers(), n_layers);
@@ -969,7 +1015,7 @@ TEST_F(HFModelLoaderBackendTest, Qwen35MtpModelArgsFromDraftConfig) {
   }
 }
 
-TEST_F(HFModelLoaderBackendTest, Qwen35MtpUsesFullAttentionPredictionLayers) {
+TEST_F(CheckpointLoaderTest, Qwen35MtpUsesFullAttentionPredictionLayers) {
   for (const auto& [target_type, draft_type] :
        {std::pair{"qwen3_5_text", "qwen3_5_mtp"},
         std::pair{"qwen3_5_moe_text", "qwen3_5_moe_mtp"}}) {
@@ -987,7 +1033,7 @@ TEST_F(HFModelLoaderBackendTest, Qwen35MtpUsesFullAttentionPredictionLayers) {
     const auto adapt_args =
         build_draft_model_args_adapter(/*algorithm=*/"mTp", /*model_impl=*/{});
     auto loader = ModelLoader::create(
-        model_path_.string(), /*backend=*/"llm", adapt_args);
+        model_path_.string(), /*multimodal=*/false, adapt_args);
     const ModelArgs& args = loader->model_args();
     EXPECT_EQ(args.model_type(), draft_type);
     EXPECT_EQ(args.n_layers(), 2);
@@ -997,7 +1043,7 @@ TEST_F(HFModelLoaderBackendTest, Qwen35MtpUsesFullAttentionPredictionLayers) {
 #endif
 
 #if defined(USE_CUDA)
-TEST_F(HFModelLoaderBackendTest, MiMoMtpModelArgsFromExportedConfig) {
+TEST_F(CheckpointLoaderTest, MiMoMtpModelArgsFromExportedConfig) {
   // export_mtp.py sets num_hidden_layers = mtp_layer_count (1) in the exported
   // config, matching mtp_layers.0.* weight layout loaded by MiMoMtpModelImpl.
   std::ofstream(model_path_ / "config.json") << R"json(
@@ -1014,7 +1060,7 @@ TEST_F(HFModelLoaderBackendTest, MiMoMtpModelArgsFromExportedConfig) {
   )json";
 
   ModelArgs args;
-  ASSERT_TRUE(load_hf_model_args(model_path_, /*backend=*/"llm", &args));
+  ASSERT_TRUE(load_hf_model_args(model_path_, /*multimodal=*/false, &args));
   EXPECT_EQ(args.model_type(), "mimo_mtp");
   EXPECT_EQ(args.n_layers(), 1);
   EXPECT_EQ(args.n_heads(), 32);
@@ -1216,7 +1262,7 @@ TEST(HFModelLoaderTest, RejectUnsupportedCompressedTensorsScheme) {
 }
 
 #if defined(USE_NPU)
-TEST_F(HFModelLoaderBackendTest, LoadsSpeculatorsEagle3Draft) {
+TEST_F(CheckpointLoaderTest, LoadsSpeculatorsEagle3Draft) {
   const std::pair<nlohmann::json, bool> cases[] = {
       {{{"model_type", "qwen3"}}, true},
       {{{"model_type", "qwen3"}, {"use_qk_norm", false}}, false},
@@ -1228,17 +1274,17 @@ TEST_F(HFModelLoaderBackendTest, LoadsSpeculatorsEagle3Draft) {
                           {"speculators_model_type", "eagle3"},
                           {"transformer_layer_config", layer_config}};
     ModelArgs args;
-    ASSERT_TRUE(load_hf_model_args(model_path_, /*backend=*/"llm", &args));
+    ASSERT_TRUE(load_hf_model_args(model_path_, /*multimodal=*/false, &args));
     EXPECT_EQ(args.model_type(), "qwen3_eagle3");
     EXPECT_EQ(args.use_qk_norm(), use_qk_norm);
   }
 }
 
-TEST_F(HFModelLoaderBackendTest, RejectsEagle3WithoutLayerConfig) {
+TEST_F(CheckpointLoaderTest, RejectsEagle3WithoutLayerConfig) {
   std::ofstream(model_path_ / "config.json")
       << R"json({"model_type":"speculators","speculators_model_type":"eagle3"})json";
   ModelArgs args;
-  EXPECT_DEATH(load_hf_model_args(model_path_, /*backend=*/"llm", &args),
+  EXPECT_DEATH(load_hf_model_args(model_path_, /*multimodal=*/false, &args),
                "transformer_layer_config");
 }
 #endif

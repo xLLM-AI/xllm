@@ -65,7 +65,7 @@ class Options {
   PROPERTY(int32_t, random_seed) = -1;
 
   // Master captures the startup model implementation for validation and
-  // runtime. The offline VLM binding uses this field to select the startup
+  // runtime. The offline LLM binding uses this field to select the startup
   // implementation.
   PROPERTY(std::string, model_impl);
 
@@ -76,8 +76,8 @@ class Options {
 
   PROPERTY(std::optional<std::string>, draft_model_path);
 
-  // model backend
-  PROPERTY(std::string, backend);
+  // Resolved before workers open their transport channels.
+  PROPERTY(bool, multimodal) = false;
 
   // max image num per prompt, default 8
   PROPERTY(int32_t, limit_image_per_prompt) = 8;

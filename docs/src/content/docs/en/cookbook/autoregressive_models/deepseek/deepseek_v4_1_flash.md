@@ -63,7 +63,7 @@ The service reads the context length limit from the checkpoint configuration. Th
 
 ### Image inputs
 
-For a checkpoint with vision weights, add `--backend=vlm` to load one copy of the vision encoder and projector on each target rank. The text backend skips these weights. The encoder supports images only. Set `--limit_image_per_prompt` to cover all the images in the conversation, including tool results.
+When the checkpoint includes a vision configuration, each target rank loads one copy of the vision encoder and projector. Pass `--language_model_only` to skip these weights. The encoder supports images only. Set `--limit_image_per_prompt` to cover all the images in the conversation, including tool results.
 
 With OpenAI Chat, return an `image_url` block in the tool message’s `content` array and keep the matching `tool_call_id`. With Anthropic Messages, place the image in `tool_result.content` and keep the corresponding `tool_use_id`.
 

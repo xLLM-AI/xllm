@@ -218,7 +218,7 @@ PyExecutorImpl::PyExecutorImpl(CausalLM* model,
       py::module_::import("xllm.python.model_executor.executor");
   py::dict executor_config =
       py_causal_lm_->model_config().attr(/*key=*/"copy")();
-  executor_config["backend"] = options.backend();
+  executor_config["enable_vision"] = args.supports_multimodal();
   executor_config["kv_cache_dtype"] = options.kv_cache_dtype();
   executor_config["indexer_cache_dtype"] = options.indexer_cache_dtype();
   executor_config["block_size"] = options.block_size();

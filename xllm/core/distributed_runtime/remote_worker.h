@@ -106,10 +106,7 @@ class RemoteWorker : public WorkerClient {
   const torch::Device& device() const override;
 
   folly::SemiFuture<std::optional<RawForwardOutput>>
-  get_last_llm_step_result_async() override;
-
-  folly::SemiFuture<std::optional<RawForwardOutput>>
-  get_last_vlm_step_result_async() override;
+  get_last_step_result_async() override;
 
   // Check if the connection to worker is healthy
   bool check_health();

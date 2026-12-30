@@ -13,46 +13,51 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "embed_worker_impl.h"
+#include "core/runtime/embed_llm_worker_impl.h"
 
-// #include <c10/core/Device.h>
 #include <c10/core/DeviceGuard.h>
-#include <folly/Unit.h>
-#include <folly/futures/Future.h>
 #include <glog/logging.h>
 #include <torch/torch.h>
 
 #include <memory>
 #include <optional>
+#include <utility>
 
 #include "common/metrics.h"
+#include "core/framework/config/load_config.h"
 #include "core/kv_cache/storage/kv_cache.h"
+#include "core/runtime/options.h"
 #include "framework/model/model_params.h"
-#include "framework/state_dict/state_dict.h"
 #include "models/model_registry.h"
 #include "util/timer.h"
 
 namespace xllm {
 
-EmbedWorkerImpl::EmbedWorkerImpl(const ParallelArgs& parallel_args,
-                                 const torch::Device& device,
-                                 const runtime::Options& options)
+EmbedLLMWorkerImpl::EmbedLLMWorkerImpl(const ParallelArgs& parallel_args,
+                                       const torch::Device& device,
+                                       const runtime::Options& options)
     : WorkerImpl(parallel_args, device, options) {}
 
-bool EmbedWorkerImpl::init_model(ModelContext& context) {
+bool EmbedLLMWorkerImpl::init_model(ModelContext& context) {
   CHECK(model_ == nullptr) << "Model is already initialized.";
 
-  // Embedding and generate share the same model factory.
+  context.set_encoder_embedding_mode(false);
   model_ = create_llm_model(context);
-
-  // Dont find model in causal models
   CHECK(model_ != nullptr) << "Failed to create model.";
   model_executor_ = std::make_unique<Executor>(model_.get(), context, options_);
+
   return true;
 }
 
-std::optional<ForwardOutput> EmbedWorkerImpl::step(const ForwardInput& input) {
+std::optional<ForwardOutput> EmbedLLMWorkerImpl::step(
+    const ForwardInput& input) {
+  MULTI_MODEL_STEP_LOCK(LoadConfig::get_instance().enable_vmm_weights());
+
   torch::DeviceGuard device_guard(device_);
+  std::unique_ptr<Stream> stream = device_.current_stream();
+  CHECK(stream->wait_event(input.runtime.metadata_ready_event))
+      << "failed to wait embedding input metadata ready event";
+  auto ret = device_.synchronize_default_stream();
 
   Timer timer;
 
@@ -63,10 +68,9 @@ std::optional<ForwardOutput> EmbedWorkerImpl::step(const ForwardInput& input) {
   auto params = input.input_params.to(device_);
   auto sampling_params = input.sampling_params.to(device_, dtype_);
 
-  // call model executor forward to get hidden states
   auto model_output = model_executor_->forward(
       flatten_tokens, flatten_positions, kv_caches_, params);
-
+  ret = device_.synchronize_default_stream();
   COUNTER_ADD(execution_latency_seconds_model, timer.elapsed_seconds());
 
   if (!driver_) {
@@ -75,27 +79,29 @@ std::optional<ForwardOutput> EmbedWorkerImpl::step(const ForwardInput& input) {
 
   torch::Tensor hidden_states =
       select_hidden_states_for_embedding(model_output);
-
   // driver prepare model output
   ForwardOutput output;
   SampleOutput sample_output;
   if (sampling_params.num_sample_seqs() > 0 &&
       input.sampling_params.is_embeddings()) {
-    // create embeddings
-    timer.reset();
-    auto embeddings =
-        model_->pooler(hidden_states, sampling_params.logits_indices());
-    sample_output.embeddings = embeddings;
-    COUNTER_ADD(execution_latency_seconds_sampling, timer.elapsed_seconds());
-
-    // set sample output to output
-    output.sample_output = sample_output;
-
-    // carry over the sampling params
+    if (options_.multimodal() && options_.enable_return_mm_full_embeddings()) {
+      const auto& q_cu_seq_lens =
+          input.input_params.attention.host.q_cu_seq_lens;
+      sample_output.mm_embeddings.reserve(
+          input.input_params.meta.num_sequences);
+      for (size_t i = 1; i < q_cu_seq_lens.size(); ++i) {
+        sample_output.mm_embeddings.push_back({hidden_states.slice(
+            /*dim=*/0, q_cu_seq_lens[i - 1], q_cu_seq_lens[i])});
+      }
+    } else {
+      sample_output.embeddings =
+          model_->pooler(hidden_states, sampling_params.logits_indices());
+    }
+    output.sample_output = std::move(sample_output);
     output.logprobs = sampling_params.logprobs();
     output.max_top_logprobs = sampling_params.max_top_logprobs();
   }
-  auto ret = device_.synchronize_default_stream();
+  ret = device_.synchronize_default_stream();
   return output;
 }
 

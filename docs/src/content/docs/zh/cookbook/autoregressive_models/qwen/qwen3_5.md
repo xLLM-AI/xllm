@@ -141,7 +141,7 @@ xllm serve "$MODEL_PATH" \
   --enable_shm=true \
   --task="generate" \
   --max_concurrent_requests=8 \
-  --backend llm \
+  --language_model_only \
   --draft_model "$DRAFT_MODEL_PATH" \
   --num_speculative_tokens 3
 ```

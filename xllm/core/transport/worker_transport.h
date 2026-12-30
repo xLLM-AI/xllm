@@ -82,12 +82,7 @@ class WorkerTransport final {
                       const std::string& src_addr,
                       const std::vector<KVTransferMapping>& mappings);
 
-  void execute_llm_model_async(
-      const ForwardInput& input,
-      folly::Promise<std::optional<RawForwardOutput>>& promise,
-      ForwardInputEncoding* encoding = nullptr);
-
-  void execute_vlm_model_async(
+  void execute_model_async(
       const ForwardInput& input,
       folly::Promise<std::optional<RawForwardOutput>>& promise,
       ForwardInputEncoding* encoding = nullptr);
@@ -110,10 +105,7 @@ class WorkerTransport final {
                              std::shared_ptr<PrefetchResult> result,
                              size_t worker_index);
 
-  bool get_last_llm_step_result_async(
-      folly::Promise<std::optional<RawForwardOutput>>& promise);
-
-  bool get_last_vlm_step_result_async(
+  bool get_last_step_result_async(
       folly::Promise<std::optional<RawForwardOutput>>& promise);
 
   // Check if the connection to worker is healthy

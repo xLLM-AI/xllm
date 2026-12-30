@@ -33,8 +33,9 @@ limitations under the License.
 #include "core/common/options.h"
 #include "core/common/rate_limiter.h"
 #include "core/common/types.h"
-#include "core/distributed_runtime/vlm_master.h"
+#include "core/distributed_runtime/llm_master.h"
 #include "core/framework/config/model_config.h"
+#include "core/framework/model_loader/hf_model_config.h"
 #include "core/framework/multimodal/mm_data.h"
 #include "core/framework/request/request_output.h"
 #include "core/framework/request/request_params.h"
@@ -57,7 +58,7 @@ struct OfflineMasterDeleter {
   }
 };
 
-using OfflineMaster = std::unique_ptr<VLMMaster, OfflineMasterDeleter>;
+using OfflineMaster = std::unique_ptr<LLMMaster, OfflineMasterDeleter>;
 
 // Like the HTTP entry point, each offline submission transfers one slot
 // per input to the request factory, including its error paths.
@@ -82,7 +83,7 @@ void admit_requests(Master& master,
 }
 
 template <typename Input>
-void submit_request(VLMMaster& master,
+void submit_request(LLMMaster& master,
                     Input input,
                     std::optional<std::vector<int32_t>> tokens,
                     RequestParams params,
@@ -97,7 +98,7 @@ void submit_request(VLMMaster& master,
 }
 
 template <typename Input>
-void submit_batch(VLMMaster& master,
+void submit_batch(LLMMaster& master,
                   std::vector<Input> inputs,
                   std::vector<RequestParams> params,
                   BatchOutputCallback callback) {
@@ -106,7 +107,7 @@ void submit_batch(VLMMaster& master,
       std::move(inputs), std::move(params), std::move(callback));
 }
 
-void bind_generation_methods(py::class_<VLMMaster, OfflineMaster>& master) {
+void bind_generation_methods(py::class_<LLMMaster, OfflineMaster>& master) {
   master
       .def("handle_request",
            &submit_request<std::string>,
@@ -120,16 +121,16 @@ void bind_generation_methods(py::class_<VLMMaster, OfflineMaster>& master) {
       .def("handle_batch_request",
            &submit_batch<ChatMessages>,
            py::call_guard<py::gil_scoped_release>())
-      .def("run", &VLMMaster::run, py::call_guard<py::gil_scoped_release>())
+      .def("run", &LLMMaster::run, py::call_guard<py::gil_scoped_release>())
       .def("generate",
-           &VLMMaster::generate,
+           &LLMMaster::generate,
            py::call_guard<py::gil_scoped_release>())
       .def("options",
-           &VLMMaster::options,
+           &LLMMaster::options,
            py::call_guard<py::gil_scoped_release>())
       .def(
           "build_sample_slots",
-          [](const VLMMaster& self,
+          [](const LLMMaster& self,
              const std::string& request_id,
              const std::string& prompt,
              const std::string& literal) {
@@ -143,7 +144,7 @@ void bind_generation_methods(py::class_<VLMMaster, OfflineMaster>& master) {
           py::arg("literal"),
           py::call_guard<py::gil_scoped_release>())
       .def("get_rate_limiter",
-           &VLMMaster::get_rate_limiter,
+           &LLMMaster::get_rate_limiter,
            py::return_value_policy::reference_internal,
            py::call_guard<py::gil_scoped_release>());
 }
@@ -156,12 +157,31 @@ PYBIND11_MODULE(xllm_export, m) {
   // 1. export Options
   py::class_<Options>(m, "Options")
       .def(py::init())
+      .def(
+          py::init([](const std::string& model_path, bool language_model_only) {
+            const auto model =
+                resolve_checkpoint_model(model_path, language_model_only);
+            if (model.model_type.empty()) {
+              throw py::value_error(
+                  "LLM requires a config.json with model_type");
+            }
+            if (!ModelRegistry::get_model_args_loader(
+                    canonical_model_registration_name(model.model_type))) {
+              throw py::value_error("Unsupported model_type: " +
+                                    model.model_type);
+            }
+            auto options = std::make_unique<Options>();
+            options->model_path(model_path).multimodal(model.multimodal);
+            return options;
+          }),
+          py::arg("model_path"),
+          py::arg("language_model_only") = false)
       .def_readwrite("model_path", &Options::model_path_)
       .def_readwrite("random_seed", &Options::random_seed_)
       .def_readwrite("model_impl", &Options::model_impl_)
       .def_readwrite("extension_impl", &Options::extension_impl_)
       .def_readwrite("draft_model_path", &Options::draft_model_path_)
-      .def_readwrite("backend", &Options::backend_)
+      .def_readonly("multimodal", &Options::multimodal_)
       .def_readwrite("limit_image_per_prompt",
                      &Options::limit_image_per_prompt_)
       .def_readwrite("block_size", &Options::block_size_)
@@ -472,24 +492,25 @@ PYBIND11_MODULE(xllm_export, m) {
         return ss.str();
       });
 
-  // 13. export VLMMaster
+  // 13. export LLMMaster
   // The offline Python API has no command-line flags, so Options.model_impl
   // is the only way to select the Python model executor there. Mirror it into
   // startup ModelConfig before Master captures it. Legacy loaders still
   // read ModelConfig.
-  py::class_<VLMMaster, OfflineMaster> vlm(m, "VLMMaster");
-  bind_generation_methods(vlm);
-  vlm.def(py::init([](const Options& options) {
+  py::class_<LLMMaster, OfflineMaster> llm(m, "LLMMaster");
+  bind_generation_methods(llm);
+  llm.def("supports_multimodal", &LLMMaster::supports_multimodal);
+  llm.def(py::init([](const Options& options) {
             if (!options.model_impl().empty()) {
               ModelConfig::get_instance().model_impl(options.model_impl());
             }
-            return OfflineMaster(new VLMMaster(options));
+            return OfflineMaster(new LLMMaster(options));
           }),
           py::arg("options"),
           py::call_guard<py::gil_scoped_release>())
       .def(
           "handle_batch_request",
-          [](VLMMaster& master,
+          [](LLMMaster& master,
              std::vector<std::string> prompts,
              std::vector<MMData> data,
              std::vector<RequestParams> params,
@@ -506,7 +527,7 @@ PYBIND11_MODULE(xllm_export, m) {
       // applying the chat template via the messages-based request path.
       .def(
           "handle_batch_request_with_image_urls",
-          [](VLMMaster& master,
+          [](LLMMaster& master,
              std::vector<std::string> prompts,
              std::vector<std::vector<std::string>> urls,
              std::vector<RequestParams> params,
@@ -518,19 +539,9 @@ PYBIND11_MODULE(xllm_export, m) {
                                                         std::move(callback));
           },
           py::call_guard<py::gil_scoped_release>())
-      .def("__repr__", [](const VLMMaster& self) {
-        return self.options().backend() == "llm"
-                   ? "LLMMaster({})"_s.format(self.options())
-                   : "VLMMaster({})"_s.format(self.options());
+      .def("__repr__", [](const LLMMaster& self) {
+        return "LLMMaster({})"_s.format(self.options());
       });
-
-  // Both public names use the loading mode selected in Options.
-  m.attr("LLMMaster") = m.attr("VLMMaster");
-
-  // Export helpers
-  m.def("get_model_backend",
-        &ModelRegistry::get_model_backend,
-        py::arg("model_type"));
 }
 
 }  // namespace xllm

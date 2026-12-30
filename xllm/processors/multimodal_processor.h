@@ -32,7 +32,7 @@ class MultimodalProcessorBase {
  public:
   virtual ~MultimodalProcessorBase() = default;
 
-  // Text-only models also use this pipeline when served by VLMMaster.
+  // Text-only models also use this pipeline when served by LLMMaster.
   virtual bool supports_multimodal() const { return true; }
   virtual bool process_prompt(std::string& prompt,
                               MMData& mm_data,

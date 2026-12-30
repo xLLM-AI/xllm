@@ -34,7 +34,6 @@ python setup.py install --device npu
 xllm serve \
   --model=/path/to/DeepSeek-OCR \
   --model_id=DeepSeek-OCR \
-  --backend=vlm \
   --model_impl=python \
   --npu_kernel_backend=TORCH \
   --port=8011 \

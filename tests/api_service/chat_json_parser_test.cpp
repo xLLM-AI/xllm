@@ -64,17 +64,17 @@ TEST_F(PreprocessChatJsonTest, PassThroughNonArrayContent) {
       "content": [{"type": "text", "text": "Hello"}]
     }]
   })";
-  LlmChatJsonParser llm_parser;
-  VlmChatJsonParser vlm_parser;
-  expect_success(input, llm_parser, input);
-  expect_success(input, vlm_parser, expected_vlm_output);
+  TextChatJsonParser text_parser;
+  MultimodalChatJsonParser multimodal_parser;
+  expect_success(input, text_parser, input);
+  expect_success(input, multimodal_parser, expected_vlm_output);
 }
 
 TEST_F(PreprocessChatJsonTest, PassThroughNoMessages) {
   // JSON without messages field should pass through
   std::string input = R"({"model": "test"})";
-  LlmChatJsonParser llm_parser;
-  expect_success(input, llm_parser, input);
+  TextChatJsonParser text_parser;
+  expect_success(input, text_parser, input);
 }
 
 TEST_F(PreprocessChatJsonTest, CombineTextArrayIntoString) {
@@ -92,11 +92,11 @@ TEST_F(PreprocessChatJsonTest, CombineTextArrayIntoString) {
   std::string expected = R"({
     "messages": [{"role": "user", "content": "Hello\nWorld"}]
   })";
-  LlmChatJsonParser llm_parser;
-  VlmChatJsonParser vlm_parser;
-  expect_success(input, llm_parser, expected);
+  TextChatJsonParser text_parser;
+  MultimodalChatJsonParser multimodal_parser;
+  expect_success(input, text_parser, expected);
   // For multimodal, array is preserved (not combined)
-  expect_success(input, vlm_parser, input);
+  expect_success(input, multimodal_parser, input);
 }
 
 TEST_F(PreprocessChatJsonTest, SingleTextItemCombined) {
@@ -110,11 +110,11 @@ TEST_F(PreprocessChatJsonTest, SingleTextItemCombined) {
   std::string expected = R"({
     "messages": [{"role": "user", "content": "Hello"}]
   })";
-  LlmChatJsonParser llm_parser;
-  VlmChatJsonParser vlm_parser;
-  expect_success(input, llm_parser, expected);
+  TextChatJsonParser text_parser;
+  MultimodalChatJsonParser multimodal_parser;
+  expect_success(input, text_parser, expected);
   // For multimodal, array is preserved
-  expect_success(input, vlm_parser, input);
+  expect_success(input, multimodal_parser, input);
 }
 
 // =============================================================================
@@ -132,9 +132,9 @@ TEST_F(PreprocessChatJsonTest, ImageUrlPassesThroughOnMultimodal) {
       ]
     }]
   })";
-  VlmChatJsonParser vlm_parser;
+  MultimodalChatJsonParser multimodal_parser;
   // Should pass through unchanged for multimodal
-  expect_success(input, vlm_parser, input);
+  expect_success(input, multimodal_parser, input);
 }
 
 TEST_F(PreprocessChatJsonTest, ImageUrlErrorsOnTextOnly) {
@@ -148,8 +148,8 @@ TEST_F(PreprocessChatJsonTest, ImageUrlErrorsOnTextOnly) {
       ]
     }]
   })";
-  LlmChatJsonParser llm_parser;
-  expect_error(input, llm_parser, "multimodal model");
+  TextChatJsonParser text_parser;
+  expect_error(input, text_parser, "multimodal model");
 }
 
 TEST_F(PreprocessChatJsonTest, MultipleMessagesWithMixedContent) {
@@ -170,9 +170,9 @@ TEST_F(PreprocessChatJsonTest, MultipleMessagesWithMixedContent) {
       }
     ]
   })";
-  VlmChatJsonParser vlm_parser;
+  MultimodalChatJsonParser multimodal_parser;
   // On multimodal: all arrays preserved unchanged
-  expect_success(input, vlm_parser, input);
+  expect_success(input, multimodal_parser, input);
 }
 
 // =============================================================================
@@ -181,38 +181,38 @@ TEST_F(PreprocessChatJsonTest, MultipleMessagesWithMixedContent) {
 
 TEST_F(PreprocessChatJsonTest, InvalidJsonReturnsError) {
   std::string input = "not valid json";
-  LlmChatJsonParser llm_parser;
-  expect_error(input, llm_parser, "Invalid JSON");
+  TextChatJsonParser text_parser;
+  expect_error(input, text_parser, "Invalid JSON");
 }
 
 TEST_F(PreprocessChatJsonTest, NonObjectMessageReturnsError) {
   std::string input = R"({"messages": ["not an object"]})";
-  LlmChatJsonParser llm_parser;
-  expect_error(input, llm_parser, "must be an object");
+  TextChatJsonParser text_parser;
+  expect_error(input, text_parser, "must be an object");
 }
 
 TEST_F(PreprocessChatJsonTest, NonObjectContentItemReturnsError) {
   std::string input = R"({
     "messages": [{"role": "user", "content": ["not an object"]}]
   })";
-  LlmChatJsonParser llm_parser;
-  expect_error(input, llm_parser, "must be an object");
+  TextChatJsonParser text_parser;
+  expect_error(input, text_parser, "must be an object");
 }
 
 TEST_F(PreprocessChatJsonTest, MissingTextFieldReturnsError) {
   std::string input = R"({
     "messages": [{"role": "user", "content": [{"type": "text"}]}]
   })";
-  LlmChatJsonParser llm_parser;
-  expect_error(input, llm_parser, "Missing or invalid 'text' field");
+  TextChatJsonParser text_parser;
+  expect_error(input, text_parser, "Missing or invalid 'text' field");
 }
 
 TEST_F(PreprocessChatJsonTest, NonStringTextFieldReturnsError) {
   std::string input = R"({
     "messages": [{"role": "user", "content": [{"type": "text", "text": 123}]}]
   })";
-  LlmChatJsonParser llm_parser;
-  expect_error(input, llm_parser, "Missing or invalid 'text' field");
+  TextChatJsonParser text_parser;
+  expect_error(input, text_parser, "Missing or invalid 'text' field");
 }
 
 TEST_F(PreprocessChatJsonTest, MalformedTextInMultimodalContent) {
@@ -226,9 +226,9 @@ TEST_F(PreprocessChatJsonTest, MalformedTextInMultimodalContent) {
       ]
     }]
   })";
-  VlmChatJsonParser vlm_parser;
+  MultimodalChatJsonParser multimodal_parser;
   // Should pass through unchanged without validation
-  expect_success(input, vlm_parser, input);
+  expect_success(input, multimodal_parser, input);
 }
 
 // =============================================================================
@@ -243,11 +243,11 @@ TEST_F(PreprocessChatJsonTest, EmptyContentArray) {
   std::string expected = R"({
     "messages": [{"role": "user", "content": ""}]
   })";
-  LlmChatJsonParser llm_parser;
-  VlmChatJsonParser vlm_parser;
-  expect_success(input, llm_parser, expected);
+  TextChatJsonParser text_parser;
+  MultimodalChatJsonParser multimodal_parser;
+  expect_success(input, text_parser, expected);
   // For multimodal, empty array is preserved
-  expect_success(input, vlm_parser, input);
+  expect_success(input, multimodal_parser, input);
 }
 
 TEST_F(PreprocessChatJsonTest, PreservesOtherFields) {
@@ -264,11 +264,11 @@ TEST_F(PreprocessChatJsonTest, PreservesOtherFields) {
     "temperature": 0.7,
     "max_tokens": 100
   })";
-  LlmChatJsonParser llm_parser;
-  VlmChatJsonParser vlm_parser;
-  expect_success(input, llm_parser, expected);
+  TextChatJsonParser text_parser;
+  MultimodalChatJsonParser multimodal_parser;
+  expect_success(input, text_parser, expected);
   // For multimodal, array is preserved
-  expect_success(input, vlm_parser, input);
+  expect_success(input, multimodal_parser, input);
 }
 
 TEST_F(PreprocessChatJsonTest, OpenAIObjectToolChoiceRemapped) {
@@ -289,7 +289,7 @@ TEST_F(PreprocessChatJsonTest, OpenAIObjectToolChoiceRemapped) {
     }
   })";
 
-  LlmChatJsonParser parser;
+  TextChatJsonParser parser;
   auto [status, processed_json] = parser.preprocess(input);
   ASSERT_TRUE(status.ok()) << "Unexpected error: " << status.message();
 
@@ -315,7 +315,7 @@ TEST_F(PreprocessChatJsonTest, InvalidObjectToolChoiceReturnsError) {
     }
   })";
 
-  LlmChatJsonParser parser;
+  TextChatJsonParser parser;
   expect_error(input, parser, "function.name");
 }
 
@@ -327,8 +327,8 @@ TEST_F(PreprocessChatJsonTest, UnknownContentTypeOnMultimodal) {
       "content": [{"type": "video", "video": {"url": "..."}}]
     }]
   })";
-  VlmChatJsonParser vlm_parser;
-  expect_success(input, vlm_parser, input);
+  MultimodalChatJsonParser multimodal_parser;
+  expect_success(input, multimodal_parser, input);
 }
 
 TEST_F(PreprocessChatJsonTest, UnknownContentTypeErrorsOnTextOnly) {
@@ -339,8 +339,8 @@ TEST_F(PreprocessChatJsonTest, UnknownContentTypeErrorsOnTextOnly) {
       "content": [{"type": "video", "video": {"url": "..."}}]
     }]
   })";
-  LlmChatJsonParser llm_parser;
-  expect_error(input, llm_parser, "multimodal model");
+  TextChatJsonParser text_parser;
+  expect_error(input, text_parser, "multimodal model");
 }
 
 // =============================================================================

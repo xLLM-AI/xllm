@@ -288,7 +288,7 @@ commits physical handles only for active KV mappings and weight reservations.
 Idle KV pages are unmapped and their backing is released after their last block
 is returned; live pages, the padding block, weights, and transfer leases remain
 pinned. Only the consumers enabled by the two VMM flags use these pages.
-`vmm_elastic=false` uses a fixed, eagerly resident VMM arena. Weight VMM supports the LLM backend and Python models on the VLM backend. Weight-only VMM requires `vmm_elastic=true`; a fixed weight pool would consume the memory needed by the physical KV Cache.
+`vmm_elastic=false` uses a fixed, eagerly resident VMM arena. Weight VMM supports text decoders in both loading modes. Multimodal models require the Python implementation for weight VMM. Weight-only VMM requires `vmm_elastic=true`; a fixed weight pool would consume the memory needed by the physical KV Cache.
 
 Elastic VMM ignores `max_memory_utilization` for startup sizing, virtual arena
 reservation, and physical growth, including explicitly configured values such
@@ -376,11 +376,10 @@ The wheel installs this file as `xllm.launch_server`. Both services share
 argument parsing and process supervision. The launcher selects a service
 before starting any ranks. For a chat model, [`xllm/entrypoints/launch_server.py`](https://github.com/xLLM-AI/xllm/blob/main/xllm/entrypoints/launch_server.py)
 launches the native `xllm` executable. `server_main()` initializes the shared
-configuration and `serve_language_model()` creates the master through
-[`create_master()`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/distributed_runtime/master_factory.cpp).
-For the `llm` backend, `LLMMaster` sets up the engine, scheduler, tokenizer,
-and request factory. `master->run()` starts its loop, and the serving rank
-starts `APIService` through
+configuration. [`serve_language_model()`](https://github.com/xLLM-AI/xllm/blob/main/xllm/entrypoints/xllm.cpp)
+constructs `LLMMaster` for text and multimodal models. The master sets up the
+engine, scheduler, tokenizer, and request factory. `master.run()` starts its loop.
+The serving rank starts `APIService` through
 [`server/xllm_server_api.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm/server/xllm_server_api.cpp).
 
 ### Request and response flow
@@ -467,10 +466,10 @@ worker coordination, and sampling remain in C++.
 
 Keep three choices separate when tracing configuration:
 
-- **Model detection** starts in `launch_server.py`. Diffusion models use
-  the Omni C++ service. For other models, `xllm/entrypoints/xllm.cpp` looks
-  up the LLM or VLM in the registry. You can explicitly select `llm` or
-  `vlm` with `--backend`.
+- **Model detection** starts in `launch_server.py`, which routes registered
+  diffusion pipelines to Omni. For other models, `resolve_checkpoint_model()`
+  checks the checkpoint and the model registry. Text and multimodal requests
+  share `LLMMaster` and `LLMEngine`. `--language_model_only` skips multimodal loading.
 - **Model implementation** (`native` or `python`) chooses the model execution
   path. Start at `core/runtime/executor.cpp` and
   [`model_config.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/framework/config/model_config.cpp).

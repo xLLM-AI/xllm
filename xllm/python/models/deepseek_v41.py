@@ -1512,7 +1512,7 @@ class DeepseekV41ForCausalLM(PyModelBase):
 
     def encode(self, pixel_values: torch.Tensor, image_grid_thw: torch.Tensor) -> torch.Tensor:
         if self.visual is None:
-            raise RuntimeError("DeepSeek-V4.1 image encoding requires --backend=vlm")
+            raise RuntimeError("DeepSeek-V4.1 image encoding requires a checkpoint with vision enabled")
         return self.visual(pixel_values, image_grid_thw)
 
     def get_input_embeddings(

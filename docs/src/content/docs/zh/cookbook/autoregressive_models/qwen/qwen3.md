@@ -34,7 +34,6 @@ MODEL_PATH=/path/to/Qwen3-8B
 
 xllm serve "$MODEL_PATH" \
   --model_id=Qwen3-8B \
-  --backend=llm \
   --port=8010 \
   --master_node_addr=127.0.0.1:9748 \
   --nnodes=1 \
@@ -59,7 +58,6 @@ MODEL_PATH=/path/to/Qwen3-30B-A3B
 
 xllm serve "$MODEL_PATH" \
   --model_id=Qwen3-30B-A3B \
-  --backend=llm \
   --port=8010 \
   --master_node_addr=127.0.0.1:9748 \
   --nnodes=2 \

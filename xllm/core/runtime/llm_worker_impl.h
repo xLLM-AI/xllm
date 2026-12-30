@@ -15,18 +15,53 @@ limitations under the License.
 
 #pragma once
 
-#include "core/runtime/decoder_worker_impl.h"
+#include <functional>
+#include <optional>
+
+#include "core/runtime/worker_impl.h"
 
 namespace xllm {
 
-class LLMWorkerImpl : public DecoderWorkerImpl {
+class LLMWorkerImpl : public WorkerImpl {
  public:
   LLMWorkerImpl(const ParallelArgs& parallel_args,
                 const torch::Device& device,
                 const runtime::Options& options,
                 bool is_input_release_deferred = false);
 
+  using WorkerImpl::init_model;
   bool init_model(ModelContext& context) override;
+
+  void write_context_kv(const torch::Tensor& target_hidden,
+                        const torch::Tensor& positions,
+                        const torch::Tensor& slots,
+                        const ModelParams& params);
+
+#if defined(USE_NPU)
+  void prepare_decode_graph_tasks(const DecodeGraphTaskSignal& signal,
+                                  const Stream& signal_stream);
+#endif
+
+  std::optional<ForwardOutput> step(const ForwardInput& input) override;
+
+  std::optional<ForwardOutput> execute_no_sync_on_stream(
+      const ForwardInput& input,
+      Stream& compute_stream,
+      ForwardCompletion completion,
+      const std::function<void()>& prepare_sampling = {}) override;
+
+ protected:
+  bool virtual_memory_sleep(MasterStatus master_status) override;
+
+  std::optional<ForwardOutput> step_for_schedule_overlap(
+      const ForwardInput& input,
+      const std::function<void()>& prepare_sampling = {}) override;
+
+ private:
+  std::optional<ForwardOutput> step_internal(
+      const ForwardInput& input,
+      std::optional<ForwardCompletion> completion,
+      const std::function<void()>& prepare_sampling);
 };
 
 }  // namespace xllm
