@@ -702,10 +702,13 @@ def load_transformer(
         rms_norm = prepared["wan_rms_norm"].function
         logger.info("Wan RMSNorm kernel: %s", prepared["wan_rms_norm"].spec.name)
     if laser_attention_enabled:
-        from xllm_kernel.ops.attention.laser import laser_attention
+        kernel = prepared["laser_attention"]
+        laser = kernel.function
+        if use_clip and tp.size == 1 and sp.size in (4, 8) and not (w8a8_enabled or serialized):
+            from xllm_kernel.ops.attention.laser import wan_laser_attention
 
-        laser = laser_attention
-        logger.info("Wan self-attention kernel: %s", prepared["laser_attention"].spec.name)
+            laser = wan_laser_attention(device)
+        logger.info("Wan self-attention kernel: %s, wan_packing=%s", kernel.spec.name, laser is not kernel.function)
     with torch.device("meta"):
         model = WanI2VTransformer.from_config(config)
     model.blocks = torch.nn.ModuleList(
