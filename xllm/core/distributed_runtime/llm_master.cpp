@@ -85,8 +85,7 @@ std::vector<Message> build_user_messages_from_image_urls(
 }  // namespace
 
 LLMMaster::LLMMaster(const Options& options)
-    : Master(options, options.multimodal() ? EngineType::VLM : EngineType::LLM),
-      master_status_(options.master_status()) {
+    : Master(options), master_status_(options.master_status()) {
   const bool multimodal = options_.multimodal();
   const std::string model_type =
       get_model_type(options_.model_path(), multimodal);
@@ -103,7 +102,7 @@ LLMMaster::LLMMaster(const Options& options)
          options_.kv_cache_transfer_mode() == "PULL"))
       << "Disaggregated PULL for multimodal models requires a Python model.";
   const std::optional<std::string> cp_error =
-      validate_context_parallel_config(options_, engine_type(), model_type);
+      validate_context_parallel_config(options_, model_type);
   CHECK(!cp_error.has_value()) << cp_error.value();
 
   runtime::Options engine_options = create_runtime_options(options_, devices_);

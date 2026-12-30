@@ -31,8 +31,7 @@ namespace {
 
 class ProfileTestMaster final : public Master {
  public:
-  explicit ProfileTestMaster(const Options& options)
-      : Master(options, EngineType::LLM) {}
+  explicit ProfileTestMaster(const Options& options) : Master(options) {}
 
   const ModelArgs* model_args() const override { return nullptr; }
 };

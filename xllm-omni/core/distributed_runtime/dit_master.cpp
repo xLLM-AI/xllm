@@ -27,21 +27,22 @@ limitations under the License.
 #include "xllm-omni/core/framework/config/dit_config.h"
 #include "xllm-omni/core/framework/request/dit_request.h"
 #include "xllm/core/common/metrics.h"
-#include "xllm/core/framework/config/parallel_config_validation.h"
 #include "xllm/core/framework/config/service_config.h"
+#include "xllm/core/platform/platform.h"
 #include "xllm/core/runtime/options.h"
 #include "xllm/core/util/scope_guard.h"
 #include "xllm/core/util/timer.h"
 
 namespace xllm_omni {
 
-DiTMaster::DiTMaster(const xllm::Options& options)
-    : xllm::Master(options, xllm::EngineType::DIT) {
+DiTMaster::DiTMaster(const xllm::Options& options) : xllm::Master(options) {
   options_.validate(/*model_type=*/"");
-  const std::optional<std::string> cp_error =
-      xllm::validate_context_parallel_config(
-          options_, engine_type(), /*model_type=*/"");
-  CHECK(!cp_error.has_value()) << cp_error.value();
+  CHECK_EQ(options_.cp_size(), 1)
+      << "Context parallelism is not supported by the DiT engine.";
+  if (xllm::Platform::is_npu() && options_.kv_split_size_effective() > 1) {
+    CHECK(options_.uses_python_model() && options_.dp_size() == 1)
+        << "DiT KV splitting on NPU requires the Python model and dp_size=1.";
+  }
   CHECK(!options_.enable_disagg_pd())
       << "Disaggregated PD is not supported by the DiT engine.";
   CHECK(options_.host_blocks_factor() <= 1.0)
