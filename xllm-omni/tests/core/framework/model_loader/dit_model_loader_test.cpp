@@ -193,7 +193,45 @@ TEST_F(DiTModelLoaderTest, RejectsInvalidOrUnsupportedDiffusionIndexes) {
   const auto status = validate_dit_checkpoint(model_path_, "custom");
   EXPECT_EQ(status.code(), xllm::StatusCode::INVALID_ARGUMENT);
   EXPECT_NE(status.message().find("CustomPipeline"), std::string::npos);
+  EXPECT_NE(status.message().find("Flux2KleinPipeline"), std::string::npos);
+  RecordProperty("checkpoint_error", status.message());
   EXPECT_TRUE(validate_dit_checkpoint(model_path_, "FluxPipeline").ok());
+}
+
+TEST_F(DiTModelLoaderTest, RejectsUnsupportedOptionsBeforeWorkerSetup) {
+  std::ofstream(model_path_ / "model_index.json")
+      << R"({"_class_name":"Flux2KleinPipeline"})";
+  xllm::Options options;
+  options.model_path(model_path_.string())
+      .model_id("FluxPipeline")
+      .model_impl("python");
+  ASSERT_TRUE(resolve_dit_request_policy(options).validator);
+  auto& config = DiTConfig::get_instance();
+  EXPECT_DEATH(
+      {
+        config.enable_cache_dit(true);
+        resolve_dit_request_policy(options);
+      },
+      "Cache-DiT requires .*FluxPipeline");
+  EXPECT_DEATH(
+      {
+        config.dit_online_quantization("w8a8_dynamic");
+        resolve_dit_request_policy(options);
+      },
+      "w8a8_dynamic requires .*MiniMaxH3ModularPipeline, "
+      "WanImageToVideoPipeline");
+  EXPECT_DEATH(
+      {
+        config.dit_minimax_h3_rainfusion_enabled(true);
+        resolve_dit_request_policy(options);
+      },
+      "RainFusion requires Python MiniMax-H3");
+  EXPECT_DEATH(
+      {
+        config.dit_minimax_h3_vae_decoder_partition(true);
+        resolve_dit_request_policy(options);
+      },
+      "dit_minimax_h3_vae_decoder_partition requires Python MiniMax-H3");
 }
 
 #if defined(USE_NPU)
