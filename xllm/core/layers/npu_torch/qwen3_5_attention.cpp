@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "qwen3_next_attention.h"
+#include "core/layers/npu_torch/qwen3_5_attention.h"
 
 #include <glog/logging.h>
 
@@ -21,16 +21,17 @@ limitations under the License.
 #include <tuple>
 #include <vector>
 
-#include "common/flash_comm1_context.h"
+#include "core/common/flash_comm1_context.h"
+#include "core/framework/model/model_type.h"
+#include "core/kernels/ops_api.h"
 #include "core/platform/platform.h"
 
 namespace xllm {
 namespace layer {
 
 bool is_qwen3_5_model_type(const std::string& model_type) {
-  return model_type == "qwen3_5" || model_type == "qwen3_5_text" ||
-         model_type == "qwen3_5_moe" || model_type == "qwen3_5_moe_text" ||
-         model_type == "qwen3_5_mtp" || model_type == "qwen3_5_moe_mtp";
+  return is_qwen3_5_target_model_type(model_type) ||
+         is_qwen3_5_mtp_model_type(model_type);
 }
 
 bool should_enable_qwen3_5_fia_decode(const std::string& model_type,
@@ -38,8 +39,8 @@ bool should_enable_qwen3_5_fia_decode(const std::string& model_type,
   return enable_fia_decode && is_qwen3_5_model_type(model_type);
 }
 
-Qwen3NextAttentionImpl::Qwen3NextAttentionImpl(const ModelContext& context,
-                                               int32_t layer_id) {
+Qwen3_5AttentionImpl::Qwen3_5AttentionImpl(const ModelContext& context,
+                                           int32_t layer_id) {
   const auto& args = context.get_model_args();
   const auto& quant_args = context.get_quant_args();
   const auto& parallel_args = context.get_parallel_args();
@@ -112,11 +113,10 @@ Qwen3NextAttentionImpl::Qwen3NextAttentionImpl(const ModelContext& context,
       "k_norm", Qwen3NextRMSNorm(head_dim_, args.rms_norm_eps(), options));
 
   // 5. Rotary embedding
-  const int rotary_dim =
-      static_cast<int>(head_dim_ * args.partial_rotary_factor());
+  rotary_dim_ = static_cast<int64_t>(head_dim_ * args.partial_rotary_factor());
   rotary_emb_ =
       register_module("rotary_emb",
-                      PartialRotaryEmbedding(rotary_dim,
+                      PartialRotaryEmbedding(rotary_dim_,
                                              args.max_position_embeddings(),
                                              args.rope_theta(),
                                              head_dim_,
@@ -137,7 +137,6 @@ Qwen3NextAttentionImpl::Qwen3NextAttentionImpl(const ModelContext& context,
                 /*dcp_group=*/parallel_args.dcp_group_));
 
   // 7. Fused split_qkv_rmsnorm_mrope kernel setup
-  rotary_dim_ = static_cast<int64_t>(head_dim_ * args.partial_rotary_factor());
   rms_norm_eps_ = args.rms_norm_eps();
   mrope_section_ = args.rope_scaling_mrope_section();
   is_interleaved_ = args.rope_scaling_mrope_interleaved();
@@ -150,12 +149,12 @@ Qwen3NextAttentionImpl::Qwen3NextAttentionImpl(const ModelContext& context,
         xllm::kernel::build_split_qkv_rmsnorm_mrope_gather_pattern(
             rotary_dim_, mrope_section_, is_interleaved_, options.device());
     use_fused_qkv_ = true;
-    LOG(INFO) << "Qwen3NextAttention layer " << layer_id_
+    LOG(INFO) << "Qwen3_5Attention layer " << layer_id_
               << ": using fused split_qkv_rmsnorm_mrope kernel";
   }
 }
 
-torch::Tensor Qwen3NextAttentionImpl::build_mrope_cos_sin(
+torch::Tensor Qwen3_5AttentionImpl::build_mrope_cos_sin(
     const torch::Tensor& positions) const {
   auto cos_sin_cache = rotary_emb_->get_cos_sin_cache();
   if (positions.dim() == 1) {
@@ -169,7 +168,7 @@ torch::Tensor Qwen3NextAttentionImpl::build_mrope_cos_sin(
   return gathered.view({positions.size(1), -1});
 }
 
-torch::Tensor Qwen3NextAttentionImpl::forward(
+torch::Tensor Qwen3_5AttentionImpl::forward(
     const torch::Tensor& positions,
     const torch::Tensor& hidden_states,
     const AttentionMetadata& attn_metadata,
@@ -247,7 +246,7 @@ torch::Tensor Qwen3NextAttentionImpl::forward(
   return o_proj_->forward(out);
 }
 
-void Qwen3NextAttentionImpl::load_state_dict(const StateDict& state_dict) {
+void Qwen3_5AttentionImpl::load_state_dict(const StateDict& state_dict) {
   qkv_proj_->load_state_dict(state_dict, {"q_proj.", "k_proj.", "v_proj."});
 
   if (attn_output_gate_ && qkv_proj_->is_weight_loaded() &&
