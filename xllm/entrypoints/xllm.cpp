@@ -39,8 +39,6 @@ int32_t serve_language_model() {
       resolve_checkpoint_model(model_path, model_config.language_model_only());
   CHECK(!model.model_type.empty())
       << "Missing config.json or model_type in " << model_path;
-  CHECK(!model.backend.empty())
-      << "Unsupported model type: " << model.model_type;
   model_config.tool_call_parser(
       function_call::FunctionCallParser::get_parser_auto(
           model_config.tool_call_parser(), model.model_type));

@@ -70,12 +70,10 @@ class Embedding(OfflineModel):
         if not os.path.exists(model):
             raise ValueError(f"model {model} not exists")
 
-        options = Options()
-        options.model_path = model
+        options = Options(os.fspath(model), language_model_only=True)
         options.extension_impl = extension_impl
         options.task_type = "embed"
         options.draft_model_path = None
-        options.backend = "llm"
         options.limit_image_per_prompt = limit_image_per_prompt
         options.block_size = block_size
         options.max_cache_size = max_cache_size

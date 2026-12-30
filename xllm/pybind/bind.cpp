@@ -157,12 +157,31 @@ PYBIND11_MODULE(xllm_export, m) {
   // 1. export Options
   py::class_<Options>(m, "Options")
       .def(py::init())
+      .def(
+          py::init([](const std::string& model_path, bool language_model_only) {
+            const auto model =
+                resolve_checkpoint_model(model_path, language_model_only);
+            if (model.model_type.empty()) {
+              throw py::value_error(
+                  "LLM requires a config.json with model_type");
+            }
+            if (!ModelRegistry::get_model_args_loader(
+                    canonical_model_registration_name(model.model_type))) {
+              throw py::value_error("Unsupported model_type: " +
+                                    model.model_type);
+            }
+            auto options = std::make_unique<Options>();
+            options->model_path(model_path).multimodal(model.multimodal);
+            return options;
+          }),
+          py::arg("model_path"),
+          py::arg("language_model_only") = false)
       .def_readwrite("model_path", &Options::model_path_)
       .def_readwrite("random_seed", &Options::random_seed_)
       .def_readwrite("model_impl", &Options::model_impl_)
       .def_readwrite("extension_impl", &Options::extension_impl_)
       .def_readwrite("draft_model_path", &Options::draft_model_path_)
-      .def_readwrite("backend", &Options::backend_)
+      .def_readonly("multimodal", &Options::multimodal_)
       .def_readwrite("limit_image_per_prompt",
                      &Options::limit_image_per_prompt_)
       .def_readwrite("block_size", &Options::block_size_)
@@ -480,6 +499,7 @@ PYBIND11_MODULE(xllm_export, m) {
   // read ModelConfig.
   py::class_<LLMMaster, OfflineMaster> llm(m, "LLMMaster");
   bind_generation_methods(llm);
+  llm.def("supports_multimodal", &LLMMaster::supports_multimodal);
   llm.def(py::init([](const Options& options) {
             if (!options.model_impl().empty()) {
               ModelConfig::get_instance().model_impl(options.model_impl());
@@ -522,26 +542,6 @@ PYBIND11_MODULE(xllm_export, m) {
       .def("__repr__", [](const LLMMaster& self) {
         return "LLMMaster({})"_s.format(self.options());
       });
-
-  // Export helpers
-  m.def(
-      "infer_model_backend",
-      [](const std::string& model_path, bool language_model_only) {
-        ResolvedModel model =
-            resolve_checkpoint_model(model_path, language_model_only);
-        if (model.model_type.empty()) {
-          throw py::value_error("LLM requires a config.json with model_type");
-        }
-        if (model.backend.empty()) {
-          throw py::value_error("Unsupported model_type: " + model.model_type);
-        }
-        return std::move(model.backend);
-      },
-      py::arg("model_path"),
-      py::arg("language_model_only") = false);
-  m.def("get_model_backend",
-        &ModelRegistry::get_model_backend,
-        py::arg("model_type"));
 }
 
 }  // namespace xllm

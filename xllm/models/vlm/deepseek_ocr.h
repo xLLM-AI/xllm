@@ -46,7 +46,6 @@ namespace xllm {
 using DeepseekOCRMultimodalProcessor =
     MultimodalProcessor<DeepseekOCRPromptProcessor, DeepseekOCRImageProcessor>;
 
-REGISTER_MODEL_BACKEND(deepseek_ocr, "vlm");
 REGISTER_MULTIMODAL_PROCESSOR(deepseek_ocr, DeepseekOCRMultimodalProcessor);
 
 const ModelArgsLoader kDeepseekOCRModelArgsLoader = [](const JsonReader& json,

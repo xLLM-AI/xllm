@@ -84,7 +84,7 @@ LLMEngine::LLMEngine(const runtime::Options& options)
                                 options_.enable_json_object_output(),
                             .build_eplb_decode_token_mask =
                                 options_.eplb_worker_config().enabled,
-                            .use_vlm_transport = options_.backend() == "vlm"},
+                            .use_vlm_transport = options_.multimodal()},
           .max_tokens_per_batch =
               static_cast<int64_t>(options_.max_tokens_per_batch()),
           .enable_graph = options_.enable_graph(),
@@ -146,7 +146,7 @@ bool LLMEngine::init_model(MasterStatus master_status,
   const std::string& model_path = options_.model_path();
   auto model_loader = ModelLoader::create(
       model_path,
-      options_.backend(),
+      options_.multimodal(),
       options_.num_speculative_tokens() > 0
           ? build_target_model_args_adapter(options_.speculative_algorithm(),
                                             options_.draft_model_path())

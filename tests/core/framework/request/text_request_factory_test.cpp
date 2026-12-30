@@ -275,9 +275,7 @@ class TextRequestFactoryTest : public ::testing::Test {
         .eos_token_id(-1);
     // enable_chunked_prefill defaults true; keep it so the prompt length limit
     // is exactly max_position_embeddings.
-    options_.backend("llm")
-        .task_type(std::move(task))
-        .enable_service_routing(false);
+    options_.task_type(std::move(task)).enable_service_routing(false);
     processor_ = std::make_unique<MultimodalProcessor<TextPromptProcessor>>(
         model_args_, tokenizer_, TokenizerArgs{});
     return std::make_unique<LLMRequestFactory>(
@@ -546,7 +544,7 @@ TEST_F(TextRequestFactoryTest, FailsWhenPromptEncodingFails) {
   EXPECT_EQ(request, nullptr);
   ASSERT_TRUE(capture.status.has_value());
   EXPECT_EQ(capture.status->code(), StatusCode::INVALID_ARGUMENT);
-  EXPECT_EQ(capture.status->message(), "Failed to encode prompt");
+  EXPECT_EQ(capture.status->message(), "Failed to process prompt.");
   EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
 }
 
@@ -1268,7 +1266,8 @@ TEST_F(TextRequestFactoryTest,
     ASSERT_TRUE(capture.output(i).has_value());
     ASSERT_TRUE(capture.output(i)->status.has_value());
     EXPECT_EQ(capture.output(i)->status->code(), StatusCode::INVALID_ARGUMENT);
-    EXPECT_EQ(capture.output(i)->status->message(), "Failed to encode prompt");
+    EXPECT_EQ(capture.output(i)->status->message(),
+              "Failed to process prompt.");
     EXPECT_EQ(capture.output(i)->service_request_id,
               params[i].service_request_id);
     EXPECT_EQ(capture.output(i)->target_xservice_addr,
@@ -1313,7 +1312,8 @@ TEST_F(TextRequestFactoryTest,
     ASSERT_TRUE(capture.output(i).has_value());
     ASSERT_TRUE(capture.output(i)->status.has_value());
     EXPECT_EQ(capture.output(i)->status->code(), StatusCode::INVALID_ARGUMENT);
-    EXPECT_EQ(capture.output(i)->status->message(), "Failed to encode prompt");
+    EXPECT_EQ(capture.output(i)->status->message(),
+              "Failed to process prompt.");
   }
   EXPECT_EQ(tokenizer_->attempted_texts(), prompts);
   EXPECT_EQ(tokenizer_->batch_encode_calls().size(), 3U);

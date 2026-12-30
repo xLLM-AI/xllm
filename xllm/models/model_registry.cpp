@@ -235,7 +235,7 @@ void resolve_npu_kernel_backend(Options* options,
   }
 
   const std::string model_type =
-      get_model_type(options->model_path(), options->backend());
+      get_model_type(options->model_path(), options->multimodal());
   std::string effective_backend;
   std::string resolved_name;
   std::string error_message;
@@ -339,7 +339,6 @@ bool ModelRegistry::register_causallm_factory(std::string name,
   factories.insert_or_assign(
       std::move(implementation),
       CausalLMRegistration{std::move(factory), priority});
-  instance->model_backend_[std::move(name)] = "llm";
   return true;
 }
 
@@ -375,19 +374,7 @@ bool ModelRegistry::register_causalvlm_factory(std::string name,
   factories.insert_or_assign(
       std::move(implementation),
       CausalVLMRegistration{std::move(factory), priority});
-  instance->model_backend_[std::move(name)] = "vlm";
   return true;
-}
-
-void ModelRegistry::register_model_backend(const std::string& name,
-                                           const std::string& backend) {
-  ModelRegistry* instance = get_instance();
-  auto [it, inserted] = instance->model_backend_.emplace(name, backend);
-  if (!inserted && it->second != backend) {
-    SAFE_LOG_WARNING("model backend for "
-                     << name << " already registered as " << it->second
-                     << "; ignoring conflicting backend " << backend << ".");
-  }
 }
 
 void ModelRegistry::register_multimodal_processor_factory(
@@ -498,9 +485,9 @@ SpeechModelFactory ModelRegistry::get_speech_model_factory(
 }
 
 ModelArgsLoader ModelRegistry::get_model_args_loader(const std::string& name) {
-  ModelRegistry* instance = get_instance();
-
-  return instance->model_registry_[name].model_args_loader;
+  const auto& registry = get_instance()->model_registry_;
+  const auto it = registry.find(name);
+  return it == registry.end() ? nullptr : it->second.model_args_loader;
 }
 
 TokenizerArgsLoader ModelRegistry::get_tokenizer_args_loader(
@@ -525,17 +512,6 @@ int64_t ModelRegistry::get_graph_kv_capacity(const std::string& name,
     return default_capacity;
   }
   return it->second.graph_kv_capacity_adapter(args);
-}
-
-std::string ModelRegistry::get_model_backend(const std::string& name) {
-  ModelRegistry* instance = get_instance();
-  auto it = instance->model_backend_.find(name);
-  if (it != instance->model_backend_.end()) {
-    return it->second;
-  }
-  const std::string canonical_name = canonical_model_registration_name(name);
-  it = instance->model_backend_.find(canonical_name);
-  return it == instance->model_backend_.end() ? "" : it->second;
 }
 
 std::unique_ptr<MultimodalProcessorBase> create_multimodal_processor(

@@ -52,7 +52,6 @@ TEST(SharedKVCacheConfigTest, IndexerCacheDtypeUsesInstanceOptions) {
       /*rank=*/0, /*world_size=*/1, /*process_group=*/nullptr);
   runtime::Options options;
   options.model_impl(/*value=*/"native")
-      .backend(/*value=*/"llm")
       .task_type(/*value=*/"generate")
       .npu_kernel_backend(/*value=*/"AUTO")
       .host_blocks_factor(/*value=*/0.0)

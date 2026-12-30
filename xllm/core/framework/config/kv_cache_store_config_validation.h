@@ -15,8 +15,6 @@ limitations under the License.
 
 #pragma once
 
-#include <string>
-
 namespace xllm {
 
 class ModelConfig;
@@ -28,7 +26,7 @@ namespace runtime {
 class Options;
 }
 
-void validate_kv_cache_store_config(const std::string& backend,
+void validate_kv_cache_store_config(bool multimodal,
                                     const ModelConfig& model_config,
                                     const KVCacheConfig& kv_cache_config,
                                     const KVCacheStoreConfig& store_config);

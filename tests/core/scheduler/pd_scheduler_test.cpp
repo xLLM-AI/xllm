@@ -1836,12 +1836,11 @@ TEST(PDSchedulerTest, DecodeRejectsMalformedMetadataBeforeKvAllocation) {
   }
 }
 
-class PDServiceResponseTest : public ::testing::TestWithParam<
-                                  std::tuple<std::string, bool, std::string>> {
-};
+class PDServiceResponseTest
+    : public ::testing::TestWithParam<std::tuple<bool, bool, std::string>> {};
 
 TEST_P(PDServiceResponseTest, DecodeFormatsResponseWithInstanceConfiguration) {
-  const auto& [backend, stream, response_kind] = GetParam();
+  const auto& [multimodal, stream, response_kind] = GetParam();
   const std::string service_address = "127.0.0.1:1";
   const auto previous_address =
       XServiceClientTestPeer::set_master_address(service_address);
@@ -1853,7 +1852,7 @@ TEST_P(PDServiceResponseTest, DecodeFormatsResponseWithInstanceConfiguration) {
   FakeEngine engine(/*num_blocks=*/8, /*block_size=*/2);
   TestPDScheduler scheduler(&engine, make_decode_options());
   Options options;
-  options.backend(backend)
+  options.multimodal(multimodal)
       .enable_disagg_pd(true)
       .tool_call_parser("qwen25")
       .reasoning_parser("qwen3");
@@ -1971,9 +1970,9 @@ TEST_P(PDServiceResponseTest, DecodeFormatsResponseWithInstanceConfiguration) {
 }
 
 INSTANTIATE_TEST_SUITE_P(
-    GenerationBackends,
+    LoadingModes,
     PDServiceResponseTest,
-    ::testing::Combine(::testing::Values("llm", "vlm"),
+    ::testing::Combine(::testing::Bool(),
                        ::testing::Bool(),
                        ::testing::Values("completion", "reasoning", "tools")));
 

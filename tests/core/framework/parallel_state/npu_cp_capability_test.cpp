@@ -349,6 +349,8 @@ TEST(NpuCpCapabilityTest, PythonGlm5NextCapabilityGate) {
       .enable_schedule_overlap(/*value=*/false);
   EXPECT_FALSE(validate_context_parallel_config(options, kLlmEngine, kGlm5Next)
                    .has_value());
+  EXPECT_FALSE(validate_context_parallel_config(options, kVlmEngine, kGlm5Next)
+                   .has_value());
 
   options.instance_role(InstanceRole::DEFAULT);
   EXPECT_FALSE(validate_context_parallel_config(options, kLlmEngine, kGlm5Next)

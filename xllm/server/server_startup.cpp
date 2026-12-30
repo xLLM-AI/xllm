@@ -277,7 +277,7 @@ void validate_config(const ResolvedModel& model) {
   ExecutionConfig& execution_config = ExecutionConfig::get_instance();
 
   validate_kv_cache_store_config(
-      model.backend, model_config, kv_cache_config, kv_cache_store_config);
+      model.multimodal, model_config, kv_cache_config, kv_cache_store_config);
 
   if (model_config.max_encoder_cache_size() < 0) {
     LOG(FATAL) << "max_encoder_cache_size must be >= 0.";
@@ -285,28 +285,21 @@ void validate_config(const ResolvedModel& model) {
   if (model_config.max_processor_cache_items() < 0) {
     LOG(FATAL) << "max_processor_cache_items must be >= 0.";
   }
-#if defined(USE_MLU) || defined(USE_DCU) || defined(USE_NPU)
-  const bool is_text_only =
-      model.backend == "llm" ||
-      (model.backend == "vlm" &&
-       !supports_multimodal(model.model_type, ModelLoadMode::ALLOW_MULTIMODAL));
-#endif
 #if defined(USE_MLU)
-  if (scheduler_config.enable_schedule_overlap() && model.backend == "vlm" &&
-      !is_text_only) {
+  if (scheduler_config.enable_schedule_overlap() && model.multimodal) {
     LOG(WARNING) << "enable_schedule_overlap is not supported for VLM models "
                     "on MLU backend. "
                  << "Disabling enable_schedule_overlap.";
     scheduler_config.enable_schedule_overlap(false);
   }
   // TODO: support other block sizes in the future
-  if (kv_cache_config.block_size() != 16 && kv_cache_config.block_size() != 1 &&
-      (model.backend == "llm" || model.backend == "vlm")) {
+  if (kv_cache_config.block_size() != 16 && kv_cache_config.block_size() != 1) {
     LOG(FATAL) << "Currently, block_size must be 16 for MLU backend, we will "
                   "support other block sizes in the future.";
   }
   if (disagg_pd_config.enable_disagg_pd()) {
-    CHECK(is_text_only) << "MLU disaggregated PD requires a text-only model.";
+    CHECK(!model.multimodal)
+        << "MLU disaggregated PD requires a text-only model.";
     disagg_pd_config.normalize_mlu(kv_cache_config, scheduler_config);
   }
 #endif
@@ -319,15 +312,15 @@ void validate_config(const ResolvedModel& model) {
                    << "Disabling enable_schedule_overlap.";
       scheduler_config.enable_schedule_overlap(false);
     }
-    CHECK(is_text_only) << "DCU disaggregated PD requires a text-only model.";
+    CHECK(!model.multimodal)
+        << "DCU disaggregated PD requires a text-only model.";
     disagg_pd_config.normalize_dcu(scheduler_config);
   }
 #endif
 
 #if defined(USE_NPU)
-  CHECK(!load_config.enable_vmm_weights() || is_text_only ||
-        (model.backend == "vlm" &&
-         ModelConfig::is_python_model_impl(model_config.model_impl())))
+  CHECK(!load_config.enable_vmm_weights() || !model.multimodal ||
+        ModelConfig::is_python_model_impl(model_config.model_impl()))
       << "Weight VMM requires a text-only model or a Python multimodal model.";
   CHECK(!load_config.enable_vmm_weights() ||
         kv_cache_config.enable_vmm_kvcache() || kv_cache_config.vmm_elastic())
@@ -411,7 +404,7 @@ std::optional<Options> prepare_server_options(const ResolvedModel& model) {
   Options options = create_options(
       service_config.host() + ":" + std::to_string(service_config.port()),
       is_local);
-  options.backend(model.backend);
+  options.multimodal(model.multimodal);
 
   InstanceName::name()->set_name(options.instance_name().value_or(""));
 

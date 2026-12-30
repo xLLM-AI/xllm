@@ -139,7 +139,7 @@ TEST(MultimodalLLMExecutorImplTest, ExecutorSelectionFollowsModelContext) {
                          torch::TensorOptions().device(torch::kCPU));
     context.set_model_impl(implementation);
     runtime::Options options;
-    options.backend("vlm")
+    options.multimodal(/*value=*/true)
         .model_impl(implementation)
         .extension_impl("model_impl_routing_test");
     const std::string default_executor = is_python ? "python" : "vlm";
@@ -207,7 +207,7 @@ TEST(MultimodalLLMExecutorImplTest, RoutingUsesIndependentInstanceGraphModes) {
     SCOPED_TRACE(test_case.prefill);
     config.enable_graph(!enable_graph);
     runtime::Options options;
-    options.backend("vlm")
+    options.multimodal(/*value=*/true)
         .max_encoder_cache_size(0)
         .extension_impl("vlm_decode_options_test")
         .enable_graph(enable_graph)

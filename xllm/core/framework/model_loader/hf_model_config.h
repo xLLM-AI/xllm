@@ -18,28 +18,21 @@ limitations under the License.
 
 #include <filesystem>
 #include <string>
-#include <string_view>
 
 namespace xllm {
 
 class JsonReader;
 
-// A text checkpoint still loads its decoder when multimodal input is allowed.
-enum class ModelLoadMode { TEXT_ONLY, ALLOW_MULTIMODAL };
-
-ModelLoadMode model_load_mode(std::string_view backend);
-bool supports_multimodal(const std::string& model_type, ModelLoadMode mode);
-
 std::string get_model_type(const JsonReader& reader,
                            const std::filesystem::path& model_path,
-                           ModelLoadMode mode = ModelLoadMode::TEXT_ONLY);
+                           bool multimodal = false);
 
 std::string get_model_type(const std::filesystem::path& model_path,
-                           std::string_view backend = {});
+                           bool multimodal = false);
 
 struct ResolvedModel {
   std::string model_type;
-  std::string backend;
+  bool multimodal = false;
 };
 
 ResolvedModel resolve_checkpoint_model(const std::filesystem::path& model_path,

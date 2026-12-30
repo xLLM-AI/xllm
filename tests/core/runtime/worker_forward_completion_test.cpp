@@ -240,8 +240,6 @@ class PushTestWorker final : public LLMWorkerImpl {
   }
 };
 
-enum class LoadingMode : int8_t { LLM, VLM };
-
 class DFlashInputTestWorker final : public DFlashWorkerImpl {
  public:
   using DFlashWorkerImpl::DFlashWorkerImpl;
@@ -281,7 +279,7 @@ TEST(DFlashInputTest, DraftPositionsFollowTargetAxesRegardlessOfTransport) {
   ParallelArgs parallel_args(
       /*rank=*/0, /*world_size=*/1, /*process_group=*/nullptr);
   runtime::Options options;
-  options.backend(/*value=*/"vlm")
+  options.multimodal(/*value=*/true)
       .model_impl(/*value=*/"python")
       .draft_model_path(/*value=*/"draft")
       .speculative_algorithm(/*value=*/"DFlash2")
@@ -309,8 +307,7 @@ TEST(DFlashInputTest, ReorderedBatchAdvancesOnlyTheContinuingRequest) {
   ParallelArgs parallel_args(
       /*rank=*/0, /*world_size=*/1, /*process_group=*/nullptr);
   runtime::Options options;
-  options.backend("llm")
-      .model_impl("python")
+  options.model_impl("python")
       .draft_model_path(/*value=*/"draft")
       .speculative_algorithm("DFlash")
       .num_speculative_tokens(3)
@@ -344,14 +341,13 @@ TEST(DFlashInputPaddingTest,
      IdleBlockTargetsRetainGraphCompatibleVerificationMetadata) {
   const auto verify_padding = [](const std::string& algorithm,
                                  bool is_multimodal) {
-    const std::string backend = is_multimodal ? "vlm" : "llm";
-    SCOPED_TRACE(backend);
+    SCOPED_TRACE(is_multimodal);
     const torch::Device device(torch::kPrivateUse1, /*index=*/0);
     ParallelArgs parallel_args(
         /*rank=*/0, /*world_size=*/2, /*process_group=*/nullptr);
     parallel_args.dp_size(2);
     runtime::Options options;
-    options.backend(backend)
+    options.multimodal(is_multimodal)
         .model_impl("python")
         .model_path(/*value=*/"target")
         .draft_model_path(/*value=*/"draft")
@@ -359,10 +355,10 @@ TEST(DFlashInputPaddingTest,
         .num_speculative_tokens(7)
         .block_size(128);
     DFlashInputTestWorker worker(parallel_args, device, options);
-    EXPECT_EQ(worker.target_options().backend(), backend);
+    EXPECT_EQ(worker.target_options().multimodal(), is_multimodal);
     EXPECT_EQ(worker.target_options().model_path(), "target");
     EXPECT_EQ(worker.target_options().cache_namespace(), CacheNamespace::MAIN);
-    EXPECT_EQ(worker.draft_options().backend(), "llm");
+    EXPECT_FALSE(worker.draft_options().multimodal());
     EXPECT_EQ(worker.draft_options().model_path(), "draft");
     EXPECT_EQ(worker.draft_options().cache_namespace(),
               CacheNamespace::SPEC_DRAFT);
@@ -418,8 +414,7 @@ TEST(SpeculativeInputTest, IdleMtpPrefillProvidesPagedMlaTable) {
       /*rank=*/0, /*world_size=*/2, /*process_group=*/nullptr);
   parallel_args.dp_size(2);
   runtime::Options options;
-  options.backend("llm")
-      .model_impl("python")
+  options.model_impl("python")
       .speculative_algorithm("MTP")
       .num_speculative_tokens(3);
   LLMWorkerImpl target(parallel_args, device, options);
@@ -446,12 +441,12 @@ TEST(SpeculativeInputTest, IdleMtpPrefillProvidesPagedMlaTable) {
   EXPECT_EQ(metadata.block_table.item<int32_t>(), kPaddingBlockId);
 }
 
-using CompletionCase = std::tuple<LoadingMode, ForwardCompletion, bool>;
+using CompletionCase = std::tuple<bool, ForwardCompletion, bool>;
 
 class WorkerForwardCompletionTest
     : public ::testing::TestWithParam<CompletionCase> {
  protected:
-  void verify_completion(const std::string& backend) {
+  void verify_completion(bool is_multimodal) {
     const ForwardCompletion completion = std::get<1>(GetParam());
     const bool overlap_enabled = std::get<2>(GetParam());
     const torch::Device device(torch::kPrivateUse1, /*index=*/0);
@@ -459,7 +454,7 @@ class WorkerForwardCompletionTest
                                      /*world_size=*/1,
                                      /*process_group=*/nullptr);
     runtime::Options options;
-    options.backend(backend);
+    options.multimodal(is_multimodal);
     options.enable_schedule_overlap(overlap_enabled);
     options.enable_graph(false);
     LLMWorkerImpl worker(parallel_args, device, options);
@@ -467,11 +462,11 @@ class WorkerForwardCompletionTest
     std::unique_ptr<Stream> stream = execution_device.get_stream_from_pool();
 
     auto observation = std::make_shared<ForwardObservation>();
-    ASSERT_TRUE(
-        initialize_model(worker, parallel_args, device, backend, observation));
+    ASSERT_TRUE(initialize_model(
+        worker, parallel_args, device, is_multimodal, observation));
 
     auto owner_released = std::make_shared<std::atomic<bool>>(false);
-    ForwardInput input(/*is_multimodal=*/backend == "vlm");
+    ForwardInput input(is_multimodal);
     {
       auto guard = stream->set_stream_guard();
       input.token_ids = torch::tensor(
@@ -528,24 +523,24 @@ class WorkerForwardCompletionTest
     EXPECT_TRUE(owner_released->load());
   }
 
-  void verify_sampling_history(const std::string& backend) {
+  void verify_sampling_history(bool is_multimodal) {
     const ForwardCompletion completion = std::get<1>(GetParam());
     const torch::Device device(torch::kPrivateUse1, /*index=*/0);
     const ParallelArgs parallel_args(/*rank=*/0,
                                      /*world_size=*/1,
                                      /*process_group=*/nullptr);
     runtime::Options options;
-    options.backend(backend);
+    options.multimodal(is_multimodal);
     options.enable_schedule_overlap(std::get<2>(GetParam()));
     options.enable_graph(false);
     LLMWorkerImpl worker(parallel_args, device, options);
     Device execution_device(device);
     std::unique_ptr<Stream> stream = execution_device.get_stream_from_pool();
     auto observation = std::make_shared<ForwardObservation>();
-    ASSERT_TRUE(
-        initialize_model(worker, parallel_args, device, backend, observation));
+    ASSERT_TRUE(initialize_model(
+        worker, parallel_args, device, is_multimodal, observation));
 
-    ForwardInput input(/*is_multimodal=*/backend == "vlm");
+    ForwardInput input(is_multimodal);
     torch::Tensor prior_tokens;
     {
       auto guard = stream->set_stream_guard();
@@ -612,24 +607,25 @@ class WorkerForwardCompletionTest
                      torch::tensor({8, 13, 13}, torch::kInt64)));
   }
 
-  void verify_min_tokens(const std::string& backend) {
+  void verify_min_tokens(bool is_multimodal) {
     const bool overlap = std::get<2>(GetParam());
     const torch::Device device(torch::kPrivateUse1, /*index=*/0);
     const ParallelArgs parallel_args(
         /*rank=*/0, /*world_size=*/1, /*process_group=*/nullptr);
     runtime::Options options;
-    options.backend(backend).enable_schedule_overlap(overlap).enable_graph(
-        false);
+    options.multimodal(is_multimodal)
+        .enable_schedule_overlap(overlap)
+        .enable_graph(false);
     LLMWorkerImpl worker(parallel_args, device, options);
     auto observation = std::make_shared<ForwardObservation>();
-    ASSERT_TRUE(
-        initialize_model(worker, parallel_args, device, backend, observation));
+    ASSERT_TRUE(initialize_model(
+        worker, parallel_args, device, is_multimodal, observation));
 
     Device execution_device(device);
     auto stream = execution_device.current_stream();
     for (const bool use_mrope : {false, true}) {
       SCOPED_TRACE(use_mrope);
-      ForwardInput input(/*is_multimodal=*/backend == "vlm");
+      ForwardInput input(is_multimodal);
       auto& params = input.input_params;
       params.meta.num_sequences = 3;
       params.meta.batch_forward_type = BatchForwardType::PREFILL;
@@ -664,16 +660,14 @@ class WorkerForwardCompletionTest
     }
   }
 
-  void verify_kv_push(const std::string& backend,
-                      bool emit_hidden,
-                      bool non_driver) {
+  void verify_kv_push(bool is_multimodal, bool emit_hidden, bool non_driver) {
     const ForwardCompletion completion = std::get<1>(GetParam());
     const torch::Device device(torch::kPrivateUse1, /*index=*/0);
     const ParallelArgs parallel_args(/*rank=*/0,
                                      /*world_size=*/1,
                                      /*process_group=*/nullptr);
     runtime::Options options;
-    options.backend(backend)
+    options.multimodal(is_multimodal)
         .enable_schedule_overlap(std::get<2>(GetParam()))
         .enable_graph(false)
         .enable_disagg_pd(true)
@@ -684,8 +678,8 @@ class WorkerForwardCompletionTest
     std::unique_ptr<Stream> stream = execution_device.get_stream_from_pool();
     auto observation = std::make_shared<ForwardObservation>();
     observation->emit_hidden = emit_hidden;
-    ASSERT_TRUE(
-        initialize_model(worker, parallel_args, device, backend, observation));
+    ASSERT_TRUE(initialize_model(
+        worker, parallel_args, device, is_multimodal, observation));
     if (non_driver) {
       worker.disable_result_driver();
     }
@@ -696,7 +690,7 @@ class WorkerForwardCompletionTest
         capacity, worker.context_.get_model_args(), /*world_size=*/1);
     ASSERT_TRUE(worker.allocate_registered_cache(shape, transfer));
     EXPECT_EQ(transfer->registered_layers(), 1);
-    ForwardInput input(/*is_multimodal=*/backend == "vlm");
+    ForwardInput input(is_multimodal);
     {
       auto guard = stream->set_stream_guard();
       input.token_ids = torch::tensor(
@@ -728,13 +722,13 @@ class WorkerForwardCompletionTest
     EXPECT_EQ(observation->push_synchronizer, transfer->synchronizer());
   }
 
-  void verify_speculative_outputs(const std::string& backend) {
+  void verify_speculative_outputs(bool is_multimodal) {
     const torch::Device device(torch::kPrivateUse1, /*index=*/0);
     const ParallelArgs parallel_args(/*rank=*/0,
                                      /*world_size=*/1,
                                      /*process_group=*/nullptr);
     runtime::Options options;
-    options.backend(backend)
+    options.multimodal(is_multimodal)
         .enable_graph(/*value=*/false)
         .enable_schedule_overlap(std::get<2>(GetParam()))
         .num_speculative_tokens(/*value=*/1);
@@ -742,9 +736,9 @@ class WorkerForwardCompletionTest
     Device execution_device(device);
     auto stream = execution_device.get_stream_from_pool();
     auto observation = std::make_shared<ForwardObservation>();
-    ASSERT_TRUE(
-        initialize_model(worker, parallel_args, device, backend, observation));
-    ForwardInput input(/*is_multimodal=*/backend == "vlm");
+    ASSERT_TRUE(initialize_model(
+        worker, parallel_args, device, is_multimodal, observation));
+    ForwardInput input(is_multimodal);
     {
       auto guard = stream->set_stream_guard();
       const auto integers =
@@ -811,17 +805,18 @@ class WorkerForwardCompletionTest
       WorkerImpl& worker,
       const ParallelArgs& parallel_args,
       const torch::Device& device,
-      const std::string& backend,
+      bool is_multimodal,
       const std::shared_ptr<ForwardObservation>& observation) {
     static std::atomic<int32_t> next_model_id{0};
-    const std::string model_name = "worker_forward_completion_" + backend +
-                                   "_" +
+    const std::string executor_type = is_multimodal ? "vlm" : "llm";
+    const std::string model_name = "worker_forward_completion_" +
+                                   executor_type + "_" +
                                    std::to_string(next_model_id.fetch_add(1));
     const std::weak_ptr<ForwardObservation> weak_observation = observation;
     const auto make_model = [weak_observation,
-                             backend](const ModelContext& context) {
+                             executor_type](const ModelContext& context) {
       return std::make_unique<CompletionTestModel>(
-          context, weak_observation.lock(), backend);
+          context, weak_observation.lock(), executor_type);
     };
     if (!ModelRegistry::register_causallm_factory(
             model_name, "native", make_model)) {
@@ -833,6 +828,7 @@ class WorkerForwardCompletionTest
     }
     ModelArgs args;
     args.model_type(model_name)
+        .supports_multimodal(is_multimodal)
         .n_layers(1)
         .hidden_size(16)
         .n_heads(2)
@@ -866,40 +862,36 @@ class WorkerForwardCompletionTest
 };
 
 TEST_P(WorkerForwardCompletionTest, HonorsCompletionAndRetainsInputOwners) {
-  verify_completion(std::get<0>(GetParam()) == LoadingMode::LLM ? "llm"
-                                                                : "vlm");
+  verify_completion(std::get<0>(GetParam()));
 }
 
 TEST_P(WorkerForwardCompletionTest, PreparesSamplingAfterForwardAndLogits) {
-  verify_sampling_history(std::get<0>(GetParam()) == LoadingMode::LLM ? "llm"
-                                                                      : "vlm");
+  verify_sampling_history(std::get<0>(GetParam()));
 }
 
 TEST_P(WorkerForwardCompletionTest, AllowsEosAtTheMinimumLogicalPosition) {
-  verify_min_tokens(std::get<0>(GetParam()) == LoadingMode::LLM ? "llm"
-                                                                : "vlm");
+  verify_min_tokens(std::get<0>(GetParam()));
 }
 
 TEST_P(WorkerForwardCompletionTest,
        PreservesSpeculativeHiddenSelectionAndTopkState) {
-  verify_speculative_outputs(
-      std::get<0>(GetParam()) == LoadingMode::LLM ? "llm" : "vlm");
+  verify_speculative_outputs(std::get<0>(GetParam()));
 }
 
 TEST_P(WorkerForwardCompletionTest, WaitsForKVPushBeforeReturning) {
-  verify_kv_push(std::get<0>(GetParam()) == LoadingMode::LLM ? "llm" : "vlm",
+  verify_kv_push(std::get<0>(GetParam()),
                  /*emit_hidden=*/true,
                  /*non_driver=*/false);
 }
 
 TEST_P(WorkerForwardCompletionTest, NonDriverWaitsForKVPush) {
-  verify_kv_push(std::get<0>(GetParam()) == LoadingMode::LLM ? "llm" : "vlm",
+  verify_kv_push(std::get<0>(GetParam()),
                  /*emit_hidden=*/true,
                  /*non_driver=*/true);
 }
 
 TEST_P(WorkerForwardCompletionTest, WaitsForKVPushWithoutHiddenOutput) {
-  verify_kv_push(std::get<0>(GetParam()) == LoadingMode::LLM ? "llm" : "vlm",
+  verify_kv_push(std::get<0>(GetParam()),
                  /*emit_hidden=*/false,
                  /*non_driver=*/false);
 }
@@ -907,13 +899,13 @@ TEST_P(WorkerForwardCompletionTest, WaitsForKVPushWithoutHiddenOutput) {
 INSTANTIATE_TEST_SUITE_P(
     LoadingModes,
     WorkerForwardCompletionTest,
-    ::testing::Combine(::testing::Values(LoadingMode::LLM, LoadingMode::VLM),
+    ::testing::Combine(::testing::Bool(),
                        ::testing::Values(ForwardCompletion::CALLER_MANAGED,
                                          ForwardCompletion::RECORD_EVENT),
                        ::testing::Bool()),
     [](const ::testing::TestParamInfo<CompletionCase>& info) {
       const std::string worker =
-          std::get<0>(info.param) == LoadingMode::LLM ? "Llm" : "Vlm";
+          std::get<0>(info.param) ? "Multimodal" : "Text";
       const std::string completion =
           std::get<1>(info.param) == ForwardCompletion::RECORD_EVENT
               ? "RecordEvent"

@@ -1047,7 +1047,7 @@ bool WorkerImpl::virtual_memory_sleep(MasterStatus master_status) {
   if (uses_tensor_weight_storage_) {
     if (master_status == MasterStatus::LIGHT_SLEEP) {
       sleeping_model_loader_ =
-          ModelLoader::create(context_.get_model_path(), options_.backend());
+          ModelLoader::create(context_.get_model_path(), options_.multimodal());
       sleeping_model_loader_->get_state_dicts();
     } else {
       sleeping_model_loader_.reset();
@@ -1060,7 +1060,7 @@ bool WorkerImpl::virtual_memory_sleep(MasterStatus master_status) {
   if (master_status == MasterStatus::LIGHT_SLEEP) {
     // only load model weights to host memory.
     auto model_loader =
-        ModelLoader::create(context_.get_model_path(), options_.backend());
+        ModelLoader::create(context_.get_model_path(), options_.multimodal());
     model_->lazy_load_model(std::move(model_loader));
   } else if (master_status == MasterStatus::DEEP_SLEEP) {
     // only release model weights from host memory.
@@ -1176,8 +1176,8 @@ bool WorkerImpl::wakeup(const WakeupOptions& options) {
       if (!options.remote_addrs.empty()) {
         // Establish the model's post-load parameter layout before copying a
         // peer's packed weight region into it.
-        load_model(
-            ModelLoader::create(context_.get_model_path(), options_.backend()));
+        load_model(ModelLoader::create(context_.get_model_path(),
+                                       options_.multimodal()));
       }
     }
     if (!options.remote_addrs.empty()) {
@@ -1193,12 +1193,12 @@ bool WorkerImpl::wakeup(const WakeupOptions& options) {
       load_model(sleeping_model_loader_ != nullptr
                      ? std::move(sleeping_model_loader_)
                      : ModelLoader::create(context_.get_model_path(),
-                                           options_.backend()));
+                                           options_.multimodal()));
     } else if (options.master_status == MasterStatus::LIGHT_SLEEP) {
       model_->reload_model_weights();
     } else if (options.master_status == MasterStatus::DEEP_SLEEP) {
-      load_model(
-          ModelLoader::create(context_.get_model_path(), options_.backend()));
+      load_model(ModelLoader::create(context_.get_model_path(),
+                                     options_.multimodal()));
     }
     return true;
   });
@@ -1284,7 +1284,7 @@ bool WorkerImpl::init_model_impl(const std::string& model_weights_path,
         options_.speculative_algorithm(), options_.draft_model_path());
   }
   auto model_loader = ModelLoader::create(
-      model_weights_path, options_.backend(), std::move(adapt_args));
+      model_weights_path, options_.multimodal(), std::move(adapt_args));
   ModelArgs args = model_loader->model_args();
   options_.validate(args.model_type(), parallel_args_);
   validate_shared_kv_cache_config(args, options_, parallel_args_);

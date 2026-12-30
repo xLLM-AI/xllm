@@ -51,7 +51,7 @@ bool SpeculativeEngine::init(
   const runtime::Options draft_options = engine_->options().for_draft();
   auto draft_loader = ModelLoader::create(
       draft_options.model_path(),
-      draft_options.backend(),
+      draft_options.multimodal(),
       build_draft_model_args_adapter(draft_options.speculative_algorithm(),
                                      draft_options.model_impl(),
                                      &model_args_));

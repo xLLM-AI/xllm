@@ -126,11 +126,10 @@ DistributedWorkerManager::DistributedWorkerManager(
 
   if (!factory) {
     const auto& task = options.task_type();
-    CHECK(options.backend() == "llm" || options.backend() == "vlm")
-        << "Unsupported model backend " << options.backend();
     CHECK(task == "generate" || task == "embed" ||
-          (task == "mm_embed" && options.backend() == "vlm"))
-        << "Unsupported task " << task << " for backend " << options.backend();
+          (task == "mm_embed" && options.multimodal()))
+        << "Unsupported task " << task
+        << " for multimodal=" << options.multimodal();
   }
   start_worker_servers(options, factory);
   if (options.node_rank() == 0) {

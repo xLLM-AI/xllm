@@ -23,7 +23,7 @@ limitations under the License.
 namespace xllm::spawn_worker_protocol {
 
 inline constexpr int32_t kTaskTypeArgumentIndex = 11;
-inline constexpr int32_t kBackendArgumentIndex = kTaskTypeArgumentIndex + 1;
+inline constexpr int32_t kMultimodalArgumentIndex = kTaskTypeArgumentIndex + 1;
 inline constexpr int32_t kCpSizeArgumentIndex = 27;
 inline constexpr int32_t kEpSizeArgumentIndex = kCpSizeArgumentIndex + 1;
 inline constexpr int32_t kInstanceRoleArgumentIndex = kEpSizeArgumentIndex + 1;

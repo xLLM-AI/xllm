@@ -50,13 +50,16 @@ std::shared_ptr<LLMMaster> fork_llm_master(const LLMMaster& master,
   new_options.model_id() = options.model_id();
   if (!options.model_path().empty()) {
     new_options.model_path() = options.model_path();
-    if (!new_options.uses_python_model() && new_options.backend() == "vlm") {
-      const auto model_type =
-          get_model_type(new_options.model_path(), new_options.backend());
-      if (supports_multimodal(model_type, ModelLoadMode::ALLOW_MULTIMODAL)) {
-        LOG(WARNING) << "Cannot fork native multimodal weights: " << model_type;
+    if (new_options.multimodal()) {
+      const auto model =
+          resolve_checkpoint_model(new_options.model_path(),
+                                   /*language_model_only=*/false);
+      if (!new_options.uses_python_model() && model.multimodal) {
+        LOG(WARNING) << "Cannot fork native multimodal weights: "
+                     << model.model_type;
         return nullptr;
       }
+      new_options.multimodal(model.multimodal);
     }
   }
   new_options.master_node_addr() = options.master_node_addr();

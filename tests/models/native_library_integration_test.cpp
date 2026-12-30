@@ -30,8 +30,8 @@ namespace {
 TEST(NativeLibraryIntegrationTest, RegistersInTheHostModelRegistry) {
   ASSERT_EQ(setenv("XLLM_NATIVE_LIBRARIES", NATIVE_LIBRARY_FIXTURE, 1), 0);
   load_native_libraries();
-  EXPECT_EQ(ModelRegistry::get_model_backend("native_library_fixture"),
-            "shared_object");
+  EXPECT_NE(ModelRegistry::get_model_args_loader("native_library_fixture"),
+            nullptr);
 }
 
 TEST(NativeLibraryIntegrationTest, CreatesTheRegisteredExecutorSubclass) {

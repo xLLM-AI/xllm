@@ -90,12 +90,12 @@ std::optional<std::string> validate_context_parallel_config(
     return std::nullopt;
   }
 
-  // Only existing text decoder implementations have CP/DCP contracts. A VLM
-  // worker may execute these decoders without a vision encoder.
-  if ((engine_type == EngineType::VLM || engine_type == EngineType::VLMSSM) &&
-      ModelRegistry::get_model_backend(model_type) == "llm") {
-    engine_type =
-        engine_type == EngineType::VLM ? EngineType::LLM : EngineType::SSM;
+  // CP depends on the decoder and the speculative algorithm, independent of
+  // the input format. The platform checks below select supported decoders.
+  if (engine_type == EngineType::VLM) {
+    engine_type = EngineType::LLM;
+  } else if (engine_type == EngineType::VLMSSM) {
+    engine_type = EngineType::SSM;
   }
 
   if (Platform::is_mlu()) {

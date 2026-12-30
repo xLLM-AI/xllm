@@ -65,10 +65,6 @@ def _get_tqdm(
 
 
 class GenerationModel(OfflineModel):
-    def __init__(self, master: LLMMaster, backend: str) -> None:
-        super().__init__(master)
-        self._backend = backend
-
     def generate(
         self,
         prompts: str | list[str] | dict[str, object] | list[dict[str, object]],
@@ -96,7 +92,7 @@ class GenerationModel(OfflineModel):
             prompts, mm_datas, image_urls = mm_utils.normalize_vllm_style_inputs(prompts)
             if not any(image_urls or []):
                 image_urls = None
-            if self._backend != "vlm" and (mm_datas is not None or image_urls is not None):
+            if (mm_datas is not None or image_urls is not None) and not self.master.supports_multimodal():
                 raise ValueError("multi_modal_data requires a multimodal model")
         else:
             if isinstance(prompts, str):

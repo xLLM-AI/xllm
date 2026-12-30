@@ -38,34 +38,6 @@ limitations under the License.
 
 namespace xllm::npu::model {
 
-// Backend discovery remains available for Python model implementations.
-REGISTER_MODEL_BACKEND(DFlashDraftModel, "llm");
-REGISTER_MODEL_BACKEND(DFlash2DraftModel, /*Backend=*/"llm");
-REGISTER_MODEL_BACKEND(DSparkDraftModel, "llm");
-REGISTER_MODEL_BACKEND(deepseek_v2, "llm");
-REGISTER_MODEL_BACKEND(deepseek_v3, "llm");
-REGISTER_MODEL_BACKEND(deepseek_v32, "llm");
-REGISTER_MODEL_BACKEND(deepseek_v32_mtp, "llm");
-REGISTER_MODEL_BACKEND(deepseek_v3_mtp, "llm");
-REGISTER_MODEL_BACKEND(glm4, "llm");
-REGISTER_MODEL_BACKEND(glm4_moe, "llm");
-REGISTER_MODEL_BACKEND(glm4_moe_lite, "llm");
-REGISTER_MODEL_BACKEND(glm4_moe_mtp, "llm");
-REGISTER_MODEL_BACKEND(glm4v, "vlm");
-REGISTER_MODEL_BACKEND(glm4v_moe, "vlm");
-REGISTER_MODEL_BACKEND(glm_moe_dsa, "llm");
-REGISTER_MODEL_BACKEND(glm_moe_dsa_mtp, "llm");
-REGISTER_MODEL_BACKEND(kimi_k2, "llm");
-REGISTER_MODEL_BACKEND(kimi_k25, "vlm");
-REGISTER_MODEL_BACKEND(llama, "llm");
-REGISTER_MODEL_BACKEND(llama3, "llm");
-REGISTER_MODEL_BACKEND(minicpmv, "vlm");
-REGISTER_MODEL_BACKEND(mistral, "llm");
-REGISTER_MODEL_BACKEND(mistral3, "vlm");
-REGISTER_MODEL_BACKEND(qwen2_vl, "vlm");
-REGISTER_MODEL_BACKEND(qwen3_eagle3, "llm");
-REGISTER_MODEL_BACKEND(qwen3_vl_moe, "vlm");
-
 REGISTER_MODEL_ARGS(deepseek_v2, [&] {
   LOAD_ARG_OR(model_type, "model_type", "deepseek_v2");
   LOAD_ARG_OR(dtype, "torch_dtype", "");

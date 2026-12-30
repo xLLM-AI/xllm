@@ -210,8 +210,7 @@ TEST_F(LLMRequestFactoryTest,
   ASSERT_TRUE(capture.called);
   ASSERT_TRUE(capture.status.has_value());
   EXPECT_EQ(capture.status->code(), StatusCode::INVALID_ARGUMENT);
-  EXPECT_EQ(capture.status->message(),
-            "Prompt and multimodal data are both empty.");
+  EXPECT_EQ(capture.status->message(), "Prompt is empty");
   // The factory must release the rate-limit slot on every early return.
   EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
 }
@@ -1264,8 +1263,7 @@ TEST_F(LLMTextBatchTest, RejectsImageUrlBeforeTryingToReadIt) {
   EXPECT_TRUE(tokenizer_->attempted_texts().empty());
 }
 
-TEST_F(LLMTextBatchTest, LlmBackendPreservesPromptEncodingErrors) {
-  options_.backend("llm");
+TEST_F(LLMTextBatchTest, GenerationAndCountingReportTheSamePromptError) {
   auto factory = make_factory();
   acquire_slots(/*count=*/1);
   CallbackCapture capture;
@@ -1274,18 +1272,17 @@ TEST_F(LLMTextBatchTest, LlmBackendPreservesPromptEncodingErrors) {
   EXPECT_EQ(request, nullptr);
   ASSERT_TRUE(capture.status.has_value());
   EXPECT_EQ(capture.status->code(), StatusCode::INVALID_ARGUMENT);
-  EXPECT_EQ(capture.status->message(), "Failed to encode prompt");
+  EXPECT_EQ(capture.status->message(), "Failed to process prompt.");
   EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
 
   int32_t count = 0;
   const auto status = factory->count_chat_tokens(
       {Message("user", "FAIL")}, RequestParams{}, MMInput{}, count);
   EXPECT_EQ(status.code(), StatusCode::INVALID_ARGUMENT);
-  EXPECT_EQ(status.message(), "Failed to encode prompt");
+  EXPECT_EQ(status.message(), "Failed to process prompt.");
 }
 
-TEST_F(LLMTextBatchTest, LlmBackendPreservesErrorsAndSlotsInMixedBatch) {
-  options_.backend("llm");
+TEST_F(LLMTextBatchTest, MixedBatchReleasesOnlyFailedRequestSlots) {
   auto factory = make_factory();
   acquire_slots(/*count=*/3);
   auto requests =
@@ -1303,7 +1300,7 @@ TEST_F(LLMTextBatchTest, LlmBackendPreservesErrorsAndSlotsInMixedBatch) {
     EXPECT_EQ(outputs_[i]->status->code(), StatusCode::INVALID_ARGUMENT);
   }
   EXPECT_EQ(outputs_[0]->status->message(), "Prompt is empty");
-  EXPECT_EQ(outputs_[2]->status->message(), "Failed to encode prompt");
+  EXPECT_EQ(outputs_[2]->status->message(), "Failed to process prompt.");
   EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 1);
   requests.clear();
   EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
@@ -1536,8 +1533,7 @@ TEST_F(LLMTextBatchTest,
   }
   EXPECT_EQ(outputs_[0]->status->message(),
             "temperature must be finite and non-negative");
-  EXPECT_EQ(outputs_[1]->status->message(),
-            "Prompt and multimodal data are both empty.");
+  EXPECT_EQ(outputs_[1]->status->message(), "Prompt is empty");
   EXPECT_EQ(outputs_[3]->status->message(), "Failed to process prompt.");
   EXPECT_EQ(outputs_[5]->status->message(), "Failed to process prompt.");
   EXPECT_EQ(outputs_[7]->status->message(), "Prompt is too long");

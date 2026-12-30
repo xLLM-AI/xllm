@@ -76,8 +76,8 @@ class Options {
 
   PROPERTY(std::optional<std::string>, draft_model_path);
 
-  // model backend
-  PROPERTY(std::string, backend);
+  // Resolved before workers open their transport channels.
+  PROPERTY(bool, multimodal) = false;
 
   // max image num per prompt, default 8
   PROPERTY(int32_t, limit_image_per_prompt) = 8;

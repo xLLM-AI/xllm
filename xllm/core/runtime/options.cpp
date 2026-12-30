@@ -35,7 +35,7 @@ namespace xllm::runtime {
 Options Options::for_draft() const {
   Options draft = *this;
   draft.model_path(draft_model_path().value())
-      .backend(/*value=*/"llm")
+      .multimodal(/*value=*/false)
       .enable_schedule_overlap(/*value=*/false)
       .cache_namespace(CacheNamespace::SPEC_DRAFT);
   return draft;

@@ -19,7 +19,7 @@ import uuid
 from collections.abc import Callable, Sequence
 from typing import Any
 
-from xllm_export import LLMMaster, Options, RequestOutput, RequestParams, infer_model_backend
+from xllm_export import LLMMaster, Options, RequestOutput, RequestParams
 
 from . import utils
 from .offline import GenerationModel
@@ -124,13 +124,11 @@ class LLM(GenerationModel):
             raise ValueError(f"model {model} not exists")
 
         self.model = model
-        options = Options()
-        options.model_path = model
+        options = Options(os.fspath(model), language_model_only=language_model_only)
         options.model_impl = model_impl
         options.extension_impl = extension_impl
         options.task_type = task
         options.draft_model_path = draft_model
-        options.backend = infer_model_backend(os.fspath(model), language_model_only)
         options.limit_image_per_prompt = limit_image_per_prompt
         options.block_size = block_size
         options.max_cache_size = max_cache_size
@@ -180,7 +178,7 @@ class LLM(GenerationModel):
         options.output_shm_size = output_shm_size
         options.kv_cache_dtype = kv_cache_dtype
         options.disable_log_stats = disable_log_stats
-        super().__init__(LLMMaster(options), options.backend)
+        super().__init__(LLMMaster(options))
 
     def embed(
         self,

@@ -193,10 +193,8 @@ TEST_F(EplbWorkerOptionsTest,
     config.redundant_experts_num = 3;
     config.use_decode_only_load = true;
     runtime::Options options;
-    options.backend("llm")
-        .enable_graph(false)
-        .num_speculative_tokens(4)
-        .eplb_worker_config(config);
+    options.enable_graph(false).num_speculative_tokens(4).eplb_worker_config(
+        config);
     runtime::Options draft_options = options;
     draft_options.is_draft_engine(true);
     ParallelArgs parallel_args(/*rank=*/0,
@@ -247,8 +245,7 @@ TEST_F(EplbWorkerOptionsTest,
   scheduler_config.max_tokens_per_batch(1).max_seqs_per_batch(1);
 
   runtime::Options target_options;
-  target_options.backend("llm")
-      .enable_graph(false)
+  target_options.enable_graph(false)
       .num_speculative_tokens(4)
       .max_tokens_per_batch(17)
       .max_seqs_per_batch(5);
@@ -310,7 +307,7 @@ TEST_F(EplbWorkerOptionsTest,
     SCOPED_TRACE(enable_fia_decode);
     execution_config.enable_fia_decode(!enable_fia_decode);
     runtime::Options target_options;
-    target_options.backend("llm").enable_fia_decode(enable_fia_decode);
+    target_options.enable_fia_decode(enable_fia_decode);
     runtime::Options draft_options = target_options;
     draft_options.is_draft_engine(true).enable_fia_decode(!enable_fia_decode);
     EplbInitWorker target(parallel_args, device, target_options);
@@ -339,7 +336,7 @@ TEST_F(EplbWorkerOptionsTest, ModelImplementationFollowsTargetAndDraftOptions) {
     const bool is_python = ModelConfig::is_python_model_impl(implementation);
     ModelConfig::get_instance().model_impl(is_python ? "native" : "python");
     runtime::Options target_options;
-    target_options.backend("llm").model_impl(implementation);
+    target_options.model_impl(implementation);
     runtime::Options draft_options = target_options;
     draft_options.is_draft_engine(true);
     EplbInitWorker target(parallel_args, device, target_options);
@@ -396,7 +393,7 @@ TEST_P(EplbWorkerInitializationTest,
                                    /*world_size=*/1,
                                    /*process_group=*/nullptr);
   runtime::Options options;
-  options.backend(GetParam() ? "vlm" : "llm")
+  options.multimodal(GetParam())
       .model_impl("python")
       .eplb_worker_config(EplbWorkerConfig{.enabled = true});
   EplbInitWorker worker(parallel_args, device, options);
@@ -425,12 +422,12 @@ TEST_P(EplbWorkerInitializationTest,
     config.redundant_experts_num = 3;
     config.use_decode_only_load = true;
     runtime::Options target_options;
-    target_options.backend(GetParam() ? "vlm" : "llm")
+    target_options.multimodal(GetParam())
         .enable_graph(false)
         .num_speculative_tokens(4)
         .eplb_worker_config(config);
     runtime::Options draft_options = target_options;
-    draft_options.backend("llm").is_draft_engine(true);
+    draft_options.multimodal(/*value=*/false).is_draft_engine(true);
     EplbInitWorker target(parallel_args, device, target_options);
     EplbInitWorker draft(parallel_args, device, draft_options);
     target_options.eplb_worker_config(EplbWorkerConfig{});
@@ -472,7 +469,7 @@ TEST_P(EplbWorkerInitializationTest,
   for (bool overlap : {false, true}) {
     SCOPED_TRACE(overlap);
     runtime::Options options;
-    options.backend(GetParam() ? "vlm" : "llm")
+    options.multimodal(GetParam())
         .enable_graph(false)
         .enable_schedule_overlap(overlap)
         .eplb_worker_config(EplbWorkerConfig{.enabled = true});

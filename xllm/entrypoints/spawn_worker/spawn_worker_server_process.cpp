@@ -44,9 +44,10 @@ int main(int argc, char* argv[]) {
     return 1;
   }
 
-  const std::string backend(argv[protocol::kBackendArgumentIndex]);
-  if (backend != "llm" && backend != "vlm") {
-    LOG(ERROR) << "Unsupported model backend: " << backend;
+  const auto multimodal =
+      protocol::parse_bool(argv[protocol::kMultimodalArgumentIndex]);
+  if (!multimodal) {
+    LOG(ERROR) << "Spawn worker expects a boolean multimodal flag.";
     return 1;
   }
 
@@ -235,7 +236,7 @@ int main(int argc, char* argv[]) {
   runner_options.block_size(kv_cache_config.block_size())
       .kv_cache_dtype(kv_cache_config.kv_cache_dtype())
       .indexer_cache_dtype(kv_cache_config.indexer_cache_dtype())
-      .backend(backend)
+      .multimodal(*multimodal)
       .profile_backend(profile_backend)
       .profile_dir(profile_dir)
       .model_impl(model_impl)
@@ -299,7 +300,7 @@ int main(int argc, char* argv[]) {
       << ", is_local = " << (is_local > 0) << ", global_rank = " << global_rank
       << ", cp_size = " << cp_size << ", ep_size = " << ep_size
       << ", instance_role = " << instance_role.to_string()
-      << ", task_type = " << task_type << ", backend = " << backend
+      << ", task_type = " << task_type << ", multimodal = " << *multimodal
       << ", num_speculative_tokens = " << *num_speculative_tokens
       << ", speculative_algorithm = " << speculative_algorithm
       << ", communication_backend = " << communication_backend

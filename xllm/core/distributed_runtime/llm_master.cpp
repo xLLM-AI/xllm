@@ -136,13 +136,11 @@ std::optional<std::string> join_message_texts(
 }  // namespace
 
 LLMMaster::LLMMaster(const Options& options)
-    : Master(options,
-             options.backend() == "vlm" ? EngineType::VLM : EngineType::LLM),
+    : Master(options, options.multimodal() ? EngineType::VLM : EngineType::LLM),
       master_status_(options.master_status()) {
+  const bool multimodal = options_.multimodal();
   const std::string model_type =
-      get_model_type(options_.model_path(), options_.backend());
-  const bool multimodal = xllm::supports_multimodal(
-      model_type, model_load_mode(options_.backend()));
+      get_model_type(options_.model_path(), multimodal);
 #if defined(USE_NPU)
   resolve_npu_kernel_backend(&options_,
                              multimodal ? "causal_vlm" : "causal_lm");

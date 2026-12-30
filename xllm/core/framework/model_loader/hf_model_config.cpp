@@ -22,7 +22,6 @@ limitations under the License.
 #include <filesystem>
 #include <optional>
 #include <string>
-#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -31,17 +30,6 @@ limitations under the License.
 #include "models/model_registry.h"
 
 namespace xllm {
-
-ModelLoadMode model_load_mode(std::string_view backend) {
-  return backend == "vlm" ? ModelLoadMode::ALLOW_MULTIMODAL
-                          : ModelLoadMode::TEXT_ONLY;
-}
-
-bool supports_multimodal(const std::string& model_type, ModelLoadMode mode) {
-  return mode == ModelLoadMode::ALLOW_MULTIMODAL &&
-         ModelRegistry::get_multimodal_processor_factory(
-             canonical_model_registration_name(model_type)) != nullptr;
-}
 
 namespace {
 
@@ -98,16 +86,15 @@ std::string text_model_type(const JsonReader& reader,
 
 std::string get_model_type(const JsonReader& reader,
                            const std::filesystem::path& model_path,
-                           ModelLoadMode mode) {
+                           bool multimodal) {
   const std::string model_type = checkpoint_model_type(reader);
   CHECK(!model_type.empty())
       << "Missing model_type in " << model_path / "config.json";
-  return mode == ModelLoadMode::TEXT_ONLY ? text_model_type(reader, model_type)
-                                          : model_type;
+  return multimodal ? model_type : text_model_type(reader, model_type);
 }
 
 std::string get_model_type(const std::filesystem::path& model_path,
-                           std::string_view backend) {
+                           bool multimodal) {
   JsonReader reader;
   const std::filesystem::path config_json_path = model_path / "config.json";
   if (!std::filesystem::exists(config_json_path)) {
@@ -118,7 +105,7 @@ std::string get_model_type(const std::filesystem::path& model_path,
                << model_path;
   }
 
-  return get_model_type(reader, model_path, model_load_mode(backend));
+  return get_model_type(reader, model_path, multimodal);
 }
 
 ResolvedModel resolve_checkpoint_model(const std::filesystem::path& model_path,
@@ -128,20 +115,19 @@ ResolvedModel resolve_checkpoint_model(const std::filesystem::path& model_path,
     return {};
   }
   std::string model_type = checkpoint_model_type(reader);
-  // Some model families register the text model as the default even when
-  // the checkpoint includes vision weights. Check before unwrapping
-  // text_config.
+  const std::string name = canonical_model_registration_name(model_type);
+  // These families share a model type across text and vision checkpoints.
+  // Dedicated image models such as DeepSeek-OCR can omit vision_config.
+  const bool optional_vision = name == "qwen3_5" || name == "qwen3_5_moe" ||
+                               name == "glm5_next" || name == "deepseek_v41" ||
+                               name == "minimax_m3_vl";
   const auto* vision = reader.resolve("vision_config");
-  if (!language_model_only && vision != nullptr && vision->is_object() &&
-      supports_multimodal(model_type, ModelLoadMode::ALLOW_MULTIMODAL)) {
-    return {std::move(model_type), "vlm"};
+  if (!language_model_only &&
+      (!optional_vision || (vision && vision->is_object())) &&
+      ModelRegistry::get_multimodal_processor_factory(name)) {
+    return {std::move(model_type), /*multimodal=*/true};
   }
-  model_type = text_model_type(reader, model_type);
-  std::string backend = ModelRegistry::get_model_backend(model_type);
-  if (language_model_only && backend == "vlm") {
-    backend = "llm";
-  }
-  return {std::move(model_type), std::move(backend)};
+  return {text_model_type(reader, model_type), /*multimodal=*/false};
 }
 
 }  // namespace xllm

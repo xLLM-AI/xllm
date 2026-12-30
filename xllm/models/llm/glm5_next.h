@@ -212,8 +212,6 @@ inline bool load_model_args(const JsonReader& json, ModelArgs* args) {
 
 }  // namespace glm5_next_args
 
-REGISTER_MODEL_BACKEND(glm5_next, "llm");
-REGISTER_MODEL_BACKEND(glm5_next_mtp, "llm");
 REGISTER_MODEL_ARGS_LOADER(glm5_next, &glm5_next_args::load_model_args);
 REGISTER_MODEL_ARGS_LOADER(glm5_next_mtp, &glm5_next_args::load_model_args);
 

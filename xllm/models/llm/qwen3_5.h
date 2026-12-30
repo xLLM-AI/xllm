@@ -190,7 +190,6 @@ TORCH_MODULE(Qwen3_5ForCausalLM);
   LOAD_ARG_OR(dtype, "text_config.torch_dtype", args->dtype()); \
   LOAD_ARG_OR(dtype, "torch_dtype", args->dtype())
 
-REGISTER_MODEL_BACKEND(qwen3_5_text, "llm");
 #if defined(USE_NPU) || defined(USE_MLU) || defined(USE_MUSA) || \
     defined(USE_DCU)
 REGISTER_CAUSAL_MODEL(qwen3_5_text, Qwen3_5ForCausalLM);
@@ -203,7 +202,6 @@ REGISTER_MODEL_ARGS(qwen3_5_text, [&] {
                                 /*shared_expert_intermediate_size=*/0);
 });
 
-REGISTER_MODEL_BACKEND(qwen3_5_moe_text, "llm");
 #if defined(USE_NPU) || defined(USE_MLU) || defined(USE_MUSA) || \
     defined(USE_DCU)
 REGISTER_CAUSAL_MODEL(qwen3_5_moe_text, Qwen3_5ForCausalLM);

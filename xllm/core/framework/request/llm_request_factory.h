@@ -145,9 +145,6 @@ class LLMRequestFactory final {
       OutputCallback callback,
       std::chrono::steady_clock::time_point arrival_time);
 
-  const char* prompt_processing_error(
-      const char* vlm_message = "Failed to process prompt.") const;
-
   std::optional<std::string> tokenize_prompt(PromptText prompt,
                                              MMData& mm_data,
                                              std::vector<int32_t>& tokens,

@@ -65,7 +65,7 @@ class ModelLoader {
  public:
   static std::unique_ptr<ModelLoader> create(
       std::string model_weights_path,
-      const std::string& backend,
+      bool multimodal,
       const ModelArgsAdapter& transform_model_args = {});
 };
 

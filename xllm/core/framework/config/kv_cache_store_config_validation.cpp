@@ -29,7 +29,7 @@ limitations under the License.
 
 namespace xllm {
 
-void validate_kv_cache_store_config(const std::string& backend,
+void validate_kv_cache_store_config(bool multimodal,
                                     const ModelConfig& model_config,
                                     const KVCacheConfig& kv_cache_config,
                                     const KVCacheStoreConfig& store_config) {
@@ -46,17 +46,15 @@ void validate_kv_cache_store_config(const std::string& backend,
   if (store_config.enable_fabric_host_kv()) {
     CHECK(Platform::is_npu()) << "Fabric Host KV requires an Ascend NPU.";
   }
-  if (!backend.empty()) {
-    ModelArgs model_args;
-    CHECK(load_hf_model_args(model_config.model(), backend, &model_args))
-        << "Failed to load model args from " << model_config.model();
-    if (model_args.index_kpool_compress()) {
-      CHECK_LE(store_config.host_blocks_factor(), 1.0)
-          << (store_config.enable_kvcache_store()
-                  ? "Compressed KPool external storage is not supported yet."
-                  : "Compressed KPool host offload requires request-state "
-                    "scheduler support.");
-    }
+  ModelArgs model_args;
+  CHECK(load_hf_model_args(model_config.model(), multimodal, &model_args))
+      << "Failed to load model args from " << model_config.model();
+  if (model_args.index_kpool_compress()) {
+    CHECK_LE(store_config.host_blocks_factor(), 1.0)
+        << (store_config.enable_kvcache_store()
+                ? "Compressed KPool external storage is not supported yet."
+                : "Compressed KPool host offload requires request-state "
+                  "scheduler support.");
   }
 }
 
@@ -70,9 +68,7 @@ void validate_shared_kv_cache_config(const ModelArgs& args,
   const std::string& model_type = args.model_type();
   const std::string& model_impl = options.model_impl();
   const bool python_model = ModelConfig::is_python_model_impl(model_impl);
-  CHECK(Platform::is_npu() &&
-        (options.backend() == "llm" || options.backend() == "vlm") &&
-        options.task_type() == "generate" &&
+  CHECK(Platform::is_npu() && options.task_type() == "generate" &&
         (python_model || model_impl.empty() || model_impl == "native") &&
         options.extension_impl().empty())
       << "Shared KV cache requires a native or Python NPU Torch decoder.";

@@ -36,22 +36,21 @@ def test_unified_offline_model_loading(monkeypatch: pytest.MonkeyPatch, tmp_path
     model_path = str(tmp_path)
     llm.LLM(model_path, model_impl="python", max_encoder_cache_size=4096, max_processor_cache_items=12)
     automatic = master.call_args.args[0]
-    assert automatic.backend == "vlm"
+    assert automatic.multimodal
     assert automatic.model_impl == "python"
     assert (automatic.max_encoder_cache_size, automatic.max_processor_cache_items) == (4096, 12)
 
     llm.LLM(model_path, language_model_only=True)
-    assert master.call_args.args[0].backend == "llm"
+    assert not master.call_args.args[0].multimodal
 
     (tmp_path / "config.json").write_text('{"model_type":"unknown_model"}', encoding="utf-8")
     with pytest.raises(ValueError, match="unknown_model"):
         llm.LLM(model_path)
 
 
-@pytest.mark.parametrize("backend", ["llm", "vlm"])
-def test_offline_text_preserves_rendered_prompts_and_batch_order(backend: str) -> None:
+def test_offline_text_preserves_rendered_prompts_and_batch_order() -> None:
     master = Mock(spec=LLMMaster)
-    model = GenerationModel(master, backend)
+    model = GenerationModel(master)
     prompts = ["<|im_start|>user\n你好<|im_end|>", "second prompt"]
 
     def complete() -> None:
@@ -72,7 +71,8 @@ def test_offline_text_preserves_rendered_prompts_and_batch_order(backend: str) -
 
 def test_offline_mixed_batch_preserves_image_positions() -> None:
     master = Mock(spec=LLMMaster)
-    model = GenerationModel(master, "vlm")
+    master.supports_multimodal.return_value = True
+    model = GenerationModel(master)
     requests = [
         {"prompt": "plain"},
         {"prompt": "<image> describe", "multi_modal_data": {"image": "image.png"}},
@@ -88,13 +88,14 @@ def test_offline_mixed_batch_preserves_image_positions() -> None:
     master.generate.side_effect = complete
     outputs = model.generate(requests, use_tqdm=False)
     assert [output.prompt for output in outputs] == ["plain", "<image> describe"]
+    master.supports_multimodal.return_value = False
     with pytest.raises(ValueError, match="multi_modal_data"):
-        GenerationModel(master, "llm").generate(requests, use_tqdm=False)
+        model.generate(requests, use_tqdm=False)
 
 
 def test_offline_validation_error_does_not_terminate_the_process() -> None:
     master = Mock(spec=LLMMaster)
-    model = GenerationModel(master, "vlm")
+    model = GenerationModel(master)
 
     def reject() -> None:
         _, _, callback = master.handle_batch_request.call_args.args

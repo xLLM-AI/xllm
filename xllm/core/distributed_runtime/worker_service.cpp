@@ -419,12 +419,8 @@ void WorkerService::create_polling_shm_thread(
     std::unique_ptr<SharedMemoryTransport> output_shm_manager) {
   CHECK(!polling_thread_) << "SHM polling thread has already been created.";
   input_shm_manager_ = std::move(input_shm_manager);
-  if (options_.backend() == "llm" || options_.backend() == "vlm") {
-    polling_thread_ = std::make_unique<std::thread>(
-        &WorkerService::poll_shm, this, std::move(output_shm_manager));
-  } else {
-    LOG(FATAL) << "Unsupported worker backend " << options_.backend();
-  }
+  polling_thread_ = std::make_unique<std::thread>(
+      &WorkerService::poll_shm, this, std::move(output_shm_manager));
 }
 
 void WorkerService::Hello(::google::protobuf::RpcController* controller,
@@ -508,7 +504,7 @@ void WorkerService::collect_output(const ForwardOutput& output,
     }
   };
   const bool use_default_stream =
-      options_.backend() == "llm" && !options_.enable_schedule_overlap();
+      !options_.multimodal() && !options_.enable_schedule_overlap();
   if (use_default_stream) {
     copy_output_to_host();
     device_.synchronize_default_stream();
@@ -570,7 +566,7 @@ void WorkerService::poll_shm(
       options_.enable_schedule_overlap() && options_.enable_graph()
           ? InputDeviceMaterializationPolicy::DEFER_TO_WORKER_PREPARE
           : InputDeviceMaterializationPolicy::MATERIALIZE_ON_READ;
-  const bool use_vlm_transport = options_.backend() == "vlm";
+  const bool use_vlm_transport = options_.multimodal();
   while (true) {
     ForwardInput input(use_vlm_transport);
     if (!input_shm_manager_->input_read(input, device_, policy) ||
@@ -633,9 +629,9 @@ void WorkerService::execute_model(::google::protobuf::RpcController* controller,
     }
     constexpr bool use_vlm_transport =
         std::is_same_v<Response, proto::VLMForwardResponse>;
-    if (options_.backend() != (use_vlm_transport ? "vlm" : "llm")) {
+    if (options_.multimodal() != use_vlm_transport) {
       controller->SetFailed(
-          "Forward RPC does not match the configured backend");
+          "Forward RPC does not match the configured input format");
       return;
     }
     Timer timer;
@@ -683,10 +679,10 @@ void WorkerService::get_last_step_result(
     }
     constexpr bool use_vlm_transport =
         std::is_same_v<Response, proto::VLMForwardResponse>;
-    if (options_.backend() != (use_vlm_transport ? "vlm" : "llm") ||
+    if (options_.multimodal() != use_vlm_transport ||
         !options_.enable_schedule_overlap()) {
       controller->SetFailed(
-          "Last-step results require the matching overlap backend");
+          "Last-step results require overlap and a matching input format");
       return;
     }
     auto output = std::move(worker_->get_last_step_result_async()).get();

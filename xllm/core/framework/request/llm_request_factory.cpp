@@ -30,7 +30,6 @@ limitations under the License.
 #include "common/macros.h"
 #include "common/metrics.h"
 #include "core/common/message.h"
-#include "core/framework/config/model_config.h"
 #include "core/framework/model/vocab_validation.h"
 #include "core/framework/multimodal/mm_data.h"
 #include "core/framework/multimodal/mm_input.h"
@@ -41,6 +40,8 @@ limitations under the License.
 namespace xllm {
 
 namespace {
+
+constexpr char kPromptProcessingError[] = "Failed to process prompt.";
 
 // Extracts the final prompt from a single message, concatenating its text
 // contents in order and skipping non-text (image/video/audio) contents.
@@ -164,11 +165,6 @@ std::shared_ptr<Request> LLMRequestFactory::create(
       arrival_time);
 }
 
-const char* LLMRequestFactory::prompt_processing_error(
-    const char* vlm_message) const {
-  return options_->backend() == "llm" ? "Failed to encode prompt" : vlm_message;
-}
-
 std::optional<std::string> LLMRequestFactory::tokenize_prompt(
     PromptText prompt,
     MMData& mm_data,
@@ -205,11 +201,8 @@ std::shared_ptr<Request> LLMRequestFactory::create_from_prompt(
       [this] { rate_limiter_->decrease_one_request(); });
 
   if (prompt.text().empty() && mm_data.empty() && !prompt_tokens.has_value()) {
-    LOG(ERROR) << "Prompt and multimodal data cannot be both empty.";
     CALLBACK_WITH_ERROR(StatusCode::INVALID_ARGUMENT,
-                        options_->backend() == "llm"
-                            ? "Prompt is empty"
-                            : "Prompt and multimodal data are both empty.",
+                        "Prompt is empty",
                         sp.service_request_id,
                         sp.source_xservice_addr);
     return nullptr;
@@ -248,7 +241,7 @@ std::shared_ptr<Request> LLMRequestFactory::create_from_prompt(
   }
   if (!text.has_value()) {
     CALLBACK_WITH_ERROR(StatusCode::INVALID_ARGUMENT,
-                        prompt_processing_error(),
+                        kPromptProcessingError,
                         sp.service_request_id,
                         sp.source_xservice_addr);
     return nullptr;
@@ -682,8 +675,7 @@ Status LLMRequestFactory::count_chat_tokens(
                        prepared->mm_data,
                        tokens,
                        sp.add_special_tokens)) {
-    return Status(StatusCode::INVALID_ARGUMENT,
-                  prompt_processing_error("Failed to process prompt"));
+    return Status(StatusCode::INVALID_ARGUMENT, kPromptProcessingError);
   }
   token_count = static_cast<int32_t>(tokens.size());
   return Status();
@@ -800,7 +792,7 @@ std::vector<std::shared_ptr<Request>> LLMRequestFactory::create_batch(
       if (!processed[j] || tokens[j].empty()) {
         callbacks[i]({Status{StatusCode::INVALID_ARGUMENT,
                              processed[j] ? "Prompt tokens are empty."
-                                          : prompt_processing_error()},
+                                          : kPromptProcessingError},
                       sp.service_request_id,
                       sp.source_xservice_addr});
         rate_limiter_->decrease_one_request();
