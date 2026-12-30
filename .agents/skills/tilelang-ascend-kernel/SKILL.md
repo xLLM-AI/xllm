@@ -23,15 +23,15 @@ Run TileLang commands from the xLLM repo root, not from an installed-package env
 
 - Prefer `python xllm/compiler/tilelang_launcher.py ...` for end-to-end TileLang compile flows.
 - The launcher resolves the installed TileLang Ascend package. Set `TL_ROOT` only when selecting another complete installation and verify `test -f "$TL_ROOT/tilelang/__init__.py"`.
-- Do not run kernel files directly with `python fused_gdn_gating.py`; use module execution because these files rely on relative imports.
+- Do not run kernel files directly with `python split_qkv_rmsnorm_mrope.py`; use module execution because these files rely on relative imports.
 - For direct kernel-script debugging, run them as modules and pass required CLI args:
 
 ```bash
 cd xllm
 export PYTHONPATH="$PWD:$PWD/..:$PWD/../xllm-kernel/python${PYTHONPATH:+:$PYTHONPATH}"
-python -m compiler.tilelang.targets.ascend.aot.fused_gdn_gating \
-  --output .tmp/fused_gdn_gating.cpp --ref-num-heads-list 16 32 48 64 128
-# Expected: fused_gdn_gating output matches torch reference
+python -m compiler.tilelang.targets.ascend.aot.split_qkv_rmsnorm_mrope \
+  --output .tmp/split_qkv_rmsnorm_mrope.cpp --ref-head-configs 16:4
+# Expected: split_qkv_rmsnorm_mrope output matches torch reference
 ```
 
 - The same module-style rule applies to other AOT descriptors under
@@ -137,8 +137,8 @@ Prefer the narrowest command first:
 ## References
 
 Read [tilelang_ascend_kernel_dev](https://docs.xllm-ai.com/en/dev_guide/tilelang_ascend_kernel_dev/) for mechanism details.
-Use `fused_gdn_gating` as the concrete template:
-- `xllm/python/kernels_npu/tilelang/fused_gdn_gating.py`
-- `xllm/compiler/tilelang/targets/ascend/aot/fused_gdn_gating.py`
-- `xllm/core/kernels/npu/tilelang/fused_gdn_gating_wrapper.cpp`
+Use `split_qkv_rmsnorm_mrope` as the concrete template:
+- `xllm/python/kernels_npu/tilelang/split_qkv_rmsnorm_mrope.py`
+- `xllm/compiler/tilelang/targets/ascend/aot/split_qkv_rmsnorm_mrope.py`
+- `xllm/core/kernels/npu/tilelang/split_qkv_rmsnorm_mrope_wrapper.cpp`
 - `xllm/core/kernels/npu/tilelang/CMakeLists.txt`
