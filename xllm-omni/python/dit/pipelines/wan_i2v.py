@@ -29,7 +29,12 @@ from transformers import (
 
 from scripts.logger import logger
 from xllm_omni.python.dit import ComponentLoad
-from xllm_omni.python.dit.models.transformers.wan_i2v import WanI2VTransformer, WanRainFusionConfig, load_transformer
+from xllm_omni.python.dit.models.transformers.wan_i2v import (
+    WanI2VTransformer,
+    WanRainFusionConfig,
+    agree_wan_load,
+    load_transformer,
+)
 from xllm_omni.python.dit.models.vaes.wan_vae import WanVAEParallel, load_vae
 from xllm_omni.python.dit.parallel import (
     AsyncExchange,
@@ -84,6 +89,7 @@ class WanI2VPipeline:
         vae_gather: Callable[[torch.Tensor], torch.Tensor],
         *,
         sp_exchange_async: AsyncExchange | None = None,
+        tp_comm_name: Callable[[], str] | None = None,
         dual_transformer: bool = False,
         laser_attention_enabled: bool = False,
         rainfusion: Mapping[str, Any] | None = None,
@@ -91,6 +97,33 @@ class WanI2VPipeline:
         vae_decode_dtype: str = "fp32",
         component_quantization: Mapping[str, tuple[str, Mapping[str, str]]] | None = None,
     ) -> None:
+        self._device = torch.device(device)
+        self._tp = TensorParallel(tp_rank, tp_size, tp_reduce, tp_gather)
+        self._sp = SequenceParallel(sp_rank, sp_size, sp_gather, sp_exchange, sp_exchange_async)
+        self._reuse_condition_kv = not dual_transformer and os.getenv("XLLM_WAN21_REUSE_CONDITION_KV", "1") == "1"
+        self._reuse_cache_dit_kv = (
+            self._reuse_condition_kv and os.getenv("XLLM_WAN21_CACHE_DIT_REUSE_CONDITION_KV") == "1"
+        )
+        # Compare native options before parsing can reject a single rank or
+        # change the component list, projection types or attention exchanges.
+        settings = (
+            dual_transformer,
+            laser_attention_enabled,
+            rainfusion,
+            w8a8_enabled,
+            component_quantization,
+            vae_decode_dtype,
+            vae_size,
+            sp_exchange_async is not None,
+            self._reuse_condition_kv,
+            self._reuse_cache_dit_kv,
+        )
+        requested = agree_wan_load(
+            self._device,
+            self._tp,
+            self._sp,
+            lambda: (settings, tp_comm_name is not None and os.getenv("XLLM_WAN21_FFN_MMAR") == "1"),
+        )
         quant_method, descriptions = (component_quantization or {}).get("transformer", ("", {}))
         self._serialized_w8a8_tensors = w8a8_tensor_names(quant_method, descriptions, "Wan2.1 I2V")
         if w8a8_enabled and self._serialized_w8a8_tensors:
@@ -100,16 +133,12 @@ class WanI2VPipeline:
         if vae_decode_dtype not in decode_dtypes:
             raise ValueError(f"Invalid vae_decode_dtype: {vae_decode_dtype!r}. Expected fp32 or bf16.")
         self._vae_decode_dtype = decode_dtypes[vae_decode_dtype]
-        self._device = torch.device(device)
         self._is_driver = is_driver
-        self._tp = TensorParallel(tp_rank, tp_size, tp_reduce, tp_gather)
-        self._sp = SequenceParallel(sp_rank, sp_size, sp_gather, sp_exchange, sp_exchange_async)
+        self._tp_comm_name = tp_comm_name if requested else None
         # Only the contiguous VAE group containing the driver produces a video.
         self._participates_in_decode = sp_rank * tp_size + tp_rank < vae_size
         self._vae_parallel = WanVAEParallel(vae_rank, vae_size, vae_gather) if vae_size > 1 else None
         self._dual_transformer = dual_transformer
-        self._reuse_condition_kv = not dual_transformer and os.getenv("XLLM_WAN21_REUSE_CONDITION_KV", "1") == "1"
-        self._reuse_cache_dit_kv = os.getenv("XLLM_WAN21_CACHE_DIT_REUSE_CONDITION_KV", "0") == "1"
         self._laser_attention_enabled = laser_attention_enabled
         self._rainfusion = WanRainFusionConfig.from_options(**rainfusion) if rainfusion is not None else None
         self._components: dict[str, Any] = {}
@@ -144,6 +173,7 @@ class WanI2VPipeline:
                 self._tp,
                 self._sp,
                 use_clip=not self._dual_transformer,
+                tp_comm_name=self._tp_comm_name,
                 laser_attention_enabled=self._laser_attention_enabled,
                 rainfusion=self._rainfusion,
                 w8a8_enabled=self._w8a8_enabled,
@@ -259,7 +289,7 @@ class WanI2VPipeline:
             if len(timesteps) == 0:
                 continue
             runtimes: list[CacheDiTRuntime] = []
-            reuse = self._reuse_condition_kv and (not generation["enable_cache_dit"] or self._reuse_cache_dit_kv)
+            reuse = self._reuse_cache_dit_kv if generation["enable_cache_dit"] else self._reuse_condition_kv
             stage_conditions = {} if reuse else None
             try:
                 self._begin_cache_request(generation, stage, do_cfg, runtimes)

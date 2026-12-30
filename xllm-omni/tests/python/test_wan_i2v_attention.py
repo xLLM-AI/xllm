@@ -158,6 +158,48 @@ def _exchange(tensor: torch.Tensor, scatter_heads: bool) -> torch.Tensor:
 
 
 @torch.no_grad()
+def test_wan_sp8_rainfusion_head_order() -> None:
+    from xllm_kernel.ops.positional_encoding._triton.wan_rotary_mul import wan_rotary_mul
+
+    torch.manual_seed(56)
+    attn = WanAttention(dim=128, heads=40, dim_head=128).to(device="npu:0", dtype=torch.bfloat16)
+    states = torch.randn(1, 17, 128, device="npu:0", dtype=torch.bfloat16)
+    angles = torch.randn(1, 17, 1, 64, device="npu:0").repeat_interleave(2, dim=-1)
+    rotary = angles.cos(), angles.sin()
+    sent: list[torch.Tensor] = []
+
+    def exchange(tensor: torch.Tensor, scatter_heads: bool) -> torch.Tensor:
+        if scatter_heads:
+            sent.append(tensor.reshape(1, 17, 40, 128).clone())
+            return torch.cat(tensor.chunk(8, dim=2), dim=1)
+        return torch.cat(tensor.chunk(8, dim=1), dim=2)
+
+    def async_exchange(tensor: torch.Tensor, scatter_heads: bool) -> Callable[[], torch.Tensor]:
+        result = exchange(tensor, scatter_heads)
+        return lambda: result
+
+    def sparse(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+        assert q.size(1) == 135
+        return q * k + v
+
+    sp = SequenceParallel(0, 8, _identity, exchange, async_exchange)
+    processor = _WanAttentionProcessor(sp, rotary=partial(wan_rotary_mul, sp_size=8))
+    processor.rainfusion = sparse
+    processor.live_rows = 135  # One padded row in the simulated 8 x 17 token exchange.
+    expected = processor(attn, states, rotary_emb=rotary)
+    original = sent.copy()
+    sent.clear()
+    processor.head_swap = (14, 34)
+    actual = processor(attn, states, rotary_emb=rotary)
+    order = torch.arange(40)
+    order[[14, 34]] = order[[34, 14]]
+    assert len(sent) == 3
+    for before, after in zip(original, sent, strict=True):
+        torch.testing.assert_close(after.cpu(), before.cpu()[:, :, order], atol=0, rtol=0)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+@torch.no_grad()
 def test_wan22_text_only_cross_attention() -> None:
     torch.manual_seed(42)
     attention = WanAttention(
