@@ -650,12 +650,10 @@ void WorkerImpl::prepare_linear_state_cache(ModelParams& params) {
   bool reads_distinct_state = false;
 #if defined(USE_NPU)
   const ModelArgs& args = context_.get_model_args();
-  const bool is_python_model =
-      ModelConfig::is_python_model_impl(context_.get_model_impl());
   reads_distinct_state =
-      (is_python_model && is_glm5_next_target_model_type(args.model_type()) &&
-       params.meta.batch_forward_type.no_decode()) ||
-      (!is_python_model && is_qwen3_5_target_model_type(args.model_type()));
+      ModelConfig::is_python_model_impl(context_.get_model_impl()) &&
+      is_glm5_next_target_model_type(args.model_type()) &&
+      params.meta.batch_forward_type.no_decode();
 #endif
   restore_linear_state_slots(kv_caches_,
                              params.embedding.linear_state_ids,
@@ -1328,7 +1326,6 @@ bool WorkerImpl::init_model_impl(const std::string& model_weights_path,
       options_.enable_chunked_prefill(),
       ModelBatchLimits{.max_tokens_per_batch = options_.max_tokens_per_batch(),
                        .max_seqs_per_batch = options_.max_seqs_per_batch()},
-      options_.enable_fia_decode(),
       is_draft,
       options_.speculative_algorithm());
   context.set_model_impl(options_.model_impl());

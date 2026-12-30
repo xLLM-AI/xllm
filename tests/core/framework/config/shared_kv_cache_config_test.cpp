@@ -63,7 +63,7 @@ TEST(SharedKVCacheConfigTest, IndexerCacheDtypeUsesInstanceOptions) {
   cache_config.enable_shared_kv_cache(/*value=*/true)
       .enable_vmm_kvcache(/*value=*/false)
       .indexer_cache_dtype(/*value=*/"int8");
-  model_config.model_impl(/*value=*/"python");
+  model_config.model_impl(/*value=*/"native");
 
   ModelArgs args;
   args.model_type(/*value=*/"qwen3_5_text");
@@ -72,9 +72,12 @@ TEST(SharedKVCacheConfigTest, IndexerCacheDtypeUsesInstanceOptions) {
   runtime::Options options;
   options.model_impl(/*value=*/"native")
       .task_type(/*value=*/"generate")
-      .npu_kernel_backend(/*value=*/"AUTO")
+      .npu_kernel_backend(/*value=*/"TORCH")
       .host_blocks_factor(/*value=*/0.0)
       .indexer_cache_dtype(/*value=*/"auto");
+  EXPECT_DEATH(validate_shared_kv_cache_config(args, options, parallel_args),
+               "requires a Python NPU Torch decoder");
+  options.model_impl(/*value=*/"python");
   validate_shared_kv_cache_config(args, options, parallel_args);
   EXPECT_EQ(cache_config.indexer_cache_dtype(), "int8");
 

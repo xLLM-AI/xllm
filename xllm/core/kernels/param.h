@@ -269,8 +269,6 @@ struct FusedLayerNormParams {
   std::string mode;
   // Epsilon value for numerical stability in normalization computation.
   double eps;
-  // Apply the Gemma/Qwen3.5 gamma offset inside NPU residual RMSNorm.
-  bool add_gamma_offset = false;
   // Whether to store output before normalization to residual_out.
   // Not supported when both bias and residual are not provided.
   bool store_output_before_norm = false;
@@ -1612,7 +1610,6 @@ struct GemmaRMSNormParams {
   double epsilon;
   std::optional<torch::Tensor> residual;
   std::optional<torch::Tensor> residual_out;
-  torch::Tensor rstd_out;
   torch::Tensor norm_out;
 };
 
@@ -1683,58 +1680,6 @@ struct MegaChunkGdnParams {
   c10::ArrayRef<int64_t> q_cu_seq_lens_host_;
   // Whether to apply L2 norm to q and k inside the kernel. Default: false.
   bool use_qk_l2norm_in_kernel = false;
-};
-
-struct MegaGdnPrefillParams {
-  torch::Tensor mixed_qkv;
-  torch::Tensor b;
-  torch::Tensor a;
-  torch::Tensor z;
-  torch::Tensor conv_weight;
-  torch::Tensor conv_state;
-  torch::Tensor a_log;
-  torch::Tensor dt_bias;
-  torch::Tensor conv_state_read_indices;
-  torch::Tensor conv_state_write_indices;
-  torch::Tensor ssm_state_read_indices;
-  torch::Tensor ssm_state_write_indices;
-  torch::Tensor ssm_cache;
-  torch::Tensor cu_seqlens;
-  torch::Tensor norm_weight;
-  int64_t num_matrices = 0;
-};
-
-struct MegaGdnDecodeParams {
-  torch::Tensor qkv;
-  torch::Tensor z;
-  torch::Tensor b;
-  torch::Tensor a;
-  torch::Tensor conv_weight;
-  torch::Tensor conv_state;
-  torch::Tensor a_log;
-  torch::Tensor dt_bias;
-  torch::Tensor ssm_state;
-  torch::Tensor read_state_indices;
-  torch::Tensor write_state_indices;
-  torch::Tensor norm_weight;
-  bool fla_ssm_state_layout = true;
-};
-
-struct MegaGdnMtpDecodeParams {
-  torch::Tensor qkv;
-  torch::Tensor z;
-  torch::Tensor b;
-  torch::Tensor a;
-  torch::Tensor conv_weight;
-  torch::Tensor conv_state;
-  torch::Tensor a_log;
-  torch::Tensor dt_bias;
-  torch::Tensor ssm_state;
-  torch::Tensor read_state_indices;
-  torch::Tensor write_state_indices;
-  torch::Tensor num_accepted_tokens;
-  torch::Tensor norm_weight;
-  bool fla_ssm_state_layout = true;
 };
 
 struct HcPostParams {

@@ -32,7 +32,7 @@ from xllm.python.model_loader import ParallelLoadContext, ScopedWeightLoader
 
 
 class NpuQwen3_5Attention(Qwen3_5Attention):
-    """Qwen3.5 attention using the same fused QKV kernel as native C++."""
+    """Qwen3.5 attention with optional fused QKV splitting, RMSNorm and M-RoPE."""
 
     normalization_cls = NpuGemmaRMSNorm
     row_parallel_cls = FlashComm1RowParallelLinear

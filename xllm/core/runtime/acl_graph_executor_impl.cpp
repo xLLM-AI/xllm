@@ -40,7 +40,6 @@ limitations under the License.
 #include "core/kernels/npu/paged_attention_tiling_layout.h"
 #include "core/kernels/npu/tilelang/tilelang_ops_api.h"
 #include "core/kernels/ops_api.h"
-#include "core/kv_cache/layout/kv_shard_layout.h"
 #include "core/platform/device.h"
 #include "core/platform/npu/acl_graph_task_update_context.h"
 #include "core/runtime/acl_graph_bucket_policy.h"
@@ -91,32 +90,6 @@ void reset_capture_linear_state_to_padding(ModelParams& params) {
   }
   params.linear_state_validity_mask.assign(
       params.embedding.linear_state_ids.size(), 0);
-}
-
-bool is_qwen3_5_dp_graph_step_supported(const ModelArgs& args,
-                                        const runtime::Options& options,
-                                        const ModelParams& params) {
-  const std::vector<int32_t>& dp_token_nums =
-      params.parallel.dp_global_token_nums;
-  if (!is_qwen3_5_target_model_type(args.model_type()) ||
-      dp_token_nums.size() <= 1) {
-    return true;
-  }
-
-  const std::vector<int32_t>& raw_dp_token_nums =
-      params.parallel.raw_dp_global_token_nums;
-  if (!raw_dp_token_nums.empty() &&
-      raw_dp_token_nums.size() != dp_token_nums.size()) {
-    return false;
-  }
-
-  const std::vector<int32_t>& graph_dp_token_nums =
-      raw_dp_token_nums.empty() ? dp_token_nums : raw_dp_token_nums;
-  const int32_t num_tokens = graph_dp_token_nums.front();
-  return !options.enable_graph_mode_decode_no_padding() && num_tokens > 0 &&
-         std::ranges::all_of(graph_dp_token_nums, [num_tokens](int32_t count) {
-           return count == num_tokens;
-         });
 }
 
 std::optional<StaticGraphTaskSignature> static_decode_task_signature(
@@ -295,8 +268,6 @@ void AclGraph::capture(CausalLM* model,
   aclrtStream stream =
       c10_npu::getCurrentNPUStream(tensor_options.device().index()).stream();
 
-  // For hybrid models (e.g., Qwen3.5 with mixed GDN/full_attention layers),
-  // we need to find the first Full Attention layer to get the correct kv_cache.
   // GDN layers have empty key_cache_/value_cache_ while Full Attention layers
   // have valid kv caches. Using layer 0's cache directly would be incorrect
   // if layer 0 is a GDN layer.
@@ -504,16 +475,6 @@ void AclGraph::replay_and_update_task_params(const ModelParams& params,
                                  signature.actual_seq_lengths.front());
     std::copy(
         kv_lengths.begin(), kv_lengths.end(), actual_seq_lengths_kv.begin());
-    const auto& first_task = fused_infer_attention_tasks.front();
-    if (first_task.dcp_size > 1) {
-      const KVShardLayout layout(
-          static_cast<int32_t>(first_task.key.size(/*dim=*/1)),
-          first_task.dcp_size,
-          first_task.dcp_rank);
-      for (int64_t& length : actual_seq_lengths_kv) {
-        length = layout.local_token_count(length);
-      }
-    }
   }
   auto update_causal_conv1d_task = [&](CausalConv1dGraphTask& task) {
     c10_npu::graph_task_update_begin(update_stream, task.handle);
@@ -681,11 +642,7 @@ ModelOutput AclGraph::replay(CausalLM* model,
       << "num_tokens mismatch: expected <= " << num_tokens_ << ", got "
       << actual_num_tokens;
 
-  // Update persistent parameters with new input data
-  // Note: tiling_data is updated in update() if needed - for hybrid models
-  // (e.g., Qwen3.5 with mixed GDN/attention layers), tiling should only
-  // be updated when Full Attention layers are involved, which is determined
-  // by k_cache being valid and non-empty
+  // Only full attention layers have a KV cache for paged attention tiling.
   const bool needs_graph_metadata = model->requires_graph_forward_metadata() ||
                                     model->is_hybrid_linear_attention();
   const bool has_fia_tasks =
@@ -747,13 +704,9 @@ ModelOutput AclGraph::replay(CausalLM* model,
 
   aclrtStream stream = c10_npu::getCurrentNPUStream().stream();
 
-  const bool has_dcp_fused_infer_attention_tasks =
-      has_fia_tasks &&
-      graph_task_context_->fused_infer_attention_tasks.front().dcp_size > 1;
   // The first hybrid replay must wait for real inputs to replace capture
   // padding.
   if (graph_paged_attention_tiling_data_.defined() ||
-      has_dcp_fused_infer_attention_tasks ||
       first_hybrid_replay_after_capture_) {
     make_graph_wait_for_current_stream(stream);
   }
@@ -885,23 +838,6 @@ ModelOutput AclGraphExecutorImpl::run(const torch::Tensor& tokens,
 
   const std::vector<int32_t>& dp_token_nums =
       params.parallel.dp_global_token_nums;
-  if (!is_qwen3_5_dp_graph_step_supported(args_, options_, params)) {
-    const std::vector<int32_t>& raw_dp_token_nums =
-        params.parallel.raw_dp_global_token_nums;
-    // Qwen3.5 DP graph is currently validated only with decode padding.
-    // No-padding changes graph bucketing and MTP input updates, so a locally
-    // prewarmed graph does not establish cross-rank replay compatibility.
-    const bool decode_no_padding =
-        options_.enable_graph_mode_decode_no_padding();
-    LOG_FIRST_N(WARNING, 1)
-        << "Falling back to eager mode because DP ACL graph requires a "
-           "balanced, non-empty token distribution with decode padding. "
-           "dp_global_token_nums="
-        << dp_token_nums << ", raw_dp_global_token_nums=" << raw_dp_token_nums
-        << ", decode_no_padding=" << decode_no_padding;
-    COUNTER_INC(num_model_execution_total_eager);
-    return run_eager();
-  }
 
   if (dp_token_nums.size() > 1) {
     if (params.parallel.dp_is_decode.size() !=
@@ -1154,8 +1090,7 @@ void AclGraphExecutorImpl::prepare_graph_input(const torch::Tensor& tokens,
                                                std::vector<KVCache>& kv_caches,
                                                ModelParams& params) {
   if (graph_slot_count_ <= 1 || model_->requires_graph_forward_metadata() ||
-      model_->is_hybrid_linear_attention() || !supports_graph_input(params) ||
-      !is_qwen3_5_dp_graph_step_supported(args_, options_, params)) {
+      model_->is_hybrid_linear_attention() || !supports_graph_input(params)) {
     return;
   }
   if (params.parallel.dp_global_token_nums.size() > 1) {

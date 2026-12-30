@@ -21,7 +21,6 @@ limitations under the License.
 #include "core/framework/config/kv_cache_store_config.h"
 #include "core/framework/config/model_config.h"
 #include "core/framework/model/model_args.h"
-#include "core/framework/model/model_type.h"
 #include "core/framework/model_loader/hf_model_args.h"
 #include "core/framework/model_loader/hf_model_config.h"
 #include "core/framework/parallel_state/parallel_args.h"
@@ -70,26 +69,14 @@ void validate_shared_kv_cache_config(const ModelArgs& args,
   if (!kv_cache_config.enable_shared_kv_cache()) {
     return;
   }
-  const std::string& model_type = args.model_type();
-  const std::string& model_impl = options.model_impl();
-  const bool python_model = ModelConfig::is_python_model_impl(model_impl);
   CHECK(Platform::is_npu() && options.task_type() == "generate" &&
-        (python_model || model_impl.empty() || model_impl == "native") &&
+        ModelConfig::is_python_model_impl(options.model_impl()) &&
         options.extension_impl().empty())
-      << "Shared KV cache requires a native or Python NPU Torch decoder.";
+      << "Shared KV cache requires a Python NPU Torch decoder.";
   CHECK(!options.enable_prefill_piecewise_graph())
       << "Shared KV cache does not support piecewise graphs.";
-  const CacheNamespace cache_namespace = options.cache_namespace();
-  if (python_model) {
-    CHECK_EQ(options.npu_kernel_backend(), "TORCH");
-    options.validate_shared_python_kv_cache(args);
-  } else {
-    CHECK(is_qwen3_5_target_model_type(model_type))
-        << "Shared native KV cache requires a Qwen3.5 target.";
-    CHECK(options.num_speculative_tokens() == 0 &&
-          cache_namespace == CacheNamespace::MAIN && !options.enable_graph())
-        << "Shared native KV cache requires ordinary eager decoding.";
-  }
+  CHECK_EQ(options.npu_kernel_backend(), "TORCH");
+  options.validate_shared_python_kv_cache(args);
   CHECK(!kv_cache_config.enable_vmm_kvcache() && !options.enable_disagg_pd() &&
         options.instance_role() == InstanceRole::DEFAULT &&
         options.host_blocks_factor() == 0.0 && !options.enable_kvcache_store())

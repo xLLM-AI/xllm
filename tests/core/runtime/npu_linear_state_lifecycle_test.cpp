@@ -26,7 +26,6 @@ limitations under the License.
 #include <vector>
 
 #include "core/framework/model/seq_lens.h"
-#include "framework/config/model_config.h"
 #include "framework/model/model_args.h"
 #include "framework/model/model_params.h"
 #include "framework/model_context/model_context.h"
@@ -144,8 +143,8 @@ class LifecycleWorker final : public LLMWorkerImpl {
       : LLMWorkerImpl(parallel_args, device, options), stride_(stride) {
     dtype_ = torch::kBFloat16;
     ModelArgs model_args;
-    model_args.model_type(reads_distinct_state ? "qwen3_5"
-                                               : "legacy_linear_test");
+    model_args.model_type(reads_distinct_state ? "glm5_next_text"
+                                               : "qwen3_5_text");
     std::vector<std::string> layer_types;
     layer_types.reserve(kNumLayers);
     for (int64_t layer = 0; layer < kNumLayers; ++layer) {
@@ -159,6 +158,7 @@ class LifecycleWorker final : public LLMWorkerImpl {
                      model_args,
                      QuantArgs(),
                      torch::TensorOptions().dtype(dtype_).device(device));
+    context_.set_model_impl(options.model_impl());
     auto stream_guard = compute_stream_->set_stream_guard();
     states_ = make_states(device, stride);
     kv_caches_.reserve(kNumLayers);
@@ -242,7 +242,6 @@ class NpuLinearStateLifecycleTest
     : public ::testing::TestWithParam<LifecycleParameters> {
  protected:
   void SetUp() override {
-    previous_model_impl_ = ModelConfig::get_instance().model_impl();
     if (Platform::device_count() < 1) {
       GTEST_SKIP() << "An NPU is required for LINEAR lifecycle tests.";
     }
@@ -252,11 +251,10 @@ class NpuLinearStateLifecycleTest
     stride_ = std::get<0>(GetParam());
     overlap_ = std::get<1>(GetParam());
     reads_distinct_state_ = std::get<2>(GetParam());
-    ModelConfig::get_instance().model_impl("native");
     const ParallelArgs parallel_args(
         /*rank=*/0, /*world_size=*/1, /*process_group=*/nullptr);
     runtime::Options options;
-    options.enable_schedule_overlap(overlap_);
+    options.model_impl(/*value=*/"python").enable_schedule_overlap(overlap_);
     worker_ = std::make_unique<LifecycleWorker>(parallel_args,
                                                 device.unwrap(),
                                                 options,
@@ -264,10 +262,6 @@ class NpuLinearStateLifecycleTest
                                                 reads_distinct_state_);
     reference_ = make_states(torch::Device(torch::kCPU), stride_);
     expected_.reserve(10);
-  }
-
-  void TearDown() override {
-    ModelConfig::get_instance().model_impl(previous_model_impl_);
   }
 
   ForwardInput prepare(
@@ -298,8 +292,11 @@ class NpuLinearStateLifecycleTest
   }
 
   void run(ForwardInput& input, const std::vector<int64_t>& expected_mask) {
-    apply_reference(
-        reference_, input.input_params, stride_, reads_distinct_state_);
+    apply_reference(reference_,
+                    input.input_params,
+                    stride_,
+                    reads_distinct_state_ &&
+                        input.input_params.meta.batch_forward_type.no_decode());
     expected_.push_back(clone_states(reference_));
     worker_->run(input);
     EXPECT_EQ(input.input_params.linear_state_validity_mask, expected_mask);
@@ -326,7 +323,6 @@ class NpuLinearStateLifecycleTest
   int64_t stride_ = 0;
   bool overlap_ = false;
   bool reads_distinct_state_ = false;
-  std::string previous_model_impl_;
   std::unique_ptr<LifecycleWorker> worker_;
   StateSnapshot reference_;
   std::vector<StateSnapshot> expected_;

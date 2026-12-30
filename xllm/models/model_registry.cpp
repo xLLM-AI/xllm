@@ -258,7 +258,6 @@ void resolve_npu_kernel_backend(Options* options,
 
 int64_t get_npu_linear_state_cache_block_limit(const std::string& model_type) {
 #if defined(USE_NPU)
-  // Native and Python Qwen3.5 use the same MegaGdn state-slot layout.
   if (is_qwen3_5_target_model_type(model_type) ||
       is_qwen3_5_mtp_model_type(model_type)) {
     return 1024;
@@ -287,10 +286,6 @@ bool is_npu_model_cp_capable(const std::string& resolved_name) {
   static const std::unordered_set<std::string> kCpCapableModels = {
       "deepseek_v4", "deepseek_v4_mtp"};
   return kCpCapableModels.contains(resolved_name);
-}
-
-bool is_npu_model_dcp_capable(const std::string& resolved_name) {
-  return ModelRegistry::supports_dcp(resolved_name);
 }
 
 bool is_mlu_model_cp_capable(const std::string& resolved_name) {
@@ -413,16 +408,6 @@ void ModelRegistry::register_tokenizer_args_loader(const std::string& name,
   } else {
     instance->model_registry_[name].tokenizer_args_loader = loader;
   }
-}
-
-void ModelRegistry::register_dcp_capability(const std::string& name) {
-  get_instance()->model_registry_[name].supports_dcp = true;
-}
-
-bool ModelRegistry::supports_dcp(const std::string& name) {
-  const ModelRegistry* instance = get_instance();
-  const auto it = instance->model_registry_.find(name);
-  return it != instance->model_registry_.end() && it->second.supports_dcp;
 }
 
 CausalLMFactory ModelRegistry::get_causallm_factory(

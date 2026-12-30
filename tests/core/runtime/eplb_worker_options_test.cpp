@@ -125,7 +125,6 @@ class EplbInitWorker final : public LLMWorkerImpl {
         options.enable_chunked_prefill(),
         ModelBatchLimits{.max_tokens_per_batch = options.max_tokens_per_batch(),
                          .max_seqs_per_batch = options.max_seqs_per_batch()},
-        options.enable_fia_decode(),
         options.is_draft_engine(),
         options.speculative_algorithm());
     context.set_model_impl(options.model_impl());
@@ -287,39 +286,6 @@ TEST_F(EplbWorkerOptionsTest,
     ASSERT_TRUE(output.aux_hidden_states.defined());
     EXPECT_EQ(output.aux_hidden_states.sizes(), hidden.sizes());
     EXPECT_TRUE(torch::equal(output.aux_hidden_states, hidden));
-  }
-}
-
-TEST_F(EplbWorkerOptionsTest,
-       FiaDecodeFollowsIndependentTargetAndDraftOptions) {
-  if (Platform::device_count() < 1) {
-    GTEST_SKIP() << "An accelerator is required for worker construction.";
-  }
-  ExecutionConfig& execution_config = ExecutionConfig::get_instance();
-  const bool previous_fia_decode = execution_config.enable_fia_decode();
-  ScopeGuard restore_config(
-      [&]() { execution_config.enable_fia_decode(previous_fia_decode); });
-  const torch::Device device(Platform::type_torch(), /*index=*/0);
-  const ParallelArgs parallel_args(/*rank=*/0,
-                                   /*world_size=*/1,
-                                   /*process_group=*/nullptr);
-  for (const bool enable_fia_decode : {false, true}) {
-    SCOPED_TRACE(enable_fia_decode);
-    execution_config.enable_fia_decode(!enable_fia_decode);
-    runtime::Options target_options;
-    target_options.enable_fia_decode(enable_fia_decode);
-    runtime::Options draft_options = target_options;
-    draft_options.is_draft_engine(true).enable_fia_decode(!enable_fia_decode);
-    EplbInitWorker target(parallel_args, device, target_options);
-    EplbInitWorker draft(parallel_args, device, draft_options);
-    target_options.enable_fia_decode(!enable_fia_decode);
-    draft_options.enable_fia_decode(enable_fia_decode);
-
-    const ModelContext target_context = target.make_context();
-    const ModelContext draft_context = draft.make_context();
-    execution_config.enable_fia_decode(enable_fia_decode);
-    EXPECT_EQ(target_context.enable_fia_decode(), enable_fia_decode);
-    EXPECT_EQ(draft_context.enable_fia_decode(), !enable_fia_decode);
   }
 }
 

@@ -25,8 +25,6 @@ limitations under the License.
 
 namespace xllm {
 
-class ProcessGroup;
-
 namespace layer {
 
 class AttentionImpl : public torch::nn::Module {
@@ -37,8 +35,7 @@ class AttentionImpl : public torch::nn::Module {
                 int64_t head_size,
                 float scale,
                 int64_t num_kv_heads,
-                bool enable_fia_decode = false,
-                ProcessGroup* dcp_group = nullptr);
+                bool enable_fia_decode = false);
 
   std::tuple<torch::Tensor, std::optional<torch::Tensor>> forward(
       const AttentionMetadata& attn_metadata,
@@ -54,22 +51,19 @@ class AttentionImpl : public torch::nn::Module {
                        torch::Tensor& output,
                        const torch::Tensor& k_cache,
                        const torch::Tensor& v_cache,
-                       const AttentionMetadata& attn_metadata,
-                       const torch::Tensor* physical_block_table);
+                       const AttentionMetadata& attn_metadata);
 
   void decoder_forward(torch::Tensor& query,
                        torch::Tensor& output,
                        const torch::Tensor& k_cache,
                        const torch::Tensor& v_cache,
-                       const AttentionMetadata& attn_metadata,
-                       const torch::Tensor* physical_block_table);
+                       const AttentionMetadata& attn_metadata);
 
   int64_t num_heads_;
   int64_t head_size_;
   float scale_;
   int64_t num_kv_heads_;
   bool enable_fia_decode_;
-  ProcessGroup* dcp_group_;
 };
 TORCH_MODULE(Attention);
 

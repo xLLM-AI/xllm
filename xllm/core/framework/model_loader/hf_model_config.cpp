@@ -64,9 +64,9 @@ std::string checkpoint_model_type(const JsonReader& reader) {
 
 std::string text_model_type(const JsonReader& reader,
                             const std::string& model_type) {
-  const bool is_qwen35_native_model_type =
+  const bool is_qwen35_root_type =
       model_type == "qwen3_5" || model_type == "qwen3_5_moe";
-  if (!is_qwen35_native_model_type) {
+  if (!is_qwen35_root_type) {
     return model_type;
   }
 

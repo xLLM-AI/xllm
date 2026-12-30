@@ -265,8 +265,7 @@ class NpuQwen3_5GatedDeltaNet(nn.Module):
                 tensor = dense.index_copy_(0, metadata.packed_to_dense, tensor)
             return tensor.reshape(batch_size, width, *tensor.shape[1:])
 
-        # Match native project_split_inputs: project packed rows first, then
-        # pad each request independently to the checkpoint stride.
+        # Project packed rows first, then pad each request to the checkpoint stride.
         mixed_qkv, a, b, z = (_pad(tensor) for tensor in self._project_verify_inputs(hidden))
         chunk_outputs: list[torch.Tensor] = []
         for start in range(0, batch_size, _MEGA_GDN_MAX_DECODE_BATCH_SIZE):
