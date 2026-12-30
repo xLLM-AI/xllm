@@ -73,12 +73,16 @@ REGISTER_EXECUTOR("llm", "custom", ExampleExecutor, 100);
 原有的 `model_impl` 继续选择模型后端（`native` 或 `python`），不再承担扩展选择职责。
 每个注册表按具体类型和扩展族选择优先级最高的实现，优先级相同时保留最先注册的实现。
 
-文本和多模态扩展都继承 `core/framework/model/causal_lm.h` 中的 `CausalLM`。
-迁移已有的 `CausalVLM` 子类时，更新头文件和基类，保留 `encode` 和
-`get_input_embeddings` 的实现，并使用匹配的 SDK 重新编译。
+文本和多模态扩展都继承 `core/framework/model/causal_lm.h` 中的 `CausalLM`，
+统一使用 `REGISTER_CAUSAL_LM` 注册。注册宏在编译期检查扩展是否公开覆写了
+`encode` 和 `get_input_embeddings`。多模态扩展覆写这两个方法，文本扩展继承
+基类的默认实现。只覆写其中一个方法会导致编译报错。
 
-`REGISTER_CAUSAL_LM` 和 `REGISTER_CAUSAL_VLM` 分别为 `causal_lm` 组件注册
-文本和多模态工厂。同一模型名可以同时注册两种实现，加载时由
+迁移已有的 `CausalVLM` 子类时，更新头文件和基类，保留这两个方法的实现，
+将旧注册宏替换为 `REGISTER_CAUSAL_LM`。如需指定变量名，使用
+`REGISTER_CAUSAL_LM_WITH_VARNAME`。随后使用匹配的 SDK 重新编译。
+
+同一扩展族可以为同一模型名注册两种实现，加载时由
 `ModelArgs::supports_multimodal()` 选择，两种模式的优先级相互独立。
 扩展族只注册一种模式时，另一种模式仍使用原有模型后端。扩展族已注册当前模式
 但缺少所请求的模型时，加载会报错。
@@ -95,7 +99,7 @@ REGISTER_EXECUTOR("llm", "custom", ExampleExecutor, 100);
 #include "models/model_registry.h"
 
 REGISTER_CAUSAL_LM(example_model, "custom", ExampleCausalLM, 100);
-REGISTER_CAUSAL_VLM(example_model, "custom", ExampleMultimodalModel, 100);
+REGISTER_CAUSAL_LM(example_model, "custom", ExampleMultimodalModel, 100);
 ```
 
 启动 xLLM 时指定匹配的扩展族，例如 `--extension_impl=custom`。未知扩展族会被拒绝。

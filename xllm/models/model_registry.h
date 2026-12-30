@@ -23,6 +23,7 @@ limitations under the License.
 #include <optional>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -193,6 +194,21 @@ std::unique_ptr<CausalLM> make_native_causal_model(
 }
 
 template <typename ModelClass>
+constexpr bool is_multimodal_extension() {
+  // An inherited member pointer retains the class that declared the method.
+  constexpr bool overrides_encode =
+      !std::is_same_v<decltype(&ModelClass::encode),
+                      decltype(&CausalLM::encode)>;
+  constexpr bool overrides_input_embeddings =
+      !std::is_same_v<decltype(&ModelClass::get_input_embeddings),
+                      decltype(&CausalLM::get_input_embeddings)>;
+  static_assert(overrides_encode == overrides_input_embeddings,
+                "Multimodal extensions must override both encode and "
+                "get_input_embeddings");
+  return overrides_encode;
+}
+
+template <typename ModelClass>
 std::unique_ptr<CausalLM> make_causal_extension(const ModelContext& context) {
   auto model = std::make_unique<ModelClass>(context);
   model->eval();
@@ -224,38 +240,20 @@ std::unique_ptr<CausalLM> make_causal_extension(const ModelContext& context) {
 
 // Register a CausalLM subclass directly. Higher priorities replace lower
 // priorities for the same model, implementation and mode. Ties keep the first.
-#define REGISTER_CAUSAL_EXTENSION_WITH_VARNAME(                        \
-    VarName, Multimodal, ModelType, Implementation, ModelClass, ...)   \
-  namespace {                                                          \
-  const bool VarName = ::xllm::ModelRegistry::register_causal_factory( \
-      #ModelType,                                                      \
-      Implementation,                                                  \
-      Multimodal,                                                      \
-      ::xllm::detail::make_causal_extension<ModelClass> __VA_OPT__(, ) \
-          __VA_ARGS__);                                                \
+#define REGISTER_CAUSAL_LM_WITH_VARNAME(                                   \
+    VarName, ModelType, Implementation, ModelClass, ...)                   \
+  namespace {                                                              \
+  const bool CONCAT_MODEL_REGISTRATION(VarName, _registered) =             \
+      ::xllm::ModelRegistry::register_causal_factory(                      \
+          #ModelType,                                                      \
+          Implementation,                                                  \
+          ::xllm::detail::is_multimodal_extension<ModelClass>(),           \
+          ::xllm::detail::make_causal_extension<ModelClass> __VA_OPT__(, ) \
+              __VA_ARGS__);                                                \
   }
-
-#define REGISTER_CAUSAL_LM_WITH_VARNAME(VarName, ...)       \
-  REGISTER_CAUSAL_EXTENSION_WITH_VARNAME(                   \
-      CONCAT_MODEL_REGISTRATION(VarName, _text_registered), \
-      false,                                                \
-      __VA_ARGS__)
-
-#define REGISTER_CAUSAL_VLM_WITH_VARNAME(VarName, ...)            \
-  REGISTER_CAUSAL_EXTENSION_WITH_VARNAME(                         \
-      CONCAT_MODEL_REGISTRATION(VarName, _multimodal_registered), \
-      true,                                                       \
-      __VA_ARGS__)
 
 #define REGISTER_CAUSAL_LM(ModelType, Implementation, ModelClass, ...)      \
   REGISTER_CAUSAL_LM_WITH_VARNAME(                                          \
-      CONCAT_MODEL_REGISTRATION(xllm_causal_lm_registration_, __COUNTER__), \
-      ModelType,                                                            \
-      Implementation,                                                       \
-      ModelClass __VA_OPT__(, ) __VA_ARGS__)
-
-#define REGISTER_CAUSAL_VLM(ModelType, Implementation, ModelClass, ...)     \
-  REGISTER_CAUSAL_VLM_WITH_VARNAME(                                         \
       CONCAT_MODEL_REGISTRATION(xllm_causal_lm_registration_, __COUNTER__), \
       ModelType,                                                            \
       Implementation,                                                       \

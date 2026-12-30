@@ -26,7 +26,7 @@ namespace xllm {
 namespace {
 
 template <int32_t Marker>
-class RegistryTestModel final : public CausalLM {
+class RegistryTestModel : public CausalLM {
  public:
   explicit RegistryTestModel(const ModelContext& /*context*/) {
     register_module("dropout", torch::nn::Dropout(/*p=*/0.5));
@@ -56,19 +56,23 @@ class RegistryTestModel final : public CausalLM {
 
   void update_expert_weight(int32_t /*layer_id*/) override {}
 
+ private:
+  torch::TensorOptions options_ = torch::TensorOptions().device(torch::kCPU);
+};
+
+using MacroRegisteredModel = RegistryTestModel<7>;
+
+class MacroMultimodalModel final : public RegistryTestModel<9> {
+ public:
+  using RegistryTestModel<9>::RegistryTestModel;
+
   MMDict encode(const ModelParams& /*parameters*/) override { return {}; }
 
   torch::Tensor get_input_embeddings(const torch::Tensor& /*input_ids*/,
                                      ModelParams& /*input_params*/) override {
     return {};
   }
-
- private:
-  torch::TensorOptions options_ = torch::TensorOptions().device(torch::kCPU);
 };
-
-using MacroRegisteredModel = RegistryTestModel<7>;
-using MacroRegisteredVlm = RegistryTestModel<9>;
 
 template <int32_t Marker>
 CausalLMFactory make_factory() {
@@ -95,20 +99,15 @@ ModelContext make_context(const std::string& model_name,
 }
 
 REGISTER_CAUSAL_LM(registry_macro_model,
-                   "native",
+                   "registry_macro_family",
                    MacroRegisteredModel,
                    /*priority=*/7);
-
-REGISTER_CAUSAL_VLM(registry_macro_vlm,
-                    "custom",
-                    MacroRegisteredVlm,
-                    /*priority=*/9);
-REGISTER_CAUSAL_LM(registry_macro_lm_alias,
-                   "native",
-                   xllm::MacroRegisteredModel);
-REGISTER_CAUSAL_VLM(registry_macro_vlm_alias,
-                    "custom",
-                    xllm::MacroRegisteredVlm);
+REGISTER_CAUSAL_LM(registry_macro_model,
+                   "registry_macro_family",
+                   MacroMultimodalModel,
+                   /*priority=*/9);
+REGISTER_CAUSAL_LM(registry_macro_alias, "native", xllm::MacroRegisteredModel);
+REGISTER_CAUSAL_LM(registry_macro_alias, "native", xllm::MacroMultimodalModel);
 
 TEST(ModelRegistryRegistrationTest, HigherPriorityReplacesFactory) {
   const std::string model_name = "registry_priority_limits_test";
@@ -141,42 +140,31 @@ TEST(ModelRegistryRegistrationTest, HigherPriorityReplacesFactory) {
   EXPECT_NE(dynamic_cast<RegistryTestModel<2>*>(model.get()), nullptr);
 }
 
-TEST(ModelRegistryRegistrationTest, DirectSubclassMacroRegistersFactory) {
-  const CausalLMFactory factory = ModelRegistry::get_causal_factory(
-      /*name=*/"registry_macro_model",
-      /*implementation=*/"native",
-      /*multimodal=*/false);
-  ASSERT_TRUE(factory);
-  std::unique_ptr<CausalLM> model = factory(ModelContext{});
-  EXPECT_NE(dynamic_cast<MacroRegisteredModel*>(model.get()), nullptr);
-  EXPECT_FALSE(model->is_training());
-  ASSERT_EQ(model->children().size(), 1);
-  EXPECT_FALSE(model->children().front()->is_training());
-
-  const CausalLMFactory alias_factory = ModelRegistry::get_causal_factory(
-      /*name=*/"registry_macro_lm_alias",
-      /*implementation=*/"native",
-      /*multimodal=*/false);
-  ASSERT_TRUE(alias_factory);
-  std::unique_ptr<CausalLM> alias_model = alias_factory(ModelContext{});
-  EXPECT_NE(dynamic_cast<MacroRegisteredModel*>(alias_model.get()), nullptr);
+TEST(ModelRegistryRegistrationTest, SameNameExtensionsSelectByLoadingMode) {
+  auto text = create_llm_model(
+      make_context("registry_macro_model", "native", "registry_macro_family"));
+  auto vision = create_llm_model(make_context("registry_macro_model",
+                                              "native",
+                                              "registry_macro_family",
+                                              /*multimodal=*/true));
+  ASSERT_NE(dynamic_cast<MacroRegisteredModel*>(text.get()), nullptr);
+  ASSERT_NE(dynamic_cast<MacroMultimodalModel*>(vision.get()), nullptr);
+  EXPECT_FALSE(text->is_training());
+  EXPECT_FALSE(vision->is_training());
+  ASSERT_EQ(text->children().size(), 1);
+  ASSERT_EQ(vision->children().size(), 1);
+  EXPECT_FALSE(text->children().front()->is_training());
+  EXPECT_FALSE(vision->children().front()->is_training());
 }
 
-TEST(ModelRegistryRegistrationTest, VlmSubclassMacroRegistersFactory) {
-  const CausalLMFactory factory = ModelRegistry::get_causal_factory(
-      "registry_macro_vlm", "custom", /*multimodal=*/true);
-  ASSERT_TRUE(factory);
-  std::unique_ptr<CausalLM> model = factory(ModelContext{});
-  EXPECT_NE(dynamic_cast<MacroRegisteredVlm*>(model.get()), nullptr);
-  EXPECT_FALSE(model->is_training());
-  ASSERT_EQ(model->children().size(), 1);
-  EXPECT_FALSE(model->children().front()->is_training());
-
-  const CausalLMFactory alias_factory = ModelRegistry::get_causal_factory(
-      "registry_macro_vlm_alias", "custom", /*multimodal=*/true);
-  ASSERT_TRUE(alias_factory);
-  std::unique_ptr<CausalLM> alias_model = alias_factory(ModelContext{});
-  EXPECT_NE(dynamic_cast<MacroRegisteredVlm*>(alias_model.get()), nullptr);
+TEST(ModelRegistryRegistrationTest, QualifiedClassNamesRegisterBothModes) {
+  auto text = create_llm_model(make_context("registry_macro_alias", "native"));
+  auto vision = create_llm_model(make_context("registry_macro_alias",
+                                              "native",
+                                              /*extension_impl=*/"",
+                                              /*multimodal=*/true));
+  EXPECT_NE(dynamic_cast<MacroRegisteredModel*>(text.get()), nullptr);
+  EXPECT_NE(dynamic_cast<MacroMultimodalModel*>(vision.get()), nullptr);
 }
 
 TEST(ModelRegistryRegistrationTest, NativeAndPythonAliasesShareRegistrations) {

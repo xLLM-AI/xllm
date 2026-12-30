@@ -85,14 +85,19 @@ select the model backend (`native` or `python`); it does not select extensions.
 Each registry chooses the highest-priority registration for its concrete type
 and implementation family. Equal priorities keep the first registration.
 
-Both text and multimodal extensions derive from `CausalLM` in
-`core/framework/model/causal_lm.h`. When migrating a `CausalVLM` subclass,
-update the include and base class and keep the `encode` and
-`get_input_embeddings` overrides. Rebuild against the matching SDK.
+Text and multimodal extensions derive from `CausalLM` in
+`core/framework/model/causal_lm.h` and register with `REGISTER_CAUSAL_LM`.
+The macro detects multimodal extensions at compile time by their public
+overrides of `encode` and `get_input_embeddings`. Text extensions inherit
+both defaults. Overriding only one of these methods is a compile error.
 
-`REGISTER_CAUSAL_LM` and `REGISTER_CAUSAL_VLM` register text and multimodal
-factories for the same `causal_lm` component. A checkpoint can register both
-under the same model name. `ModelArgs::supports_multimodal()` selects the
+To migrate a `CausalVLM` subclass, update the include and base class, keep
+both overrides and replace the old registration macro with `REGISTER_CAUSAL_LM`.
+Use `REGISTER_CAUSAL_LM_WITH_VARNAME` for an explicit variable name.
+Rebuild against the matching SDK.
+
+A checkpoint can register both modes under the same model name and
+extension family. `ModelArgs::supports_multimodal()` selects the
 loading mode, and each mode has independent priorities. If an extension family
 registers only one mode, the other keeps its usual model backend. If the family
 registers the selected mode but lacks the requested model, loading fails.
@@ -110,7 +115,7 @@ multimodal as the third argument, `multimodal`. Both factories return
 #include "models/model_registry.h"
 
 REGISTER_CAUSAL_LM(example_model, "custom", ExampleCausalLM, 100);
-REGISTER_CAUSAL_VLM(example_model, "custom", ExampleMultimodalModel, 100);
+REGISTER_CAUSAL_LM(example_model, "custom", ExampleMultimodalModel, 100);
 ```
 
 Start xLLM with the matching extension family, for example
