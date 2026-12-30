@@ -1513,7 +1513,6 @@ struct FusedAddRmsNormStaticFp8QuantParams {
   double epsilon;
 };
 
-// NPU Fused GDN Gating parameters
 struct FusedGdnGatingParams {
   torch::Tensor A_log;
   torch::Tensor a;
@@ -1561,7 +1560,6 @@ struct FusedSigmoidGatingDeltaRuleUpdateParams {
   float softplus_threshold = 20.0f;
 };
 
-// NPU Causal Conv1d Update parameters
 struct CausalConv1dUpdateParams {
   torch::Tensor x;
   torch::Tensor conv_state;
@@ -1575,7 +1573,6 @@ struct CausalConv1dUpdateParams {
   int32_t pad_slot_id = -1;
   std::optional<torch::Tensor> block_idx_last_scheduled_token;
   std::optional<torch::Tensor> initial_state_idx;
-  std::optional<torch::Tensor> initial_state_mode;
   bool validate_data = false;
 };
 
