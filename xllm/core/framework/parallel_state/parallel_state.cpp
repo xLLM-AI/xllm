@@ -17,6 +17,8 @@ limitations under the License.
 
 #include <torch/nn/functional/padding.h>
 
+#include <utility>
+
 #include "core/util/utils.h"
 #include "runtime/options.h"
 #include "util/net.h"
@@ -288,6 +290,8 @@ std::function<torch::Tensor()> all_to_all_4D(const torch::Tensor& input,
               input.dim());
   torch::Tensor send_input = input;
 
+  // Keep each packed send buffer alive through wait() so HCCL can release
+  // its stream record before the allocator reclaims the storage.
   if (scatter_idx == 2 && gather_idx == 1) {
     // branch A : from "sequence shard" -> "head shard"
     // input: (bs, seqlen / group_size (shard_seqlen), head_num, head_dim)
@@ -331,13 +335,15 @@ std::function<torch::Tensor()> all_to_all_4D(const torch::Tensor& input,
                                        input_split_size,
                                        async_ops,
                                        &all2all_work);
-      return [output,
+      return [packed_send = std::move(input_t),
+              output,
               all2all_work,
               bs,
               seqlen,
               shard_head_num,
               head_size]() mutable -> torch::Tensor {
         all2all_work->wait();
+        packed_send.reset();
         return output.reshape({seqlen, bs, shard_head_num, head_size})
             .transpose(0, 1)
             .contiguous()
@@ -393,13 +399,15 @@ std::function<torch::Tensor()> all_to_all_4D(const torch::Tensor& input,
                                        input_split_size,
                                        /*async_op=*/true,
                                        &all2all_work);
-      return [output,
+      return [packed_send = std::move(input_t),
+              output,
               all2all_work,
               head_num,
               shard_seqlen,
               bs,
               head_size]() mutable -> torch::Tensor {
         all2all_work->wait();
+        packed_send.reset();
         auto comm_output =
             output.reshape({head_num, shard_seqlen, bs, head_size})
                 .transpose(0, 2)

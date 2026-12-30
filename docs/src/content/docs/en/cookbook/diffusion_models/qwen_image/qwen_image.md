@@ -41,6 +41,10 @@ that many devices. The product must divide the 24 attention heads. Keep the
 text encoder, VAE, CFG and data parallel sizes at 1. The Python pipelines run
 one request at a time with dense attention in eager mode.
 
+For Qwen-Image-Edit-2511 with `sp_size > 1`, the transformer overlaps image
+AllToAll communication with text computation by default. Set
+`--dit_sp_communication_overlap=false` to use synchronous exchanges.
+
 ## Edit an image
 
 The Plus example combines two images. Save them as `cat.jpg` and `flower.jpg`

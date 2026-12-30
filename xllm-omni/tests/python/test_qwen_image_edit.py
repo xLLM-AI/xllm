@@ -13,10 +13,14 @@
 # limitations under the License.
 
 import os
+import weakref
+from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 import torch
+import torch.distributed as dist
 from diffusers import (
     AutoencoderKLQwenImage,
     FlowMatchEulerDiscreteScheduler,
@@ -27,6 +31,7 @@ from diffusers import (
 from PIL import Image
 from safetensors import safe_open
 
+from xllm_omni.python.dit.models.transformers.qwen_image import QwenImageTransformer
 from xllm_omni.python.dit.registry import get_pipeline_class
 
 
@@ -104,3 +109,97 @@ def test_edit_matches_diffusers(tmp_path: Path, plus: bool) -> None:
     assert not audio
     assert len(outputs) == 1
     torch.testing.assert_close(outputs[0], expected, rtol=0, atol=0.01)
+
+
+@torch.no_grad()
+def test_edit_plus_sp_overlap(distributed_world: None) -> None:
+    device = torch.device("npu", int(os.environ["LOCAL_RANK"]))
+    size = dist.get_world_size()
+    events: list[str] = []
+
+    def gather(tensor: torch.Tensor) -> torch.Tensor:
+        parts = [torch.empty_like(tensor) for _ in range(size)]
+        dist.all_gather(parts, tensor)
+        return torch.cat(parts, dim=1)
+
+    def start(tensor: torch.Tensor, scatter_heads: bool) -> Callable[[], torch.Tensor]:
+        scatter, concat = (2, 1) if scatter_heads else (1, 2)
+        send = torch.stack(tensor.chunk(size, dim=scatter))
+        received = torch.empty_like(send)
+        work = dist.all_to_all_single(received, send, async_op=True)
+
+        def finish() -> torch.Tensor:
+            nonlocal send
+            work.wait()
+            del send
+            return torch.cat(received.unbind(), dim=concat)
+
+        return finish
+
+    def exchange(tensor: torch.Tensor, scatter_heads: bool) -> torch.Tensor:
+        if scatter_heads:
+            events.append("sync_qkv")
+        return start(tensor, scatter_heads)()
+
+    def async_exchange(tensor: torch.Tensor, scatter_heads: bool) -> Callable[[], torch.Tensor]:
+        assert tensor.size(1) == (padded // size if scatter_heads else padded)
+        finish = start(tensor, scatter_heads)
+        phase = "qkv" if scatter_heads else "restore"
+        events.append(f"start_{phase}")
+
+        def wait() -> torch.Tensor:
+            events.append(f"wait_{phase}")
+            return finish()
+
+        if scatter_heads:
+            # The native wait callback retains the original packed receive buffer.
+            weakref.finalize(wait, events.append, "release_qkv")
+        return wait
+
+    pipeline = get_pipeline_class("QwenImageEditPlusPipeline")(
+        str(device),
+        True,
+        0,
+        1,
+        dist.get_rank(),
+        size,
+        0,
+        1,
+        _unexpected_collective,
+        _unexpected_collective,
+        gather,
+        exchange,
+        _unexpected_collective,
+        sp_exchange_async=async_exchange,
+    )
+    torch.manual_seed(42)
+    model = QwenImageTransformer(num_layers=2, num_attention_heads=size, attention_head_dim=128, zero_cond_t=True)
+    model = model.eval().to(device=device, dtype=torch.bfloat16)
+    # Both streams need independent padding. One shard spans the target/reference boundary.
+    shapes = [(1, 3, 5), (1, 2, 5)]
+    latent = torch.randn(1, 25, 64).to(device, torch.bfloat16)
+    padded = latent.size(1) + (-latent.size(1) % size)
+    prompt = torch.randn(1, 7, 3584).to(device, torch.bfloat16)
+    timestep = torch.tensor([0.7], device=device, dtype=torch.bfloat16)
+    model._sp = replace(pipeline._sp, async_exchange=None)
+    condition = model.prepare_condition(prompt, shapes)
+    expected = model(latent, timestep, condition)
+    events.clear()
+    model._sp = pipeline._sp
+    for block in model.transformer_blocks:
+        block.txt_mod.register_forward_hook(lambda *_: events.append("txt_mod"))
+        block.attn.add_v_proj.register_forward_hook(lambda *_: events.append("add_v_proj"))
+        block.attn.to_add_out.register_forward_hook(lambda *_: events.append("to_add_out"))
+    actual = model(latent, timestep, condition)
+    assert events == [
+        "start_qkv",
+        "txt_mod",
+        "add_v_proj",
+        "wait_qkv",
+        "release_qkv",
+        "sync_qkv",
+        "start_restore",
+        "to_add_out",
+        "wait_restore",
+    ] * len(model.transformer_blocks)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)

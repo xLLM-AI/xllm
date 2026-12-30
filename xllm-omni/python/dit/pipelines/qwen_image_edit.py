@@ -35,7 +35,13 @@ from transformers.models.qwen2_5_vl.modeling_qwen2_5_vl import (
 
 from xllm_omni.python.dit import ComponentLoad
 from xllm_omni.python.dit.models.transformers.qwen_image import QwenImageTransformer, load_transformer
-from xllm_omni.python.dit.parallel import SequenceParallel, StateDictShard, TensorParallel, load_component_weights
+from xllm_omni.python.dit.parallel import (
+    AsyncExchange,
+    SequenceParallel,
+    StateDictShard,
+    TensorParallel,
+    load_component_weights,
+)
 
 
 def _load_text_encoder(path: str, shards: Sequence[StateDictShard], device: torch.device) -> Qwen2_5_VLModel:
@@ -71,6 +77,7 @@ class QwenImageEditPipeline:
         sp_exchange: Callable[[torch.Tensor, bool], torch.Tensor],
         vae_gather: Callable[[torch.Tensor], torch.Tensor],
         *,
+        sp_exchange_async: AsyncExchange | None = None,
         laser_attention_enabled: bool = False,
         vae_image_size: int = VAE_IMAGE_SIZE,
         vae_tiling: bool = False,
@@ -78,7 +85,7 @@ class QwenImageEditPipeline:
         self._device = torch.device(device)
         self._is_driver = is_driver
         self._tp = TensorParallel(tp_rank, tp_size, tp_reduce, tp_gather)
-        self._sp = SequenceParallel(sp_rank, sp_size, sp_gather, sp_exchange)
+        self._sp = SequenceParallel(sp_rank, sp_size, sp_gather, sp_exchange, sp_exchange_async)
         self._vae_area = vae_image_size if vae_image_size > 0 else VAE_IMAGE_SIZE
         self._vae_tiling = vae_tiling
         self._components: dict[str, Any] = {}

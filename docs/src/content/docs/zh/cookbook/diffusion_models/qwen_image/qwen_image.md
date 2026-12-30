@@ -39,6 +39,9 @@ xllm serve \
 两者的乘积必须能整除 24 个注意力头。文本编码器、VAE、CFG 和数据并行度均保持为 1。
 Python 流水线使用即时执行模式和稠密注意力，每次处理一个请求。
 
+当 `sp_size > 1` 时，Qwen-Image-Edit-2511 默认将图像 AllToAll 通信与文本计算重叠。
+设置 `--dit_sp_communication_overlap=false` 可切换为同步通信。
+
 ## 编辑图片
 
 下面的 Plus 示例将两张参考图中的内容组合到一张图片中。将输入图片保存为 `cat.jpg` 和 `flower.jpg`，在另一个终端运行客户端。
