@@ -97,6 +97,10 @@ class MultimodalProcessor final : public MultimodalProcessorPipeline {
 
   ~MultimodalProcessor() override = default;
 
+  const VideoFrameSampler* video_frame_sampler() const override {
+    return video_processor_.get();
+  }
+
   bool process_prompt(std::string& prompt,
                       MMData& mm_data,
                       std::vector<int32_t>& token_ids,

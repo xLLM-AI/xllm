@@ -108,34 +108,18 @@ Qwen3VLVideoProcessor::Qwen3VLVideoProcessor(const ModelArgs& args) {
 }
 
 torch::Tensor Qwen3VLVideoProcessor::sample_frames(
-    const VideoMetadata& metadata,
-    int32_t min_frames,
-    int32_t max_frames,
-    int32_t num_frames,
-    double set_fps) const {
-  if (set_fps > 0.0 && num_frames > 0) {
-    LOG(FATAL) << "num_frames and fps are mutually exclusive arguments, please "
-                  "use only one!";
-  }
+    const VideoMetadata& metadata) const {
+  CHECK_GT(metadata.fps, 0.0);
+  constexpr double kSampleFps = 2.0;
+  const int32_t total_num_frames = metadata.total_num_frames;
+  const double target =
+      static_cast<double>(total_num_frames) / metadata.fps * kSampleFps;
 
-  double fps = set_fps;
-  int32_t total_num_frames = metadata.total_num_frames;
-
-  if (num_frames <= 0 && fps > 0.0) {
-    if (metadata.fps <= 0.0) {
-      LOG(FATAL)
-          << "Asked to sample `fps` frames per second but no video metadata "
-             "was provided which is required when sampling with `fps`. ";
-    }
-    num_frames = static_cast<int32_t>(static_cast<double>(total_num_frames) /
-                                      metadata.fps * fps);
-    num_frames = std::min(std::max(num_frames, min_frames),
-                          std::min(max_frames, total_num_frames));
-  }
-
-  if (num_frames <= 0) {
-    num_frames = std::min(std::max(total_num_frames, min_frames), max_frames);
-  }
+  const int32_t num_frames = std::min(
+      total_num_frames,
+      static_cast<int32_t>(std::clamp(target,
+                                      static_cast<double>(min_frames_),
+                                      static_cast<double>(max_frames_))));
 
   auto lin = torch::linspace(0.0,
                              total_num_frames - 1,
@@ -177,38 +161,7 @@ bool Qwen3VLVideoProcessor::process_video(const torch::Tensor& origin_video,
     LOG(FATAL) << "video must be TCHW";
   }
 
-  torch::Tensor indices;
-  if (do_sample_frame_) {
-    indices = sample_frames(metadata,
-                            min_frames_,
-                            max_frames_,
-                            /*num_frames=*/-1,
-                            /*set_fps=*/2.0);
-  } else {
-    indices = torch::arange(0,
-                            static_cast<int64_t>(origin_video.size(0)),
-                            torch::TensorOptions().dtype(torch::kLong));
-  }
-
-  auto video = origin_video.index_select(/*dim=*/0, indices);
-  int64_t sampled_total_frames = video.size(0);
-
-  metadata.frame_indices = indices;
-  metadata.timestamps.clear();
-  metadata.timestamps.reserve(static_cast<size_t>(sampled_total_frames));
-  double fps_for_ts = (metadata.fps > 0.0) ? metadata.fps : 24.0;
-  for (int64_t i = 0; i < sampled_total_frames; ++i) {
-    int64_t frame_idx = metadata.frame_indices[i].item<int64_t>();
-    metadata.timestamps.push_back(static_cast<double>(frame_idx) / fps_for_ts);
-  }
-
-  if (metadata.total_num_frames > 0 && metadata.fps > 0.0) {
-    metadata.sampled_fps = double(sampled_total_frames) /
-                           double(metadata.total_num_frames) * metadata.fps;
-  } else {
-    metadata.sampled_fps = fps_for_ts;
-  }
-
+  auto video = select_frames(origin_video, metadata);
   auto shape = video.sizes();
   auto channel = shape[1];
   auto resized_height = shape[2];

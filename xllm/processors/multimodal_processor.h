@@ -27,6 +27,7 @@ class ModelArgs;
 class Tokenizer;
 class MMInput;
 class MMData;
+class VideoFrameSampler;
 
 class MultimodalProcessorBase {
  public:
@@ -34,6 +35,9 @@ class MultimodalProcessorBase {
 
   // Text-only models also use this pipeline when served by LLMMaster.
   virtual bool supports_multimodal() const { return true; }
+  virtual const VideoFrameSampler* video_frame_sampler() const {
+    return nullptr;
+  }
   virtual bool process_prompt(std::string& prompt,
                               MMData& mm_data,
                               std::vector<int32_t>& token_ids,

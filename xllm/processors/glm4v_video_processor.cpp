@@ -233,10 +233,6 @@ torch::Tensor Glm4VVideoProcessor::sample_frames(
   extract_t = std::min(extract_t, MAX_FRAME_COUNT_DYNAMIC);
 
   const double duration_per_frame = 1.0 / metadata.fps;
-  std::vector<double> timestamps(total_frames);
-  for (int32_t i = 0; i < total_frames; ++i) {
-    timestamps[i] = static_cast<double>(i) * duration_per_frame;
-  }
   const int32_t max_second = static_cast<int32_t>(duration);
 
   torch::Tensor frame_indices;
@@ -246,13 +242,13 @@ torch::Tensor Glm4VVideoProcessor::sample_frames(
         0, total_frames - 1, extract_t, torch::dtype(torch::kLong));
   } else {
     std::vector<int64_t> tmp;
-    tmp.reserve(static_cast<size_t>(total_frames));
+    tmp.reserve(static_cast<size_t>(extract_t));
     double current_second = 0.0;
     const double inv_fps =
         1.0 / (static_cast<double>(video_temporal_patch_size_) * target_fps);
 
     for (int32_t frame_index = 0; frame_index < total_frames; frame_index++) {
-      if (timestamps[frame_index] >= current_second) {
+      if (frame_index * duration_per_frame >= current_second) {
         current_second += inv_fps;
         tmp.push_back(frame_index);
         if (current_second >= static_cast<double>(max_second)) {
@@ -324,33 +320,7 @@ bool Glm4VVideoProcessor::process_video(const torch::Tensor& origin_video,
     LOG(FATAL) << "video must be TCHW";
   }
 
-  torch::Tensor indices;
-  if (do_sample_frame_) {
-    indices = sample_frames(metadata);
-  } else {
-    indices = torch::arange(0,
-                            static_cast<int64_t>(origin_video.size(0)),
-                            torch::TensorOptions().dtype(torch::kLong));
-  }
-  auto video = origin_video.index_select(/*dim=*/0, indices);
-  int64_t sampled_total_frames = video.size(0);
-
-  metadata.frame_indices = indices;
-  metadata.timestamps.clear();
-  metadata.timestamps.reserve(static_cast<size_t>(sampled_total_frames));
-  double fps_for_ts = (metadata.fps > 0.0) ? metadata.fps : 24.0;
-  for (int64_t i = 0; i < sampled_total_frames; ++i) {
-    int64_t frame_idx = metadata.frame_indices[i].item<int64_t>();
-    metadata.timestamps.push_back(static_cast<double>(frame_idx) / fps_for_ts);
-  }
-
-  if (metadata.total_num_frames > 0 && metadata.fps > 0.0) {
-    metadata.sampled_fps = double(sampled_total_frames) /
-                           double(metadata.total_num_frames) * metadata.fps;
-  } else {
-    metadata.sampled_fps = fps_for_ts;
-  }
-
+  auto video = select_frames(origin_video, metadata);
   auto shape = video.sizes();
   auto channel = shape[1];
   auto time_len = shape[0];

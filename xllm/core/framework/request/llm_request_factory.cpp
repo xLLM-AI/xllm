@@ -67,7 +67,8 @@ LLMRequestFactory::LLMRequestFactory(MultimodalProcessorBase* processor,
   CHECK(rate_limiter_ != nullptr);
   if (processor_->supports_multimodal()) {
     mm_input_transfer_ =
-        std::make_unique<MMInputTransfer>(options_->enable_offline_inference());
+        std::make_unique<MMInputTransfer>(options_->enable_offline_inference(),
+                                          processor_->video_frame_sampler());
   }
   if (options_->enable_service_routing()) {
     CHECK(rpc_response_handler != nullptr);

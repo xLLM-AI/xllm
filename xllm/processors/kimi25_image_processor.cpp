@@ -160,7 +160,9 @@ std::vector<VideoChunkMetadata> KimiK25VideoProcessor::split_video_chunks(
     const VideoMetadata& video_meta) const {
   std::vector<VideoChunkMetadata> chunks;
 
-  torch::Tensor frame_indices = sample_frames(video_meta);
+  torch::Tensor frame_indices = video_meta.frame_indices.defined()
+                                    ? video_meta.frame_indices
+                                    : sample_frames(video_meta);
   std::vector<int64_t> indices(
       frame_indices.data_ptr<int64_t>(),
       frame_indices.data_ptr<int64_t>() + frame_indices.numel());
@@ -496,15 +498,23 @@ bool KimiK25VideoProcessor::process(const torch::Tensor& origin_video,
   torch::Tensor pixel_values;
   torch::Tensor thw;
 
-  std::vector<VideoChunkMetadata> chunks = split_video_chunks(output_metadata);
+  std::vector<VideoChunkMetadata> chunks = split_video_chunks(metadata);
+  // Kimi reports timing per chunk, without per-frame indices.
+  output_metadata.frame_indices.reset();
 
   double seconds_per_grid = 0;
   for (const VideoChunkMetadata& chunk : chunks) {
     torch::Tensor pixel_values_chunk;
     torch::Tensor thw_chunk;
 
-    torch::Tensor chunk_frames = origin_video.index_select(
-        /*dim=*/0, torch::tensor(chunk.frame_indices, torch::kLong));
+    torch::Tensor chunk_frames =
+        metadata.frame_indices.defined()
+            ? origin_video.narrow(
+                  /*dim=*/0,
+                  chunk.chunk_id * config_.temporal_merge_kernel_size,
+                  chunk.num_frames)
+            : origin_video.index_select(
+                  /*dim=*/0, torch::tensor(chunk.frame_indices, torch::kLong));
 
     if (!process_video_chunk(
             chunk_frames, output_metadata, pixel_values_chunk, thw_chunk)) {
