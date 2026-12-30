@@ -61,6 +61,7 @@ cc_library(
     mm_embed_llm_worker_impl.h
     worker_client.h
     draft_model_spec_worker_impl.h
+    speculative_model_worker_impl.h
     speculative_worker_impl.h
     mtp_worker_impl.h
     suffix_worker_impl.h
@@ -97,6 +98,7 @@ cc_library(
     mm_embed_llm_worker_impl.cpp
     worker_client.cpp
     draft_model_spec_worker_impl.cpp
+    speculative_model_worker_impl.cpp
     speculative_worker_impl.cpp
     mtp_worker_impl.cpp
     suffix_worker_impl.cpp

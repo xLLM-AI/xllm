@@ -16,7 +16,6 @@ limitations under the License.
 #pragma once
 
 #include <functional>
-#include <memory>
 #include <optional>
 
 #include "core/runtime/worker_impl.h"
@@ -32,14 +31,6 @@ class LLMWorkerImpl : public WorkerImpl {
 
   using WorkerImpl::init_model;
   bool init_model(ModelContext& context) override;
-
-  static std::unique_ptr<LLMWorkerImpl> create_for_speculation(
-      const ParallelArgs& parallel_args,
-      const torch::Device& device,
-      const runtime::Options& options,
-      bool defer_input_release,
-      std::function<void(ForwardInput&)> prepare_input,
-      const ModelContext* target_context);
 
   void write_context_kv(const torch::Tensor& target_hidden,
                         const torch::Tensor& positions,

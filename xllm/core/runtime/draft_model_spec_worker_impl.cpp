@@ -22,6 +22,7 @@ limitations under the License.
 #include <algorithm>
 #include <cstddef>
 #include <filesystem>
+#include <memory>
 #include <mutex>
 #include <system_error>
 #include <tuple>
@@ -47,6 +48,7 @@ limitations under the License.
 #include "core/platform/npu/device_capture_lock.h"
 #include "core/platform/platform.h"
 #include "core/runtime/forward_params.h"
+#include "core/runtime/speculative_model_worker_impl.h"
 #include "core/util/tensor_helper.h"
 #include "models/model_registry.h"
 #include "runtime/worker_memory_resources.h"
@@ -205,7 +207,7 @@ DraftModelSpecWorkerImpl::DraftModelSpecWorkerImpl(
                                 !draft_impl_->options().enable_graph());
 #endif
         };
-        return LLMWorkerImpl::create_for_speculation(
+        return std::make_unique<SpeculativeModelWorkerImpl>(
             draft_parallel_args,
             device,
             draft_opts,

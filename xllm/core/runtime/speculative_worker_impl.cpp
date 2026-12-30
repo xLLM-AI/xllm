@@ -16,6 +16,8 @@ limitations under the License.
 #include "core/runtime/speculative_worker_impl.h"
 
 #include <algorithm>
+#include <memory>
+#include <utility>
 
 #include "core/common/constants.h"
 #include "core/common/types.h"
@@ -25,6 +27,7 @@ limitations under the License.
 #include "core/framework/eplb/eplb_utils.h"
 #include "core/framework/model/model_args.h"
 #include "core/kv_cache/layout/kv_cache_allocation.h"
+#include "core/runtime/speculative_model_worker_impl.h"
 #include "core/util/tensor_helper.h"
 #include "core/util/utils.h"
 #include "runtime/decode_graph_bucket.h"
@@ -148,12 +151,13 @@ SpeculativeWorkerImpl::SpeculativeWorkerImpl(const ParallelArgs& parallel_args,
     impl_->prepare_dp_ep_padding(params);
 #endif
   };
-  impl_ = LLMWorkerImpl::create_for_speculation(parallel_args,
-                                                device,
-                                                target_options,
-                                                parallel_args.dp_size() > 1,
-                                                std::move(prepare_input),
-                                                /*target_context=*/nullptr);
+  impl_ =
+      std::make_unique<SpeculativeModelWorkerImpl>(parallel_args,
+                                                   device,
+                                                   target_options,
+                                                   parallel_args.dp_size() > 1,
+                                                   std::move(prepare_input),
+                                                   /*target_context=*/nullptr);
 }
 
 SpeculativeWorkerImpl::~SpeculativeWorkerImpl() {

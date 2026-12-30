@@ -41,42 +41,6 @@ limitations under the License.
 namespace xllm {
 namespace {
 
-class SpeculativeModelWorkerImpl final : public LLMWorkerImpl {
- public:
-  SpeculativeModelWorkerImpl(std::function<void(ForwardInput&)> prepare_input,
-                             const ModelContext* target_context,
-                             const ParallelArgs& parallel_args,
-                             const torch::Device& device,
-                             const runtime::Options& options,
-                             bool defer_input_release)
-      : LLMWorkerImpl(parallel_args, device, options, defer_input_release),
-        prepare_input_(std::move(prepare_input)),
-        target_context_(target_context) {}
-
-  bool init_model(ModelContext& context) override {
-    if (target_context_ != nullptr) {
-      context.inherit_cache_tables(*target_context_);
-    }
-    return LLMWorkerImpl::init_model(context);
-  }
-
- protected:
-  using LLMWorkerImpl::prepare_model_input;
-
-  void prepare_model_input(ForwardInput& input) override {
-    prepare_input_(input);
-  }
-
-  bool owns_npu_parallel_input_prepare() const override { return false; }
-  bool can_prepare_without_compute_stream_wait() const override {
-    return false;
-  }
-
- private:
-  std::function<void(ForwardInput&)> prepare_input_;
-  const ModelContext* target_context_;
-};
-
 void wait_input_ready_events(const ForwardInput& input, const Stream& stream) {
   CHECK(stream.wait_event(input.runtime.metadata_ready_event))
       << "failed to wait ForwardInput metadata ready event";
@@ -174,21 +138,6 @@ bool LLMWorkerImpl::init_model(ModelContext& context) {
 bool LLMWorkerImpl::virtual_memory_sleep(MasterStatus master_status) {
   model_executor_->clear_multimodal_cache();
   return WorkerImpl::virtual_memory_sleep(master_status);
-}
-
-std::unique_ptr<LLMWorkerImpl> LLMWorkerImpl::create_for_speculation(
-    const ParallelArgs& parallel_args,
-    const torch::Device& device,
-    const runtime::Options& options,
-    bool defer_input_release,
-    std::function<void(ForwardInput&)> prepare_input,
-    const ModelContext* target_context) {
-  return std::make_unique<SpeculativeModelWorkerImpl>(std::move(prepare_input),
-                                                      target_context,
-                                                      parallel_args,
-                                                      device,
-                                                      options,
-                                                      defer_input_release);
 }
 
 #if defined(USE_NPU)
