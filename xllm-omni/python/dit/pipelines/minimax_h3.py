@@ -328,7 +328,8 @@ class MiniMaxH3Pipeline:
         quant_method, descriptions = (component_quantization or {}).get(self._transformer_component, ("", {}))
         self._serialized_w8a8_tensors = w8a8_tensor_names(quant_method, descriptions, "MiniMax-H3")
         self._offload_encoder = encoder_offload == "always"
-        if encoder_tp and encoder_offload == "auto" and self._device.type == "npu":
+        self._auto_offload = encoder_offload == "auto"
+        if encoder_tp and self._auto_offload and self._device.type == "npu":
             # BF16 Ref2VA with DiT TP2 and Qwen TP4 exhausted 64 GiB. Smaller
             # shards of either model reduce the per-rank weight footprint.
             self._offload_encoder = (
@@ -339,7 +340,7 @@ class MiniMaxH3Pipeline:
                 and torch.npu.get_device_properties(self._device).total_memory <= 64 << 30
             )
         self._stage_decoder = False
-        if encoder_tp and encoder_offload == "auto" and not self._offload_encoder:
+        if encoder_tp and self._auto_offload and not self._offload_encoder:
             resident = os.getenv("XLLM_H3_QWEN_RESIDENT_LAYERS", "0")
             if resident not in ("0", "nondecoder"):
                 raise ValueError("Expected XLLM_H3_QWEN_RESIDENT_LAYERS to be 0 or nondecoder")
@@ -498,10 +499,36 @@ class MiniMaxH3Pipeline:
             self._encoder_broadcast(hidden, encoder_root_rank)
         return hidden
 
+    def _select_omni_staging(self) -> bool:
+        option = os.getenv("XLLM_FASTH3_OMNI_STAGE_DECODER", "0")
+        _, size, reduce = self._encoder_tp
+        supported = (
+            self._auto_offload
+            and self._offload_encoder
+            and self._tp.size == self._sp.size == 2
+            and size == self._tiles.size == 4
+            and not self._conditioning_cache_budget_bytes
+        )
+        # Even disabled ranks must vote. Reject invalid settings on every rank
+        # before any worker starts placing weights or enters Qwen collectives.
+        enabled = option == "1" and supported
+        invalid = option != "0" and not enabled
+        votes = torch.tensor([float(enabled), float(invalid)], device=self._device)
+        count, errors = (reduce(votes) if size > 1 else votes).tolist()
+        if errors or count not in (0, size):
+            raise ValueError(
+                "XLLM_FASTH3_OMNI_STAGE_DECODER must be uniformly 0 or 1; 1 requires protected auto "
+                "offload, DiT TP2/SP2, shared Qwen TP4, VAE4 and no conditioning cache"
+            )
+        return count == size
+
     def load_component(self, name: str, path: str, shards: Sequence[StateDictShard]) -> None:
         if name == "text_encoder" and self._encoder_tp:
             from xllm_omni.python.dit.minimax_h3_conditioning import load_parallel_encoder
 
+            if self._task_type == "ref2va" and load_fasth3(Path(path).parent, self._task_type) is FastH3.OMNI:
+                if self._select_omni_staging():
+                    self._stage_decoder = True
             rank, size, reduce = self._encoder_tp
             group = TensorParallel(rank, size, reduce, self._tp.gather)
             device = torch.device("cpu") if self._offload_encoder or self._stage_decoder else self._device
@@ -511,6 +538,12 @@ class MiniMaxH3Pipeline:
             self._encoder = encoder
         elif name == self._transformer_component:
             self._fasth3 = load_fasth3(Path(path).parent, self._task_type)
+            if (
+                self._fasth3 is FastH3.OMNI
+                and not self._encoder_tp
+                and os.getenv("XLLM_FASTH3_OMNI_STAGE_DECODER", "0") != "0"
+            ):
+                raise ValueError("FastH3 Omni decoder staging requires a shared encoder on every rank")
             if self._fasth3 is not None:
                 self._scheduler_shifts["scheduler"] = self._fasth3.video_shift
             self._denoiser = MiniMaxH3Denoiser(
