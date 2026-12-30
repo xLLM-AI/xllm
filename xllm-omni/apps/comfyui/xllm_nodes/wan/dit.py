@@ -51,6 +51,7 @@ class _WanDiT(IntegratedDiT):
                 self._device,
                 *single_device_parallel(),
                 use_clip=self._use_clip,
+                comfyui_bf16=True,
                 laser_attention_enabled=self._laser_attention,
                 prepare_laser_attention=find_spec("mindiesd") is not None,
             )
@@ -94,22 +95,17 @@ class _WanDiT(IntegratedDiT):
             session.rotary = session.transformer.prepare_rotary(x)
             session.grid = x.shape[2:]
 
-        # The single-device Wan RMSNorm kernel accepts one sample. ComfyUI
-        # can batch CFG in either order and applies guidance to the predictions.
-        predictions = []
-        for index in range(x.shape[0]):
-            self.check_interrupt()
-            sample = slice(index, index + 1)
-            prediction = session.transformer(
-                hidden_states=x[sample],
-                timestep=timestep[sample],
-                encoder_hidden_states=context[sample],
-                encoder_hidden_states_image=image[sample] if image is not None else None,
-                rotary_emb=session.rotary,
-                return_dict=False,
-            )[0]
-            predictions.append(prediction)
-        return predictions[0] if len(predictions) == 1 else torch.cat(predictions)
+        # Splitting a CFG batch changes BF16 rounding on Ascend. ComfyUI owns
+        # both the batch order and the guidance calculation.
+        self.check_interrupt()
+        return session.transformer(
+            hidden_states=x,
+            timestep=timestep,
+            encoder_hidden_states=context,
+            encoder_hidden_states_image=image,
+            rotary_emb=session.rotary,
+            return_dict=False,
+        )[0]
 
 
 def load_model(path: Path, *, use_clip: bool, laser_attention: bool) -> ModelPatcher:

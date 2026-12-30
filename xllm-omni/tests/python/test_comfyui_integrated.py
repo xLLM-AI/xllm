@@ -253,6 +253,7 @@ def test_wan_conditioning_and_cfg_order(tmp_path: Path, monkeypatch: pytest.Monk
     assert condition.shape == (2, 20, 1, 2, 2) and adapter._session is None
 
     grids = []
+    batches = []
 
     class _Transformer:
         def prepare_rotary(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -261,20 +262,27 @@ def test_wan_conditioning_and_cfg_order(tmp_path: Path, monkeypatch: pytest.Monk
 
         def __call__(self, **kwargs: Any) -> tuple[torch.Tensor]:
             sample = kwargs["hidden_states"]
-            assert sample.shape[0] == 1 and kwargs["timestep"].shape == (1,)
-            assert kwargs["encoder_hidden_states"].shape == (1, 512, 4096)
+            batch = sample.size(0)
+            batches.append(batch)
+            assert kwargs["timestep"].shape == (batch,)
+            assert kwargs["encoder_hidden_states"].shape == (batch, 512, 4096)
             clip = kwargs["encoder_hidden_states_image"]
             assert (clip is not None) == use_clip
             if use_clip:
-                assert clip.shape == (1, 257, 1280)
+                assert clip.shape == (batch, 257, 1280)
                 torch.testing.assert_close(clip[:, 0, 0], kwargs["timestep"])
-            value = kwargs["encoder_hidden_states"][0, 0, 0] + kwargs["timestep"][0]
-            return (sample[:, :16] + value,)
+            value = kwargs["encoder_hidden_states"][:, 0, 0] + kwargs["timestep"]
+            return (sample[:, :16] + value[:, None, None, None, None],)
 
     def load_transformer(path: str, shards: list[Any], device: Any, tp: Any, sp: Any, **kwargs: Any) -> _Transformer:
         assert path == str(tmp_path) and device.type == "npu"
         assert shards[0].keys() == ["weight"]
-        assert kwargs == {"use_clip": use_clip, "laser_attention_enabled": False, "prepare_laser_attention": True}
+        assert kwargs == {
+            "use_clip": use_clip,
+            "comfyui_bf16": True,
+            "laser_attention_enabled": False,
+            "prepare_laser_attention": True,
+        }
         return _Transformer()
 
     # Exercise the real lazy loader without requiring xLLM in this CPU-only plugin test.
@@ -305,8 +313,68 @@ def test_wan_conditioning_and_cfg_order(tmp_path: Path, monkeypatch: pytest.Monk
             transformer_options={},
         )
         torch.testing.assert_close(result, (noise + torch.tensor([13.0, 27.0])[:, None, None, None, None])[order])
+    assert batches == [2, 2, 1]
     assert grids == [(1, 2, 2)]
     adapter(torch.cat((x, x), dim=-1), timestep, context=context, clip_fea=image)
     assert grids == [(1, 2, 2), (1, 2, 4)]
     patcher.cleanup()
     assert adapter._session is None
+
+
+@pytest.mark.parametrize("use_clip", [True, False], ids=["wan21", "wan22"])
+@torch.inference_mode()
+def test_wan_bf16_prediction_matches_comfyui(monkeypatch: pytest.MonkeyPatch, use_clip: bool) -> None:
+    pytest.importorskip("xllm_omni")
+    from comfy.ldm.wan.model import WanModel
+    from diffusers.loaders.single_file_utils import convert_wan_transformer_to_diffusers
+    from xllm_nodes.integrated.base import single_device_parallel
+
+    from xllm_omni.python.dit.models.transformers import wan_i2v
+
+    torch.manual_seed(42)
+    native = WanModel(
+        model_type="i2v" if use_clip else "t2v",
+        in_dim=36,
+        dim=64,
+        ffn_dim=128,
+        text_dim=32,
+        num_heads=1,
+        num_layers=1,
+        dtype=torch.bfloat16,
+        operations=torch.nn,
+    ).eval()
+    # The native constructor leaves modulation tables for the checkpoint to fill.
+    native.blocks[0].modulation.normal_()
+    native.head.modulation.normal_()
+    native.patch_embedding.bfloat16().float()
+    model = wan_i2v.WanI2VTransformer(
+        in_channels=36,
+        out_channels=16,
+        num_attention_heads=1,
+        attention_head_dim=64,
+        ffn_dim=128,
+        text_dim=32,
+        num_layers=1,
+        image_dim=1280 if use_clip else None,
+        added_kv_proj_dim=64 if use_clip else None,
+    )
+    _, model._sp = single_device_parallel()
+    # One video token has zero position. Substitute CPU attention for the NPU kernel.
+    wan_i2v._configure_comfyui_bf16(model, None, lambda states, rotary: states)
+    model.load_state_dict(convert_wan_transformer_to_diffusers(native.state_dict()), assign=True)
+    model.eval()
+
+    def attention(
+        query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, *args: Any, **kwargs: Any
+    ) -> torch.Tensor:
+        tensors = (tensor.transpose(1, 2) for tensor in (query, key, value))
+        return torch.nn.functional.scaled_dot_product_attention(*tensors).transpose(1, 2)
+
+    monkeypatch.setattr(wan_i2v, "_attention", attention)
+    x = torch.randn(2, 36, 1, 2, 2, dtype=torch.bfloat16)
+    timestep = torch.tensor([1000.0, 895.16125])
+    text = torch.randn(2, 512, 32, dtype=torch.bfloat16)
+    image = torch.randn(2, 257, 1280, dtype=torch.bfloat16) if use_clip else None
+    expected = native(x, timestep, text, clip_fea=image)
+    actual = model(x, timestep, text, image, return_dict=False)[0]
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)

@@ -172,7 +172,11 @@ same shift and scheduler, use two steps per expert.
 Use the standard first-frame conditioning path. These loaders target the
 original I2V models without LoRA, control, reference-video or transformer patches.
 To compare against native ComfyUI, replace each loader with `UNETLoader` using
-the corresponding weights and keep the conditioning and sampling settings fixed.
+the same weights rounded to BF16. Use `--bf16-unet`, disable Laser Attention
+and keep the conditioning, sampling settings and CFG batch sizes identical.
+The integrated loaders preserve ComfyUI's batch order and BF16 rounding,
+including FP32 patch projection on BF16 weights. Running the two CFG branches
+separately can change the NPU projection results.
 
 For optional Laser Attention, install MindIE-SD and register its operators
 before NPU initialization. Start ComfyUI from its checkout with

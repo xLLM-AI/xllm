@@ -119,6 +119,25 @@ _CLIP_PROJECTIONS = ("attn2.add_k_proj", "attn2.add_v_proj")
 _ROW_PROJECTIONS = {"attn1.to_out.0", "attn2.to_out.0", "ffn.net.2"}
 
 
+class _WanTimesteps(torch.nn.Module):
+    """Compute Wan's frequencies with the same FP32 power and rounding as ComfyUI."""
+
+    def __init__(self, dim: int) -> None:
+        super().__init__()
+        self._half = dim // 2
+
+    def forward(self, timestep: torch.Tensor) -> torch.Tensor:
+        positions = torch.arange(self._half, device=timestep.device, dtype=torch.float32)
+        phase = torch.outer(timestep.float(), torch.pow(10000, -positions.div(self._half)))
+        return torch.cat((phase.cos(), phase.sin()), dim=1)
+
+
+def _bf16_modulation(states: torch.Tensor, scale: torch.Tensor, shift: torch.Tensor, eps: float) -> torch.Tensor:
+    # Round the normalization and 1 + scale before the fused multiply-add.
+    normalized = F.layer_norm(states, (states.size(-1),), eps=eps)
+    return torch.addcmul(shift, normalized, 1 + scale)
+
+
 def _attention(
     query: torch.Tensor,
     key: torch.Tensor,
@@ -341,9 +360,8 @@ class WanI2VBlock(torch.nn.Module):
         timestep_proj: torch.Tensor,
         rotary: tuple[torch.Tensor, torch.Tensor],
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
-        shift, scale, gate, ffn_shift, ffn_scale, ffn_gate = (self.scale_shift_table + timestep_proj.float()).chunk(
-            6, dim=1
-        )
+        modulation = self.scale_shift_table + timestep_proj.to(self.scale_shift_table.dtype)
+        shift, scale, gate, ffn_shift, ffn_scale, ffn_gate = modulation.chunk(6, dim=1)
         normalized = self._norm_modulation(states, scale, shift, self.norm1.eps)
         attention = self.attn1(normalized, None, None, rotary)
         states = self._gated_residual(states, attention, gate)
@@ -362,7 +380,7 @@ class WanI2VBlock(torch.nn.Module):
         if self._cross_attn_norm and self._fused_norm:
             normalized = self._norm_modulation(states, self.norm2.weight, self.norm2.bias, self.norm2.eps)
         elif self._cross_attn_norm:
-            normalized = self.norm2(states.float()).type_as(states)
+            normalized = self.norm2(states)
         # Keep the BF16 cross-attention residual boundary before norm3.
         if projected_condition is None:
             states = states + self.attn2(normalized, context, None, None)
@@ -425,6 +443,7 @@ class _WanDownMMAR:
 
 class WanI2VTransformer(WanTransformer3DModel):
     _sp: SequenceParallel
+    _comfyui_bf16: bool = False
     _rainfusion: Callable[..., torch.Tensor] | None = None
     _rainfusion_start_step: int = 0
     _rainfusion_head_swap: _RainFusionHeadSwap | None = None
@@ -445,7 +464,7 @@ class WanI2VTransformer(WanTransformer3DModel):
 
     def _embed_patches(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, tuple[int, int, int]]:
         if self._sp.size == 1:
-            states = self.patch_embedding(hidden_states)
+            states = self.patch_embedding(hidden_states.to(self.patch_embedding.weight.dtype)).to(hidden_states.dtype)
             return states.flatten(2).transpose(1, 2).contiguous(), tuple(states.shape[2:])
 
         # Wan's (1, 2, 2) patches never span frames. Only boundary frames
@@ -582,10 +601,30 @@ class WanI2VTransformer(WanTransformer3DModel):
                     states = block(states, context, timestep_proj, rotary, condition_slot=slot)
 
         shift, scale = (self.scale_shift_table + temb.unsqueeze(1)).chunk(2, dim=1)
-        states = (self.norm_out(states.float()) * (1 + scale) + shift).to(states.dtype)
+        if self._comfyui_bf16:
+            states = _bf16_modulation(states, scale, shift, self.norm_out.eps)
+        else:
+            states = (self.norm_out(states.float()) * (1 + scale) + shift).to(states.dtype)
         states = self._sp.gather(self.proj_out(states).contiguous())[:, :live_rows]
         states = states.reshape(states.size(0), *grid, *self.config.patch_size, -1)
         return states.permute(0, 7, 1, 4, 2, 5, 3, 6).flatten(6, 7).flatten(4, 5).flatten(2, 3)
+
+
+def _configure_comfyui_bf16(model: WanI2VTransformer, laser: _LaserAttention | None, rotary: _Rotary) -> None:
+    """Bind single-device arithmetic before loading the BF16 checkpoint."""
+    model._comfyui_bf16 = True
+    model.condition_embedder.timesteps_proj = _WanTimesteps(model.config.freq_dim)
+    image = model.condition_embedder.image_embedder
+    if image is not None:
+        image.norm1 = torch.nn.LayerNorm(image.norm1.normalized_shape, eps=image.norm1.eps)
+        image.norm2 = torch.nn.LayerNorm(image.norm2.normalized_shape, eps=image.norm2.eps)
+    for index, block in enumerate(model.blocks):
+        if isinstance(block.norm2, torch.nn.LayerNorm):
+            block.norm2 = torch.nn.LayerNorm(block.norm2.normalized_shape, eps=block.norm2.eps)
+        # Keep Linear's bias inside the projection and RMSNorm's full batch.
+        for attention in (block.attn1, block.attn2):
+            attention.set_processor(_WanAttentionProcessor(model._sp, laser, rotary))
+        model.blocks[index] = WanI2VBlock(block, _bf16_modulation, torch.addcmul)
 
 
 def load_transformer(
@@ -597,6 +636,7 @@ def load_transformer(
     *,
     use_clip: bool,
     tp_comm_name: Callable[[], str] | None = None,
+    comfyui_bf16: bool = False,
     laser_attention_enabled: bool = False,
     prepare_laser_attention: bool = False,
     rainfusion: WanRainFusionConfig | None = None,
@@ -629,6 +669,8 @@ def load_transformer(
     enable_mmar = device.type == "npu" and agree_wan_load(device, tp, sp, inspect_transformer)
     if config is None:
         config = WanI2VTransformer.load_config(path)
+    if comfyui_bf16 and (tp.size != 1 or sp.size != 1 or w8a8_enabled or serialized_w8a8_tensors or rainfusion):
+        raise ValueError("ComfyUI BF16 requires single-device, unquantized Wan with dense attention")
     if (
         config.get("in_channels") != 36
         or config.get("out_channels") != 16
@@ -660,11 +702,13 @@ def load_transformer(
         "interleaved_rotary_mul",
         "fusion_attention",
     )
+    if comfyui_bf16:
+        operations = ("wan_rotary_mul", "interleaved_rotary_mul", "fusion_attention")
     if enable_mmar:
         operations += ("matmul_all_reduce",)
     if w8a8_enabled or serialized:
         operations += ("dynamic_quant", "quant_matmul")
-    if device.type == "npu" and tp.size == 1:
+    if not comfyui_bf16 and device.type == "npu" and tp.size == 1:
         operations += ("wan_rms_norm",)
     # Interactive loaders can switch attention per model after the kernel registry freezes.
     if laser_attention_enabled or prepare_laser_attention:
@@ -673,13 +717,10 @@ def load_transformer(
         operations += ("wan_rainfusion_attention",)
     prepared = xllm_kernel.initialize(device="npu", execution_mode="eager", operations=operations)
     down_matmul = _WanDownMMAR(comm_name, prepared["matmul_all_reduce"].function) if enable_mmar else None
-    norm_modulation = prepared["wan_layer_norm_modulation"]
-    gated_residual = prepared["wan_gated_residual"].function
     rotary = prepared["wan_rotary_mul"].function
     if sp.size > 1:
         rotary = partial(rotary, sp_size=sp.size)
     logger.info("Wan RoPE kernel: %s", prepared["wan_rotary_mul"].spec.name)
-    logger.info("Wan block kernels: %s", {name: prepared[name].spec.name for name in operations[:2]})
     rms_norm = None
     laser = None
     if "wan_rms_norm" in operations:
@@ -695,11 +736,26 @@ def load_transformer(
         logger.info("Wan self-attention kernel: %s, wan_packing=%s", kernel.spec.name, laser is not kernel.function)
     with torch.device("meta"):
         model = WanI2VTransformer.from_config(config)
+        model._sp = sp
+        if comfyui_bf16:
+            _configure_comfyui_bf16(model, laser, rotary)
+    # Non-persistent RoPE buffers are not checkpoint tensors; materialize them separately.
+    model.rope = WanRotaryPosEmbed(
+        config["attention_head_dim"], config["patch_size"], model.config.rope_max_seq_len
+    ).to(device=device, dtype=torch.float32)
+    if comfyui_bf16:
+        load_component_weights(model, shards, device, lambda name: torch.bfloat16)
+        # ComfyUI runs Conv3d in FP32 on weights rounded to checkpoint BF16.
+        model.patch_embedding.float()
+        return model
+
+    norm_modulation = prepared["wan_layer_norm_modulation"]
+    gated_residual = prepared["wan_gated_residual"].function
+    logger.info("Wan block kernels: %s", {name: prepared[name].spec.name for name in operations[:2]})
     model.blocks = torch.nn.ModuleList(
         WanI2VBlock(block, norm_modulation.function, gated_residual, fused_norm=norm_modulation.spec.variant == "fused")
         for block in model.blocks
     )
-    model._sp = sp
     if rainfusion is not None:
         kernel = prepared["wan_rainfusion_attention"]
         model._rainfusion = partial(kernel.function, sparse_type=rainfusion.sparse_type, sparsity=rainfusion.sparsity)
@@ -745,8 +801,4 @@ def load_transformer(
         return torch.float32 if any(part in model._keep_in_fp32_modules for part in name.split(".")) else torch.bfloat16
 
     load_component_weights(model, shards, device, weight_dtype)
-    # Non-persistent RoPE buffers are not checkpoint tensors; materialize them separately.
-    model.rope = WanRotaryPosEmbed(
-        config["attention_head_dim"], config["patch_size"], model.config.rope_max_seq_len
-    ).to(device=device, dtype=torch.float32)
     return model
