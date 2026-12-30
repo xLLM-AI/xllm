@@ -152,12 +152,6 @@ class Qwen3HybridModelImplBase : public Qwen3HybridModelModule {
       h = shard_sequence(h, fc1_ctx);
     }
 
-    torch::Tensor mrope_cos_sin;
-    for (const auto& layer : layers_) {
-      mrope_cos_sin = layer->build_mrope_cos_sin(positions);
-      if (mrope_cos_sin.defined()) break;
-    }
-
     std::optional<torch::Tensor> residual = std::nullopt;
     for (size_t i = 0; i < layers_.size(); i++) {
 #if defined(USE_MUSA)
@@ -171,13 +165,8 @@ class Qwen3HybridModelImplBase : public Qwen3HybridModelModule {
       // stream split between h and residual, so capture their sum.
       aux_capture_.capture_layer(static_cast<int32_t>(i), h, residual);
       auto& layer = layers_[i];
-      h = layer->forward(h,
-                         residual,
-                         positions,
-                         attn_metadata,
-                         kv_caches[i],
-                         input_params,
-                         mrope_cos_sin);
+      h = layer->forward(
+          h, residual, positions, attn_metadata, kv_caches[i], input_params);
     }
     auto [hidden_states, residual_out] = norm_->forward(h, residual);
     h = hidden_states;

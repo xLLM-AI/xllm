@@ -20,7 +20,6 @@ limitations under the License.
 #if defined(USE_MLU)
 #include "mlu/mlu_ops_api.h"
 #elif defined(USE_NPU)
-#include "core/kernels/npu/tilelang/tilelang_ops_api.h"
 #include "csrc/npu/mega_moe.h"
 #include "csrc/npu/triton_adapter/torch_api/triton_ops_api.h"
 #include "npu/npu_ops_api.h"
@@ -1709,47 +1708,6 @@ compressor(CompressorParams& params) {
                          params.norm_eps,
                          params.rotary_mode,
                          params.enable_grad);
-#else
-  NOT_IMPLEMENTED();
-#endif
-}
-
-std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
-split_qkv_rmsnorm_mrope(SplitQkvRmsnormMropeParams& params) {
-#if defined(USE_NPU)
-  return npu::tilelang::split_qkv_rmsnorm_mrope(params.qkvg,
-                                                params.q_weight,
-                                                params.k_weight,
-                                                params.cos_sin,
-                                                params.gather_pattern,
-                                                params.eps,
-                                                params.num_q_heads,
-                                                params.num_kv_heads,
-                                                params.head_size);
-#else
-  NOT_IMPLEMENTED();
-#endif
-}
-
-bool has_split_qkv_rmsnorm_mrope_specialization(int64_t num_q_heads,
-                                                int64_t num_kv_heads,
-                                                int64_t head_size) {
-#if defined(USE_NPU)
-  return npu::tilelang::has_split_qkv_rmsnorm_mrope_specialization(
-      num_q_heads, num_kv_heads, head_size);
-#else
-  return false;
-#endif
-}
-
-torch::Tensor build_split_qkv_rmsnorm_mrope_gather_pattern(
-    int64_t rope_dim,
-    const std::vector<int64_t>& mrope_section,
-    bool is_interleaved,
-    const torch::Device& device) {
-#if defined(USE_NPU)
-  return npu::tilelang::build_split_qkv_rmsnorm_mrope_gather_pattern(
-      rope_dim, mrope_section, is_interleaved, device);
 #else
   NOT_IMPLEMENTED();
 #endif

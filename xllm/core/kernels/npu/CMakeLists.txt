@@ -48,7 +48,6 @@ cc_library(
   DEPS
     :util
     :atb_adapter
-    :tilelang_kernels
     xllm_ops
     nnopbase
     # The monolithic opapi duplicates CANN 9.3 split-library metadata at exit.

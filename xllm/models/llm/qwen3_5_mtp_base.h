@@ -119,14 +119,6 @@ class Qwen3_5MtpModelImplBase : public Qwen3HybridModelImplBase {
     torch::Tensor mtp_hidden = fc_(torch::cat({embedding, hidden}, -1));
 
     CHECK_EQ(kv_caches.size(), layers_.size());
-    torch::Tensor mrope_cos_sin;
-    for (const layer::Qwen3HybridDecoderLayerModulePtr& layer : layers_) {
-      mrope_cos_sin = layer->build_mrope_cos_sin(positions);
-      if (mrope_cos_sin.defined()) {
-        break;
-      }
-    }
-
     std::optional<torch::Tensor> residual = std::nullopt;
     if (!input_params.parallel.synchronize_layer(/*layer_idx=*/0)) {
       return ModelOutput();
@@ -137,8 +129,7 @@ class Qwen3_5MtpModelImplBase : public Qwen3HybridModelImplBase {
                                        positions,
                                        attn_metadata,
                                        kv_caches[i],
-                                       input_params,
-                                       mrope_cos_sin);
+                                       input_params);
     }
     auto [new_mtp_hidden, new_res] = norm_->forward(mtp_hidden, residual);
     mtp_hidden = new_mtp_hidden;

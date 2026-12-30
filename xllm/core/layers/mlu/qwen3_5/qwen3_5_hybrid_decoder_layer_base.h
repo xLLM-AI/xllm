@@ -28,12 +28,6 @@ limitations under the License.
 namespace xllm {
 namespace layer {
 
-// MLU-side abstract interface for a Qwen3 hybrid decoder layer. Mirrors the
-// NPU `Qwen3HybridDecoderLayerModule` contract so the shared
-// `qwen3_5_mtp.h` draft model can hold layers of either backend behind the
-// same pointer type. The MLU attention/GDN path does not consume the
-// `mrope_cos_sin` split, so concrete layers accept the argument and discard
-// it; the trailing default keeps the target path's 6-arg call valid.
 class Qwen3HybridDecoderLayerModule : public torch::nn::Module {
  public:
   virtual void load_state_dict(const StateDict& state_dict) = 0;
@@ -43,12 +37,7 @@ class Qwen3HybridDecoderLayerModule : public torch::nn::Module {
                                 torch::Tensor& positions,
                                 const AttentionMetadata& attn_metadata,
                                 KVCache& kv_cache,
-                                const ModelParams& input_params,
-                                const torch::Tensor& mrope_cos_sin = {}) = 0;
-  virtual torch::Tensor build_mrope_cos_sin(
-      const torch::Tensor& positions) const {
-    return {};
-  }
+                                const ModelParams& input_params) = 0;
 };
 
 using Qwen3HybridDecoderLayerModulePtr =

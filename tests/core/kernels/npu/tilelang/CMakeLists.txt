@@ -42,19 +42,6 @@ cc_test(
 
 cc_test(
   NAME
-    split_qkv_rmsnorm_mrope_wrapper_test
-  SRCS
-    split_qkv_rmsnorm_mrope_wrapper_test.cpp
-  DEPS
-    :tilelang_kernels
-    torch
-    GTest::gtest_main
-    glog::glog
-    unified_dlog
-)
-
-cc_test(
-  NAME
     greedy_prefix_verify_wrapper_test
   SRCS
     greedy_prefix_verify_wrapper_test.cpp

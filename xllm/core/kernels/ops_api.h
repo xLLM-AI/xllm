@@ -238,19 +238,6 @@ fused_qkvzba_split_reshape_cat(FusedQkvzbaSplitReshapeParams& params);
 
 void gemma_rms_norm(GemmaRMSNormParams& params);
 
-std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
-split_qkv_rmsnorm_mrope(SplitQkvRmsnormMropeParams& params);
-
-bool has_split_qkv_rmsnorm_mrope_specialization(int64_t num_q_heads,
-                                                int64_t num_kv_heads,
-                                                int64_t head_size);
-
-torch::Tensor build_split_qkv_rmsnorm_mrope_gather_pattern(
-    int64_t rope_dim,
-    const std::vector<int64_t>& mrope_section,
-    bool is_interleaved,
-    const torch::Device& device);
-
 std::pair<torch::Tensor, torch::Tensor> chunk_gated_delta_rule(
     ChunkGatedDeltaRuleParams& params);
 

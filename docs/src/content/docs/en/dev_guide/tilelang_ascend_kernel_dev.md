@@ -2,7 +2,7 @@
 title: "TileLang Kernel Development on Ascend NPU"
 ---
 
-This guide uses the production `split_qkv_rmsnorm_mrope` kernel to explain the Ascend TileLang AOT path. Run build and test commands from the repository root inside an NPU container.
+This guide uses the production `pack_uniform_decode_tokens` kernel to explain the Ascend TileLang AOT path. Run build and test commands from the repository root inside an NPU container.
 
 ## 1. Locate the Implementation
 
@@ -10,12 +10,12 @@ The implementation spans four layers:
 
 | Layer | File |
 | --- | --- |
-| Shared TileLang DSL | `xllm-kernel/python/xllm_kernel/ops/positional_encoding/_tilelang/_mrope_tilelang.py` |
-| AOT settings and Python reference checks | `xllm/python/kernels_npu/tilelang/split_qkv_rmsnorm_mrope.py` |
-| AOT descriptor | `xllm/compiler/tilelang/targets/ascend/aot/split_qkv_rmsnorm_mrope.py` |
-| C++ runtime wrapper | `xllm/core/kernels/npu/tilelang/split_qkv_rmsnorm_mrope_wrapper.cpp` |
+| TileLang DSL | `xllm/python/kernels_npu/tilelang/pack_uniform_decode_tokens.py` |
+| Supported query widths and compiler settings | `xllm/python/kernels_npu/tilelang/utils.py` |
+| AOT descriptor | `xllm/compiler/tilelang/targets/ascend/aot/pack_uniform_decode_tokens.py` |
+| C++ runtime wrapper | `xllm/core/kernels/npu/tilelang/pack_uniform_decode_tokens_wrapper.cpp` |
 
-The Python runtime adapter in `xllm_kernel.ops.positional_encoding.tilelang` uses JIT compilation. The xLLM C++ runtime uses AOT objects and the generated registry. Sharing DSL code does not make the two build paths interchangeable.
+The MTP worker in `xllm/core/runtime/mtp_worker_impl.cpp` packs the base token and draft tokens into the decode buffer. The C++ wrapper selects a compiled kernel from the generated registry.
 
 The former `rope`, `shared_linear_state_indices`, `fused_sigmoid_gating_delta_rule`, and `chunk_gated_delta_rule_fwd_h` AOT implementations have been removed. Use an active descriptor when adding a kernel or specialization.
 
@@ -36,28 +36,21 @@ Descriptors inherit `TilelangKernel`, carry `@register_kernel`, and declare:
 - `generate_source(...)`: lowers the DSL into Ascend-C source;
 - `DEPENDENCY_MODULES`: modules whose source changes invalidate the build cache.
 
-For `split_qkv_rmsnorm_mrope`, the dispatch fields are `head_size`, `rope_dim`, `num_tokens`, `num_q_heads`, `num_kv_heads`, and `dtype`. Its variants use names such as `hs256_rd64_nt16_qh16_kvh4_bf16`. List the shared DSL, mRoPE geometry, AOT settings and utilities in `DEPENDENCY_MODULES`.
+The `pack_uniform_decode_tokens` descriptor uses one dispatch field, `query_width`. The supported widths 4, 5 and 6 produce `token_w4`, `token_w5` and `token_w6`. Include the DSL and the utility module in `DEPENDENCY_MODULES`.
 
 The current lowering calls:
 
 ```python
 tilelang.disable_cache()
-tilelang_kernel = build_split_qkv_rmsnorm_mrope_kernel(
-    head_size=head_size,
-    rope_dim=rope_dim,
-    num_q_heads=num_q_heads,
-    num_kv_heads=num_kv_heads,
-    vec_core_num=detect_vec_core_num(),
-    max_num_tokens=num_tokens,
-)
-with tilelang.tvm.transform.PassContext(opt_level=3, config=KERNEL_PASS_CONFIGS):
-    kernel = tilelang.engine.lower(tilelang_kernel)
-return kernel.kernel_source
+kernel = build_pack_uniform_decode_tokens_kernel(query_width)
+with tilelang.tvm.transform.PassContext(opt_level=3, config=tilelang_utils.DEFAULT_ASCEND_PASS_CONFIGS):
+    lowered = tilelang.engine.lower(kernel)
+return lowered.kernel_source
 ```
 
 Use the existing descriptor's imports and validation when extending it. Keep the runtime ABI aligned with the lowering: every runtime argument must participate in the kernel or be removed.
 
-Compile-time dispatch fields and runtime dimensions have different roles. The wrapper selects a compiled token count for the launch and passes the actual token count to the kernel at runtime. Inspect both the descriptor and wrapper before changing either value.
+The wrapper selects a specialization by query width and passes the batch size to the kernel at runtime. For example, three draft tokens and one base token select `token_w4`.
 
 ## 4. Generate and Inspect Artifacts
 
@@ -70,7 +63,7 @@ python xllm/compiler/tilelang_launcher.py compile-kernels \
   --target ascend \
   --device a2 \
   --output-root .tmp/tilelang_debug \
-  --kernels split_qkv_rmsnorm_mrope \
+  --kernels pack_uniform_decode_tokens \
   --force
 ```
 
@@ -78,9 +71,9 @@ Use `a3` or `a5` instead of `a2` when targeting those platforms. The command com
 
 Inspect:
 
-- `.tmp/tilelang_debug/targets/ascend/split_qkv_rmsnorm_mrope/hs256_rd64_nt16_qh16_kvh4_bf16/split_qkv_rmsnorm_mrope_hs256_rd64_nt16_qh16_kvh4_bf16_kernel.cpp` for generated Ascend-C;
-- `.tmp/tilelang_debug/targets/ascend/split_qkv_rmsnorm_mrope/registry.inc` for runtime dispatch types, entries, and the exported ABI;
-- `.tmp/tilelang_debug/targets/ascend/split_qkv_rmsnorm_mrope/manifest.json` for object paths and the complete variant record.
+- `.tmp/tilelang_debug/targets/ascend/pack_uniform_decode_tokens/token_w4/pack_uniform_decode_tokens_token_w4_kernel.cpp` for generated Ascend-C;
+- `.tmp/tilelang_debug/targets/ascend/pack_uniform_decode_tokens/registry.inc` for runtime dispatch types, entries, and the exported ABI;
+- `.tmp/tilelang_debug/targets/ascend/pack_uniform_decode_tokens/manifest.json` for object paths and the complete variant record.
 
 When comparing code generation, save the generated source before editing the DSL, regenerate with `--force`, and compare the two sources. Keep debug output separate from the main build directory.
 
@@ -89,23 +82,23 @@ When comparing code generation, save the generated source before editing the DSL
 Declare the public API in `xllm/core/kernels/npu/tilelang/tilelang_ops_api.h`. The wrapper includes its generated registry through the CMake-provided macro:
 
 ```cpp
-#ifndef XLLM_TL_SPLIT_QKV_RMSNORM_MROPE_REGISTRY_INC
-#error "XLLM_TL_SPLIT_QKV_RMSNORM_MROPE_REGISTRY_INC is not defined"
+#ifndef XLLM_TL_PACK_UNIFORM_DECODE_TOKENS_REGISTRY_INC
+#error "XLLM_TL_PACK_UNIFORM_DECODE_TOKENS_REGISTRY_INC is not defined"
 #endif
 
-#include XLLM_TL_SPLIT_QKV_RMSNORM_MROPE_REGISTRY_INC
+#include XLLM_TL_PACK_UNIFORM_DECODE_TOKENS_REGISTRY_INC
 ```
 
-The generated registry owns specialization types, kernel function types, factories, lookups, and available variant names. Use `make_split_qkv_rmsnorm_mrope_specialization(...)` and `find_split_qkv_rmsnorm_mrope_kernel_entry(...)`; do not duplicate those definitions manually. Use the shared `to_tilelang_dtype(...)` helper for dtype conversion.
+The generated registry owns specialization types, kernel function types, factories, lookups, and available variant names. Use `make_pack_uniform_decode_tokens_specialization(...)` and `find_pack_uniform_decode_tokens_kernel_entry(...)`; do not duplicate those definitions manually. Use the shared `to_tilelang_dtype(...)` helper for dtype conversion.
 
-The wrapper owns input checks, selection of a supported specialization, output allocation, the NPU stream, and the launch. Preserve the ABI argument order generated from the DSL. Unexpected execution failures should propagate through the established runtime failure contract.
+The wrapper checks the input tensors, selects a specialization, and launches it on the current NPU stream. This kernel writes directly to the caller’s persistent buffer. Preserve the ABI argument order generated from the DSL.
 
 Register the wrapper in `xllm/core/kernels/npu/tilelang/CMakeLists.txt`:
 
 ```cmake
 tilelang_register_runtime_kernel(
-  NAME split_qkv_rmsnorm_mrope
-  WRAPPER_SRCS split_qkv_rmsnorm_mrope_wrapper.cpp
+  NAME pack_uniform_decode_tokens
+  WRAPPER_SRCS pack_uniform_decode_tokens_wrapper.cpp
 )
 ```
 
@@ -117,26 +110,17 @@ Start with syntax checks:
 
 ```bash
 python -m py_compile \
-  xllm/python/kernels_npu/tilelang/split_qkv_rmsnorm_mrope.py \
-  xllm/compiler/tilelang/targets/ascend/aot/split_qkv_rmsnorm_mrope.py
+  xllm/python/kernels_npu/tilelang/pack_uniform_decode_tokens.py \
+  xllm/compiler/tilelang/targets/ascend/aot/pack_uniform_decode_tokens.py
 ```
 
-For a direct source export and Python reference check, use module execution:
-
-```bash
-cd xllm
-PYTHONPATH="$PWD:$PWD/..:$PWD/../xllm-kernel/python" \
-  python -m compiler.tilelang.targets.ascend.aot.split_qkv_rmsnorm_mrope \
-  --output ../.tmp/split_qkv_rmsnorm_mrope.cpp --ref-head-configs 16:4
-```
-
-Pass `--skip-ref-check` for source generation without executing the NPU reference suite. Ensure the output directory exists.
+The wrapper test exercises the registered widths and checks the packed output on the NPU.
 
 Build and install from the repository root, then run the focused wrapper test:
 
 ```bash
 python setup.py install --device npu
-python setup.py test --test-name split_qkv_rmsnorm_mrope_wrapper_test --device npu
+python setup.py test --test-name pack_uniform_decode_tokens_wrapper_test --device npu
 ```
 
 Check that the selected NPU is idle before running device tests. Cover supported shapes, precision, and runtime dispatch behavior through production entry points. After editing C++ files, apply clang-format 20.1.6 with the repository `.clang-format`.
