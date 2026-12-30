@@ -14,6 +14,7 @@
 
 import pytest
 import torch
+import xllm_kernel
 
 from xllm.python.models import glm5_next
 
@@ -38,7 +39,7 @@ def hc_pre(monkeypatch: pytest.MonkeyPatch) -> list[tuple[torch.Tensor, ...]]:
         assert norm_eps == 1e-5 and hc_eps == 1e-6
         return hidden[:, :, 0], scale, base
 
-    monkeypatch.setattr(glm5_next.kernels, "hc_pre", run)
+    monkeypatch.setattr(xllm_kernel, "hc_pre", run)
     return calls
 
 

@@ -247,3 +247,10 @@ class TokenParallelLayout:
         else:
             gathered = distributed.tp_all_gather(tensor.contiguous(), 0, self.tp_size)
         return gathered[: self.num_tokens]
+
+
+def eager_moe_ep_group_name(device: torch.device) -> str:
+    """Resolve the c10d group used for the variable-size expert exchange."""
+    if in_acl_graph():
+        raise ValueError("Variable-size All-to-AllV requires eager execution")
+    return distributed.get_process_group(device, "moe_ep").group_name

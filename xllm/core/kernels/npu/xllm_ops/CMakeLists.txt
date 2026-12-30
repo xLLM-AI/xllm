@@ -1,38 +1,44 @@
 include(cc_library)
 
+set(npu_src "${PROJECT_SOURCE_DIR}/xllm-kernel/csrc/npu")
+
 cc_library(
   NAME
     xllm_ops
   HDRS
     xllm_ops_api.h
-    ../utils.h
+    "${npu_src}/utils.h"
+    "${npu_src}/sampling.h"
+    "${npu_src}/sparse_flash_mla_swa.h"
+    "${npu_src}/aclnn/aclnn_ops.h"
   SRCS
-    "${PROJECT_SOURCE_DIR}/xllm-kernel/csrc/npu/replace_token.cpp"
-    "${PROJECT_SOURCE_DIR}/xllm-kernel/csrc/npu/top_k_top_p.cpp"
-    quant_matmul.cpp
+    "${npu_src}/utils.cpp"
+    "${npu_src}/replace_token.cpp"
+    "${npu_src}/top_k_top_p.cpp"
+    "${npu_src}/sparse_flash_mla_swa.cpp"
+    "${npu_src}/aclnn/quant_matmul.cpp"
+    "${npu_src}/aclnn/quant_dynamic.cpp"
+    "${npu_src}/aclnn/hc_pre.cpp"
+    "${npu_src}/aclnn/hc_pre_inv_rms.cpp"
+    "${npu_src}/aclnn/hc_pre_sinkhorn.cpp"
+    "${npu_src}/aclnn/hc_post.cpp"
+    "${npu_src}/aclnn/npu_inplace_partial_rotary_mul.cpp"
+    "${npu_src}/aclnn/scatter_nd_update.cpp"
     grouped_matmul.cpp
     moe_grouped_matmul_swiglu_quant.cpp
     moe_init_routing_v3.cpp
     quantize.cpp
-    quant_dynamic.cpp
     dequant_swiglu_quant.cpp
     compressor.cpp
-    hc_post.cpp
     quant_lightning_indexer.cpp
     lightning_indexer.cpp
-    hc_pre_inv_rms.cpp
-    hc_pre_sinkhorn.cpp
-    hc_pre.cpp
     quant_lightning_indexer_metadata.cpp
     sparse_attn_sharedkv_metadata.cpp
-    npu_inplace_partial_rotary_mul.cpp
-    scatter_nd_update.cpp
     reshape_and_cache_a5.cpp
     moe_gating_top_k_hash.cpp
     sparse_attn_sharedkv.cpp
     sparse_flash_attention_lse.cpp
     mla_preprocess.cpp
-    ../utils.cpp
     npu_mega_chunk_gdn.cpp
     npu_mega_gdn_prefill.cpp
     npu_mega_gdn_decode.cpp

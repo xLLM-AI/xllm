@@ -25,9 +25,9 @@ from unittest.mock import MagicMock
 
 import pytest
 import torch
+import xllm_kernel
 
 from tests.python.model_config_test_utils import split_parallel_config
-from xllm.python import kernels
 from xllm.python.model_loader import W8A8WeightLoader
 from xllm.python.model_loader.sharding import shard_tensor
 from xllm.python.models import deepseek_v4, deepseek_v32
@@ -184,7 +184,7 @@ def test_compressor_weights_are_cached_as_non_persistent_bf16(monkeypatch) -> No
     attention = DeepseekV4DecoderLayer(cfg, layer_id=1, device=torch.device("cpu")).self_attn
     for projection in (attention.q_a_proj, attention.kv_proj, attention.q_b_proj, attention.indexer.wq_b):
         projection.weight_offset.zero_()
-    monkeypatch.setattr(deepseek_v32.kernels, "prepare_quant_weight", lambda weight: weight, raising=False)
+    monkeypatch.setattr(xllm_kernel, "prepare_quant_weight", lambda weight: weight, raising=False)
 
     attention.process_weights_after_loading()
 
@@ -232,9 +232,9 @@ def test_dynamic_linear_preserves_v3_and_v4_weight_layout_contracts(
         calls.append(transpose2)
         return torch.empty((x.size(0), scale.numel()), dtype=output_dtype)
 
-    monkeypatch.setattr(deepseek_v32.kernels, "quant_matmul", fake_quant_matmul, raising=False)
+    monkeypatch.setattr(xllm_kernel, "quant_matmul", fake_quant_matmul, raising=False)
     monkeypatch.setattr(
-        deepseek_v32.kernels,
+        xllm_kernel,
         "prepare_quant_weight",
         lambda weight: weight.transpose(0, 1).contiguous(),
         raising=False,
@@ -268,14 +268,14 @@ def test_dequant_swiglu_quant_can_write_into_caller_buffer(
     calls: list[torch.Tensor] = []
 
     monkeypatch.setattr(
-        deepseek_v32.kernels,
+        xllm_kernel,
         "dynamic_quant",
         lambda _x: (torch.ones((1, cfg.hidden_size), dtype=torch.int8), torch.ones(1)),
         raising=False,
     )
     monkeypatch.setattr(mlp.gate_up_proj, "forward_accumulated", lambda _x: gate_up)
     monkeypatch.setattr(
-        deepseek_v32.kernels,
+        xllm_kernel,
         "dequant_swiglu_quant",
         lambda *_args: (act_int8, torch.ones(1)),
         raising=False,
@@ -285,7 +285,7 @@ def test_dequant_swiglu_quant_can_write_into_caller_buffer(
         calls.append(out)
         return out
 
-    monkeypatch.setattr(deepseek_v32.kernels, "quant_matmul_out", fake_quant_matmul_out, raising=False)
+    monkeypatch.setattr(xllm_kernel, "quant_matmul_out", fake_quant_matmul_out, raising=False)
     result = mlp.forward_dequant_swiglu_quant(torch.ones((1, cfg.hidden_size)), output=output)
 
     assert result is output
@@ -672,7 +672,7 @@ def test_moe_reduction_collective_order(
         deepseek_v4, "moe_gating_top_k_hash", lambda **_: (torch.ones(1, 1), torch.zeros(1, 1, dtype=torch.int32), None)
     )
     monkeypatch.setattr(
-        kernels, "grouped_moe_with_selected_experts", lambda hidden, *_, **_kwargs: torch.ones_like(hidden)
+        xllm_kernel, "grouped_moe_with_selected_experts", lambda hidden, *_, **_kwargs: torch.ones_like(hidden)
     )
     monkeypatch.setattr(moe.shared_experts, "forward", lambda hidden: torch.full_like(hidden, 2.0))
     output = moe(torch.zeros(1, 4))

@@ -18,9 +18,10 @@ from __future__ import annotations
 
 import pytest
 import torch
+import xllm_kernel
 
 from tests.python.model_config_test_utils import split_parallel_config
-from xllm.python.models import deepseek_v4_dspark, deepseek_v32
+from xllm.python.models import deepseek_v4_dspark
 from xllm.python.models.deepseek_v4_dspark import (
     DeepseekV4DSparkForCausalLM,
 )
@@ -162,7 +163,7 @@ def test_dspark_loads_quantized_main_projection_and_head(monkeypatch: pytest.Mon
         lambda *_args, **_kwargs: None,
     )
     monkeypatch.setattr(
-        deepseek_v32.kernels,
+        xllm_kernel,
         "prepare_quant_weight",
         lambda weight: weight.transpose(0, 1).contiguous(),
         raising=False,

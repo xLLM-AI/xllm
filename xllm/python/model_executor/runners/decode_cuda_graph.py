@@ -21,8 +21,8 @@ from typing import TYPE_CHECKING
 
 import torch
 import torch.nn as nn
+import xllm_kernel
 
-from xllm.python import kernels
 from xllm.python.model_executor.forward_context import (
     ForwardContext,
     forward_context,
@@ -231,7 +231,7 @@ class DecodeCudaGraphRunner(base.BaseRunner):
                 last_page[num_requests:].fill_(1)
 
         graph_positions = positions.to(torch.int32).contiguous()
-        kernels.update_decode_graph_metadata(
+        xllm_kernel.update_decode_graph_metadata(
             input_ids,
             graph_positions,
             metadata.slot_mapping,

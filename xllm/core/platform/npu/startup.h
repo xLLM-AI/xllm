@@ -22,5 +22,7 @@ limitations under the License.
 namespace xllm {
 std::vector<int32_t> default_npu_cpu_affinity(int32_t node_rank,
                                               int32_t nnodes);
+// Register the native host and xllm_kernel vendors before the first aclInit.
+bool configure_bundled_npu_ops();
 bool initialize_npu_startup(std::optional<int32_t> device_index = std::nullopt);
 }  // namespace xllm

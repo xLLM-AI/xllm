@@ -16,7 +16,7 @@ limitations under the License.
 #include <optional>
 #include <string>
 
-#include "core/kernels/npu/aclnn/pytorch_npu_helper.hpp"
+#include "csrc/npu/aclnn/pytorch_npu_helper.hpp"
 
 namespace xllm::kernel::npu {
 namespace {
@@ -82,26 +82,24 @@ torch::Tensor apply_npu_moe_distribute_combine_v2(
   torch::Tensor output =
       torch::empty({expert_ids.size(0), expand_x.size(1)}, expand_x.options());
 
-  auto tp_send_counts_optional =
-      tp_world_size > 1 && tp_send_counts.has_value() &&
-              tp_send_counts->defined()
-          ? c10::optional<at::Tensor>(tp_send_counts.value())
-          : c10::nullopt;
+  auto tp_send_counts_optional = tp_world_size > 1 &&
+                                         tp_send_counts.has_value() &&
+                                         tp_send_counts->defined()
+                                     ? tp_send_counts
+                                     : std::nullopt;
   auto x_active_mask_optional =
-      x_active_mask.has_value() && x_active_mask->defined()
-          ? c10::optional<at::Tensor>(x_active_mask.value())
-          : c10::nullopt;
+      x_active_mask.has_value() && x_active_mask->defined() ? x_active_mask
+                                                            : std::nullopt;
   auto expand_scales_optional =
-      expand_scales.has_value() && expand_scales->defined()
-          ? c10::optional<at::Tensor>(expand_scales.value())
-          : c10::nullopt;
+      expand_scales.has_value() && expand_scales->defined() ? expand_scales
+                                                            : std::nullopt;
   auto shared_expert_x_optional =
       shared_expert_x.has_value() && shared_expert_x->defined()
-          ? c10::optional<at::Tensor>(shared_expert_x.value())
-          : c10::nullopt;
-  c10::optional<at::Tensor> activation_scale_optional = c10::nullopt;
-  c10::optional<at::Tensor> weight_scale_optional = c10::nullopt;
-  c10::optional<at::Tensor> group_list_optional = c10::nullopt;
+          ? shared_expert_x
+          : std::nullopt;
+  std::optional<torch::Tensor> activation_scale_optional = std::nullopt;
+  std::optional<torch::Tensor> weight_scale_optional = std::nullopt;
+  std::optional<torch::Tensor> group_list_optional = std::nullopt;
 
   std::string group_ep_copy = group_ep;
   char* group_ep_ptr = group_ep_copy.data();

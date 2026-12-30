@@ -90,7 +90,6 @@ title: "代码架构与请求流程"
 │   │   ├── model_loader/                  # 权重加载与切分
 │   │   ├── layers/                        # Python 神经网络层
 │   │   ├── kernels_cuda/                  # CUDA 算子
-│   │   ├── kernels_npu/                   # NPU 算子，含 TileLang/Triton 源码
 │   │   └── distributed/                   # 模型内部的集合通信
 │   ├── processors/                        # 多模态输入预处理
 │   ├── parser/                            # 推理过程输出解析器
@@ -104,6 +103,9 @@ title: "代码架构与请求流程"
 │   ├── server/                            # 图像和视频路由及服务生命周期
 │   ├── core/                              # 调度、执行和分布式运行时
 │   └── python/dit/                        # 扩散模型及 pipeline
+├── xllm-kernel/                           # 模型算子与独立测试
+│   ├── python/xllm_kernel/ops/            # 算子契约、TileLang、Triton 和设备绑定
+│   └── csrc/npu/                          # NPU 原生实现与共享代码
 ├── examples/                              # 离线推理示例
 ├── tests/                                 # C++、Python 测试及设备测试
 ├── scripts/                               # 构建、测试、启动与开发辅助脚本
@@ -394,7 +396,7 @@ POST /v1/chat/completions
 | 选择方式 | `model_impl` 为空，或 `--model_impl=native` | `--model_impl=python`，同时需要模型和平台支持 |
 | 模型入口 | [`models/model_registry.h`](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/model_registry.h)，可从 [`models/llm/qwen3.h`](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/llm/qwen3.h) 开始阅读 | [`models/llm/py_causal_lm.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/llm/py_causal_lm.cpp)、[`python/registry.py`](https://github.com/xLLM-AI/xllm/blob/main/xllm/python/registry.py) 与 [`python/models/qwen3.py`](https://github.com/xLLM-AI/xllm/blob/main/xllm/python/models/qwen3.py) |
 | 执行方式 | [`core/runtime/`](https://github.com/xLLM-AI/xllm/tree/main/xllm/core/runtime) 中的基础 executor 和设备专用 executor | [`py_executor_impl.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/runtime/py_executor_impl.cpp) 桥接到 [`ModelExecutor`](https://github.com/xLLM-AI/xllm/blob/main/xllm/python/model_executor/executor.py) 及其 runner |
-| 层与算子 | `core/layers/`、`core/kernels/`、`core/platform/` | `python/layers/`、`python/attention/`、`python/kernels_cuda/`、`python/kernels_npu/` |
+| 层与算子 | `core/layers/`、`core/kernels/`、`core/platform/`、`xllm-kernel/csrc/npu/` | `python/layers/`、`python/attention/`、`python/kernels_cuda/`、`xllm-kernel/python/xllm_kernel/ops/` |
 | 权重加载 | `core/framework/model_loader/`、`core/framework/state_dict/` 及模型/层的 loader | C++ 模型桥接、`python/model_loader/` 及模型自身的加载逻辑 |
 
 跟踪配置时，请区分三个选择：

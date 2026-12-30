@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import pytest
 import torch
+import xllm_kernel
 
 import xllm.python.models.glm5_next as glm5_next
 from xllm.python.layers.layernorm import RMSNorm
@@ -80,13 +81,13 @@ def test_gated_rms_norm_uses_sigmoid_fused_kernel_once(
         raise AssertionError("GLM sigmoid gate must not use the SiLU-gated op")
 
     monkeypatch.setattr(
-        glm5_next.kernels,
+        xllm_kernel,
         "rms_norm_sigmoid_gated",
         _rms_norm_sigmoid_gated,
         raising=False,
     )
     monkeypatch.setattr(
-        glm5_next.kernels,
+        xllm_kernel,
         "rms_norm_gated",
         _unexpected_silu_kernel,
         raising=False,

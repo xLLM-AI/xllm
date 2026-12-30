@@ -40,8 +40,8 @@ from typing import Any, cast
 
 import torch
 import torch.nn as nn
+import xllm_kernel
 
-from xllm.python import kernels
 from xllm.python.layers import ColumnParallelLinear, GatedMLP, RMSNorm
 from xllm.python.layers.moe_parallel import dp_gather_tokens, reduce_and_scatter
 from xllm.python.model_loader import (
@@ -180,7 +180,7 @@ class Qwen3MoeSparseBlock(nn.Module):
 
     def forward(self, hidden: torch.Tensor) -> torch.Tensor:
         hidden, scatter_state = dp_gather_tokens(hidden, self.dp_size, self.dp_rank)
-        topk_weights, topk_ids = kernels.moe_fused_topk(
+        topk_weights, topk_ids = xllm_kernel.moe_fused_topk(
             self.gate(hidden),
             self.top_k,
             self.renormalize,
@@ -189,7 +189,7 @@ class Qwen3MoeSparseBlock(nn.Module):
         # Routing runs over the whole expert range on every rank; the grouped
         # matmul drops the routes outside this rank's expert range and the
         # reduction below completes the sum.
-        output = kernels.grouped_moe_bf16(
+        output = xllm_kernel.grouped_moe_bf16(
             hidden,
             topk_weights,
             topk_ids,
@@ -241,7 +241,7 @@ class Qwen3MoeSparseBlock(nn.Module):
         for parameter in (self.w13, self.w2):
             staged = parameter.data.clone()
             parameter.data = torch.empty(0, dtype=parameter.dtype, device=parameter.device)
-            parameter.data = kernels.format_cast_nz(staged)
+            parameter.data = xllm_kernel.format_cast_nz(staged)
             del staged
 
 

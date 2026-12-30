@@ -15,9 +15,10 @@ limitations under the License.
 
 #include <torch/torch.h>
 
+#include <optional>
 #include <tuple>
 
-#include "core/kernels/npu/aclnn/pytorch_npu_helper.hpp"
+#include "csrc/npu/aclnn/pytorch_npu_helper.hpp"
 #include "xllm_ops_api.h"
 
 namespace xllm::kernel::npu {
@@ -47,8 +48,8 @@ std::tuple<torch::Tensor, torch::Tensor> moe_grouped_matmul_swiglu_quant(
       torch::empty({x.size(0), output_width}, x.options().dtype(torch::kInt8));
   torch::Tensor output_scale =
       torch::empty({x.size(0)}, x.options().dtype(torch::kFloat32));
-  const c10::optional<torch::Tensor> bias = c10::nullopt;
-  const c10::optional<torch::Tensor> offset = c10::nullopt;
+  const std::optional<torch::Tensor> bias = std::nullopt;
+  const std::optional<torch::Tensor> offset = std::nullopt;
   if (exact_moe_api) {
     const int64_t expert_count = weight.size(0);
     const int64_t input_width = weight.size(1);

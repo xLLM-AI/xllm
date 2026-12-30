@@ -22,10 +22,11 @@ from pathlib import Path
 
 import pytest
 import torch
+import xllm_kernel
 from xllm_kernel import initialize, prepare_rms_norm
 from xllm_kernel.ops.normalization import rms_norm
 
-from xllm.python import initialize_runtime, kernels
+from xllm.python import initialize_runtime
 from xllm.python.layers.layernorm import RMSNorm
 from xllm.python.platform import current_platform
 
@@ -92,12 +93,13 @@ def test_dynamic_quant_uses_packaged_operator_abi() -> None:
     torch.testing.assert_close(scale.cpu(), expected_scale, rtol=1e-3, atol=1e-6)
 
 
-def test_legacy_shim_and_glm_shared_layer_use_same_binding() -> None:
-    from xllm.python.kernels_npu import mla, normalization
+def test_mla_and_glm_shared_layer_use_same_binding() -> None:
+    from xllm_kernel.ops import normalization
+    from xllm_kernel.ops.attention.mla.torch import rms_norm as mla_rms_norm
 
-    assert kernels.rms_norm is rms_norm
+    assert xllm_kernel.rms_norm is rms_norm
     assert normalization.rms_norm is rms_norm
-    assert mla.rms_norm is rms_norm
+    assert mla_rms_norm is rms_norm
     layer = RMSNorm(6144, 1e-5, dtype=torch.bfloat16, device="npu")
     value = torch.randn(3, 6144, dtype=torch.bfloat16, device="npu")
     torch.testing.assert_close(layer(value), torch.ops.xllm_ops.rms_norm(value, layer.weight, 1e-5), rtol=0, atol=0)
@@ -106,6 +108,11 @@ def test_legacy_shim_and_glm_shared_layer_use_same_binding() -> None:
 def test_initialization_is_idempotent_and_policy_is_fixed() -> None:
     plan = prepare_rms_norm()
     initialize_runtime()
+    bindings = initialize()
+    assert bindings["rms_norm"] is plan
+    assert bindings.keys() <= set(xllm_kernel.__all__)
+    assert all(callable(getattr(xllm_kernel, name)) for name in bindings)
+    assert len(xllm_kernel.__all__) == len(set(xllm_kernel.__all__))
     with pytest.raises(RuntimeError, match="restart"):
         initialize(device="cuda")
     with pytest.raises(RuntimeError, match="restart"):

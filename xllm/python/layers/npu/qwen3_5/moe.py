@@ -19,8 +19,9 @@ from __future__ import annotations
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import xllm_kernel
 
-from xllm.python import distributed, kernels
+from xllm.python import distributed
 from xllm.python.layers.moe_parallel import dp_gather_tokens, reduce_and_scatter
 from xllm.python.layers.npu.mega_moe_metadata import MegaMoeMetadata
 from xllm.python.layers.qwen3_5.common import Qwen3_5MoEConfig
@@ -106,7 +107,7 @@ class _NpuQwen3_5Experts(nn.Module):
         self,
         router_logits: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        return kernels.moe_fused_topk(
+        return xllm_kernel.moe_fused_topk(
             router_logits,
             self.top_k,
             self.renormalize,
@@ -116,7 +117,7 @@ class _NpuQwen3_5Experts(nn.Module):
     def _forward_ep_level1(self, hidden_states: torch.Tensor) -> torch.Tensor:
         gathered_states, scatter_state = dp_gather_tokens(hidden_states, self.dp_size, self.dp_rank)
         topk_weights, topk_ids = self._route(self.gate(gathered_states))
-        output = kernels.grouped_moe_bf16(
+        output = xllm_kernel.grouped_moe_bf16(
             gathered_states,
             topk_weights,
             topk_ids,
@@ -158,7 +159,7 @@ class _NpuQwen3_5Experts(nn.Module):
         context = self._mega_moe_context
         if context is None:
             raise RuntimeError("MegaMoe communication context is unavailable")
-        owner_output = kernels.mega_moe(
+        owner_output = xllm_kernel.mega_moe(
             context,
             owner_input,
             topk_ids,

@@ -16,6 +16,11 @@
 
 from typing import NamedTuple
 
+from xllm.python import _load_kernel_package
+
+# Standalone DiT workers load a model-specific subset without the LLM bootstrap.
+_load_kernel_package()
+
 
 class ComponentLoad(NamedTuple):
     name: str
@@ -25,9 +30,6 @@ class ComponentLoad(NamedTuple):
 
 def configure_mindiesd_ops() -> None:
     """Register MindIE-SD paths before NPU startup for Laser and RainFusion."""
-    from xllm.python import _load_kernel_package
-
-    _load_kernel_package()
     from xllm_kernel.ops import attention
 
     attention.configure_mindiesd_ops()

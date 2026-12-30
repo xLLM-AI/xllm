@@ -32,7 +32,8 @@ pytestmark = pytest.mark.skipif(
 @pytest.mark.parametrize("num_tokens", [1, 7], ids=["single-token", "strided-multi-token"])
 @torch.inference_mode()
 def test_apply_qk_rotary_graph_replay_matches_half_rope(head_dim: int, dtype: torch.dtype, num_tokens: int) -> None:
-    from xllm.python import kernels
+    import xllm_kernel
+
     from xllm.python.layers import apply_rotary_half
 
     torch.npu.set_device(0)
@@ -55,11 +56,11 @@ def test_apply_qk_rotary_graph_replay_matches_half_rope(head_dim: int, dtype: to
     stream.wait_stream(torch.npu.current_stream())
     with torch.npu.stream(stream):
         for _ in range(3):
-            kernels.apply_qk_rotary(q, k, full_cos, full_sin)
+            xllm_kernel.apply_qk_rotary(q, k, full_cos, full_sin)
         stream.synchronize()
         graph = torch.npu.NPUGraph()
         with torch.npu.graph(graph, stream=stream):
-            out_q, out_k = kernels.apply_qk_rotary(q, k, full_cos, full_sin)
+            out_q, out_k = xllm_kernel.apply_qk_rotary(q, k, full_cos, full_sin)
     torch.npu.current_stream().wait_stream(stream)
 
     bound = 2 * torch.finfo(dtype).eps

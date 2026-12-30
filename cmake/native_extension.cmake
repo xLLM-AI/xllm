@@ -111,11 +111,9 @@ install(FILES
 install(FILES "${_xllm_xxhash_include_dir}/xxhash.h"
   DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/xllm COMPONENT native_sdk)
 if(USE_NPU)
-  install(DIRECTORY
-    ${PROJECT_SOURCE_DIR}/xllm-kernel/csrc/npu/atb_adapter
-    ${PROJECT_SOURCE_DIR}/xllm-kernel/csrc/npu/triton_adapter
+  install(DIRECTORY ${PROJECT_SOURCE_DIR}/xllm-kernel/csrc/npu/
     DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/xllm/xllm-kernel/csrc/npu COMPONENT native_sdk
-    FILES_MATCHING PATTERN "*.h" PATTERN "*.inc")
+    FILES_MATCHING PATTERN "*.h" PATTERN "*.hpp" PATTERN "*.inc")
 endif()
 configure_package_config_file(
   ${PROJECT_SOURCE_DIR}/cmake/XLLMNativeConfig.cmake.in

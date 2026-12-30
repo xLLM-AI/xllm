@@ -330,9 +330,8 @@ def test_processor_fused_rotary_matches_fp32_path() -> None:
 @pytest.mark.parametrize("with_rotary", [False, True])
 @pytest.mark.parametrize("projections", [(), ("to_q", "to_k"), ("to_q", "to_k", "to_v")])
 def test_sp_overlap_matches_synchronous_wan_attention(with_rotary: bool, projections: tuple[str, ...]) -> None:
+    from xllm_kernel.ops import quantization
     from xllm_kernel.ops.positional_encoding._triton.wan_rotary_mul import wan_rotary_mul
-
-    from xllm.python.kernels_npu import quantization
 
     torch.manual_seed(42)
     attn = WanAttention(dim=512, heads=4, dim_head=128, added_kv_proj_dim=512).to(device="npu:0", dtype=torch.bfloat16)

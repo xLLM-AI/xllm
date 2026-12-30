@@ -36,7 +36,7 @@ def _require_quant_matmul_out() -> Callable[..., torch.Tensor]:
 
 
 def _inputs(token_count: int) -> tuple[torch.Tensor, ...]:
-    from xllm.python.kernels_npu.linear import prepare_quant_weight
+    from xllm_kernel.ops.gemm import prepare_quant_weight
 
     generator = torch.Generator().manual_seed(29)
     x1 = torch.randint(-8, 8, (token_count, 64), dtype=torch.int8, generator=generator).npu()
@@ -96,7 +96,7 @@ def test_quant_matmul_out_nz_graph_replay_updates_output() -> None:
 
 
 def _static_inputs(token_count: int, in_features: int, out_features: int) -> tuple[torch.Tensor, ...]:
-    from xllm.python.kernels_npu.linear import prepare_quant_weight
+    from xllm_kernel.ops.gemm import prepare_quant_weight
 
     generator = torch.Generator().manual_seed(31)
     x1 = torch.randint(-2, 3, (token_count, in_features), dtype=torch.int8, generator=generator).npu()

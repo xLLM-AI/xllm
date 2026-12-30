@@ -5,17 +5,29 @@ from importlib.util import find_spec
 
 import pytest
 import torch
+import xllm_kernel
 from xllm_kernel.ops.attention.gdn import causal_conv1d_decode, causal_conv1d_prefill, fused_gdn_gating
 
 
+@pytest.mark.parametrize("model_api", [False, True], ids=["host-metadata", "tensor-metadata"])
 @torch.inference_mode()
-def test_prefill_reads_and_updates_the_selected_history_slots() -> None:
+def test_prefill_reads_and_updates_the_selected_history_slots(model_api: bool) -> None:
     dtype = torch.bfloat16
     values = torch.rand((5, 128), dtype=dtype)
     weight = torch.rand((4, 128), dtype=dtype)
     state = torch.rand((4, 3, 128), dtype=dtype)
     device_state = state.npu()
-    output = causal_conv1d_prefill(values.npu(), weight.npu(), device_state, [0, 3, 5], [3, 1], [1, 0])
+    if model_api:
+        output = xllm_kernel.causal_conv1d_prefill(
+            values.npu(),
+            weight.t().contiguous().npu(),
+            device_state,
+            torch.tensor([3, 1]),
+            torch.tensor([True, False]),
+            torch.tensor([0, 3, 5]),
+        )
+    else:
+        output = causal_conv1d_prefill(values.npu(), weight.npu(), device_state, [0, 3, 5], [3, 1], [1, 0])
     expected_state = state.clone()
     output_parts = []
     for start, end, slot, read_initial in ((0, 3, 3, True), (3, 5, 1, False)):

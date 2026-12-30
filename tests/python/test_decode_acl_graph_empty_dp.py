@@ -62,7 +62,7 @@ def test_idle_rank_clears_tables_and_slots() -> None:
     entry.static_metadata.new_cache_slots_host_values = [99]
     for table in entry.static_metadata.multi_block_tables:
         table.fill_(99)
-    with patch("xllm.python.model_executor.runners.decode_acl_graph.kernels.update_decode_graph_metadata", create=True):
+    with patch("xllm_kernel.update_decode_graph_metadata", create=True):
         runner._fill_entry(entry, input_ids, input_ids, preparation)
 
     assert entry.static_metadata.mega_moe_token_mask.tolist() == [1, 1, 1, 0, 0, 0, 0, 0]
@@ -84,9 +84,7 @@ def test_dsa_verify_refreshes_manager_tables_and_scheduler_slots() -> None:
     preparation = runner.prepare_execution(input_ids, metadata)
     assert preparation is not None
     entry = runner._allocate_entry(input_ids, preparation)
-    with patch(
-        "xllm.python.model_executor.runners.decode_acl_graph.kernels.update_decode_graph_metadata", create=True
-    ) as update:
+    with patch("xllm_kernel.update_decode_graph_metadata", create=True) as update:
         for slots in ([301, 302, 401, 402], []):
             metadata.new_cache_slots_host_values = slots
             runner._fill_entry(entry, input_ids, input_ids, preparation)

@@ -13,6 +13,7 @@
 
 #include "csrc/ascendc/sparse_attn_sharedkv/op_kernel/sparse_attn_sharedkv_metadata.h"
 #include "csrc/npu/ascendc_api.h"
+#include "csrc/npu/sparse_flash_mla_swa.h"
 #include "op_plugin/utils/op_api_common_base.h"
 
 namespace xllm_kernel {
@@ -667,6 +668,7 @@ paged_sparse_flash_attention_v2(const torch::Tensor& query,
 }  // namespace
 
 TORCH_LIBRARY_FRAGMENT(xllm_kernel, m) {
+  xllm::kernel::npu::register_sparse_flash_mla_swa(m);
   m.def("prepare_ascendc_sparse_attention() -> ()",
         &prepare_ascendc_sparse_attention);
   m.def(

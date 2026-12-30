@@ -22,8 +22,8 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+import xllm_kernel
 
-from xllm.python import kernels
 from xllm.python.attention.backend import LayerCache
 from xllm.python.attention.npu_paged_attention import NpuPagedAttentionBackend
 from xllm.python.layers.attention import Attention
@@ -59,10 +59,10 @@ def _indexer(monkeypatch: pytest.MonkeyPatch) -> glm5_2.Glm52Indexer:
         indexer.k_norm.weight.zero_()
         indexer.k_norm.bias.copy_(torch.tensor([5.0, 7.0]))
         indexer.weights_proj.weight.fill_(1)
-    monkeypatch.setattr(kernels, "quantize_per_tensor", _quantize, raising=False)
-    monkeypatch.setattr(kernels, "quant_matmul", _quant_matmul, raising=False)
-    monkeypatch.setattr(kernels, "dynamic_quant", _dynamic_quant, raising=False)
-    monkeypatch.setattr(kernels, "scatter_nd_update", _scatter, raising=False)
+    monkeypatch.setattr(xllm_kernel, "quantize_per_tensor", _quantize, raising=False)
+    monkeypatch.setattr(xllm_kernel, "quant_matmul", _quant_matmul, raising=False)
+    monkeypatch.setattr(xllm_kernel, "dynamic_quant", _dynamic_quant, raising=False)
+    monkeypatch.setattr(xllm_kernel, "scatter_nd_update", _scatter, raising=False)
     return indexer
 
 
@@ -139,7 +139,9 @@ def test_empty_query_rank_still_populates_index_cache(monkeypatch: pytest.Monkey
     context = ForwardContext(backend, torch.device("cpu"), metadata, [cache], cp_context=plan)
     with (
         forward_context(context),
-        patch.object(kernels, "quant_lightning_indexer" if quantized else "lightning_indexer", create=True) as select,
+        patch.object(
+            xllm_kernel, "quant_lightning_indexer" if quantized else "lightning_indexer", create=True
+        ) as select,
         patch("xllm.python.model_executor.cp_utils.distributed.all_gather", side_effect=all_gather, create=True),
     ):
         backend.prepare(metadata)
@@ -239,9 +241,9 @@ def test_cp_indexer_preserves_query_segments_and_cache_order(
     with (
         forward_context(ForwardContext(backend, torch.device("cpu"), metadata, [cache], cp_context=plan)),
         patch.object(
-            kernels, "quant_lightning_indexer_metadata", return_value=torch.empty(0, dtype=torch.int32), create=True
+            xllm_kernel, "quant_lightning_indexer_metadata", return_value=torch.empty(0, dtype=torch.int32), create=True
         ),
-        patch.object(kernels, "quant_lightning_indexer" if quantized else "lightning_indexer", select, create=True),
+        patch.object(xllm_kernel, "quant_lightning_indexer" if quantized else "lightning_indexer", select, create=True),
         patch("xllm.python.model_executor.cp_utils.distributed.all_gather", side_effect=all_gather, create=True),
     ):
         backend.prepare(metadata)
@@ -274,7 +276,7 @@ def test_indexer_fused_projection_is_invalidated_on_reload() -> None:
         indexer.wk.weight.copy_(torch.tensor([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]))
         indexer.weights_proj.weight.copy_(torch.tensor([[7.0, 8.0, 9.0], [10.0, 11.0, 12.0]]))
     cast("W8A8AttentionLinear", indexer.wq_b)._set_dynamic_activation(False)
-    with patch.object(kernels, "prepare_quant_weight", lambda weight: weight, create=True):
+    with patch.object(xllm_kernel, "prepare_quant_weight", lambda weight: weight, create=True):
         indexer.process_weights_after_loading()
 
     hidden = torch.tensor([[1.0, 2.0, 3.0], [3.0, 2.0, 1.0]])
@@ -341,13 +343,13 @@ def test_indexer_consumes_explicit_distinct_query_and_key_cos_sin(multi_stream: 
         patch.object(indexer.k_norm, "forward", return_value=projected_k),
         patch.object(indexer.wq_b, "forward", return_value=torch.tensor([[2.0, 1.0, 6.0, 7.0]])),
         patch.object(
-            kernels,
+            xllm_kernel,
             "npu_inplace_partial_rotary_mul",
             side_effect=partial_rope,
             create=True,
         ),
         forward_context(ForwardContext(None, torch.device("cpu"), None, [], execution_state=None)),
-        patch.object(kernels, "lightning_indexer", side_effect=select, create=True),
+        patch.object(xllm_kernel, "lightning_indexer", side_effect=select, create=True),
     ):
         indexer.select_qli(hidden, hidden, cast("MlaIndexContext", ctx), query_cos_sin, key_cos_sin)
 

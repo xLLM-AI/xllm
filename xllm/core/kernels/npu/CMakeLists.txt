@@ -19,7 +19,9 @@ cc_library(
     npu_kernels
   HDRS
     npu_ops_api.h
-    aclnn/pytorch_npu_helper.hpp
+    npu_ops_library.h
+    paged_attention_tiling_layout.h
+    "${PROJECT_SOURCE_DIR}/xllm-kernel/csrc/npu/aclnn/pytorch_npu_helper.hpp"
   SRCS
     active.cpp
     attention.cpp
@@ -39,7 +41,6 @@ cc_library(
     npu_moe_token_unpermute.cpp
     rope.cpp
     npu_recurrent_gated_delta_rule.cpp
-    utils.cpp
     w4a8_dynamic_moe_preprocess.cpp
     npu_ops_library.cpp
   INCLUDES

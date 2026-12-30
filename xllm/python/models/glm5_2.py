@@ -37,9 +37,10 @@ from typing import Any, ClassVar, cast
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import xllm_kernel
 from xllm_kernel.ops.gemm import matmul_ein_sum
 
-from xllm.python import distributed, kernels
+from xllm.python import distributed
 from xllm.python.attention.attn_dp_collectives import (
     attention_latent_all_to_all_dp_tp,
     q_head_all_to_all_dp_tp,
@@ -461,7 +462,7 @@ class Glm52MLAAttention(DeepseekV3MLAAttention):
             or cfg.v_head_dim != _MLAPO_V2_V_HEAD_DIM
         ):
             return False
-        return cast("bool", kernels.supports_mla_preprocess_v2(cfg.kv_lora_rank, cfg.qk_rope_head_dim))
+        return cast("bool", xllm_kernel.supports_mla_preprocess_v2(cfg.kv_lora_rank, cfg.qk_rope_head_dim))
 
     def _init_a_projections(self, device: torch.device) -> None:
         cfg = cast("Glm52Config", self.cfg)
@@ -683,11 +684,11 @@ class Glm52MLAAttention(DeepseekV3MLAAttention):
             local_tokens,
         )
         q_latent, q_rope = owner_query.split([self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
-        q_pe = kernels.interleaved_rotary_embedding(q_rope, local_rope[2], local_rope[3])
+        q_pe = xllm_kernel.interleaved_rotary_embedding(q_rope, local_rope[2], local_rope[3])
         kv = self.kv_a_proj_with_mqa(local_hidden)
         k_latent_raw, k_rope = kv.split([self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
         k_latent = self.kv_a_layernorm(k_latent_raw).unsqueeze(1)
-        k_pe = kernels.interleaved_rotary_embedding(k_rope.unsqueeze(1), local_rope[2], local_rope[3])
+        k_pe = xllm_kernel.interleaved_rotary_embedding(k_rope.unsqueeze(1), local_rope[2], local_rope[3])
         topk = self._select_topk(
             local_hidden, local_q_c, backend, *local_rope, local_query_cos_sin, prev_topk, reuse_topk
         )
@@ -697,7 +698,7 @@ class Glm52MLAAttention(DeepseekV3MLAAttention):
                 raise RuntimeError("dynamic attention DP requires full owner-local W_UV weights")
             owner_value = matmul_ein_sum(attn_out, self.W_UV_owner)
             owner_value = owner_value.reshape(local_tokens, self.num_heads_local * self.v_head_dim)
-            value_i8, scale = kernels.dynamic_quant(owner_value)
+            value_i8, scale = xllm_kernel.dynamic_quant(owner_value)
             weight_value, weight_scale = quantized_value_all_to_all_dp_tp(
                 value_i8,
                 scale,
@@ -922,7 +923,7 @@ class Glm52Model(DeepseekV3Model):
         if not attention._dynamic_mla_ready or not attention._can_fuse_decode():
             return None
         context = get_forward_context().attention_backend.mla_preprocess_context(attention)
-        if context is None or not kernels.supports_mla_kv_cache_slot_reuse(context.kv_cache):
+        if context is None or not xllm_kernel.supports_mla_kv_cache_slot_reuse(context.kv_cache):
             return None
         # Captured once before the layer loop, and refreshed from live slots on every replay.
         return context.slot_mapping.to(torch.int64)

@@ -18,9 +18,9 @@ from typing import cast
 
 import pytest
 import torch
+import xllm_kernel
 
 from tests.python.model_config_test_utils import split_parallel_config
-from xllm.python import kernels
 from xllm.python.models.qwen3_dflash import DFlashQwen3Model
 from xllm.python.models.qwen3_dspark import (
     Qwen3DSparkConfig,
@@ -106,7 +106,7 @@ def _checkpoint_tensors() -> dict[str, torch.Tensor]:
 
 def test_checkpoint_loads_dspark_heads(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
-        kernels,
+        xllm_kernel,
         "prepare_row_parallel_weight",
         lambda weight: (weight, False),
         raising=False,

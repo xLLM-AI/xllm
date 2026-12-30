@@ -54,7 +54,7 @@ CANN_OPERATIONS = tuple(
         OpContract(name, 1, mutates, False, name),
         (
             BackendModule(
-                module="xllm_kernel.ops.attention.dsa.indexer.cann",
+                module="xllm_kernel.ops.attention.dsa.indexer.ops_transformer",
                 platform=PlatformEnum.NPU,
                 requires=("torch_npu", "cann_ops_transformer"),
                 implementations=(f"npu.ops_transformer.{name}",),
@@ -64,7 +64,18 @@ CANN_OPERATIONS = tuple(
     for name, _, mutates in CANN_BINDINGS
 )
 (_POOL_KEY_INDEXER,) = CANN_OPERATIONS
-OPERATIONS = (*ASCENDC_OPERATIONS, *LIGHTNING_INDEXER_OPERATIONS, *CANN_OPERATIONS)
+KPOOL = Operation(
+    OpContract("update_compact_kpool_fast", 1, ("compressed_cache", "tail_cache"), False, "fp32_softmax_pool"),
+    (
+        BackendModule(
+            module="xllm_kernel.ops.attention.dsa.indexer.triton",
+            platform=PlatformEnum.NPU,
+            requires=("torch_npu", "triton"),
+            implementations=("npu.triton.update_compact_kpool_fast",),
+        ),
+    ),
+)
+OPERATIONS = (*ASCENDC_OPERATIONS, *LIGHTNING_INDEXER_OPERATIONS, *CANN_OPERATIONS, KPOOL)
 
 
 def quant_lightning_indexer(
@@ -183,3 +194,20 @@ def pool_key_indexer(
         pool_size=pool_size,
     )
     return indices.reshape(*query.shape[:2], -1)
+
+
+def update_compact_kpool_fast(
+    raw_k: torch.Tensor,
+    gate_scores: torch.Tensor,
+    valid_rows: torch.Tensor,
+    positions: torch.Tensor,
+    compressed_cache: torch.Tensor,
+    tail_cache: torch.Tensor,
+    tail_ids: torch.Tensor,
+    block_table: torch.Tensor,
+    ape: torch.Tensor,
+) -> None:
+    """Update completed compressed blocks and the unfinished KPool tail."""
+    KPOOL.get_prepared().function(
+        raw_k, gate_scores, valid_rows, positions, compressed_cache, tail_cache, tail_ids, block_table, ape
+    )

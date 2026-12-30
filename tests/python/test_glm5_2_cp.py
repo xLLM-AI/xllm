@@ -20,8 +20,8 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 import torch.nn as nn
+import xllm_kernel
 
-from xllm.python import kernels
 from xllm.python.attention.backend import MlaPreprocessContext
 from xllm.python.model_executor.forward_context import ForwardContext, forward_context
 from xllm.python.models import deepseek_v32, glm5_2
@@ -294,13 +294,13 @@ def test_shared_dense_mlp_fused_path_preserves_reduction_dtype() -> None:
 
     with (
         patch.object(
-            glm5_2.kernels,
+            xllm_kernel,
             "dynamic_quant",
             return_value=(torch.ones(2, 2, dtype=torch.int8), torch.ones(2)),
             create=True,
         ),
         patch.object(
-            glm5_2.kernels,
+            xllm_kernel,
             "dequant_swiglu_quant",
             return_value=(torch.ones(2, 2, dtype=torch.int8), torch.ones(2)),
             create=True,
@@ -408,7 +408,7 @@ def test_glm_attention_preserves_o_projection_dtype_for_tensor_parallel() -> Non
                 [],
             )
         ),
-        patch.object(kernels, "interleaved_rotary_embedding", side_effect=lambda value, *_args: value),
+        patch.object(xllm_kernel, "interleaved_rotary_embedding", side_effect=lambda value, *_args: value),
         patch.object(
             deepseek_v32,
             "matmul_ein_sum",
@@ -478,7 +478,7 @@ def test_glm_attention_reuse_updates_index_cache() -> None:
                 [],
             )
         ),
-        patch.object(kernels, "interleaved_rotary_embedding", side_effect=lambda value, *_args: value),
+        patch.object(xllm_kernel, "interleaved_rotary_embedding", side_effect=lambda value, *_args: value),
         patch.object(
             deepseek_v32,
             "matmul_ein_sum",
@@ -505,7 +505,7 @@ def test_glm_attention_reuse_updates_index_cache() -> None:
         (True, 2, True, True),
         (
             True,
-            glm5_2.kernels.MLA_PREPROCESS_V2_MAX_TOKENS + 1,
+            xllm_kernel.MLA_PREPROCESS_V2_MAX_TOKENS + 1,
             False,
             False,
         ),
@@ -600,13 +600,13 @@ def test_glm_attention_fused_decode_preprocesses_and_writes_cache_once(
             )
         ),
         patch.object(
-            glm5_2.kernels,
+            xllm_kernel,
             "deepseek_mla_preprocess_decode",
             return_value=(q_c, q_latent, q_pe),
             create=True,
         ) as capturable_preprocess,
         patch.object(
-            glm5_2.kernels,
+            xllm_kernel,
             "deepseek_mla_preprocess_decode_v2",
             return_value=(q_c, q_latent, q_pe),
             create=True,
@@ -712,13 +712,13 @@ def test_glm_attention_dynamic_fused_decode_reuses_topk_after_cache_write() -> N
             )
         ),
         patch.object(
-            glm5_2.kernels,
+            xllm_kernel,
             "deepseek_mla_preprocess_decode_dynamic",
             return_value=(q_c, torch.ones(2), q_latent, q_pe),
             create=True,
         ) as dynamic_preprocess,
         patch.object(
-            glm5_2.kernels,
+            xllm_kernel,
             "deepseek_mla_preprocess_decode",
             create=True,
         ) as static_preprocess,

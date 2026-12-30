@@ -16,10 +16,11 @@ from collections.abc import Iterator, Sequence
 from typing import NamedTuple
 
 import torch
+import xllm_kernel
 from diffusers import FluxTransformer2DModel
 from diffusers.models.transformers.transformer_flux import FluxAttention
+from xllm_kernel.ops.attention.mha import fusion_attention
 
-from xllm.python import _load_kernel_package
 from xllm_omni.python.dit.parallel import StateDictShard, load_component_weights
 
 
@@ -104,16 +105,7 @@ def _attention(
             positions[: encoder_hidden_states.size(1)],
         )
         query, key, value = (torch.cat(pair, dim=1) for pair in zip(text, (query, key, value), strict=True))
-    output = torch.ops.npu.npu_fusion_attention(
-        query,
-        key,
-        value,
-        head_num=attn.heads,
-        input_layout="BSND",
-        scale=attn.head_dim**-0.5,
-        pre_tockens=65535,
-        next_tockens=65535,
-    )[0].flatten(2)
+    output = fusion_attention(query, key, value).flatten(2)
     if encoder_hidden_states is None:
         return output
     text_out, image_out = output.split((encoder_hidden_states.size(1), hidden_states.size(1)), dim=1)
@@ -216,12 +208,13 @@ def load_transformer(
     with torch.device("meta"):
         model = FluxTransformer.from_config(config)
     load_component_weights(model, shards, device, lambda _: torch.bfloat16)
-    kernels = _load_kernel_package()
     from xllm_kernel.ops.positional_encoding import FUSED_QK_NORM_ROPE_OPERATION
 
-    # The general Python runtime already prepares this operation. A standalone DiT worker does not.
+    # The general Python runtime already prepares both operations.
     if FUSED_QK_NORM_ROPE_OPERATION.prepared is None:
-        kernels.initialize(device="npu", execution_mode="eager", operations=("fused_qk_norm_rope",))
+        xllm_kernel.initialize(
+            device="npu", execution_mode="eager", operations=("fused_qk_norm_rope", "fusion_attention")
+        )
     for block in (*model.transformer_blocks, *model.single_transformer_blocks):
         attn = block.attn
         _pack_rotary_pairs(attn.to_q, attn.norm_q)

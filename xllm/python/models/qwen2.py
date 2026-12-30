@@ -22,8 +22,8 @@ from typing import Any, cast
 
 import torch
 import torch.nn as nn
+import xllm_kernel
 
-from xllm.python import kernels
 from xllm.python.layers import (
     Attention,
     ColumnParallelLinear,
@@ -95,7 +95,7 @@ class Qwen2Attention(nn.Module):
     def __init__(self, cfg: Qwen2Config, layer_id: int, device: torch.device) -> None:
         super().__init__()
         dtype = cfg.dtype
-        self._use_fused_rope = kernels.has_fused_qk_rotary(cfg.head_dim, dtype, device)
+        self._use_fused_rope = xllm_kernel.has_fused_qk_rotary(cfg.head_dim, dtype, device)
         num_heads, num_kv_heads = gqa_head_split(cfg.n_heads, cfg.n_kv_heads, cfg.tp_size)
         tp = cfg.tp_size
         self.num_heads = num_heads
@@ -143,7 +143,7 @@ class Qwen2Attention(nn.Module):
         v = qkv[:, self.q_size + self.kv_size :]
 
         if self._use_fused_rope:
-            q, k = kernels.apply_qk_rotary(q, k, rope_cos, rope_sin)
+            q, k = xllm_kernel.apply_qk_rotary(q, k, rope_cos, rope_sin)
         else:
             q = apply_rotary_half(q, rope_cos, rope_sin)
             k = apply_rotary_half(k, rope_cos, rope_sin)
@@ -209,7 +209,7 @@ class Qwen2Model(nn.Module):
     def __init__(self, cfg: Qwen2Config, device: torch.device) -> None:
         super().__init__()
         dtype = cfg.dtype
-        self._use_fused_rope = kernels.has_fused_qk_rotary(cfg.head_dim, dtype, device)
+        self._use_fused_rope = xllm_kernel.has_fused_qk_rotary(cfg.head_dim, dtype, device)
         tp = cfg.tp_size
         if tp <= 0 or cfg.hidden_size % tp != 0:
             raise ValueError("Qwen2 hidden_size must be divisible by a positive tp_size")

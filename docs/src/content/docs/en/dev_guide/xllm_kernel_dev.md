@@ -3,7 +3,7 @@ title: "xLLM-Kernel Development Guide"
 ---
 
 `xllm-kernel/` provides operator APIs, implementation registration and preparation,
-and independent numerical validation and benchmarking for Python models.
+native NPU operators, and independent numerical validation and benchmarking.
 This guide covers the common workflow for adding operators, extending implementations,
 and integrating and validating model call sites. RMSNorm is only an example;
 other operators use the same interfaces. See the
@@ -28,11 +28,13 @@ Directories are organized by responsibility:
 
 | Location | Responsibility and integration point |
 | --- | --- |
+| `python/xllm_kernel/__init__.py` | Automatically exports public NPU APIs on `xllm_kernel` at startup |
 | `python/xllm_kernel/ops/<operation>/` | Operator contracts, public APIs, implementations, and registration |
 | `python/xllm_kernel/registry.py` | `OpContract`, `KernelSpec`, `PreparedKernel`, and the registry |
 | `python/xllm_kernel/{catalog,runtime,selection}.py` | Discover operators, load dependencies, select implementations, and publish bindings |
 | `python/xllm_kernel/custom_ops.py` | Register package-owned Torch schemas and real device implementations |
-| `csrc/<solution>/` | Directory convention for native extension sources and device launcher bridges |
+| `csrc/npu/` | Native NPU implementations, ACLNN utilities and operator registration |
+| `csrc/npu/aclnn/` | ACLNN wrappers for hyper-connections, quantization, rotary embeddings and scatter updates, built into the worker's `xllm_ops` |
 | `pyproject.toml`, `setup.py`, `MANIFEST.in` | Package metadata, extension builds, and distribution artifacts |
 | `python/xllm_kernel/numerics/<operation>.py` | Operator-specific arguments, inputs, references, tolerances, and suite |
 | `python/xllm_kernel/numerics/catalog.py` | Register suite modules in `_BUILTINS` |
@@ -46,10 +48,24 @@ KV cache management, and request scheduling belong to the xLLM runtime. Operator
 consume prepared inputs; a solution must not introduce its own request scheduler
 or cache lifecycle.
 
+Models use `import xllm_kernel`. After native registration and device setup,
+the NPU worker calls `xllm_kernel.initialize()`. Models can then call
+`xllm_kernel.rms_norm(hidden, weight, eps)` or import a public operator from
+a family under `xllm_kernel.ops`.
+
+The parent project builds `npu_kernels`, `xllm_ops` and `tilelang_kernels`
+through `xllm/core/kernels/npu/CMakeLists.txt`. LibTorch-only operators, worker
+registration and TileLang AOT wrappers stay there. Native implementations
+used by Python models live under `xllm-kernel/csrc/npu/`. The worker builds
+shared sources from this directory into `xllm_ops`. The component's `setup.py`
+lists the sources for the standalone `_npu.so`. The two builds register schemas
+in `torch.ops.xllm_ops` and `torch.ops.xllm_kernel`, respectively. The extension
+SDK installs headers from both locations.
+
 Each operator module defines its inputs, shapes, reference, tolerances, and supported
 domain. The shared registry, runners, and reports reuse these through interfaces.
-Public API exports, catalog module lists, and extension source lists are the
-integration points for new operators.
+The worker automatically discovers and exports available operators added to
+an existing family.
 
 ## 2. Define the contract before implementing the kernel
 
@@ -84,10 +100,25 @@ equality by default.
 
 ### 3.1 Implementation and registration
 
-Place implementations in `ops/<operation>/`, usually in `<solution>.py`; separate
-modules may distinguish bindings or variants. Declare the callable at module scope
-with `@register_kernel(...)`. Importing the module registers it in the shared
-registry and returns the callable unchanged, without a forward wrapper.
+Register kernels in `ops/<group>/<solution>.py`. Match the filename to the
+`solution` field of `register_kernel`. Operators in the same group that use the same
+solution share a registration module. For example, sliding-window attention uses
+`solution="aclnn"` and registers in `ops/attention/dsv4/aclnn.py`. Point
+`BackendModule.module` at that module. It can import private implementations
+organized by operator or variant from subdirectories such as `_triton/`.
+
+In cross-platform modules such as `torch.py`, guard NPU imports and registrations
+with `if current_platform.is_npu():`. For NPU-only modules such as
+`ops/gemm/aclnn.py` and `ops/gemm/ascendc.py`, declare `platform=PlatformEnum.NPU`
+and the dependencies in `BackendModule`. Initialization checks both before importing
+the module, so the module can register its implementations directly.
+When several families use the same solution, each family owns its registration
+module. For example, `attention/dsa/indexer/`, `attention/mla/` and `moe/` each
+have an `ops_transformer.py`.
+
+`@register_kernel(...)`
+adds the callable to the shared registry and returns it unchanged, without a
+forward wrapper.
 
 Use this naming convention for `name`:
 
@@ -109,16 +140,14 @@ metadata, so declare the corresponding fields separately.
 The following example registers RMSNorm through a vendor API:
 
 ```python
-import torch
-
-from xllm_kernel import Platform, PlatformEnum, register_kernel
+from xllm_kernel import PlatformEnum, current_platform, register_kernel
 from xllm_kernel.ops.normalization import RMS_NORM_CONTRACT
 
-if Platform.is_npu():
+if current_platform.is_npu():
+    import torch
     import torch_npu
 
     _native_rms_norm = torch_npu.npu_rms_norm
-
 
     @register_kernel(
         name="npu.torch.rms_norm",
@@ -142,7 +171,7 @@ operator bindings:
 ```python
 from xllm_kernel import initialize
 
-bindings = initialize(device="npu", operations=("rms_norm",))
+bindings = initialize(device="npu")
 plan = bindings["rms_norm"]
 ```
 
@@ -151,10 +180,14 @@ Discover definitions → Import/register required implementations → Freeze the
                      → Select implementations → Publish bindings
 ```
 
-- Declare the process's complete required operator set in one `operations` argument.
-  Omitting it prepares the catalog's default operators. Name opt-in operators explicitly.
-  Implementations are filtered by contract, device, and execution mode, then selected
-  by descending priority and lexicographic name order.
+- On NPU, the default exports the public API and prepares every operator compatible
+  with the device, installed dependencies and execution mode. The returned mapping
+  lists runnable operators. Models can import optional wrappers before checking
+  capabilities such as `supports_sparse_flash_mla_swa()`. The default mode is `aclgraph`.
+  Pass `execution_mode="eager"` for operators that support only eager execution.
+- Tools can request a subset with `operations=("rms_norm",)`. Explicit requests
+  and overrides must be available. The selector filters by contract, device and
+  execution mode, then uses descending priority and lexicographic name order.
 - Use `overrides` or `XLLM_KERNEL_OVERRIDE_<OPERATION>` to select a full implementation
   name or solution; environment variables take precedence.
 - The same configuration reuses its bindings, without selection during forward/replay.
@@ -201,11 +234,17 @@ dependencies. To add an operator:
 
    Groups with several operators export every declaration in that tuple, as
    `ops/normalization/__init__.py` does for its normalization operators.
-2. Add the group module to `catalog._BUILTINS` and import its public API
-   directly from the group module at the call site.
-3. Have the public API obtain its fixed binding through `OPERATION.get_prepared()`;
-   include the operation name, rather than the group name, in `operations` during
-   model initialization.
+2. Add a group to `catalog._BUILTINS` once. Extend its `OPERATIONS` tuple when
+   adding another operator to the same group.
+3. The worker automatically exports the public function matching the contract name.
+   This function calls its fixed binding through `OPERATION.get_prepared()`.
+   Without a matching function, the worker exports the selected callable directly.
+   To add helpers, include the family’s public wrappers and helpers in its
+   `__all__`, as in `ops/gemm/__init__.py`. If a composite needs device libraries
+   or a model uses a different signature, import its module inside the family's
+   `public_modules()` and declare its public names in that module's `__all__`.
+   These names take precedence over same-name wrappers. Only requested families
+   load their modules, so catalog discovery remains independent of device SDKs.
 4. Connect the model or layer call sites. Add an offline suite when a custom kernel
    needs numerical or performance validation; native Torch adapters do not require
    a duplicate numerical-comparison suite.
@@ -213,9 +252,9 @@ dependencies. To add an operator:
 Example public API call after initialization:
 
 ```python
-from xllm_kernel.ops.normalization import rms_norm
+import xllm_kernel
 
-output = rms_norm(input, weight, eps)
+output = xllm_kernel.rms_norm(input, weight, eps)
 ```
 
 Models may also retain `bindings[operation].function` for the graph's entire lifetime.

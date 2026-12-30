@@ -24,7 +24,7 @@
 #include <nlohmann/json.hpp>
 #include <system_error>
 
-#include "core/platform/npu/native_host_path.h"
+#include "csrc/npu/native_host_path.h"
 
 namespace xllm::kernel::npu {
 

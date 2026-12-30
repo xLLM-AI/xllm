@@ -1,4 +1,5 @@
 # Copyright 2026 The xLLM Authors. Licensed under Apache-2.0.
 recursive-include csrc *.cpp *.h
+recursive-include csrc/npu CMakeLists.txt *.cmake *.hpp
 recursive-include csrc/ascendc CMakeLists.txt *.cmake *.txt *.hpp *.inc *.json
 global-exclude *.so *.pyc

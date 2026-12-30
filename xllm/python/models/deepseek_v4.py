@@ -40,8 +40,7 @@ from typing import TYPE_CHECKING, Any, Sequence, TypeVar, cast
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
-import torch_npu
+from xllm_kernel.ops.activation import swiglu_w4a8
 from xllm_kernel.ops.gemm import grouped_matmul, pack_fractal_nz
 from xllm_kernel.ops.moe import moe_init_routing_v2, moe_token_unpermute
 
@@ -49,14 +48,16 @@ if TYPE_CHECKING:
     from xllm.python.attention.csa_attention import DsaAttentionBackend
     from xllm.python.model_executor.v4_cp_context import DeepseekV4CpContext
 
-from xllm.python import distributed, kernels
+import xllm_kernel
+from xllm_kernel.ops.moe import moe_gating_top_k_hash
+from xllm_kernel.ops.normalization import rms_norm_dynamic_quant
+
+from xllm.python import distributed
 from xllm.python.attention.backend import LayerCache
 from xllm.python.attention.csa_attention import (
     scatter_by_slot,
 )
 from xllm.python.attention.dsa_metadata import DsaMetadata
-from xllm.python.kernels_npu.moe import moe_gating_top_k_hash
-from xllm.python.kernels_npu.normalization import rms_norm_dynamic_quant
 from xllm.python.layers.attention import Attention
 from xllm.python.layers.embedding import HiddenParallelEmbedding
 from xllm.python.layers.layernorm import RMSNorm
@@ -64,7 +65,6 @@ from xllm.python.layers.linear import ColumnParallelLinear, RowParallelLinear
 from xllm.python.layers.moe_parallel import dp_gather_tokens
 from xllm.python.model_executor.forward_context import (
     get_forward_context,
-    in_acl_graph,
     record_layer_event,
 )
 from xllm.python.model_loader import StateDictLike, W8A8WeightLoader
@@ -199,7 +199,7 @@ def _compress_kv(
     if start_pos is None:
         start_pos = seq_kv - torch.diff(seq_q)
         cache[_compress_kv, seq_q] = start_pos
-    compressed_kv: torch.Tensor = kernels.compressor(
+    compressed_kv: torch.Tensor = xllm_kernel.compressor(
         x=hidden.to(torch.bfloat16).contiguous(),
         wkv=wkv,
         wgate=wgate,
@@ -474,7 +474,7 @@ class DeepseekV4HyperConnection(_DeepseekHyperConnection):
         hc_base: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Call the registered hc_pre kernel: x [T, hc_mult, hidden] -> (attn_input, post, comb)."""
-        return kernels.hc_pre(
+        return xllm_kernel.hc_pre(
             x,
             hc_fn,
             hc_scale,
@@ -499,14 +499,14 @@ class DeepseekV4HyperConnection(_DeepseekHyperConnection):
         then squeeze(0) the output.
         """
         if sub_out.dim() == 2 and residual.dim() == 3 and post.dim() == 2 and comb.dim() == 3:
-            out = kernels.hc_post(
+            out = xllm_kernel.hc_post(
                 sub_out.unsqueeze(0),
                 residual.unsqueeze(0),
                 post.unsqueeze(0),
                 comb.unsqueeze(0),
             )
             return out.squeeze(0)
-        return kernels.hc_post(sub_out, residual, post, comb)
+        return xllm_kernel.hc_post(sub_out, residual, post, comb)
 
 
 # ---------------------------------------------------------------------------
@@ -671,7 +671,7 @@ class DeepseekV4Attention(Attention):
             self.kv_proj(hidden) if pertoken_scale is None else self.kv_proj.forward_quantized(hidden, pertoken_scale)
         )
         kv = self.kv_a_layernorm(projected).view(-1, 1, self.head_dim)
-        kernels.npu_inplace_partial_rotary_mul(kv, cos, sin, self.nope_head_dim)
+        xllm_kernel.npu_inplace_partial_rotary_mul(kv, cos, sin, self.nope_head_dim)
         return kv
 
     def forward(self, hidden: torch.Tensor) -> torch.Tensor:  # type: ignore[override]
@@ -683,15 +683,15 @@ class DeepseekV4Attention(Attention):
         cp_ctx = dsa.v4_cp_context
         kv_hidden = cp_ctx.gather_restore(hidden) if cp_ctx is not None else hidden
 
-        hidden_int8, hidden_scale = kernels.dynamic_quant(hidden)
+        hidden_int8, hidden_scale = xllm_kernel.dynamic_quant(hidden)
         q_a = self.q_a_proj.forward_quantized(hidden_int8, hidden_scale)
         qr, qr_pertoken_scale = rms_norm_dynamic_quant(q_a, self.q_a_layernorm.weight, self.q_a_layernorm.eps)
         q = self.q_b_proj.forward_quantized(qr, qr_pertoken_scale).view(num_tokens, self.num_heads, self.head_dim)
-        q = cast("torch.Tensor", kernels.rms_norm(q, self.q_rms_gamma, self.q_a_layernorm.eps))
+        q = cast("torch.Tensor", xllm_kernel.rms_norm(q, self.q_rms_gamma, self.q_a_layernorm.eps))
 
         ratio = self.compress_ratio
         cos, sin = dsa.input_rope_by_ratio[ratio]
-        kernels.npu_inplace_partial_rotary_mul(q, cos, sin, self.nope_head_dim)
+        xllm_kernel.npu_inplace_partial_rotary_mul(q, cos, sin, self.nope_head_dim)
 
         if cp_ctx is None:
             kv_tensor = self.project_kv(hidden_int8, cos, sin, pertoken_scale=hidden_scale)
@@ -710,7 +710,7 @@ class DeepseekV4Attention(Attention):
             else None,
         )
         # Native DSA rotates the attention output back before o_a/o_b.
-        kernels.npu_inplace_partial_rotary_mul(
+        xllm_kernel.npu_inplace_partial_rotary_mul(
             attn_out,
             cos,
             dsa.inverse_input_sin_by_ratio[ratio],
@@ -817,7 +817,7 @@ class DeepseekV4Indexer(nn.Module):
         if self.rope_dim > 0:
             cos, sin = dsa.input_rope_by_ratio[4]
             rope_start_dim = max(self.head_dim - self.rope_dim, 0)
-            kernels.npu_inplace_partial_rotary_mul(q_idx, cos.to(q_idx.dtype), sin.to(q_idx.dtype), rope_start_dim)
+            xllm_kernel.npu_inplace_partial_rotary_mul(q_idx, cos.to(q_idx.dtype), sin.to(q_idx.dtype), rope_start_dim)
         q_idx = self._rotate_hadamard(q_idx)
         weights = self.weights_proj(hidden) * self.softmax_scale
         kv = _compress_kv(
@@ -833,11 +833,11 @@ class DeepseekV4Indexer(nn.Module):
             norm_eps=self.compressor_norm.eps,
         )
         if kv is not None and kv.numel() and slot is not None and slot.numel():
-            kv_quant, kv_scale = kernels.dynamic_quant(self._rotate_hadamard(kv))
+            kv_quant, kv_scale = xllm_kernel.dynamic_quant(self._rotate_hadamard(kv))
             scatter_by_slot(index_cache, slot, kv_quant)
             scatter_by_slot(key_dequant_scale, slot, kv_scale.unsqueeze(-1))
-        q_quant, q_scale = kernels.dynamic_quant(q_idx)
-        topk: torch.Tensor = kernels.quant_lightning_indexer(
+        q_quant, q_scale = xllm_kernel.dynamic_quant(q_idx)
+        topk: torch.Tensor = xllm_kernel.quant_lightning_indexer(
             q_quant,
             index_cache,
             weights.to(torch.float16),
@@ -980,7 +980,7 @@ class DeepseekV4MoE(nn.Module):
                 w13 = self.experts_w13.data.transpose(1, 2)
                 w2 = self.experts_w2.data.transpose(1, 2)
                 if w13.device.type == "npu":
-                    w13, w2 = kernels.prepare_grouped_moe_weights(w13, w2)
+                    w13, w2 = xllm_kernel.prepare_grouped_moe_weights(w13, w2)
                 else:
                     w13, w2 = w13.contiguous(), w2.contiguous()
                 self.experts_w13.data = w13
@@ -1050,7 +1050,7 @@ class DeepseekV4MoE(nn.Module):
                 # performs dynamic quantization explicitly after dispatch.
                 quant_mode=-1,
             )
-            sorted_hidden_i8, input_scale = kernels.dynamic_quant(sorted_hidden)
+            sorted_hidden_i8, input_scale = xllm_kernel.dynamic_quant(sorted_hidden)
             group_list = group_list[: self.num_experts_per_rank].to(torch.int64)
             gemm1 = grouped_matmul(
                 x=[sorted_hidden_i8],
@@ -1064,15 +1064,8 @@ class DeepseekV4MoE(nn.Module):
                 group_list=group_list,
                 output_dtype=torch.bfloat16,
             )[0]
-            gate, up = gemm1.chunk(2, dim=-1)
-            gate = gate.float()
-            up = up.float()
-            limit = self.cfg.swiglu_limit
-            if 0.0 < limit < 1_000_000.0:
-                gate = gate.clamp_max(limit)
-                up = up.clamp(min=-limit, max=limit)
-            silu = F.silu if in_acl_graph() else torch_npu.npu_silu
-            act_i8, act_scale = kernels.dynamic_quant((silu(gate) * up).to(torch.bfloat16))
+            activated = swiglu_w4a8(gemm1, self.cfg.swiglu_limit)
+            act_i8, act_scale = xllm_kernel.dynamic_quant(activated)
             gemm2: torch.Tensor = grouped_matmul(
                 x=[act_i8],
                 weight=[self.experts_w2],
@@ -1091,7 +1084,7 @@ class DeepseekV4MoE(nn.Module):
                 probs=topk_weights.to(gemm2.dtype),
             )
         else:
-            routed_out = kernels.grouped_moe_with_selected_experts(
+            routed_out = xllm_kernel.grouped_moe_with_selected_experts(
                 hidden,
                 topk_weights,
                 topk_idx.to(torch.int32),

@@ -159,8 +159,8 @@ def test_wan_load_consensus(tp_size: int, sp_size: int, case: str, monkeypatch: 
         return "" if peer.case == "empty" else "native"
 
     monkeypatch.setattr(pipeline, "os", SimpleNamespace(getenv=getenv))
-    monkeypatch.setattr(wan, "_supports_mmar", capable)
-    monkeypatch.setattr(wan, "_load_kernel_package", lambda: SimpleNamespace(initialize=initialize))
+    monkeypatch.setattr(wan, "has_matmul_all_reduce", capable)
+    monkeypatch.setattr(wan.xllm_kernel, "initialize", initialize)
     monkeypatch.setattr(WanI2VTransformer, "load_config", staticmethod(config))
 
     def run(rank: int) -> str:

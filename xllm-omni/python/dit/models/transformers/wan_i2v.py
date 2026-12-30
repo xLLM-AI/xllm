@@ -21,13 +21,16 @@ from math import prod
 from typing import Any, NamedTuple
 
 import torch
+import xllm_kernel
 from diffusers import WanTransformer3DModel
 from diffusers.models.modeling_outputs import Transformer2DModelOutput
 from diffusers.models.transformers.transformer_wan import WanAttention, WanRotaryPosEmbed, WanTransformerBlock
 from torch.nn import functional as F
+from xllm_kernel.ops.attention.mha import fusion_attention
+from xllm_kernel.ops.collectives import has_matmul_all_reduce
+from xllm_kernel.ops.positional_encoding import interleaved_rotary_mul
 
 from scripts.logger import logger
-from xllm.python import _load_kernel_package
 from xllm_omni.python.dit.parallel import (
     AsyncExchange,
     ParallelLinear,
@@ -116,12 +119,6 @@ _CLIP_PROJECTIONS = ("attn2.add_k_proj", "attn2.add_v_proj")
 _ROW_PROJECTIONS = {"attn1.to_out.0", "attn2.to_out.0", "ffn.net.2"}
 
 
-def _apply_rotary(states: torch.Tensor, rotary: tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
-    cos, sin = rotary
-    rotated = torch.ops.npu.npu_rotary_mul(states.float(), cos, sin, rotary_mode="interleave")
-    return rotated.to(states.dtype)
-
-
 def _attention(
     query: torch.Tensor,
     key: torch.Tensor,
@@ -130,9 +127,8 @@ def _attention(
     *,
     laser: _LaserAttention | None = None,
     rainfusion: WanSparseAttention | None = None,
-    bsnd: bool = False,
 ) -> torch.Tensor:
-    query_rows, heads, head_dim = query.shape[1:]
+    query_rows, _, head_dim = query.shape[1:]
     padding = 0
     if live_rows is not None and live_rows < query_rows:
         # Restore the padded rows after attention for the inverse SP exchange.
@@ -145,20 +141,7 @@ def _attention(
             1, 2
         )
     else:
-        if not bsnd:
-            query, key, value = (tensor.transpose(1, 2) for tensor in (query, key, value))
-        output = torch.ops.npu.npu_fusion_attention(
-            query,
-            key,
-            value,
-            head_num=heads,
-            input_layout="BSND" if bsnd else "BNSD",
-            scale=head_dim**-0.5,
-            pre_tockens=65535,
-            next_tockens=65535,
-        )[0]
-        if not bsnd:
-            output = output.transpose(1, 2)
+        output = fusion_attention(query, key, value)
     return F.pad(output, (0, 0, 0, 0, 0, padding)) if padding else output
 
 
@@ -205,7 +188,7 @@ class _WanAttentionProcessor:
         self,
         sp: SequenceParallel,
         laser: _LaserAttention | None = None,
-        rotary: _Rotary = _apply_rotary,
+        rotary: _Rotary = interleaved_rotary_mul,
         *,
         quantized_qkv: bool = False,
     ) -> None:
@@ -254,16 +237,16 @@ class _WanAttentionProcessor:
             query = attn.norm_q(attn.to_q(hidden_states)).unflatten(-1, (attn.heads, -1))
             if projected_condition is None:
                 projected_condition = _ProjectedCondition.project(attn, encoder_hidden_states)
-            output = _attention(query, projected_condition.text_key, projected_condition.text_value, bsnd=True)
+            output = _attention(query, projected_condition.text_key, projected_condition.text_value)
             if projected_condition.image_kv is not None:
-                output = output + _attention(query, *projected_condition.image_kv, bsnd=True)
+                output = output + _attention(query, *projected_condition.image_kv)
             return attn.to_out[1](attn.to_out[0](output.flatten(-2)))
 
         async_exchange = self._sp.async_exchange
         swap = self.head_swap
         shared_quant = self._quantized_qkv_enabled
         if shared_quant:
-            from xllm.python.kernels_npu.quantization import dynamic_quant
+            from xllm_kernel.ops.quantization import dynamic_quant
 
             tokens, scale = dynamic_quant(hidden_states.flatten(0, 1).contiguous())
 
@@ -424,13 +407,6 @@ def agree_wan_load(
     if any(row[0] < 0 or row[1:] != rows[0][1:] for row in rows):
         raise RuntimeError("Wan load failed or inconsistent settings across TP/SP ranks") from error
     return device.type == "npu" and all(row[0] for row in rows)
-
-
-def _supports_mmar() -> bool:
-    _load_kernel_package()
-    from xllm_kernel.ops.collectives import has_matmul_all_reduce
-
-    return has_matmul_all_reduce()
 
 
 class _WanDownMMAR:
@@ -636,7 +612,7 @@ def load_transformer(
         has_down = any(
             f"blocks.{index}.ffn.net.2.weight" not in serialized_w8a8_tensors for index in range(config["num_layers"])
         )
-        if tp_comm_name is not None and has_down and _supports_mmar():
+        if tp_comm_name is not None and has_down and has_matmul_all_reduce():
             # The pipeline's first gather has already initialized TP on all ranks.
             comm_name = tp_comm_name()
         settings = (
@@ -676,7 +652,13 @@ def load_transformer(
         )
         if unsupported:
             raise ValueError(f"Unsupported Wan2.1 I2V W8A8 projection: {min(unsupported)}")
-    operations = ("wan_layer_norm_modulation", "wan_gated_residual", "wan_rotary_mul")
+    operations = (
+        "wan_layer_norm_modulation",
+        "wan_gated_residual",
+        "wan_rotary_mul",
+        "interleaved_rotary_mul",
+        "fusion_attention",
+    )
     if enable_mmar:
         operations += ("matmul_all_reduce",)
     if w8a8_enabled or serialized:
@@ -687,7 +669,7 @@ def load_transformer(
         operations += ("laser_attention",)
     if rainfusion is not None:
         operations += ("wan_rainfusion_attention",)
-    prepared = _load_kernel_package().initialize(device="npu", execution_mode="eager", operations=operations)
+    prepared = xllm_kernel.initialize(device="npu", execution_mode="eager", operations=operations)
     down_matmul = _WanDownMMAR(comm_name, prepared["matmul_all_reduce"].function) if enable_mmar else None
     norm_modulation = prepared["wan_layer_norm_modulation"]
     gated_residual = prepared["wan_gated_residual"].function

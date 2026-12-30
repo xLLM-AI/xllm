@@ -341,7 +341,7 @@ def test_moe_delegates_to_one_grouped_kernel_and_matches_all_expert_reference(
     selected: int,
     dtype: torch.dtype,
 ) -> None:
-    from xllm.python import kernels
+    import xllm_kernel
 
     torch.manual_seed(41)
     cfg = DeepseekV41Config.from_dict(
@@ -399,14 +399,14 @@ def test_moe_delegates_to_one_grouped_kernel_and_matches_all_expert_reference(
         partial.mul_(2)
 
     monkeypatch.setattr(distributed, "moe_ep_all_reduce", fake_all_reduce)
-    dispatched_kernel = kernels.grouped_moe_bf16
+    dispatched_kernel = xllm_kernel.grouped_moe_bf16
     kernel_calls: list[tuple[tuple, dict]] = []
 
     def recording_grouped_moe(*args: object, **kwargs: object) -> torch.Tensor:
         kernel_calls.append((args, kwargs))
         return dispatched_kernel(*args, **kwargs)
 
-    monkeypatch.setattr(kernels, "grouped_moe_bf16", recording_grouped_moe)
+    monkeypatch.setattr(xllm_kernel, "grouped_moe_bf16", recording_grouped_moe)
     with monkeypatch.context() as sync_guard:
         sync_guard.setattr(
             torch.Tensor,
@@ -599,9 +599,9 @@ def _make_ascend_lm(
     monkeypatch: pytest.MonkeyPatch,
     config: dict = _DSV41_ASCEND_CONFIG,
 ) -> DeepseekV41ForCausalLM:
-    from xllm.python import kernels
+    import xllm_kernel
 
-    monkeypatch.setattr(kernels, "prepare_quant_weight", lambda weight: weight, raising=False)
+    monkeypatch.setattr(xllm_kernel, "prepare_quant_weight", lambda weight: weight, raising=False)
     (tmp_path / "quant_model_description.json").write_text("{}")
     lm = DeepseekV41ForCausalLM(
         *split_parallel_config({**config, "dtype": "float32", "model_path": str(tmp_path)}), torch.device("cpu")

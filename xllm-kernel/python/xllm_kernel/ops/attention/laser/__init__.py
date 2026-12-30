@@ -26,7 +26,6 @@ OPERATION = Operation(
             implementations=(_MINDIESD_LASER,),
         ),
     ),
-    include_by_default=False,
 )
 OPERATIONS = (OPERATION,)
 

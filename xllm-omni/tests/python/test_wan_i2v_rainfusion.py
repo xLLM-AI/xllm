@@ -54,7 +54,7 @@ def test_wan_rainfusion_head_swap(
     with (
         patch.object(wan.WanI2VTransformer, "load_config", return_value=config),
         patch.object(wan, "load_component_weights"),
-        patch.object(wan._load_kernel_package(), "initialize", return_value=defaultdict(Mock)),
+        patch.object(wan.xllm_kernel, "initialize", return_value=defaultdict(Mock)),
     ):
         model = wan.load_transformer(
             "wan",

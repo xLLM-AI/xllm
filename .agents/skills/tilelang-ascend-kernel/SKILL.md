@@ -9,7 +9,7 @@ description: Use when the user wants to add, modify, debug, or review an xLLM Ti
 
 Use this skill when the task involves any of the following in the xLLM repo:
 
-- `xllm/python/kernels_npu/tilelang/*.py`
+- `xllm-kernel/python/xllm_kernel/ops/**/_tilelang/*.py`
 - `xllm/compiler/tilelang/targets/ascend/aot/*.py`
 - `xllm/core/kernels/npu/tilelang/*_wrapper.cpp`
 - `xllm/core/kernels/npu/tilelang/CMakeLists.txt`
@@ -71,7 +71,7 @@ Rules for semantic-preserving lowering:
 
 Follow this order:
 
-1. Implement `build_<kernel>_kernel(...)` under `xllm/python/kernels_npu/tilelang/`
+1. Implement `build_<kernel>_kernel(...)` under `xllm-kernel/python/xllm_kernel/ops/<family>/_tilelang/`
 2. Implement `generate_source(...)` in the matching `targets/ascend/aot/` descriptor
 3. Declare `DISPATCH_SCHEMA` and `SPECIALIZATIONS` in the AOT descriptor
 4. Run TileLang compilation once and inspect `registry.inc`
@@ -122,7 +122,7 @@ Use this path before changing wrapper code when you need to understand generated
 
 Prefer the narrowest command first:
 
-- `python -m py_compile xllm/python/kernels_npu/tilelang/<kernel>.py`
+- `python -m py_compile xllm-kernel/python/xllm_kernel/ops/<family>/_tilelang/_<kernel>.py`
 - `python -m py_compile xllm/compiler/tilelang/targets/ascend/aot/<kernel>.py`
 - `python xllm/compiler/tilelang_launcher.py compile-kernels --help`
 - `python setup.py test --test-name <wrapper_test_target> --device npu`
@@ -131,7 +131,7 @@ Prefer the narrowest command first:
 
 Read [tilelang_ascend_kernel_dev](https://docs.xllm-ai.com/en/dev_guide/tilelang_ascend_kernel_dev/) for mechanism details.
 Use `pack_uniform_decode_tokens` as the concrete template:
-- `xllm/python/kernels_npu/tilelang/pack_uniform_decode_tokens.py`
+- `xllm-kernel/python/xllm_kernel/ops/speculative/_tilelang/_pack_uniform_decode_tokens.py`
 - `xllm/compiler/tilelang/targets/ascend/aot/pack_uniform_decode_tokens.py`
 - `xllm/core/kernels/npu/tilelang/pack_uniform_decode_tokens_wrapper.cpp`
 - `xllm/core/kernels/npu/tilelang/CMakeLists.txt`

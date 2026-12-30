@@ -36,7 +36,6 @@ MINIMAX_M3_SPARSE_ATTENTION = Operation(
             implementations=("npu.tilelang.minimax_m3_sparse_attention",),
         ),
     ),
-    include_by_default=False,
 )
 MINIMAX_M3_QKNORM_ROPE_CACHE = Operation(
     OpContract(
@@ -54,7 +53,6 @@ MINIMAX_M3_QKNORM_ROPE_CACHE = Operation(
             implementations=("npu.tilelang.minimax_m3_qknorm_rope_cache",),
         ),
     ),
-    include_by_default=False,
 )
 OPERATIONS = (MINIMAX_M3_SPARSE_ATTENTION, MINIMAX_M3_QKNORM_ROPE_CACHE)
 

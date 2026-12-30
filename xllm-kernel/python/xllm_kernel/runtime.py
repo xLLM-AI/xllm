@@ -23,7 +23,7 @@ from importlib.util import find_spec
 from threading import RLock
 from types import MappingProxyType
 
-from xllm_kernel.catalog import load_operations
+from xllm_kernel.catalog import load_operations, operation_exports
 from xllm_kernel.platform import Platform, PlatformEnum
 from xllm_kernel.registry import KernelRegistry, PreparedKernel
 from xllm_kernel.selection import resolve_overrides, select_kernel
@@ -53,9 +53,11 @@ def initialize(
     Environment overrides take precedence over the mapping. Repeating the same
     effective configuration returns the same read-only mapping. A policy change
     requires a new worker, and forward execution never reselects or falls back.
-    With no explicit operation set, prepare the default catalog operations.
-    Opt-in operations require an explicit name. Models and standalone tools can
-    declare a subset so unused collectives do not require a process group.
+    By default, NPU workers export the public NPU APIs and select every
+    registered operation compatible with this execution mode. The returned
+    mapping lists executable bindings. Explicit requests and overrides must
+    be satisfied.
+    Standalone tools can request a subset to avoid loading unrelated backends.
     """
     global _prepared, _configuration
     platform = Platform.enum() if device is None else PlatformEnum(device)
@@ -66,18 +68,25 @@ def initialize(
         catalog = load_operations()
         names = tuple(op.contract.operation for op in catalog)
         choices = resolve_overrides(names, overrides)
-        requested = operations
-        if requested is None:
+        discover_npu = platform == PlatformEnum.NPU and operations is None
+        if discover_npu:
+            requested = tuple(
+                op.contract.operation for op in catalog if any(b.platform == platform for b in op.backends)
+            )
+        elif operations is None:
             requested = tuple(op.contract.operation for op in catalog if op.include_by_default)
+        else:
+            requested = operations
         if not requested or len(set(requested)) != len(requested) or set(requested) - set(names):
             raise ValueError(f"invalid kernel operation set: {requested!r}")
-        if set(overrides or {}) - set(requested):
+        required_overrides = choices if discover_npu else (overrides or {})
+        if set(required_overrides) - set(requested):
             raise ValueError("kernel overrides must target requested operations")
         selected = tuple(op for op in catalog if op.contract.operation in requested)
         choices = {name: value for name, value in choices.items() if name in requested}
         configuration = (device, execution_mode, tuple(sorted(requested)), tuple(sorted(choices.items())))
         if _prepared is not None:
-            if configuration != _configuration:
+            if configuration != _configuration or (operations is not None and set(requested) != _prepared.keys()):
                 raise RuntimeError("xllm_kernel is already initialized; restart the worker to change kernel policy")
             return _prepared
         if any(not any(b.platform == platform for b in op.backends) for op in selected):
@@ -102,7 +111,17 @@ def initialize(
                 import_module(backend.module)
             unavailable[operation.contract.operation] = tuple(excluded)
 
-        KernelRegistry.get().freeze()
+        registry = KernelRegistry.get()
+        registry.freeze()
+        if discover_npu:
+            available = {
+                spec.contract
+                for spec in registry.specs()
+                if spec.platform == platform and execution_mode in spec.execution_modes
+            }
+            selected = tuple(op for op in selected if op.contract in available or op.contract.operation in choices)
+            if not selected:
+                raise ValueError(f"no NPU kernels available for execution mode {execution_mode!r}")
         bindings = {}
         for operation in selected:
             name = operation.contract.operation
@@ -118,6 +137,12 @@ def initialize(
                 raise ValueError(f"{error}; unavailable backends: {details or 'none'}") from error
             bindings[name] = replace(plan, excluded=plan.excluded + unavailable[name])
         # Publish only after every operation has a valid binding.
+        if platform == PlatformEnum.NPU:
+            from xllm_kernel import _publish
+
+            exports = {name: plan.function for name, plan in bindings.items()}
+            exports.update(operation_exports(requested))
+            _publish(exports)
         for operation in selected:
             operation.prepared = bindings[operation.contract.operation]
         _configuration = configuration
