@@ -16,10 +16,11 @@ limitations under the License.
 
 #pragma once
 
+#include <folly/Expected.h>
 #include <folly/futures/Future.h>
 
 #include <memory>
-#include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -31,6 +32,12 @@ limitations under the License.
 #include "xllm/core/distributed_runtime/distributed_worker_manager.h"
 
 namespace xllm_omni {
+
+// Wait for every worker before returning the driver's media or a transport
+// error.
+folly::Expected<DiTForwardOutput, xllm::Status> execute_dit_generation(
+    const DiTForwardInput& input,
+    std::span<const std::unique_ptr<DiTWorkerTransport>> transports);
 
 class DiTEngine final {
  public:
@@ -44,10 +51,6 @@ class DiTEngine final {
                             std::vector<std::string> request_ids);
 
  private:
-  folly::SemiFuture<std::optional<DiTForwardOutput>> execute(
-      const DiTForwardInput& input,
-      int32_t first_rank,
-      int32_t worker_count);
   folly::Future<DiTForwardOutput> execute_conditioning(
       const DiTForwardInput& input,
       int32_t encoder_root_rank);

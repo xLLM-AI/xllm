@@ -33,6 +33,8 @@ class DiTWorkerTransport final {
                      const xllm::runtime::Options& options);
   folly::SemiFuture<std::optional<DiTForwardOutput>> execute_async(
       const DiTForwardInput& input);
+  // Query after generation completes: an oversized input switches to RPC.
+  bool uses_shared_memory_for_generation() const { return use_shared_memory_; }
 
  private:
   void execute(const DiTForwardInput& input,
