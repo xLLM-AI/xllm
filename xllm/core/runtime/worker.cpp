@@ -36,9 +36,7 @@ limitations under the License.
 #include "runtime/dspark_worker_impl.h"
 #include "runtime/eagle3_worker_impl.h"
 #include "runtime/embed_vlm_worker_impl.h"
-#include "runtime/embed_worker_impl.h"
 #include "runtime/forward_params.h"
-#include "runtime/llm_worker_impl.h"
 #include "runtime/mm_embed_vlm_worker_impl.h"
 #include "runtime/mtp_worker_impl.h"
 #include "runtime/suffix_worker_impl.h"
@@ -73,13 +71,10 @@ Worker::Worker(const ParallelArgs& parallel_args,
     } else {
       LOG(FATAL) << "Unsupported speculative decoding algorithm: " << algorithm;
     }
-  } else if (worker_type == WorkerType::LLM) {
-    impl_ = new LLMWorkerImpl(parallel_args, device, options);
-  } else if (worker_type == WorkerType::VLM) {
+  } else if (worker_type == WorkerType::LLM || worker_type == WorkerType::VLM) {
     impl_ = new VLMWorkerImpl(parallel_args, device, options);
-  } else if (worker_type == WorkerType::ELM) {
-    impl_ = new EmbedWorkerImpl(parallel_args, device, options);
-  } else if (worker_type == WorkerType::EVLM) {
+  } else if (worker_type == WorkerType::ELM ||
+             worker_type == WorkerType::EVLM) {
     impl_ = new EmbedVLMWorkerImpl(parallel_args, device, options);
   } else if (worker_type == WorkerType::MMEVLM) {
     impl_ = new MMEmbedVLMWorkerImpl(parallel_args, device, options);

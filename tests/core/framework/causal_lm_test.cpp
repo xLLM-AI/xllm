@@ -76,6 +76,20 @@ TEST(CausalLMWeightStorageTest, ReturnsLiveNestedModuleParameters) {
   EXPECT_EQ(projection->forward(torch::ones({1, 3})).item<float>(), 3.0f);
 }
 
+TEST(CausalLMImplTest, OnlyExplicitExpertMigrationSupportEnablesEplb) {
+  class MigratingModel : public TwoArgLogitsModel {
+   public:
+    bool supports_eplb() const { return true; }
+  };
+  const auto options = torch::TensorOptions().device(torch::kCPU);
+  CausalLMImpl<std::shared_ptr<TwoArgLogitsModel>> plain(
+      std::make_shared<TwoArgLogitsModel>(), options);
+  CausalLMImpl<std::shared_ptr<MigratingModel>> migrating(
+      std::make_shared<MigratingModel>(), options);
+  EXPECT_FALSE(plain.supports_eplb());
+  EXPECT_TRUE(migrating.supports_eplb());
+}
+
 class CausalLMImplLogitsWithHiddenTest : public ::testing::Test {
  protected:
   CausalLMImpl<std::shared_ptr<TwoArgLogitsModel>> lm_{
