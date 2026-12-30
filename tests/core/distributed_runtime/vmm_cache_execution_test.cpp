@@ -180,7 +180,10 @@ class VmmCacheExecutionTest : public ::testing::Test {
         /*max_virtual_pages=*/2));
   }
 
-  void run(KVCachePlan plan, size_t pages_per_group, Placement placement) {
+  void run(const ModelArgs& args,
+           KVCachePlan plan,
+           size_t pages_per_group,
+           Placement placement) {
     SCOPED_TRACE(static_cast<int32_t>(placement));
     const bool use_vmm = placement != Placement::STATIC;
     const bool elastic = placement == Placement::ELASTIC;
@@ -247,7 +250,7 @@ class VmmCacheExecutionTest : public ::testing::Test {
       ASSERT_TRUE(tensor.defined());
       EXPECT_EQ(tensor.scalar_type(), torch::kBFloat16);
     }
-    exercise_prefix_reuse(options, *coordinator, caches, history, state);
+    exercise_prefix_reuse(args, options, *coordinator, caches, history, state);
     if (use_vmm) {
       // The manager has released its padding block, so every page can return.
       ASSERT_TRUE(
@@ -260,7 +263,8 @@ class VmmCacheExecutionTest : public ::testing::Test {
     }
   }
 
-  void exercise_prefix_reuse(const KVCacheManager::Options& options,
+  void exercise_prefix_reuse(const ModelArgs& args,
+                             const KVCacheManager::Options& options,
                              DistributedVmmCoordinator& coordinator,
                              std::vector<KVCache>& caches,
                              const Tensors& history,
@@ -276,6 +280,11 @@ class VmmCacheExecutionTest : public ::testing::Test {
       EXPECT_EQ(pool_.num_committed(),
                 elastic ? pages_per_group : 2 * pages_per_group);
     }
+    const auto prepare_input = [&](Sequence& seq, uint32_t token_budget) {
+      Batch batch;
+      batch.add(&seq, token_budget);
+      return batch.prepare_forward_input(args);
+    };
     // Block zero is padding, so the last token crosses into a second group.
     const size_t tokens = options.num_blocks() / 2 * kBlockSize;
     const std::vector<int32_t> prompt(tokens + 1, 17);
@@ -289,7 +298,12 @@ class VmmCacheExecutionTest : public ::testing::Test {
     fill_rows(state, checkpoint, 11);
     compare_rows(history, prefix, prefix_reference_);
     compare_rows(state, checkpoint, state_reference_);
-    source.kv_state().set_kv_cache_tokens_num(kBlockSize);
+    {
+      const auto input = prepare_input(source, kBlockSize);
+      const auto& slots = input.input_params.attention.device.new_cache_slots;
+      ASSERT_EQ(slots.numel(), kBlockSize);
+      EXPECT_EQ(slots[0].item<int32_t>(), prefix * kBlockSize);
+    }
     // Advancing past the chunk publishes the recurrent checkpoint.
     ASSERT_TRUE(manager.allocate(&source, kBlockSize + 1));
     manager.deallocate(&source);
@@ -327,21 +341,27 @@ class VmmCacheExecutionTest : public ::testing::Test {
       ASSERT_EQ(blocks.size(), tokens / kBlockSize);
       ASSERT_EQ(blocks.front().id(), prefix);
       const int32_t last = blocks.back().id();
+      auto input = prepare_input(seq, tokens - kBlockSize);
+      const auto& slots = input.input_params.attention.device.new_cache_slots;
+      ASSERT_EQ(slots.numel(), tokens - kBlockSize);
+      ASSERT_EQ(slots[-1].item<int32_t>(), (last + 1) * kBlockSize - 1);
       fill_rows(history, last, 21);
       compare_rows(history, last, growth_reference_);
       compare_rows(history, prefix, prefix_reference_);
       if (!state.empty()) {
-        const auto slots = seq.kv_state().blocks(BlockType::LINEAR);
-        ASSERT_EQ(slots.size(), 2u);
-        const int32_t read = slots.front().id();
-        const int32_t live = seq.get_linear_state_slot_id();
-        ASSERT_EQ(read, checkpoint);
+        ASSERT_EQ(seq.kv_state().num_blocks(BlockType::LINEAR), 2u);
+        const auto& embedding = input.input_params.embedding;
+        ASSERT_EQ(embedding.linear_state_read_ids,
+                  (std::vector<int32_t>{checkpoint}));
+        ASSERT_EQ(embedding.linear_state_ids.size(), 1u);
+        const int32_t live = embedding.linear_state_ids.front();
+        ASSERT_EQ(live, seq.get_linear_state_slot_id());
         ASSERT_GE(live, 0);
-        ASSERT_NE(live, read);
+        ASSERT_NE(live, checkpoint);
         std::vector<int64_t> validity{0};
         restore_linear_state_slots(caches,
-                                   {live},
-                                   {read},
+                                   embedding.linear_state_ids,
+                                   embedding.linear_state_read_ids,
                                    validity,
                                    /*reads_distinct_state=*/false);
         EXPECT_EQ(validity.front(), 1);
@@ -350,7 +370,14 @@ class VmmCacheExecutionTest : public ::testing::Test {
         compare_rows(state, checkpoint, state_reference_);
       }
       manager.deallocate_without_cache(&seq);
+      EXPECT_FALSE(seq.kv_state().has_any_blocks());
       if (use_vmm) {
+        // Cancellation drops the sequence, but the exported forward input
+        // still owns the private page group until execution releases it.
+        allocator.trim_kv_cache(kTarget, /*dp_rank=*/0);
+        ASSERT_EQ(pool_.num_available(), 0u);
+        compare_rows(history, last, growth_reference_);
+        input.runtime.cache_lease.reset();
         allocator.trim_kv_cache(kTarget, /*dp_rank=*/0);
         pool_.trim_idle();
         EXPECT_EQ(pool_.num_active() - pool_.num_available(), pages_per_group);
@@ -532,13 +559,14 @@ class VmmCacheExecutionTest : public ::testing::Test {
     const int32_t c128 = source.kv_state().blocks(BlockType::C128).back().id();
     manager->deallocate(&source);
 
-    Sequence replay = make_sequence(prompt);
-    manager->allocate_shared(&replay);
-    ASSERT_EQ(replay.kv_cache_tokens_num(), kCheckpoint);
-    ASSERT_EQ(replay.kv_state().blocks(BlockType::C4).back().id(), c4);
-    ASSERT_EQ(replay.kv_state().blocks(BlockType::C128).back().id(), c128);
-    ASSERT_TRUE(manager->allocate(&replay));
-    {
+    for (int replay_index = 0; replay_index < 2; ++replay_index) {
+      SCOPED_TRACE(replay_index);
+      Sequence replay = make_sequence(prompt);
+      manager->allocate_shared(&replay);
+      ASSERT_EQ(replay.kv_cache_tokens_num(), kCheckpoint);
+      ASSERT_EQ(replay.kv_state().blocks(BlockType::C4).back().id(), c4);
+      ASSERT_EQ(replay.kv_state().blocks(BlockType::C128).back().id(), c128);
+      ASSERT_TRUE(manager->allocate(&replay));
       Batch batch(&replay);
       const auto input = batch.prepare_forward_input(args);
       Tensors growth;
@@ -547,6 +575,7 @@ class VmmCacheExecutionTest : public ::testing::Test {
       compare_rows(growth, /*row=*/0, growth_reference_);
       compare_rows(prefix, /*row=*/0, prefix_reference_);
       manager->deallocate_without_cache(&replay);
+      EXPECT_FALSE(replay.kv_state().has_any_blocks());
       if (use_vmm) {
         // C128 still shares padding's page. Check its handles as well as
         // physical residency while only the forward owns the new blocks.
@@ -556,7 +585,7 @@ class VmmCacheExecutionTest : public ::testing::Test {
           EXPECT_EQ(partition.blocks.used_blocks > 0,
                     partition.retention == CacheRetention::HISTORY);
         }
-        if (!elastic) {
+        if (!elastic && replay_index == 1) {
           EXPECT_FALSE(manager->evict_device_prefix_cache());
         }
         EXPECT_EQ(pool_.num_active() - pool_.num_available(),
@@ -684,8 +713,9 @@ class VmmCacheExecutionTest : public ::testing::Test {
                   61);
         compare_rows(
             checkpoint_rows(resumed), kBlockSize - 1, prefix_reference_);
+        manager->deallocate_without_cache(&resumed);
+        EXPECT_FALSE(resumed.kv_state().has_any_blocks());
       }
-      manager->deallocate_without_cache(&resumed);
     }
     if (use_vmm) {
       // A missing C2 group must move both histories to the preceding
@@ -716,6 +746,9 @@ class VmmCacheExecutionTest : public ::testing::Test {
           coordinator->vmm_kv_page_allocator().unregister_model(kTarget));
       pool_.trim_idle();
       EXPECT_EQ(pool_.num_available(), pool_.num_active());
+      EXPECT_EQ(pool_.num_committed(), elastic ? 0u : kPadding + 5);
+      EXPECT_EQ(coordinator->get_worker_free_page_counts(),
+                (std::vector<size_t>{kPadding + 5}));
     }
   }
 
@@ -754,6 +787,20 @@ class VmmCacheExecutionTest : public ::testing::Test {
     }
     if (use_vmm) {
       EXPECT_EQ(pool_.num_active() - pool_.num_available(), padding + 1);
+      // C1 still fits on its mapped page. Leave just two pages for the
+      // three C2 sources and retry the same pair after the failed growth.
+      const auto held = pool_.allocate_pages_from_right(2);
+      ASSERT_EQ(held.size(), 2u);
+      EXPECT_FALSE(manager->allocate(&seq, kTokens + 1));
+      pool_.release_reserved_pages(held);
+      EXPECT_EQ(seq.kv_cache_tokens_num(), kTokens);
+      EXPECT_EQ(seq.kv_state().num_blocks(BlockType::C1), 30u);
+      EXPECT_EQ(seq.kv_state().num_blocks(BlockType::C2), 15u);
+      EXPECT_EQ(pool_.num_active() - pool_.num_available(), padding + 1);
+      EXPECT_EQ(coordinator->get_worker_free_page_counts(),
+                (std::vector<size_t>{4}));
+      DistributedVmmCoordinatorTestPeer::refresh_worker_capacity_snapshot(
+          *coordinator);
     }
     for (size_t offset = 0; offset < 2; ++offset) {
       ASSERT_TRUE(manager->allocate(&seq, kTokens + offset + 1));
@@ -800,6 +847,8 @@ class VmmCacheExecutionTest : public ::testing::Test {
       pool_.trim_idle();
       EXPECT_EQ(pool_.num_available(), pool_.num_active());
       EXPECT_EQ(pool_.num_committed(), elastic ? 0u : padding + 5);
+      EXPECT_EQ(coordinator->get_worker_free_page_counts(),
+                (std::vector<size_t>{padding + 5}));
     }
   }
 
@@ -878,14 +927,15 @@ TEST_F(VmmCacheExecutionTest, Glm53SharesIndexAndMapsMtpTogether) {
       .index_topk_pattern("FS");
   KVCachePlan plan;
   plan.capacity = KVCacheEstimator(args).estimate(estimate_);
-  args.model_type("glm_moe_dsa_mtp").n_layers(1).index_topk_pattern("F");
+  auto draft_args = args;
+  draft_args.model_type("glm_moe_dsa_mtp").n_layers(1).index_topk_pattern("F");
   estimate_.cache_namespace = CacheNamespace::SPEC_DRAFT;
-  plan.draft_capacity = KVCacheEstimator(args).estimate(estimate_);
+  plan.draft_capacity = KVCacheEstimator(draft_args).estimate(estimate_);
   // Per 64-wide RoPE page: 8 latent pages and 2 INDEX pages per owner.
   plan.capacity.n_blocks(2 * page_size_ / (kBlockSize * 64 * sizeof(uint16_t)));
   for (const Placement mode :
        {Placement::STATIC, Placement::FIXED, Placement::ELASTIC}) {
-    ASSERT_NO_FATAL_FAILURE(run(plan, /*pages_per_group=*/20 + 11, mode));
+    ASSERT_NO_FATAL_FAILURE(run(args, plan, /*pages_per_group=*/20 + 11, mode));
   }
 }
 
@@ -915,7 +965,7 @@ TEST_F(VmmCacheExecutionTest, Qwen38KeepsRecurrentStateResident) {
                          (kBlockSize * 2 * 256 * sizeof(uint16_t)));
   for (const Placement mode :
        {Placement::STATIC, Placement::FIXED, Placement::ELASTIC}) {
-    ASSERT_NO_FATAL_FAILURE(run(plan, /*pages_per_group=*/2, mode));
+    ASSERT_NO_FATAL_FAILURE(run(args, plan, /*pages_per_group=*/2, mode));
   }
 }
 
