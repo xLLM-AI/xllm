@@ -29,7 +29,8 @@ class SlidingWindowBlockManager : public BlockManagerImpl {
                                       size_t limit) const override;
   std::optional<CacheGrowthReservation> reserve_window_blocks(
       size_t count,
-      const Slice<Block>& expired) override;
+      const Slice<Block>& expired,
+      WindowAllocation allocation = WindowAllocation::PREFER_FREE) override;
 
   // Gap-tolerant SWA probe. Delegates to LinearStatePrefixCache::match; see
   // that class for the shape returned. Composite owns the tail-continuity

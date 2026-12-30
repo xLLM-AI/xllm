@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <glog/logging.h>
 
+#include <span>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -37,13 +38,14 @@ class VmmKVTensorAllocator final : public KVTensorAllocator {
                 const std::string& model_id,
                 VmmKVPartition partition,
                 const CacheAllocationRow& row,
+                std::span<const int32_t> layers,
                 int64_t num_blocks) {
-    if (row.layers().empty() ||
+    if (layers.empty() ||
         VmmKVLayout::placement(row.role()) == CachePlacement::RESIDENT) {
       return;
     }
     std::vector<bool> owned(num_layers_, false);
-    for (int32_t layer : row.layers()) {
+    for (int32_t layer : layers) {
       owned.at(layer) = true;
     }
     auto tensors = registry.create_tensors(model_id,
@@ -56,12 +58,12 @@ class VmmKVTensorAllocator final : public KVTensorAllocator {
     // Views share their physical row and never reserve a second region.
     for (const auto& view : row.views()) {
       std::vector<torch::Tensor> aliases(num_layers_);
-      for (int32_t layer : row.layers()) {
+      for (int32_t layer : layers) {
         aliases[layer] = tensors[layer].narrow(-1, view.offset, view.width);
       }
-      bind(view.role, row.layers(), std::move(aliases));
+      bind(view.role, layers, std::move(aliases));
     }
-    bind(row.role(), row.layers(), std::move(tensors));
+    bind(row.role(), layers, std::move(tensors));
   }
 
   void begin_layer(int64_t layer_id) override {
@@ -89,9 +91,9 @@ class VmmKVTensorAllocator final : public KVTensorAllocator {
 
  private:
   void bind(KVCacheTensorRole role,
-            const std::vector<int32_t>& layers,
+            std::span<const int32_t> layers,
             std::vector<torch::Tensor> tensors) {
-    // Distinct history partitions own the same role on disjoint layers.
+    // Multiple rows and table slots can own the same role on disjoint layers.
     const auto [it, inserted] = tensors_.try_emplace(role, std::move(tensors));
     if (inserted) {
       return;
@@ -125,16 +127,21 @@ std::shared_ptr<KVTensorAllocator> create_vmm_kv_tensor_allocator(
   }
 
   auto allocator = std::make_shared<VmmKVTensorAllocator>(layout.num_layers());
-  for (const auto& slot : layout.cache_tables().history()) {
+  for (const auto& slot : layout.cache_tables().slots()) {
     // The wire shape keeps both counts even if the first history is absent.
     const bool first_pool =
         slot.pool == BlockType::C1 || slot.pool == BlockType::C4;
-    const int64_t blocks = counts.at(first_pool ? 1 : 2);
+    const int64_t blocks = slot.pool == BlockType::SWA
+                               ? counts.at(0)
+                               : counts.at(first_pool ? 1 : 2);
     const VmmKVPartition partition{cache_namespace, slot.partition_id.ordinal};
     for (const auto& row : layout.allocation_rows()) {
-      if (row.pool() == slot.pool) {
-        allocator->bind_row(registry, model_id, partition, row, blocks);
-      }
+      allocator->bind_row(registry,
+                          model_id,
+                          partition,
+                          row,
+                          layout.layers_for_slot(slot, row),
+                          blocks);
     }
   }
   return allocator;
@@ -165,7 +172,8 @@ std::shared_ptr<KVTensorAllocator> create_vmm_kv_tensor_allocator(
     int64_t num_blocks) {
   auto allocator = std::make_shared<VmmKVTensorAllocator>(num_layers);
   for (const auto& row : rows) {
-    allocator->bind_row(registry, model_id, partition, row, num_blocks);
+    allocator->bind_row(
+        registry, model_id, partition, row, row.layers(), num_blocks);
   }
   return allocator;
 }

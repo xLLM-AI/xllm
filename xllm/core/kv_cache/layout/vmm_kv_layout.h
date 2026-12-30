@@ -27,9 +27,8 @@ namespace xllm {
 
 class KVCacheCapacity;
 
-// Compute resident bytes and history capacity from the physical tensor rows.
-// A speculative pair shares a block ID space. Compressed histories instead
-// map independent tensor ranges covering the same span of source tokens.
+// A speculative pair shares a block ID space. Grouped attention maps each
+// window with its compressor state and each history at its own token stride.
 class VmmKVLayout final {
  public:
   explicit VmmKVLayout(const KVCacheCapacity& capacity);
@@ -43,9 +42,9 @@ class VmmKVLayout final {
   size_t block_capacity(size_t physical_page_budget, size_t page_size) const;
 
   // Minimum footprint for a partition, including its padding block.
-  size_t history_pages(uint32_t ordinal,
-                       size_t live_blocks,
-                       size_t page_size) const;
+  size_t partition_pages(uint32_t ordinal,
+                         size_t live_blocks,
+                         size_t page_size) const;
 
   // Only flat K/V tensors share a logical page boundary.
   VmmKVPageLayout page_layout(size_t page_size) const;
@@ -53,19 +52,21 @@ class VmmKVLayout final {
   void validate_pd_page_size(size_t page_size) const;
 
  private:
-  class HistoryTensor final {
+  class PartitionTensor final {
    public:
     uint32_t ordinal;
     size_t block_bytes;
     size_t layers;
-    size_t blocks_per_unit;
+    size_t blocks_per_unit = 1;
 
     size_t pages(size_t blocks, size_t page_size) const;
   };
 
   int64_t resident_bytes_ = 0;
+  size_t window_blocks_ = 0;
+  std::vector<PartitionTensor> windows_;
   // A grouped unit spans one block of the coarsest history.
-  std::vector<HistoryTensor> history_;
+  std::vector<PartitionTensor> history_;
   size_t blocks_per_unit_ = 1;
   std::vector<size_t> tensor_block_bytes_;
   std::vector<size_t> tensor_counts_;

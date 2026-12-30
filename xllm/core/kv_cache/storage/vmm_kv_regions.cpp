@@ -87,6 +87,15 @@ VmmKVRegions::TensorRegions& VmmKVRegions::tensor_regions(
       return indices_;
     case KVCacheTensorRole::INDEX_SCALE:
       return index_scales_;
+    case KVCacheTensorRole::WINDOW:
+      return window_;
+    case KVCacheTensorRole::KV_STATE:
+    case KVCacheTensorRole::SCORE_STATE:
+    case KVCacheTensorRole::INDEX_KV_STATE:
+    case KVCacheTensorRole::INDEX_SCORE_STATE:
+    case KVCacheTensorRole::COMPRESS_STATE:
+    case KVCacheTensorRole::COMPRESS_INDEX_STATE:
+      return compressor_states_.emplace_back();
     default:
       LOG(FATAL) << "Unsupported virtual cache storage: " << role.to_string();
       return keys_;
@@ -220,7 +229,8 @@ void VmmKVRegions::append_pages(const TensorRegions& storage,
 bool VmmKVRegions::prepare_blocks(BlockChanges& changes,
                                   Operation operation,
                                   bool require_change) {
-  if (mapping_unit_ == MappingUnit::PAGE || keys_.owners == 0) {
+  if (mapping_unit_ == MappingUnit::PAGE ||
+      (keys_.owners == 0 && window_.owners == 0)) {
     return false;
   }
   auto& block_ids = changes.block_ids;
@@ -245,12 +255,17 @@ bool VmmKVRegions::prepare_blocks(BlockChanges& changes,
     return true;
   }
 
-  const auto tensors = {&keys_, &values_, &indices_, &index_scales_};
+  const auto tensors = {&keys_, &values_, &indices_, &index_scales_, &window_};
   changes.pages.reserve(block_ids.size());
-  changes.ranges.reserve(tensors.size());
+  changes.ranges.reserve(tensors.size() + compressor_states_.size());
   for (auto* storage : tensors) {
     if (storage->owners != 0) {
       collect_block_pages(*storage, changes, operation);
+    }
+  }
+  for (auto& storage : compressor_states_) {
+    if (storage.owners != 0) {
+      collect_block_pages(storage, changes, operation);
     }
   }
   return true;

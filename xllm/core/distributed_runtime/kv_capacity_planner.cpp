@@ -29,6 +29,7 @@ limitations under the License.
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/load_config.h"
 #include "core/framework/config/speculative_config.h"
+#include "core/framework/model/model_type.h"
 #include "core/kv_cache/layout/model_cache_layout.h"
 #include "core/kv_cache/layout/vmm_kv_layout.h"
 #include "core/platform/platform.h"
@@ -108,7 +109,11 @@ KVCacheEstimateContext KVCapacityPlanner::observe_memory() const {
     if (config.enable_vmm_kvcache()) {
       const int64_t encoder_bytes =
           options_.encoder_cache_size_bytes(model_args_);
-      int64_t initial_bytes = std::numeric_limits<int64_t>::max();
+      // Grouped windows and accumulators now grow from the same arena as
+      // history. Only padding is mapped at startup. Hybrid models still
+      // allocate their entire recurrent state before the pool can grow.
+      const bool grouped = is_deepseek_v4_family(model_args_.model_type());
+      int64_t budget = std::numeric_limits<int64_t>::max();
       for (const KVCacheMemorySnapshot& memory : context.worker_memory) {
         const VmmArenaCapacity arena = calculate_vmm_arena_capacity(
             memory.available_memory,
@@ -117,11 +122,10 @@ KVCacheEstimateContext KVCapacityPlanner::observe_memory() const {
             config.vmm_elastic(),
             config.max_cache_size(),
             reserved_memory_bytes_ + encoder_bytes);
-        initial_bytes = std::min(initial_bytes, arena.initial_bytes);
+        budget = std::min(budget,
+                          grouped ? arena.maximum_bytes : arena.initial_bytes);
       }
-      // Persistent states must fit startup memory, rather than the larger
-      // virtual arena that an elastic pool can grow into later.
-      context.virtual_memory_cache_size = initial_bytes;
+      context.virtual_memory_cache_size = budget;
     }
   }
   return context;
@@ -182,8 +186,8 @@ std::optional<VmmKVLayout> KVCapacityPlanner::prepare_virtual_memory(
     layout.append(VmmKVLayout(*draft));
   }
   const int64_t resident_bytes = layout.resident_bytes();
-  CHECK(!virtual_weights || resident_bytes == 0)
-      << "Virtual weight memory does not support resident window or hybrid "
+  CHECK(!virtual_weights || (!grouped && resident_bytes == 0))
+      << "Virtual weight memory does not support grouped or hybrid "
          "linear-state caches.";
 
   const size_t page_size = config.phy_page_granularity_size();
@@ -208,7 +212,7 @@ std::optional<VmmKVLayout> KVCapacityPlanner::prepare_virtual_memory(
       static_cast<int64_t>(layout.block_capacity(total_pages, page_size));
   if (grouped) {
     CHECK_GT(blocks, 0)
-        << "DeepSeek V4 page budget cannot cover history and padding";
+        << "DeepSeek V4 page budget cannot cover windows, history and padding";
     for (const auto& slot : target.model_layout()->cache_tables().history()) {
       const int64_t count = blocks / slot.compression_ratio;
       switch (slot.pool) {

@@ -27,8 +27,8 @@ limitations under the License.
 
 namespace xllm {
 
-// All history partitions on a rank grow in one transaction. A block is
-// identified by both its partition and its ID within that partition.
+// All window and history partitions on a rank grow in one transaction. A block
+// is identified by both its partition and its ID within that partition.
 class VmmKVBlockPool final {
  public:
   VmmKVBlockPool(VmmKVPageAllocator& allocator,
@@ -44,14 +44,17 @@ class VmmKVBlockPool final {
   struct Growth {
     BlockManager& leaf;
     CacheGrowthReservation& reservation;
+    Slice<Block> expired = {};
   };
 
   void reserve_padding(VmmKVBlocks padding);
-  bool reserve_growth(std::span<const Growth> growth);
+  bool reserve_growth(std::span<const Growth> growth,
+                      std::span<BlockManager* const> prefix_partitions = {});
   void release(VmmKVBlocks blocks);
 
  private:
   bool reserve(VmmKVBlocks blocks);
+  bool map_growth(std::span<const Growth> growth);
 
   VmmKVPageAllocator& allocator_;
   const std::string model_id_;
@@ -59,13 +62,14 @@ class VmmKVBlockPool final {
   VmmKVBlocks padding_;
 };
 
-// Logical IDs and prefix ownership follow the ordinary history allocator.
+// The underlying manager retains its history or window recycling rules.
 // The final alias retires the worker mapping before the ID can be reused.
-class VmmHistoryBlockManager final : public BlockManagerImpl {
+template <typename Base>
+class VmmPartitionBlockManager final : public Base {
  public:
-  explicit VmmHistoryBlockManager(const Options& options)
-      : BlockManagerImpl(options) {}
-  ~VmmHistoryBlockManager() override;
+  explicit VmmPartitionBlockManager(const BlockManager::Options& options)
+      : Base(options) {}
+  ~VmmPartitionBlockManager() override;
 
   std::vector<Block> allocate(size_t count,
                               SlabPlacement* placement = nullptr) override;

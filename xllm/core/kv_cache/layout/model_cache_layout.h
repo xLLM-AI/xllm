@@ -20,6 +20,7 @@ limitations under the License.
 
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -169,6 +170,8 @@ class ModelCacheLayout final {
   const std::vector<CacheAllocationRow>& allocation_rows() const {
     return allocation_rows_;
   }
+  std::span<const int32_t> layers_for_slot(const CacheTableSlot& slot,
+                                           const CacheAllocationRow& row) const;
   int64_t bytes_per_unit(BlockType pool) const;
   // Standard layouts have at most one physical tensor for each role.
   const CacheAllocationRow* find_standard_row(KVCacheTensorRole role) const;
