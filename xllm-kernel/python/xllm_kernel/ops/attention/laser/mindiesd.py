@@ -37,3 +37,39 @@ def laser_attention(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor,
         use_env_override=False,
     )
     return output * _INPUT_SCALE
+
+
+def packed_laser_attention(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, scale: float) -> torch.Tensor:
+    """Fuse input packing for supported Wan self-attention shapes on MindIE-SD 3.3.4."""
+    batch, heads, tokens, dim = query.shape
+    if (
+        batch != 1
+        or heads not in (5, 10)
+        or dim != 128
+        or not 4096 <= tokens <= 219600
+        or any(
+            tensor.dtype != torch.bfloat16 or tensor.shape != query.shape or not tensor.transpose(1, 2).is_contiguous()
+            for tensor in (query, key, value)
+        )
+    ):
+        return laser_attention(query, key, value, scale)
+
+    # Only the packed path requires Triton and the version-specific SDK internals.
+    from mindiesd.layers import _custom_ops
+    from mindiesd.layers.flash_attn.ascend_laser_attention import MAX_TOKEN, AscendLaserAttention
+
+    from .triton._pack import _pack
+
+    # attention_forward infers KV length from shape. Pass the real suffix
+    # length to the SDK op so padded keys are excluded from the softmax.
+    padding = -tokens % 256
+    padded = tokens + padding
+    _, output = _custom_ops.laser_attention(
+        _pack(query, padded, input_scale=_INPUT_SCALE),
+        _pack(key, padded, input_scale=_INPUT_SCALE),
+        _pack(value, padded, input_scale=_INPUT_SCALE, is_value=True),
+        scale_value=scale * _INPUT_SCALE**2,
+        head_num=heads,
+        pre_tokens=padding or MAX_TOKEN,
+    )
+    return AscendLaserAttention.la_postprocess_output(output, query.dtype, tokens, dim) * _INPUT_SCALE

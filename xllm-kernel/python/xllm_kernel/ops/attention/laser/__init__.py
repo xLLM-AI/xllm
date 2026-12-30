@@ -60,6 +60,6 @@ def wan_laser_attention(
     if prepared.spec.name != _MINDIESD_LASER or not supports_wan_laser_packing(device):
         return prepared.function
 
-    from ._wan import packed_laser_attention
+    from .mindiesd import packed_laser_attention
 
     return packed_laser_attention

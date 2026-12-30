@@ -91,15 +91,19 @@ def _check_wan_laser(_: int) -> None:
 
     device = torch.device("npu:0")
     laser = laser_ops.wan_laser_attention(device)
-    from xllm_kernel.ops.attention.laser import _wan
+    from xllm_kernel.ops.attention.laser import mindiesd
+    from xllm_kernel.ops.attention.laser.triton import _pack as pack_module
 
-    assert laser is _wan.packed_laser_attention
+    assert laser is mindiesd.packed_laser_attention
 
     # Exercise the actual dispatch without allocating a video-sized tensor.
     def meta_input(tokens: int, heads: int = 5) -> torch.Tensor:
         return torch.empty(1, tokens, heads, 128, dtype=torch.bfloat16, device="meta").transpose(1, 2)
 
-    with patch.object(_wan, "_pack", side_effect=AssertionError), patch.object(_wan, "laser_attention") as standard:
+    with (
+        patch.object(pack_module, "_pack", side_effect=AssertionError),
+        patch.object(mindiesd, "laser_attention") as standard,
+    ):
         for tokens, heads in ((4095, 5), (219601, 10), (4096, 8)):
             tensor = meta_input(tokens, heads)
             assert laser(tensor, tensor, tensor, 128**-0.5) is standard.return_value
@@ -112,7 +116,7 @@ def _check_wan_laser(_: int) -> None:
         for tokens, heads in ((4096, 5), (4097, 10), (4351, 5)):
             inputs = [torch.randn(1, tokens, heads, 128, generator=generator).bfloat16().npu() for _ in range(3)]
             expected = _attention(*inputs, laser=kernel.function)
-            with patch.object(_wan, "_pack", wraps=_wan._pack) as pack:
+            with patch.object(pack_module, "_pack", wraps=pack_module._pack) as pack:
                 actual = _attention(*inputs, laser=laser)
             assert pack.call_count == 3
             assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
@@ -120,7 +124,7 @@ def _check_wan_laser(_: int) -> None:
     tensor = inputs[0].transpose(1, 2)
     short = tensor[:, :, :2048]
     half = tensor.half()
-    with torch.inference_mode(), patch.object(_wan, "_pack", side_effect=AssertionError):
+    with torch.inference_mode(), patch.object(pack_module, "_pack", side_effect=AssertionError):
         for inputs in ((short,) * 3, (half,) * 3, (tensor, tensor, tensor.contiguous())):
             expected = kernel.function(*inputs, scale=128**-0.5)
             actual = laser(*inputs, scale=128**-0.5)
