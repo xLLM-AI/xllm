@@ -40,7 +40,6 @@ cc_library(
     schedule_overlap_state.h
     executor_impl.h
     executor_impl_factory.h
-    multimodal_llm_executor_impl.h
     base_executor_impl.h
     graph_execution_input.h
     $<$<BOOL:${USE_NPU}>:acl_graph_executor_impl.h>
@@ -78,7 +77,6 @@ cc_library(
     schedule_overlap_state.cpp
     executor_impl_factory.cpp
     base_executor_impl.cpp
-    multimodal_llm_executor_impl.cpp
     graph_execution_input.cpp
     $<$<BOOL:${USE_NPU}>:acl_graph_executor_impl.cpp>
     $<$<BOOL:${USE_NPU}>:acl_graph_persistent_param.cpp>

@@ -16,8 +16,8 @@ cc_test(
 
 cc_test(
   NO_NPU_RUNTIME
-  NAME multimodal_llm_executor_impl_test
-  SRCS multimodal_llm_executor_impl_test.cpp
+  NAME executor_test
+  SRCS executor_test.cpp
   DEPS :runtime GTest::gtest_main
 )
 
