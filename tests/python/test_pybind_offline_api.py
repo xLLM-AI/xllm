@@ -30,7 +30,7 @@ from xllm.pybind.params import SamplingParams
 
 
 def test_unified_offline_model_loading(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    (tmp_path / "config.json").write_text('{"model_type":"qwen2_vl"}', encoding="utf-8")
+    (tmp_path / "config.json").write_text('{"model_type":"qwen3_vl"}', encoding="utf-8")
     master = Mock()
     monkeypatch.setattr(llm, "LLMMaster", master)
     model_path = str(tmp_path)

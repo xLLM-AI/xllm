@@ -37,7 +37,7 @@ def test_context_parallel_cli() -> None:
 
 @pytest.mark.parametrize(
     "api_module,api_name,model_type",
-    [(llm, "LLM", "qwen3"), (llm, "LLM", "qwen2_vl"), (embedding, "Embedding", "qwen3")],
+    [(llm, "LLM", "qwen3"), (llm, "LLM", "qwen3_vl"), (embedding, "Embedding", "qwen3")],
 )
 def test_constructor_context_parallel_options(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, api_module: ModuleType, api_name: str, model_type: str

@@ -34,7 +34,7 @@ def test_extension_family_cli() -> None:
 
 @pytest.mark.parametrize(
     "api_module,api_name,model_type",
-    [(llm, "LLM", "qwen3"), (llm, "LLM", "qwen2_vl"), (embedding, "Embedding", "qwen3")],
+    [(llm, "LLM", "qwen3"), (llm, "LLM", "qwen3_vl"), (embedding, "Embedding", "qwen3")],
 )
 def test_constructor_keeps_extension_selection_per_instance(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, api_module: ModuleType, api_name: str, model_type: str

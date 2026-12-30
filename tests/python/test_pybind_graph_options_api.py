@@ -54,7 +54,7 @@ def test_graph_decode_limit_cli(arguments: list[str], expected: int) -> None:
 
 @pytest.mark.parametrize(
     "api_module,api_name,model_type",
-    [(llm, "LLM", "qwen3"), (llm, "LLM", "qwen2_vl"), (embedding, "Embedding", "qwen3")],
+    [(llm, "LLM", "qwen3"), (llm, "LLM", "qwen3_vl"), (embedding, "Embedding", "qwen3")],
 )
 def test_constructor_keeps_graph_options_per_instance(
     monkeypatch: pytest.MonkeyPatch,
