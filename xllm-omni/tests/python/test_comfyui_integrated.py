@@ -4,9 +4,11 @@
 import asyncio
 import gc
 import json
+import sys
 import weakref
 from importlib.util import find_spec
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -20,6 +22,7 @@ pytestmark = pytest.mark.skipif(
 
 _CPU = torch.device("cpu")
 _WEIGHTS = "diffusion_pytorch_model.safetensors"
+_WORKFLOWS = Path(__file__).resolve().parents[2] / "apps/comfyui/workflows"
 
 
 @pytest.fixture(autouse=True)
@@ -186,8 +189,6 @@ def test_text_encoder_index_and_incomplete_checkpoint(tmp_path: Path) -> None:
 
 
 def test_registered_workflow_nodes(monkeypatch: pytest.MonkeyPatch) -> None:
-    import sys
-
     from xllm_nodes import comfy_entrypoint
 
     monkeypatch.setitem(sys.modules, "xllm_omni", None)
@@ -196,9 +197,8 @@ def test_registered_workflow_nodes(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setitem(sys.modules, "xllm_nodes.wan.dit", None)
     extension = asyncio.run(comfy_entrypoint())
     nodes = asyncio.run(extension.get_node_list())
-    workflows = Path(__file__).resolve().parents[2] / "apps/comfyui/workflows"
     expected = set()
-    for workflow in workflows.glob("*_api.json"):
+    for workflow in _WORKFLOWS.glob("*_api.json"):
         graph = json.loads(workflow.read_text())
         for node in graph.values():
             if node["class_type"].startswith("XLLM"):
@@ -208,3 +208,105 @@ def test_registered_workflow_nodes(monkeypatch: pytest.MonkeyPatch) -> None:
     assert set(by_id) == expected
     server = by_id["XLLMServer"].execute("http://localhost:8000", "minimax-h3", 30)[0]
     assert server.model == "minimax-h3" and server.timeout_seconds == 30
+
+
+def test_wan22_expert_handoff() -> None:
+    from comfy.model_sampling import ModelSamplingDiscreteFlow
+    from comfy.samplers import calculate_sigmas
+
+    graph = json.loads((_WORKFLOWS / "wan22_i2v_integrated_api.json").read_text())
+    high, low = graph["11"]["inputs"], graph["12"]["inputs"]
+    assert low["latent_image"] == ["11", 0]
+    assert high["return_with_leftover_noise"] == "enable" and low["add_noise"] == "disable"
+    for key in ("steps", "sampler_name", "scheduler"):
+        assert high[key] == low[key]
+    high_model = graph[high["model"][0]]["inputs"]
+    low_model = graph[low["model"][0]]["inputs"]
+    assert high_model["shift"] == low_model["shift"]
+    sampling = ModelSamplingDiscreteFlow()
+    sampling.set_parameters(shift=high_model["shift"])
+    sigmas = calculate_sigmas(sampling, high["scheduler"], high["steps"])
+    split = int((sampling.timestep(sigmas[:-1]) >= 0.9 * sampling.multiplier).sum())
+    assert high["end_at_step"] == low["start_at_step"] == split
+    assert high["start_at_step"] == 0 and low["end_at_step"] == high["steps"]
+
+
+@pytest.mark.parametrize("use_clip", [True, False])
+def test_wan_conditioning_and_cfg_order(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, use_clip: bool) -> None:
+    from comfy import model_management
+    from xllm_nodes.wan import dit
+    from xllm_nodes.wan.nodes import XLLMWan21Loader, XLLMWan22Loader
+
+    metadata = {"_class_name": "WanTransformer3DModel", "in_channels": 36, "image_dim": 1280 if use_clip else None}
+    (tmp_path / "config.json").write_text(json.dumps(metadata))
+    save_file({"weight": torch.ones(1)}, tmp_path / _WEIGHTS)
+    loader, other = (XLLMWan21Loader, XLLMWan22Loader) if use_clip else (XLLMWan22Loader, XLLMWan21Loader)
+    with pytest.raises(ValueError, match="Expected an unquantized"):
+        other.execute(str(tmp_path))
+    with monkeypatch.context() as placement:
+        placement.setattr(model_management, "get_torch_device", lambda: SimpleNamespace(type="npu"))
+        patcher = loader.execute(str(tmp_path)).result[0]
+    adapter = patcher.model.diffusion_model
+    assert patcher.model_size() == (tmp_path / _WEIGHTS).stat().st_size
+    noise = torch.zeros(2, 16, 1, 2, 2)
+    condition = patcher.model.concat_cond(noise=noise, device=_CPU, concat_latent_image=torch.zeros_like(noise))
+    assert condition.shape == (2, 20, 1, 2, 2) and adapter._session is None
+
+    grids = []
+
+    class _Transformer:
+        def prepare_rotary(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            grids.append(x.shape[2:])
+            return torch.ones(1), torch.zeros(1)
+
+        def __call__(self, **kwargs: Any) -> tuple[torch.Tensor]:
+            sample = kwargs["hidden_states"]
+            assert sample.shape[0] == 1 and kwargs["timestep"].shape == (1,)
+            assert kwargs["encoder_hidden_states"].shape == (1, 512, 4096)
+            clip = kwargs["encoder_hidden_states_image"]
+            assert (clip is not None) == use_clip
+            if use_clip:
+                assert clip.shape == (1, 257, 1280)
+                torch.testing.assert_close(clip[:, 0, 0], kwargs["timestep"])
+            value = kwargs["encoder_hidden_states"][0, 0, 0] + kwargs["timestep"][0]
+            return (sample[:, :16] + value,)
+
+    def load_transformer(path: str, shards: list[Any], device: Any, tp: Any, sp: Any, **kwargs: Any) -> _Transformer:
+        assert path == str(tmp_path) and device.type == "npu"
+        assert shards[0].keys() == ["weight"]
+        assert kwargs == {"use_clip": use_clip, "laser_attention_enabled": False, "prepare_laser_attention": True}
+        return _Transformer()
+
+    # Exercise the real lazy loader without requiring xLLM in this CPU-only plugin test.
+    backend = SimpleNamespace(load_transformer=load_transformer)
+    monkeypatch.setitem(sys.modules, "xllm_omni.python.dit.models.transformers.wan_i2v", backend)
+    monkeypatch.setattr(dit, "single_device_parallel", lambda: (None, None))
+    monkeypatch.setattr(dit, "find_spec", lambda name: object() if name == "mindiesd" else None)
+    x = torch.cat((noise, condition), dim=1)
+    timestep = torch.tensor([3.0, 7.0])
+    image = timestep[:, None, None].expand(-1, 257, 1280) if use_clip else None
+    context = torch.tensor([10.0, 20.0])[:, None, None].expand(-1, 512, 4096)
+    with pytest.raises(ValueError, match="CLIP Vision"):
+        adapter(x, timestep, context=context, clip_fea=None if use_clip else context, transformer_options={})
+    if use_clip:
+        with pytest.raises(ValueError, match="512"):
+            adapter(x, timestep, context=context[:, :511], clip_fea=image)
+    with pytest.raises(ValueError, match="timestep"):
+        adapter(x, timestep[:1], context=context, clip_fea=image)
+    with pytest.raises(ValueError, match="patches"):
+        adapter(x, timestep, context=context, clip_fea=image, transformer_options={"patches": {"attn1_patch": [1]}})
+    assert adapter._session is None
+    for order in ([0, 1], [1, 0], [1]):
+        result = adapter(
+            x[order],
+            timestep[order],
+            context=context[order],
+            clip_fea=image[order] if use_clip else None,
+            transformer_options={},
+        )
+        torch.testing.assert_close(result, (noise + torch.tensor([13.0, 27.0])[:, None, None, None, None])[order])
+    assert grids == [(1, 2, 2)]
+    adapter(torch.cat((x, x), dim=-1), timestep, context=context, clip_fea=image)
+    assert grids == [(1, 2, 2), (1, 2, 4)]
+    patcher.cleanup()
+    assert adapter._session is None
