@@ -481,8 +481,7 @@ def test_wan_bf16_prediction_matches_comfyui(tmp_path: Path, monkeypatch: pytest
 
     # One video token has zero position.
     rotary = SimpleNamespace(function=lambda states, rotary: states, spec=SimpleNamespace(name="identity"))
-    kernels = SimpleNamespace(initialize=lambda **kwargs: {"wan_rotary_mul": rotary})
-    monkeypatch.setattr(wan_i2v, "_load_kernel_package", lambda: kernels)
+    monkeypatch.setattr(wan_i2v.xllm_kernel, "initialize", lambda **kwargs: {"wan_rotary_mul": rotary})
     monkeypatch.setattr(wan_i2v.WanI2VTransformer, "from_config", _small_model)
     with monkeypatch.context() as placement:
         placement.setattr(model_management, "get_torch_device", lambda: SimpleNamespace(type="npu"))
