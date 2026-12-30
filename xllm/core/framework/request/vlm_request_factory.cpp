@@ -114,8 +114,10 @@ VLMRequestFactory::VLMRequestFactory(MultimodalProcessorBase* processor,
   CHECK(model_args_ != nullptr);
   CHECK(options_ != nullptr);
   CHECK(rate_limiter_ != nullptr);
-  mm_input_transfer_ =
-      std::make_unique<MMInputTransfer>(options_->enable_offline_inference());
+  if (processor_->supports_multimodal()) {
+    mm_input_transfer_ =
+        std::make_unique<MMInputTransfer>(options_->enable_offline_inference());
+  }
   if (options_->enable_service_routing()) {
     CHECK(rpc_response_handler != nullptr);
     batch_callback_ = [handler = std::move(rpc_response_handler)](
@@ -153,15 +155,61 @@ std::shared_ptr<Request> VLMRequestFactory::create(
     OutputCallback callback,
     std::optional<ChatTemplateGenerationMode> generation_mode,
     std::chrono::steady_clock::time_point arrival_time) {
+  return create_from_prompt(
+      {PromptText(std::move(prompt)), std::move(mm_data), generation_mode},
+      std::move(prompt_tokens),
+      sp,
+      call,
+      std::move(callback),
+      arrival_time);
+}
+
+const char* VLMRequestFactory::prompt_processing_error(
+    const char* vlm_message) const {
+  return options_->backend() == "llm" ? "Failed to encode prompt" : vlm_message;
+}
+
+std::optional<std::string> VLMRequestFactory::tokenize_prompt(
+    PromptText prompt,
+    MMData& mm_data,
+    std::vector<int32_t>& tokens,
+    bool add_special_tokens) const {
+  // Media expansion may edit the bytes validated by the template renderer.
+  if (!processor_->supports_multimodal() && prompt.has_validated_utf8()) {
+    Timer timer;
+    if (!tokenizer_->encode_prompt(prompt, &tokens, add_special_tokens) ||
+        !processor_->process_prompt_tokens(mm_data, tokens)) {
+      return std::nullopt;
+    }
+    COUNTER_ADD(tokenization_latency_seconds, timer.elapsed_seconds());
+    return std::move(prompt).take_text();
+  }
+  auto text = std::move(prompt).take_text();
+  if (!processor_->process_prompt(text, mm_data, tokens, add_special_tokens)) {
+    return std::nullopt;
+  }
+  return text;
+}
+
+std::shared_ptr<Request> VLMRequestFactory::create_from_prompt(
+    PreparedPrompt&& prepared,
+    std::optional<std::vector<int32_t>> prompt_tokens,
+    const RequestParams& sp,
+    std::optional<Call*> call,
+    OutputCallback callback,
+    std::chrono::steady_clock::time_point arrival_time) {
+  auto& [prompt, mm_data, generation_mode] = prepared;
   // Guard the rate-limit slot acquired at the service entry. build_request
   // installs its own guard, so we dismiss ours before forwarding.
   xllm::ScopeGuard rate_limit_guard(
       [this] { rate_limiter_->decrease_one_request(); });
 
-  if (prompt.empty() && mm_data.empty() && !prompt_tokens.has_value()) {
+  if (prompt.text().empty() && mm_data.empty() && !prompt_tokens.has_value()) {
     LOG(ERROR) << "Prompt and multimodal data cannot be both empty.";
     CALLBACK_WITH_ERROR(StatusCode::INVALID_ARGUMENT,
-                        "Prompt and multimodal data are both empty.",
+                        options_->backend() == "llm"
+                            ? "Prompt is empty"
+                            : "Prompt and multimodal data are both empty.",
                         sp.service_request_id,
                         sp.source_xservice_addr);
     return nullptr;
@@ -189,13 +237,18 @@ std::shared_ptr<Request> VLMRequestFactory::create(
       return nullptr;
     }
   }
-  const bool processed =
-      supplied_tokens ? processor_->process_prompt_tokens(mm_data, tokens)
-                      : processor_->process_prompt(
-                            prompt, mm_data, tokens, sp.add_special_tokens);
-  if (!processed) {
+  std::optional<std::string> text;
+  if (supplied_tokens) {
+    if (processor_->process_prompt_tokens(mm_data, tokens)) {
+      text = std::move(prompt).take_text();
+    }
+  } else {
+    text = tokenize_prompt(
+        std::move(prompt), mm_data, tokens, sp.add_special_tokens);
+  }
+  if (!text.has_value()) {
     CALLBACK_WITH_ERROR(StatusCode::INVALID_ARGUMENT,
-                        "Failed to process prompt.",
+                        prompt_processing_error(),
                         sp.service_request_id,
                         sp.source_xservice_addr);
     return nullptr;
@@ -209,7 +262,7 @@ std::shared_ptr<Request> VLMRequestFactory::create(
   }
 
   rate_limit_guard.dismiss();
-  return build_request(std::move(prompt),
+  return build_request(std::move(*text),
                        std::move(tokens),
                        std::move(mm_data),
                        sp,
@@ -315,7 +368,7 @@ std::shared_ptr<Request> VLMRequestFactory::build_request(
     std::vector<std::vector<int32_t>> generated_sequences;
     std::vector<std::string> generated_strings;
     // Byte-level tokenizers can merge a stop string with following whitespace.
-    // Keep these variants out of prompt validation, as on the LLM path.
+    // Match these variants only during generation.
     for (const auto& stop : *sp.stop) {
       for (const std::string_view suffix : {"\n", "\r\n", " "}) {
         std::string candidate(stop);
@@ -469,13 +522,13 @@ bool VLMRequestFactory::apply_json_object_grammar(
 }
 
 std::shared_ptr<Request> VLMRequestFactory::create(
-    std::vector<Message> messages,
+    const std::vector<Message>& messages,
     const RequestParams& sp,
     MMInput mm_input,
     OutputCallback callback,
     bool use_prompt_as_is,
     std::chrono::steady_clock::time_point arrival_time) {
-  return create(std::move(messages),
+  return create(messages,
                 std::nullopt,
                 sp,
                 std::move(mm_input),
@@ -486,7 +539,7 @@ std::shared_ptr<Request> VLMRequestFactory::create(
 }
 
 std::shared_ptr<Request> VLMRequestFactory::create(
-    std::vector<Message> messages,
+    const std::vector<Message>& messages,
     std::optional<std::vector<int32_t>> prompt_tokens,
     const RequestParams& sp,
     MMInput mm_input,
@@ -497,28 +550,38 @@ std::shared_ptr<Request> VLMRequestFactory::create(
   ScopeGuard rate_limit_guard(
       [this] { rate_limiter_->decrease_one_request(); });
   auto prepared = prepare_chat_prompt(
-      std::move(messages), sp, std::move(mm_input), use_prompt_as_is, callback);
+      messages, sp, std::move(mm_input), use_prompt_as_is, callback);
   if (!prepared.has_value()) {
     return nullptr;
   }
   rate_limit_guard.dismiss();
-  return create(std::move(prepared->text),
-                std::move(prompt_tokens),
-                std::move(prepared->mm_data),
-                sp,
-                call,
-                std::move(callback),
-                prepared->generation_mode,
-                arrival_time);
+  return create_from_prompt(std::move(*prepared),
+                            std::move(prompt_tokens),
+                            sp,
+                            call,
+                            std::move(callback),
+                            arrival_time);
 }
 
 std::optional<VLMRequestFactory::PreparedPrompt>
-VLMRequestFactory::prepare_chat_prompt(std::vector<Message> messages,
+VLMRequestFactory::prepare_chat_prompt(const std::vector<Message>& messages,
                                        const RequestParams& sp,
                                        MMInput mm_inputs,
                                        bool use_prompt_as_is,
                                        const OutputCallback& callback) {
-  if (mm_inputs.empty()) {
+  if (!mm_input_transfer_) {
+    if (!mm_inputs.empty() ||
+        std::any_of(
+            messages.begin(), messages.end(), [](const Message& message) {
+              return message.has_mm_content();
+            })) {
+      CALLBACK_WITH_ERROR(StatusCode::INVALID_ARGUMENT,
+                          "Media input requires a multimodal model.",
+                          sp.service_request_id,
+                          sp.source_xservice_addr);
+      return std::nullopt;
+    }
+  } else if (mm_inputs.empty()) {
     Timer load_timer;
     const MMErrCode code = mm_input_transfer_->trans(messages, mm_inputs);
     HISTOGRAM_OBSERVE(mm_input_loading_latency_milliseconds,
@@ -534,13 +597,6 @@ VLMRequestFactory::prepare_chat_prompt(std::vector<Message> messages,
 
   MMData mm_data;
   if (!mm_inputs.empty()) {
-    if (!processor_->supports_multimodal()) {
-      CALLBACK_WITH_ERROR(StatusCode::INVALID_ARGUMENT,
-                          "Media input requires a multimodal model.",
-                          sp.service_request_id,
-                          sp.source_xservice_addr);
-      return std::nullopt;
-    }
     Timer preprocess_timer;
     const bool processed = processor_->process_multimodal(mm_inputs, mm_data);
     HISTOGRAM_OBSERVE(
@@ -556,18 +612,19 @@ VLMRequestFactory::prepare_chat_prompt(std::vector<Message> messages,
   }
 
   Timer timer;
-  std::optional<std::string> prompt;
+  std::optional<PromptText> prompt;
   std::optional<ChatTemplateGenerationMode> generation_mode;
   if (use_prompt_as_is) {
-    prompt = join_message_texts(messages);
-    if (!prompt.has_value()) {
+    auto text = join_message_texts(messages);
+    if (!text.has_value()) {
       throw_prompt_as_is_error(messages);
     }
+    prompt.emplace(std::move(*text));
   } else {
     auto rendered = chat_template_->apply_with_generation_mode(
         messages, sp.tools, sp.chat_template_kwargs);
     if (rendered.has_value()) {
-      prompt = std::move(rendered->prompt).take_text();
+      prompt = std::move(rendered->prompt);
       generation_mode = rendered->generation_mode;
       const auto& order = rendered->image_order;
       if (!order.empty() && order.size() != mm_data.size()) {
@@ -602,16 +659,17 @@ VLMRequestFactory::prepare_chat_prompt(std::vector<Message> messages,
       std::move(*prompt), std::move(mm_data), generation_mode};
 }
 
-Status VLMRequestFactory::count_chat_tokens(std::vector<Message> messages,
-                                            const RequestParams& sp,
-                                            MMInput mm_input,
-                                            int32_t& token_count) {
+Status VLMRequestFactory::count_chat_tokens(
+    const std::vector<Message>& messages,
+    const RequestParams& sp,
+    MMInput mm_input,
+    int32_t& token_count) {
   Status error;
   const OutputCallback callback = [&error](const RequestOutput& output) {
     error = output.status.value();
     return true;
   };
-  auto prepared = prepare_chat_prompt(std::move(messages),
+  auto prepared = prepare_chat_prompt(messages,
                                       sp,
                                       std::move(mm_input),
                                       /*use_prompt_as_is=*/false,
@@ -620,9 +678,12 @@ Status VLMRequestFactory::count_chat_tokens(std::vector<Message> messages,
     return error;
   }
   std::vector<int32_t> tokens;
-  if (!processor_->process_prompt(
-          prepared->text, prepared->mm_data, tokens, sp.add_special_tokens)) {
-    return Status(StatusCode::INVALID_ARGUMENT, "Failed to process prompt");
+  if (!tokenize_prompt(std::move(prepared->prompt),
+                       prepared->mm_data,
+                       tokens,
+                       sp.add_special_tokens)) {
+    return Status(StatusCode::INVALID_ARGUMENT,
+                  prompt_processing_error("Failed to process prompt"));
   }
   token_count = static_cast<int32_t>(tokens.size());
   return Status();
@@ -640,14 +701,15 @@ std::vector<std::shared_ptr<Request>> VLMRequestFactory::create_batch(
       params,
       callback,
       [&prompts, &mm_data](size_t i, const OutputCallback& /*callback*/) {
-        return PreparedPrompt{
-            std::move(prompts[i]), std::move(mm_data[i]), std::nullopt};
+        return PreparedPrompt{PromptText(std::move(prompts[i])),
+                              std::move(mm_data[i]),
+                              std::nullopt};
       },
       arrival_time);
 }
 
 std::vector<std::shared_ptr<Request>> VLMRequestFactory::create_batch(
-    std::vector<std::vector<Message>> conversations,
+    const std::vector<std::vector<Message>>& conversations,
     const std::vector<RequestParams>& params,
     const BatchOutputCallback& callback,
     std::chrono::steady_clock::time_point arrival_time) {
@@ -657,7 +719,7 @@ std::vector<std::shared_ptr<Request>> VLMRequestFactory::create_batch(
       callback,
       [this, &conversations, &params](size_t i,
                                       const OutputCallback& callback) {
-        return prepare_chat_prompt(std::move(conversations[i]),
+        return prepare_chat_prompt(conversations[i],
                                    params[params.size() == 1 ? 0 : i],
                                    MMInput{},
                                    /*use_prompt_as_is=*/false,
@@ -703,20 +765,18 @@ std::vector<std::shared_ptr<Request>> VLMRequestFactory::create_batch(
     if (!prepared.has_value()) {
       continue;
     }
-    if (!prepared->mm_data.empty() || prepared->text.empty()) {
+    if (!prepared->mm_data.empty() || prepared->prompt.text().empty()) {
       rate_limit_guard.dismiss();
-      requests[i] = create(std::move(prepared->text),
-                           std::nullopt,
-                           std::move(prepared->mm_data),
-                           sp,
-                           std::nullopt,
-                           callback,
-                           prepared->generation_mode,
-                           arrival_time);
+      requests[i] = create_from_prompt(std::move(*prepared),
+                                       std::nullopt,
+                                       sp,
+                                       std::nullopt,
+                                       callback,
+                                       arrival_time);
       continue;
     }
     const size_t group = sp.add_special_tokens ? 1 : 0;
-    texts[group].emplace_back(std::move(prepared->text));
+    texts[group].emplace_back(std::move(prepared->prompt).take_text());
     mm_data[group].emplace_back(std::move(prepared->mm_data));
     indices[group].emplace_back(i);
     modes[i] = prepared->generation_mode;
@@ -740,7 +800,7 @@ std::vector<std::shared_ptr<Request>> VLMRequestFactory::create_batch(
       if (!processed[j] || tokens[j].empty()) {
         callbacks[i]({Status{StatusCode::INVALID_ARGUMENT,
                              processed[j] ? "Prompt tokens are empty."
-                                          : "Failed to process prompt."},
+                                          : prompt_processing_error()},
                       sp.service_request_id,
                       sp.source_xservice_addr});
         rate_limiter_->decrease_one_request();

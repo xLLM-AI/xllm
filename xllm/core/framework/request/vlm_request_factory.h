@@ -27,6 +27,7 @@ limitations under the License.
 #include "common/message.h"
 #include "common/options.h"
 #include "common/rate_limiter.h"
+#include "core/common/prompt_text.h"
 #include "core/framework/constrained/json_object_grammar.h"
 #include "core/framework/multimodal/mm_data.h"
 #include "core/framework/multimodal/mm_input.h"
@@ -91,7 +92,7 @@ class VLMRequestFactory final {
   // chat: decodes the multimodal payload and renders messages into a prompt,
   // then delegates to the completion overload above.
   std::shared_ptr<Request> create(
-      std::vector<Message> messages,
+      const std::vector<Message>& messages,
       const RequestParams& sp,
       MMInput mm_input,
       OutputCallback callback,
@@ -100,7 +101,7 @@ class VLMRequestFactory final {
           std::chrono::steady_clock::now());
 
   std::shared_ptr<Request> create(
-      std::vector<Message> messages,
+      const std::vector<Message>& messages,
       std::optional<std::vector<int32_t>> prompt_tokens,
       const RequestParams& sp,
       MMInput mm_input,
@@ -112,7 +113,7 @@ class VLMRequestFactory final {
 
   // Includes processor-expanded image/video/audio placeholders, without
   // constructing a Request or taking a generation rate-limit slot.
-  Status count_chat_tokens(std::vector<Message> messages,
+  Status count_chat_tokens(const std::vector<Message>& messages,
                            const RequestParams& sp,
                            MMInput mm_input,
                            int32_t& token_count);
@@ -126,7 +127,7 @@ class VLMRequestFactory final {
           std::chrono::steady_clock::now());
 
   std::vector<std::shared_ptr<Request>> create_batch(
-      std::vector<std::vector<Message>> conversations,
+      const std::vector<std::vector<Message>>& conversations,
       const std::vector<RequestParams>& params,
       const BatchOutputCallback& callback,
       std::chrono::steady_clock::time_point arrival_time =
@@ -134,10 +135,26 @@ class VLMRequestFactory final {
 
  private:
   struct PreparedPrompt {
-    std::string text;
+    PromptText prompt;
     MMData mm_data;
     std::optional<ChatTemplateGenerationMode> generation_mode;
   };
+
+  std::shared_ptr<Request> create_from_prompt(
+      PreparedPrompt&& prepared,
+      std::optional<std::vector<int32_t>> prompt_tokens,
+      const RequestParams& sp,
+      std::optional<Call*> call,
+      OutputCallback callback,
+      std::chrono::steady_clock::time_point arrival_time);
+
+  const char* prompt_processing_error(
+      const char* vlm_message = "Failed to process prompt.") const;
+
+  std::optional<std::string> tokenize_prompt(PromptText prompt,
+                                             MMData& mm_data,
+                                             std::vector<int32_t>& tokens,
+                                             bool add_special_tokens) const;
 
   std::vector<std::shared_ptr<Request>> create_batch(
       size_t num_requests,
@@ -149,7 +166,7 @@ class VLMRequestFactory final {
       std::chrono::steady_clock::time_point arrival_time);
 
   std::optional<PreparedPrompt> prepare_chat_prompt(
-      std::vector<Message> messages,
+      const std::vector<Message>& messages,
       const RequestParams& sp,
       MMInput mm_input,
       bool use_prompt_as_is,

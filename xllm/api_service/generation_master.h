@@ -77,7 +77,7 @@ class GenerationMaster final {
 
   bool supports_text_embeddings() const {
     return options().task_type() == "embed" &&
-           (!uses_multimodal_processor() ||
+           (options().backend() == "llm" ||
             !options().enable_return_mm_full_embeddings());
   }
 
