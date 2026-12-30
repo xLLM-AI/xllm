@@ -425,14 +425,16 @@ TEST(HFModelLoaderTest, Glm5NextRootArgsLoadNativeMluFields) {
 
 TEST(HFModelLoaderTest, Glm5NextRootTypeHasNativeMluRegistration) {
   EXPECT_NE(ModelRegistry::get_model_args_loader("glm5_next"), nullptr);
-  CausalLMFactory factory = ModelRegistry::get_causallm_factory(
-      /*name=*/"glm5_next", /*implementation=*/"native");
+  CausalLMFactory factory = ModelRegistry::get_causal_factory(
+      /*name=*/"glm5_next", /*implementation=*/"native", /*multimodal=*/false);
   EXPECT_TRUE(static_cast<bool>(factory));
 }
 
 TEST(HFModelLoaderTest, Qwen35MoeRootTypeHasCausalModelFactory) {
-  CausalLMFactory factory = ModelRegistry::get_causallm_factory(
-      /*name=*/"qwen3_5_moe", /*implementation=*/"native");
+  CausalLMFactory factory = ModelRegistry::get_causal_factory(
+      /*name=*/"qwen3_5_moe",
+      /*implementation=*/"native",
+      /*multimodal=*/false);
   EXPECT_TRUE(static_cast<bool>(factory));
 }
 #endif
@@ -494,7 +496,8 @@ TEST(HFModelLoaderTest, KeepLegacyFp8ConfigUnchanged) {
 
 #if defined(USE_NPU)
 TEST(HFModelLoaderTest, NpuDoesNotRegisterQwen3Next) {
-  EXPECT_FALSE(ModelRegistry::get_causallm_factory("qwen3_next", "native"));
+  EXPECT_FALSE(ModelRegistry::get_causal_factory(
+      "qwen3_next", "native", /*multimodal=*/false));
   EXPECT_FALSE(ModelRegistry::get_model_args_loader("qwen3_next"));
 }
 
@@ -506,8 +509,10 @@ TEST(HFModelLoaderTest, NpuKeepsQwen35MetadataWithoutNativeModels) {
                                  "qwen3_5_mtp",
                                  "qwen3_5_moe_mtp"}) {
     SCOPED_TRACE(model_type);
-    EXPECT_FALSE(ModelRegistry::get_causallm_factory(model_type, "native"));
-    EXPECT_FALSE(ModelRegistry::get_causalvlm_factory(model_type, "native"));
+    EXPECT_FALSE(ModelRegistry::get_causal_factory(
+        model_type, "native", /*multimodal=*/false));
+    EXPECT_FALSE(ModelRegistry::get_causal_factory(
+        model_type, "native", /*multimodal=*/true));
     EXPECT_TRUE(ModelRegistry::get_model_args_loader(model_type));
   }
   for (const char* model_type : {"qwen3_5", "qwen3_5_moe"}) {

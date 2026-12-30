@@ -73,15 +73,24 @@ REGISTER_EXECUTOR("llm", "custom", ExampleExecutor, 100);
 原有的 `model_impl` 继续选择模型后端（`native` 或 `python`），不再承担扩展选择职责。
 每个注册表按具体类型和扩展族选择优先级最高的实现，优先级相同时保留最先注册的实现。
 
-模型实现使用相同的注册入口。内置的双参数 `REGISTER_CAUSAL_MODEL` 和
-`REGISTER_CAUSAL_VLM_MODEL` 宏仍用于默认的原生实现注册，扩展可以通过
-`REGISTER_CAUSAL_LM` 或 `REGISTER_CAUSAL_VLM` 注册直接子类：
+文本和多模态扩展都继承 `core/framework/model/causal_lm.h` 中的 `CausalLM`。
+迁移已有的 `CausalVLM` 子类时，更新头文件和基类，保留 `encode` 和
+`get_input_embeddings` 的实现，并使用匹配的 SDK 重新编译。
+
+文本扩展使用 `REGISTER_CAUSAL_LM`，多模态扩展使用 `REGISTER_CAUSAL_VLM`。
+同一模型名可以同时注册两种实现，加载时由 `ModelArgs::supports_multimodal()`
+选择，两种模式的优先级相互独立。内置原生模块仍使用 `REGISTER_CAUSAL_MODEL`
+和 `REGISTER_CAUSAL_VLM_MODEL`。
+
+直接调用注册表时，两种模式均使用 `ModelRegistry::register_causal_factory` 和
+`ModelRegistry::get_causal_factory`。第三个参数 `multimodal` 为 `false` 时选择
+文本模式，为 `true` 时选择多模态模式。工厂统一返回 `std::unique_ptr<CausalLM>`。
 
 ```cpp
 #include "models/model_registry.h"
 
 REGISTER_CAUSAL_LM(example_model, "custom", ExampleCausalLM, 100);
-REGISTER_CAUSAL_VLM(example_vlm, "custom", ExampleCausalVLM, 100);
+REGISTER_CAUSAL_VLM(example_model, "custom", ExampleMultimodalModel, 100);
 ```
 
 启动 xLLM 时指定匹配的扩展族，例如 `--extension_impl=custom`。未知扩展族会被拒绝。

@@ -26,7 +26,7 @@ limitations under the License.
 
 #include "core/framework/config/execution_config.h"
 #include "core/framework/config/model_config.h"
-#include "core/framework/model/causal_vlm.h"
+#include "core/framework/model/causal_lm.h"
 #include "core/framework/multimodal/mm_data.h"
 #include "core/framework/multimodal/mm_type.h"
 #include "core/platform/platform.h"
@@ -37,7 +37,7 @@ limitations under the License.
 namespace xllm {
 namespace {
 
-class RoutingTestModel final : public CausalVLM {
+class RoutingTestModel final : public CausalLM {
  public:
   std::string executor_type() const override { return executor_hint; }
 
@@ -121,7 +121,7 @@ class RoutingTestExecutor final : public ExecutorImpl {
 };
 
 TEST(ExecutorTest, ExecutorSelectionFollowsModelContext) {
-  for (const std::string executor_type : {"python", "vlm", "explicit"}) {
+  for (const std::string executor_type : {"python", "llm", "vlm", "explicit"}) {
     ASSERT_TRUE(ExecutorImplFactory::get_instance().register_creator(
         executor_type,
         "model_impl_routing_test",
@@ -143,37 +143,44 @@ TEST(ExecutorTest, ExecutorSelectionFollowsModelContext) {
                                    /*process_group=*/nullptr);
   const torch::Tensor tokens = torch::tensor({1, 2}, torch::kInt32);
   const torch::Tensor positions = torch::tensor({3, 4}, torch::kInt32);
-  ModelParams params(/*is_multimodal=*/true);
   std::vector<KVCache> caches;
-  for (const std::string implementation : {"native", "python", "py", ""}) {
-    const bool is_python = ModelConfig::is_python_model_impl(implementation);
-    config.model_impl(is_python ? "native" : "python");
-    ModelContext context(parallel_args,
-                         ModelArgs{},
-                         QuantArgs{},
-                         torch::TensorOptions().device(torch::kCPU));
-    context.set_model_impl(implementation);
-    runtime::Options options;
-    options.multimodal(/*value=*/true)
-        .model_impl(implementation)
-        .extension_impl("model_impl_routing_test");
-    const std::string default_executor = is_python ? "python" : "vlm";
-    for (const bool explicit_executor : {false, true}) {
-      SCOPED_TRACE(implementation);
-      SCOPED_TRACE(explicit_executor);
-      RoutingTestModel model;
-      if (explicit_executor) {
-        model.executor_hint = "explicit";
+  for (const bool multimodal : {false, true}) {
+    SCOPED_TRACE(multimodal);
+    ModelArgs args;
+    args.supports_multimodal(multimodal);
+    ModelParams params(multimodal);
+    for (const std::string implementation : {"native", "python", "py", ""}) {
+      const bool is_python = ModelConfig::is_python_model_impl(implementation);
+      config.model_impl(is_python ? "native" : "python");
+      ModelContext context(parallel_args,
+                           args,
+                           QuantArgs{},
+                           torch::TensorOptions().device(torch::kCPU));
+      context.set_model_impl(implementation);
+      runtime::Options options;
+      options.multimodal(multimodal)
+          .enable_graph(/*value=*/false)
+          .model_impl(implementation)
+          .extension_impl("model_impl_routing_test");
+      const std::string default_executor =
+          is_python ? "python" : (multimodal ? "vlm" : "llm");
+      for (const bool explicit_executor : {false, true}) {
+        SCOPED_TRACE(implementation);
+        SCOPED_TRACE(explicit_executor);
+        RoutingTestModel model;
+        if (explicit_executor) {
+          model.executor_hint = "explicit";
+        }
+        Executor executor(&model, context, options);
+        const std::string expected_executor =
+            explicit_executor ? model.executor_hint : default_executor;
+        EXPECT_EQ(model.selected_executor_type, expected_executor);
+        const ModelOutput output =
+            executor.forward(tokens, positions, caches, params);
+        EXPECT_TRUE(torch::equal(output.hidden_states,
+                                 (tokens + positions).unsqueeze(/*dim=*/1)));
+        EXPECT_EQ(model.executor_runs, 1);
       }
-      Executor executor(&model, context, options);
-      const std::string expected_executor =
-          explicit_executor ? model.executor_hint : default_executor;
-      EXPECT_EQ(model.selected_executor_type, expected_executor);
-      const ModelOutput output =
-          executor.forward(tokens, positions, caches, params);
-      EXPECT_TRUE(torch::equal(output.hidden_states,
-                               (tokens + positions).unsqueeze(/*dim=*/1)));
-      EXPECT_EQ(model.executor_runs, 1);
     }
   }
 }

@@ -86,17 +86,12 @@ struct ForwardObservation {
   std::shared_ptr<NPULayerEventRecorder> push_synchronizer;
 };
 
-class CompletionTestModel final : public CausalVLM {
+class CompletionTestModel final : public CausalLM {
  public:
   CompletionTestModel(const ModelContext& context,
-                      std::shared_ptr<ForwardObservation> observation,
-                      std::string executor_type)
+                      std::shared_ptr<ForwardObservation> observation)
       : options_(context.get_tensor_options()),
-        observation_(std::move(observation)),
-        executor_type_(std::move(executor_type)) {}
-
-  // The shared fixture also serves LLM inputs, which have no vision domain.
-  std::string executor_type() const override { return executor_type_; }
+        observation_(std::move(observation)) {}
 
   ModelOutput forward(const torch::Tensor& tokens,
                       const torch::Tensor& /*positions*/,
@@ -165,7 +160,6 @@ class CompletionTestModel final : public CausalVLM {
  private:
   torch::TensorOptions options_;
   std::shared_ptr<ForwardObservation> observation_;
-  std::string executor_type_;
 };
 
 TEST(EmbeddingWorkerTest, GroupsEncoderOutputsBySequenceWithoutDecoding) {
@@ -180,11 +174,14 @@ TEST(EmbeddingWorkerTest, GroupsEncoderOutputsBySequenceWithoutDecoding) {
   auto& impl = worker.implementation();
 
   const std::string model_name = "worker_image_embeddings";
-  ASSERT_TRUE(ModelRegistry::register_causalvlm_factory(
-      model_name, "native", [](const ModelContext& context) {
+  ASSERT_TRUE(ModelRegistry::register_causal_factory(
+      model_name,
+      "native",
+      /*multimodal=*/true,
+      [](const ModelContext& context) {
         EXPECT_TRUE(context.get_model_args().encoder_embedding_mode());
         return std::make_unique<CompletionTestModel>(
-            context, std::make_shared<ForwardObservation>(), "vlm");
+            context, std::make_shared<ForwardObservation>());
       }));
   ModelArgs args;
   args.model_type(model_name).supports_multimodal(/*value=*/true);
@@ -875,17 +872,12 @@ class WorkerForwardCompletionTest
                                    executor_type + "_" +
                                    std::to_string(next_model_id.fetch_add(1));
     const std::weak_ptr<ForwardObservation> weak_observation = observation;
-    const auto make_model = [weak_observation,
-                             executor_type](const ModelContext& context) {
-      return std::make_unique<CompletionTestModel>(
-          context, weak_observation.lock(), executor_type);
+    const auto make_model = [weak_observation](const ModelContext& context) {
+      return std::make_unique<CompletionTestModel>(context,
+                                                   weak_observation.lock());
     };
-    if (!ModelRegistry::register_causallm_factory(
-            model_name, "native", make_model)) {
-      return false;
-    }
-    if (!ModelRegistry::register_causalvlm_factory(
-            model_name, "native", make_model)) {
+    if (!ModelRegistry::register_causal_factory(
+            model_name, "native", is_multimodal, make_model)) {
       return false;
     }
     ModelArgs args;

@@ -18,12 +18,13 @@ limitations under the License.
 #include <gtest/gtest.h>
 
 #include <memory>
+#include <variant>
 #include <vector>
 
 namespace xllm {
 namespace {
 
-class TwoArgLogitsModel {
+class TestDecoder {
  public:
   ModelOutput forward(const torch::Tensor& tokens,
                       const torch::Tensor& positions,
@@ -36,14 +37,6 @@ class TwoArgLogitsModel {
     return ModelOutput();
   }
 
-  torch::Tensor pooler(const torch::Tensor& hidden_states,
-                       const torch::Tensor& seleted_idxes) {
-    if (seleted_idxes.defined()) {
-      return hidden_states.index_select(/*dim=*/0, seleted_idxes);
-    }
-    return hidden_states;
-  }
-
   // Stand-in projection with vocab_size == hidden_size.
   torch::Tensor logits(const torch::Tensor& hidden_states,
                        const torch::Tensor& seleted_idxes) {
@@ -54,10 +47,46 @@ class TwoArgLogitsModel {
   }
 
   void load_model(std::unique_ptr<ModelLoader> loader) { (void)loader; }
+};
 
+class TwoArgLogitsModel : public TestDecoder {
+ public:
   void prepare_expert_weight(int32_t, const std::vector<int32_t>&) {}
   void update_expert_weight(int32_t) {}
 };
+
+TEST(CausalLMImplTest, MultimodalModuleUsesEncoderAndDefaultPooling) {
+  class VisionModel final : public TestDecoder, public torch::nn::Module {
+   public:
+    MMDict get_multimodal_embeddings(const ModelParams& params) {
+      return {{"image|embedding", params.embedding.input_embedding}};
+    }
+
+    torch::Tensor get_input_embeddings(const torch::Tensor& input_ids,
+                                       ModelParams& params) {
+      return params.embedding.input_embedding.index_select(/*dim=*/0,
+                                                           input_ids);
+    }
+  };
+
+  auto model = std::make_shared<VisionModel>();
+  model->register_parameter("vision_weight", torch::ones({1}));
+  CausalLMImpl<std::shared_ptr<VisionModel>, /*IsMultimodal=*/true> lm(
+      model, torch::TensorOptions());
+  ModelParams params(/*is_multimodal=*/true);
+  params.embedding.input_embedding = torch::tensor({{1.0f}, {2.0f}, {3.0f}});
+  const auto encoded = lm.encode(params);
+  EXPECT_TRUE(
+      torch::equal(std::get<torch::Tensor>(encoded.at("image|embedding")),
+                   params.embedding.input_embedding));
+  const auto embeddings =
+      lm.get_input_embeddings(torch::tensor({2, 0}), params);
+  EXPECT_TRUE(torch::equal(embeddings, torch::tensor({{3.0f}, {1.0f}})));
+  EXPECT_TRUE(torch::equal(lm.pooler(embeddings, torch::tensor({1})),
+                           torch::tensor({{1.0f}})));
+  EXPECT_FALSE(lm.supports_tensor_weight_storage());
+  EXPECT_TRUE(lm.weight_parameters().empty());
+}
 
 TEST(CausalLMWeightStorageTest, ReturnsLiveNestedModuleParameters) {
   class NativeModel : public TwoArgLogitsModel, public torch::nn::Module {};

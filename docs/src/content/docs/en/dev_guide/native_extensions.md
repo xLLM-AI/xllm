@@ -85,16 +85,27 @@ select the model backend (`native` or `python`); it does not select extensions.
 Each registry chooses the highest-priority registration for its concrete type
 and implementation family. Equal priorities keep the first registration.
 
-Model implementations use the same registration boundary. The built-in
-two-argument `REGISTER_CAUSAL_MODEL` and `REGISTER_CAUSAL_VLM_MODEL` macros
-remain the default native registrations, while an extension can register a
-direct subclass with `REGISTER_CAUSAL_LM` or `REGISTER_CAUSAL_VLM`:
+Both text and multimodal extensions derive from `CausalLM` in
+`core/framework/model/causal_lm.h`. When migrating a `CausalVLM` subclass,
+update the include and base class and keep the `encode` and
+`get_input_embeddings` overrides. Rebuild against the matching SDK.
+
+Use `REGISTER_CAUSAL_LM` for text and `REGISTER_CAUSAL_VLM` for multimodal
+extensions. A checkpoint can register both under the same model name.
+`ModelArgs::supports_multimodal()` selects the registration, and each mode
+has independent priorities. Built-in native modules keep using
+`REGISTER_CAUSAL_MODEL` and `REGISTER_CAUSAL_VLM_MODEL`.
+
+Direct registry callers use `ModelRegistry::register_causal_factory` and
+`ModelRegistry::get_causal_factory`. Pass `false` for text or `true` for
+multimodal as the third argument, `multimodal`. Both factories return
+`std::unique_ptr<CausalLM>`.
 
 ```cpp
 #include "models/model_registry.h"
 
 REGISTER_CAUSAL_LM(example_model, "custom", ExampleCausalLM, 100);
-REGISTER_CAUSAL_VLM(example_vlm, "custom", ExampleCausalVLM, 100);
+REGISTER_CAUSAL_VLM(example_model, "custom", ExampleMultimodalModel, 100);
 ```
 
 Start xLLM with the matching extension family, for example

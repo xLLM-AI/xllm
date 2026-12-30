@@ -41,12 +41,6 @@ CausalLMFactory unused_lm_factory() {
   };
 }
 
-CausalVLMFactory unused_vlm_factory() {
-  return [](const ModelContext& /*context*/) -> std::unique_ptr<CausalVLM> {
-    return nullptr;
-  };
-}
-
 TEST(ModelRegistryTest, PythonModelsExposeLoadersAndImageProcessors) {
   for (const char* name :
        {"deepseek_v32", "glm_moe_dsa", "glm4v", "kimi_k25"}) {
@@ -130,8 +124,8 @@ TEST(ModelRegistryTest, NpuResolutionUsesEachInstanceExtensionSelection) {
   model_config.model_impl("");
 
   const std::string family = "npu_public_options_custom";
-  ASSERT_TRUE(ModelRegistry::register_causallm_factory(
-      "qwen2", family, unused_lm_factory()));
+  ASSERT_TRUE(ModelRegistry::register_causal_factory(
+      "qwen2", family, /*multimodal=*/false, unused_lm_factory()));
 
   Options selected_options;
   selected_options
@@ -159,8 +153,8 @@ TEST(ModelRegistryTest, NpuResolutionUsesEachInstanceExtensionSelection) {
 
 TEST(ModelRegistryTest, SelectedLlmExtensionResolvesBeforeBuiltinBackendRules) {
   const std::string family = "npu_backend_lm_custom";
-  ASSERT_TRUE(ModelRegistry::register_causallm_factory(
-      "qwen2", family, unused_lm_factory()));
+  ASSERT_TRUE(ModelRegistry::register_causal_factory(
+      "qwen2", family, /*multimodal=*/false, unused_lm_factory()));
   std::string effective_backend;
   std::string resolved_name;
   std::string error_message;
@@ -189,8 +183,8 @@ TEST(ModelRegistryTest, SelectedLlmExtensionResolvesBeforeBuiltinBackendRules) {
 
 TEST(ModelRegistryTest, SelectedVlmExtensionResolvesBeforeBuiltinBackendRules) {
   const std::string family = "npu_backend_vlm_custom";
-  ASSERT_TRUE(ModelRegistry::register_causalvlm_factory(
-      "qwen2_5_vl", family, unused_vlm_factory()));
+  ASSERT_TRUE(ModelRegistry::register_causal_factory(
+      "qwen2_5_vl", family, /*multimodal=*/true, unused_lm_factory()));
   std::string effective_backend;
   std::string resolved_name;
   std::string error_message;
@@ -244,8 +238,8 @@ TEST(ModelRegistryTest, ExecutorOnlyFamilyRetainsBuiltinBackendRules) {
 
 TEST(ModelRegistryTest, ExtensionBackendSelectionIsSpecificToModelComponent) {
   const std::string family = "npu_backend_other_component_custom";
-  ASSERT_TRUE(ModelRegistry::register_causalvlm_factory(
-      "qwen2", family, unused_vlm_factory()));
+  ASSERT_TRUE(ModelRegistry::register_causal_factory(
+      "qwen2", family, /*multimodal=*/true, unused_lm_factory()));
   std::string effective_backend;
   std::string resolved_name;
   std::string error_message;
@@ -262,8 +256,10 @@ TEST(ModelRegistryTest, ExtensionBackendSelectionIsSpecificToModelComponent) {
 
 TEST(ModelRegistryTest, SelectedModelFamilyRequiresRequestedType) {
   const std::string family = "npu_backend_missing_model_custom";
-  ASSERT_TRUE(ModelRegistry::register_causallm_factory(
-      "npu_backend_other_model", family, unused_lm_factory()));
+  ASSERT_TRUE(ModelRegistry::register_causal_factory("npu_backend_other_model",
+                                                     family,
+                                                     /*multimodal=*/false,
+                                                     unused_lm_factory()));
   std::string effective_backend;
   std::string resolved_name;
   std::string error_message;
@@ -283,8 +279,8 @@ TEST(ModelRegistryTest, SelectedModelFamilyRequiresRequestedType) {
 
 TEST(ModelRegistryTest, SelectedExtensionStillValidatesBackend) {
   const std::string family = "npu_backend_validation_custom";
-  ASSERT_TRUE(ModelRegistry::register_causallm_factory(
-      "qwen2", family, unused_lm_factory()));
+  ASSERT_TRUE(ModelRegistry::register_causal_factory(
+      "qwen2", family, /*multimodal=*/false, unused_lm_factory()));
   std::string effective_backend;
   std::string resolved_name;
   std::string error_message;

@@ -23,7 +23,7 @@ limitations under the License.
 
 #include "core/common/metrics.h"
 #include "core/framework/encoder_cache/encoder_cache.h"
-#include "core/framework/model/causal_vlm.h"
+#include "core/framework/model/causal_lm.h"
 #include "core/framework/multimodal/mm_visitor.h"
 #include "core/platform/platform.h"
 
@@ -34,11 +34,11 @@ BaseExecutorImpl::BaseExecutorImpl(CausalLM* model,
                                    const torch::Device& device,
                                    const runtime::Options& options)
     : model_(model),
-      multimodal_model_(dynamic_cast<CausalVLM*>(model)),
+      multimodal_(args.supports_multimodal()),
       device_(device),
       use_mrope_(args.rope_scaling_rope_type() == "mrope"),
       enable_decode_graph_(options.enable_graph()) {
-  if (!multimodal_model_) {
+  if (!multimodal_) {
     return;
   }
   const int64_t encoder_cache_bytes = options.encoder_cache_size_bytes(args);
@@ -60,7 +60,7 @@ ModelOutput BaseExecutorImpl::run(const torch::Tensor& tokens,
                                   const torch::Tensor& positions,
                                   std::vector<KVCache>& kv_caches,
                                   ModelParams& params) {
-  if (!multimodal_model_) {
+  if (!multimodal_) {
     COUNTER_INC(num_model_execution_total_eager);
     return model_->forward(tokens, positions, kv_caches, params);
   }
@@ -96,7 +96,7 @@ void BaseExecutorImpl::prepare_multimodal_embeddings(
   mm_data.foreach (input_gather);
   CHECK(input_gather.finish(mm_data));
 
-  MMDict embedding = multimodal_model_->encode(params);
+  MMDict embedding = model_->encode(params);
   EncoderOutputScatterVisitor scatter(embedding);
   mm_data.foreach (scatter);
   CHECK(scatter.finish());
@@ -114,7 +114,7 @@ void BaseExecutorImpl::prepare_multimodal_embeddings(
   CHECK(gather.finish(mm_data));
 
   params.embedding.input_embedding =
-      multimodal_model_->get_input_embeddings(tokens, params);
+      model_->get_input_embeddings(tokens, params);
 }
 
 void BaseExecutorImpl::prepare_graph_input(const torch::Tensor& tokens,

@@ -25,7 +25,6 @@ limitations under the License.
 
 namespace xllm {
 
-class CausalVLM;
 class EncoderCache;
 
 class BaseExecutorImpl final : public ExecutorImpl {
@@ -55,7 +54,7 @@ class BaseExecutorImpl final : public ExecutorImpl {
   torch::Tensor decode_positions(const torch::Tensor& positions) const;
 
   CausalLM* model_;
-  CausalVLM* multimodal_model_;
+  bool multimodal_;
   torch::Device device_;
   bool use_mrope_;
   bool enable_decode_graph_;

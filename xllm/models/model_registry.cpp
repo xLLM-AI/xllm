@@ -177,16 +177,11 @@ bool resolve_model_registration(const std::string& model_type,
     }
     const std::string component(model_component);
     if (extensions.has_implementation(extension_impl, component)) {
-      bool selected_extension_model = false;
-      if (model_component == "causal_lm") {
-        selected_extension_model =
-            static_cast<bool>(ModelRegistry::get_causallm_factory(
-                canonical_model_type, extension_impl));
-      } else if (model_component == "causal_vlm") {
-        selected_extension_model =
-            static_cast<bool>(ModelRegistry::get_causalvlm_factory(
-                canonical_model_type, extension_impl));
-      }
+      const bool selected_extension_model =
+          (model_component == "causal_lm" || model_component == "causal_vlm") &&
+          ModelRegistry::get_causal_factory(canonical_model_type,
+                                            extension_impl,
+                                            model_component == "causal_vlm");
       if (!selected_extension_model) {
         if (error_message != nullptr) {
           *error_message =
@@ -302,25 +297,15 @@ ModelRegistry* ModelRegistry::get_instance() {
   return &registry;
 }
 
-void ModelRegistry::register_causallm_factory(const std::string& name,
-                                              CausalLMFactory factory) {
-  register_causallm_factory(name, std::move(factory), /*priority=*/0);
-}
-
-bool ModelRegistry::register_causallm_factory(std::string name,
-                                              CausalLMFactory factory,
-                                              int32_t priority) {
-  return register_causallm_factory(
-      std::move(name), "native", std::move(factory), priority);
-}
-
-bool ModelRegistry::register_causallm_factory(std::string name,
-                                              std::string implementation,
-                                              CausalLMFactory factory,
-                                              int32_t priority) {
-  CHECK(factory != nullptr) << "Cannot register an empty causal LM factory";
-  ModelRegistry* instance = get_instance();
-  auto& factories = instance->model_registry_[name].causal_lm_factories;
+bool ModelRegistry::register_causal_factory(std::string name,
+                                            std::string implementation,
+                                            bool multimodal,
+                                            CausalLMFactory factory,
+                                            int32_t priority) {
+  CHECK(factory != nullptr) << "Cannot register an empty causal model factory";
+  auto& model = get_instance()->model_registry_[std::move(name)];
+  auto& factories =
+      multimodal ? model.causal_vlm_factories : model.causal_lm_factories;
   implementation = canonical_model_impl(std::move(implementation));
   auto it = factories.find(implementation);
   if (it != factories.end() && priority <= it->second.priority) {
@@ -328,47 +313,12 @@ bool ModelRegistry::register_causallm_factory(std::string name,
   }
 
   if (implementation != "native" && implementation != "python") {
-    ExtensionRegistry::get_instance().register_implementation(implementation,
-                                                              "causal_lm");
+    ExtensionRegistry::get_instance().register_implementation(
+        implementation, multimodal ? "causal_vlm" : "causal_lm");
   }
   factories.insert_or_assign(
       std::move(implementation),
       CausalLMRegistration{std::move(factory), priority});
-  return true;
-}
-
-void ModelRegistry::register_causalvlm_factory(const std::string& name,
-                                               CausalVLMFactory factory) {
-  register_causalvlm_factory(name, std::move(factory), /*priority=*/0);
-}
-
-bool ModelRegistry::register_causalvlm_factory(std::string name,
-                                               CausalVLMFactory factory,
-                                               int32_t priority) {
-  return register_causalvlm_factory(
-      std::move(name), "native", std::move(factory), priority);
-}
-
-bool ModelRegistry::register_causalvlm_factory(std::string name,
-                                               std::string implementation,
-                                               CausalVLMFactory factory,
-                                               int32_t priority) {
-  CHECK(factory != nullptr) << "Cannot register an empty causal VLM factory";
-  ModelRegistry* instance = get_instance();
-  auto& factories = instance->model_registry_[name].causal_vlm_factories;
-  implementation = canonical_model_impl(std::move(implementation));
-  auto it = factories.find(implementation);
-  if (it != factories.end() && priority <= it->second.priority) {
-    return false;
-  }
-
-  if (implementation != "native" && implementation != "python") {
-    ExtensionRegistry::get_instance().register_implementation(implementation,
-                                                              "causal_vlm");
-  }
-  factories.insert_or_assign(
-      std::move(implementation),
-      CausalVLMRegistration{std::move(factory), priority});
   return true;
 }
 
@@ -410,36 +360,21 @@ void ModelRegistry::register_tokenizer_args_loader(const std::string& name,
   }
 }
 
-CausalLMFactory ModelRegistry::get_causallm_factory(
+CausalLMFactory ModelRegistry::get_causal_factory(
     const std::string& name,
-    const std::string& implementation_key) {
-  const ModelRegistry* instance = get_instance();
-  const auto model = instance->model_registry_.find(name);
-  if (model == instance->model_registry_.end()) {
+    const std::string& implementation,
+    bool multimodal) {
+  const auto& registry = get_instance()->model_registry_;
+  const auto model = registry.find(name);
+  if (model == registry.end()) {
     return nullptr;
   }
-  const auto registration = model->second.causal_lm_factories.find(
-      canonical_model_impl(implementation_key));
-  if (registration == model->second.causal_lm_factories.end()) {
-    return nullptr;
-  }
-  return registration->second.factory;
-}
-
-CausalVLMFactory ModelRegistry::get_causalvlm_factory(
-    const std::string& name,
-    const std::string& implementation_key) {
-  const ModelRegistry* instance = get_instance();
-  const auto model = instance->model_registry_.find(name);
-  if (model == instance->model_registry_.end()) {
-    return nullptr;
-  }
-  const auto registration = model->second.causal_vlm_factories.find(
-      canonical_model_impl(implementation_key));
-  if (registration == model->second.causal_vlm_factories.end()) {
-    return nullptr;
-  }
-  return registration->second.factory;
+  const auto& factories = multimodal ? model->second.causal_vlm_factories
+                                     : model->second.causal_lm_factories;
+  const auto registration =
+      factories.find(canonical_model_impl(implementation));
+  return registration == factories.end() ? nullptr
+                                         : registration->second.factory;
 }
 
 MultimodalProcessorFactory ModelRegistry::get_multimodal_processor_factory(
@@ -539,126 +474,64 @@ std::unique_ptr<MultimodalProcessorBase> create_multimodal_processor(
 }
 
 std::unique_ptr<CausalLM> create_llm_model(const ModelContext& context) {
-  // A checkpoint can have both text and multimodal factories.
-  if (context.get_model_args().supports_multimodal()) {
-    return create_vlm_model(context);
-  }
   if (!validate_implementation_selection(context)) {
     return nullptr;
   }
+  const auto& args = context.get_model_args();
+  const bool multimodal = args.supports_multimodal();
+  const std::string& model_type = args.model_type();
   const std::string& model_impl = context.get_model_impl();
   const std::string& extension_impl = context.get_extension_impl();
-  if (!extension_impl.empty() &&
+  const bool is_python = ModelConfig::is_python_model_impl(model_impl);
+  const std::string component = multimodal ? "causal_vlm" : "causal_lm";
+  const bool use_extension =
+      !extension_impl.empty() &&
       ExtensionRegistry::get_instance().has_implementation(extension_impl,
-                                                           "causal_lm")) {
-    if (ModelConfig::is_python_model_impl(model_impl)) {
-      LOG(ERROR) << "Native model extensions require model_impl=native";
-      return nullptr;
-    }
-    const std::string direct_name = canonical_model_registration_name(
-        context.get_model_args().model_type());
-    auto direct_factory =
-        ModelRegistry::get_causallm_factory(direct_name, extension_impl);
-    if (!direct_factory) {
-      LOG(ERROR) << "Missing causal_lm extension for model type: "
-                 << direct_name << " with extension_impl=" << extension_impl;
-      return nullptr;
-    }
-    return direct_factory(context);
+                                                           component);
+  if (use_extension && is_python) {
+    LOG(ERROR) << "Native model extensions require model_impl=native";
+    return nullptr;
   }
+
   std::string resolved_name;
   std::string error_message;
-  if (ModelConfig::is_python_model_impl(model_impl)) {
-    resolved_name = canonical_model_registration_name(
-        context.get_model_args().model_type());
+  if (use_extension || is_python) {
+    resolved_name = canonical_model_registration_name(model_type);
   } else if (!resolve_model_registration_name(
-                 context.get_model_args().model_type(),
-                 &resolved_name,
-                 &error_message)) {
+                 model_type, &resolved_name, &error_message)) {
     LOG(ERROR) << error_message;
     return nullptr;
   }
 
-  auto factory = ModelRegistry::get_causallm_factory(resolved_name, model_impl);
+  auto factory = ModelRegistry::get_causal_factory(
+      resolved_name, use_extension ? extension_impl : model_impl, multimodal);
   if (factory) {
     return factory(context);
   }
-
-#if defined(USE_CUDA) || defined(USE_NPU)
-  if (ModelConfig::is_python_model_impl(model_impl)) {
-    return std::make_unique<PyCausalLM>(context);
+  if (use_extension) {
+    LOG(ERROR) << "Missing " << component
+               << " extension for model type: " << resolved_name
+               << " with extension_impl=" << extension_impl;
+    return nullptr;
   }
+
+  if (is_python) {
+    if (multimodal) {
+      if (is_glm5_next_target_model_type(model_type)) {
+        resolved_name = "glm5_next_vl";
+      }
+      return std::make_unique<PyCausalLM>(context, std::move(resolved_name));
+    }
+#if defined(USE_CUDA) || defined(USE_NPU)
+    return std::make_unique<PyCausalLM>(context);
 #else
-  if (ModelConfig::is_python_model_impl(model_impl)) {
     LOG(ERROR) << "--model_impl=python is only supported on CUDA/NPU builds.";
     return nullptr;
-  }
 #endif
+  }
 
-  LOG(ERROR) << "Unsupported model type: "
-             << context.get_model_args().model_type()
+  LOG(ERROR) << "Unsupported model type: " << model_type
              << " for model_impl=" << canonical_model_impl(model_impl);
-
-  return nullptr;
-}
-
-std::unique_ptr<CausalVLM> create_vlm_model(const ModelContext& context) {
-  if (!validate_implementation_selection(context)) {
-    return nullptr;
-  }
-  const std::string& model_impl = context.get_model_impl();
-  const std::string& extension_impl = context.get_extension_impl();
-  if (!extension_impl.empty() &&
-      ExtensionRegistry::get_instance().has_implementation(extension_impl,
-                                                           "causal_vlm")) {
-    if (ModelConfig::is_python_model_impl(model_impl)) {
-      LOG(ERROR) << "Native model extensions require model_impl=native";
-      return nullptr;
-    }
-    const std::string direct_name = canonical_model_registration_name(
-        context.get_model_args().model_type());
-    auto direct_factory =
-        ModelRegistry::get_causalvlm_factory(direct_name, extension_impl);
-    if (!direct_factory) {
-      LOG(ERROR) << "Missing causal_vlm extension for model type: "
-                 << direct_name << " with extension_impl=" << extension_impl;
-      return nullptr;
-    }
-    return direct_factory(context);
-  }
-  std::string resolved_name;
-  std::string error_message;
-  if (ModelConfig::is_python_model_impl(model_impl)) {
-    resolved_name = canonical_model_registration_name(
-        context.get_model_args().model_type());
-  } else if (!resolve_model_registration_name(
-                 context.get_model_args().model_type(),
-                 &resolved_name,
-                 &error_message)) {
-    LOG(ERROR) << error_message;
-    return nullptr;
-  }
-
-  auto factory =
-      ModelRegistry::get_causalvlm_factory(resolved_name, model_impl);
-  if (factory) {
-    return factory(context);
-  }
-
-  if (ModelConfig::is_python_model_impl(model_impl)) {
-    std::string python_model_name = context.get_model_args().model_type();
-    if (is_glm5_next_target_model_type(python_model_name)) {
-      python_model_name = "glm5_next_vl";
-    } else {
-      python_model_name = canonical_model_registration_name(python_model_name);
-    }
-    return std::make_unique<PyCausalLM>(context, std::move(python_model_name));
-  }
-
-  LOG(ERROR) << "Unsupported model type: "
-             << context.get_model_args().model_type()
-             << " for model_impl=" << canonical_model_impl(model_impl);
-
   return nullptr;
 }
 
