@@ -924,18 +924,32 @@ TEST_F(VmmCompressedKVCacheRegistryTest,
   };
   const auto c1 = partition(1);
   const auto c2 = partition(2);
+  const VmmKVPartition encoder{CacheNamespace::MAIN,
+                               tables.slots().front().partition_id.ordinal};
+  ASSERT_NE(tables.decoder_window(), nullptr);
+  const VmmKVPartition decoder{CacheNamespace::MAIN,
+                               tables.decoder_window()->partition_id.ordinal};
   const auto& pool = PhysicalPagePool::get_instance();
   EXPECT_EQ(pool.num_available(), pool_pages());
+  // The encoder owns twenty windows plus three pairs of C2 accumulators.
+  // Decoder layers start at the C1 source and have independent block IDs.
+  ASSERT_TRUE(registry_.map_blocks("flash", encoder, {1}));
+  EXPECT_EQ(pool_pages() - pool.num_available(), 26u);
+  ASSERT_TRUE(registry_.map_blocks("flash", decoder, {2}));
+  EXPECT_EQ(pool_pages() - pool.num_available(), 46u);
+  const size_t history_budget = pool.num_available();
   fill_block_pattern(
-      caches[24].get_swa_cache(), /*block_id=*/1, /*pattern=*/11);
+      caches[20].get_swa_cache(), /*block_id=*/2, /*pattern=*/11);
+  fill_block_pattern(
+      caches[19].get_swa_cache(), /*block_id=*/1, /*pattern=*/12);
   fill_block_pattern(
       caches[8].get_compress_kv_state(), /*block_id=*/1, /*pattern=*/13);
   // A sparse write touches one KEY, one INT8 INDEX and one FP16 SCALE
   // page per owner, even though the two partitions share block numbers.
   ASSERT_TRUE(registry_.map_blocks("flash", c2, {1}));
-  EXPECT_EQ(pool_pages() - pool.num_available(), 9u);
+  EXPECT_EQ(history_budget - pool.num_available(), 9u);
   ASSERT_TRUE(registry_.map_blocks("flash", c1, {1}));
-  EXPECT_EQ(pool_pages() - pool.num_available(), 12u);
+  EXPECT_EQ(history_budget - pool.num_available(), 12u);
   const auto& source = caches[args.candidate_source_layer_id()];
   const auto scale = source.get_indexer_cache_scale();
   ASSERT_TRUE(scale);
@@ -945,21 +959,27 @@ TEST_F(VmmCompressedKVCacheRegistryTest,
   fill_block_pattern(*scale, /*block_id=*/1, /*pattern=*/19);
   // C1 ID 128 needs new KEY and INDEX pages but shares the SCALE page.
   ASSERT_TRUE(registry_.map_blocks("flash", c1, {128}));
-  EXPECT_EQ(pool_pages() - pool.num_available(), 14u);
+  EXPECT_EQ(history_budget - pool.num_available(), 14u);
   fill_block_pattern(*scale, /*block_id=*/128, /*pattern=*/23);
   ASSERT_TRUE(registry_.unmap_blocks("flash", c2, {1}));
   expect_block_pattern(
       source.get_index_cache(), /*block_id=*/1, /*pattern=*/17);
   expect_block_pattern(*scale, /*block_id=*/1, /*pattern=*/19);
   ASSERT_TRUE(registry_.unmap_blocks("flash", c1, {1}));
-  EXPECT_EQ(pool_pages() - pool.num_available(), 3u);
+  EXPECT_EQ(history_budget - pool.num_available(), 3u);
   expect_block_pattern(*scale, /*block_id=*/128, /*pattern=*/23);
   ASSERT_TRUE(registry_.unmap_blocks("flash", c1, {128}));
-  EXPECT_EQ(pool.num_available(), pool_pages());
+  EXPECT_EQ(pool.num_available(), history_budget);
   expect_block_pattern(
-      caches[24].get_swa_cache(), /*block_id=*/1, /*pattern=*/11);
+      caches[19].get_swa_cache(), /*block_id=*/1, /*pattern=*/12);
   expect_block_pattern(
       caches[8].get_compress_kv_state(), /*block_id=*/1, /*pattern=*/13);
+  ASSERT_TRUE(registry_.unmap_blocks("flash", encoder, {1}));
+  EXPECT_EQ(pool_pages() - pool.num_available(), 20u);
+  expect_block_pattern(
+      caches[20].get_swa_cache(), /*block_id=*/2, /*pattern=*/11);
+  ASSERT_TRUE(registry_.unmap_blocks("flash", decoder, {2}));
+  EXPECT_EQ(pool.num_available(), pool_pages());
 }
 
 TEST_F(VmmKVRegistryTest, DeepSeekV41C2OnlyUsesSecondHistoryCount) {
@@ -990,7 +1010,14 @@ TEST_F(VmmKVRegistryTest, DeepSeekV41C2OnlyUsesSecondHistoryCount) {
   ASSERT_TRUE(registry_.unmap_blocks("c2", c2, {4}));
 }
 
-TEST_F(VmmKVRegistryTest, DeepSeekV4GraphReplaysAcrossHistoryPartitions) {
+class VmmWindowKVCacheRegistryTest : public VmmKVRegistryTest {
+ protected:
+  size_t pool_pages() const override { return 13; }
+};
+
+TEST_F(VmmWindowKVCacheRegistryTest,
+       DeepSeekV4GraphReplaysAcrossHistoryPartitions) {
+  ASSERT_EQ(page_size_, 2U * 1024 * 1024);
   ModelArgs args;
   args.model_type("deepseek_v4")
       .n_layers(3)
@@ -1013,13 +1040,17 @@ TEST_F(VmmKVRegistryTest, DeepSeekV4GraphReplaysAcrossHistoryPartitions) {
   std::vector<KVCache> caches;
   allocate_kv_caches(caches, allocation.shape, storage);
   const auto& pool = PhysicalPagePool::get_instance();
-  EXPECT_EQ(pool.num_available(), kPoolPages);
+  EXPECT_EQ(pool.num_available(), pool_pages());
+  const auto& tables = layout->cache_tables();
+  const VmmKVPartition swa{CacheNamespace::MAIN,
+                           tables.slots().front().partition_id.ordinal};
+  ASSERT_TRUE(registry_.map_blocks("v4", swa, {1}));
+  EXPECT_EQ(pool.num_available(), 4u);
   const auto window = caches[2].get_swa_cache();
   const auto state = caches[1].get_compress_kv_state();
   fill_block_pattern(window, /*block_id=*/1, /*pattern=*/17);
   fill_block_pattern(state, /*block_id=*/1, /*pattern=*/33);
 
-  const auto& tables = layout->cache_tables();
   const auto partition = [&](int32_t ratio) {
     const auto& slot = tables.slots().at(tables.history_slot(ratio));
     return VmmKVPartition{CacheNamespace::MAIN, slot.partition_id.ordinal};
@@ -1069,9 +1100,77 @@ TEST_F(VmmKVRegistryTest, DeepSeekV4GraphReplaysAcrossHistoryPartitions) {
   ASSERT_TRUE(registry_.unmap_blocks("v4", c4, {1}));
   expect_block_pattern(caches[1].get_k_cache(), /*block_id=*/1, /*pattern=*/22);
   ASSERT_TRUE(registry_.unmap_blocks("v4", c128, {1}));
-  EXPECT_EQ(pool.num_available(), kPoolPages);
+  EXPECT_EQ(pool.num_available(), 4u);
   expect_block_pattern(window, /*block_id=*/1, /*pattern=*/17);
   expect_block_pattern(state, /*block_id=*/1, /*pattern=*/33);
+  ASSERT_TRUE(registry_.unmap_blocks("v4", swa, {1}));
+  EXPECT_EQ(pool.num_available(), pool_pages());
+}
+
+TEST_F(VmmWindowKVCacheRegistryTest, WindowAndCompressorShareBlockLifetime) {
+  ASSERT_EQ(page_size_, 2U * 1024 * 1024);
+  ModelArgs args;
+  args.model_type("deepseek_v4")
+      .n_layers(2)
+      .head_dim(kLatentSize)
+      .index_head_dim(kIndexSize)
+      .sliding_window(kBlockSize)
+      .compress_ratios({4, 128});
+  CacheLayoutOptions options;
+  options.block_size = kBlockSize;
+  auto layout = std::make_shared<const ModelCacheLayout>(args, options);
+  KVCacheCapacity capacity;
+  capacity.swa_count(9).c4_count(64).c128_count(2);
+  const KVCacheAllocation allocation{KVCacheShape(capacity, *layout), layout};
+  KVCacheCreateOptions storage(*layout);
+  storage.device(device_)
+      .model_id("v4")
+      .enable_vmm_kvcache(true)
+      .tensor_allocator(create_vmm_kv_tensor_allocator(
+          registry_, "v4", CacheNamespace::MAIN, allocation));
+  std::vector<KVCache> caches;
+  allocate_kv_caches(caches, allocation.shape, storage);
+  const VmmKVPartition window{
+      CacheNamespace::MAIN,
+      layout->cache_tables().slots().front().partition_id.ordinal};
+  const auto& pool = PhysicalPagePool::get_instance();
+  ASSERT_TRUE(registry_.map_blocks("v4", window, {1, 2}));
+  EXPECT_EQ(pool_pages() - pool.num_available(), 8u);
+  const std::vector<torch::Tensor> tensors{
+      caches[0].get_swa_cache(),
+      caches[0].get_compress_kv_state(),
+      caches[0].get_compress_score_state(),
+      caches[0].get_compress_index_kv_state(),
+      caches[0].get_compress_index_score_state(),
+      caches[1].get_swa_cache(),
+      caches[1].get_compress_kv_state(),
+      caches[1].get_compress_score_state()};
+  for (size_t i = 0; i < tensors.size(); ++i) {
+    fill_block_pattern(tensors[i], 2, static_cast<uint8_t>(i + 1));
+  }
+
+  // Block four crosses the C4 boundary. Block eight also needs two new
+  // C128 pages. A failed reservation must not acquire even shared references.
+  ASSERT_TRUE(registry_.map_blocks("v4", window, {4}));
+  EXPECT_EQ(pool.num_available(), 3u);
+  const VmmKVBlocks next{{window, {8}}};
+  EXPECT_EQ(registry_.count_missing_pages("v4", next), 4u);
+  EXPECT_FALSE(registry_.map_block_batch("v4", next, /*expected_pages=*/4));
+  EXPECT_EQ(registry_.count_missing_pages("v4", next), 4u);
+  ASSERT_TRUE(registry_.unmap_blocks("v4", window, {1, 4}));
+  EXPECT_EQ(pool.num_available(), 5u);
+  ASSERT_TRUE(registry_.map_block_batch("v4", next, /*expected_pages=*/4));
+  for (size_t i = 0; i < tensors.size(); ++i) {
+    fill_block_pattern(tensors[i], 8, static_cast<uint8_t>(i + 20));
+    expect_block_pattern(tensors[i], 2, static_cast<uint8_t>(i + 1));
+  }
+  ASSERT_TRUE(registry_.unmap_blocks("v4", window, {2}));
+  EXPECT_EQ(pool_pages() - pool.num_available(), 8u);
+  for (size_t i = 0; i < tensors.size(); ++i) {
+    expect_block_pattern(tensors[i], 8, static_cast<uint8_t>(i + 20));
+  }
+  ASSERT_TRUE(registry_.unmap_blocks("v4", window, {8}));
+  EXPECT_EQ(pool.num_available(), pool_pages());
 }
 
 TEST_F(VmmKVRegistryTest, TransferRejectsBlocksThatDoNotDivideOnePage) {

@@ -1210,8 +1210,20 @@ std::vector<size_t> DistributedVmmCoordinator::model_memory_demand_locked(
 bool DistributedVmmCoordinator::try_reserve_kv_mapping_budget(
     const std::string& model_id,
     const KVCacheMappingPlan& plan) {
-  std::lock_guard<std::mutex> lock(mutex_);
-  return reserve_worker_pages_locked(kv_page_demand_locked(model_id, plan));
+  std::unique_lock<std::mutex> lock(mutex_);
+  const auto demand = kv_page_demand_locked(model_id, plan);
+  // A local window can reclaim a history page and retry before the next
+  // elastic snapshot. Trimming an unmapped page returns it to the driver,
+  // so recheck live capacity instead of crediting the logical release.
+  if (world_size_ <= 1 && demand.size() == 1 &&
+      KVCacheConfig::get_instance().vmm_elastic() &&
+      demand.front() > worker_allocatable_pages_.front() &&
+      demand.front() <= page_budget_.free_pages(0)) {
+    lock.unlock();
+    refresh_worker_capacity_snapshot();
+    lock.lock();
+  }
+  return reserve_worker_pages_locked(demand);
 }
 
 bool DistributedVmmCoordinator::reserve_worker_pages_locked(

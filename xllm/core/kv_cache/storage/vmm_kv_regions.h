@@ -81,7 +81,7 @@ class VmmKVRegions final {
     std::vector<std::unique_ptr<MappedVirtualMemoryRegion>> layers;
     size_t owners = 0;
     // Every owner layer covers the same block IDs, so page references are
-    // counted once per tensor role, independently of the number of layers.
+    // counted once per allocation row, independently of the number of layers.
     std::unordered_map<size_t, size_t> page_refs;
   };
 
@@ -127,6 +127,9 @@ class VmmKVRegions final {
   TensorRegions values_;
   TensorRegions indices_;
   TensorRegions index_scales_;
+  TensorRegions window_;
+  // C4 and C128 use the same state roles with different widths and owners.
+  std::vector<TensorRegions> compressor_states_;
   MappingUnit mapping_unit_ = MappingUnit::NONE;
   std::unordered_set<int64_t> mapped_blocks_;
   size_t num_blocks_ = 0;

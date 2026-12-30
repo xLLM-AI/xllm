@@ -77,9 +77,9 @@ struct SharedCacheCapacity {
 
 class VmmKVLayout;
 
-// Compressed histories have independent page boundaries. Their combined
+// Windows and histories have independent page boundaries. Their combined
 // capacity includes pages already mapped for this rank plus unclaimed pages.
-struct CacheHistoryPageBudget {
+struct CachePartitionPageBudget {
   std::shared_ptr<const VmmKVLayout> layout;
   size_t page_size;
   size_t total_pages;
@@ -91,7 +91,7 @@ struct CacheCapacitySnapshot {
   int32_t dp_rank;
   std::vector<CachePartitionCapacity> partitions;
   std::optional<SharedCacheCapacity> shared_pool;
-  std::optional<CacheHistoryPageBudget> history_pages;
+  std::optional<CachePartitionPageBudget> partition_pages;
 };
 
 }  // namespace xllm

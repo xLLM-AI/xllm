@@ -488,18 +488,27 @@ std::shared_ptr<KVCacheBlockLease> KVCacheState::retain_blocks() const {
   return std::make_shared<KVCacheBlockLease>(std::move(retained_blocks));
 }
 
-void KVCacheState::collect_virtual_history(
-    std::vector<Slice<Block>>& history) const {
-  // Extra static aliases affect window recycling and recurrent copy-on-write.
-  // History is contiguous, and every block in a partition has the same owner.
+void KVCacheState::collect_virtual_blocks(
+    std::vector<Slice<Block>>& ranges) const {
   for (const auto& [id, blocks] : composite_blocks_) {
     if (blocks.empty()) {
       continue;
     }
-    const auto* manager = blocks.front().manager();
-    if (manager && manager->cache_retention() == CacheRetention::HISTORY &&
-        manager->options().enable_vmm_kvcache()) {
-      history.emplace_back(blocks);
+    // Histories are contiguous. A sparse window may start with restore gaps
+    // or retired positions, and an unwritten decoder may consist only of gaps.
+    const auto& last = blocks.back();
+    const auto* manager = last.manager();
+    if (!manager || !manager->options().enable_vmm_kvcache()) {
+      continue;
+    }
+    if (manager->cache_retention() == CacheRetention::HISTORY) {
+      ranges.emplace_back(blocks);
+    } else if (manager->cache_retention() == CacheRetention::WINDOW) {
+      size_t begin = blocks.size();
+      while (begin && blocks[begin - 1].is_valid()) {
+        --begin;
+      }
+      ranges.emplace_back(blocks.data() + begin, blocks.size() - begin);
     }
   }
 }

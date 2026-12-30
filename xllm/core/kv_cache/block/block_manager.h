@@ -83,9 +83,8 @@ class BlockManager {
     // executor thread, so leaves are wrapped in ConcurrentBlockManagerImpl when
     // this is set to make those mutations thread-safe against the scheduler.
     PROPERTY(bool, enable_host_offload) = false;
-    // Virtual memory (VMM) KV leaf parameters. When enable_vmm_kvcache is
-    // set, the KV leaf is a VmmKVBlockManager; these carry the
-    // construction args the spec builder needs.
+    // Flat KV uses a common virtual block size. Grouped partitions map
+    // independent block IDs through the same virtual block pool.
     PROPERTY(bool, enable_vmm_kvcache) = false;
     PROPERTY(bool, enable_shared_kv_cache) = false;
     PROPERTY(uint32_t, shared_linear_state_slots) = 1;
@@ -208,11 +207,14 @@ class BlockManager {
     return 0;
   }
 
+  enum class WindowAllocation { PREFER_FREE, REUSE_EXPIRED };
+
   // The expired prefix keeps its logical positions, including holes. A
   // reservation may borrow blocks but never invalidates their source slots.
   virtual std::optional<CacheGrowthReservation> reserve_window_blocks(
       size_t /*count*/,
-      const Slice<Block>& /*expired*/) {
+      const Slice<Block>& /*expired*/,
+      WindowAllocation = WindowAllocation::PREFER_FREE) {
     return std::nullopt;
   }
 

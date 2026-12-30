@@ -200,7 +200,7 @@ KVCacheManagerFactoryResult KVCacheManagerFactory::create(
       CHECK(page_allocator->register_partitioned_model(model_id,
                                                        model_args.n_layers()));
       options.num_blocks(static_cast<uint32_t>(kv_cache_capacity.n_blocks()))
-          .virtual_history_layout(std::make_shared<VmmKVLayout>(tensors));
+          .virtual_partition_layout(std::make_shared<VmmKVLayout>(tensors));
     } else {
       const size_t page_size = page_allocator->page_size();
       const VmmKVPageLayout layout = tensors.page_layout(page_size);

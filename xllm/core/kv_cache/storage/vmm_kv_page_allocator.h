@@ -33,7 +33,7 @@ struct VmmKVPageCapacity {
   size_t reserved_virtual_pages = 0;
   size_t available_physical_pages = 0;
   size_t physical_pages_per_virtual_page;
-  size_t mapped_history_pages = 0;
+  size_t mapped_partition_pages = 0;
 };
 
 inline size_t available_virtual_pages(const VmmKVPageCapacity& capacity) {
@@ -82,7 +82,7 @@ class VmmKVPageAllocator {
       const std::vector<int64_t>& virtual_page_ids) = 0;
   virtual void trim_kv_cache(const std::string& model_id, int32_t dp_rank) = 0;
 
-  // Partitioned histories share a physical budget but have independent block
+  // Windows and histories share a physical budget but have independent block
   // IDs. Offset-only allocators cannot back such a transaction.
   virtual bool reserve_blocks(const std::string&, std::vector<VmmKVBlocks>) {
     return false;

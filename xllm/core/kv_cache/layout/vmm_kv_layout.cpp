@@ -32,14 +32,16 @@ CachePlacement VmmKVLayout::placement(KVCacheTensorRole role) {
     case KVCacheTensorRole::VALUE:
     case KVCacheTensorRole::INDEX:
     case KVCacheTensorRole::INDEX_SCALE:
-      return CachePlacement::VMM;
-    case KVCacheTensorRole::CONV:
-    case KVCacheTensorRole::SSM:
     case KVCacheTensorRole::WINDOW:
     case KVCacheTensorRole::KV_STATE:
     case KVCacheTensorRole::SCORE_STATE:
     case KVCacheTensorRole::INDEX_KV_STATE:
     case KVCacheTensorRole::INDEX_SCORE_STATE:
+    case KVCacheTensorRole::COMPRESS_STATE:
+    case KVCacheTensorRole::COMPRESS_INDEX_STATE:
+      return CachePlacement::VMM;
+    case KVCacheTensorRole::CONV:
+    case KVCacheTensorRole::SSM:
       return CachePlacement::RESIDENT;
     default:
       LOG(FATAL) << "Unsupported virtual cache tensor: " << role.to_string();
@@ -79,6 +81,8 @@ VmmKVLayout::VmmKVLayout(const KVCacheCapacity& capacity) {
     const auto coarsest = std::ranges::max_element(
         history, {}, &CacheTableSlot::compression_ratio);
     blocks_per_unit_ = static_cast<size_t>(coarsest->compression_ratio);
+    window_blocks_ = capacity.swa_count();
+    windows_.reserve(rows.size());
     history_.reserve(rows.size());
   } else {
     CHECK(model_layout.find_standard_row(KVCacheTensorRole::VALUE))
@@ -101,22 +105,30 @@ VmmKVLayout::VmmKVLayout(const KVCacheCapacity& capacity) {
       continue;
     }
     if (placement(row.role()) == CachePlacement::RESIDENT) {
-      const int64_t count = row.pool() == BlockType::SWA
-                                ? capacity.swa_count()
-                                : capacity.num_linear_state_blocks();
-      resident_bytes_ += row.bytes_per_unit_across_layers() * count;
+      resident_bytes_ += row.bytes_per_unit_across_layers() *
+                         capacity.num_linear_state_blocks();
       continue;
     }
     const int64_t bytes = row.bytes_per_unit();
     CHECK_GT(bytes, 0) << "Virtual cache block must have positive size for "
                        << row.role().to_string();
     if (grouped) {
-      const auto slot =
-          std::ranges::find(history, row.pool(), &CacheTableSlot::pool);
-      history_.push_back({slot->partition_id.ordinal,
-                          static_cast<size_t>(bytes),
-                          row.layers().size(),
-                          blocks_per_unit_ / slot->compression_ratio});
+      for (const auto& slot : model_layout.cache_tables().slots()) {
+        const auto layers = model_layout.layers_for_slot(slot, row);
+        if (layers.empty()) {
+          continue;
+        }
+        const uint32_t ordinal = slot.partition_id.ordinal;
+        const size_t block_bytes = static_cast<size_t>(bytes);
+        if (slot.pool == BlockType::SWA) {
+          windows_.push_back({ordinal, block_bytes, layers.size()});
+        } else {
+          history_.push_back({ordinal,
+                              block_bytes,
+                              layers.size(),
+                              blocks_per_unit_ / slot.compression_ratio});
+        }
+      }
       continue;
     }
     tensor_block_bytes_.emplace_back(static_cast<size_t>(bytes));
@@ -154,6 +166,16 @@ size_t VmmKVLayout::block_capacity(size_t physical_page_budget,
                                                  tensor_counts_);
   }
 
+  // Reserve the maximum window footprint, including block zero. Each layer
+  // uses one window table even when bounded replay has two independent IDs.
+  for (const auto& tensor : windows_) {
+    const size_t pages = tensor.pages(window_blocks_, page_size);
+    if (pages >= physical_page_budget) {
+      return 0;
+    }
+    physical_page_budget -= pages;
+  }
+
   // Each owning layer has a separate allocation per tensor. KEY, INDEX and
   // INDEX_SCALE cannot share their partially occupied final pages.
   size_t bytes_per_unit = 0;
@@ -180,18 +202,20 @@ size_t VmmKVLayout::block_capacity(size_t physical_page_budget,
   return lower > 1 ? lower * blocks_per_unit_ : 0;
 }
 
-size_t VmmKVLayout::HistoryTensor::pages(size_t blocks,
-                                         size_t page_size) const {
+size_t VmmKVLayout::PartitionTensor::pages(size_t blocks,
+                                           size_t page_size) const {
   return util::ceil_div(block_bytes * blocks, page_size) * layers;
 }
 
-size_t VmmKVLayout::history_pages(uint32_t ordinal,
-                                  size_t live_blocks,
-                                  size_t page_size) const {
+size_t VmmKVLayout::partition_pages(uint32_t ordinal,
+                                    size_t live_blocks,
+                                    size_t page_size) const {
   size_t pages = 0;
-  for (const auto& tensor : history_) {
-    if (tensor.ordinal == ordinal) {
-      pages += tensor.pages(live_blocks + 1, page_size);
+  for (const auto* tensors : {&windows_, &history_}) {
+    for (const auto& tensor : *tensors) {
+      if (tensor.ordinal == ordinal) {
+        pages += tensor.pages(live_blocks + 1, page_size);
+      }
     }
   }
   return pages;
