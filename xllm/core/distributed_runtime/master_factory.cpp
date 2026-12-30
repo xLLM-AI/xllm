@@ -22,7 +22,6 @@ limitations under the License.
 #include <memory>
 #include <string>
 
-#include "core/distributed_runtime/llm_master.h"
 #include "core/distributed_runtime/vlm_master.h"
 #include "core/framework/config/load_config.h"
 #include "core/framework/model_loader/hf_model_config.h"
@@ -31,10 +30,7 @@ namespace xllm {
 
 std::unique_ptr<Master> create_master(const std::string& backend,
                                       const Options& options) {
-  if (backend == "llm") {
-    return std::make_unique<LLMMaster>(options);
-  }
-  if (backend == "vlm") {
+  if (backend == "llm" || backend == "vlm") {
     return std::make_unique<VLMMaster>(options);
   }
   LOG(FATAL) << "Failed to create master, backend is " << backend;

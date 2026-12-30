@@ -26,26 +26,23 @@ limitations under the License.
 #include "core/common/macros.h"
 #include "core/common/metrics.h"
 #include "core/framework/config/load_config.h"
-#include "core/framework/config/model_config.h"
 #include "core/framework/sampling/sampler.h"
 #include "core/kv_cache/transfer/kv_transfer_completion.h"
 #include "core/runtime/executor.h"
-#include "core/runtime/llm_worker_impl.h"
 #include "core/runtime/vlm_worker_impl.h"
 #include "core/util/timer.h"
 
 namespace xllm {
 namespace {
 
-template <typename BaseWorker>
-class SpeculativeModelWorkerImpl final : public BaseWorker {
+class SpeculativeModelWorkerImpl final : public VLMWorkerImpl {
  public:
   template <typename... Args>
   explicit SpeculativeModelWorkerImpl(
       std::function<void(ForwardInput&)> prepare_input,
       const ModelContext* target_context,
       Args&&... args)
-      : BaseWorker(std::forward<Args>(args)...),
+      : VLMWorkerImpl(std::forward<Args>(args)...),
         prepare_input_(std::move(prepare_input)),
         target_context_(target_context) {}
 
@@ -53,11 +50,11 @@ class SpeculativeModelWorkerImpl final : public BaseWorker {
     if (target_context_ != nullptr) {
       context.inherit_cache_tables(*target_context_);
     }
-    return BaseWorker::init_model(context);
+    return VLMWorkerImpl::init_model(context);
   }
 
  protected:
-  using BaseWorker::prepare_model_input;
+  using VLMWorkerImpl::prepare_model_input;
 
   void prepare_model_input(ForwardInput& input) override {
     prepare_input_(input);
@@ -117,25 +114,14 @@ std::unique_ptr<DecoderWorkerImpl> DecoderWorkerImpl::create_for_speculation(
     bool defer_input_release,
     std::function<void(ForwardInput&)> prepare_input,
     const ModelContext* target_context) {
-  // Drafts consume token IDs and target embeddings even for a visual target.
-  if (options.is_draft_engine() || target_type == WorkerType::LLM) {
-    return std::make_unique<SpeculativeModelWorkerImpl<LLMWorkerImpl>>(
-        std::move(prepare_input),
-        target_context,
-        parallel_args,
-        device,
-        options,
-        defer_input_release);
-  }
-  CHECK(target_type == WorkerType::VLM)
+  CHECK(target_type == WorkerType::VLM || target_type == WorkerType::LLM)
       << "Unsupported speculative target: " << target_type.to_string();
-  return std::make_unique<SpeculativeModelWorkerImpl<VLMWorkerImpl>>(
-      std::move(prepare_input),
-      target_context,
-      parallel_args,
-      device,
-      options,
-      defer_input_release);
+  return std::make_unique<SpeculativeModelWorkerImpl>(std::move(prepare_input),
+                                                      target_context,
+                                                      parallel_args,
+                                                      device,
+                                                      options,
+                                                      defer_input_release);
 }
 
 #if defined(USE_NPU)
@@ -162,13 +148,8 @@ bool DecoderWorkerImpl::init_decoder(
   CHECK(model_ == nullptr) << "Model is already initialized.";
   model_ = create_model(context);
   CHECK(model_ != nullptr) << "Failed to create model.";
-  // Only the Python target migrates experts. Keep the existing VLM check
-  // for other implementations without changing legacy LLM initialization.
-  const bool check_migration =
-      ModelConfig::is_python_model_impl(context.get_model_impl())
-          ? !options_.is_draft_engine()
-          : options_.backend() == "vlm";
-  if (options_.eplb_worker_config().enabled && check_migration) {
+  // Only the target consumes expert migration commands.
+  if (options_.eplb_worker_config().enabled && !options_.is_draft_engine()) {
     CHECK(model_->supports_eplb())
         << "Model does not support EPLB expert weight migration: "
         << context.get_model_args().model_type();

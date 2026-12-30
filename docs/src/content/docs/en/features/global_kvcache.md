@@ -28,7 +28,7 @@ The deployment can contain the following components:
 
 - **etcd**: Registers compute instances and synchronizes service metadata.
 - **xLLM Service**: Routes requests and manages fused or disaggregated Prefill/Decode instances.
-- **KVCacheManager** manages device partitions. HostKVConnector handles Host restores, write-back and publication. GlobalKVConnector holds Store read destinations and write snapshots.
+- **KVCacheManager** manages device partitions. HostKVConnector handles Host restores, write-back and publication. HierarchyCacheConnector retains the request and reserved Host pages during Store reads. GlobalKVConnector manages Store I/O, read locks and write snapshots.
 - **HierarchyKVTransfer**: Registers target and draft cache domains, creates Host caches, and performs Host-to-Device and Device-to-Host copies.
 - **KVCacheStore** maps each logical block to Store objects by cache domain and parallel shard.
 - **xLLM Worker** executes inference, Host-to-device and device-to-Host copies, and Store Get/Put on local Host memory.
@@ -103,11 +103,13 @@ sequenceDiagram
             G->>M: QueryPrefetchStatus until ready
         end
         A->>H: Reserve only the selected missing pages
+        A->>G: Submit reads for reserved pages
         G->>W: Get confirmed prefix
         W->>M: Get required shards
         M-->>W: Fill reserved Host pages
         W-->>G: Report completed reads
-        G->>H: Publish after all Workers finish and locks are released
+        G-->>A: Return hits and worker quiescence after releasing read locks
+        A->>H: Publish the valid prefix, release unused pages or quarantine unconfirmed writes
     end
     S->>H: Submit restore for admitted batch
     H->>W: H2D

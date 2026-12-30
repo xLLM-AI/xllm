@@ -178,9 +178,6 @@ class VLMMaster : public Master {
   std::shared_ptr<KVTransferCoordinator> kv_transfer_coordinator_;
   XServiceClient* xservice_client_ = nullptr;
 
-  // The LLM draft prepares VirtualMemory pages before loading worker weights.
-  std::unique_ptr<ModelResidencyCoordinator> draft_model_residency_coordinator_;
-
   // Exactly one of these owners is populated for VLM and VLM speculative
   // execution respectively.
   std::unique_ptr<VLMEngine> vlm_engine_;

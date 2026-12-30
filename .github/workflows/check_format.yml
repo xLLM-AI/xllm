@@ -5,7 +5,6 @@ on:
     branches: [main]
     paths-ignore:
       - '.github/**'
-      - 'cibuild/**'
       - 'cmake/**'
       - 'docs/**'
       - 'third_party/**'
@@ -14,14 +13,13 @@ on:
     branches: [main]
     paths-ignore:
       - '.github/**'
-      - 'cibuild/**'
       - 'cmake/**'
       - 'docs/**'
       - 'third_party/**'
 
 jobs:
   format-check:
-    runs-on: [xllm-cpu-only-cicd]
+    runs-on: ubuntu-latest
     steps:
       - name: Install clang-format
         run: |
@@ -64,7 +62,6 @@ jobs:
           # ignore path
           IGNORED_PATHS=(
             "^.github/.*"
-            "^cibuild/.*"
             "^cmake/.*"
             "^docs/.*"
             "^third_party/.*"
@@ -101,15 +98,15 @@ jobs:
           exit 1
 
   python-lint:
-    runs-on: [xllm-cpu-only-cicd]
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Verify Ruff
+      - name: Install Ruff
         run: |
-          command -v ruff
-          test "$(ruff --version)" = "ruff 0.14.0"
+          pip install ruff==0.14.0
+          ruff --version
 
       - name: Check Python formatting
         run: ruff format --check --diff .

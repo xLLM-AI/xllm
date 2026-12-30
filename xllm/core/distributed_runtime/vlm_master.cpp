@@ -136,7 +136,8 @@ std::optional<std::string> join_message_texts(
 }  // namespace
 
 VLMMaster::VLMMaster(const Options& options)
-    : Master(options, EngineType::VLM),
+    : Master(options,
+             options.backend() == "vlm" ? EngineType::VLM : EngineType::LLM),
       master_status_(options.master_status()) {
   const std::string model_type =
       get_model_type(options_.model_path(), options_.backend());
@@ -162,41 +163,30 @@ VLMMaster::VLMMaster(const Options& options)
   engine_options.max_encoder_cache_size(options_.max_encoder_cache_size())
       .max_processor_cache_items(options_.max_processor_cache_items());
 
+  if (engine_options.draft_model_path() && multimodal) {
+    CHECK(
+        !options_.enable_disagg_pd() ||
+        (Platform::is_npu() && is_python_model &&
+         SpeculativeConfig::is_mtp_algorithm(options_.speculative_algorithm())))
+        << "Disaggregated speculative VLM requires Python NPU MTP.";
+    CHECK(!options_.enable_service_routing() || options_.enable_disagg_pd() ||
+          is_python_model)
+        << "Co-located speculative VLM routing requires a Python model.";
+  }
+  auto target = std::make_unique<VLMEngine>(engine_options);
+  distributed_worker_manager_ = target->get_distributed_worker_manager();
   if (engine_options.draft_model_path()) {
-    if (multimodal) {
-      CHECK(!options_.enable_disagg_pd() ||
-            (Platform::is_npu() && is_python_model &&
-             SpeculativeConfig::is_mtp_algorithm(
-                 options_.speculative_algorithm())))
-          << "Disaggregated speculative VLM requires Python NPU MTP.";
-      CHECK(!options_.enable_service_routing() || options_.enable_disagg_pd() ||
-            is_python_model)
-          << "Co-located speculative VLM routing requires a Python model.";
-    }
-    speculative_engine_ = std::make_unique<SpeculativeEngine>(
-        std::make_unique<VLMEngine>(engine_options));
-    draft_model_residency_coordinator_ =
-        std::make_unique<ModelResidencyCoordinator>(
-            ModelResidencyCoordinator::Options{
-                .enabled = KVCacheConfig::get_instance().enable_vmm_kvcache() ||
-                           LoadConfig::get_instance().enable_vmm_weights(),
-                .model_id = engine_options.model_id()},
-            speculative_engine_->get_distributed_worker_manager());
+    speculative_engine_ =
+        std::make_unique<SpeculativeEngine>(std::move(target));
   } else {
-    vlm_engine_ = std::make_unique<VLMEngine>(engine_options);
+    vlm_engine_ = std::move(target);
   }
-  distributed_worker_manager_ = dispatch_engine(
-      [](auto* engine) { return engine->get_distributed_worker_manager(); },
-      vlm_engine_.get(),
-      speculative_engine_.get());
-  if (vlm_engine_ != nullptr) {
-    model_residency_coordinator_ = std::make_shared<ModelResidencyCoordinator>(
-        ModelResidencyCoordinator::Options{
-            .enabled = KVCacheConfig::get_instance().enable_vmm_kvcache() ||
-                       LoadConfig::get_instance().enable_vmm_weights(),
-            .model_id = engine_options.model_id()},
-        distributed_worker_manager_);
-  }
+  model_residency_coordinator_ = std::make_shared<ModelResidencyCoordinator>(
+      ModelResidencyCoordinator::Options{
+          .enabled = KVCacheConfig::get_instance().enable_vmm_kvcache() ||
+                     LoadConfig::get_instance().enable_vmm_weights(),
+          .model_id = engine_options.model_id()},
+      distributed_worker_manager_);
   if (!is_leader()) {
     return;
   }
@@ -208,50 +198,42 @@ VLMMaster::VLMMaster(const Options& options)
           .prefetch_batch_size = options_.prefetch_batch_size()},
       distributed_worker_manager_);
 
-  auto finish_engine_initialization = [this, &engine_options](auto* engine) {
-    if (auto* manager = engine->kv_cache_manager();
-        manager && manager->has_storage_prefetch()) {
-      distributed_worker_manager_->connect_global_kv_store(*manager,
-                                                           engine_options);
-    }
-    model_args_ = engine->model_args();
-    if (options_.enable_service_routing()) {
-      xservice_client_ = XServiceClient::get_instance();
-      CHECK(xservice_client_->init(options_.etcd_addr().value_or(""),
-                                   options_.instance_name().value_or(""),
-                                   options_.etcd_namespace().value_or("")))
-          << "XServiceClient init fail!";
-    }
-  };
+  const DecoderEngine::ModelInitCallback prepare_model =
+      [this](const ModelLoader& model_loader,
+             int64_t num_layers,
+             int32_t dp_size,
+             int32_t tp_size,
+             MasterStatus master_status) {
+        return model_residency_coordinator_->initialize_model(
+            model_loader, num_layers, dp_size, tp_size, master_status);
+      };
   if (speculative_engine_) {
-    const DecoderEngine::ModelInitCallback prepare_draft =
-        [this](const ModelLoader& model_loader,
-               int64_t num_layers,
-               int32_t dp_size,
-               int32_t tp_size,
-               MasterStatus master_status) {
-          return draft_model_residency_coordinator_->initialize_model(
-              model_loader, num_layers, dp_size, tp_size, master_status);
-        };
     CHECK(speculative_engine_->init(master_status_,
-                                    /*prepare_target=*/{},
-                                    prepare_draft,
+                                    prepare_model,
+                                    prepare_model,
                                     kv_transfer_coordinator_));
-    finish_engine_initialization(speculative_engine_.get());
   } else {
-    const DecoderEngine::ModelInitCallback prepare_model =
-        [this](const ModelLoader& loader,
-               int64_t num_layers,
-               int32_t dp_size,
-               int32_t tp_size,
-               MasterStatus status) {
-          return model_residency_coordinator_->initialize_model(
-              loader, num_layers, dp_size, tp_size, status);
-        };
     CHECK(vlm_engine_->init(
         master_status_, prepare_model, kv_transfer_coordinator_));
     CHECK(model_residency_coordinator_->finish_initialization(master_status_));
-    finish_engine_initialization(vlm_engine_.get());
+  }
+  dispatch_engine(
+      [this, &engine_options](const Engine* engine) {
+        if (auto* manager = engine->kv_cache_manager();
+            manager && manager->has_storage_prefetch()) {
+          distributed_worker_manager_->connect_global_kv_store(*manager,
+                                                               engine_options);
+        }
+        model_args_ = engine->model_args();
+      },
+      vlm_engine_.get(),
+      speculative_engine_.get());
+  if (options_.enable_service_routing()) {
+    xservice_client_ = XServiceClient::get_instance();
+    CHECK(xservice_client_->init(options_.etcd_addr().value_or(""),
+                                 options_.instance_name().value_or(""),
+                                 options_.etcd_namespace().value_or("")))
+        << "XServiceClient init fail!";
   }
 
   SchedulerOptions scheduler_options;
@@ -312,7 +294,7 @@ VLMMaster::VLMMaster(const Options& options)
             engine,
             scheduler_options,
             distributed_worker_manager_,
-            model_residency_coordinator_,
+            speculative_engine_ ? nullptr : model_residency_coordinator_,
             kv_transfer_coordinator_,
             make_pd_service_options(options_, model_args_));
       },
@@ -533,7 +515,7 @@ void VLMMaster::handle_request(
     }
 
     rate_limit_guard.dismiss();
-    auto request = request_factory_->create(std::move(messages),
+    auto request = request_factory_->create(messages,
                                             std::move(prompt_tokens),
                                             sp,
                                             std::move(mm_input),
@@ -641,7 +623,7 @@ void VLMMaster::schedule_batch_request(Input inputs,
                                                 arrival_time);
     } else {
       requests = request_factory_->create_batch(
-          std::move(inputs), params, callback, arrival_time);
+          inputs, params, callback, arrival_time);
     }
     for (auto& request : requests) {
       if (request == nullptr) {
@@ -746,8 +728,8 @@ void VLMMaster::count_chat_tokens(
     ScopeGuard rate_limit_guard(
         [this] { get_rate_limiter()->decrease_one_request(); });
     int32_t count = 0;
-    Status status = request_factory_->count_chat_tokens(
-        std::move(messages), params, MMInput{}, count);
+    Status status =
+        request_factory_->count_chat_tokens(messages, params, MMInput{}, count);
     callback(std::move(status), count);
   });
 }
