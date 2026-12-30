@@ -168,7 +168,30 @@ that Cache-DiT executes, set `XLLM_WAN21_CACHE_DIT_REUSE_CONDITION_KV=1` before
 starting the server and leave `XLLM_WAN21_REUSE_CONDITION_KV` unset or set to
 `1`. This does not enable Cache-DiT or change its skip policy. KV is scoped to
 one denoising stage and is never reused across requests. Dual-transformer
-pipelines still bypass this optimization.
+pipelines still bypass this optimization. With TP > 1, all TP/SP ranks must
+agree on effective KV reuse with and without Cache-DiT at startup.
+
+## Fused FFN down projection
+
+The experimental fused path is **not bitwise equivalent**. An earlier
+TP2/SP2 run at 512x320 with 9 frames differed before the BF16 bias addition
+and changed decoded frames. Check output quality for each workload. Startup
+checks establish group readiness, not numerical equivalence. For the original
+path, leave `XLLM_WAN21_FFN_MMAR` unset (default) and restart all workers.
+
+For evaluation, `XLLM_WAN21_FFN_MMAR=1` on all workers requests fusion
+of the Wan FFN down projection with SUM over its native NPU TP group (TP > 1).
+The kernel uses the actual local token count and matching ND FP16 or BF16
+operands. Existing model, parallelism and backend constraints still apply.
+Only executed blocks participate, including with Cache-DiT, either expert or
+alternative attention. Online W8A8 leaves the down projection in BF16;
+serialized quantized projections keep their original implementation.
+
+Even when off, NPU workers with TP > 1 gather settings across TP then SP at
+pipeline construction and once per transformer load, not per layer. Mixed
+flags, a missing communicator name or an unavailable operator select the
+ordinary path for the group. Inconsistent model or attention settings fail
+startup. A kernel error does not trigger a rank-local retry.
 
 ## Cache-DiT
 
