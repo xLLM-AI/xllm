@@ -57,7 +57,6 @@ cc_library(
     worker_residency_state.h
     llm_worker_impl.h
     embed_llm_worker_impl.h
-    mm_embed_llm_worker_impl.h
     worker_client.h
     draft_model_spec_worker_impl.h
     speculative_model_worker_impl.h
@@ -93,7 +92,6 @@ cc_library(
     worker_rendezvous.cpp
     llm_worker_impl.cpp
     embed_llm_worker_impl.cpp
-    mm_embed_llm_worker_impl.cpp
     worker_client.cpp
     draft_model_spec_worker_impl.cpp
     speculative_model_worker_impl.cpp

@@ -18,7 +18,7 @@ limitations under the License.
 #include <optional>
 
 #include "core/runtime/forward_params.h"
-#include "runtime/worker_impl.h"
+#include "core/runtime/worker_impl.h"
 
 namespace xllm {
 

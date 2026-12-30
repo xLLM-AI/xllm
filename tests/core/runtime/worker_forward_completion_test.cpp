@@ -36,6 +36,8 @@ limitations under the License.
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/load_config.h"
 #include "core/framework/config/model_config.h"
+#include "core/framework/multimodal/mm_data.h"
+#include "core/framework/multimodal/mm_type.h"
 #include "core/framework/sampling/sampling_params.h"
 #include "core/framework/speculative/embedding_cache.h"
 #include "core/kv_cache/layout/kv_cache_capacity.h"
@@ -48,6 +50,7 @@ limitations under the License.
 #include "core/runtime/dflash_worker_impl.h"
 #include "core/runtime/llm_worker_impl.h"
 #include "core/runtime/speculative_worker_impl.h"
+#include "core/runtime/worker.h"
 #include "models/model_registry.h"
 
 namespace xllm {
@@ -144,7 +147,15 @@ class CompletionTestModel final : public CausalVLM {
 
   void update_expert_weight(int32_t /*layer_id*/) override {}
 
-  MMDict encode(const ModelParams& /*parameters*/) override { return {}; }
+  MMDict encode(const ModelParams& params) override {
+    const auto pixels =
+        params.multimodal->mm_data.get<torch::Tensor>("pixel_values");
+    if (!pixels) {
+      return {};
+    }
+    return {{get_embedding_key(MMType::IMAGE),
+             pixels->split(/*split_size=*/1, /*dim=*/0)}};
+  }
 
   torch::Tensor get_input_embeddings(const torch::Tensor& /*input_ids*/,
                                      ModelParams& /*input_params*/) override {
@@ -156,6 +167,57 @@ class CompletionTestModel final : public CausalVLM {
   std::shared_ptr<ForwardObservation> observation_;
   std::string executor_type_;
 };
+
+TEST(EmbeddingWorkerTest, GroupsEncoderOutputsBySequenceWithoutDecoding) {
+  const torch::Device device(torch::kPrivateUse1, /*index=*/0);
+  const ParallelArgs parallel_args(
+      /*rank=*/0, /*world_size=*/1, /*process_group=*/nullptr);
+  runtime::Options options;
+  options.task_type("mm_embed")
+      .multimodal(/*value=*/true)
+      .enable_schedule_overlap(/*value=*/false);
+  Worker worker(parallel_args, device, options);
+  auto& impl = worker.implementation();
+
+  const std::string model_name = "worker_image_embeddings";
+  ASSERT_TRUE(ModelRegistry::register_causalvlm_factory(
+      model_name, "native", [](const ModelContext& context) {
+        EXPECT_TRUE(context.get_model_args().encoder_embedding_mode());
+        return std::make_unique<CompletionTestModel>(
+            context, std::make_shared<ForwardObservation>(), "vlm");
+      }));
+  ModelArgs args;
+  args.model_type(model_name).supports_multimodal(/*value=*/true);
+  impl.context_ = ModelContext(
+      parallel_args, args, QuantArgs{}, torch::TensorOptions().device(device));
+  impl.context_.set_model_impl("native");
+  ASSERT_TRUE(impl.init_model(impl.context_));
+
+  const auto pixels =
+      torch::tensor({{3}, {5}, {7}},
+                    torch::TensorOptions().device(device).dtype(torch::kInt32));
+  std::vector<MMData> sequences(2);
+  sequences[0].add(MMType::IMAGE).add("pixel_values", pixels[0]);
+  sequences[0].add(MMType::IMAGE).add("pixel_values", pixels[1]);
+  sequences[1].add(MMType::IMAGE).add("pixel_values", pixels[2]);
+  ForwardInput input(/*is_multimodal=*/true);
+  input.sampling_params.is_embeddings(/*value=*/true);
+  input.input_params.meta.num_sequences = 2;
+  input.input_params.multimodal->mm_data.batch(std::move(sequences));
+
+  const auto output = impl.step(input);
+  ASSERT_TRUE(output.has_value());
+  const auto& images = output->sample_output.mm_embeddings;
+  ASSERT_EQ(images.size(), 2u);
+  ASSERT_EQ(images[0].size(), 2u);
+  ASSERT_EQ(images[1].size(), 1u);
+  EXPECT_EQ(images[0][0].item<int32_t>(), 3);
+  EXPECT_EQ(images[0][1].item<int32_t>(), 5);
+  EXPECT_EQ(images[1][0].item<int32_t>(), 7);
+
+  input.input_params.multimodal->mm_data = MMBatchData{};
+  EXPECT_FALSE(impl.step(input).has_value());
+}
 
 class DeferredPushTransfer final : public KVTransfer {
  public:
