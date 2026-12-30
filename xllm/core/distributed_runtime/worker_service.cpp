@@ -51,18 +51,6 @@ limitations under the License.
 namespace xllm {
 namespace {
 
-template <typename Response>
-bool encode_output(const ForwardOutput& output,
-                   const std::vector<SpeculativeTokenStats>& stats,
-                   Response* response,
-                   butil::IOBuf* attachment) {
-  if constexpr (std::is_same_v<Response, proto::VLMForwardResponse>) {
-    return encode_vlm_output(output, stats, response, attachment);
-  } else {
-    return encode_llm_output(output, stats, response, attachment);
-  }
-}
-
 std::vector<SpeculativeTokenStats> record_speculative_metrics(
     const ForwardOutput& output,
     const torch::Tensor& verify_tokens_host) {
@@ -628,7 +616,7 @@ void WorkerService::execute_model(::google::protobuf::RpcController* controller,
       return;
     }
     constexpr bool use_vlm_transport =
-        std::is_same_v<Response, proto::VLMForwardResponse>;
+        std::is_same_v<Request, proto::VLMForwardRequest>;
     if (options_.multimodal() != use_vlm_transport) {
       controller->SetFailed(
           "Forward RPC does not match the configured input format");
@@ -654,11 +642,11 @@ void WorkerService::execute_model(::google::protobuf::RpcController* controller,
     ForwardOutput cpu_output;
     std::vector<SpeculativeTokenStats> speculative_token_stats;
     run_step(input, cpu_output, speculative_token_stats);
-    if (!encode_output(cpu_output,
-                       speculative_token_stats,
-                       response,
-                       &static_cast<brpc::Controller*>(controller)
-                            ->response_attachment())) {
+    if (!encode_forward_output(cpu_output,
+                               speculative_token_stats,
+                               response,
+                               &static_cast<brpc::Controller*>(controller)
+                                    ->response_attachment())) {
       controller->SetFailed("Failed to serialize model output");
       return;
     }
@@ -692,11 +680,11 @@ void WorkerService::get_last_step_result(
       collect_output(*output, cpu_output, speculative_token_stats);
     }
     // Embedding-only results are valid completed outputs.
-    if (!encode_output(cpu_output,
-                       speculative_token_stats,
-                       response,
-                       &static_cast<brpc::Controller*>(controller)
-                            ->response_attachment())) {
+    if (!encode_forward_output(cpu_output,
+                               speculative_token_stats,
+                               response,
+                               &static_cast<brpc::Controller*>(controller)
+                                    ->response_attachment())) {
       controller->SetFailed("Failed to serialize last-step output");
     }
   });

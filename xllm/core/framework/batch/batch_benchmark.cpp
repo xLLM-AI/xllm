@@ -398,7 +398,7 @@ void BM_ForwardOutput_ToProto(benchmark::State& state) {
 
   for (auto _ : state) {
     pb_output.Clear();
-    CHECK(encode_llm_output(forward_output, /*stats=*/{}, &pb_output));
+    CHECK(encode_forward_output(forward_output, /*stats=*/{}, &pb_output));
     do_not_optimize(pb_output.outputs_size());
   }
   state.SetItemsProcessed(static_cast<int64_t>(state.iterations()) *
@@ -421,11 +421,11 @@ void BM_ForwardOutput_FromProto(benchmark::State& state) {
   forward_output.sample_output.next_tokens = next_tokens;
   forward_output.sample_output.logprobs = token_logprobs;
   proto::LLMForwardResponse pb_output;
-  CHECK(encode_llm_output(forward_output, /*stats=*/{}, &pb_output));
+  CHECK(encode_forward_output(forward_output, /*stats=*/{}, &pb_output));
 
   for (auto _ : state) {
     RawForwardOutput raw_output;
-    CHECK(decode_llm_output(pb_output, raw_output));
+    CHECK(decode_forward_output(pb_output, raw_output));
     do_not_optimize(raw_output.outputs.data());
   }
   state.SetItemsProcessed(static_cast<int64_t>(state.iterations()) *

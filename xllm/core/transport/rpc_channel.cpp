@@ -22,7 +22,6 @@ limitations under the License.
 #include <cstddef>
 #include <cstdint>
 #include <memory>
-#include <type_traits>
 #include <utility>
 
 #include "core/distributed_runtime/kv_cache_allocation_codec.h"
@@ -587,14 +586,7 @@ bool finish_forward_rpc(brpc::Controller& controller,
   }
   RawForwardOutput output;
   const BinaryPayload attachment(controller.response_attachment());
-  const bool decoded = [&] {
-    if constexpr (std::is_same_v<Response, proto::VLMForwardResponse>) {
-      return decode_vlm_output(response, output, &attachment);
-    } else {
-      return decode_llm_output(response, output, &attachment);
-    }
-  }();
-  if (!decoded) {
+  if (!decode_forward_output(response, output, &attachment)) {
     LOG(ERROR) << "Failed to decode worker output";
     promise.setValue(std::nullopt);
     return false;
@@ -617,12 +609,15 @@ class ForwardClosure final : public google::protobuf::Closure {
 };
 
 template <typename Request, typename Response>
+using ForwardMethod =
+    void (proto::DistributeWorker_Stub::*)(google::protobuf::RpcController*,
+                                           const Request*,
+                                           Response*,
+                                           google::protobuf::Closure*);
+
+template <typename Request, typename Response>
 void submit_forward_rpc(proto::DistributeWorker_Stub& stub,
-                        void (proto::DistributeWorker_Stub::*method)(
-                            google::protobuf::RpcController*,
-                            const Request*,
-                            Response*,
-                            google::protobuf::Closure*),
+                        ForwardMethod<Request, Response> method,
                         const ForwardInput& input,
                         ForwardPromise& promise,
                         ForwardInputEncoding* encoding) {
@@ -642,6 +637,17 @@ void submit_forward_rpc(proto::DistributeWorker_Stub& stub,
   done->promise = std::move(promise);
   auto* closure = done.release();
   (stub.*method)(&closure->controller, &request, &closure->response, closure);
+}
+
+template <typename Response>
+bool fetch_last_step_result(proto::DistributeWorker_Stub& stub,
+                            ForwardMethod<proto::Empty, Response> method,
+                            ForwardPromise& promise) {
+  proto::Empty request;
+  Response response;
+  brpc::Controller controller;
+  (stub.*method)(&controller, &request, &response, nullptr);
+  return finish_forward_rpc(controller, response, promise);
 }
 
 }  // namespace
@@ -667,16 +673,12 @@ void RpcChannel::execute_model_async(const ForwardInput& input,
 bool RpcChannel::get_last_step_result_async(ForwardPromise& promise) {
   // Overlap retrieval has no input payload. Use the wire format configured
   // when this worker's channel was opened.
-  proto::Empty request;
-  brpc::Controller controller;
   if (use_vlm_transport_) {
-    proto::VLMForwardResponse response;
-    stub_->GetLastVLMStepResult(&controller, &request, &response, nullptr);
-    return finish_forward_rpc(controller, response, promise);
+    return fetch_last_step_result(
+        *stub_, &proto::DistributeWorker_Stub::GetLastVLMStepResult, promise);
   }
-  proto::LLMForwardResponse response;
-  stub_->GetLastLLMStepResult(&controller, &request, &response, nullptr);
-  return finish_forward_rpc(controller, response, promise);
+  return fetch_last_step_result(
+      *stub_, &proto::DistributeWorker_Stub::GetLastLLMStepResult, promise);
 }
 
 void InitModelClosure::Run() {

@@ -138,11 +138,12 @@ bool append_token(const Token& token,
   return true;
 }
 
-template <typename Response>
-bool decode_token_output(const Response& response,
-                         RawForwardOutput& output,
-                         const char* model_name,
-                         const BinaryPayload* attachment) {
+}  // namespace
+
+template <ForwardResponse Response>
+bool decode_forward_output(const Response& response,
+                           RawForwardOutput& output,
+                           const BinaryPayload* attachment) {
   Timer timer;
   RawForwardOutput decoded_output;
   decoded_output.expert_load_data.assign(response.expert_load_data().begin(),
@@ -160,8 +161,7 @@ bool decode_token_output(const Response& response,
     sample.tokens.reserve(sequence.tokens_size());
     for (const proto::Token& token : sequence.tokens()) {
       if (token.top_tokens_size() != token.top_logprobs_size()) {
-        LOG(ERROR) << "Mismatched " << model_name
-                   << " top-k token and logprob counts";
+        LOG(ERROR) << "Mismatched top-k token and logprob counts";
         return false;
       }
       RawToken decoded_token;
@@ -180,7 +180,7 @@ bool decode_token_output(const Response& response,
             slice.count() == 0 || slice.offset() > attachment->size() ||
             slice.count() >
                 (attachment->size() - slice.offset()) / sizeof(float)) {
-          LOG(ERROR) << "Invalid " << model_name << " embedding attachment";
+          LOG(ERROR) << "Invalid embedding attachment";
           return false;
         }
         decoded_token.embeddings.resize(slice.count());
@@ -203,8 +203,7 @@ bool decode_token_output(const Response& response,
               ? util::proto_to_torch(encoded_tensor)
               : util::proto_to_torch(encoded_tensor, *attachment);
       if (!tensor.defined()) {
-        LOG(ERROR) << "Failed to deserialize " << model_name
-                   << " multimodal embedding tensor";
+        LOG(ERROR) << "Failed to deserialize multimodal embedding tensor";
         return false;
       }
       sample.mm_embeddings.emplace_back(std::move(tensor));
@@ -222,12 +221,11 @@ bool decode_token_output(const Response& response,
   return true;
 }
 
-template <typename Response>
-bool encode_token_output(
+template <ForwardResponse Response>
+bool encode_forward_output(
     const ForwardOutput& output,
     const std::vector<SpeculativeTokenStats>& speculative_token_stats,
     Response* response,
-    const char* model_name,
     butil::IOBuf* attachment) {
   const auto& next_tokens = output.sample_output.next_tokens;
   const auto& logprobs = output.sample_output.logprobs;
@@ -393,32 +391,19 @@ bool encode_token_output(
   return true;
 }
 
-}  // namespace
-
-bool encode_llm_output(const ForwardOutput& output,
-                       const std::vector<SpeculativeTokenStats>& stats,
-                       proto::LLMForwardResponse* response,
-                       butil::IOBuf* attachment) {
-  return encode_token_output(output, stats, response, "llm", attachment);
-}
-
-bool decode_llm_output(const proto::LLMForwardResponse& response,
-                       RawForwardOutput& output,
-                       const BinaryPayload* attachment) {
-  return decode_token_output(response, output, "llm", attachment);
-}
-
-bool encode_vlm_output(const ForwardOutput& output,
-                       const std::vector<SpeculativeTokenStats>& stats,
-                       proto::VLMForwardResponse* response,
-                       butil::IOBuf* attachment) {
-  return encode_token_output(output, stats, response, "vlm", attachment);
-}
-
-bool decode_vlm_output(const proto::VLMForwardResponse& response,
-                       RawForwardOutput& output,
-                       const BinaryPayload* attachment) {
-  return decode_token_output(response, output, "vlm", attachment);
-}
+template bool encode_forward_output(const ForwardOutput&,
+                                    const std::vector<SpeculativeTokenStats>&,
+                                    proto::LLMForwardResponse*,
+                                    butil::IOBuf*);
+template bool encode_forward_output(const ForwardOutput&,
+                                    const std::vector<SpeculativeTokenStats>&,
+                                    proto::VLMForwardResponse*,
+                                    butil::IOBuf*);
+template bool decode_forward_output(const proto::LLMForwardResponse&,
+                                    RawForwardOutput&,
+                                    const BinaryPayload*);
+template bool decode_forward_output(const proto::VLMForwardResponse&,
+                                    RawForwardOutput&,
+                                    const BinaryPayload*);
 
 }  // namespace xllm
