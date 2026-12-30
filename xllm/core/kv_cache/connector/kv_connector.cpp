@@ -17,21 +17,9 @@ limitations under the License.
 
 #include <glog/logging.h>
 
+#include <utility>
+
 namespace xllm {
-
-void KVConnector::PrefixMatch::mount(Sequence& sequence) && {
-  if (auto mount = std::move(mount_)) {
-    mount(sequence);
-  }
-}
-
-KVConnector::PrefixMatch KVConnector::lookup_prefix(Sequence&, size_t) {
-  return {};
-}
-
-KVConnector::Allocation KVConnector::allocate_cache(AllocationOption&) {
-  return folly::makeUnexpected(NoAllocation::UNSUPPORTED);
-}
 
 KVConnector::TransferPlan::TransferPlan(KVConnector& owner,
                                         uint32_t rank,
