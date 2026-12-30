@@ -31,6 +31,7 @@ limitations under the License.
 #include <utility>
 
 #include "core/framework/batch/batch.h"
+#include "core/framework/batch/batch_state.h"
 #include "core/framework/block/embedding_block_manager.h"
 #include "core/framework/block/vmm_kv_block_manager.h"
 #include "core/framework/model/model_args.h"
@@ -246,29 +247,36 @@ class TestVmmKVPageAllocator final : public VmmKVPageAllocator {
     }
   }
 
-  // Limit a single window to already backed IDs to exercise page pressure
-  // independently of the number of free logical blocks.
+  // Apply the backing limit independently of logical ID availability.
   bool reserve_blocks(const std::string&,
                       std::vector<VmmKVBlocks> ranks) override {
-    const auto& ids = ranks.at(0).at(0).block_ids;
-    if (std::ranges::any_of(
-            ids, [this](int32_t id) { return id > last_backed_id; })) {
-      return false;
+    for (const auto& [partition, ids] : ranks.at(0)) {
+      if (std::ranges::any_of(
+              ids, [this](int32_t id) { return id > last_backed_id; })) {
+        return false;
+      }
     }
-    mapped_window.insert(ids.begin(), ids.end());
+    for (const auto& [partition, ids] : ranks.at(0)) {
+      auto& active = mapped[partition.cache_namespace][partition.ordinal];
+      active.insert(ids.begin(), ids.end());
+    }
     return true;
   }
 
   bool release_blocks(const std::string&,
                       std::vector<VmmKVBlocks> ranks) override {
-    for (const int32_t id : ranks.at(0).at(0).block_ids) {
-      mapped_window.erase(id);
+    for (const auto& [partition, ids] : ranks.at(0)) {
+      auto& active = mapped[partition.cache_namespace][partition.ordinal];
+      for (const int32_t id : ids) {
+        active.erase(id);
+      }
     }
     return true;
   }
 
   int32_t last_backed_id = 0;
-  std::unordered_set<int32_t> mapped_window;
+  std::map<CacheNamespace, std::map<uint32_t, std::unordered_set<int32_t>>>
+      mapped;
 
   void trim_kv_cache(const std::string& /*model_id*/,
                      int32_t /*dp_rank*/) override {}
@@ -1085,13 +1093,15 @@ TEST(CompositeBlockManagerTest, VirtualWindowWaitsForRollbackAndLastReader) {
   ASSERT_TRUE(manager.allocate_sequence(&sequence, 16));
   auto& state = sequence.kv_state();
   const int32_t first = state.blocks(BlockType::SWA).front().id();
-  const auto original = allocator.mapped_window;
+  const auto& mapped_window = allocator.mapped[CacheNamespace::MAIN].at(
+      manager.leaf_of(BlockType::SWA)->partition_id().ordinal);
+  const auto original = mapped_window;
   ASSERT_EQ(original.size(), 5u);
 
   // The first block is still needed if two speculative tokens are rejected.
   state.set_kv_cache_tokens_num(12);
   EXPECT_FALSE(manager.allocate_sequence(&sequence, 20));
-  EXPECT_EQ(allocator.mapped_window, original);
+  EXPECT_EQ(mapped_window, original);
   EXPECT_EQ(state.blocks(BlockType::SWA).front().id(), first);
   EXPECT_EQ(state.num_blocks(BlockType::SWA), 4u);
 
@@ -1102,7 +1112,7 @@ TEST(CompositeBlockManagerTest, VirtualWindowWaitsForRollbackAndLastReader) {
     state.set_kv_cache_tokens_num(13);
     // The rollback boundary moved, but the forward still owns the old ID.
     EXPECT_FALSE(manager.allocate_sequence(&sequence, 20));
-    EXPECT_EQ(allocator.mapped_window, original);
+    EXPECT_EQ(mapped_window, original);
     EXPECT_EQ(state.blocks(BlockType::SWA).front().id(), first);
   }
 
@@ -1112,9 +1122,9 @@ TEST(CompositeBlockManagerTest, VirtualWindowWaitsForRollbackAndLastReader) {
   ASSERT_EQ(window.size(), 5u);
   EXPECT_FALSE(window.front().is_valid());
   EXPECT_EQ(window.back().id(), first);
-  EXPECT_EQ(allocator.mapped_window, original);
+  EXPECT_EQ(mapped_window, original);
   manager.deallocate_for_sequence(&sequence);
-  EXPECT_EQ(allocator.mapped_window, (std::unordered_set<int32_t>{0}));
+  EXPECT_EQ(mapped_window, (std::unordered_set<int32_t>{0}));
 }
 
 TEST(CompositeBlockManagerTest, SlidingWindowShortagePreservesSharedHistory) {
@@ -1946,12 +1956,13 @@ TEST(CompositeBlockManagerTest, VirtualHistoryPlanningDoesNotMapPages) {
 }
 
 TEST(CompositeBlockManagerTest, RecurrentShortageCancelsVirtualHistoryGrowth) {
-  TestVmmKVPageAllocator allocator(/*dp_size=*/1, /*max_pages_per_dp=*/3);
+  TestVmmKVPageAllocator allocator(/*dp_size=*/1);
+  allocator.last_backed_id = 11;
   BlockManager::Options options;
   options.num_blocks(12)
       .block_size(4)
       .enable_vmm_kvcache(true)
-      .virtual_block_bytes(kVmmBlockBytes)
+      .draft_partitions({0, 1})
       .model_id(kInjectedCacheModel)
       .enable_prefix_cache(false)
       .enable_linear_state(true)
@@ -1964,13 +1975,12 @@ TEST(CompositeBlockManagerTest, RecurrentShortageCancelsVirtualHistoryGrowth) {
   ASSERT_TRUE(manager.allocate_sequence(&active, 4));
   const int32_t live_id = active.kv_state().blocks(BlockType::KV).front().id();
 
-  // The only writable state slot is busy. History borrows two blocks from
-  // the padding page and needs two more pages before discovering the shortage.
+  // The only writable slot is busy. Neither model may map partial history.
+  const auto original = allocator.mapped;
   Sequence waiting = MakeTestSequence(1, std::vector<int32_t>(32, 2));
   EXPECT_FALSE(manager.allocate_sequence(&waiting, 32));
   EXPECT_FALSE(waiting.kv_state().has_any_blocks());
-  EXPECT_EQ(allocator.released_pages.size(), 2u);
-  EXPECT_EQ(allocator.get_num_inuse_virt_pages(kInjectedCacheModel, 0), 1u);
+  EXPECT_EQ(allocator.mapped, original);
   EXPECT_EQ(active.kv_state().blocks(BlockType::KV).front().id(), live_id);
 
   manager.deallocate_for_sequence(&active, /*cache_prefix=*/false);
@@ -1985,10 +1995,50 @@ TEST(CompositeBlockManagerTest, RecurrentShortageCancelsVirtualHistoryGrowth) {
   waiting.kv_state().start_pd_receive(/*target_tokens=*/32);
   auto receive = waiting.kv_state().pd_transfer();
   manager.deallocate_for_sequence(&waiting, /*cache_prefix=*/false);
-  EXPECT_EQ(allocator.get_num_inuse_virt_pages(kInjectedCacheModel, 0), 3u);
+  for (auto ns : {CacheNamespace::MAIN, CacheNamespace::SPEC_DRAFT}) {
+    EXPECT_EQ(allocator.mapped.at(ns).at(0).size(), 9u);
+    EXPECT_EQ(allocator.mapped.at(ns).at(1).size(), 2u);
+  }
   EXPECT_FALSE(receive->prepare_pull({}));
   receive.reset();
-  EXPECT_EQ(allocator.get_num_inuse_virt_pages(kInjectedCacheModel, 0), 1u);
+  for (auto ns : {CacheNamespace::MAIN, CacheNamespace::SPEC_DRAFT}) {
+    EXPECT_EQ(allocator.mapped.at(ns).at(0), (std::unordered_set<int32_t>{0}));
+    EXPECT_EQ(allocator.mapped.at(ns).at(1), (std::unordered_set<int32_t>{0}));
+  }
+}
+
+TEST(CompositeBlockManagerTest, VirtualForwardPinsPrivateStateUntilCompletion) {
+  TestVmmKVPageAllocator allocator(/*dp_size=*/1);
+  allocator.last_backed_id = 8;
+  BlockManager::Options options;
+  options.num_blocks(9)
+      .block_size(2)
+      .enable_vmm_kvcache(true)
+      .model_id(kInjectedCacheModel)
+      .enable_prefix_cache(true)
+      .enable_linear_state(true)
+      .linear_state_chunk_stride(4)
+      .linear_state_num_slots(2);
+  CompositeBlockManager manager(
+      build_composite_partitions(options, /*dp_rank=*/0, &allocator), options);
+  manager.reserve_virtual_memory_padding_blocks();
+  Sequence sequence = MakeTestSequence(0, std::vector<int32_t>(9, 7));
+  ASSERT_TRUE(manager.allocate_sequence(&sequence, 2));
+  const auto slot = sequence.get_linear_state_slot_id();
+  BatchState batch;
+  batch.add(&sequence, 2);
+  batch.prepare_batch_input();
+  batch.submit_forward();
+  sequence.kv_state().set_kv_cache_tokens_num(2);
+  // The in-flight reference is not a shared prefix. The sole writable
+  // slot must still support the next chunk.
+  ASSERT_TRUE(manager.allocate_sequence(&sequence, 4));
+  EXPECT_EQ(sequence.get_linear_state_slot_id(), slot);
+  manager.deallocate_for_sequence(&sequence, /*cache_prefix=*/false);
+  const auto& slots = allocator.mapped.at(CacheNamespace::MAIN).at(1);
+  EXPECT_TRUE(slots.contains(slot));
+  batch.complete_forward();
+  EXPECT_EQ(slots, (std::unordered_set<int32_t>{0}));
 }
 
 TEST(CompositeBlockManagerTest, UncommittedVirtualPagesRemainPrivate) {

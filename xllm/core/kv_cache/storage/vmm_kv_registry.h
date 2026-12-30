@@ -134,6 +134,13 @@ class VmmKVRegistry final {
     std::unique_ptr<VmmKVRegions> regions;
   };
 
+  struct MappingGroup {
+    std::vector<std::string> members;
+    // Flat groups expand page offsets across all members. Partitioned
+    // groups receive explicit block IDs for each target/draft namespace.
+    std::unordered_map<CacheNamespace, std::string> partition_owners;
+  };
+
   using Operation = VmmKVRegions::Operation;
   struct PartitionUpdate {
     VmmKVRegions* regions;
@@ -171,7 +178,7 @@ class VmmKVRegistry final {
   torch::Device device_{torch::kCPU};
   size_t page_size_ = 0;
   std::unordered_map<std::string, std::vector<PartitionRegions>> regions_;
-  std::unordered_map<std::string, std::vector<std::string>> mapping_groups_;
+  std::unordered_map<std::string, MappingGroup> mapping_groups_;
   std::unordered_map<std::string, std::string> member_groups_;
 };
 

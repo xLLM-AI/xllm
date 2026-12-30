@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "core/runtime/worker_cache_layout_creator.h"
 
+#include "core/framework/config/kv_cache_config.h"
 #include "core/framework/parallel_state/parallel_args.h"
 #include "core/kv_cache/layout/kpool_cache_policy.h"
 #include "core/kv_cache/layout/kv_cache_layout_policy.h"
@@ -68,6 +69,12 @@ std::shared_ptr<const ModelCacheLayout> try_create_worker_cache_layout(
   }
   layout_options.use_npu_nz_layout = use_npu_nz_kv_cache_layout(
       model_args.model_type(), options.enable_prefix_cache());
+  // Legacy shapes omit partition IDs. Virtual Conv/SSM still need the
+  // same recurrent binding as a negotiated allocation.
+  if (cache_shape.has_conv_cache_shape() &&
+      KVCacheConfig::get_instance().enable_vmm_kvcache()) {
+    return std::make_shared<ModelCacheLayout>(model_args, layout_options);
+  }
   return std::make_shared<ModelCacheLayout>(
       ModelCacheLayout::for_storage(model_args, layout_options));
 }

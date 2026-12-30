@@ -300,7 +300,7 @@ TEST_F(KVCapacityPlannerTest, ChecksPageAlignmentAfterCombiningDraft) {
   EXPECT_EQ(target.cache_size_in_bytes(), 27 * kPageSize);
 }
 
-TEST_F(KVCapacityPlannerTest, ReservesHybridStateOnlyWithIndependentKVPool) {
+TEST_F(KVCapacityPlannerTest, ChargesHybridStateInsideThePageBudget) {
   args_.model_type("qwen3_5_text")
       .full_attention_interval(2)
       .linear_num_key_heads(2)
@@ -319,16 +319,19 @@ TEST_F(KVCapacityPlannerTest, ReservesHybridStateOnlyWithIndependentKVPool) {
   expect_rejection(target, "only K/V/INDEX");
   options_.enable_disagg_pd(false);
   const auto layout = KVCapacityPlanner::prepare_virtual_memory(
-      options_, target, nullptr, [state](int64_t reserved) -> size_t {
-        EXPECT_EQ(reserved, state);
+      options_, target, nullptr, [](int64_t reserved) -> size_t {
+        EXPECT_EQ(reserved, 0);
         return 16;
       });
   ASSERT_TRUE(layout);
-  EXPECT_EQ(target.cache_size_in_bytes(), 16 * kPageSize + state);
-  EXPECT_EQ(target.n_blocks(), 128);
+  EXPECT_EQ(target.cache_size_in_bytes(), 16 * kPageSize);
+  // One Conv and one SSM page leave seven K/V pairs of 16 blocks.
+  EXPECT_EQ(target.n_blocks(), 112);
+  EXPECT_EQ(layout->block_capacity(3, kPageSize), 0u);
+  EXPECT_EQ(layout->block_capacity(4, kPageSize), 16u);
 }
 
-TEST_F(KVCapacityPlannerTest, ReservesTargetAndDraftStateOutsideVirtualPages) {
+TEST_F(KVCapacityPlannerTest, SharesSlotIdsAcrossTargetAndDraftState) {
   args_.model_type("qwen3_5_text")
       .n_layers(4)
       .full_attention_interval(2)
@@ -345,21 +348,20 @@ TEST_F(KVCapacityPlannerTest, ReservesTargetAndDraftStateOutsideVirtualPages) {
   estimate_.cache_namespace = CacheNamespace::SPEC_DRAFT;
   const auto draft = capacity();
 
-  // The two target state layers each keep three FP32 checkpoints and four
-  // BF16 Conv steps. The single draft state layer keeps one and two.
-  const int64_t expected =
-      target.num_linear_state_blocks() * 2 * (3 * 256 + 4 * 64) +
-      draft.num_linear_state_blocks() * (256 + 2 * 64);
   const auto layout = KVCapacityPlanner::prepare_virtual_memory(
-      options_, target, &draft, [expected](int64_t reserved) -> size_t {
-        EXPECT_EQ(reserved, expected);
-        return 7;
+      options_, target, &draft, [](int64_t reserved) -> size_t {
+        EXPECT_EQ(reserved, 0);
+        return 12;
       });
   ASSERT_TRUE(layout);
-  EXPECT_EQ(layout->resident_bytes(), expected);
-  EXPECT_EQ(layout->physical_pages(kPageSize), 6u);
+  EXPECT_EQ(layout->draft_partitions(), (std::vector<uint32_t>{0, 1}));
+  EXPECT_EQ(layout->partition_pages(0, 15, kPageSize), 6u);
+  EXPECT_EQ(layout->partition_pages(1, 1, kPageSize), 6u);
+  // With 512-byte pages two slots span three SSM pages per target
+  // layer (three snapshots each) and one SSM page for the draft.
+  EXPECT_EQ(layout->partition_pages(1, 1, 512), 10u);
   EXPECT_EQ(target.n_blocks(), 16);
-  EXPECT_EQ(target.cache_size_in_bytes(), 7 * kPageSize + expected);
+  EXPECT_EQ(target.cache_size_in_bytes(), 12 * kPageSize);
 }
 
 TEST_F(KVCapacityPlannerTest, RequiresFixedMainCacheForTransfer) {

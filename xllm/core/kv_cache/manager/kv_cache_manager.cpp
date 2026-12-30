@@ -180,7 +180,8 @@ class RankCacheBudget final {
 size_t total_admission_blocks(const BlockManager& manager) {
   size_t total_blocks = manager.num_total_blocks();
   if (manager.block_type() == BlockType::KV &&
-      manager.options().enable_vmm_kvcache() && total_blocks > 0) {
+      manager.options().enable_vmm_kvcache() &&
+      !manager.options().virtual_block_pool() && total_blocks > 0) {
     // VMM includes the padding block in its configured total. Ordinary
     // BlockManagerImpl leaves already exclude that block.
     --total_blocks;
@@ -282,6 +283,9 @@ KVCacheManager::KVCacheManager(
       .num_speculative_tokens(num_speculative_tokens)
       .instance_is_decode(options_.instance_is_decode());
 
+  if (const auto& layout = options_.virtual_partition_layout()) {
+    block_options.draft_partitions(layout->draft_partitions());
+  }
   device_blocks_ = std::make_unique<MultiDPGroupBlockManager>(
       dp_size,
       std::move(block_options),

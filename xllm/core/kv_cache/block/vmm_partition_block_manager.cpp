@@ -20,6 +20,7 @@ limitations under the License.
 #include <algorithm>
 #include <utility>
 
+#include "core/kv_cache/block/linear_state_block_manager.h"
 #include "core/kv_cache/block/sliding_window_block_manager.h"
 
 namespace xllm {
@@ -35,7 +36,25 @@ void VmmKVBlockPool::reserve_padding(VmmKVBlocks padding) {
   padding_ = std::move(padding);
 }
 
+void VmmKVBlockPool::append_draft_blocks(VmmKVBlocks& blocks) const {
+  if (draft_partitions_.empty()) {
+    return;
+  }
+  // A full-attention draft shares history IDs only. A hybrid draft also
+  // follows the target's recurrent slot IDs in its own namespace.
+  const size_t count = blocks.size();
+  blocks.reserve(count * 2);
+  for (size_t i = 0; i < count; ++i) {
+    const auto& [partition, ids] = blocks[i];
+    if (std::ranges::find(draft_partitions_, partition.ordinal) !=
+        draft_partitions_.end()) {
+      blocks.push_back({{CacheNamespace::SPEC_DRAFT, partition.ordinal}, ids});
+    }
+  }
+}
+
 bool VmmKVBlockPool::reserve(VmmKVBlocks blocks) {
+  append_draft_blocks(blocks);
   std::vector<VmmKVBlocks> ranks(dp_rank_ + 1);
   ranks.back() = std::move(blocks);
   return allocator_.reserve_blocks(model_id_, std::move(ranks));
@@ -69,6 +88,12 @@ bool VmmKVBlockPool::reserve_growth(
   bool reclaimed = false;
   for (const auto& [leaf, reservation, expired] : growth) {
     const size_t count = reservation.size();
+    if (leaf.cache_retention() == CacheRetention::RECURRENT) {
+      // An existing read slot must stay pinned. A checkpoint may free
+      // backing pages without replacing the reserved private output ID.
+      reclaimed |= leaf.evict_prefix_cache(count) != 0;
+      continue;
+    }
     const bool window = leaf.cache_retention() == CacheRetention::WINDOW;
     const bool can_reuse = window && reservation.recycled_positions().empty() &&
                            leaf.num_recyclable_window_blocks(expired, 1) != 0;
@@ -119,6 +144,7 @@ bool VmmKVBlockPool::reserve_growth(
 }
 
 void VmmKVBlockPool::release(VmmKVBlocks blocks) {
+  append_draft_blocks(blocks);
   std::vector<VmmKVBlocks> ranks(dp_rank_ + 1);
   ranks.back() = std::move(blocks);
   CHECK(allocator_.release_blocks(model_id_, std::move(ranks)))
@@ -202,6 +228,7 @@ void VmmPartitionBlockManager<Base>::release_mappings() {
 }
 
 template class VmmPartitionBlockManager<BlockManagerImpl>;
+template class VmmPartitionBlockManager<LinearStateBlockManager>;
 template class VmmPartitionBlockManager<SlidingWindowBlockManager>;
 
 }  // namespace xllm

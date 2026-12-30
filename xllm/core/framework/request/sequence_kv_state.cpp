@@ -503,7 +503,8 @@ void KVCacheState::collect_virtual_blocks(
     }
     if (manager->cache_retention() == CacheRetention::HISTORY) {
       ranges.emplace_back(blocks);
-    } else if (manager->cache_retention() == CacheRetention::WINDOW) {
+    } else if (manager->cache_retention() == CacheRetention::WINDOW ||
+               manager->cache_retention() == CacheRetention::RECURRENT) {
       size_t begin = blocks.size();
       while (begin && blocks[begin - 1].is_valid()) {
         --begin;

@@ -51,9 +51,7 @@ torch::Tensor alloc_cache_tensor(KVCacheTensorRole role,
                                  torch::ScalarType dtype,
                                  const KVCacheCreateOptions& create_options) {
   const auto& allocator = create_options.tensor_allocator();
-  if (allocator == nullptr ||
-      (create_options.enable_vmm_kvcache() &&
-       create_options.placement(role) == CachePlacement::RESIDENT)) {
+  if (allocator == nullptr) {
     return default_kv_tensor_allocator()->allocate(
         role, shape, dtype, create_options.device());
   }

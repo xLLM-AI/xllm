@@ -204,7 +204,8 @@ class KVCacheState {
   // asynchronous transfer without retaining the Sequence itself.
   std::shared_ptr<KVCacheBlockLease> retain_blocks() const;
 
-  // Borrow mapped histories and live window ranges for the forward lease.
+  // Borrow mapped histories, windows and recurrent read/write slots for the
+  // forward lease.
   void collect_virtual_blocks(std::vector<Slice<Block>>& ranges) const;
 
   void reset();

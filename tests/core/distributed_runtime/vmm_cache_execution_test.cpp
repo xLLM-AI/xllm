@@ -139,75 +139,25 @@ class VmmCacheExecutionTest : public ::testing::Test {
     return caches;
   }
 
-  void prepare_virtual_memory(KVCachePlan& plan,
-                              size_t pages_per_group,
-                              DistributedVmmCoordinator& coordinator) {
-    auto& capacity = plan.capacity;
-    const bool elastic = config_.vmm_elastic();
-    const int64_t expected_blocks = capacity.n_blocks();
-    runtime::Options runtime_options;
-    runtime_options.devices({device_}).model_id(kTarget);
-    if (plan.draft_capacity) {
-      runtime_options.speculative_algorithm("mtp");
-    }
-    const size_t total_pages = 2 * pages_per_group;
-    plan.vmm_layout = KVCapacityPlanner::prepare_virtual_memory(
-        runtime_options,
-        capacity,
-        plan.draft_capacity ? &*plan.draft_capacity : nullptr,
-        [&](int64_t resident_bytes) {
-          EXPECT_EQ(resident_bytes, capacity.linear_cache_size_in_bytes());
-          resources_.init(device_);
-          resources_.init_physical_page_pool(
-              total_pages,
-              elastic ? pages_per_group : total_pages,
-              elastic,
-              /*growth_memory_reserve_bytes=*/0);
-          return pool_.num_total();
-        });
-    ASSERT_TRUE(plan.vmm_layout);
-    ASSERT_EQ(plan.vmm_layout->physical_pages(page_size_), pages_per_group);
-    ASSERT_EQ(capacity.n_blocks(), expected_blocks);
-    coordinator.init_page_budget(total_pages,
-                                 /*dp_size=*/1,
-                                 /*worker_count=*/1,
-                                 page_size_,
-                                 /*enable_prealloc=*/false);
-    ASSERT_TRUE(coordinator.vmm_kv_page_allocator().register_model(
-        kTarget,
-        capacity.n_layers(),
-        plan.vmm_layout->physical_pages(page_size_),
-        /*max_virtual_pages=*/2));
-  }
-
-  void run(const ModelArgs& args,
-           KVCachePlan plan,
-           size_t pages_per_group,
-           Placement placement) {
+  void run_prefix_reuse(const ModelArgs& args,
+                        KVCachePlan plan,
+                        size_t padding_pages,
+                        size_t total_pages,
+                        Placement placement) {
     SCOPED_TRACE(static_cast<int32_t>(placement));
     const bool use_vmm = placement != Placement::STATIC;
     const bool elastic = placement == Placement::ELASTIC;
     config_.enable_vmm_kvcache(use_vmm).vmm_elastic(elastic);
     auto coordinator = DistributedVmmCoordinatorTestPeer::create();
     auto& capacity = plan.capacity;
-    const bool hybrid = capacity.model_layout()->enable_linear_attention();
-    KVCacheManager::Options options;
-    options.model_id(kTarget)
-        .block_size(kBlockSize)
-        .enable_prefix_cache(true)
-        .enable_vmm_kvcache(use_vmm)
-        .enable_linear_state(hybrid)
-        .linear_state_num_slots(capacity.num_linear_state_blocks())
-        .linear_state_chunk_stride(kBlockSize);
-    if (use_vmm) {
-      ASSERT_NO_FATAL_FAILURE(
-          prepare_virtual_memory(plan, pages_per_group, *coordinator));
-      options.virtual_block_bytes(
-          plan.vmm_layout->page_layout(page_size_).block_bytes());
+    const size_t tokens = capacity.n_blocks() / 2 * kBlockSize;
+    auto [manager, shape] =
+        create_manager(args, plan, *coordinator, padding_pages, total_pages);
+    if (use_vmm && plan.draft_capacity) {
+      EXPECT_EQ(plan.vmm_layout->physical_pages(page_size_), padding_pages);
+      ASSERT_EQ(manager->num_blocks(), 2 * tokens / kBlockSize);
     }
-    options.num_blocks(capacity.n_blocks());
-    const auto allocation =
-        plan.bind(KVCacheShape(capacity, *capacity.model_layout()));
+    const auto allocation = plan.bind(std::move(shape));
     auto caches = allocate_tensors(allocation, kTarget, CacheNamespace::MAIN);
     std::vector<KVCache> draft;
     Tensors history;
@@ -234,23 +184,39 @@ class VmmCacheExecutionTest : public ::testing::Test {
     } else {
       ASSERT_EQ(caches.size(), 4u);
       history = {caches.back().get_k_cache(), caches.back().get_v_cache()};
-      int64_t resident_bytes = 0;
+      if (args.index_n_heads() > 0) {
+        history.emplace_back(caches.back().get_index_cache());
+      }
+      int64_t state_bytes = 0;
       state.reserve(6);
       for (size_t i = 0; i < 3; ++i) {
         state.emplace_back(caches[i].get_conv_cache());
         EXPECT_EQ(state.back().scalar_type(), torch::kBFloat16);
         state.emplace_back(caches[i].get_ssm_cache());
         EXPECT_EQ(state.back().scalar_type(), torch::kFloat32);
-        resident_bytes += caches[i].get_conv_cache().nbytes() +
-                          caches[i].get_ssm_cache().nbytes();
+        state_bytes += caches[i].get_conv_cache().nbytes() +
+                       caches[i].get_ssm_cache().nbytes();
       }
-      EXPECT_EQ(resident_bytes, capacity.linear_cache_size_in_bytes());
+      EXPECT_EQ(state_bytes, capacity.linear_cache_size_in_bytes());
     }
     for (const auto& tensor : history) {
       ASSERT_TRUE(tensor.defined());
       EXPECT_EQ(tensor.scalar_type(), torch::kBFloat16);
     }
-    exercise_prefix_reuse(args, options, *coordinator, caches, history, state);
+    manager->reserve_virtual_memory_padding_blocks();
+    if (use_vmm) {
+      EXPECT_EQ(pool_.num_active() - pool_.num_available(), padding_pages);
+      EXPECT_EQ(pool_.num_committed(), elastic ? padding_pages : total_pages);
+    }
+    exercise_prefix_reuse(args,
+                          *manager,
+                          *coordinator,
+                          caches,
+                          history,
+                          state,
+                          tokens,
+                          padding_pages);
+    manager.reset();
     if (use_vmm) {
       // The manager has released its padding block, so every page can return.
       ASSERT_TRUE(
@@ -264,29 +230,26 @@ class VmmCacheExecutionTest : public ::testing::Test {
   }
 
   void exercise_prefix_reuse(const ModelArgs& args,
-                             const KVCacheManager::Options& options,
+                             KVCacheManager& manager,
                              DistributedVmmCoordinator& coordinator,
                              std::vector<KVCache>& caches,
                              const Tensors& history,
-                             const Tensors& state) {
+                             const Tensors& state,
+                             size_t tokens,
+                             size_t padding_pages) {
     auto& allocator = coordinator.vmm_kv_page_allocator();
-    const bool use_vmm = options.enable_vmm_kvcache();
+    const bool use_vmm = config_.enable_vmm_kvcache();
     const bool elastic = config_.vmm_elastic();
-    const size_t pages_per_group = use_vmm ? pool_.num_total() / 2 : 0;
-    KVCacheManager manager(
-        options, /*dp_size=*/1, use_vmm ? &allocator : nullptr);
-    manager.reserve_virtual_memory_padding_blocks();
-    if (use_vmm) {
-      EXPECT_EQ(pool_.num_committed(),
-                elastic ? pages_per_group : 2 * pages_per_group);
-    }
+    // Each 1.5 MiB SSM slot crosses a page boundary after padding.
+    // All Conv rows still share their first page.
+    const size_t prefix_pages = padding_pages + state.size() / 2;
+    Tensors private_state;
     const auto prepare_input = [&](Sequence& seq, uint32_t token_budget) {
       Batch batch;
       batch.add(&seq, token_budget);
       return batch.prepare_forward_input(args);
     };
-    // Block zero is padding, so the last token crosses into a second group.
-    const size_t tokens = options.num_blocks() / 2 * kBlockSize;
+    // Block zero is padding, so the last token needs a new history page.
     const std::vector<int32_t> prompt(tokens + 1, 17);
     Sequence source = make_sequence(prompt);
     ASSERT_TRUE(manager.allocate(&source, kBlockSize));
@@ -295,6 +258,9 @@ class VmmCacheExecutionTest : public ::testing::Test {
     fill_rows(history, prefix, 1);
     const int32_t checkpoint = source.get_linear_state_slot_id();
     ASSERT_EQ(checkpoint >= 0, !state.empty());
+    if (use_vmm) {
+      ASSERT_EQ(pool_.num_active() - pool_.num_available(), prefix_pages);
+    }
     fill_rows(state, checkpoint, 11);
     compare_rows(history, prefix, prefix_reference_);
     compare_rows(state, checkpoint, state_reference_);
@@ -317,24 +283,42 @@ class VmmCacheExecutionTest : public ::testing::Test {
       ASSERT_EQ(seq.kv_state().blocks(BlockType::KV).front().id(), prefix);
       ASSERT_EQ(seq.get_linear_state_slot_id(), checkpoint);
       if (use_vmm && replay == 0) {
-        // One page unavailable on the worker must abort the entire group.
+        if (!state.empty()) {
+          ASSERT_TRUE(coordinator.try_reserve_pages(kTarget,
+                                                    /*dp_rank=*/0,
+                                                    /*physical_pages=*/1));
+          EXPECT_EQ(
+              manager.check_cache_capacity(
+                  {{&seq, tokens}}, CacheCapacityCheck::AVAILABLE_CAPACITY),
+              CacheCapacityStatus::WAIT_FOR_CAPACITY);
+          coordinator.release_pages(
+              kTarget, /*dp_rank=*/0, /*physical_pages=*/1);
+          DistributedVmmCoordinatorTestPeer::refresh_worker_capacity_snapshot(
+              coordinator);
+          EXPECT_EQ(
+              manager.check_cache_capacity(
+                  {{&seq, tokens}}, CacheCapacityCheck::AVAILABLE_CAPACITY),
+              CacheCapacityStatus::CAN_ATTEMPT);
+        }
+        // History and the mandatory private output must roll back together
+        // when the worker lacks one page.
         const auto held = pool_.allocate_pages_from_right(1);
         ASSERT_EQ(held.size(), 1u);
         EXPECT_FALSE(manager.allocate(&seq, tokens));
         pool_.release_reserved_pages(held);
-        EXPECT_EQ(pool_.num_active() - pool_.num_available(), pages_per_group);
+        EXPECT_EQ(pool_.num_active() - pool_.num_available(), prefix_pages);
         EXPECT_EQ(seq.kv_cache_tokens_num(), kBlockSize);
         ASSERT_EQ(seq.kv_state().num_blocks(BlockType::KV), 1u);
         EXPECT_EQ(seq.kv_state().blocks(BlockType::KV).front().id(), prefix);
         EXPECT_EQ(seq.get_linear_state_slot_id(), checkpoint);
         EXPECT_EQ(coordinator.get_worker_free_page_counts(),
-                  (std::vector<size_t>{pages_per_group}));
+                  (std::vector<size_t>{pool_.num_total() - prefix_pages}));
         DistributedVmmCoordinatorTestPeer::refresh_worker_capacity_snapshot(
             coordinator);
       }
       ASSERT_TRUE(manager.allocate(&seq, tokens));
       if (use_vmm) {
-        EXPECT_EQ(pool_.num_committed(), 2 * pages_per_group);
+        EXPECT_EQ(pool_.num_committed(), pool_.num_total());
         EXPECT_EQ(pool_.num_available(), 0u);
       }
       const auto blocks = seq.kv_state().blocks(BlockType::KV);
@@ -356,7 +340,7 @@ class VmmCacheExecutionTest : public ::testing::Test {
         ASSERT_EQ(embedding.linear_state_ids.size(), 1u);
         const int32_t live = embedding.linear_state_ids.front();
         ASSERT_EQ(live, seq.get_linear_state_slot_id());
-        ASSERT_GE(live, 0);
+        ASSERT_GT(live, 0);
         ASSERT_NE(live, checkpoint);
         std::vector<int64_t> validity{0};
         restore_linear_state_slots(caches,
@@ -367,22 +351,28 @@ class VmmCacheExecutionTest : public ::testing::Test {
         EXPECT_EQ(validity.front(), 1);
         compare_rows(state, live, state_reference_);
         fill_rows(state, live, 31);
+        compare_rows(state, live, private_state);
         compare_rows(state, checkpoint, state_reference_);
       }
       manager.deallocate_without_cache(&seq);
       EXPECT_FALSE(seq.kv_state().has_any_blocks());
       if (use_vmm) {
         // Cancellation drops the sequence, but the exported forward input
-        // still owns the private page group until execution releases it.
+        // still owns the private state and history until execution ends.
         allocator.trim_kv_cache(kTarget, /*dp_rank=*/0);
         ASSERT_EQ(pool_.num_available(), 0u);
         compare_rows(history, last, growth_reference_);
+        if (!state.empty()) {
+          compare_rows(state,
+                       input.input_params.embedding.linear_state_ids.front(),
+                       private_state);
+        }
         input.runtime.cache_lease.reset();
         allocator.trim_kv_cache(kTarget, /*dp_rank=*/0);
         pool_.trim_idle();
-        EXPECT_EQ(pool_.num_active() - pool_.num_available(), pages_per_group);
+        EXPECT_EQ(pool_.num_active() - pool_.num_available(), prefix_pages);
         EXPECT_EQ(pool_.num_committed(),
-                  elastic ? pages_per_group : 2 * pages_per_group);
+                  elastic ? prefix_pages : pool_.num_total());
         DistributedVmmCoordinatorTestPeer::refresh_worker_capacity_snapshot(
             coordinator);
       }
@@ -390,7 +380,7 @@ class VmmCacheExecutionTest : public ::testing::Test {
     EXPECT_TRUE(manager.evict_device_prefix_cache());
   }
 
-  KVCacheManagerFactoryResult create_grouped(
+  KVCacheManagerFactoryResult create_manager(
       const ModelArgs& args,
       KVCachePlan& plan,
       DistributedVmmCoordinator& coordinator,
@@ -402,10 +392,13 @@ class VmmCacheExecutionTest : public ::testing::Test {
       runtime::Options runtime_options;
       runtime_options.devices({device_}).model_id(kTarget).enable_prefix_cache(
           estimate_.enable_prefix_cache);
+      if (plan.draft_capacity) {
+        runtime_options.speculative_algorithm("mtp");
+      }
       plan.vmm_layout = KVCapacityPlanner::prepare_virtual_memory(
           runtime_options,
           plan.capacity,
-          /*draft=*/nullptr,
+          plan.draft_capacity ? &*plan.draft_capacity : nullptr,
           [&](int64_t resident_bytes) {
             EXPECT_EQ(resident_bytes, 0);
             resources_.init(device_);
@@ -429,6 +422,8 @@ class VmmCacheExecutionTest : public ::testing::Test {
         .block_size(kBlockSize)
         .num_blocks(static_cast<uint32_t>(plan.capacity.n_blocks()))
         .enable_prefix_cache(estimate_.enable_prefix_cache)
+        .enable_linear_state(
+            plan.capacity.model_layout()->enable_linear_attention())
         .enable_vmm_kvcache(use_vmm)
         .max_seqs_per_batch(estimate_.max_seqs_per_batch)
         .max_tokens_per_batch(estimate_.max_tokens_per_batch);
@@ -451,6 +446,66 @@ class VmmCacheExecutionTest : public ::testing::Test {
         use_vmm ? &allocator : nullptr);
   }
 
+  void run_without_checkpoint_pages(const ModelArgs& args) {
+    config_.enable_vmm_kvcache(true).vmm_elastic(true);
+    auto coordinator = DistributedVmmCoordinatorTestPeer::create();
+    KVCachePlan plan;
+    plan.capacity = KVCacheEstimator(args).estimate(estimate_);
+    // KV, Conv and SSM padding take eight pages. The first live SSM slot
+    // needs another three. A second slot cannot fit even with free IDs.
+    auto [manager, shape] = create_manager(args,
+                                           plan,
+                                           *coordinator,
+                                           /*padding_pages=*/8,
+                                           /*total_pages=*/11);
+    auto caches = allocate_tensors(
+        plan.bind(std::move(shape)), kTarget, CacheNamespace::MAIN);
+    manager->reserve_virtual_memory_padding_blocks();
+    const std::vector<int32_t> prompt(kBlockSize + 1, 17);
+    Sequence seq = make_sequence(prompt);
+    ASSERT_TRUE(manager->allocate(&seq, kBlockSize));
+    const int32_t live = seq.get_linear_state_slot_id();
+    ASSERT_GT(live, 0);
+    const Tensors state{caches.front().get_conv_cache(),
+                        caches.front().get_ssm_cache()};
+    fill_rows(state, live, 11);
+    compare_rows(state, live, state_reference_);
+    const auto forward = [&](uint32_t count) {
+      Batch batch;
+      batch.add(&seq, count);
+      return batch.prepare_forward_input(args);
+    };
+    forward(kBlockSize);
+    ASSERT_EQ(pool_.num_available(), 0u);
+    EXPECT_EQ(
+        manager->check_cache_capacity({{&seq, seq.num_tokens()}},
+                                      CacheCapacityCheck::AVAILABLE_CAPACITY),
+        CacheCapacityStatus::CAN_ATTEMPT);
+    ASSERT_TRUE(manager->allocate(&seq));
+    ASSERT_EQ(seq.get_linear_state_slot_id(), live);
+    EXPECT_EQ(seq.kv_state().num_cached_blocks(BlockType::LINEAR), 0u);
+    forward(/*count=*/1);
+    seq.append_token(Token(/*id=*/23));
+    ASSERT_TRUE(manager->allocate(&seq));
+    {
+      const auto input = forward(/*count=*/1);
+      const auto& embedding = input.input_params.embedding;
+      EXPECT_EQ(embedding.linear_state_read_ids, (std::vector<int32_t>{live}));
+      EXPECT_EQ(embedding.linear_state_ids, (std::vector<int32_t>{live}));
+      compare_rows(state, live, state_reference_);
+    }
+    manager->deallocate_without_cache(&seq);
+    Sequence miss = make_sequence(prompt);
+    manager->allocate_shared(&miss);
+    EXPECT_EQ(miss.kv_cache_tokens_num(), 0u);
+    EXPECT_EQ(pool_.num_active() - pool_.num_available(), 8u);
+    EXPECT_TRUE(manager->evict_device_prefix_cache());
+    manager.reset();
+    ASSERT_TRUE(coordinator->vmm_kv_page_allocator().unregister_model(kTarget));
+    pool_.trim_idle();
+    EXPECT_EQ(pool_.num_committed(), 0u);
+  }
+
   void run_compressed(const ModelArgs& args, Placement placement) {
     SCOPED_TRACE(static_cast<int32_t>(placement));
     const bool use_vmm = placement != Placement::STATIC;
@@ -465,7 +520,7 @@ class VmmCacheExecutionTest : public ::testing::Test {
     constexpr size_t kPaddingPages = 30 * (3 + 5) + 31 * (1 + 3);
     constexpr size_t kTotalPages = kPaddingPages + 30 * (2 + 5);
     auto [manager, shape] =
-        create_grouped(args, plan, *coordinator, kPaddingPages, kTotalPages);
+        create_manager(args, plan, *coordinator, kPaddingPages, kTotalPages);
     auto& allocator = coordinator->vmm_kv_page_allocator();
     const auto allocation = plan.bind(std::move(shape));
     auto caches = allocate_tensors(allocation, kTarget, CacheNamespace::MAIN);
@@ -661,7 +716,7 @@ class VmmCacheExecutionTest : public ::testing::Test {
     constexpr size_t kPadding = 8 + 4;
     constexpr size_t kTotal = kPadding + 3 + 2;
     auto [manager, shape] =
-        create_grouped(args, plan, *coordinator, kPadding, kTotal);
+        create_manager(args, plan, *coordinator, kPadding, kTotal);
     const auto allocation = plan.bind(std::move(shape));
     auto caches = allocate_tensors(allocation, kTarget, CacheNamespace::MAIN);
     manager->reserve_virtual_memory_padding_blocks();
@@ -769,7 +824,7 @@ class VmmCacheExecutionTest : public ::testing::Test {
     // Encoder and decoder cover 40 windows. Three C2 sources own state pairs.
     constexpr size_t kPadding = 40 + 3 * 2 + 4 * 3;
     auto [manager, shape] =
-        create_grouped(args, plan, *coordinator, kPadding, kPadding + 5);
+        create_manager(args, plan, *coordinator, kPadding, kPadding + 5);
     auto allocation = plan.bind(std::move(shape));
     auto caches = allocate_tensors(allocation, kTarget, CacheNamespace::MAIN);
     manager->reserve_virtual_memory_padding_blocks();
@@ -903,7 +958,7 @@ class VmmCacheExecutionTest : public ::testing::Test {
         40 + 3 * 2 +
         (plan.capacity.model_layout()->enable_indexer_cache_quant() ? 12u : 8u);
     auto [manager, shape] =
-        create_grouped(args, plan, *coordinator, padding, padding + 5);
+        create_manager(args, plan, *coordinator, padding, padding + 5);
     const auto allocation = plan.bind(std::move(shape));
     auto caches = allocate_tensors(allocation, kTarget, CacheNamespace::MAIN);
     manager->reserve_virtual_memory_padding_blocks();
@@ -1098,11 +1153,12 @@ TEST_F(VmmCacheExecutionTest, Glm53SharesIndexAndMapsMtpTogether) {
   plan.capacity.n_blocks(2 * page_size_ / (kBlockSize * 64 * sizeof(uint16_t)));
   for (const Placement mode :
        {Placement::STATIC, Placement::FIXED, Placement::ELASTIC}) {
-    ASSERT_NO_FATAL_FAILURE(run(args, plan, /*pages_per_group=*/20 + 11, mode));
+    ASSERT_NO_FATAL_FAILURE(run_prefix_reuse(
+        args, plan, /*padding_pages=*/31, /*total_pages=*/62, mode));
   }
 }
 
-TEST_F(VmmCacheExecutionTest, Qwen38KeepsRecurrentStateResident) {
+ModelArgs qwen38_args() {
   ModelArgs args;
   args.model_type("qwen3_5_text")
       .n_layers(4)
@@ -1120,6 +1176,12 @@ TEST_F(VmmCacheExecutionTest, Qwen38KeepsRecurrentStateResident) {
       .linear_value_head_dim(128)
       .linear_conv_kernel_dim(4)
       .mamba_ssm_dtype("float32");
+  return args;
+}
+
+TEST_F(VmmCacheExecutionTest, Qwen38MapsRecurrentSlotsIndependently) {
+  ASSERT_EQ(page_size_, 2u * 1024 * 1024);
+  const auto args = qwen38_args();
   estimate_.world_size = 2;
   KVCachePlan plan;
   plan.capacity = KVCacheEstimator(args).estimate(estimate_);
@@ -1128,8 +1190,53 @@ TEST_F(VmmCacheExecutionTest, Qwen38KeepsRecurrentStateResident) {
                          (kBlockSize * 2 * 256 * sizeof(uint16_t)));
   for (const Placement mode :
        {Placement::STATIC, Placement::FIXED, Placement::ELASTIC}) {
-    ASSERT_NO_FATAL_FAILURE(run(args, plan, /*pages_per_group=*/2, mode));
+    ASSERT_NO_FATAL_FAILURE(run_prefix_reuse(
+        args, plan, /*padding_pages=*/8, /*total_pages=*/16, mode));
   }
+}
+
+TEST_F(VmmCacheExecutionTest, GlmNextRestoresPrivateKdaSlots) {
+  ASSERT_EQ(page_size_, 2u * 1024 * 1024);
+  ModelArgs args;
+  args.model_type("glm5_next")
+      .n_layers(4)
+      .enable_mla(true)
+      .n_heads(8)
+      .head_dim(192)
+      .kv_lora_rank(512)
+      .qk_rope_head_dim(64)
+      .index_n_heads(32)
+      .index_head_dim(128)
+      .index_topk(2048)
+      .layer_types({"linear_attention",
+                    "linear_attention",
+                    "linear_attention",
+                    "deepseek_sparse_attention"})
+      .linear_num_key_heads(24)
+      .linear_num_value_heads(24)
+      .linear_key_head_dim(128)
+      .linear_value_head_dim(128)
+      .linear_conv_kernel_dim(4)
+      .mamba_ssm_dtype("float32");
+  KVCachePlan plan;
+  plan.capacity = KVCacheEstimator(args).estimate(estimate_);
+  // Block 16 crosses the latent page. RoPE and INDEX stay on page zero.
+  plan.capacity.n_blocks(32);
+  for (const Placement mode :
+       {Placement::STATIC, Placement::FIXED, Placement::ELASTIC}) {
+    ASSERT_NO_FATAL_FAILURE(run_prefix_reuse(args,
+                                             plan,
+                                             /*padding_pages=*/9,
+                                             /*total_pages=*/16,
+                                             mode));
+  }
+}
+
+TEST_F(VmmCacheExecutionTest, DecodesWithoutOptionalCheckpointPages) {
+  ASSERT_EQ(page_size_, 2u * 1024 * 1024);
+  const auto args = qwen38_args();
+  estimate_.world_size = 2;
+  run_without_checkpoint_pages(args);
 }
 
 }  // namespace

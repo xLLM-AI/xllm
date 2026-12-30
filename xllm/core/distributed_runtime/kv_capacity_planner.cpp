@@ -51,7 +51,8 @@ KVCacheAllocation KVCachePlan::bind(KVCacheShape shape) const {
   KVCacheCapacity draft = *draft_capacity;
   draft.n_blocks(capacity.n_blocks())
       .shared_draft_layers(capacity.shared_draft_layers());
-  if (draft.kpool_tail_slot_size() > 0) {
+  if (draft.kpool_tail_slot_size() > 0 ||
+      (vmm_layout && draft.num_linear_attention_layers() > 0)) {
     draft.num_linear_state_blocks(capacity.num_linear_state_blocks());
   }
   const auto& layout = draft.model_layout();
@@ -109,10 +110,10 @@ KVCacheEstimateContext KVCapacityPlanner::observe_memory() const {
     if (config.enable_vmm_kvcache()) {
       const int64_t encoder_bytes =
           options_.encoder_cache_size_bytes(model_args_);
-      // Grouped windows and accumulators now grow from the same arena as
-      // history. Only padding is mapped at startup. Hybrid models still
-      // allocate their entire recurrent state before the pool can grow.
-      const bool grouped = is_deepseek_v4_family(model_args_.model_type());
+      // Window and recurrent partitions map only padding at startup.
+      const bool partitioned =
+          is_deepseek_v4_family(model_args_.model_type()) ||
+          has_linear_attention_layers(model_args_);
       int64_t budget = std::numeric_limits<int64_t>::max();
       for (const KVCacheMemorySnapshot& memory : context.worker_memory) {
         const VmmArenaCapacity arena = calculate_vmm_arena_capacity(
@@ -122,8 +123,8 @@ KVCacheEstimateContext KVCapacityPlanner::observe_memory() const {
             config.vmm_elastic(),
             config.max_cache_size(),
             reserved_memory_bytes_ + encoder_bytes);
-        budget = std::min(budget,
-                          grouped ? arena.maximum_bytes : arena.initial_bytes);
+        budget = std::min(
+            budget, partitioned ? arena.maximum_bytes : arena.initial_bytes);
       }
       context.virtual_memory_cache_size = budget;
     }
@@ -185,8 +186,8 @@ std::optional<VmmKVLayout> KVCapacityPlanner::prepare_virtual_memory(
         << "Virtual KV cache requires co-located MTP without virtual weights";
     layout.append(VmmKVLayout(*draft));
   }
-  const int64_t resident_bytes = layout.resident_bytes();
-  CHECK(!virtual_weights || (!grouped && resident_bytes == 0))
+  const bool partitioned = grouped || layout.has_recurrent_state();
+  CHECK(!virtual_weights || !partitioned)
       << "Virtual weight memory does not support grouped or hybrid "
          "linear-state caches.";
 
@@ -196,20 +197,22 @@ std::optional<VmmKVLayout> KVCapacityPlanner::prepare_virtual_memory(
         << "Virtual memory PD requires the main cache namespace only";
     CHECK(!config.vmm_elastic())
         << "Virtual memory PD requires a fixed pool (--vmm_elastic=false)";
-    CHECK_EQ(resident_bytes, 0)
+    CHECK(!layout.has_recurrent_state())
         << "Virtual memory PD supports only K/V/INDEX tensors";
     layout.validate_pd_page_size(page_size);
   }
 
-  // Validate the common page alignment after appending any draft tensors,
-  // before initializing the worker pools. Compressed histories have no
-  // shared logical page boundary.
-  if (!grouped) {
+  // Only flat caches require a common logical page boundary.
+  if (!partitioned) {
     layout.page_layout(page_size);
   }
-  const size_t total_pages = prepare_pool(resident_bytes);
+  const size_t total_pages = prepare_pool(/*resident_bytes=*/0);
   const int64_t blocks =
       static_cast<int64_t>(layout.block_capacity(total_pages, page_size));
+  if (layout.has_recurrent_state()) {
+    CHECK_GT(blocks, 0)
+        << "Page budget cannot cover recurrent state, history and padding";
+  }
   if (grouped) {
     CHECK_GT(blocks, 0)
         << "DeepSeek V4 page budget cannot cover windows, history and padding";
@@ -234,7 +237,7 @@ std::optional<VmmKVLayout> KVCapacityPlanner::prepare_virtual_memory(
     }
   }
   target.n_blocks(blocks).cache_size_in_bytes(
-      static_cast<int64_t>(total_pages) * page_size + resident_bytes);
+      static_cast<int64_t>(total_pages) * page_size);
   return layout;
 }
 

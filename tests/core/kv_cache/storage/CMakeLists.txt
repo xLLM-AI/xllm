@@ -114,6 +114,8 @@ if(USE_NPU)
     VmmKVRegistryTest.TensorAllocatorUsesItsInjectedRegistry
     VmmKVRegistryTest.TensorViewsReuseTheirPhysicalRow
     VmmIndexedKVCacheRegistryTest.IsolatesNamespacesAndPartitions
+    VmmMLAKVCacheRegistryTest.RecurrentSlotsMapAllCheckpointRows
+    VmmMLAKVCacheRegistryTest.HybridGroupMapsDraftHistoryByNamespace
     VmmKVRegistryTest.CrossPageBlocksKeepSharedPagesUntilLastRelease
     VmmKVRegistryTest.SparseKeyOnlyBlocksLeaveGapsUnmapped
     VmmKVRegistryTest.BlockMappingShortageDoesNotPublishReferences

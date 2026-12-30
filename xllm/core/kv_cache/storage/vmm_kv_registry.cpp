@@ -155,20 +155,43 @@ bool VmmKVRegistry::bind_mapping_group(const std::string& group_id,
   }
   const auto group = mapping_groups_.find(group_id);
   if (group != mapping_groups_.end()) {
-    return group->second == member_ids;
+    return group->second.members == member_ids;
   }
+  MappingGroup mapping;
+  const auto target = regions_.find(group_id);
+  const bool partitioned =
+      target != regions_.end() &&
+      std::ranges::any_of(target->second, [](const auto& entry) {
+        return entry.regions->conv_.owners != 0;
+      });
   for (const std::string& member_id : member_ids) {
-    const auto* member = find_regions(member_id);
-    if (!member || member->mapping_block_bytes() == 0 ||
-        member->mapping_started() || member_groups_.count(member_id) != 0) {
+    const auto member = regions_.find(member_id);
+    if (member == regions_.end() || member_groups_.contains(member_id) ||
+        (!partitioned && member->second.size() != 1)) {
       LOG(ERROR) << "KV mapping group member is unavailable: " << member_id;
       return false;
+    }
+    for (const auto& [partition, regions] : member->second) {
+      if (regions->mapping_started()) {
+        return false;
+      }
+      if (!partitioned && regions->mapping_block_bytes() == 0) {
+        return false;
+      }
+      if (partitioned) {
+        const auto [it, inserted] = mapping.partition_owners.try_emplace(
+            partition.cache_namespace, member_id);
+        if (!inserted && it->second != member_id) {
+          return false;
+        }
+      }
     }
   }
   for (const std::string& member_id : member_ids) {
     member_groups_.emplace(member_id, group_id);
   }
-  mapping_groups_.emplace(group_id, std::move(member_ids));
+  mapping.members = std::move(member_ids);
+  mapping_groups_.emplace(group_id, std::move(mapping));
   return true;
 }
 
@@ -188,7 +211,11 @@ bool VmmKVRegistry::collect_page_targets(
     return regions->collect_page_targets(
         offsets, regions->mapping_block_bytes(), targets);
   }
-  const auto& members = mapping_groups_.at(membership->second);
+  const auto& group = mapping_groups_.at(membership->second);
+  if (!group.partition_owners.empty()) {
+    return false;
+  }
+  const auto& members = group.members;
   size_t common_block_bytes = 0;
   for (const std::string& member_id : members) {
     common_block_bytes = std::gcd(
@@ -237,7 +264,8 @@ bool VmmKVRegistry::map(const std::string& model_id,
       find_regions(model_id, partition)->mapping_unit_ =
           VmmKVRegions::MappingUnit::PAGE;
     } else {
-      for (const auto& member : mapping_groups_.at(membership->second)) {
+      for (const auto& member :
+           mapping_groups_.at(membership->second).members) {
         find_regions(member)->mapping_unit_ = VmmKVRegions::MappingUnit::PAGE;
       }
     }
@@ -314,14 +342,28 @@ std::optional<VmmKVRegistry::BlockBatch> VmmKVRegistry::prepare_block_batch(
     VmmKVBlocks blocks,
     Operation operation,
     bool require_change) const {
-  // Mapping groups use the existing atomic, common-page protocol.
-  if (blocks.empty() || member_groups_.contains(model_id)) {
+  if (blocks.empty()) {
+    return std::nullopt;
+  }
+  const auto group = mapping_groups_.find(model_id);
+  if (member_groups_.contains(model_id) &&
+      (!require_change || group == mapping_groups_.end() ||
+       group->second.partition_owners.empty())) {
     return std::nullopt;
   }
   BlockBatch batch;
   batch.partitions.reserve(blocks.size());
   for (auto& [partition, ids] : blocks) {
-    auto* regions = find_regions(model_id, partition);
+    const std::string* owner = &model_id;
+    if (group != mapping_groups_.end()) {
+      const auto& owners = group->second.partition_owners;
+      const auto it = owners.find(partition.cache_namespace);
+      if (it == owners.end()) {
+        return std::nullopt;
+      }
+      owner = &it->second;
+    }
+    auto* regions = find_regions(*owner, partition);
     if (!regions) {
       return std::nullopt;
     }
@@ -432,7 +474,7 @@ void VmmKVRegistry::erase(const std::string& model_id) {
     return;
   }
   const auto group = mapping_groups_.find(membership->second);
-  for (const std::string& member_id : group->second) {
+  for (const std::string& member_id : group->second.members) {
     member_groups_.erase(member_id);
     regions_.erase(member_id);
   }
