@@ -25,6 +25,7 @@ limitations under the License.
 #include <string_view>
 #include <unordered_set>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "common/macros.h"
@@ -42,57 +43,6 @@ namespace xllm {
 namespace {
 
 constexpr char kPromptProcessingError[] = "Failed to process prompt.";
-
-// Extracts the final prompt from a single message, concatenating its text
-// contents in order and skipping non-text (image/video/audio) contents.
-//
-// The offline "prompt as-is" contract expects the caller to hand in exactly
-// one message whose text is the final prompt already assembled with the
-// chat template (images may ride along as non-text contents). Multi-turn
-// conversations must go through the chat template path instead; joining
-// their texts would silently mash the roles together, so any other message
-// shape returns std::nullopt and fails the request.
-std::optional<std::string> join_message_texts(
-    const std::vector<Message>& messages) {
-  if (messages.size() != 1) {
-    return std::nullopt;
-  }
-  const auto& message = messages.front();
-  if (auto text = std::get_if<std::string>(&message.content)) {
-    return *text;
-  }
-  if (auto contents = std::get_if<MMContentVec>(&message.content)) {
-    std::string prompt;
-    for (const auto& content : *contents) {
-      if (content.type == "text") {
-        prompt += content.text;
-      }
-    }
-    return prompt;
-  }
-  return std::nullopt;
-}
-
-// Throws std::invalid_argument describing the violation when messages do not
-// satisfy the offline "prompt as-is" contract (see join_message_texts).
-// Offline-only: raised on the caller thread so pybind surfaces it to the
-// Python caller at the call site, instead of returning an empty prompt that
-// is hard to trace.
-[[noreturn]] void throw_prompt_as_is_error(
-    const std::vector<Message>& messages) {
-  std::string roles;
-  for (const auto& message : messages) {
-    if (!roles.empty()) {
-      roles += ", ";
-    }
-    roles += message.role;
-  }
-  throw std::invalid_argument(
-      "use_prompt_as_is expects exactly 1 message holding the final prompt "
-      "(images allowed as non-text contents), got " +
-      std::to_string(messages.size()) + " messages [" + roles +
-      "]; apply the chat template for multi-turn conversations");
-}
 
 }  // namespace
 
@@ -514,12 +464,45 @@ bool LLMRequestFactory::apply_json_object_grammar(
   return true;
 }
 
+PromptText LLMRequestFactory::extract_offline_prompt(
+    const std::vector<Message>& messages) {
+  // Joining multiple turns would discard their roles.
+  if (messages.size() == 1) {
+    const auto& content = messages.front().content;
+    if (const auto* text = std::get_if<std::string>(&content)) {
+      return PromptText(*text);
+    }
+    if (const auto* parts = std::get_if<MMContentVec>(&content)) {
+      std::string prompt;
+      for (const auto& part : *parts) {
+        if (part.type == "text") {
+          prompt += part.text;
+        }
+      }
+      return PromptText(std::move(prompt));
+    }
+  }
+
+  std::string roles;
+  for (const auto& message : messages) {
+    if (!roles.empty()) {
+      roles += ", ";
+    }
+    roles += message.role;
+  }
+  throw std::invalid_argument(
+      "use_prompt_as_is expects exactly 1 message holding the final prompt "
+      "(images allowed as non-text contents), got " +
+      std::to_string(messages.size()) + " messages [" + roles +
+      "]; apply the chat template for multi-turn conversations");
+}
+
 std::shared_ptr<Request> LLMRequestFactory::create(
     const std::vector<Message>& messages,
     const RequestParams& sp,
     MMInput mm_input,
     OutputCallback callback,
-    bool use_prompt_as_is,
+    std::optional<PromptText> offline_prompt,
     std::chrono::steady_clock::time_point arrival_time) {
   return create(messages,
                 std::nullopt,
@@ -527,7 +510,7 @@ std::shared_ptr<Request> LLMRequestFactory::create(
                 std::move(mm_input),
                 std::nullopt,
                 std::move(callback),
-                use_prompt_as_is,
+                std::move(offline_prompt),
                 arrival_time);
 }
 
@@ -538,12 +521,12 @@ std::shared_ptr<Request> LLMRequestFactory::create(
     MMInput mm_input,
     std::optional<Call*> call,
     OutputCallback callback,
-    bool use_prompt_as_is,
+    std::optional<PromptText> offline_prompt,
     std::chrono::steady_clock::time_point arrival_time) {
   ScopeGuard rate_limit_guard(
       [this] { rate_limiter_->decrease_one_request(); });
   auto prepared = prepare_chat_prompt(
-      messages, sp, std::move(mm_input), use_prompt_as_is, callback);
+      messages, sp, std::move(mm_input), std::move(offline_prompt), callback);
   if (!prepared.has_value()) {
     return nullptr;
   }
@@ -560,7 +543,7 @@ std::optional<LLMRequestFactory::PreparedPrompt>
 LLMRequestFactory::prepare_chat_prompt(const std::vector<Message>& messages,
                                        const RequestParams& sp,
                                        MMInput mm_inputs,
-                                       bool use_prompt_as_is,
+                                       std::optional<PromptText> prompt,
                                        const OutputCallback& callback) {
   if (!mm_input_transfer_) {
     if (!mm_inputs.empty() ||
@@ -605,47 +588,38 @@ LLMRequestFactory::prepare_chat_prompt(const std::vector<Message>& messages,
   }
 
   Timer timer;
-  std::optional<PromptText> prompt;
   std::optional<ChatTemplateGenerationMode> generation_mode;
-  if (use_prompt_as_is) {
-    auto text = join_message_texts(messages);
-    if (!text.has_value()) {
-      throw_prompt_as_is_error(messages);
-    }
-    prompt.emplace(std::move(*text));
-  } else {
+  if (!prompt.has_value()) {
     auto rendered = chat_template_->apply_with_generation_mode(
         messages, sp.tools, sp.chat_template_kwargs);
-    if (rendered.has_value()) {
-      prompt = std::move(rendered->prompt);
-      generation_mode = rendered->generation_mode;
-      const auto& order = rendered->image_order;
-      if (!order.empty() && order.size() != mm_data.size()) {
-        CALLBACK_WITH_ERROR(StatusCode::INVALID_ARGUMENT,
-                            "Image count differs from rendered prompt.",
-                            sp.service_request_id,
-                            sp.source_xservice_addr);
-        return std::nullopt;
-      }
-      if (!std::is_sorted(order.begin(), order.end())) {
-        // Parallel tool results can arrive in a different order than calls.
-        // Move each full item with its cache key and span length.
-        auto& images = mm_data.items<MMItemVec>();
-        MMItemVec ordered;
-        ordered.reserve(order.size());
-        for (size_t index : order) {
-          ordered.emplace_back(std::move(images[index]));
-        }
-        images = std::move(ordered);
-      }
+    if (!rendered.has_value()) {
+      CALLBACK_WITH_ERROR(StatusCode::INVALID_ARGUMENT,
+                          "Failed to construct prompt from messages",
+                          sp.service_request_id,
+                          sp.source_xservice_addr);
+      return std::nullopt;
     }
-  }
-  if (!prompt.has_value()) {
-    CALLBACK_WITH_ERROR(StatusCode::INVALID_ARGUMENT,
-                        "Failed to construct prompt from messages",
-                        sp.service_request_id,
-                        sp.source_xservice_addr);
-    return std::nullopt;
+    prompt = std::move(rendered->prompt);
+    generation_mode = rendered->generation_mode;
+    const auto& order = rendered->image_order;
+    if (!order.empty() && order.size() != mm_data.size()) {
+      CALLBACK_WITH_ERROR(StatusCode::INVALID_ARGUMENT,
+                          "Image count differs from rendered prompt.",
+                          sp.service_request_id,
+                          sp.source_xservice_addr);
+      return std::nullopt;
+    }
+    if (!std::is_sorted(order.begin(), order.end())) {
+      // Parallel tool results can arrive in a different order than calls.
+      // Move each full item with its cache key and span length.
+      auto& images = mm_data.items<MMItemVec>();
+      MMItemVec ordered;
+      ordered.reserve(order.size());
+      for (size_t index : order) {
+        ordered.emplace_back(std::move(images[index]));
+      }
+      images = std::move(ordered);
+    }
   }
   COUNTER_ADD(chat_template_latency_seconds, timer.elapsed_seconds());
   return PreparedPrompt{
@@ -665,7 +639,7 @@ Status LLMRequestFactory::count_chat_tokens(
   auto prepared = prepare_chat_prompt(messages,
                                       sp,
                                       std::move(mm_input),
-                                      /*use_prompt_as_is=*/false,
+                                      /*prompt=*/std::nullopt,
                                       callback);
   if (!prepared.has_value()) {
     return error;
@@ -714,7 +688,7 @@ std::vector<std::shared_ptr<Request>> LLMRequestFactory::create_batch(
         return prepare_chat_prompt(conversations[i],
                                    params[params.size() == 1 ? 0 : i],
                                    MMInput{},
-                                   /*use_prompt_as_is=*/false,
+                                   /*prompt=*/std::nullopt,
                                    callback);
       },
       arrival_time);

@@ -86,14 +86,17 @@ class LLMRequestFactory final {
       std::chrono::steady_clock::time_point arrival_time =
           std::chrono::steady_clock::now());
 
-  // chat: decodes the multimodal payload and renders messages into a prompt,
-  // then delegates to the completion overload above.
+  // An offline prompt is already formatted. Its media still need processing.
+  static PromptText extract_offline_prompt(
+      const std::vector<Message>& messages);
+
+  // Render the chat template only when no offline prompt was supplied.
   std::shared_ptr<Request> create(
       const std::vector<Message>& messages,
       const RequestParams& sp,
       MMInput mm_input,
       OutputCallback callback,
-      bool use_prompt_as_is = false,
+      std::optional<PromptText> offline_prompt = std::nullopt,
       std::chrono::steady_clock::time_point arrival_time =
           std::chrono::steady_clock::now());
 
@@ -104,7 +107,7 @@ class LLMRequestFactory final {
       MMInput mm_input,
       std::optional<Call*> call,
       OutputCallback callback,
-      bool use_prompt_as_is = false,
+      std::optional<PromptText> offline_prompt = std::nullopt,
       std::chrono::steady_clock::time_point arrival_time =
           std::chrono::steady_clock::now());
 
@@ -163,7 +166,7 @@ class LLMRequestFactory final {
       const std::vector<Message>& messages,
       const RequestParams& sp,
       MMInput mm_input,
-      bool use_prompt_as_is,
+      std::optional<PromptText> prompt,
       const OutputCallback& callback);
 
   std::shared_ptr<Request> build_request(

@@ -22,7 +22,6 @@ limitations under the License.
 #include <chrono>
 #include <future>
 #include <memory>
-#include <stdexcept>
 #include <thread>
 #include <type_traits>
 #include <utility>
@@ -30,6 +29,7 @@ limitations under the License.
 
 #include "common/metrics.h"
 #include "core/common/message.h"
+#include "core/common/prompt_text.h"
 #include "core/disaggregation/pd_service_impl.h"
 #include "core/distributed_runtime/engine_dispatch.h"
 #include "core/distributed_runtime/kv_transfer_coordinator.h"
@@ -80,57 +80,6 @@ std::vector<Message> build_user_messages_from_image_urls(
   std::vector<Message> messages;
   messages.emplace_back("user", std::move(contents));
   return messages;
-}
-
-// Extracts the final prompt from a single message, concatenating its text
-// contents in order and skipping non-text (image/video/audio) contents.
-//
-// The offline "prompt as-is" contract expects the caller to hand in exactly
-// one message whose text is the final prompt already assembled with the
-// chat template (images may ride along as non-text contents). Multi-turn
-// conversations must go through the chat template path instead; joining
-// their texts would silently mash the roles together, so any other message
-// shape returns std::nullopt and fails the request.
-std::optional<std::string> join_message_texts(
-    const std::vector<Message>& messages) {
-  if (messages.size() != 1) {
-    return std::nullopt;
-  }
-  const auto& message = messages.front();
-  if (auto text = std::get_if<std::string>(&message.content)) {
-    return *text;
-  }
-  if (auto contents = std::get_if<MMContentVec>(&message.content)) {
-    std::string prompt;
-    for (const auto& content : *contents) {
-      if (content.type == "text") {
-        prompt += content.text;
-      }
-    }
-    return prompt;
-  }
-  return std::nullopt;
-}
-
-// Throws std::invalid_argument describing the violation when messages do not
-// satisfy the offline "prompt as-is" contract (see join_message_texts).
-// Offline-only: raised on the caller thread so pybind surfaces it to the
-// Python caller at the call site, instead of returning an empty prompt that
-// is hard to trace.
-[[noreturn]] void throw_prompt_as_is_error(
-    const std::vector<Message>& messages) {
-  std::string roles;
-  for (const auto& message : messages) {
-    if (!roles.empty()) {
-      roles += ", ";
-    }
-    roles += message.role;
-  }
-  throw std::invalid_argument(
-      "use_prompt_as_is expects exactly 1 message holding the final prompt "
-      "(images allowed as non-text contents), got " +
-      std::to_string(messages.size()) + " messages [" + roles +
-      "]; apply the chat template for multi-turn conversations");
 }
 
 }  // namespace
@@ -477,10 +426,10 @@ void LLMMaster::handle_request(
     OutputCallback callback,
     bool use_prompt_as_is) {
   const auto arrival_time = std::chrono::steady_clock::now();
-  // Offline-only guard: fail loudly on the caller thread (pybind surfaces
-  // the exception to the Python caller) before any scheduling side effect.
-  if (use_prompt_as_is && !join_message_texts(messages).has_value()) {
-    throw_prompt_as_is_error(messages);
+  // Raise invalid offline input on the caller thread before scheduling.
+  std::optional<PromptText> offline_prompt;
+  if (use_prompt_as_is) {
+    offline_prompt = LLMRequestFactory::extract_offline_prompt(messages);
   }
 
   scheduler_->incr_pending_requests(1);
@@ -495,7 +444,7 @@ void LLMMaster::handle_request(
                          call,
                          sp = std::move(sp),
                          mm_input = std::move(mm_input),
-                         use_prompt_as_is,
+                         offline_prompt = std::move(offline_prompt),
                          arrival_time,
                          callback = std::move(cb)]() mutable {
     AUTO_COUNTER(request_handling_latency_seconds_chat);
@@ -519,7 +468,7 @@ void LLMMaster::handle_request(
                                             std::move(mm_input),
                                             call,
                                             std::move(callback),
-                                            use_prompt_as_is,
+                                            std::move(offline_prompt),
                                             arrival_time);
     if (!request) {
       return;
@@ -795,7 +744,6 @@ void LLMMaster::run() {
 
   running_.store(true, std::memory_order_relaxed);
   loop_thread_ = std::thread([this]() {
-    running_.store(true, std::memory_order_relaxed);
     const auto timeout = absl::Milliseconds(500);
     while (!stoped_.load(std::memory_order_acquire) ||
            scheduler_->has_pending_prefetch()) {

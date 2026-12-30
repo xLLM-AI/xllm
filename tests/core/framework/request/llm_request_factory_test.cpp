@@ -24,6 +24,7 @@ limitations under the License.
 #include <memory>
 #include <nlohmann/json.hpp>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -761,6 +762,45 @@ TEST(DeepseekV41ProcessorTest, ResizesWithinBudgetAndRejectsMissingImages) {
   EXPECT_FALSE(prompt_processor.process(prompt, MMData{}));
 }
 
+TEST_F(LLMRequestFactoryTest, OfflinePromptSkipsTemplateAndPreservesMedia) {
+  auto factory = make_factory();
+  chat_template_->set_succeed(false);
+  processor_->set_processed_data(
+      MMData(MMType::IMAGE, MMItemVec{MMDataItem(MMType::IMAGE)}));
+  MMInputItem image;
+  image.type = MMType::IMAGE;
+  image.decode_image = torch::ones({3, 2, 2});
+  MMContentVec parts;
+  parts.emplace_back("text", "<image>");
+  parts.emplace_back("image_url", ImageURL{"image.png"});
+  parts.emplace_back("text", "describe it");
+  const std::vector<Message> messages{Message("user", std::move(parts))};
+  CallbackCapture capture;
+  auto request =
+      factory->create(messages,
+                      RequestParams{},
+                      MMInput({image}),
+                      make_capture_callback(&capture),
+                      LLMRequestFactory::extract_offline_prompt(messages));
+
+  ASSERT_NE(request, nullptr);
+  EXPECT_EQ(request->state().prompt, "<image>describe it");
+  EXPECT_EQ(processor_->last_multimodal_type(),
+            static_cast<uint32_t>(MMType::IMAGE));
+}
+
+TEST(OfflinePromptTest, RequiresOneMessageAndPreservesPlainText) {
+  const std::vector<Message> messages{Message("user", "  final prompt\n")};
+  const auto prompt = LLMRequestFactory::extract_offline_prompt(messages);
+  EXPECT_EQ(prompt.text(), "  final prompt\n");
+  EXPECT_THROW(LLMRequestFactory::extract_offline_prompt({}),
+               std::invalid_argument);
+  const std::vector<Message> turns{Message("user", "question"),
+                                   Message("assistant", "answer")};
+  EXPECT_THROW(LLMRequestFactory::extract_offline_prompt(turns),
+               std::invalid_argument);
+}
+
 TEST_F(LLMRequestFactoryTest, MessageOverloadFailsWhenTemplateRejects) {
   auto factory = make_factory();
   chat_template_->set_succeed(false);
@@ -820,7 +860,7 @@ TEST_F(LLMRequestFactoryTest,
                                  sp,
                                  MMInput{},
                                  make_capture_callback(&capture),
-                                 /*use_prompt_as_is=*/false,
+                                 /*offline_prompt=*/std::nullopt,
                                  arrival_time);
 
   ASSERT_NE(request, nullptr);

@@ -453,7 +453,7 @@ TEST_F(TextRequestFactoryTest,
       MMInput{},
       /*call=*/std::nullopt,
       make_capture_callback(&capture),
-      /*use_prompt_as_is=*/false,
+      /*offline_prompt=*/std::nullopt,
       arrival_time);
   ASSERT_NE(request, nullptr);
   const std::optional<double> elapsed =
