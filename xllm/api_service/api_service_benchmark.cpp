@@ -22,7 +22,7 @@ limitations under the License.
 //   Ingress (APIService::CompletionsHttp / ChatCompletionsHttp):
 //   * BM_ApiService_CompletionJsonToProto   - preprocess_completion_prompt +
 //                                             json2pb::JsonToProtoMessage
-//   * BM_ApiService_ChatJsonToProto         - TextChatJsonParser::preprocess +
+//   * BM_ApiService_ChatJsonToProto         - ChatJsonParser::preprocess +
 //                                             decode_chat_request
 //   * BM_ApiService_ChatToolsJsonToProto    - same, on a tool-calling body
 //                                             whose Struct members the decoder
@@ -67,6 +67,7 @@ limitations under the License.
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -78,6 +79,7 @@ limitations under the License.
 #include "core/framework/request/request_output.h"
 #include "core/framework/request/request_params.h"
 #include "core/framework/request/usage.h"
+#include "multimodal.pb.h"
 
 namespace xllm {
 namespace {
@@ -103,14 +105,41 @@ std::string make_completion_json(size_t prompt_chars) {
   return json;
 }
 
+template <typename Request>
+const ChatJsonParser& chat_parser() {
+  using Parser =
+      std::conditional_t<std::is_same_v<Request, proto::MMChatRequest>,
+                         MultimodalChatJsonParser,
+                         TextChatJsonParser>;
+  static const Parser parser;
+  return parser;
+}
+
+constexpr char kImageQuestion[] =
+    R"({"role":"user","content":[)"
+    R"({"type":"text","text":"What is the weather here?"},)"
+    R"({"type":"image_url","image_url":{"url":"https://example.com/paris.jpg"}}]})";
+
+template <typename Request>
 std::string make_chat_json(size_t num_messages) {
   std::string json = R"({"model":"bench-model","messages":[)";
-  json += R"({"role":"system","content":"You are a helpful assistant."})";
-  for (size_t i = 1; i < num_messages; ++i) {
+  // Reserve the last turn for the image, even in the one-message case.
+  constexpr bool kMultimodal = std::is_same_v<Request, proto::MMChatRequest>;
+  const size_t history_size = kMultimodal ? num_messages - 1 : num_messages;
+  if (history_size > 0) {
+    json += R"({"role":"system","content":"You are a helpful assistant."})";
+  }
+  for (size_t i = 1; i < history_size; ++i) {
     json += (i % 2 == 1) ? R"(,{"role":"user","content":")"
                          : R"(,{"role":"assistant","content":")";
     json.append(256, 'y');
     json += R"("})";
+  }
+  if constexpr (kMultimodal) {
+    if (history_size > 0) {
+      json += ",";
+    }
+    json += kImageQuestion;
   }
   json += R"(],"max_tokens":128,"temperature":0.7,"stream":true})";
   return json;
@@ -118,10 +147,16 @@ std::string make_chat_json(size_t num_messages) {
 
 // Four messages plus `num_tools` function tools with a realistic parameter
 // schema each, and chat_template_kwargs -- the two Struct-typed members.
+template <typename Request>
 std::string make_chat_tools_json(size_t num_tools) {
   std::string json = R"({"model":"bench-model","messages":[)";
   json += R"({"role":"system","content":"You are a helpful assistant."},)";
-  json += R"({"role":"user","content":"What is the weather in Paris?"},)";
+  if constexpr (std::is_same_v<Request, proto::MMChatRequest>) {
+    json += kImageQuestion;
+    json += ",";
+  } else {
+    json += R"({"role":"user","content":"What is the weather in Paris?"},)";
+  }
   json += R"({"role":"assistant","content":null,"tool_calls":[{"id":"call_1",)";
   json += R"("type":"function","function":{"name":"get_weather_0",)";
   json += R"("arguments":"{\"city\":\"Paris\"}"}}]},)";
@@ -157,24 +192,6 @@ proto::CompletionRequest make_completion_request(size_t prompt_chars) {
   request.add_stop("</s>");
   request.add_stop("<|im_end|>");
   request.add_stop_token_ids(2);
-  return request;
-}
-
-proto::ChatRequest make_chat_request(size_t num_messages) {
-  proto::ChatRequest request;
-  request.set_model(kModel);
-  auto* system = request.add_messages();
-  system->set_role("system");
-  system->set_content("You are a helpful assistant.");
-  for (size_t i = 1; i < num_messages; ++i) {
-    auto* message = request.add_messages();
-    message->set_role((i % 2 == 1) ? "user" : "assistant");
-    message->set_content(std::string(256, 'y'));
-  }
-  request.set_max_tokens(128);
-  request.set_temperature(0.7f);
-  request.set_stream(true);
-  request.add_stop("</s>");
   return request;
 }
 
@@ -257,61 +274,43 @@ void BM_ApiService_CompletionJsonToProto(benchmark::State& state) {
                           static_cast<int64_t>(body.size()));
 }
 
-void BM_ApiService_ChatJsonToProto(benchmark::State& state) {
-  const std::string body = make_chat_json(static_cast<size_t>(state.range(0)));
-  const TextChatJsonParser parser;
-  proto::ChatRequest request;
-
+template <typename Request>
+void benchmark_chat_decode(benchmark::State& state, const std::string& body) {
+  const ChatJsonParser& parser = chat_parser<Request>();
+  Request request;
   for (auto _ : state) {
     auto [status, processed_json] = parser.preprocess(body);
+    if (!status.ok()) {
+      state.SkipWithError(status.message().c_str());
+      break;
+    }
     request.Clear();
     const Status decode_status =
         decode_chat_request(std::move(processed_json), &request);
-    do_not_optimize(decode_status.ok());
+    if (!decode_status.ok()) {
+      state.SkipWithError(decode_status.message().c_str());
+      break;
+    }
     do_not_optimize(request.messages_size());
+    do_not_optimize(request.tools_size());
   }
   state.SetBytesProcessed(static_cast<int64_t>(state.iterations()) *
                           static_cast<int64_t>(body.size()));
+}
+
+template <typename Request = proto::ChatRequest>
+void BM_ApiService_ChatJsonToProto(benchmark::State& state) {
+  benchmark_chat_decode<Request>(
+      state, make_chat_json<Request>(static_cast<size_t>(state.range(0))));
 }
 
 // The tool-calling shape: every tool carries a google.protobuf.Struct schema
 // the decoder has to carve out, plus chat_template_kwargs.
+template <typename Request = proto::ChatRequest>
 void BM_ApiService_ChatToolsJsonToProto(benchmark::State& state) {
-  const std::string body =
-      make_chat_tools_json(static_cast<size_t>(state.range(0)));
-  const TextChatJsonParser parser;
-  proto::ChatRequest request;
-
-  for (auto _ : state) {
-    auto [status, processed_json] = parser.preprocess(body);
-    request.Clear();
-    const Status decode_status =
-        decode_chat_request(std::move(processed_json), &request);
-    do_not_optimize(decode_status.ok());
-    do_not_optimize(request.tools_size());
-  }
-  state.SetBytesProcessed(static_cast<int64_t>(state.iterations()) *
-                          static_cast<int64_t>(body.size()));
-}
-
-// The same tool-calling body through the reference parser alone, for the A/B
-// against the carve-out.
-void BM_ApiService_ChatToolsJsonToMessageOnly(benchmark::State& state) {
-  const std::string body =
-      make_chat_tools_json(static_cast<size_t>(state.range(0)));
-  proto::ChatRequest request;
-
-  for (auto _ : state) {
-    request.Clear();
-    google::protobuf::util::JsonParseOptions options;
-    options.ignore_unknown_fields = true;
-    const auto parse_status =
-        google::protobuf::util::JsonStringToMessage(body, &request, options);
-    do_not_optimize(parse_status.ok());
-    do_not_optimize(request.tools_size());
-  }
-  state.SetBytesProcessed(static_cast<int64_t>(state.iterations()) *
-                          static_cast<int64_t>(body.size()));
+  benchmark_chat_decode<Request>(
+      state,
+      make_chat_tools_json<Request>(static_cast<size_t>(state.range(0))));
 }
 
 // --------------------------------------------------------------------------
@@ -363,40 +362,61 @@ void BM_ApiService_CompletionJson2PbOnly(benchmark::State& state) {
                           static_cast<int64_t>(processed_json.size()));
 }
 
+template <typename Request = proto::ChatRequest>
 void BM_ApiService_ChatPreprocessOnly(benchmark::State& state) {
-  const std::string body = make_chat_json(static_cast<size_t>(state.range(0)));
-  const TextChatJsonParser parser;
+  const std::string body =
+      make_chat_json<Request>(static_cast<size_t>(state.range(0)));
+  const ChatJsonParser& parser = chat_parser<Request>();
 
   for (auto _ : state) {
     auto [status, processed_json] = parser.preprocess(body);
-    do_not_optimize(status.ok());
+    if (!status.ok()) {
+      state.SkipWithError(status.message().c_str());
+      break;
+    }
     do_not_optimize(processed_json.data());
   }
   state.SetBytesProcessed(static_cast<int64_t>(state.iterations()) *
                           static_cast<int64_t>(body.size()));
 }
 
-void BM_ApiService_ChatJsonToMessageOnly(benchmark::State& state) {
-  const std::string body = make_chat_json(static_cast<size_t>(state.range(0)));
-  const TextChatJsonParser parser;
-  auto [status, processed_json] = parser.preprocess(body);
+template <typename Request>
+void benchmark_chat_reference(benchmark::State& state, std::string body) {
+  auto [status, processed_json] =
+      chat_parser<Request>().preprocess(std::move(body));
   if (!status.ok()) {
-    state.SkipWithError("failed to preprocess the benchmark body");
+    state.SkipWithError(status.message().c_str());
     return;
   }
-  proto::ChatRequest request;
-
+  Request request;
   for (auto _ : state) {
     request.Clear();
     google::protobuf::util::JsonParseOptions options;
     options.ignore_unknown_fields = true;
     const auto parse_status = google::protobuf::util::JsonStringToMessage(
         processed_json, &request, options);
-    do_not_optimize(parse_status.ok());
+    if (!parse_status.ok()) {
+      state.SkipWithError(parse_status.ToString().c_str());
+      break;
+    }
     do_not_optimize(request.messages_size());
+    do_not_optimize(request.tools_size());
   }
   state.SetBytesProcessed(static_cast<int64_t>(state.iterations()) *
                           static_cast<int64_t>(processed_json.size()));
+}
+
+template <typename Request = proto::ChatRequest>
+void BM_ApiService_ChatJsonToMessageOnly(benchmark::State& state) {
+  benchmark_chat_reference<Request>(
+      state, make_chat_json<Request>(static_cast<size_t>(state.range(0))));
+}
+
+template <typename Request = proto::ChatRequest>
+void BM_ApiService_ChatToolsJsonToMessageOnly(benchmark::State& state) {
+  benchmark_chat_reference<Request>(
+      state,
+      make_chat_tools_json<Request>(static_cast<size_t>(state.range(0))));
 }
 
 // Same input as BM_ApiService_ChatJsonToMessageOnly, parsed with json2pb -- the
@@ -404,15 +424,15 @@ void BM_ApiService_ChatJsonToMessageOnly(benchmark::State& state) {
 // directly comparable. ChatRequest.chat_template_kwargs is a
 // google.protobuf.Struct, a well-known type json2pb does not map canonically;
 // the bodies here carry no such field, so this measures the fast path only.
+template <typename Request = proto::ChatRequest>
 void BM_ApiService_ChatJson2PbOnly(benchmark::State& state) {
-  const std::string body = make_chat_json(static_cast<size_t>(state.range(0)));
-  const TextChatJsonParser parser;
-  auto [status, processed_json] = parser.preprocess(body);
+  auto [status, processed_json] = chat_parser<Request>().preprocess(
+      make_chat_json<Request>(static_cast<size_t>(state.range(0))));
   if (!status.ok()) {
-    state.SkipWithError("failed to preprocess the benchmark body");
+    state.SkipWithError(status.message().c_str());
     return;
   }
-  proto::ChatRequest request;
+  Request request;
 
   for (auto _ : state) {
     request.Clear();
@@ -443,9 +463,22 @@ void BM_ApiService_RequestParamsFromCompletion(benchmark::State& state) {
   }
 }
 
+template <typename Request = proto::ChatRequest>
 void BM_ApiService_RequestParamsFromChat(benchmark::State& state) {
-  const proto::ChatRequest request =
-      make_chat_request(static_cast<size_t>(state.range(0)));
+  auto [status, processed_json] = chat_parser<Request>().preprocess(
+      make_chat_json<Request>(static_cast<size_t>(state.range(0))));
+  if (!status.ok()) {
+    state.SkipWithError(status.message().c_str());
+    return;
+  }
+  Request request;
+  const Status decode_status =
+      decode_chat_request(std::move(processed_json), &request);
+  if (!decode_status.ok()) {
+    state.SkipWithError(decode_status.message().c_str());
+    return;
+  }
+  request.add_stop("</s>");
   const std::string x_request_id = "x-rid";
   const std::string x_request_time = "x-rtime";
 
@@ -540,24 +573,40 @@ void BM_ApiService_ResultToJson(benchmark::State& state) {
   }
 }
 
+void chat_message_counts(benchmark::internal::Benchmark* bench) {
+  bench->RangeMultiplier(4)->Range(1, 64);
+}
+
+void chat_tool_counts(benchmark::internal::Benchmark* bench) {
+  bench->RangeMultiplier(4)->Range(1, 16);
+}
+
 // Prompt length in characters: 64 chars .. 64K chars.
 BENCHMARK(BM_ApiService_CompletionJsonToProto)
     ->RangeMultiplier(8)
     ->Range(64, 64 << 10)
     ->Unit(benchmark::kMicrosecond);
-// Conversation length in messages.
+// BENCHMARK uses the default ChatRequest so existing text filters still match.
+// Register the same cases for MMChatRequest with an image in the user turn.
 BENCHMARK(BM_ApiService_ChatJsonToProto)
-    ->RangeMultiplier(4)
-    ->Range(1, 64)
+    ->Apply(chat_message_counts)
+    ->Unit(benchmark::kMicrosecond);
+BENCHMARK_TEMPLATE(BM_ApiService_ChatJsonToProto, proto::MMChatRequest)
+    ->Apply(chat_message_counts)
     ->Unit(benchmark::kMicrosecond);
 // Number of tools, each with a parameter schema.
 BENCHMARK(BM_ApiService_ChatToolsJsonToProto)
-    ->RangeMultiplier(4)
-    ->Range(1, 16)
+    ->Apply(chat_tool_counts)
+    ->Unit(benchmark::kMicrosecond);
+BENCHMARK_TEMPLATE(BM_ApiService_ChatToolsJsonToProto, proto::MMChatRequest)
+    ->Apply(chat_tool_counts)
     ->Unit(benchmark::kMicrosecond);
 BENCHMARK(BM_ApiService_ChatToolsJsonToMessageOnly)
-    ->RangeMultiplier(4)
-    ->Range(1, 16)
+    ->Apply(chat_tool_counts)
+    ->Unit(benchmark::kMicrosecond);
+BENCHMARK_TEMPLATE(BM_ApiService_ChatToolsJsonToMessageOnly,
+                   proto::MMChatRequest)
+    ->Apply(chat_tool_counts)
     ->Unit(benchmark::kMicrosecond);
 // Same ranges as the combined benchmarks above so the numbers line up.
 BENCHMARK(BM_ApiService_CompletionPreprocessOnly)
@@ -569,24 +618,32 @@ BENCHMARK(BM_ApiService_CompletionJson2PbOnly)
     ->Range(64, 64 << 10)
     ->Unit(benchmark::kMicrosecond);
 BENCHMARK(BM_ApiService_ChatPreprocessOnly)
-    ->RangeMultiplier(4)
-    ->Range(1, 64)
+    ->Apply(chat_message_counts)
+    ->Unit(benchmark::kMicrosecond);
+BENCHMARK_TEMPLATE(BM_ApiService_ChatPreprocessOnly, proto::MMChatRequest)
+    ->Apply(chat_message_counts)
     ->Unit(benchmark::kMicrosecond);
 BENCHMARK(BM_ApiService_ChatJsonToMessageOnly)
-    ->RangeMultiplier(4)
-    ->Range(1, 64)
+    ->Apply(chat_message_counts)
+    ->Unit(benchmark::kMicrosecond);
+BENCHMARK_TEMPLATE(BM_ApiService_ChatJsonToMessageOnly, proto::MMChatRequest)
+    ->Apply(chat_message_counts)
     ->Unit(benchmark::kMicrosecond);
 BENCHMARK(BM_ApiService_ChatJson2PbOnly)
-    ->RangeMultiplier(4)
-    ->Range(1, 64)
+    ->Apply(chat_message_counts)
+    ->Unit(benchmark::kMicrosecond);
+BENCHMARK_TEMPLATE(BM_ApiService_ChatJson2PbOnly, proto::MMChatRequest)
+    ->Apply(chat_message_counts)
     ->Unit(benchmark::kMicrosecond);
 BENCHMARK(BM_ApiService_RequestParamsFromCompletion)
     ->RangeMultiplier(8)
     ->Range(64, 64 << 10)
     ->Unit(benchmark::kNanosecond);
 BENCHMARK(BM_ApiService_RequestParamsFromChat)
-    ->RangeMultiplier(4)
-    ->Range(1, 64)
+    ->Apply(chat_message_counts)
+    ->Unit(benchmark::kNanosecond);
+BENCHMARK_TEMPLATE(BM_ApiService_RequestParamsFromChat, proto::MMChatRequest)
+    ->Apply(chat_message_counts)
     ->Unit(benchmark::kNanosecond);
 BENCHMARK(BM_ApiService_StreamChunkToJson)
     ->Arg(0)
