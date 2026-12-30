@@ -19,7 +19,7 @@ limitations under the License.
 // ForwardInput (ForwardInputBuilder), serialises that for the remote worker
 // (packed proto), the worker unpacks it before the H2D copy, and after the
 // model + sampler have run the worker serialises the sampled tokens back
-// (proto::LLMForwardResponse), which the engine turns into a RawForwardOutput
+// (proto::ForwardResponse), which the engine turns into a RawForwardOutput
 // and feeds to Batch::process_sample_output. Everything here is host-side CPU
 // work and is timed with CPU tensors; the model forward, sampler and device
 // copies are the only steps of the pipeline that are not covered. NPU builds
@@ -362,7 +362,7 @@ void BM_ForwardInput_FromPackedProto(benchmark::State& state) {
   CHECK(forward_input.to_packed_proto(&packed_input));
 
   for (auto _ : state) {
-    // WorkerService::ExecuteLLMModel: proto -> lazily unpacked ForwardInput
+    // WorkerService::ExecuteModel: proto -> lazily unpacked ForwardInput
     // ...
     ForwardInput lazy_input;
     CHECK(lazy_input.from_packed_proto(packed_input));
@@ -379,7 +379,7 @@ void BM_ForwardInput_FromPackedProto(benchmark::State& state) {
 }
 
 // --------------------------------------------------------------------------
-// Worker side: sampled tokens -> proto::LLMForwardResponse
+// Worker side: sampled tokens -> proto::ForwardResponse
 // --------------------------------------------------------------------------
 
 // range(0): batch size, range(1): logprobs (0/1).
@@ -394,7 +394,7 @@ void BM_ForwardOutput_ToProto(benchmark::State& state) {
   ForwardOutput forward_output;
   forward_output.sample_output.next_tokens = next_tokens;
   forward_output.sample_output.logprobs = token_logprobs;
-  proto::LLMForwardResponse pb_output;
+  proto::ForwardResponse pb_output;
 
   for (auto _ : state) {
     pb_output.Clear();
@@ -406,7 +406,7 @@ void BM_ForwardOutput_ToProto(benchmark::State& state) {
 }
 
 // --------------------------------------------------------------------------
-// Engine side: proto::LLMForwardResponse -> RawForwardOutput -> Sequence
+// Engine side: proto::ForwardResponse -> RawForwardOutput -> Sequence
 // --------------------------------------------------------------------------
 
 void BM_ForwardOutput_FromProto(benchmark::State& state) {
@@ -420,7 +420,7 @@ void BM_ForwardOutput_FromProto(benchmark::State& state) {
   ForwardOutput forward_output;
   forward_output.sample_output.next_tokens = next_tokens;
   forward_output.sample_output.logprobs = token_logprobs;
-  proto::LLMForwardResponse pb_output;
+  proto::ForwardResponse pb_output;
   CHECK(encode_forward_output(forward_output, /*stats=*/{}, &pb_output));
 
   for (auto _ : state) {

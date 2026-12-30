@@ -549,7 +549,7 @@ TEST(TransportCodecTest, PrefetchReuseReplacesTransfersAndUnits) {
 }
 
 TEST(TransportCodecTest, InvalidMultimodalOutputEncodePreservesDestination) {
-  proto::VLMForwardResponse destination;
+  proto::ForwardResponse destination;
   destination.add_outputs()->add_tokens()->set_id(19);
   const std::string original = destination.SerializeAsString();
   ForwardOutput source;
@@ -560,7 +560,7 @@ TEST(TransportCodecTest, InvalidMultimodalOutputEncodePreservesDestination) {
 }
 
 TEST(TransportCodecTest, InvalidOutputTensorLayoutsPreserveDestination) {
-  proto::LLMForwardResponse destination;
+  proto::ForwardResponse destination;
   destination.add_outputs()->add_tokens()->set_id(19);
   const std::string original = destination.SerializeAsString();
   ForwardOutput valid;
@@ -594,7 +594,7 @@ TEST(TransportCodecTest, InvalidOutputTensorLayoutsPreserveDestination) {
 }
 
 TEST(TransportCodecTest, InvalidMultimodalOutputDecodePreservesDestination) {
-  proto::VLMForwardResponse source;
+  proto::ForwardResponse source;
   proto::SquenceOutput* sequence = source.add_outputs();
   sequence->add_tokens()->set_id(7);
   sequence->mutable_mm_embeddings()->add_tensors();
@@ -616,7 +616,7 @@ TEST(TransportCodecTest, OutputRoundTripPreservesTokenAndTensorPayloads) {
                                         {torch::tensor({3.0f})}};
 
   source.json_object_errors = {{"sequence-0", "invalid JSON"}};
-  proto::VLMForwardResponse encoded;
+  proto::ForwardResponse encoded;
   constexpr int64_t kLargeRoundCount = (int64_t{1} << 33) + 5;
   ASSERT_TRUE(encode_forward_output(
       source, {{1, 2, kLargeRoundCount}, {2, 3, 1}}, &encoded));
@@ -649,7 +649,7 @@ TEST(TransportCodecTest, OutputRoundTripPreservesTokenAndTensorPayloads) {
 
 TEST(TransportCodecTest,
      MultimodalAttachmentRetainsStorageAndDecodesMixedTensors) {
-  proto::VLMForwardResponse encoded;
+  proto::ForwardResponse encoded;
   butil::IOBuf attachment;
   {
     ForwardOutput source;
@@ -687,7 +687,7 @@ TEST(TransportCodecTest,
   ForwardOutput source;
   source.sample_output.mm_embeddings = {
       {torch::ones({32768}, torch::kFloat32)}};
-  proto::LLMForwardResponse encoded;
+  proto::ForwardResponse encoded;
   butil::IOBuf attachment;
   ASSERT_TRUE(
       encode_forward_output(source, /*stats=*/{}, &encoded, &attachment));
@@ -704,7 +704,7 @@ TEST(TransportCodecTest,
   ForwardOutput source;
   source.sample_output.mm_embeddings = {
       {torch::ones({32768}, torch::kFloat32), torch::Tensor()}};
-  proto::VLMForwardResponse destination;
+  proto::ForwardResponse destination;
   destination.set_prepared_token(123);
   butil::IOBuf attachment;
   EXPECT_FALSE(
@@ -731,7 +731,7 @@ TEST(TransportCodecTest, BinaryTensorAttachmentPreservesHalfTypesAndOffsets) {
 }
 
 TEST(TransportCodecTest, EmbeddingAttachmentPreservesLifetimeAndTokenRows) {
-  proto::LLMForwardResponse encoded;
+  proto::ForwardResponse encoded;
   butil::IOBuf attachment;
   {
     ForwardOutput source;
@@ -769,7 +769,7 @@ TEST(TransportCodecTest, EmbeddingAttachmentPreservesLifetimeAndTokenRows) {
 TEST(TransportCodecTest, EmbeddingAttachmentRejectsMalformedSlicesAtomically) {
   ForwardOutput source;
   source.sample_output.embeddings = torch::ones({1, 16384});
-  proto::VLMForwardResponse encoded;
+  proto::ForwardResponse encoded;
   butil::IOBuf attachment;
   ASSERT_TRUE(
       encode_forward_output(source, /*stats=*/{}, &encoded, &attachment));
@@ -801,7 +801,7 @@ TEST(TransportCodecTest, EmbeddingAttachmentKeepsSmallAndLegacyOutputsInline) {
     source.sample_output.embeddings =
         torch::arange(elements, torch::kFloat32).reshape({1, elements});
     for (const bool attached : {false, true}) {
-      proto::LLMForwardResponse encoded;
+      proto::ForwardResponse encoded;
       butil::IOBuf attachment;
       ASSERT_TRUE(encode_forward_output(
           source, /*stats=*/{}, &encoded, attached ? &attachment : nullptr));
@@ -821,7 +821,7 @@ TEST(TransportCodecTest, EmbeddingAttachmentKeepsSmallAndLegacyOutputsInline) {
 
 TEST(TransportCodecTest,
      EmbeddingBatchRetainsOneBlockAndPreservesMixedOutputs) {
-  proto::VLMForwardResponse encoded;
+  proto::ForwardResponse encoded;
   butil::IOBuf attachment;
   {
     ForwardOutput source;
@@ -869,7 +869,7 @@ TEST(TransportCodecTest, EmbeddingBatchThresholdKeepsSmallBatchesInline) {
     ForwardOutput source;
     source.sample_output.next_tokens = torch::arange(rows, torch::kInt32);
     source.sample_output.embeddings = torch::ones({rows, 4096});
-    proto::LLMForwardResponse encoded;
+    proto::ForwardResponse encoded;
     butil::IOBuf attachment;
     ASSERT_TRUE(
         encode_forward_output(source, /*stats=*/{}, &encoded, &attachment));
@@ -901,7 +901,7 @@ TEST(TransportCodecTest, SpeculativeOutputStopsAtPaddingAndPreservesPayloads) {
       source.sample_output.logprobs.unsqueeze(/*dim=*/2).contiguous();
   source.sample_output.embeddings =
       torch::tensor({{{1.0f}, {2.0f}, {3.0f}}, {{4.0f}, {5.0f}, {6.0f}}});
-  proto::LLMForwardResponse encoded;
+  proto::ForwardResponse encoded;
   ASSERT_TRUE(encode_forward_output(source, {{1, 2}, {2, 2}}, &encoded));
   RawForwardOutput decoded;
   ASSERT_TRUE(decode_forward_output(encoded, decoded));
@@ -925,7 +925,7 @@ TEST(TransportCodecTest, SpeculativeOutputStopsAtPaddingAndPreservesPayloads) {
 }
 
 TEST(TransportCodecTest, MissingLegacyVerifiedRoundsDecodeAsZeroOnReuse) {
-  proto::LLMForwardResponse encoded;
+  proto::ForwardResponse encoded;
   auto* row = encoded.add_outputs();
   row->add_tokens()->set_id(7);
   auto* stats = row->mutable_speculative_token_stats();
@@ -941,7 +941,7 @@ TEST(TransportCodecTest, MissingLegacyVerifiedRoundsDecodeAsZeroOnReuse) {
   stats->clear_verified_rounds();
   std::string wire;
   ASSERT_TRUE(encoded.SerializeToString(&wire));
-  proto::LLMForwardResponse legacy;
+  proto::ForwardResponse legacy;
   ASSERT_TRUE(legacy.ParseFromString(wire));
   ASSERT_TRUE(decode_forward_output(legacy, decoded));
   ASSERT_EQ(decoded.outputs.size(), 1U);
@@ -996,7 +996,7 @@ TEST(TransportCodecTest,
 TEST(TransportCodecTest, EmbeddingOnlyOutputUsesPlaceholderToken) {
   ForwardOutput source;
   source.sample_output.embeddings = torch::tensor({{1.0f, 2.0f}});
-  proto::LLMForwardResponse encoded;
+  proto::ForwardResponse encoded;
   ASSERT_TRUE(encode_forward_output(source, /*stats=*/{}, &encoded));
   RawForwardOutput decoded;
   ASSERT_TRUE(decode_forward_output(encoded, decoded));

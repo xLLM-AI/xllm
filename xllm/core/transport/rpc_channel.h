@@ -37,8 +37,6 @@ class ForwardInputEncoding;
 
 class RpcChannel final : public CommChannel {
  public:
-  explicit RpcChannel(bool use_vlm_transport = false)
-      : use_vlm_transport_(use_vlm_transport) {}
   ~RpcChannel() override = default;
 
   bool init_brpc(const std::string& server_address);
@@ -122,7 +120,6 @@ class RpcChannel final : public CommChannel {
   bool send_kv_cache_request(const KVCacheAllocation& allocation,
                              bool with_transfer);
 
-  const bool use_vlm_transport_;
   std::optional<uint32_t> cache_allocation_version_;
   bool supports_draft_cache_allocation_ = false;
   brpc::Channel channel_;

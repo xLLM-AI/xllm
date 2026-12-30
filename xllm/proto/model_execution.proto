@@ -67,11 +67,7 @@ message PackedForwardInput {
   optional int32 sample_count = 2;
 }
 
-message LLMForwardRequest {
-  PackedForwardInput packed_input = 1;
-}
-
-message VLMForwardRequest {
+message ForwardRequest {
   PackedForwardInput packed_input = 1;
 }
 
@@ -113,7 +109,7 @@ message JsonObjectOutputError {
   string message = 2;
 }
 
-message LLMForwardResponse {
+message ForwardResponse {
   repeated SquenceOutput outputs = 2;
   repeated int64 expert_load_data = 3;
   int64 prepared_token = 4;
@@ -121,13 +117,4 @@ message LLMForwardResponse {
   repeated JsonObjectOutputError json_object_errors = 9;
   reserved 10, 11;
   repeated string failed_request_ids = 12;
-}
-
-message VLMForwardResponse {
-  repeated SquenceOutput outputs = 2;
-  repeated int64 expert_load_data = 3;
-  int64 prepared_token = 4;
-  reserved 5, 6, 7;
-  repeated JsonObjectOutputError json_object_errors = 9;
-  repeated string failed_request_ids = 10;
 }

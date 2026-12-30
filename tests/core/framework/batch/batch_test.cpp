@@ -2224,7 +2224,7 @@ TEST(BatchTest, ReorderedMtpAcceptedRowsCommitToOwningSequences) {
 
   ForwardOutput forward_output;
   forward_output.sample_output.next_tokens = accepted_output.next_tokens;
-  proto::LLMForwardResponse proto_output;
+  proto::ForwardResponse proto_output;
   ASSERT_TRUE(
       encode_forward_output(forward_output, /*stats=*/{}, &proto_output));
   RawForwardOutput raw_output;
@@ -2533,7 +2533,7 @@ TEST(BatchTest, ForwardOutputProtoRoundTripPreservesJsonObjectErrors) {
   ForwardOutput forward_output;
   forward_output.sample_output.next_tokens = next_tokens;
   forward_output.json_object_errors = errors;
-  proto::LLMForwardResponse proto_output;
+  proto::ForwardResponse proto_output;
   ASSERT_TRUE(encode_forward_output(
       forward_output, speculative_token_stats, &proto_output));
 

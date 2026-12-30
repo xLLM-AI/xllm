@@ -28,10 +28,6 @@ limitations under the License.
 namespace xllm {
 namespace {
 
-using ForwardResponses =
-    ::testing::Types<proto::LLMForwardResponse, proto::VLMForwardResponse>;
-
-template <typename Response>
 class WorkerModelTokenCodecTest : public ::testing::Test {
  protected:
   ~WorkerModelTokenCodecTest() override {
@@ -41,8 +37,6 @@ class WorkerModelTokenCodecTest : public ::testing::Test {
  private:
   const bool previous_eplb_ = EPLBConfig::get_instance().enable_eplb();
 };
-
-TYPED_TEST_SUITE(WorkerModelTokenCodecTest, ForwardResponses);
 
 RawForwardOutput original_output() {
   RawForwardOutput output;
@@ -60,8 +54,8 @@ void expect_original_output(const RawForwardOutput& output) {
   EXPECT_EQ(output.outputs[0].tokens[0].id, 19);
 }
 
-TYPED_TEST(WorkerModelTokenCodecTest,
-           RoundTripPreservesTokensEmbeddingsStatsAndJson) {
+TEST_F(WorkerModelTokenCodecTest,
+       RoundTripPreservesTokensEmbeddingsStatsAndJson) {
   ForwardOutput source;
   source.sample_output.next_tokens = torch::tensor({7, 8}, torch::kInt32);
   source.sample_output.logprobs = torch::tensor({-0.5f, -1.0f});
@@ -76,7 +70,7 @@ TYPED_TEST(WorkerModelTokenCodecTest,
   source.json_object_errors = {{"sequence-0", "invalid JSON"}};
   source.prepared_token = 42;
   source.expert_load_data = torch::tensor({9}, torch::kInt64);
-  TypeParam encoded;
+  proto::ForwardResponse encoded;
   ASSERT_TRUE(encode_forward_output(source, {{1, 2}, {2, 3}}, &encoded));
   RawForwardOutput decoded = original_output();
   ASSERT_TRUE(decode_forward_output(encoded, decoded));
@@ -104,8 +98,8 @@ TYPED_TEST(WorkerModelTokenCodecTest,
   EXPECT_EQ(decoded.json_object_errors[0].message, "invalid JSON");
 }
 
-TYPED_TEST(WorkerModelTokenCodecTest,
-           EplbPayloadSurvivesGlobalConfigurationChanges) {
+TEST_F(WorkerModelTokenCodecTest,
+       EplbPayloadSurvivesGlobalConfigurationChanges) {
   for (bool global_enabled : {false, true}) {
     SCOPED_TRACE(global_enabled);
     for (bool has_sampled_tokens : {false, true}) {
@@ -117,7 +111,7 @@ TYPED_TEST(WorkerModelTokenCodecTest,
       }
       source.expert_load_data = torch::tensor({{0, 2}, {3, 0}}, torch::kInt64);
       source.prepared_token = 0;
-      TypeParam encoded;
+      proto::ForwardResponse encoded;
       ASSERT_TRUE(encode_forward_output(source, {}, &encoded));
       source.expert_load_data.zero_();
       source.prepared_token = -1;
@@ -132,8 +126,8 @@ TYPED_TEST(WorkerModelTokenCodecTest,
   }
 }
 
-TYPED_TEST(WorkerModelTokenCodecTest,
-           EplbTokensAndDefaultsDoNotRequireExpertLoads) {
+TEST_F(WorkerModelTokenCodecTest,
+       EplbTokensAndDefaultsDoNotRequireExpertLoads) {
   EPLBConfig::get_instance().enable_eplb(true);
   for (bool has_sampled_tokens : {false, true}) {
     SCOPED_TRACE(has_sampled_tokens);
@@ -144,7 +138,7 @@ TYPED_TEST(WorkerModelTokenCodecTest,
         source.sample_output.next_tokens = torch::tensor({7}, torch::kInt32);
       }
       source.prepared_token = prepared_token;
-      TypeParam encoded;
+      proto::ForwardResponse encoded;
       ASSERT_TRUE(encode_forward_output(source, {}, &encoded));
       RawForwardOutput decoded = original_output();
       decoded.expert_load_data = {9};
@@ -156,9 +150,9 @@ TYPED_TEST(WorkerModelTokenCodecTest,
   }
 }
 
-TYPED_TEST(WorkerModelTokenCodecTest,
-           InvalidTensorLayoutsPreserveEncodedDestination) {
-  TypeParam destination;
+TEST_F(WorkerModelTokenCodecTest,
+       InvalidTensorLayoutsPreserveEncodedDestination) {
+  proto::ForwardResponse destination;
   destination.add_outputs()->add_tokens()->set_id(19);
   const std::string original = destination.SerializeAsString();
   ForwardOutput valid;
@@ -186,24 +180,21 @@ TYPED_TEST(WorkerModelTokenCodecTest,
   }
   EXPECT_FALSE(encode_forward_output(valid, {{1, 2}}, &destination));
   EXPECT_EQ(destination.SerializeAsString(), original);
-  EXPECT_FALSE(
-      encode_forward_output<TypeParam>(valid, {}, /*response=*/nullptr));
+  EXPECT_FALSE(encode_forward_output(valid, {}, /*response=*/nullptr));
 }
 
-TYPED_TEST(WorkerModelTokenCodecTest,
-           MalformedPayloadsPreserveDecodedDestination) {
-  std::vector<TypeParam> invalid_inputs(2);
+TEST_F(WorkerModelTokenCodecTest, MalformedPayloadsPreserveDecodedDestination) {
+  std::vector<proto::ForwardResponse> invalid_inputs(2);
   invalid_inputs[0].add_outputs()->add_tokens()->add_top_tokens(7);
   invalid_inputs[1].add_outputs()->mutable_mm_embeddings()->add_tensors();
-  for (const TypeParam& invalid : invalid_inputs) {
+  for (const proto::ForwardResponse& invalid : invalid_inputs) {
     RawForwardOutput destination = original_output();
     EXPECT_FALSE(decode_forward_output(invalid, destination));
     expect_original_output(destination);
   }
 }
 
-TYPED_TEST(WorkerModelTokenCodecTest,
-           SpeculativePaddingPreservesPerTokenPayloads) {
+TEST_F(WorkerModelTokenCodecTest, SpeculativePaddingPreservesPerTokenPayloads) {
   ForwardOutput source;
   source.sample_output.next_tokens =
       torch::tensor({{7, -1, 99}, {8, 9, -1}}, torch::kInt64);
@@ -217,7 +208,7 @@ TYPED_TEST(WorkerModelTokenCodecTest,
       torch::tensor({{{1.0f}, {2.0f}, {3.0f}}, {{4.0f}, {5.0f}, {6.0f}}});
   source.sample_output.mm_embeddings = {{torch::tensor({1.0f, 2.0f})},
                                         {torch::tensor({3.0f})}};
-  TypeParam encoded;
+  proto::ForwardResponse encoded;
   ASSERT_TRUE(encode_forward_output(source, {{1, 2}, {2, 2}}, &encoded));
   RawForwardOutput decoded;
   ASSERT_TRUE(decode_forward_output(encoded, decoded));
@@ -243,9 +234,9 @@ TYPED_TEST(WorkerModelTokenCodecTest,
   }
 }
 
-TYPED_TEST(WorkerModelTokenCodecTest,
-           ZeroSpeculativeRowsRejectEmbeddingRowsWithoutChangingDestination) {
-  TypeParam destination;
+TEST_F(WorkerModelTokenCodecTest,
+       ZeroSpeculativeRowsRejectEmbeddingRowsWithoutChangingDestination) {
+  proto::ForwardResponse destination;
   destination.add_outputs()->add_tokens()->set_id(19);
   const std::string original = destination.SerializeAsString();
   ForwardOutput source;
@@ -260,12 +251,12 @@ TYPED_TEST(WorkerModelTokenCodecTest,
   EXPECT_EQ(destination.SerializeAsString(), original);
 }
 
-TYPED_TEST(WorkerModelTokenCodecTest,
-           EmptySpeculativeColumnsPreserveMultimodalEmbeddingRows) {
+TEST_F(WorkerModelTokenCodecTest,
+       EmptySpeculativeColumnsPreserveMultimodalEmbeddingRows) {
   ForwardOutput source;
   source.sample_output.next_tokens = torch::empty({1, 0}, torch::kInt64);
   source.sample_output.mm_embeddings = {{torch::tensor({1.0f, 2.0f})}};
-  TypeParam encoded;
+  proto::ForwardResponse encoded;
   ASSERT_TRUE(encode_forward_output(source, {}, &encoded));
   RawForwardOutput decoded;
   ASSERT_TRUE(decode_forward_output(encoded, decoded));
@@ -276,11 +267,11 @@ TYPED_TEST(WorkerModelTokenCodecTest,
                            source.sample_output.mm_embeddings[0][0]));
 }
 
-TYPED_TEST(WorkerModelTokenCodecTest,
-           EmbeddingOnlyAndEmptyOutputReplacePreviousPayloads) {
+TEST_F(WorkerModelTokenCodecTest,
+       EmbeddingOnlyAndEmptyOutputReplacePreviousPayloads) {
   ForwardOutput source;
   source.sample_output.embeddings = torch::tensor({{1.0f, 2.0f}});
-  TypeParam encoded;
+  proto::ForwardResponse encoded;
   encoded.add_json_object_errors()->set_message("stale");
   ASSERT_TRUE(encode_forward_output(source, {}, &encoded));
   RawForwardOutput decoded = original_output();

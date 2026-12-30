@@ -53,19 +53,10 @@ class ShmFallbackService final : public proto::DistributeWorker {
     response->set_ok(true);
   }
 
-  void ExecuteLLMModel(google::protobuf::RpcController* /*controller*/,
-                       const proto::LLMForwardRequest* /*request*/,
-                       proto::LLMForwardResponse* response,
-                       google::protobuf::Closure* done) override {
-    brpc::ClosureGuard guard(done);
-    executions_.fetch_add(1);
-    response->add_outputs()->add_tokens()->set_id(99);
-  }
-
-  void ExecuteVLMModel(google::protobuf::RpcController* /*controller*/,
-                       const proto::VLMForwardRequest* /*request*/,
-                       proto::VLMForwardResponse* response,
-                       google::protobuf::Closure* done) override {
+  void ExecuteModel(google::protobuf::RpcController* /*controller*/,
+                    const proto::ForwardRequest* /*request*/,
+                    proto::ForwardResponse* response,
+                    google::protobuf::Closure* done) override {
     brpc::ClosureGuard guard(done);
     executions_.fetch_add(1);
     response->add_outputs()->add_tokens()->set_id(99);

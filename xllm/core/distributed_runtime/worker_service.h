@@ -130,25 +130,15 @@ class WorkerService final : public WorkerEndpoint {
                  proto::Status* resp,
                  ::google::protobuf::Closure* done) override;
 
-  void ExecuteLLMModel(::google::protobuf::RpcController* controller,
-                       const proto::LLMForwardRequest* request,
-                       proto::LLMForwardResponse* response,
-                       ::google::protobuf::Closure* done) override;
+  void ExecuteModel(::google::protobuf::RpcController* controller,
+                    const proto::ForwardRequest* request,
+                    proto::ForwardResponse* response,
+                    ::google::protobuf::Closure* done) override;
 
-  void ExecuteVLMModel(::google::protobuf::RpcController* controller,
-                       const proto::VLMForwardRequest* request,
-                       proto::VLMForwardResponse* response,
-                       ::google::protobuf::Closure* done) override;
-
-  void GetLastLLMStepResult(::google::protobuf::RpcController* controller,
-                            const proto::Empty* request,
-                            proto::LLMForwardResponse* response,
-                            ::google::protobuf::Closure* done) override;
-
-  void GetLastVLMStepResult(::google::protobuf::RpcController* controller,
-                            const proto::Empty* request,
-                            proto::VLMForwardResponse* response,
-                            ::google::protobuf::Closure* done) override;
+  void GetLastStepResult(::google::protobuf::RpcController* controller,
+                         const proto::Empty* request,
+                         proto::ForwardResponse* response,
+                         ::google::protobuf::Closure* done) override;
 
   void Sleep(::google::protobuf::RpcController* controller,
              const proto::SleepRequest* req,
@@ -182,17 +172,6 @@ class WorkerService final : public WorkerEndpoint {
                          proto::Status* response,
                          ::google::protobuf::Closure* done,
                          bool with_transfer);
-
-  template <typename Request, typename Response>
-  void execute_model(::google::protobuf::RpcController* controller,
-                     const Request* request,
-                     Response* response,
-                     ::google::protobuf::Closure* done);
-
-  template <typename Response>
-  void get_last_step_result(::google::protobuf::RpcController* controller,
-                            Response* response,
-                            ::google::protobuf::Closure* done);
 
   void run_step(ForwardInput& input,
                 ForwardOutput& cpu_output,
