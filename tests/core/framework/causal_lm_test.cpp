@@ -21,6 +21,8 @@ limitations under the License.
 #include <variant>
 #include <vector>
 
+#include "models/model_registry.h"
+
 namespace xllm {
 namespace {
 
@@ -55,37 +57,57 @@ class TwoArgLogitsModel : public TestDecoder {
   void update_expert_weight(int32_t) {}
 };
 
-TEST(CausalLMImplTest, MultimodalModuleUsesEncoderAndDefaultPooling) {
-  class VisionModel final : public TestDecoder, public torch::nn::Module {
-   public:
-    MMDict get_multimodal_embeddings(const ModelParams& params) {
-      return {{"image|embedding", params.embedding.input_embedding}};
-    }
+class TextDecoderImpl final : public TwoArgLogitsModel,
+                              public torch::nn::Module {
+ public:
+  explicit TextDecoderImpl(const ModelContext& /*context*/) {}
+};
+TORCH_MODULE(TextDecoder);
 
-    torch::Tensor get_input_embeddings(const torch::Tensor& input_ids,
-                                       ModelParams& params) {
-      return params.embedding.input_embedding.index_select(/*dim=*/0,
-                                                           input_ids);
-    }
-  };
+class VisionDecoderImpl final : public TestDecoder, public torch::nn::Module {
+ public:
+  explicit VisionDecoderImpl(const ModelContext& /*context*/) {
+    register_parameter("vision_weight", torch::ones({1}));
+  }
 
-  auto model = std::make_shared<VisionModel>();
-  model->register_parameter("vision_weight", torch::ones({1}));
-  CausalLMImpl<std::shared_ptr<VisionModel>, /*IsMultimodal=*/true> lm(
-      model, torch::TensorOptions());
+  MMDict get_multimodal_embeddings(const ModelParams& params) {
+    return {{"image|embedding", params.embedding.input_embedding}};
+  }
+
+  torch::Tensor get_input_embeddings(const torch::Tensor& input_ids,
+                                     ModelParams& params) {
+    return params.embedding.input_embedding.index_select(/*dim=*/0, input_ids);
+  }
+};
+TORCH_MODULE(VisionDecoder);
+
+REGISTER_CAUSAL_MODEL(test_dual_mode_decoder, TextDecoder);
+REGISTER_CAUSAL_MODEL(test_dual_mode_decoder, VisionDecoder);
+
+TEST(CausalLMImplTest, SameNameNativeModulesSelectTextAndVisionFactories) {
+  const auto text_factory = ModelRegistry::get_causal_factory(
+      "test_dual_mode_decoder", "native", /*multimodal=*/false);
+  const auto vision_factory = ModelRegistry::get_causal_factory(
+      "test_dual_mode_decoder", "native", /*multimodal=*/true);
+  ASSERT_TRUE(text_factory);
+  ASSERT_TRUE(vision_factory);
+  const ModelContext context;
+  auto text = text_factory(context);
+  auto vision = vision_factory(context);
+  EXPECT_TRUE(text->supports_tensor_weight_storage());
   ModelParams params(/*is_multimodal=*/true);
   params.embedding.input_embedding = torch::tensor({{1.0f}, {2.0f}, {3.0f}});
-  const auto encoded = lm.encode(params);
+  const auto encoded = vision->encode(params);
   EXPECT_TRUE(
       torch::equal(std::get<torch::Tensor>(encoded.at("image|embedding")),
                    params.embedding.input_embedding));
   const auto embeddings =
-      lm.get_input_embeddings(torch::tensor({2, 0}), params);
+      vision->get_input_embeddings(torch::tensor({2, 0}), params);
   EXPECT_TRUE(torch::equal(embeddings, torch::tensor({{3.0f}, {1.0f}})));
-  EXPECT_TRUE(torch::equal(lm.pooler(embeddings, torch::tensor({1})),
+  EXPECT_TRUE(torch::equal(vision->pooler(embeddings, torch::tensor({1})),
                            torch::tensor({{1.0f}})));
-  EXPECT_FALSE(lm.supports_tensor_weight_storage());
-  EXPECT_TRUE(lm.weight_parameters().empty());
+  EXPECT_FALSE(vision->supports_tensor_weight_storage());
+  EXPECT_TRUE(vision->weight_parameters().empty());
 }
 
 TEST(CausalLMWeightStorageTest, ReturnsLiveNestedModuleParameters) {

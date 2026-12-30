@@ -426,7 +426,7 @@ using Qwen2VLMultimodalProcessor = MultimodalProcessor<Qwen2VLPromptProcessor,
                                                        Qwen2VLImageProcessor,
                                                        Qwen2VLVideoProcessor>;
 REGISTER_MULTIMODAL_PROCESSOR(qwen2_vl, Qwen2VLMultimodalProcessor);
-REGISTER_CAUSAL_VLM_MODEL(qwen2_vl, Qwen2_VLForConditionalGeneration);
+REGISTER_CAUSAL_MODEL(qwen2_vl, Qwen2_VLForConditionalGeneration);
 REGISTER_MPOSITION_GENERATOR(qwen2_vl, QwenVLMPositionGenerator);
 
 REGISTER_MODEL_ARGS(qwen2_vl, [&] {

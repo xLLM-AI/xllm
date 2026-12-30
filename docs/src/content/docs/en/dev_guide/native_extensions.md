@@ -96,8 +96,10 @@ under the same model name. `ModelArgs::supports_multimodal()` selects the
 loading mode, and each mode has independent priorities. If an extension family
 registers only one mode, the other keeps its usual model backend. If the family
 registers the selected mode but lacks the requested model, loading fails.
-Built-in native modules keep using
-`REGISTER_CAUSAL_MODEL` and `REGISTER_CAUSAL_VLM_MODEL`.
+
+Built-in native modules use `REGISTER_CAUSAL_MODEL` for both modes. The
+adapter detects `get_multimodal_embeddings` at compile time. Text and
+multimodal modules can register under the same name without a variable alias.
 
 Direct registry callers use `ModelRegistry::register_causal_factory` and
 `ModelRegistry::get_causal_factory`. Pass `false` for text or `true` for

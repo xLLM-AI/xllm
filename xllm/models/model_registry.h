@@ -183,12 +183,12 @@ std::unique_ptr<CausalLM> create_llm_model(const ModelContext& context);
 
 namespace detail {
 
-template <typename ModelClass, bool IsMultimodal>
+template <typename ModelClass>
 std::unique_ptr<CausalLM> make_native_causal_model(
     const ModelContext& context) {
   ModelClass model(context);
   model->eval();
-  return std::make_unique<CausalLMImpl<ModelClass, IsMultimodal>>(
+  return std::make_unique<CausalLMImpl<ModelClass>>(
       std::move(model), context.get_tensor_options());
 }
 
@@ -201,40 +201,29 @@ std::unique_ptr<CausalLM> make_causal_extension(const ModelContext& context) {
 
 }  // namespace detail
 
-#define REGISTER_NATIVE_CAUSAL_MODEL(                                      \
-    VarName, ModelType, ModelClass, Multimodal, ...)                       \
-  const bool VarName##_registered =                                        \
-      ::xllm::ModelRegistry::register_causal_factory(                      \
-          #ModelType,                                                      \
-          "native",                                                        \
-          Multimodal,                                                      \
-          ::xllm::detail::make_native_causal_model<ModelClass, Multimodal> \
-              __VA_OPT__(, ) __VA_ARGS__)
-
-#define REGISTER_CAUSAL_MODEL_WITH_VARNAME( \
-    VarName, ModelType, ModelClass, ...)    \
-  REGISTER_NATIVE_CAUSAL_MODEL(             \
-      VarName, ModelType, ModelClass, false __VA_OPT__(, ) __VA_ARGS__)
-
-#define REGISTER_CAUSAL_MODEL(ModelType, ModelClass, ...) \
-  REGISTER_CAUSAL_MODEL_WITH_VARNAME(                     \
-      ModelType, ModelType, ModelClass __VA_OPT__(, ) __VA_ARGS__)
-
-#define REGISTER_CAUSAL_VLM_MODEL_WITH_VARNAME( \
-    VarName, ModelType, ModelClass, ...)        \
-  REGISTER_NATIVE_CAUSAL_MODEL(                 \
-      VarName, ModelType, ModelClass, true __VA_OPT__(, ) __VA_ARGS__)
-
-#define REGISTER_CAUSAL_VLM_MODEL(ModelType, ModelClass, ...) \
-  REGISTER_CAUSAL_VLM_MODEL_WITH_VARNAME(                     \
-      ModelType, ModelType, ModelClass __VA_OPT__(, ) __VA_ARGS__)
-
-// Register a CausalLM subclass directly. Higher priorities replace lower
-// priorities for the same model and implementation; ties keep the first.
 #define CONCAT_MODEL_REGISTRATION_IMPL(left, right) left##right
 #define CONCAT_MODEL_REGISTRATION(left, right) \
   CONCAT_MODEL_REGISTRATION_IMPL(left, right)
 
+#define REGISTER_CAUSAL_MODEL_WITH_VARNAME(                                   \
+    VarName, ModelType, ModelClass, ...)                                      \
+  const bool CONCAT_MODEL_REGISTRATION(VarName, _registered) =                \
+      ::xllm::ModelRegistry::register_causal_factory(                         \
+          #ModelType,                                                         \
+          "native",                                                           \
+          ::xllm::CausalLMImpl<ModelClass>::kIsMultimodal,                    \
+          ::xllm::detail::make_native_causal_model<ModelClass> __VA_OPT__(, ) \
+              __VA_ARGS__)
+
+// The text and multimodal modules of a checkpoint can share a model name.
+#define REGISTER_CAUSAL_MODEL(ModelType, ModelClass, ...)                \
+  REGISTER_CAUSAL_MODEL_WITH_VARNAME(                                    \
+      CONCAT_MODEL_REGISTRATION(xllm_native_registration_, __COUNTER__), \
+      ModelType,                                                         \
+      ModelClass __VA_OPT__(, ) __VA_ARGS__)
+
+// Register a CausalLM subclass directly. Higher priorities replace lower
+// priorities for the same model, implementation and mode. Ties keep the first.
 #define REGISTER_CAUSAL_EXTENSION_WITH_VARNAME(                        \
     VarName, Multimodal, ModelType, Implementation, ModelClass, ...)   \
   namespace {                                                          \
