@@ -52,6 +52,7 @@ Launch the service with your usual optimal flags plus the dump switches:
 
 ```bash
 xllm serve --model /path/to/Qwen3-0.6B \
+  --model_impl=python \
   --enable_dump_config_json=true \
   --dump_config_json_file=qwen3.dumped.json \
   <the other flags you normally tune with...>

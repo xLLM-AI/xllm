@@ -37,6 +37,7 @@ xLLM uses gflags to manage service startup parameters. `--model <PATH>` is the o
 |:----------|:-----|:--------|:------------|
 | `model_id` | `string` | `""` | Hugging Face model name, not a path. |
 | `model` | `string` | `""` | Hugging Face model name or model path. |
+| `model_impl` | `string` | `""` | The default selects the native model. On Ascend NPU, Qwen3, Qwen3-MoE and Qwen3-VL require `--model_impl=python` for both eager and graph execution. |
 | `language_model_only` | `bool` | `false` | Load only the language model from a multimodal checkpoint. By default, xLLM detects multimodal support from the checkpoint and model registry. |
 | `task` | `string` | `"generate"` | Model task, for example `generate`, `embed`, or `mm_embed`. |
 | `enable_engram_host_offload` | `bool` | `true` | Store DeepSeek-V4.1 Ascend INT8 Engram tables in host memory shared by local DP peers. Prefer huge pages and prefetch the TP-gathered embeddings on an auxiliary stream. |

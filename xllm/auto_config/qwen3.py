@@ -63,8 +63,7 @@ class Qwen3Tuner(BaseTuner):
         config: dict[str, Any],
         context: dict[str, Any],
     ) -> None:
-        # TODO
-        pass
+        config["model_impl"] = "python"
 
 
 def tune(base_config: dict[str, Any], context: dict[str, Any]) -> dict[str, Any]:

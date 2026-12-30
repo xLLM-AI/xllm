@@ -1,5 +1,5 @@
-# ASCEND_RT_VISIBLE_DEVICES=0 python examples/sample.py --model='/path/models/Qwen3-8B'
-# ASCEND_RT_VISIBLE_DEVICES=0,1 python examples/sample.py --model='/path/models/Qwen3-8B'
+# ASCEND_RT_VISIBLE_DEVICES=0 python examples/sample.py --model /path/to/Qwen3-8B --model_impl python
+# ASCEND_RT_VISIBLE_DEVICES=0,1 python examples/sample.py --model /path/to/Qwen3-8B --model_impl python
 
 from xllm import LLM, ArgumentParser, RequestParams
 

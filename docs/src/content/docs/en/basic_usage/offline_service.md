@@ -17,7 +17,7 @@ model = LLM(model="/path/to/checkpoint")
 The [generation example](https://github.com/xLLM-AI/xllm/blob/main/examples/generate.py) accepts text or one or more local images. For Qwen vision models, it puts one image placeholder in the prompt for each image in `multi_modal_data`.
 
 ```bash
-python examples/generate.py --model /path/to/Qwen3
+python examples/generate.py --model /path/to/Qwen3 --model_impl python
 python examples/generate.py --model /path/to/Qwen3-VL --model_impl python --image a.jpg
 python examples/generate.py --model /path/to/Qwen3-VL --model_impl python --image a.jpg b.jpg
 ```

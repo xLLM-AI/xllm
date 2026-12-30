@@ -31,6 +31,7 @@ limitations under the License.
 #include "models/npu_model_metadata.h"  // IWYU pragma: keep
 #include "vlm/deepseek_ocr.h"           // IWYU pragma: keep
 #include "vlm/glm5_next_vlm.h"          // IWYU pragma: keep
+#include "vlm/qwen2_5_vl.h"             // IWYU pragma: keep
 #include "vlm/qwen3_5.h"                // IWYU pragma: keep
 #include "vlm/qwen3_vl.h"               // IWYU pragma: keep
 
