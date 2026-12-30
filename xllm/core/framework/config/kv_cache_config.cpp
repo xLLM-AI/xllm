@@ -101,10 +101,11 @@ DEFINE_bool(enable_vmm_kvcache,
             "Whether to enable virtual memory for KV cache "
             "with the physical page pool.");
 
-DEFINE_bool(enable_shared_kv_cache,
-            false,
-            "Share a fixed physical arena between full-attention KV blocks "
-            "and linear-attention states. NPU Torch Qwen3 hybrid models only.");
+DEFINE_bool(
+    enable_shared_kv_cache,
+    false,
+    "Share a fixed physical arena between full-attention KV blocks "
+    "and linear-attention states. Requires a Qwen3.5 Python model on NPU.");
 
 DEFINE_int64(
     phy_page_granularity_size,

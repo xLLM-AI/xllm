@@ -19,12 +19,10 @@ limitations under the License.
 #include <optional>
 #include <string>
 
-#include "core/framework/config/eplb_config.h"
 #include "core/framework/config/execution_config.h"
 #include "core/framework/config/parallel_config.h"
 #include "core/framework/config/parallel_config_validation.h"
 #include "core/framework/config/scheduler_config.h"
-#include "core/platform/platform.h"
 #include "core/util/scope_guard.h"
 
 namespace xllm {
@@ -77,59 +75,22 @@ TEST(NpuCpCapabilityTest, MultimodalSpeculationUsesTargetRestrictions) {
   EXPECT_NE(error->find("aux-hidden-capture"), std::string::npos);
 }
 
-TEST(NpuCpCapabilityTest, NativeDcpChecksTextAndMultimodalModels) {
-  ExecutionConfig& execution_config = ExecutionConfig::get_instance();
-  const bool original_fia = execution_config.enable_fia_decode();
-  ScopeGuard restore([&] { execution_config.enable_fia_decode(original_fia); });
-  execution_config.enable_fia_decode(/*value=*/false);
+TEST(NpuCpCapabilityTest, Qwen35DecodeContextParallelismRequiresPython) {
   Options options;
-  options.model_impl(/*value=*/"native");
-  options.nnodes(/*value=*/8);
-  options.task_type("generate")
+  options.nnodes(/*value=*/8)
       .cp_size(/*value=*/1)
       .kv_split_size(/*value=*/2)
-      .dp_size(1)
-      .ep_size(1)
-      .is_local(true)
-      .npu_kernel_backend("TORCH")
-      .enable_eplb(false)
-      .expert_parallel_degree(1)
-      .host_blocks_factor(0.0)
-      .enable_fia_decode(/*value=*/true);
-  EPLBConfig eplb_config;
-  eplb_config.enable_eplb(/*value=*/true);
-  options.initialize_eplb_options(eplb_config);
-  EXPECT_EQ(validate_context_parallel_config(options, kQwen35Text).has_value(),
-            Platform::is_ascend950());
-  options.multimodal(/*value=*/true);
-  EXPECT_EQ(validate_context_parallel_config(options, kQwen35).has_value(),
-            Platform::is_ascend950());
-
-  Options speculative = options;
-  speculative.num_speculative_tokens(/*value=*/1);
-  EXPECT_TRUE(
-      validate_context_parallel_config(speculative, kQwen35).has_value());
-
-  Options with_eplb = options;
-  with_eplb.enable_eplb(/*value=*/true);
-  with_eplb.initialize_eplb_options(eplb_config);
-  EXPECT_TRUE(
-      validate_context_parallel_config(with_eplb, kQwen35Text).has_value());
-
-  options.enable_fia_decode(/*value=*/false);
-  execution_config.enable_fia_decode(/*value=*/true);
-  const std::string expected_error =
-      Platform::is_ascend950() ? "Qwen3.5 DCP is not supported on Ascend950"
-                               : "enable_fia_decode=true";
-  EXPECT_NE(validate_context_parallel_config(options, kQwen35Text)
-                .value_or(/*default_value=*/"")
-                .find(expected_error),
-            std::string::npos);
-
-  options.enable_fia_decode(/*value=*/true).enable_disagg_pd(/*value=*/true);
-  execution_config.enable_fia_decode(/*value=*/false);
-  EXPECT_TRUE(
-      validate_context_parallel_config(options, kQwen35Text).has_value());
+      .dp_size(/*value=*/1);
+  for (const auto& model_type : {kQwen35Text, kQwen35}) {
+    SCOPED_TRACE(model_type);
+    options.multimodal(model_type == kQwen35).model_impl(/*value=*/"native");
+    const auto error = validate_context_parallel_config(options, model_type);
+    ASSERT_TRUE(error.has_value());
+    EXPECT_NE(error->find("--model_impl=python"), std::string::npos);
+    options.model_impl(/*value=*/"python");
+    EXPECT_FALSE(
+        validate_context_parallel_config(options, model_type).has_value());
+  }
 }
 
 TEST(NpuCpCapabilityTest, PythonDcpRejectsCrossDpGroupsBeforePcpEarlyReturn) {

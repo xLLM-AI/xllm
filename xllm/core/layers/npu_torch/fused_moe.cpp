@@ -136,24 +136,6 @@ std::vector<int32_t> make_moe_dp_token_nums(
 
 constexpr int64_t kMegaMoeMaxTokens = 4096;
 
-// Generic local tensor helpers.
-torch::Tensor get_tensor_with_weight_suffix(const StateDict& state_dict,
-                                            const std::string& tensor_name) {
-  auto tensor = state_dict.get_tensor(tensor_name);
-  if (!tensor.defined()) {
-    tensor = state_dict.get_tensor(tensor_name + ".weight");
-  }
-  return tensor;
-}
-
-torch::Tensor slice_expert_weights(const torch::Tensor& weight,
-                                   int64_t start_expert_id,
-                                   int64_t num_experts_per_rank) {
-  return weight
-      .slice(0, start_expert_id, start_expert_id + num_experts_per_rank)
-      .contiguous();
-}
-
 std::optional<std::string> resolve_moe_quant_method(
     const QuantArgs& quant_args,
     const StateDict& state_dict) {
@@ -373,157 +355,6 @@ bool has_w_style_shared_expert_weights(const StateDict& state_dict) {
     }
   }
   return false;
-}
-
-torch::Tensor expert_weight_prefix(torch::Tensor& weight,
-                                   int64_t checkpoint_expert_count) {
-  CHECK(weight.defined());
-  CHECK_GT(weight.dim(), 0);
-  CHECK_GE(weight.size(0), checkpoint_expert_count);
-  return weight.narrow(/*dim=*/0, /*start=*/0, checkpoint_expert_count);
-}
-
-// Qwen3.5-MoE fused checkpoint fallback helpers.
-bool load_fused_gate_up_fallback(const StateDict& state_dict,
-                                 int64_t rank,
-                                 int64_t world_size,
-                                 int64_t start_expert_id,
-                                 int64_t num_experts_per_rank,
-                                 torch::Tensor& w13) {
-  auto fused_gate_up =
-      get_tensor_with_weight_suffix(state_dict, "gate_up_proj");
-  if (!fused_gate_up.defined()) {
-    return false;
-  }
-
-  if (world_size > 1) {
-    CHECK_EQ(fused_gate_up.size(1) % 2, 0)
-        << "gate_up_proj dim1 must be even, got " << fused_gate_up.size(1);
-    const int64_t full_intermediate = fused_gate_up.size(1) / 2;
-    CHECK_EQ(full_intermediate % world_size, 0)
-        << "gate_up_proj intermediate dim is not divisible by world_size";
-    const int64_t inter_shard = full_intermediate / world_size;
-
-    auto gate_full = fused_gate_up.slice(1, 0, full_intermediate);
-    auto up_full =
-        fused_gate_up.slice(1, full_intermediate, full_intermediate * 2);
-    auto gate_shard =
-        gate_full.slice(1, rank * inter_shard, (rank + 1) * inter_shard);
-    auto up_shard =
-        up_full.slice(1, rank * inter_shard, (rank + 1) * inter_shard);
-    fused_gate_up = torch::cat({gate_shard, up_shard}, 1);
-  }
-
-  auto gate_up_slice = slice_expert_weights(
-      fused_gate_up, start_expert_id, num_experts_per_rank);
-  torch::Tensor load_target = expert_weight_prefix(w13, num_experts_per_rank);
-  CHECK_EQ(load_target.sizes(), gate_up_slice.sizes())
-      << "weight size mismatch for " << state_dict.prefix()
-      << "experts.gate_up_proj";
-  load_target.copy_(gate_up_slice);
-  return true;
-}
-
-bool load_fused_down_fallback(const StateDict& state_dict,
-                              int64_t rank,
-                              int64_t world_size,
-                              int64_t start_expert_id,
-                              int64_t num_experts_per_rank,
-                              torch::Tensor& w2) {
-  auto fused_down = get_tensor_with_weight_suffix(state_dict, "down_proj");
-  if (!fused_down.defined()) {
-    return false;
-  }
-
-  if (world_size > 1) {
-    CHECK_EQ(fused_down.size(2) % world_size, 0)
-        << "down_proj dim2 is not divisible by world_size";
-    const int64_t down_shard = fused_down.size(2) / world_size;
-    fused_down =
-        fused_down.slice(2, rank * down_shard, (rank + 1) * down_shard);
-  }
-
-  auto down_slice =
-      slice_expert_weights(fused_down, start_expert_id, num_experts_per_rank);
-  torch::Tensor load_target = expert_weight_prefix(w2, num_experts_per_rank);
-  CHECK_EQ(load_target.sizes(), down_slice.sizes())
-      << "weight size mismatch for " << state_dict.prefix()
-      << "experts.down_proj";
-  load_target.copy_(down_slice);
-  return true;
-}
-
-bool load_fused_up_scale_fallback(const StateDict& state_dict,
-                                  int64_t rank,
-                                  int64_t world_size,
-                                  int64_t start_expert_id,
-                                  int64_t num_experts_per_rank,
-                                  torch::Tensor& w13_scale) {
-  auto fused_gate_up_scale = state_dict.get_tensor("gate_up_proj.weight_scale");
-  if (!fused_gate_up_scale.defined()) {
-    return false;
-  }
-
-  if (world_size > 1) {
-    CHECK_GE(fused_gate_up_scale.dim(), 2)
-        << "gate_up_proj.weight_scale dim must be >= 2, got "
-        << fused_gate_up_scale.dim();
-    CHECK_EQ(fused_gate_up_scale.size(1) % 2, 0)
-        << "gate_up_proj.weight_scale dim1 must be even, got "
-        << fused_gate_up_scale.size(1);
-    const int64_t full_intermediate = fused_gate_up_scale.size(1) / 2;
-    CHECK_EQ(full_intermediate % world_size, 0)
-        << "gate_up_proj.weight_scale intermediate dim is not divisible by "
-           "world_size";
-    const int64_t inter_shard = full_intermediate / world_size;
-
-    auto gate_full = fused_gate_up_scale.slice(1, 0, full_intermediate);
-    auto up_full =
-        fused_gate_up_scale.slice(1, full_intermediate, full_intermediate * 2);
-    auto gate_shard =
-        gate_full.slice(1, rank * inter_shard, (rank + 1) * inter_shard);
-    auto up_shard =
-        up_full.slice(1, rank * inter_shard, (rank + 1) * inter_shard);
-    fused_gate_up_scale = torch::cat({gate_shard, up_shard}, 1);
-  }
-
-  auto gate_up_scale_slice = slice_expert_weights(
-      fused_gate_up_scale, start_expert_id, num_experts_per_rank);
-  torch::Tensor load_target =
-      expert_weight_prefix(w13_scale, num_experts_per_rank);
-  if (gate_up_scale_slice.sizes() != load_target.sizes() &&
-      gate_up_scale_slice.numel() == load_target.numel()) {
-    gate_up_scale_slice = gate_up_scale_slice.reshape(load_target.sizes());
-  }
-  CHECK_EQ(load_target.sizes(), gate_up_scale_slice.sizes())
-      << "weight size mismatch for " << state_dict.prefix()
-      << "experts.gate_up_proj.weight_scale";
-  load_target.copy_(gate_up_scale_slice);
-  return true;
-}
-
-bool load_fused_down_scale_fallback(const StateDict& state_dict,
-                                    int64_t start_expert_id,
-                                    int64_t num_experts_per_rank,
-                                    torch::Tensor& w2_scale) {
-  auto fused_down_scale = state_dict.get_tensor("down_proj.weight_scale");
-  if (!fused_down_scale.defined()) {
-    return false;
-  }
-
-  auto down_scale_slice = slice_expert_weights(
-      fused_down_scale, start_expert_id, num_experts_per_rank);
-  torch::Tensor load_target =
-      expert_weight_prefix(w2_scale, num_experts_per_rank);
-  if (down_scale_slice.sizes() != load_target.sizes() &&
-      down_scale_slice.numel() == load_target.numel()) {
-    down_scale_slice = down_scale_slice.reshape(load_target.sizes());
-  }
-  CHECK_EQ(load_target.sizes(), down_scale_slice.sizes())
-      << "weight size mismatch for " << state_dict.prefix()
-      << "experts.down_proj.weight_scale";
-  load_target.copy_(down_scale_slice);
-  return true;
 }
 
 }  // namespace
@@ -3073,25 +2904,6 @@ void FusedMoEImpl::load_experts(const StateDict& state_dict) {
   if (!w2_is_loaded_) {
     LOAD_MOE_WEIGHT("w2.", "weight", w2, 1);
   }
-  // Some Qwen3.5-MoE checkpoints store expert weights in fused tensors
-  // (gate_up_proj / down_proj). Fall back to this format when split
-  // gate_proj/up_proj tensors are absent.
-  if (!w13_is_loaded_) {
-    w13_is_loaded_ = load_fused_gate_up_fallback(state_dict,
-                                                 rank,
-                                                 world_size,
-                                                 start_expert_id,
-                                                 num_experts_per_rank,
-                                                 w13_);
-  }
-  if (!w2_is_loaded_) {
-    w2_is_loaded_ = load_fused_down_fallback(state_dict,
-                                             rank,
-                                             world_size,
-                                             start_expert_id,
-                                             num_experts_per_rank,
-                                             w2_);
-  }
 
   if (is_supported_dynamic_moe_quant_method(resolved_moe_quant_method_)) {
     prefixes = {"gate_proj.", "up_proj."};
@@ -3103,21 +2915,6 @@ void FusedMoEImpl::load_experts(const StateDict& state_dict) {
     LOAD_MOE_WEIGHT("down_proj.", "weight_scale", w2_scale, -1);
     if (!w2_scale_is_loaded_) {
       LOAD_MOE_WEIGHT("w2.", "weight_scale", w2_scale, -1);
-    }
-    if (is_w8a8_dynamic_quant(resolved_moe_quant_method_)) {
-      if (!w13_scale_is_loaded_) {
-        w13_scale_is_loaded_ =
-            load_fused_up_scale_fallback(state_dict,
-                                         rank,
-                                         world_size,
-                                         start_expert_id,
-                                         num_experts_per_rank,
-                                         w13_scale_);
-      }
-      if (!w2_scale_is_loaded_) {
-        w2_scale_is_loaded_ = load_fused_down_scale_fallback(
-            state_dict, start_expert_id, num_experts_per_rank, w2_scale_);
-      }
     }
   }
 

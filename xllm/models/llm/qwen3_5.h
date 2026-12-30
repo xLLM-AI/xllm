@@ -23,16 +23,14 @@ limitations under the License.
 #include <vector>
 
 #include "models/model_registry.h"
-#if defined(USE_NPU) || defined(USE_MLU) || defined(USE_MUSA) || \
-    defined(USE_DCU)
+#if defined(USE_MLU) || defined(USE_MUSA) || defined(USE_DCU)
 #include "core/layers/qwen3_5_decoder_layer.h"
 #include "models/llm/qwen3_hybrid_base.h"
 #endif
 
 namespace xllm {
 
-#if defined(USE_NPU) || defined(USE_MLU) || defined(USE_MUSA) || \
-    defined(USE_DCU)
+#if defined(USE_MLU) || defined(USE_MUSA) || defined(USE_DCU)
 class Qwen3_5ModelImpl final : public Qwen3HybridModelImplBase {
  public:
   explicit Qwen3_5ModelImpl(const ModelContext& context)
@@ -70,9 +68,6 @@ TORCH_MODULE(Qwen3_5ForCausalLM);
 #define LOAD_ARG_TEXT_OR_ROOT(arg_name, json_key, default_value) \
   LOAD_ARG_OR(arg_name, "text_config." json_key, default_value); \
   LOAD_ARG_OR(arg_name, json_key, args->arg_name())
-
-#define LOAD_ARG_TEXT_OR_ROOT_CHAIN(arg_name, json_key, default_value) \
-  LOAD_ARG_TEXT_OR_ROOT(arg_name, json_key, default_value)
 
 #define LOAD_QWEN3_5_ROPE_ARG(arg_name, default_value)                       \
   LOAD_ARG_OR(arg_name, "text_config." #arg_name, default_value);            \
@@ -191,8 +186,7 @@ TORCH_MODULE(Qwen3_5ForCausalLM);
   LOAD_ARG_OR(dtype, "text_config.torch_dtype", args->dtype()); \
   LOAD_ARG_OR(dtype, "torch_dtype", args->dtype())
 
-#if defined(USE_NPU) || defined(USE_MLU) || defined(USE_MUSA) || \
-    defined(USE_DCU)
+#if defined(USE_MLU) || defined(USE_MUSA) || defined(USE_DCU)
 REGISTER_CAUSAL_MODEL(qwen3_5_text, Qwen3_5ForCausalLM);
 #endif
 REGISTER_MODEL_ARGS(qwen3_5_text, [&] {
@@ -203,8 +197,7 @@ REGISTER_MODEL_ARGS(qwen3_5_text, [&] {
                                 /*shared_expert_intermediate_size=*/0);
 });
 
-#if defined(USE_NPU) || defined(USE_MLU) || defined(USE_MUSA) || \
-    defined(USE_DCU)
+#if defined(USE_MLU) || defined(USE_MUSA) || defined(USE_DCU)
 REGISTER_CAUSAL_MODEL(qwen3_5_moe_text, Qwen3_5ForCausalLM);
 #endif
 REGISTER_MODEL_ARGS(qwen3_5_moe_text, [&] {
@@ -215,18 +208,9 @@ REGISTER_MODEL_ARGS(qwen3_5_moe_text, [&] {
                                 /*shared_expert_intermediate_size=*/512);
 });
 
-#if defined(USE_NPU)
-const bool qwen3_5_dcp_registered = []() {
-  ModelRegistry::register_dcp_capability("qwen3_5_text");
-  ModelRegistry::register_dcp_capability("qwen3_5_moe_text");
-  return true;
-}();
-#endif
-
 #undef LOAD_QWEN3_5_TEXT_TYPE_AND_DTYPE
 #undef LOAD_QWEN3_5_NEXT_COMPAT_ARGS
 #undef LOAD_QWEN3_5_ROPE_ARG
-#undef LOAD_ARG_TEXT_OR_ROOT_CHAIN
 #undef LOAD_ARG_TEXT_OR_ROOT
 
 }  // namespace xllm

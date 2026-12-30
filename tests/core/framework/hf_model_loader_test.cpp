@@ -36,6 +36,7 @@ limitations under the License.
 #include "core/framework/model_loader/hf_model_args.h"
 #include "core/framework/model_loader/hf_model_config.h"
 #include "core/framework/model_loader/model_loader.h"
+#include "core/framework/multimodal/mposition.h"
 #include "core/framework/speculative/draft_config.h"
 #include "core/kv_cache/layout/kv_cache_estimation.h"
 #include "core/kv_cache/layout/kv_cache_shape.h"
@@ -202,9 +203,8 @@ TEST_F(CheckpointLoaderTest, DeepSeekOcrAliasWorksWithoutVisionConfig) {
 #endif
 
 TEST_F(CheckpointLoaderTest, DetectedAndTextOnlyLoadersCanCoexist) {
-  if (!ModelRegistry::get_causalvlm_factory(/*name=*/"qwen3_5",
-                                            /*implementation=*/"native")) {
-    GTEST_SKIP() << "Requires Qwen3.5 vision model registration";
+  if (!ModelRegistry::get_multimodal_processor_factory("qwen3_5")) {
+    GTEST_SKIP() << "Requires Qwen3.5 multimodal processing";
   }
   const ResolvedModel detected =
       resolve_checkpoint_model(model_path_, /*language_model_only=*/false);
@@ -493,13 +493,30 @@ TEST(HFModelLoaderTest, KeepLegacyFp8ConfigUnchanged) {
 }
 
 #if defined(USE_NPU)
-TEST(HFModelLoaderTest, NpuRegistersQwen35WithoutQwen3Next) {
+TEST(HFModelLoaderTest, NpuDoesNotRegisterQwen3Next) {
   EXPECT_FALSE(ModelRegistry::get_causallm_factory("qwen3_next", "native"));
   EXPECT_FALSE(ModelRegistry::get_model_args_loader("qwen3_next"));
-  for (const char* model_type : {"qwen3_5_text", "qwen3_5_moe_text"}) {
+}
+
+TEST(HFModelLoaderTest, NpuKeepsQwen35MetadataWithoutNativeModels) {
+  for (const char* model_type : {"qwen3_5",
+                                 "qwen3_5_moe",
+                                 "qwen3_5_text",
+                                 "qwen3_5_moe_text",
+                                 "qwen3_5_mtp",
+                                 "qwen3_5_moe_mtp"}) {
     SCOPED_TRACE(model_type);
-    EXPECT_TRUE(ModelRegistry::get_causallm_factory(model_type, "native"));
+    EXPECT_FALSE(ModelRegistry::get_causallm_factory(model_type, "native"));
+    EXPECT_FALSE(ModelRegistry::get_causalvlm_factory(model_type, "native"));
     EXPECT_TRUE(ModelRegistry::get_model_args_loader(model_type));
+  }
+  for (const char* model_type : {"qwen3_5", "qwen3_5_moe"}) {
+    SCOPED_TRACE(model_type);
+    EXPECT_TRUE(ModelRegistry::get_multimodal_processor_factory(model_type));
+    EXPECT_NE(
+        MPositionGeneratorFactory::get_instance().create_mposition_generator(
+            model_type),
+        nullptr);
   }
 }
 

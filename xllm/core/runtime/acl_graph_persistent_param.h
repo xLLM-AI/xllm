@@ -216,9 +216,7 @@ class GraphPersistentParam final {
   int32_t head_dim_;
 
   // Flag indicating whether the model uses hybrid linear attention
-  // (e.g., Qwen3.5/Next with gated delta net layers)
   bool is_hybrid_linear_attention_;
-  const bool supports_fia_decode_;
   // Flag indicating whether MLA graph capture uses KV length bucketing.
   bool supports_mla_graph_kv_bucketing_;
 

@@ -108,6 +108,7 @@ mkdir -p $LOG_DIR
 ```
 
 :::note
+On Ascend NPU, Qwen3.5 requires `--model_impl=python` for text, multimodal and MTP inference.
 Qwen3.5 does not currently support TP=16.
 :::
 
@@ -125,6 +126,7 @@ export ASCEND_RT_VISIBLE_DEVICES=14,15
 export HCCL_IF_BASE_PORT=53433
 
 xllm serve "$MODEL_PATH" \
+  --model_impl=python \
   --port="$START_PORT" \
   --log-dir="$LOG_DIR" \
   --master_node_addr="$MASTER_NODE_ADDR" \

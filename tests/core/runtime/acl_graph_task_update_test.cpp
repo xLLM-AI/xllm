@@ -33,7 +33,6 @@ limitations under the License.
 #include "core/framework/model/model_output.h"
 #include "core/framework/model/seq_lens.h"
 #include "core/framework/model_loader/model_loader.h"
-#include "core/framework/parallel_state/process_group.h"
 #include "core/framework/request/sequence.h"
 #include "core/framework/request/stopping_checker.h"
 #include "core/framework/sampling/sampling_params.h"
@@ -105,16 +104,6 @@ const double kAttentionScale = 1.0 / std::sqrt(kAttentionHeadDim);
 
 constexpr torch::ScalarType kDtype = torch::kFloat16;
 
-class MirroredDcpProcessGroup final : public ProcessGroup {
- public:
-  explicit MirroredDcpProcessGroup(const torch::Device& device)
-      : ProcessGroup(/*rank=*/1, /*world_size=*/2, device) {}
-
-  torch::Tensor allgather_base_sync(const torch::Tensor& input) override {
-    return torch::stack({input, input}, /*dim=*/0);
-  }
-};
-
 }  // namespace
 
 class HybridConv1dMockLM final : public CausalLM {
@@ -122,11 +111,8 @@ class HybridConv1dMockLM final : public CausalLM {
   HybridConv1dMockLM(const ModelArgs& /*args*/,
                      const torch::Device& device,
                      bool enable_fia_decode = true,
-                     int32_t attention_repetitions = 1,
-                     ProcessGroup* dcp_group = nullptr)
-      : device_(device),
-        attention_repetitions_(attention_repetitions),
-        dcp_group_(dcp_group) {
+                     int32_t attention_repetitions = 1)
+      : device_(device), attention_repetitions_(attention_repetitions) {
     linear_ = register_module(
         "linear",
         torch::nn::Linear(torch::nn::LinearOptions(kHiddenSize, kHiddenSize)));
@@ -151,8 +137,7 @@ class HybridConv1dMockLM final : public CausalLM {
                                                   kAttentionHeadDim,
                                                   kAttentionScale,
                                                   kAttentionNumKvHeads,
-                                                  enable_fia_decode,
-                                                  dcp_group));
+                                                  enable_fia_decode));
 
     this->to(device);
   }
@@ -174,9 +159,6 @@ class HybridConv1dMockLM final : public CausalLM {
       captured_spec_verify_block_tables_ = params.attention.device.block_tables;
     }
 
-    layer::AttentionMetadataBuildOptions metadata_build_options;
-    metadata_build_options.materialize_linear_state_validity =
-        !params.enable_graph;
     for (auto& kv_cache : kv_caches) {
       if (kv_cache.empty() || !kv_cache.get_conv_cache().defined()) {
         continue;
@@ -264,12 +246,6 @@ class HybridConv1dMockLM final : public CausalLM {
         continue;
       }
 
-      if (dcp_group_ != nullptr) {
-        metadata_build_options.kv_shard_layout.emplace(
-            static_cast<int32_t>(kv_cache.get_k_cache().size(1)),
-            dcp_group_->world_size(),
-            dcp_group_->rank());
-      }
       for (int32_t attention_index = 0;
            attention_index < attention_repetitions_;
            ++attention_index) {
@@ -277,8 +253,7 @@ class HybridConv1dMockLM final : public CausalLM {
             layer::AttentionMetadataBuilder::build(params,
                                                    /*enable_mla=*/false,
                                                    /*attn_mask=*/std::nullopt,
-                                                   device_,
-                                                   metadata_build_options);
+                                                   device_);
         torch::Tensor query = hidden.contiguous();
         torch::Tensor key = query
                                 .slice(/*dim=*/1,
@@ -352,7 +327,6 @@ class HybridConv1dMockLM final : public CausalLM {
   torch::Tensor pos_embedding_table_;
   torch::Tensor captured_spec_verify_block_tables_;
   int32_t attention_repetitions_ = 1;
-  const ProcessGroup* dcp_group_ = nullptr;
   bool saw_causal_conv_graph_task_ = false;
   bool saw_fia_graph_task_ = false;
   uint32_t captured_fia_batch_size_ = 0;
@@ -735,50 +709,6 @@ TEST_F(AclGraphTaskUpdateTest, CaptureReplayVsEagerDecodeBranch) {
   }
 }
 
-TEST_F(AclGraphTaskUpdateTest, DcpReplayUpdatesZeroShardAcrossBlockBoundary) {
-  options_.world_size(2).dp_size(1).node_rank(1);
-  MirroredDcpProcessGroup dcp_group(*device_);
-  model_ = std::make_unique<HybridConv1dMockLM>(model_args_,
-                                                *device_,
-                                                /*enable_fia_decode=*/true,
-                                                /*attention_repetitions=*/1,
-                                                &dcp_group);
-  auto make_input = [&](size_t prompt_size, int32_t token_seed) {
-    auto batch = create_decode_batch_with_prompts(
-        {std::vector<int32_t>(prompt_size, token_seed)}, token_seed);
-    auto input = batch->prepare_forward_input(model_args_, nullptr);
-    input = input.to(*device_, kDtype);
-    return input;
-  };
-
-  auto capture_input = make_input(/*prompt_size=*/127, /*token_seed=*/200);
-  auto kv_graph = create_hybrid_kv_caches();
-  auto graph_exec = std::make_unique<npu::AclGraphExecutorImpl>(
-      model_.get(), model_args_, *device_, options_);
-  graph_exec->run(capture_input.token_ids,
-                  capture_input.positions,
-                  kv_graph,
-                  capture_input.input_params);
-
-  reset_sequences();
-  auto replay_input = make_input(/*prompt_size=*/128, /*token_seed=*/300);
-  auto kv_eager = clone_kv_caches(kv_graph);
-  const ModelOutput graph_output = graph_exec->run(replay_input.token_ids,
-                                                   replay_input.positions,
-                                                   kv_graph,
-                                                   replay_input.input_params);
-  const ModelOutput eager_output = model_->forward(replay_input.token_ids,
-                                                   replay_input.positions,
-                                                   kv_eager,
-                                                   replay_input.input_params);
-
-  EXPECT_TRUE(torch::allclose(eager_output.hidden_states.to(torch::kFloat32),
-                              graph_output.hidden_states.to(torch::kFloat32),
-                              /*rtol=*/1e-2,
-                              /*atol=*/1e-2))
-      << "DCP graph replay did not refresh rank-local KV length at 128/129";
-}
-
 TEST_F(AclGraphTaskUpdateTest,
        MultipleFiaInvocationsShareWorkspaceWithinBucket) {
   auto shared_workspace_model =
@@ -820,8 +750,8 @@ TEST_F(AclGraphTaskUpdateTest,
 }
 
 TEST_F(AclGraphTaskUpdateTest,
-       NonQwenDefaultAttentionKeepsPagedAttentionInEagerAndGraph) {
-  auto non_qwen_model = std::make_unique<HybridConv1dMockLM>(
+       DefaultAttentionKeepsPagedAttentionInEagerAndGraph) {
+  auto pa_model = std::make_unique<HybridConv1dMockLM>(
       model_args_, *device_, /*enable_fia_decode=*/false);
 
   auto batch = create_decode_batch(/*batch_size=*/2);
@@ -830,27 +760,27 @@ TEST_F(AclGraphTaskUpdateTest,
   forward_input = forward_input.to(*device_, kDtype);
 
   auto kv_eager = create_hybrid_kv_caches();
-  auto eager_out = non_qwen_model->forward({forward_input.token_ids},
-                                           {forward_input.positions},
-                                           kv_eager,
-                                           forward_input.input_params);
+  auto eager_out = pa_model->forward({forward_input.token_ids},
+                                     {forward_input.positions},
+                                     kv_eager,
+                                     forward_input.input_params);
 
   auto kv_graph = create_hybrid_kv_caches();
   auto graph_exec = std::make_unique<npu::AclGraphExecutorImpl>(
-      non_qwen_model.get(), model_args_, *device_, options_);
+      pa_model.get(), model_args_, *device_, options_);
   auto graph_out = graph_exec->run({forward_input.token_ids},
                                    {forward_input.positions},
                                    kv_graph,
                                    forward_input.input_params);
 
-  EXPECT_TRUE(non_qwen_model->saw_causal_conv_graph_task());
-  EXPECT_FALSE(non_qwen_model->saw_fia_graph_task());
+  EXPECT_TRUE(pa_model->saw_causal_conv_graph_task());
+  EXPECT_FALSE(pa_model->saw_fia_graph_task());
   EXPECT_EQ(eager_out.hidden_states.sizes(), graph_out.hidden_states.sizes());
   EXPECT_TRUE(torch::allclose(eager_out.hidden_states.to(torch::kFloat32),
                               graph_out.hidden_states.to(torch::kFloat32),
                               /*rtol=*/1e-2,
                               /*atol=*/1e-2))
-      << "Non-Qwen default Attention must keep PA eager/graph behavior, "
+      << "Default Attention must keep PA eager/graph behavior, "
       << "max_abs_diff="
       << (eager_out.hidden_states.to(torch::kFloat32) -
           graph_out.hidden_states.to(torch::kFloat32))
@@ -859,7 +789,7 @@ TEST_F(AclGraphTaskUpdateTest,
              .item<float>();
 }
 
-TEST_F(AclGraphTaskUpdateTest, Qwen35RunsGroupedPagedAttentionForVerification) {
+TEST_F(AclGraphTaskUpdateTest, RunsGroupedPagedAttentionForVerification) {
   constexpr int32_t kNumSequences = 2;
   constexpr int32_t kNumSpecTokens = 4;
   auto pa_model = std::make_unique<HybridConv1dMockLM>(
@@ -958,7 +888,6 @@ TEST_F(AclGraphTaskUpdateTest, FiaPaddingReplaysAcrossBucketThirtyTwo) {
 TEST_F(AclGraphTaskUpdateTest, CaptureReplayVsEagerSpecVerifyBranch) {
   constexpr int32_t kNumSequences = 2;
   constexpr int32_t kNumSpecTokens = 4;
-  model_args_.model_type(/*value=*/"qwen3_5_text");
   options_.num_speculative_tokens(kNumSpecTokens - 1)
       .enable_fia_decode(/*value=*/true);
 
@@ -992,8 +921,6 @@ TEST_F(AclGraphTaskUpdateTest, CaptureReplayVsEagerSpecVerifyBranch) {
 
 TEST_F(AclGraphTaskUpdateTest, SpecVerifyReplayWithAndWithoutFia) {
   options_.enable_graph_mode_decode_no_padding(true);
-  ModelArgs graph_args = model_args_;
-  graph_args.model_type("qwen3_5_text");
 
   auto& execution_config = ExecutionConfig::get_instance();
   const bool original_enable_fia_decode = execution_config.enable_fia_decode();
@@ -1009,7 +936,7 @@ TEST_F(AclGraphTaskUpdateTest, SpecVerifyReplayWithAndWithoutFia) {
       options_.num_speculative_tokens(spec_width - 1);
       reset_sequences();
       auto fia_model = std::make_unique<HybridConv1dMockLM>(
-          graph_args, *device_, enable_fia_decode);
+          model_args_, *device_, enable_fia_decode);
       auto batch = create_decode_batch(/*batch_size=*/1);
       ASSERT_FALSE(batch->empty());
 
@@ -1022,7 +949,7 @@ TEST_F(AclGraphTaskUpdateTest, SpecVerifyReplayWithAndWithoutFia) {
 
       auto kv_graph = create_hybrid_kv_caches();
       auto graph_exec = std::make_unique<npu::AclGraphExecutorImpl>(
-          fia_model.get(), graph_args, *device_, options_);
+          fia_model.get(), model_args_, *device_, options_);
       graph_exec->run(forward_input.token_ids,
                       forward_input.positions,
                       kv_graph,

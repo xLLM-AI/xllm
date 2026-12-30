@@ -37,9 +37,7 @@ limitations under the License.
 #include "core/layers/common/qwen3_next_rms_norm.h"
 #include "core/layers/common/word_embedding.h"
 #include "models/llm/llm_model_base.h"
-#if defined(USE_NPU)
-#include "core/layers/npu_torch/qwen3_5_decoder_layer_impl.h"
-#elif defined(USE_MLU)
+#if defined(USE_MLU)
 #include "core/layers/mlu/qwen3_5/qwen3_5_hybrid_decoder_layer_base.h"
 #elif defined(USE_MUSA)
 #include "core/layers/musa/qwen3_next_hybrid_decoder_layer_base.h"
@@ -113,37 +111,12 @@ class Qwen3HybridModelImplBase : public Qwen3HybridModelModule {
       }
     }
 
-    layer::AttentionMetadataBuildOptions metadata_build_options;
-#if defined(USE_NPU)
-    // Native NPU GDN consumes the canonical host mask directly. Avoid
-    // materializing the unused device bool tensor inside ACL graph capture.
-    metadata_build_options.materialize_linear_state_validity =
-        !input_params.enable_graph;
-    if (parallel_args_.dcp_group_ != nullptr &&
-        !input_params.prefill_without_cache &&
-        input_params.meta.q_max_seq_len > 0) {
-      for (const KVCache& kv_cache : kv_caches) {
-        const torch::Tensor key_cache = kv_cache.get_k_cache();
-        if (key_cache.defined()) {
-          CHECK_EQ(key_cache.dim(), 4);
-          metadata_build_options.kv_shard_layout.emplace(
-              static_cast<int32_t>(key_cache.size(1)),
-              parallel_args_.dcp_group_->world_size(),
-              parallel_args_.dcp_group_->rank());
-          break;
-        }
-      }
-      CHECK(metadata_build_options.kv_shard_layout.has_value())
-          << "DCP attention requires a paged KV cache";
-    }
-#endif
 #if defined(USE_MUSA)
     layer::AttentionMetadata attn_metadata =
         layer::AttentionMetadataBuilder::build(input_params,
                                                model_args_.enable_mla(),
                                                /*attn_mask=*/std::nullopt,
-                                               /*device=*/device_,
-                                               metadata_build_options);
+                                               /*device=*/device_);
     attn_metadata.fa3_metadata.share_fa3_scheduler_metadata = true;
 #else
     layer::AttentionMetadata attn_metadata =
@@ -151,8 +124,7 @@ class Qwen3HybridModelImplBase : public Qwen3HybridModelModule {
             input_params,
             model_args_.enable_mla(),
             build_attention_mask(input_params),
-            /*device=*/device_,
-            metadata_build_options);
+            /*device=*/device_);
 #endif
     const int32_t num_tokens = static_cast<int32_t>(tokens.size(0));
     const auto& batch_forward_type = input_params.meta.batch_forward_type;
@@ -180,12 +152,6 @@ class Qwen3HybridModelImplBase : public Qwen3HybridModelModule {
       h = shard_sequence(h, fc1_ctx);
     }
 
-    torch::Tensor mrope_cos_sin;
-    for (const auto& layer : layers_) {
-      mrope_cos_sin = layer->build_mrope_cos_sin(positions);
-      if (mrope_cos_sin.defined()) break;
-    }
-
     std::optional<torch::Tensor> residual = std::nullopt;
     for (size_t i = 0; i < layers_.size(); i++) {
 #if defined(USE_MUSA)
@@ -199,20 +165,8 @@ class Qwen3HybridModelImplBase : public Qwen3HybridModelModule {
       // stream split between h and residual, so capture their sum.
       aux_capture_.capture_layer(static_cast<int32_t>(i), h, residual);
       auto& layer = layers_[i];
-      h = layer->forward(h,
-                         residual,
-                         positions,
-                         attn_metadata,
-                         kv_caches[i],
-                         input_params,
-                         mrope_cos_sin);
-#if defined(USE_NPU)
-      if (input_params.parallel.layer_synchronizer != nullptr &&
-          !input_params.parallel.layer_synchronizer->record_event(
-              static_cast<int64_t>(i), device_.index())) {
-        return ModelOutput();
-      }
-#endif
+      h = layer->forward(
+          h, residual, positions, attn_metadata, kv_caches[i], input_params);
     }
     auto [hidden_states, residual_out] = norm_->forward(h, residual);
     h = hidden_states;
@@ -253,7 +207,7 @@ class Qwen3HybridModelImplBase : public Qwen3HybridModelModule {
 
  protected:
   torch::Tensor build_attention_mask(const ModelParams& input_params) {
-#if defined(USE_NPU) || defined(USE_MLU)
+#if defined(USE_MLU)
     // Hybrid kernels enforce causality without a dense mask.
     if (input_params.graph.attn_mask.defined()) {
       return input_params.graph.attn_mask;

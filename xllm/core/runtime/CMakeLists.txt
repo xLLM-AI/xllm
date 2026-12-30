@@ -137,6 +137,7 @@ cc_library(
     :kv_transfer_completion
     :models
     :sampler
+    $<$<BOOL:${USE_NPU}>:tilelang_kernels>
     :json_object_grammar
     :tokenizer
     :model_loader

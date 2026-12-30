@@ -49,8 +49,7 @@ class Qwen3_5DecoderLayerImpl final : public Qwen3HybridDecoderLayerModule {
                         torch::Tensor& positions,
                         const AttentionMetadata& attn_metadata,
                         KVCache& kv_cache,
-                        const ModelParams& input_params,
-                        const torch::Tensor& mrope_cos_sin = {}) override;
+                        const ModelParams& input_params) override;
 
  private:
   std::tuple<torch::Tensor, std::optional<torch::Tensor>> apply_norm(

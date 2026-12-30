@@ -234,10 +234,6 @@ void CollectiveCommunicator::create_process_groups(
   // the all-reduce, which is a silent numerical error rather than a crash.
   const int32_t normalized_cp_size = cp_size > 0 ? cp_size : 1;
   const int32_t kv_split_size = parallel_args_->kv_split_size_effective();
-  const bool native_npu_dcp =
-      Platform::is_npu() &&
-      !ModelConfig::is_python_model_impl(topology_options_.model_impl) &&
-      normalized_cp_size == 1 && kv_split_size > 1;
   // Python owns its pure-DCP groups; the native CP topology still governs TP.
   const parallel_state::ParallelTopology topology(
       global_rank,
@@ -245,7 +241,7 @@ void CollectiveCommunicator::create_process_groups(
       dp_size,
       ep_size,
       normalized_cp_size,
-      normalized_cp_size > 1 || native_npu_dcp ? kv_split_size : 1);
+      normalized_cp_size > 1 ? kv_split_size : 1);
   const int32_t tp_size = topology.tp_size();
   // Group counts stop tracking dp_size once tp_size narrows, so derive every
   // TCPStore window from the group width instead of assuming world/dp.
@@ -340,13 +336,11 @@ void CollectiveCommunicator::create_process_groups(
   if constexpr (Platform::is_mlu()) {
     parallel_args_->dcp_group_ = tp_group_.get();
   }
-  if ((Platform::is_mlu() && normalized_cp_size > 1) || native_npu_dcp) {
+  if (Platform::is_mlu() && normalized_cp_size > 1) {
     if (topology.dcp_size() == 1) {
       parallel_args_->dcp_group_ = parallel_args_->single_rank_group_;
     } else if (topology.dcp_size() == topology.pcp_size()) {
       parallel_args_->dcp_group_ = parallel_args_->cp_group_;
-    } else if (normalized_cp_size == 1 && topology.dcp_size() == tp_size) {
-      parallel_args_->dcp_group_ = tp_group_.get();
     } else {
       const std::vector<int32_t>& dcp_ranks = topology.dcp_group_ranks();
       dcp_group_ = create_process_group(
@@ -364,7 +358,7 @@ void CollectiveCommunicator::create_process_groups(
     }
     CHECK_EQ(parallel_args_->dcp_group_->rank(), topology.dcp_rank());
   }
-  if (normalized_cp_size > 1 || native_npu_dcp) {
+  if (normalized_cp_size > 1) {
     LOG(INFO) << "Context parallel topology: rank=" << global_rank
               << ", tp_rank=" << topology.tp_rank()
               << ", tp_size=" << topology.tp_size()

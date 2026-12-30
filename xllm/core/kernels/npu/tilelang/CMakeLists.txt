@@ -144,11 +144,6 @@ tilelang_register_runtime_kernel(
   WRAPPER_SRCS pack_uniform_decode_tokens_wrapper.cpp
 )
 
-tilelang_register_runtime_kernel(
-  NAME split_qkv_rmsnorm_mrope
-  WRAPPER_SRCS split_qkv_rmsnorm_mrope_wrapper.cpp
-)
-
 cc_library(
   NAME
     tilelang_kernels

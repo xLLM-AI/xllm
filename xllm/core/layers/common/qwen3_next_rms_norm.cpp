@@ -51,22 +51,12 @@ Qwen3NextRMSNormImpl::forward(torch::Tensor& input,
   xllm::kernel::gemma_rms_norm(gemma_params);
   return std::make_tuple(gemma_params.norm_out, gemma_params.residual_out);
 #else
-  // With residual: use the fused NPU AddRmsNorm path.
   xllm::kernel::FusedLayerNormParams fused_params;
   fused_params.input = input;
   fused_params.residual = residual;
-#if !defined(USE_NPU)
-  // NPU backend allocates outputs internally in npu::add_rms_norm,
-  // so skip pre-allocation to avoid wasted memory.
   fused_params.output = torch::empty_like(input);
   fused_params.residual_out = torch::empty_like(residual.value());
-#endif
-#if defined(USE_NPU)
-  fused_params.weight = weight_;
-  fused_params.add_gamma_offset = true;
-#else
   fused_params.weight = 1.0 + weight_;
-#endif
   fused_params.eps = eps_;
   fused_params.mode = "rmsnorm";
   xllm::kernel::fused_layernorm(fused_params);

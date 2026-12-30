@@ -7,10 +7,6 @@ cc_library(
     fused_moe.h
     attention.h
     fused_infer_attention_graph.h
-    dcp_attention.h
-    qwen3_5_attention.h
-    qwen3_5_gated_delta_net.h
-    qwen3_5_decoder_layer_impl.h
     deepseek_v4_eplb_load_utils.h
     deepseek_v4_eplb_utils.h
     deepseek_sparse_attention.h
@@ -21,10 +17,6 @@ cc_library(
     fused_moe.cpp
     attention.cpp
     fused_infer_attention_graph.cpp
-    dcp_attention.cpp
-    qwen3_5_attention.cpp
-    qwen3_5_gated_delta_net.cpp
-    qwen3_5_decoder_layer_impl.cpp
     deepseek_sparse_attention.cpp
     compressor.cpp
     deepseek_v4_indexer.cpp

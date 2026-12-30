@@ -17,11 +17,8 @@ limitations under the License.
 
 #include "core/common/types.h"
 #include "core/framework/config/eplb_config.h"
-#include "core/framework/config/kv_cache_config.h"
-#include "core/framework/config/load_config.h"
 #include "core/framework/config/speculative_config.h"
 #include "core/framework/model/model_type.h"
-#include "core/framework/parallel_state/parallel_topology.h"
 #include "core/platform/platform.h"
 #include "models/model_registry.h"
 
@@ -39,52 +36,19 @@ std::optional<std::string> validate_context_parallel_config(
     if (!Platform::is_npu() || kv_split == 1) {
       return std::nullopt;
     }
-    if (options.uses_python_model()) {
-      if (dp_size == 1) {
-        return std::nullopt;
-      }
-      // Python DCP groups span the process world, including other DP replicas.
-      return "Python DCP requires dp_size == 1 until DP-local KV groups are "
-             "implemented (world_size=" +
-             std::to_string(global_world_size) +
-             ", dp_size=" + std::to_string(dp_size) +
-             ", tp_size=" + std::to_string(global_world_size / dp_size) +
-             ", cp_size=1, kv_split_size=" + std::to_string(kv_split) + ").";
+    if (!options.uses_python_model()) {
+      return "NPU DCP with cp_size == 1 requires --model_impl=python.";
     }
-    if (Platform::is_ascend950()) {
-      return "Qwen3.5 DCP is not supported on Ascend950 because its TND "
-             "attention fallback does not return softmax LSE";
+    if (dp_size == 1) {
+      return std::nullopt;
     }
-    if (const auto error = parallel_state::ParallelTopology::validate_dcp_tp(
-            global_world_size, dp_size, kv_split)) {
-      return error;
-    }
-    const EPLBConfig& eplb_config = EPLBConfig::get_instance();
-    const bool supported_runtime =
-        options.task_type() == "generate" && options.ep_size() == 1 &&
-        !options.eplb_controller_config().enabled &&
-        options.expert_parallel_degree().value_or(
-            eplb_config.expert_parallel_degree()) <= 1 &&
-        options.is_local() &&
-        options.rank_tablefile()
-            .value_or(eplb_config.rank_tablefile())
-            .empty() &&
-        options.host_blocks_factor() <= 1.0 &&
-        !options.enable_kvcache_store() &&
-        !KVCacheConfig::get_instance().enable_vmm_kvcache() &&
-        !LoadConfig::get_instance().enable_vmm_weights() &&
-        !options.enable_disagg_pd() &&
-        options.instance_role() == InstanceRole::DEFAULT &&
-        options.num_speculative_tokens() == 0 && options.enable_fia_decode() &&
-        is_npu_model_dcp_capable(canonical_model_registration_name(model_type));
-    if (!supported_runtime) {
-      return "Qwen3.5 DCP supports only replicated-GQA local NPU TORCH "
-             "generation without CP, EP/EPLB, host/KVStore/VirtualMemory "
-             "offload, "
-             "P/D, or speculative decoding, and requires "
-             "enable_fia_decode=true";
-    }
-    return std::nullopt;
+    // Python DCP groups span the process world, including other DP replicas.
+    return "Python DCP requires dp_size == 1 until DP-local KV groups are "
+           "implemented (world_size=" +
+           std::to_string(global_world_size) +
+           ", dp_size=" + std::to_string(dp_size) +
+           ", tp_size=" + std::to_string(global_world_size / dp_size) +
+           ", cp_size=1, kv_split_size=" + std::to_string(kv_split) + ").";
   }
 
   if (Platform::is_mlu()) {

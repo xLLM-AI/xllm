@@ -23,19 +23,13 @@ Run TileLang commands from the xLLM repo root, not from an installed-package env
 
 - Prefer `python xllm/compiler/tilelang_launcher.py ...` for end-to-end TileLang compile flows.
 - The launcher resolves the installed TileLang Ascend package. Set `TL_ROOT` only when selecting another complete installation and verify `test -f "$TL_ROOT/tilelang/__init__.py"`.
-- Do not run kernel files directly with `python split_qkv_rmsnorm_mrope.py`; use module execution because these files rely on relative imports.
-- For direct kernel-script debugging, run them as modules and pass required CLI args:
+- Kernel modules use relative imports. Avoid invoking their files directly. Generate sources with the launcher from the repository root, as in this Ascend A2 example.
 
 ```bash
-cd xllm
-export PYTHONPATH="$PWD:$PWD/..:$PWD/../xllm-kernel/python${PYTHONPATH:+:$PYTHONPATH}"
-python -m compiler.tilelang.targets.ascend.aot.split_qkv_rmsnorm_mrope \
-  --output .tmp/split_qkv_rmsnorm_mrope.cpp --ref-head-configs 16:4
-# Expected: split_qkv_rmsnorm_mrope output matches torch reference
+python xllm/compiler/tilelang_launcher.py compile-kernels \
+  --target ascend --device a2 --output-root .tmp/tilelang_debug \
+  --kernels pack_uniform_decode_tokens --force
 ```
-
-- The same module-style rule applies to other AOT descriptors under
-  `xllm/compiler/tilelang/targets/ascend/aot/`.
 
 ## Primary Reference And Mode Preference
 
@@ -130,15 +124,14 @@ Prefer the narrowest command first:
 
 - `python -m py_compile xllm/python/kernels_npu/tilelang/<kernel>.py`
 - `python -m py_compile xllm/compiler/tilelang/targets/ascend/aot/<kernel>.py`
-- `cd xllm && PYTHONPATH="$PWD:$PWD/..:$PWD/../xllm-kernel/python" python -m compiler.tilelang.targets.ascend.aot.<kernel> --output .tmp/<kernel>.cpp`
 - `python xllm/compiler/tilelang_launcher.py compile-kernels --help`
 - `python setup.py test --test-name <wrapper_test_target> --device npu`
 
 ## References
 
 Read [tilelang_ascend_kernel_dev](https://docs.xllm-ai.com/en/dev_guide/tilelang_ascend_kernel_dev/) for mechanism details.
-Use `split_qkv_rmsnorm_mrope` as the concrete template:
-- `xllm/python/kernels_npu/tilelang/split_qkv_rmsnorm_mrope.py`
-- `xllm/compiler/tilelang/targets/ascend/aot/split_qkv_rmsnorm_mrope.py`
-- `xllm/core/kernels/npu/tilelang/split_qkv_rmsnorm_mrope_wrapper.cpp`
+Use `pack_uniform_decode_tokens` as the concrete template:
+- `xllm/python/kernels_npu/tilelang/pack_uniform_decode_tokens.py`
+- `xllm/compiler/tilelang/targets/ascend/aot/pack_uniform_decode_tokens.py`
+- `xllm/core/kernels/npu/tilelang/pack_uniform_decode_tokens_wrapper.cpp`
 - `xllm/core/kernels/npu/tilelang/CMakeLists.txt`

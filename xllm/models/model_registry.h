@@ -82,7 +82,6 @@ struct ModelMeta {
   MultimodalProcessorFactory multimodal_processor_factory;
   ModelArgsLoader model_args_loader;
   TokenizerArgsLoader tokenizer_args_loader;
-  bool supports_dcp = false;
   GraphKVCapacityAdapter graph_kv_capacity_adapter;
 };
 
@@ -144,9 +143,6 @@ class ModelRegistry {
   static void register_speech_model_factory(const std::string& name,
                                             SpeechModelFactory factory);
 
-  static void register_dcp_capability(const std::string& name);
-  static bool supports_dcp(const std::string& name);
-
   static void register_graph_kv_capacity(const std::string& name,
                                          GraphKVCapacityAdapter adapter);
 
@@ -181,9 +177,6 @@ bool resolve_model_registration_name(const std::string& model_type,
 
 // Return whether a native NPU model owns context-parallel sharding.
 bool is_npu_model_cp_capable(const std::string& resolved_name);
-
-// Native DCP capability is distinct from prefill CP sharding capability.
-bool is_npu_model_dcp_capable(const std::string& resolved_name);
 
 int64_t get_npu_linear_state_cache_block_limit(const std::string& model_type);
 

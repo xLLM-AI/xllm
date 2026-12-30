@@ -125,7 +125,6 @@ ModelContext make_bridge_model_context(const char* model_type,
       num_speculative_tokens,
       /*enable_chunked_prefill=*/true,
       ModelBatchLimits{},
-      /*enable_fia_decode=*/false,
       is_draft_engine,
       std::move(speculative_algorithm));
 }
