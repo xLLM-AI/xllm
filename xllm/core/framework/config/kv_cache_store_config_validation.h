@@ -22,11 +22,12 @@ class KVCacheConfig;
 class KVCacheStoreConfig;
 struct ModelArgs;
 struct ParallelArgs;
+struct ResolvedModel;
 namespace runtime {
 class Options;
 }
 
-void validate_kv_cache_store_config(bool multimodal,
+void validate_kv_cache_store_config(const ResolvedModel& model,
                                     const ModelConfig& model_config,
                                     const KVCacheConfig& kv_cache_config,
                                     const KVCacheStoreConfig& store_config);

@@ -18,15 +18,34 @@ limitations under the License.
 #include <string>
 
 #include "core/framework/config/kv_cache_config.h"
+#include "core/framework/config/kv_cache_store_config.h"
 #include "core/framework/config/kv_cache_store_config_validation.h"
 #include "core/framework/config/model_config.h"
 #include "core/framework/model/model_args.h"
+#include "core/framework/model_loader/hf_model_config.h"
 #include "core/framework/parallel_state/parallel_args.h"
 #include "core/runtime/options.h"
 #include "core/util/scope_guard.h"
 
 namespace xllm {
 namespace {
+
+TEST(KVCacheStoreConfigTest, DiffusionSkipsOnlyLanguageModelValidation) {
+  ModelConfig model_config;
+  model_config.model("pipeline-without-root-config");
+  KVCacheConfig cache;
+  KVCacheStoreConfig store;
+  validate_kv_cache_store_config(ResolvedModel{}, model_config, cache, store);
+
+  const ResolvedModel text_model{.model_type = "qwen3"};
+  EXPECT_DEATH(
+      validate_kv_cache_store_config(text_model, model_config, cache, store),
+      "Failed to load model args");
+  store.enable_fabric_host_kv(/*value=*/true);
+  EXPECT_DEATH(validate_kv_cache_store_config(
+                   ResolvedModel{}, model_config, cache, store),
+               "host_blocks_factor");
+}
 
 TEST(SharedKVCacheConfigTest, IndexerCacheDtypeUsesInstanceOptions) {
   KVCacheConfig& cache_config = KVCacheConfig::get_instance();

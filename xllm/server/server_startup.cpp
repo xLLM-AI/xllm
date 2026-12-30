@@ -277,7 +277,7 @@ void validate_config(const ResolvedModel& model) {
   ExecutionConfig& execution_config = ExecutionConfig::get_instance();
 
   validate_kv_cache_store_config(
-      model.multimodal, model_config, kv_cache_config, kv_cache_store_config);
+      model, model_config, kv_cache_config, kv_cache_store_config);
 
   if (model_config.max_encoder_cache_size() < 0) {
     LOG(FATAL) << "max_encoder_cache_size must be >= 0.";

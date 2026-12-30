@@ -23,13 +23,14 @@ limitations under the License.
 #include "core/framework/model/model_args.h"
 #include "core/framework/model/model_type.h"
 #include "core/framework/model_loader/hf_model_args.h"
+#include "core/framework/model_loader/hf_model_config.h"
 #include "core/framework/parallel_state/parallel_args.h"
 #include "core/platform/platform.h"
 #include "core/runtime/options.h"
 
 namespace xllm {
 
-void validate_kv_cache_store_config(bool multimodal,
+void validate_kv_cache_store_config(const ResolvedModel& model,
                                     const ModelConfig& model_config,
                                     const KVCacheConfig& kv_cache_config,
                                     const KVCacheStoreConfig& store_config) {
@@ -46,8 +47,12 @@ void validate_kv_cache_store_config(bool multimodal,
   if (store_config.enable_fabric_host_kv()) {
     CHECK(Platform::is_npu()) << "Fabric Host KV requires an Ascend NPU.";
   }
+  // DiT uses a pipeline index and may have no language model config.json.
+  if (model.model_type.empty()) {
+    return;
+  }
   ModelArgs model_args;
-  CHECK(load_hf_model_args(model_config.model(), multimodal, &model_args))
+  CHECK(load_hf_model_args(model_config.model(), model.multimodal, &model_args))
       << "Failed to load model args from " << model_config.model();
   if (model_args.index_kpool_compress()) {
     CHECK_LE(store_config.host_blocks_factor(), 1.0)
