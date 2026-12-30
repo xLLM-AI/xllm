@@ -38,7 +38,6 @@ limitations under the License.
 #include "runtime/embed_llm_worker_impl.h"
 #include "runtime/forward_params.h"
 #include "runtime/llm_worker_impl.h"
-#include "runtime/mm_embed_llm_worker_impl.h"
 #include "runtime/mtp_worker_impl.h"
 #include "runtime/suffix_worker_impl.h"
 #include "util/timer.h"
@@ -73,10 +72,8 @@ Worker::Worker(const ParallelArgs& parallel_args,
     }
   } else if (task == "generate") {
     impl_ = new LLMWorkerImpl(parallel_args, device, options);
-  } else if (task == "embed") {
+  } else if (task == "embed" || task == "mm_embed") {
     impl_ = new EmbedLLMWorkerImpl(parallel_args, device, options);
-  } else if (task == "mm_embed") {
-    impl_ = new MMEmbedLLMWorkerImpl(parallel_args, device, options);
   } else {
     LOG(FATAL) << "Unsupported worker task: " << task;
   }
