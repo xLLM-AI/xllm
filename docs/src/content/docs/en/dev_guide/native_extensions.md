@@ -90,10 +90,13 @@ Both text and multimodal extensions derive from `CausalLM` in
 update the include and base class and keep the `encode` and
 `get_input_embeddings` overrides. Rebuild against the matching SDK.
 
-Use `REGISTER_CAUSAL_LM` for text and `REGISTER_CAUSAL_VLM` for multimodal
-extensions. A checkpoint can register both under the same model name.
-`ModelArgs::supports_multimodal()` selects the registration, and each mode
-has independent priorities. Built-in native modules keep using
+`REGISTER_CAUSAL_LM` and `REGISTER_CAUSAL_VLM` register text and multimodal
+factories for the same `causal_lm` component. A checkpoint can register both
+under the same model name. `ModelArgs::supports_multimodal()` selects the
+loading mode, and each mode has independent priorities. If an extension family
+registers only one mode, the other keeps its usual model backend. If the family
+registers the selected mode but lacks the requested model, loading fails.
+Built-in native modules keep using
 `REGISTER_CAUSAL_MODEL` and `REGISTER_CAUSAL_VLM_MODEL`.
 
 Direct registry callers use `ModelRegistry::register_causal_factory` and

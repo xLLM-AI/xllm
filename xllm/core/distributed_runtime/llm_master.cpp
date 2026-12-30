@@ -90,8 +90,7 @@ LLMMaster::LLMMaster(const Options& options)
   const std::string model_type =
       get_model_type(options_.model_path(), multimodal);
 #if defined(USE_NPU)
-  resolve_npu_kernel_backend(&options_,
-                             multimodal ? "causal_vlm" : "causal_lm");
+  resolve_npu_kernel_backend(&options_);
 #endif
   options_.validate(model_type);
   options_.enable_mla(is_mla_model_type(model_type));

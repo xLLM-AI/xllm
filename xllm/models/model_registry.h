@@ -15,6 +15,7 @@ limitations under the License.
 ==============================================================================*/
 
 #pragma once
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <initializer_list>
@@ -70,9 +71,6 @@ using GraphKVCapacityAdapter = std::function<int64_t(const ModelArgs&)>;
 
 // TODO: add default args loader.
 struct ModelMeta {
-  // A checkpoint can register both loading modes under the same name.
-  CausalLMFactories causal_lm_factories;
-  CausalLMFactories causal_vlm_factories;
   SpeechModelFactory speech_model_factory;
   MultimodalProcessorFactory multimodal_processor_factory;
   ModelArgsLoader model_args_loader;
@@ -131,6 +129,9 @@ class ModelRegistry {
                                             const std::string& implementation,
                                             bool multimodal);
 
+  static bool has_causal_extension(const std::string& implementation,
+                                   bool multimodal);
+
   static ModelArgsLoader get_model_args_loader(const std::string& name);
 
   static TokenizerArgsLoader get_tokenizer_args_loader(const std::string& name);
@@ -141,6 +142,10 @@ class ModelRegistry {
   static SpeechModelFactory get_speech_model_factory(const std::string& name);
 
  private:
+  // A family can override one loading mode while leaving the other built in.
+  // Index by multimodal, then implementation, then model name.
+  std::array<std::unordered_map<std::string, CausalLMFactories>, 2>
+      causal_factories_;
   std::unordered_map<std::string, ModelMeta> model_registry_;
 };
 
@@ -162,20 +167,16 @@ bool resolve_model_registration(const std::string& model_type,
                                 std::string* error_message = nullptr);
 
 // Resolve a selected model extension before applying built-in backend rules.
-// model_component is "causal_lm" or "causal_vlm". Registered model extensions
-// use the same Torch backend as built-in NPU implementations.
 bool resolve_model_registration(const std::string& model_type,
                                 const std::string& requested_npu_kernel_backend,
                                 const std::string& extension_impl,
-                                std::string_view model_component,
+                                bool multimodal,
                                 std::string* effective_npu_kernel_backend,
                                 std::string* resolved_name,
                                 std::string* error_message = nullptr);
 
 #if defined(USE_NPU)
-// Apply the selected LLM/VLM extension before built-in backend validation.
-void resolve_npu_kernel_backend(Options* options,
-                                std::string_view model_component = "");
+void resolve_npu_kernel_backend(Options* options);
 #endif
 
 std::unique_ptr<CausalLM> create_llm_model(const ModelContext& context);
@@ -234,17 +235,28 @@ std::unique_ptr<CausalLM> make_causal_extension(const ModelContext& context) {
 #define CONCAT_MODEL_REGISTRATION(left, right) \
   CONCAT_MODEL_REGISTRATION_IMPL(left, right)
 
-#define REGISTER_CAUSAL_LM_WITH_VARNAME(                                   \
-    VarName, ModelType, Implementation, ModelClass, ...)                   \
-  namespace {                                                              \
-  const bool CONCAT_MODEL_REGISTRATION(VarName, _causal_lm_registered) =   \
-      ::xllm::ModelRegistry::register_causal_factory(                      \
-          #ModelType,                                                      \
-          Implementation,                                                  \
-          /*multimodal=*/false,                                            \
-          ::xllm::detail::make_causal_extension<ModelClass> __VA_OPT__(, ) \
-              __VA_ARGS__);                                                \
+#define REGISTER_CAUSAL_EXTENSION_WITH_VARNAME(                        \
+    VarName, Multimodal, ModelType, Implementation, ModelClass, ...)   \
+  namespace {                                                          \
+  const bool VarName = ::xllm::ModelRegistry::register_causal_factory( \
+      #ModelType,                                                      \
+      Implementation,                                                  \
+      Multimodal,                                                      \
+      ::xllm::detail::make_causal_extension<ModelClass> __VA_OPT__(, ) \
+          __VA_ARGS__);                                                \
   }
+
+#define REGISTER_CAUSAL_LM_WITH_VARNAME(VarName, ...)       \
+  REGISTER_CAUSAL_EXTENSION_WITH_VARNAME(                   \
+      CONCAT_MODEL_REGISTRATION(VarName, _text_registered), \
+      false,                                                \
+      __VA_ARGS__)
+
+#define REGISTER_CAUSAL_VLM_WITH_VARNAME(VarName, ...)            \
+  REGISTER_CAUSAL_EXTENSION_WITH_VARNAME(                         \
+      CONCAT_MODEL_REGISTRATION(VarName, _multimodal_registered), \
+      true,                                                       \
+      __VA_ARGS__)
 
 #define REGISTER_CAUSAL_LM(ModelType, Implementation, ModelClass, ...)      \
   REGISTER_CAUSAL_LM_WITH_VARNAME(                                          \
@@ -253,23 +265,11 @@ std::unique_ptr<CausalLM> make_causal_extension(const ModelContext& context) {
       Implementation,                                                       \
       ModelClass __VA_OPT__(, ) __VA_ARGS__)
 
-#define REGISTER_CAUSAL_VLM_WITH_VARNAME(                                  \
-    VarName, ModelType, Implementation, ModelClass, ...)                   \
-  namespace {                                                              \
-  const bool CONCAT_MODEL_REGISTRATION(VarName, _causal_vlm_registered) =  \
-      ::xllm::ModelRegistry::register_causal_factory(                      \
-          #ModelType,                                                      \
-          Implementation,                                                  \
-          /*multimodal=*/true,                                             \
-          ::xllm::detail::make_causal_extension<ModelClass> __VA_OPT__(, ) \
-              __VA_ARGS__);                                                \
-  }
-
-#define REGISTER_CAUSAL_VLM(ModelType, Implementation, ModelClass, ...)      \
-  REGISTER_CAUSAL_VLM_WITH_VARNAME(                                          \
-      CONCAT_MODEL_REGISTRATION(xllm_causal_vlm_registration_, __COUNTER__), \
-      ModelType,                                                             \
-      Implementation,                                                        \
+#define REGISTER_CAUSAL_VLM(ModelType, Implementation, ModelClass, ...)     \
+  REGISTER_CAUSAL_VLM_WITH_VARNAME(                                         \
+      CONCAT_MODEL_REGISTRATION(xllm_causal_lm_registration_, __COUNTER__), \
+      ModelType,                                                            \
+      Implementation,                                                       \
       ModelClass __VA_OPT__(, ) __VA_ARGS__)
 
 #define REGISTER_MULTIMODAL_PROCESSOR_WITH_VARNAME(                     \

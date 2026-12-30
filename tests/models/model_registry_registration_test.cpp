@@ -236,6 +236,31 @@ TEST(ModelRegistryRegistrationTest, SameCheckpointSelectsFactoryByLoadingMode) {
   EXPECT_NE(dynamic_cast<RegistryTestModel<2>*>(multimodal.get()), nullptr);
 }
 
+TEST(ModelRegistryRegistrationTest, ExtensionOverridesOnlyItsLoadingMode) {
+  const std::string name = "registry_partial_extension_test";
+  ASSERT_TRUE(ModelRegistry::register_causal_factory(
+      name, "native", /*multimodal=*/false, make_factory<1>()));
+  ASSERT_TRUE(ModelRegistry::register_causal_factory(
+      name, "native", /*multimodal=*/true, make_factory<1>()));
+
+  for (const bool multimodal : {false, true}) {
+    const std::string family =
+        multimodal ? "registry_multimodal_only" : "registry_text_only";
+    SCOPED_TRACE(family);
+    ASSERT_TRUE(ModelRegistry::register_causal_factory(
+        name, family, multimodal, make_factory<2>()));
+    EXPECT_TRUE(ExtensionRegistry::get_instance().has_implementation(
+        family, /*component=*/"causal_lm"));
+
+    auto selected =
+        create_llm_model(make_context(name, "native", family, multimodal));
+    auto builtin =
+        create_llm_model(make_context(name, "native", family, !multimodal));
+    EXPECT_NE(dynamic_cast<RegistryTestModel<2>*>(selected.get()), nullptr);
+    EXPECT_NE(dynamic_cast<RegistryTestModel<1>*>(builtin.get()), nullptr);
+  }
+}
+
 TEST(ModelRegistryRegistrationTest, VlmPrioritySelectsFactory) {
   const std::string model_name = "registry_vlm_priority_test";
   EXPECT_TRUE(ModelRegistry::register_causal_factory(model_name,

@@ -77,9 +77,11 @@ REGISTER_EXECUTOR("llm", "custom", ExampleExecutor, 100);
 迁移已有的 `CausalVLM` 子类时，更新头文件和基类，保留 `encode` 和
 `get_input_embeddings` 的实现，并使用匹配的 SDK 重新编译。
 
-文本扩展使用 `REGISTER_CAUSAL_LM`，多模态扩展使用 `REGISTER_CAUSAL_VLM`。
-同一模型名可以同时注册两种实现，加载时由 `ModelArgs::supports_multimodal()`
-选择，两种模式的优先级相互独立。内置原生模块仍使用 `REGISTER_CAUSAL_MODEL`
+`REGISTER_CAUSAL_LM` 和 `REGISTER_CAUSAL_VLM` 分别为 `causal_lm` 组件注册
+文本和多模态工厂。同一模型名可以同时注册两种实现，加载时由
+`ModelArgs::supports_multimodal()` 选择，两种模式的优先级相互独立。
+扩展族只注册一种模式时，另一种模式仍使用原有模型后端。扩展族已注册当前模式
+但缺少所请求的模型时，加载会报错。内置原生模块仍使用 `REGISTER_CAUSAL_MODEL`
 和 `REGISTER_CAUSAL_VLM_MODEL`。
 
 直接调用注册表时，两种模式均使用 `ModelRegistry::register_causal_factory` 和

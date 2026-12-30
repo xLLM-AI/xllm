@@ -128,16 +128,12 @@ TEST(ModelRegistryTest, NpuResolutionUsesEachInstanceExtensionSelection) {
       "qwen2", family, /*multimodal=*/false, unused_lm_factory()));
 
   Options selected_options;
-  selected_options
-      .model_path(model_path.string())
-
-      .extension_impl(family);
+  selected_options.model_path(model_path.string()).extension_impl(family);
   Options builtin_options;
   builtin_options.model_path(model_path.string());
 
-  resolve_npu_kernel_backend(&selected_options,
-                             /*model_component=*/"causal_lm");
-  resolve_npu_kernel_backend(&builtin_options, /*model_component=*/"causal_lm");
+  resolve_npu_kernel_backend(&selected_options);
+  resolve_npu_kernel_backend(&builtin_options);
 
   EXPECT_EQ(selected_options.npu_kernel_backend(), "TORCH");
   EXPECT_EQ(builtin_options.npu_kernel_backend(), "TORCH");
@@ -147,7 +143,7 @@ TEST(ModelRegistryTest, NpuResolutionUsesEachInstanceExtensionSelection) {
 
   Options python_options;
   python_options.model_impl(/*value=*/"py").npu_kernel_backend(/*value=*/"ATB");
-  resolve_npu_kernel_backend(&python_options, /*model_component=*/"causal_lm");
+  resolve_npu_kernel_backend(&python_options);
   EXPECT_EQ(python_options.npu_kernel_backend(), "TORCH");
 }
 
@@ -162,7 +158,7 @@ TEST(ModelRegistryTest, SelectedLlmExtensionResolvesBeforeBuiltinBackendRules) {
   EXPECT_TRUE(resolve_model_registration("qwen2",
                                          "AUTO",
                                          family,
-                                         "causal_lm",
+                                         /*multimodal=*/false,
                                          &effective_backend,
                                          &resolved_name,
                                          &error_message));
@@ -173,7 +169,7 @@ TEST(ModelRegistryTest, SelectedLlmExtensionResolvesBeforeBuiltinBackendRules) {
   EXPECT_TRUE(resolve_model_registration("qwen2",
                                          "TORCH",
                                          family,
-                                         "causal_lm",
+                                         /*multimodal=*/false,
                                          &effective_backend,
                                          &resolved_name,
                                          &error_message));
@@ -192,7 +188,7 @@ TEST(ModelRegistryTest, SelectedVlmExtensionResolvesBeforeBuiltinBackendRules) {
   EXPECT_TRUE(resolve_model_registration("qwen2_5_vl",
                                          "AUTO",
                                          family,
-                                         "causal_vlm",
+                                         /*multimodal=*/true,
                                          &effective_backend,
                                          &resolved_name,
                                          &error_message));
@@ -202,7 +198,7 @@ TEST(ModelRegistryTest, SelectedVlmExtensionResolvesBeforeBuiltinBackendRules) {
   EXPECT_TRUE(resolve_model_registration("qwen2_5_vl",
                                          "TORCH",
                                          family,
-                                         "causal_vlm",
+                                         /*multimodal=*/true,
                                          &effective_backend,
                                          &resolved_name,
                                          &error_message));
@@ -220,7 +216,7 @@ TEST(ModelRegistryTest, ExecutorOnlyFamilyRetainsBuiltinBackendRules) {
   EXPECT_TRUE(resolve_model_registration("qwen2",
                                          "AUTO",
                                          family,
-                                         "causal_lm",
+                                         /*multimodal=*/false,
                                          &effective_backend,
                                          &resolved_name));
   EXPECT_EQ(effective_backend, "TORCH");
@@ -229,15 +225,15 @@ TEST(ModelRegistryTest, ExecutorOnlyFamilyRetainsBuiltinBackendRules) {
   EXPECT_TRUE(resolve_model_registration("qwen2",
                                          "TORCH",
                                          family,
-                                         "causal_lm",
+                                         /*multimodal=*/false,
                                          &effective_backend,
                                          &resolved_name,
                                          &error_message));
   EXPECT_TRUE(error_message.empty());
 }
 
-TEST(ModelRegistryTest, ExtensionBackendSelectionIsSpecificToModelComponent) {
-  const std::string family = "npu_backend_other_component_custom";
+TEST(ModelRegistryTest, ExtensionBackendSelectionIsSpecificToLoadingMode) {
+  const std::string family = "npu_backend_multimodal_only";
   ASSERT_TRUE(ModelRegistry::register_causal_factory(
       "qwen2", family, /*multimodal=*/true, unused_lm_factory()));
   std::string effective_backend;
@@ -247,7 +243,7 @@ TEST(ModelRegistryTest, ExtensionBackendSelectionIsSpecificToModelComponent) {
   EXPECT_TRUE(resolve_model_registration("qwen2",
                                          "TORCH",
                                          family,
-                                         "causal_lm",
+                                         /*multimodal=*/false,
                                          &effective_backend,
                                          &resolved_name,
                                          &error_message));
@@ -267,7 +263,7 @@ TEST(ModelRegistryTest, SelectedModelFamilyRequiresRequestedType) {
   EXPECT_FALSE(resolve_model_registration("qwen2",
                                           "AUTO",
                                           family,
-                                          "causal_lm",
+                                          /*multimodal=*/false,
                                           &effective_backend,
                                           &resolved_name,
                                           &error_message));
@@ -288,7 +284,7 @@ TEST(ModelRegistryTest, SelectedExtensionStillValidatesBackend) {
   EXPECT_FALSE(resolve_model_registration("qwen2",
                                           "INVALID",
                                           family,
-                                          "causal_lm",
+                                          /*multimodal=*/false,
                                           &effective_backend,
                                           &resolved_name,
                                           &error_message));
@@ -305,7 +301,7 @@ TEST(ModelRegistryTest, UnknownExtensionFamilyCannotBypassBackendRules) {
   EXPECT_FALSE(resolve_model_registration("qwen2",
                                           "TORCH",
                                           "npu_backend_unknown_custom",
-                                          "causal_lm",
+                                          /*multimodal=*/false,
                                           &effective_backend,
                                           &resolved_name,
                                           &error_message));

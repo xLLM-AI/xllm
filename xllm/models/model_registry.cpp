@@ -111,6 +111,8 @@ std::string canonical_model_impl(std::string model_impl) {
   return model_impl;
 }
 
+constexpr char kCausalLMComponent[] = "causal_lm";
+
 #if defined(USE_NPU)
 constexpr char kAutoBackend[] = "AUTO";
 constexpr char kTorchBackend[] = "TORCH";
@@ -143,7 +145,7 @@ bool resolve_model_registration(const std::string& model_type,
   return resolve_model_registration(model_type,
                                     requested_npu_kernel_backend,
                                     /*extension_impl=*/"",
-                                    /*model_component=*/"",
+                                    /*multimodal=*/false,
                                     effective_npu_kernel_backend,
                                     resolved_name,
                                     error_message);
@@ -152,7 +154,7 @@ bool resolve_model_registration(const std::string& model_type,
 bool resolve_model_registration(const std::string& model_type,
                                 const std::string& requested_npu_kernel_backend,
                                 const std::string& extension_impl,
-                                std::string_view model_component,
+                                bool multimodal,
                                 std::string* effective_npu_kernel_backend,
                                 std::string* resolved_name,
                                 std::string* error_message) {
@@ -175,22 +177,15 @@ bool resolve_model_registration(const std::string& model_type,
       }
       return false;
     }
-    const std::string component(model_component);
-    if (extensions.has_implementation(extension_impl, component)) {
-      const bool selected_extension_model =
-          (model_component == "causal_lm" || model_component == "causal_vlm") &&
-          ModelRegistry::get_causal_factory(canonical_model_type,
-                                            extension_impl,
-                                            model_component == "causal_vlm");
-      if (!selected_extension_model) {
-        if (error_message != nullptr) {
-          *error_message =
-              "Missing " + component +
-              " extension for model type: " + canonical_model_type +
-              " with extension_impl=" + extension_impl;
-        }
-        return false;
+    if (ModelRegistry::has_causal_extension(extension_impl, multimodal) &&
+        !ModelRegistry::get_causal_factory(
+            canonical_model_type, extension_impl, multimodal)) {
+      if (error_message != nullptr) {
+        *error_message = "Missing causal_lm extension for model type: " +
+                         canonical_model_type +
+                         " with extension_impl=" + extension_impl;
       }
+      return false;
     }
   }
 
@@ -217,8 +212,7 @@ bool resolve_model_registration(const std::string& model_type,
 }
 
 #if defined(USE_NPU)
-void resolve_npu_kernel_backend(Options* options,
-                                std::string_view model_component) {
+void resolve_npu_kernel_backend(Options* options) {
   CHECK(options != nullptr) << "options must not be null";
 
   // Python executors use the Torch kernel implementation.
@@ -237,7 +231,7 @@ void resolve_npu_kernel_backend(Options* options,
   if (!resolve_model_registration(model_type,
                                   options->npu_kernel_backend(),
                                   options->extension_impl(),
-                                  model_component,
+                                  options->multimodal(),
                                   &effective_backend,
                                   &resolved_name,
                                   &error_message)) {
@@ -303,22 +297,20 @@ bool ModelRegistry::register_causal_factory(std::string name,
                                             CausalLMFactory factory,
                                             int32_t priority) {
   CHECK(factory != nullptr) << "Cannot register an empty causal model factory";
-  auto& model = get_instance()->model_registry_[std::move(name)];
-  auto& factories =
-      multimodal ? model.causal_vlm_factories : model.causal_lm_factories;
   implementation = canonical_model_impl(std::move(implementation));
-  auto it = factories.find(implementation);
+  auto& factories =
+      get_instance()->causal_factories_[multimodal][implementation];
+  const auto it = factories.find(name);
   if (it != factories.end() && priority <= it->second.priority) {
     return false;
   }
 
   if (implementation != "native" && implementation != "python") {
     ExtensionRegistry::get_instance().register_implementation(
-        implementation, multimodal ? "causal_vlm" : "causal_lm");
+        std::move(implementation), kCausalLMComponent);
   }
   factories.insert_or_assign(
-      std::move(implementation),
-      CausalLMRegistration{std::move(factory), priority});
+      std::move(name), CausalLMRegistration{std::move(factory), priority});
   return true;
 }
 
@@ -364,17 +356,21 @@ CausalLMFactory ModelRegistry::get_causal_factory(
     const std::string& name,
     const std::string& implementation,
     bool multimodal) {
-  const auto& registry = get_instance()->model_registry_;
-  const auto model = registry.find(name);
-  if (model == registry.end()) {
+  const auto& implementations = get_instance()->causal_factories_[multimodal];
+  const auto it = implementations.find(canonical_model_impl(implementation));
+  if (it == implementations.end()) {
     return nullptr;
   }
-  const auto& factories = multimodal ? model->second.causal_vlm_factories
-                                     : model->second.causal_lm_factories;
-  const auto registration =
-      factories.find(canonical_model_impl(implementation));
-  return registration == factories.end() ? nullptr
-                                         : registration->second.factory;
+  const auto registration = it->second.find(name);
+  return registration == it->second.end() ? nullptr
+                                          : registration->second.factory;
+}
+
+bool ModelRegistry::has_causal_extension(const std::string& implementation,
+                                         bool multimodal) {
+  return ExtensionRegistry::get_instance().has_implementation(
+             implementation, kCausalLMComponent) &&
+         get_instance()->causal_factories_[multimodal].contains(implementation);
 }
 
 MultimodalProcessorFactory ModelRegistry::get_multimodal_processor_factory(
@@ -483,11 +479,9 @@ std::unique_ptr<CausalLM> create_llm_model(const ModelContext& context) {
   const std::string& model_impl = context.get_model_impl();
   const std::string& extension_impl = context.get_extension_impl();
   const bool is_python = ModelConfig::is_python_model_impl(model_impl);
-  const std::string component = multimodal ? "causal_vlm" : "causal_lm";
   const bool use_extension =
       !extension_impl.empty() &&
-      ExtensionRegistry::get_instance().has_implementation(extension_impl,
-                                                           component);
+      ModelRegistry::has_causal_extension(extension_impl, multimodal);
   if (use_extension && is_python) {
     LOG(ERROR) << "Native model extensions require model_impl=native";
     return nullptr;
@@ -509,9 +503,8 @@ std::unique_ptr<CausalLM> create_llm_model(const ModelContext& context) {
     return factory(context);
   }
   if (use_extension) {
-    LOG(ERROR) << "Missing " << component
-               << " extension for model type: " << resolved_name
-               << " with extension_impl=" << extension_impl;
+    LOG(ERROR) << "Missing causal_lm extension for model type: "
+               << resolved_name << " with extension_impl=" << extension_impl;
     return nullptr;
   }
 
