@@ -598,6 +598,7 @@ def load_transformer(
     use_clip: bool,
     tp_comm_name: Callable[[], str] | None = None,
     laser_attention_enabled: bool = False,
+    prepare_laser_attention: bool = False,
     rainfusion: WanRainFusionConfig | None = None,
     w8a8_enabled: bool = False,
     serialized_w8a8_tensors: frozenset[str] = frozenset(),
@@ -665,7 +666,8 @@ def load_transformer(
         operations += ("dynamic_quant", "quant_matmul")
     if device.type == "npu" and tp.size == 1:
         operations += ("wan_rms_norm",)
-    if laser_attention_enabled:
+    # Interactive loaders can switch attention per model after the kernel registry freezes.
+    if laser_attention_enabled or prepare_laser_attention:
         operations += ("laser_attention",)
     if rainfusion is not None:
         operations += ("wan_rainfusion_attention",)

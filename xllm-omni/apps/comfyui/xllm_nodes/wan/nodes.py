@@ -14,6 +14,8 @@
 
 """ComfyUI nodes for Wan 2.1 and 2.2 image-to-video generation."""
 
+from pathlib import Path
+
 import torch
 from comfy_api.latest import io
 
@@ -103,4 +105,39 @@ class XLLMWan22I2V(_WanI2V):
     _guidance_scale = 3.5
 
 
-NODES = [XLLMWan21I2V, XLLMWan22I2V]
+class _WanLoader(io.ComfyNode):
+    _version: str
+    _directory_hint: str
+
+    @classmethod
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id=cls.__name__,
+            display_name=f"xLLM Wan{cls._version} I2V DiT Loader",
+            category="xLLM/integrated",
+            inputs=[
+                io.String.Input("transformer_dir", tooltip=cls._directory_hint),
+                io.Boolean.Input("laser_attention", default=False, optional=True),
+            ],
+            outputs=[io.Model.Output()],
+        )
+
+    @classmethod
+    def execute(cls, transformer_dir: str, laser_attention: bool = False) -> io.NodeOutput:
+        from .dit import load_model
+
+        model = load_model(Path(transformer_dir), use_clip=cls._version == "2.1", laser_attention=laser_attention)
+        return io.NodeOutput(model)
+
+
+class XLLMWan21Loader(_WanLoader):
+    _version = "2.1"
+    _directory_hint = "Wan2.1 I2V 14B Diffusers transformer directory (480P or 720P)"
+
+
+class XLLMWan22Loader(_WanLoader):
+    _version = "2.2"
+    _directory_hint = "Wan2.2 I2V A14B Diffusers transformer (high noise) or transformer_2 (low noise) directory"
+
+
+NODES = [XLLMWan21I2V, XLLMWan22I2V, XLLMWan21Loader, XLLMWan22Loader]
