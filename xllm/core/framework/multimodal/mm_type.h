@@ -63,8 +63,19 @@ struct VideoMetadata {
   int32_t total_num_frames = 0;  // original frames
   double duration = 0.0;
   double sampled_fps = 0.0;
+  // When defined, the video has already been sampled at these source indices.
+  // total_num_frames and fps still describe the original stream.
   torch::Tensor frame_indices;
   std::vector<double> timestamps;
+};
+
+class VideoFrameSampler {
+ public:
+  virtual ~VideoFrameSampler() = default;
+
+  // Return contiguous, nondecreasing CPU int64 source indices. An undefined
+  // or empty tensor leaves sampling to the processor after full decode.
+  virtual torch::Tensor sample_frames(const VideoMetadata& metadata) const = 0;
 };
 
 struct AudioMetadata {

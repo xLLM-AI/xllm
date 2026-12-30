@@ -22,7 +22,7 @@ limitations under the License.
 #include <string>
 #include <string_view>
 
-#include "mm_type.h"
+#include "core/framework/multimodal/mm_type.h"
 
 namespace xllm {
 
@@ -52,13 +52,17 @@ class OpenCVImageEncoder {
 
 class FFmpegVideoDecoder {
  public:
-  FFmpegVideoDecoder() = default;
+  explicit FFmpegVideoDecoder(const VideoFrameSampler* sampler = nullptr)
+      : sampler_(sampler) {}
   ~FFmpegVideoDecoder() = default;
 
   bool decode(std::string_view raw_data,
               torch::Tensor& t,
               VideoMetadata& meta,
               const ReserveMediaBytes& reserve = {});
+
+ private:
+  const VideoFrameSampler* sampler_;
 };
 
 class FFmpegAudioDecoder {

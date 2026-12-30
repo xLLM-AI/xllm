@@ -30,6 +30,8 @@ class Glm4VVideoProcessor final : public VideoProcessor {
  public:
   explicit Glm4VVideoProcessor(const ModelArgs& args);
 
+  torch::Tensor sample_frames(const VideoMetadata& metadata) const override;
+
   bool process(const torch::Tensor& origin_video,
                const VideoMetadata& metadata,
                MMDataItem& output_item) const override;
@@ -40,9 +42,6 @@ class Glm4VVideoProcessor final : public VideoProcessor {
                      torch::Tensor& pixel_values,
                      torch::Tensor& thw) const;
 
-  torch::Tensor sample_frames(const VideoMetadata& metadata) const;
-
- private:
   bool do_convert_rgb_ = true;
   bool do_normalize_ = true;
   bool do_rescale_ = true;
@@ -66,7 +65,6 @@ class Glm4VVideoProcessor final : public VideoProcessor {
   double rescale_factor_ = 0.00392156862745098;
 
   int32_t video_temporal_patch_size_ = 2;
-  bool do_sample_frame_ = true;
   int32_t min_frames_ = 4;
   int32_t max_frames_ = 768;
 };

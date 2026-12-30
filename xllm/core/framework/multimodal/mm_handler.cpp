@@ -203,7 +203,7 @@ MMErrCode VideoHandler::decode(const MMContent&, MMInputItem& input) {
     }
   }
 
-  FFmpegVideoDecoder decoder;
+  FFmpegVideoDecoder decoder(sampler_);
   if (!decoder.decode(input.raw_data, input.decode_video, input.video_meta)) {
     return MMErrCode::DECODE_ERR;
   }
@@ -246,9 +246,9 @@ MMErrCode AudioHandler::decode(const MMContent& content, MMInputItem& input) {
   return MMErrCode::SUCCESS;
 }
 
-MMHandlerSet::MMHandlerSet(bool offline) {
+MMHandlerSet::MMHandlerSet(bool offline, const VideoFrameSampler* sampler) {
   handlers_["image_url"] = std::make_unique<ImageHandler>(offline);
-  handlers_["video_url"] = std::make_unique<VideoHandler>(offline);
+  handlers_["video_url"] = std::make_unique<VideoHandler>(offline, sampler);
   handlers_["audio_url"] = std::make_unique<AudioHandler>(offline);
   handlers_["image_embedding"] =
       std::make_unique<MMEmbeddingHandler>(MMType::IMAGE);

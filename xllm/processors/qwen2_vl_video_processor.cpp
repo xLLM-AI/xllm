@@ -15,6 +15,8 @@ limitations under the License.
 
 #include "processors/qwen2_vl_video_processor.h"
 
+#include <algorithm>
+
 #include "processors/transforms.h"
 
 namespace xllm {
@@ -83,52 +85,20 @@ Qwen2VLVideoProcessor::Qwen2VLVideoProcessor(const ModelArgs& args) {
 }
 
 torch::Tensor Qwen2VLVideoProcessor::sample_frames(
-    const VideoMetadata& metadata,
-    int32_t temporal_patch_size,
-    int32_t min_frames,
-    int32_t max_frames,
-    int32_t num_frames,
-    double set_fps) const {
-  if (set_fps > 0.0 && num_frames > 0) {
-    LOG(FATAL) << "num_frames and fps are mutually exclusive arguments, please "
-                  "use only one!";
-  }
+    const VideoMetadata& metadata) const {
+  CHECK_GT(metadata.fps, 0.0);
+  constexpr double kSampleFps = 2.0;
+  const int32_t total_num_frames = metadata.total_num_frames;
+  const double target =
+      static_cast<double>(total_num_frames) / metadata.fps * kSampleFps;
 
-  double fps = set_fps;
-  int32_t total_num_frames = metadata.total_num_frames;
-
-  if (num_frames > 0) {
-    double double_num_frames =
-        std::round(static_cast<double>(num_frames) / temporal_patch_size) *
-        temporal_patch_size;
-    num_frames = static_cast<int32_t>(double_num_frames);
-  } else if (fps > 0.0) {
-    if (metadata.fps <= 0.0) {
-      LOG(FATAL)
-          << "Asked to sample `fps` frames per second but no video metadata "
-             "was provided which is required when sampling with `fps`. ";
-    }
-
-    max_frames =
-        (std::min(max_frames, total_num_frames) / temporal_patch_size) *
-        temporal_patch_size;
-    double double_num_frames =
-        static_cast<double>(total_num_frames) / metadata.fps * fps;
-    double_num_frames = std::min(
-        std::min(std::max(double_num_frames, static_cast<double>(min_frames)),
-                 static_cast<double>(max_frames)),
-        static_cast<double>(total_num_frames));
-    double_num_frames = std::floor(double_num_frames / temporal_patch_size) *
-                        temporal_patch_size;
-
-    num_frames = static_cast<int32_t>(double_num_frames);
-  }
-
-  if (num_frames > total_num_frames) {
-    LOG(FATAL) << "Video can't be sampled. The inferred num_frames="
-               << num_frames << " exceeds total_num_frames=" << total_num_frames
-               << ".";
-  }
+  const int32_t count = std::min(
+      total_num_frames,
+      static_cast<int32_t>(std::clamp(target,
+                                      static_cast<double>(min_frames_),
+                                      static_cast<double>(max_frames_))));
+  const int32_t num_frames =
+      count / temporal_patch_size_ * temporal_patch_size_;
 
   if (num_frames > 0) {
     std::vector<int64_t> indices;
@@ -180,39 +150,7 @@ bool Qwen2VLVideoProcessor::process_video(const torch::Tensor& origin_video,
     LOG(FATAL) << "video must be TCHW";
   }
 
-  torch::Tensor indices;
-  if (do_sample_frame_) {
-    indices = sample_frames(metadata,
-                            temporal_patch_size_,
-                            min_frames_,
-                            max_frames_,
-                            /*num_frames=*/-1,
-                            /*set_fps=*/2.0);
-  } else {
-    indices = torch::arange(0,
-                            static_cast<int64_t>(origin_video.size(0)),
-                            torch::TensorOptions().dtype(torch::kLong));
-  }
-
-  auto video = origin_video.index_select(/*dim=*/0, indices);
-  int64_t sampled_total_frames = video.size(0);
-
-  metadata.frame_indices = indices;
-  metadata.timestamps.clear();
-  metadata.timestamps.reserve(static_cast<size_t>(sampled_total_frames));
-  double fps_for_ts = (metadata.fps > 0.0) ? metadata.fps : 24.0;
-  for (int64_t i = 0; i < sampled_total_frames; ++i) {
-    int64_t frame_idx = metadata.frame_indices[i].item<int64_t>();
-    metadata.timestamps.push_back(static_cast<double>(frame_idx) / fps_for_ts);
-  }
-
-  if (metadata.total_num_frames > 0 && metadata.fps > 0.0) {
-    metadata.sampled_fps = double(sampled_total_frames) /
-                           double(metadata.total_num_frames) * metadata.fps;
-  } else {
-    metadata.sampled_fps = fps_for_ts;
-  }
-
+  auto video = select_frames(origin_video, metadata);
   auto shape = video.sizes();
   auto channel = shape[1];
   auto resized_height = shape[2];
