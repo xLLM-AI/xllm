@@ -52,6 +52,11 @@ SWA_OPERATIONS = tuple(
 _SWA_METADATA, _SWA = SWA_OPERATIONS
 OPERATIONS = (*ASCENDC_OPERATIONS, *SWA_OPERATIONS)
 
+__all__ = [
+    *(op.contract.operation for op in OPERATIONS),
+    "supports_sparse_flash_mla_swa",
+]
+
 
 def compressor(
     x: torch.Tensor,
@@ -225,8 +230,3 @@ def sparse_flash_mla_swa(
     return _SWA.get_prepared().function(
         q, ori_kv, ori_block_table, cu_seqlens_q, kv_seq_lens, ori_sparse_indices, ori_topk_length, sinks, metadata
     )
-
-
-NPU_EXPORTS = {
-    "supports_sparse_flash_mla_swa": supports_sparse_flash_mla_swa,
-}

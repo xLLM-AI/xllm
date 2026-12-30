@@ -131,6 +131,14 @@ OPERATIONS = (
     *TORCH_NPU_ROTARY_OPERATIONS,
 )
 
+__all__ = [
+    *(op.contract.operation for op in OPERATIONS),
+    "build_split_qkv_rmsnorm_mrope_gather_pattern",
+    "has_fused_qk_rotary",
+    "has_split_qkv_rmsnorm_mrope_specialization",
+    "npu_inplace_partial_rotary_mul",
+]
+
 
 def wan_rotary_mul(value: torch.Tensor, rotary: tuple[torch.Tensor, torch.Tensor], *, sp_size: int = 1) -> torch.Tensor:
     """Apply Wan's FP32 interleaved RoPE directly to BF16 [B,T,H,128].
@@ -371,11 +379,3 @@ def interleaved_rotary_mul(
 ) -> torch.Tensor:
     """Apply interleaved RoPE to BSND states in FP32 before the attention cast."""
     return INTERLEAVED_ROTARY_MUL_OPERATION.get_prepared().function(states, rotary, output_dtype=output_dtype)
-
-
-NPU_EXPORTS = {
-    "build_split_qkv_rmsnorm_mrope_gather_pattern": build_split_qkv_rmsnorm_mrope_gather_pattern,
-    "has_fused_qk_rotary": has_fused_qk_rotary,
-    "has_split_qkv_rmsnorm_mrope_specialization": has_split_qkv_rmsnorm_mrope_specialization,
-    "npu_inplace_partial_rotary_mul": npu_inplace_partial_rotary_mul,
-}

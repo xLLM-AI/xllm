@@ -232,9 +232,12 @@ dependencies. To add an operator:
 3. The worker automatically exports the public function matching the contract name.
    This function calls its fixed binding through `OPERATION.get_prepared()`.
    Without a matching function, the worker exports the selected callable directly.
-   A group can use `NPU_EXPORTS` for alternate model signatures and helpers.
-   For composites that require device imports, list their modules in
-   `NPU_API_MODULES` and declare the module's public API in `__all__`.
+   To add helpers, include the family’s public wrappers and helpers in its
+   `__all__`, as in `ops/gemm/__init__.py`. If a composite needs device libraries
+   or a model uses a different signature, import its module inside the family's
+   `public_modules()` and declare its public names in that module's `__all__`.
+   These names take precedence over same-name wrappers. Only requested families
+   load their modules, so catalog discovery remains independent of device SDKs.
 4. Connect the model or layer call sites. Add an offline suite when a custom kernel
    needs numerical or performance validation; native Torch adapters do not require
    a duplicate numerical-comparison suite.

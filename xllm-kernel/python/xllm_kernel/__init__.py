@@ -15,13 +15,11 @@
 """Python kernel contracts for xLLM; import does not load Torch or a device SDK."""
 
 from collections.abc import Mapping
-from importlib import import_module
 from types import ModuleType
 
-from xllm_kernel.catalog import operation_groups
 from xllm_kernel.ops.normalization import prepare_rms_norm
 from xllm_kernel.platform import CpuArchEnum, Platform, PlatformEnum, current_platform
-from xllm_kernel.registry import PreparedKernel, register_kernel
+from xllm_kernel.registry import register_kernel
 from xllm_kernel.runtime import initialize
 from xllm_kernel.selection import select_kernel
 
@@ -40,37 +38,10 @@ __all__ = [
 
 
 def bind_model_ops(backend: ModuleType) -> None:
-    """Expose the active backend's public functions after device preparation."""
+    """Expose the CUDA model API after device preparation."""
     _publish({name: getattr(backend, name) for name in backend.__all__})
 
 
 def _publish(exports: Mapping[str, object]) -> None:
     globals().update(exports)
     __all__.extend(exports)
-
-
-def _bind_npu_ops(bindings: Mapping[str, PreparedKernel], requested: tuple[str, ...]) -> None:
-    """Export the public API independently of device-specific availability."""
-    exports: dict[str, object] = {name: plan.function for name, plan in bindings.items()}
-    requested_names = set(requested)
-    for group in operation_groups():
-        names = tuple(op.contract.operation for op in group.OPERATIONS)
-        if requested_names.isdisjoint(names):
-            continue
-        # Models can import a public wrapper before testing the device's
-        # capabilities. Only a prepared implementation may actually run.
-        for name in names:
-            if name not in requested_names:
-                continue
-            api = getattr(group, name, None)
-            if callable(api):
-                exports[name] = api
-        # Composite operators and weight preparation have no independent
-        # selection policy. Load them only with the group that owns them.
-        for path in getattr(group, "NPU_API_MODULES", ()):
-            module = import_module(path)
-            exports.update({name: getattr(module, name) for name in module.__all__})
-        for name, api in getattr(group, "NPU_EXPORTS", {}).items():
-            if name not in names or name in requested_names:
-                exports[name] = api
-    _publish(exports)

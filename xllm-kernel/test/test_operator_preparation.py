@@ -38,7 +38,7 @@ class BlockDeviceImports(importlib.abc.MetaPathFinder):
             raise AssertionError(f'unexpected dependency: {fullname}')
 
 sys.meta_path.insert(0, BlockDeviceImports())
-from xllm_kernel.catalog import load_operations
+from xllm_kernel.catalog import load_operations, operation_exports
 from xllm_kernel.ops.attention.fia import get_fused_attention
 from xllm_kernel.ops.attention.gdn import OPERATIONS as GDN_OPERATIONS
 from xllm_kernel.ops.attention.gdn import (
@@ -76,6 +76,13 @@ assert all(callable(fn) for fn in (
     has_fused_qk_rotary, interleaved_rotary_mul, npu_inplace_partial_rotary_mul,
 ))
 catalog = {operation.contract.operation: operation for operation in load_operations()}
+family_api = operation_exports(("matmul_ein_sum", "causal_conv1d_prefill"))
+assert family_api["matmul_ein_sum"] is matmul_ein_sum
+assert family_api["prepare_quant_weight"] is prepare_quant_weight
+assert "matmul_ein_sum_out" not in family_api
+assert "causal_conv1d_prefill" in family_api
+assert "causal_conv1d_qkv_prefill" not in family_api
+assert "has_mla_preprocess_v2" not in family_api
 for family in (indexer, dsa, mha, mla, mega):
     for operation in family.OPERATIONS:
         assert catalog[operation.contract.operation] is operation

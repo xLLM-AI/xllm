@@ -56,6 +56,12 @@ OPERATIONS = (
     ROW_PARALLEL_WEIGHT_OPERATION,
 )
 
+__all__ = [
+    *(op.contract.operation for op in OPERATIONS),
+    "grouped_linear",
+    "prepare_quant_weight",
+]
+
 
 @cache
 def has_grouped_matmul_out() -> bool:
@@ -228,9 +234,3 @@ def prepare_quant_weight(
     if weight.device.type == "cpu":
         return transposed
     return pack_fractal_nz(transposed)
-
-
-NPU_EXPORTS = {
-    "grouped_linear": grouped_linear,
-    "prepare_quant_weight": prepare_quant_weight,
-}

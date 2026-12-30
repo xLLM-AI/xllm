@@ -183,9 +183,11 @@ native_op = register_custom_op("my_native_op")
    包含多个算子的分组应在元组中列出所有声明，例如 `ops/normalization/__init__.py` 中的多个归一化算子。
 2. 仅在新建算子族时将分组模块加入 `catalog._BUILTINS`。组内新增算子只需更新本组的 `OPERATIONS`。
 3. worker 按契约名自动导出同名公开函数。该函数通过 `OPERATION.get_prepared()` 调用固定实现。
-   如果组内没有同名函数，worker 直接导出选中的实现。参数不同的模型入口和辅助函数由所属分组
-   通过 `NPU_EXPORTS` 声明。依赖设备的组合算子由分组的 `NPU_API_MODULES` 延迟加载，模块用
-   `__all__` 声明公开接口。
+   组内没有同名函数时，worker 直接导出选中的实现。需要公开辅助函数时，将本组公开封装和
+   辅助函数一起列入 `__all__`，可参考 `ops/gemm/__init__.py`。
+   组合算子依赖设备库或模型需要不同签名时，在算子族的 `public_modules()` 中延迟导入对应模块。
+   模块通过 `__all__` 声明的接口优先于组内同名封装。只有请求该组时才加载这些模块，
+   因此查询算子目录无需安装设备 SDK。
 4. 接入模型或 layer 调用点。自定义 kernel 需要数值或性能验证时，再添加离线 suite；原生 Torch 适配器无需重复添加数值对比 suite。
 
 初始化完成后的公共调用示例：

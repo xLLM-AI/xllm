@@ -6,6 +6,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import cache
+from types import ModuleType
 from typing import TYPE_CHECKING, cast
 
 from xllm_kernel.catalog import BackendModule, Operation
@@ -28,7 +29,12 @@ FUSED_ATTENTION_OPERATION = Operation(
     ),
 )
 OPERATIONS = (FUSED_ATTENTION_OPERATION,)
-NPU_API_MODULES = ("xllm_kernel.ops.attention.fia.mask",)
+
+
+def public_modules() -> tuple[ModuleType, ...]:
+    from xllm_kernel.ops.attention.fia import mask
+
+    return (mask,)
 
 
 @dataclass(frozen=True, slots=True)

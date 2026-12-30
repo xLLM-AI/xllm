@@ -8,6 +8,7 @@ Mega GDN's separate FLA layout and packed projections are unchanged.
 
 from __future__ import annotations
 
+from types import ModuleType
 from typing import TYPE_CHECKING
 
 from xllm_kernel.catalog import BackendModule, Operation
@@ -105,6 +106,12 @@ OPERATIONS = (
     FUSED_GDN_GATING_OPERATION,
     CHUNK_GATED_DELTA_RULE_OPERATION,
 )
+
+
+def public_modules() -> tuple[ModuleType, ...]:
+    from xllm_kernel.ops.attention.gdn import npu
+
+    return (npu,)
 
 
 def causal_conv1d_qkv_prefill(
@@ -369,9 +376,3 @@ def fused_gdn_gating(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute FP32 decay and BF16 beta from [tokens, heads] gate projections."""
     return FUSED_GDN_GATING_OPERATION.get_prepared().function(a_log, a, b, dt_bias)
-
-
-NPU_EXPORTS = {
-    "causal_conv1d_prefill": causal_conv1d_prefill_with_tensor_metadata,
-    "causal_conv1d_qkv_prefill": causal_conv1d_qkv_prefill_with_tensor_metadata,
-}

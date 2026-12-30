@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from functools import cache
 from itertools import pairwise
+from types import ModuleType
 from typing import TYPE_CHECKING, Optional
 
 from xllm_kernel.catalog import BackendModule, Operation
@@ -53,10 +54,18 @@ CANN_OPERATIONS = tuple(
 _CANN_OPERATIONS = {operation.contract.operation: operation for operation in CANN_OPERATIONS}
 
 OPERATIONS = (MLA_PREPROCESS_V2_OPERATION, *CANN_OPERATIONS)
-NPU_API_MODULES = (
-    "xllm_kernel.ops.attention.mla.torch",
-    "xllm_kernel.ops.attention.mla.npu.weights",
-)
+
+__all__ = [
+    *(op.contract.operation for op in OPERATIONS),
+    "has_mla_preprocess_v2",
+]
+
+
+def public_modules() -> tuple[ModuleType, ...]:
+    from xllm_kernel.ops.attention.mla import torch
+    from xllm_kernel.ops.attention.mla.npu import weights
+
+    return (torch, weights)
 
 
 def has_prepared_sparse_flash_mla() -> bool:
@@ -469,8 +478,3 @@ def mla_prolog_v3(
             kv_cache_dtype=kv_cache_dtype,
         )
     )
-
-
-NPU_EXPORTS = {
-    "has_mla_preprocess_v2": has_mla_preprocess_v2,
-}

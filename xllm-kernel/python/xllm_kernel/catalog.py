@@ -94,3 +94,24 @@ def operation_groups() -> tuple[ModuleType, ...]:
 
 def load_operations() -> tuple[Operation, ...]:
     return tuple(operation for group in operation_groups() for operation in group.OPERATIONS)
+
+
+def operation_exports(requested: tuple[str, ...]) -> dict[str, object]:
+    """Collect public wrappers and helpers only for the requested families."""
+    exports: dict[str, object] = {}
+    wanted = set(requested)
+    for group in operation_groups():
+        names = tuple(op.contract.operation for op in group.OPERATIONS)
+        if wanted.isdisjoint(names):
+            continue
+        # Wrappers remain importable even when a device lacks an implementation.
+        # Load composite APIs only after device setup and only for this family.
+        modules = group.public_modules() if hasattr(group, "public_modules") else ()
+        for module in (group, *modules):
+            public = getattr(module, "__all__", None)
+            if public is None:
+                public = (name for name in names if callable(getattr(module, name, None)))
+            for name in public:
+                if name in wanted or name not in names:
+                    exports[name] = getattr(module, name)
+    return exports

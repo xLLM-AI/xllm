@@ -23,7 +23,7 @@ from importlib.util import find_spec
 from threading import RLock
 from types import MappingProxyType
 
-from xllm_kernel.catalog import load_operations
+from xllm_kernel.catalog import load_operations, operation_exports
 from xllm_kernel.platform import Platform, PlatformEnum
 from xllm_kernel.registry import KernelRegistry, PreparedKernel
 from xllm_kernel.selection import resolve_overrides, select_kernel
@@ -138,9 +138,11 @@ def initialize(
             bindings[name] = replace(plan, excluded=plan.excluded + unavailable[name])
         # Publish only after every operation has a valid binding.
         if platform == PlatformEnum.NPU:
-            from xllm_kernel import _bind_npu_ops
+            from xllm_kernel import _publish
 
-            _bind_npu_ops(bindings, requested)
+            exports = {name: plan.function for name, plan in bindings.items()}
+            exports.update(operation_exports(requested))
+            _publish(exports)
         for operation in selected:
             operation.prepared = bindings[operation.contract.operation]
         _configuration = configuration
