@@ -17,7 +17,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
 from weakref import ref
@@ -60,6 +60,9 @@ class IntegratedDiT(torch.nn.Module, ABC):
     def unload(self) -> None:
         """Release backend resources, including any from a partial load."""
 
+    def validate_inputs(self, x: Any, timestep: torch.Tensor, **conditions: Any) -> None:
+        """Reject unsupported inputs before opening the backend."""
+
     @abstractmethod
     def forward_step(self, x: Any, timestep: torch.Tensor, **conditions: Any) -> Any:
         """Return a native ComfyUI prediction for one diffusion_model call."""
@@ -69,15 +72,17 @@ class IntegratedDiT(torch.nn.Module, ABC):
         throw_exception_if_processing_interrupted()
 
     def forward(self, x: Any, timestep: torch.Tensor, **conditions: Any) -> Any:
-        with self.execution():
+        with self.execution(validate=lambda: self.validate_inputs(x, timestep, **conditions)):
             return self.forward_step(x, timestep, **conditions)
 
     @contextmanager
-    def execution(self) -> Iterator[None]:
+    def execution(self, *, validate: Callable[[], None] | None = None) -> Iterator[None]:
         """Share loading and cancellation with pre-sampling model operations."""
         completed = False
         try:
             self.check_interrupt()
+            if validate is not None:
+                validate()
             if not self._loaded:
                 # Arm cleanup before load so a partial initialization is released.
                 self._loaded = True

@@ -123,6 +123,24 @@ class _WanLoader(io.ComfyNode):
         )
 
     @classmethod
+    def fingerprint_inputs(
+        cls, transformer_dir: str | None, laser_attention: bool = False
+    ) -> tuple[tuple[str, int, int, int], ...] | float:
+        from ..integrated.checkpoint import Checkpoint
+
+        # A directory supplied by an upstream node is unavailable during cache lookup.
+        if transformer_dir is None:
+            return float("nan")
+        directory = Path(transformer_dir)
+        checkpoint = Checkpoint(directory)
+        files = (directory / "config.json", *sorted(directory.glob("*quant*.json")), *checkpoint.files)
+        signature = []
+        for path in files:
+            stat = path.stat()
+            signature.append((path.name, stat.st_ino, stat.st_size, stat.st_mtime_ns))
+        return tuple(signature)
+
+    @classmethod
     def execute(cls, transformer_dir: str, laser_attention: bool = False) -> io.NodeOutput:
         from .dit import load_model
 

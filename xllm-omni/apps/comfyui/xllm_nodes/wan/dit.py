@@ -2,6 +2,7 @@
 """Run one Wan I2V DiT prediction inside ComfyUI's sampler."""
 
 import json
+import math
 from dataclasses import dataclass
 from importlib.util import find_spec
 from pathlib import Path
@@ -11,6 +12,7 @@ from typing import TYPE_CHECKING, Any
 import torch
 from comfy import model_management, supported_models
 from comfy.model_patcher import ModelPatcher
+from safetensors import safe_open
 
 from ..integrated.base import IntegratedDiT, bind_model, single_device_parallel
 from ..integrated.checkpoint import Checkpoint
@@ -38,15 +40,26 @@ class _WanDiT(IntegratedDiT):
         self._use_clip = use_clip
         self._laser_attention = laser_attention
         self._session: _Session | None = None
+        with checkpoint.open(self.check_interrupt) as shards:
+            self.weight_bytes = _resident_weight_bytes(checkpoint.directory, shards)
         # WAN21.concat_cond reads the input channel count before the first forward.
         self.patch_embedding = SimpleNamespace(weight=torch.empty(5120, 36, *self.patch_size, device="meta"))
 
-    def load(self) -> None:
-        from xllm_omni.python.dit.models.transformers.wan_i2v import load_transformer
+    @property
+    def pending_weight_bytes(self) -> int:
+        return self.weight_bytes if self._session is None else 0
 
+    def load(self) -> None:
+        # ComfyUI can reuse this MODEL after cleanup, even if its files have changed.
+        path = self._checkpoint.directory
+        _validate_config(path, self._use_clip)
         with self._checkpoint.open(self.check_interrupt) as shards:
+            if _resident_weight_bytes(path, shards) != self.weight_bytes:
+                raise ValueError(f"Wan weight size changed after placement, reload the model from {path}")
+            from xllm_omni.python.dit.models.transformers.wan_i2v import load_transformer
+
             transformer = load_transformer(
-                str(self._checkpoint.directory),
+                str(path),
                 shards,
                 self._device,
                 *single_device_parallel(),
@@ -60,7 +73,7 @@ class _WanDiT(IntegratedDiT):
     def unload(self) -> None:
         self._session = None
 
-    def forward_step(self, x: torch.Tensor, timestep: torch.Tensor, **conditions: Any) -> torch.Tensor:
+    def validate_inputs(self, x: torch.Tensor, timestep: torch.Tensor, **conditions: Any) -> None:
         options = conditions.get("transformer_options", {})
         if (
             any(
@@ -89,6 +102,7 @@ class _WanDiT(IntegratedDiT):
         elif image is not None:
             raise ValueError("Disconnect CLIP Vision for Wan2.2 I2V A14B")
 
+    def forward_step(self, x: torch.Tensor, timestep: torch.Tensor, **conditions: Any) -> torch.Tensor:
         session = self._session
         assert session is not None
         if session.grid != x.shape[2:]:
@@ -101,14 +115,49 @@ class _WanDiT(IntegratedDiT):
         return session.transformer(
             hidden_states=x,
             timestep=timestep,
-            encoder_hidden_states=context,
-            encoder_hidden_states_image=image,
+            encoder_hidden_states=conditions["context"],
+            encoder_hidden_states_image=conditions.get("clip_fea"),
             rotary_emb=session.rotary,
             return_dict=False,
         )[0]
 
 
-def load_model(path: Path, *, use_clip: bool, laser_attention: bool) -> ModelPatcher:
+class _WanModelPatcher(ModelPatcher):
+    def loaded_size(self) -> int:
+        # ComfyUI can keep the empty shell marked as loaded across sampling runs.
+        return self.model_size() - self.model.diffusion_model.pending_weight_bytes
+
+    def get_free_memory(self, device: torch.device) -> int:
+        # ComfyUI chooses the CFG batch before the first DiT call materializes the weights.
+        free = super().get_free_memory(device)
+        if device == self.load_device:
+            return max(0, free - self.model.diffusion_model.pending_weight_bytes)
+        return free
+
+
+def _resident_weight_bytes(path: Path, shards: list[safe_open]) -> int:
+    """Validate the open shard headers and count the parameters kept on the NPU."""
+    size = 0
+    for shard in shards:
+        metadata = shard.metadata() or {}
+        if "_quantization_metadata" in metadata or "quantization_config" in metadata:
+            raise ValueError(f"Expected unquantized Wan weights in {path}")
+        for name in shard.keys():
+            tensor = shard.get_slice(name)
+            dtype = tensor.get_dtype()
+            # Dense Wan parameters never include scale or offset side tensors.
+            parameter = name.rpartition(".")[2]
+            if dtype not in ("F32", "F16", "BF16") or parameter not in ("weight", "bias", "scale_shift_table"):
+                raise ValueError(f"Expected unquantized Wan weights, got {name} ({dtype}) in {path}")
+            # Older Wan2.1 exports include an unused image query norm.
+            if name.endswith(".attn2.norm_added_q.weight"):
+                continue
+            resident_dtype = torch.float32 if name.startswith("patch_embedding.") else _WanDiT.dtype
+            size += math.prod(tensor.get_shape()) * resident_dtype.itemsize
+    return size
+
+
+def _validate_config(path: Path, use_clip: bool) -> None:
     metadata = json.loads((path / "config.json").read_text(encoding="utf-8"))
     if (
         metadata.get("_class_name") != "WanTransformer3DModel"
@@ -119,14 +168,18 @@ def load_model(path: Path, *, use_clip: bool, laser_attention: bool) -> ModelPat
     ):
         variant = "Wan2.1 I2V 14B" if use_clip else "Wan2.2 I2V A14B"
         raise ValueError(f"Expected an unquantized {variant} Diffusers transformer in {path}")
+
+
+def load_model(path: Path, *, use_clip: bool, laser_attention: bool) -> ModelPatcher:
+    _validate_config(path, use_clip)
     device = model_management.get_torch_device()
     if device.type != "npu":
         raise ValueError("Integrated Wan I2V requires an Ascend NPU")
-    checkpoint = Checkpoint(path)
+    adapter = _WanDiT(Checkpoint(path), device, use_clip, laser_attention)
     # Both 14B variants use Wan2.1 latent normalization and 16 + 4 + 16 input channels.
     config = supported_models.WAN21_I2V({"disable_unet_model_creation": True, "dim": 5120, "in_dim": 36})
     model = config.get_model({}, device=device)
-    patcher = ModelPatcher(
-        model, load_device=device, offload_device=model_management.unet_offload_device(), size=checkpoint.size
+    patcher = _WanModelPatcher(
+        model, load_device=device, offload_device=model_management.unet_offload_device(), size=adapter.weight_bytes
     )
-    return bind_model(patcher, _WanDiT(checkpoint, device, use_clip, laser_attention))
+    return bind_model(patcher, adapter)

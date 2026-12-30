@@ -107,6 +107,21 @@ def test_checkpoint_uses_one_manifest_for_size_and_load(tmp_path: Path) -> None:
             shard.keys()
 
 
+@pytest.mark.parametrize("duplicate", [True, False], ids=["duplicate", "swapped"])
+def test_checkpoint_checks_each_shard_against_index(tmp_path: Path, duplicate: bool) -> None:
+    from xllm_nodes.integrated.checkpoint import Checkpoint
+
+    mapping = {"bias": "a.safetensors", "weight": "b.safetensors"}
+    (tmp_path / f"{_WEIGHTS}.index.json").write_text(json.dumps({"weight_map": mapping}))
+    first = {"weight": torch.ones(1)}
+    if duplicate:
+        first["bias"] = torch.zeros(1)
+    save_file(first, tmp_path / "a.safetensors")
+    save_file({"weight" if duplicate else "bias": torch.zeros(1)}, tmp_path / "b.safetensors")
+    with pytest.raises(ValueError, match="mismatched shard index.*a.safetensors"), Checkpoint(tmp_path).open():
+        pytest.fail("accepted a weight in the wrong shard")
+
+
 def test_h3_placement_matches_lazy_load(tmp_path: Path) -> None:
     pytest.importorskip("xllm_omni", reason="requires the integrated backend")
     from xllm_nodes.minimax_h3.dit import load_model
@@ -231,14 +246,85 @@ def test_wan22_expert_handoff() -> None:
     assert high["start_at_step"] == 0 and low["end_at_step"] == high["steps"]
 
 
+def _write_wan_config(path: Path, use_clip: bool) -> None:
+    config = {
+        "_class_name": "WanTransformer3DModel",
+        "in_channels": 36,
+        "out_channels": 16,
+        "patch_size": [1, 2, 2],
+        "image_dim": 1280 if use_clip else None,
+        "added_kv_proj_dim": 5120 if use_clip else None,
+        "num_attention_heads": 40,
+        "attention_head_dim": 128,
+        "num_layers": 40,
+        "text_dim": 4096,
+        "ffn_dim": 13824,
+    }
+    (path / "config.json").write_text(json.dumps(config))
+
+
+@pytest.mark.parametrize(
+    ("name", "dtype", "metadata"),
+    [
+        ("weight", torch.float8_e4m3fn, None),
+        ("weight", torch.int8, None),
+        ("weight_scale", torch.float32, None),
+        ("scale_weight", torch.float32, None),
+        ("weight", torch.bfloat16, {"_quantization_metadata": "{}"}),
+    ],
+)
+def test_wan_rejects_quantized_shard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str, dtype: torch.dtype, metadata: dict[str, str] | None
+) -> None:
+    from comfy import model_management
+    from xllm_nodes.wan.nodes import XLLMWan22Loader
+
+    _write_wan_config(tmp_path, use_clip=False)
+    key = f"blocks.0.attn1.to_q.{name}"
+    save_file({"proj_out.weight": torch.ones(1)}, tmp_path / "a.safetensors")
+    save_file({key: torch.ones(1).to(dtype)}, tmp_path / "b.safetensors", metadata=metadata)
+    mapping = {"proj_out.weight": "a.safetensors", key: "b.safetensors"}
+    (tmp_path / f"{_WEIGHTS}.index.json").write_text(json.dumps({"weight_map": mapping}))
+    monkeypatch.setattr(model_management, "get_torch_device", lambda: SimpleNamespace(type="npu"))
+    with pytest.raises(ValueError, match="unquantized Wan"):
+        XLLMWan22Loader.execute(str(tmp_path))
+
+
+def test_wan_cached_model_checks_replaced_shards(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from comfy import model_management
+    from xllm_nodes.wan.nodes import XLLMWan22Loader
+
+    _write_wan_config(tmp_path, use_clip=False)
+    key = "blocks.0.attn1.to_q.weight"
+    path = tmp_path / "a.safetensors"
+    save_file({key: torch.ones(1)}, path)
+    (tmp_path / f"{_WEIGHTS}.index.json").write_text(json.dumps({"weight_map": {key: path.name}}))
+    monkeypatch.setattr(model_management, "get_torch_device", lambda: SimpleNamespace(type="npu"))
+    fingerprint = XLLMWan22Loader.fingerprint_inputs(str(tmp_path))
+    patcher = XLLMWan22Loader.execute(str(tmp_path)).result[0]
+    adapter = patcher.model.diffusion_model
+    save_file({"unused": torch.ones(2)}, tmp_path / "unrelated.safetensors")
+    assert fingerprint == XLLMWan22Loader.fingerprint_inputs(str(tmp_path))
+
+    replacement = tmp_path / "new.safetensors"
+    save_file({key: torch.ones(1).to(torch.float8_e4m3fn)}, replacement)
+    replacement.replace(path)
+    assert fingerprint != XLLMWan22Loader.fingerprint_inputs(str(tmp_path))
+    with pytest.raises(ValueError, match="unquantized Wan"), adapter.execution():
+        pytest.fail("loaded a replacement FP8 shard")
+    save_file({key: torch.ones(2)}, path)
+    with pytest.raises(ValueError, match="weight size changed"), adapter.execution():
+        pytest.fail("reused stale placement for a larger checkpoint")
+    assert adapter._session is None
+
+
 @pytest.mark.parametrize("use_clip", [True, False])
 def test_wan_conditioning_and_cfg_order(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, use_clip: bool) -> None:
     from comfy import model_management
     from xllm_nodes.wan import dit
     from xllm_nodes.wan.nodes import XLLMWan21Loader, XLLMWan22Loader
 
-    metadata = {"_class_name": "WanTransformer3DModel", "in_channels": 36, "image_dim": 1280 if use_clip else None}
-    (tmp_path / "config.json").write_text(json.dumps(metadata))
+    _write_wan_config(tmp_path, use_clip)
     save_file({"weight": torch.ones(1)}, tmp_path / _WEIGHTS)
     loader, other = (XLLMWan21Loader, XLLMWan22Loader) if use_clip else (XLLMWan22Loader, XLLMWan21Loader)
     with pytest.raises(ValueError, match="Expected an unquantized"):
@@ -247,13 +333,23 @@ def test_wan_conditioning_and_cfg_order(tmp_path: Path, monkeypatch: pytest.Monk
         placement.setattr(model_management, "get_torch_device", lambda: SimpleNamespace(type="npu"))
         patcher = loader.execute(str(tmp_path)).result[0]
     adapter = patcher.model.diffusion_model
-    assert patcher.model_size() == (tmp_path / _WEIGHTS).stat().st_size
+    assert patcher.model_size() == torch.bfloat16.itemsize
+    clone = patcher.clone()
+    # ComfyUI places the shell before sampling and may retain it after cleanup.
+    clone.load(_CPU, full_load=True)
+    placed = model_management.LoadedModel(clone)
+    assert placed.model_memory_required(_CPU) == patcher.model_size()
+    free = 1024
+    monkeypatch.setattr(model_management, "get_free_memory", lambda device: free)
+    assert clone.get_free_memory(clone.load_device) == free - patcher.model_size()
+    assert clone.get_free_memory(_CPU) == free
     noise = torch.zeros(2, 16, 1, 2, 2)
     condition = patcher.model.concat_cond(noise=noise, device=_CPU, concat_latent_image=torch.zeros_like(noise))
     assert condition.shape == (2, 20, 1, 2, 2) and adapter._session is None
 
     grids = []
     batches = []
+    loads = 0
 
     class _Transformer:
         def prepare_rotary(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -275,6 +371,8 @@ def test_wan_conditioning_and_cfg_order(tmp_path: Path, monkeypatch: pytest.Monk
             return (sample[:, :16] + value[:, None, None, None, None],)
 
     def load_transformer(path: str, shards: list[Any], device: Any, tp: Any, sp: Any, **kwargs: Any) -> _Transformer:
+        nonlocal loads
+        loads += 1
         assert path == str(tmp_path) and device.type == "npu"
         assert shards[0].keys() == ["weight"]
         assert kwargs == {
@@ -303,7 +401,7 @@ def test_wan_conditioning_and_cfg_order(tmp_path: Path, monkeypatch: pytest.Monk
         adapter(x, timestep[:1], context=context, clip_fea=image)
     with pytest.raises(ValueError, match="patches"):
         adapter(x, timestep, context=context, clip_fea=image, transformer_options={"patches": {"attn1_patch": [1]}})
-    assert adapter._session is None
+    assert loads == 0 and adapter._session is None
     for order in ([0, 1], [1, 0], [1]):
         result = adapter(
             x[order],
@@ -313,21 +411,37 @@ def test_wan_conditioning_and_cfg_order(tmp_path: Path, monkeypatch: pytest.Monk
             transformer_options={},
         )
         torch.testing.assert_close(result, (noise + torch.tensor([13.0, 27.0])[:, None, None, None, None])[order])
-    assert batches == [2, 2, 1]
+    assert loads == 1 and batches == [2, 2, 1]
+    assert placed.model_memory_required(_CPU) == 0
+    free -= patcher.model_size()
+    assert clone.get_free_memory(clone.load_device) == free
     assert grids == [(1, 2, 2)]
     adapter(torch.cat((x, x), dim=-1), timestep, context=context, clip_fea=image)
     assert grids == [(1, 2, 2), (1, 2, 4)]
+    with pytest.raises(ValueError, match="timestep"):
+        adapter(x, timestep[:1], context=context, clip_fea=image)
+    assert adapter._session is None
+    adapter(x, timestep, context=context, clip_fea=image)
+    assert loads == 2
     patcher.cleanup()
     assert adapter._session is None
+    assert placed.model_memory_required(_CPU) == patcher.model_size()
+    free += patcher.model_size()
+    assert clone.get_free_memory(clone.load_device) == free - patcher.model_size()
+    save_file({"weight": torch.ones(1), "weight_scale": torch.tensor([0.25])}, tmp_path / _WEIGHTS)
+    with pytest.raises(ValueError, match="unquantized Wan"):
+        adapter(x, timestep, context=context, clip_fea=image)
+    assert loads == 2 and adapter._session is None
 
 
 @pytest.mark.parametrize("use_clip", [True, False], ids=["wan21", "wan22"])
 @torch.inference_mode()
-def test_wan_bf16_prediction_matches_comfyui(monkeypatch: pytest.MonkeyPatch, use_clip: bool) -> None:
+def test_wan_bf16_prediction_matches_comfyui(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, use_clip: bool) -> None:
     pytest.importorskip("xllm_omni")
+    from comfy import model_management
     from comfy.ldm.wan.model import WanModel
     from diffusers.loaders.single_file_utils import convert_wan_transformer_to_diffusers
-    from xllm_nodes.integrated.base import single_device_parallel
+    from xllm_nodes.wan import dit
 
     from xllm_omni.python.dit.models.transformers import wan_i2v
 
@@ -335,9 +449,9 @@ def test_wan_bf16_prediction_matches_comfyui(monkeypatch: pytest.MonkeyPatch, us
     native = WanModel(
         model_type="i2v" if use_clip else "t2v",
         in_dim=36,
-        dim=64,
+        dim=128,
         ffn_dim=128,
-        text_dim=32,
+        text_dim=4096,
         num_heads=1,
         num_layers=1,
         dtype=torch.bfloat16,
@@ -346,23 +460,35 @@ def test_wan_bf16_prediction_matches_comfyui(monkeypatch: pytest.MonkeyPatch, us
     # The native constructor leaves modulation tables for the checkpoint to fill.
     native.blocks[0].modulation.normal_()
     native.head.modulation.normal_()
+    native.patch_embedding.float().weight.flatten()[0] = 0.123456
+    weights = convert_wan_transformer_to_diffusers(native.state_dict())
+    weights = {key: value.float().contiguous() for key, value in weights.items()}
+    weights["proj_out.bias"] = weights["proj_out.bias"].half()
+    weights["patch_embedding.bias"] = weights["patch_embedding.bias"].bfloat16()
+    if use_clip:
+        weights["blocks.0.attn2.norm_added_q.weight"] = torch.ones(128)
+    _write_wan_config(tmp_path, use_clip)
+    save_file(weights, tmp_path / _WEIGHTS)
     native.patch_embedding.bfloat16().float()
-    model = wan_i2v.WanI2VTransformer(
-        in_channels=36,
-        out_channels=16,
-        num_attention_heads=1,
-        attention_head_dim=64,
-        ffn_dim=128,
-        text_dim=32,
-        num_layers=1,
-        image_dim=1280 if use_clip else None,
-        added_kv_proj_dim=64 if use_clip else None,
-    )
-    _, model._sp = single_device_parallel()
-    # One video token has zero position. Substitute CPU attention for the NPU kernel.
-    wan_i2v._configure_comfyui_bf16(model, None, lambda states, rotary: states)
-    model.load_state_dict(convert_wan_transformer_to_diffusers(native.state_dict()), assign=True)
-    model.eval()
+
+    # Keep the production checkpoint loader and substitute a one-block model and CPU kernels.
+    from_config = wan_i2v.WanI2VTransformer.from_config
+
+    def _small_model(config: dict[str, Any]) -> wan_i2v.WanI2VTransformer:
+        return from_config(
+            config, num_attention_heads=1, ffn_dim=128, num_layers=1, added_kv_proj_dim=128 if use_clip else None
+        )
+
+    # One video token has zero position.
+    rotary = SimpleNamespace(function=lambda states, rotary: states, spec=SimpleNamespace(name="identity"))
+    kernels = SimpleNamespace(initialize=lambda **kwargs: {"wan_rotary_mul": rotary})
+    monkeypatch.setattr(wan_i2v, "_load_kernel_package", lambda: kernels)
+    monkeypatch.setattr(wan_i2v.WanI2VTransformer, "from_config", _small_model)
+    with monkeypatch.context() as placement:
+        placement.setattr(model_management, "get_torch_device", lambda: SimpleNamespace(type="npu"))
+        patcher = dit.load_model(tmp_path, use_clip=use_clip, laser_attention=False)
+    adapter = patcher.model.diffusion_model
+    adapter._device = _CPU
 
     def attention(
         query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, *args: Any, **kwargs: Any
@@ -373,8 +499,13 @@ def test_wan_bf16_prediction_matches_comfyui(monkeypatch: pytest.MonkeyPatch, us
     monkeypatch.setattr(wan_i2v, "_attention", attention)
     x = torch.randn(2, 36, 1, 2, 2, dtype=torch.bfloat16)
     timestep = torch.tensor([1000.0, 895.16125])
-    text = torch.randn(2, 512, 32, dtype=torch.bfloat16)
+    text = torch.randn(2, 512, 4096, dtype=torch.bfloat16)
     image = torch.randn(2, 257, 1280, dtype=torch.bfloat16) if use_clip else None
     expected = native(x, timestep, text, clip_fea=image)
-    actual = model(x, timestep, text, image, return_dict=False)[0]
+    actual = adapter(x, timestep, context=text, clip_fea=image)
+    model = adapter._session.transformer
+    assert patcher.model_size() == sum(parameter.nbytes for parameter in model.parameters())
+    assert model.proj_out.weight.dtype == torch.bfloat16
+    torch.testing.assert_close(model.patch_embedding.weight, native.patch_embedding.weight, rtol=0, atol=0)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    patcher.cleanup()

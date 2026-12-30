@@ -141,7 +141,10 @@ safetensors in ComfyUI's environment. The examples use ComfyUI `cf82f2a`.
    Adjust `clip_name`, `vae_name` and `image` to match your files.
 2. Set each `transformer_dir` to an unquantized Diffusers component directory
    containing `config.json` and a single `diffusion_pytorch_model.safetensors`
-   or its index and shards. Leave `laser_attention` off for a baseline run.
+   or its index and shards. Each shard must contain exactly the parameters
+   assigned to it by the index. The loader checks for dense FP32, FP16 or BF16
+   parameters before placement and on each reload. Leave `laser_attention` off
+   for a baseline run.
 3. Submit the JSON as the `prompt` field to ComfyUI's `/api/prompt`. The
    examples use 832x480, 81 frames, 16 fps and one video. Use multiples of 16
    for width and height and `4n+1` frames. For a short Wan2.1 check use 160x96,
@@ -176,7 +179,11 @@ the same weights rounded to BF16. Use `--bf16-unet`, disable Laser Attention
 and keep the conditioning, sampling settings and CFG batch sizes identical.
 The integrated loaders preserve ComfyUI's batch order and BF16 rounding,
 including FP32 patch projection on BF16 weights. Running the two CFG branches
-separately can change the NPU projection results.
+separately can change the NPU projection results. Before the first prediction,
+the Wan patcher subtracts the pending weight allocation from the free memory
+ComfyUI uses to choose the CFG batch. Once the weights are resident, it reports
+the device's available memory directly. After cleanup, ComfyUI accounts for
+the full weight allocation again when it reuses the same `MODEL`.
 
 For optional Laser Attention, install MindIE-SD and register its operators
 before NPU initialization. Start ComfyUI from its checkout with
