@@ -289,19 +289,25 @@ def test_fused_attention_prepares_optional_split_rope_and_preserves_graph_buffer
         sys.modules.pop(module_name, None)
 
 
-def test_partial_cann_installation_registers_only_available_operators(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("name", ["pool_key_indexer", "mla_prolog_v3", "transformer_mega_moe"])
+def test_cann_backend_registers_only_available_operators_in_its_family(
+    monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
     registry = KernelRegistry()
     monkeypatch.setattr(KernelRegistry, "_instance", registry)
     monkeypatch.setattr(Platform, "enum", classmethod(lambda cls: PlatformEnum.NPU))
-    monkeypatch.setitem(sys.modules, "cann_ops_transformer", SimpleNamespace(mla_prolog=abs, sparse_flash_mla=None))
-    module = "xllm_kernel.ops.ops_transformer"
+    vendor = SimpleNamespace(pool_key_indexer=abs, mla_prolog=abs, sparse_flash_mla=None, npu_mega_moe=abs)
+    monkeypatch.setitem(sys.modules, "cann_ops_transformer", vendor)
+    operation = next(op for op in load_operations() if op.contract.operation == name)
+    module = operation.backends[0].module
     monkeypatch.delitem(sys.modules, module, raising=False)
     try:
         importlib.import_module(module)
-        assert [spec.contract.operation for spec in registry.specs()] == ["mla_prolog_v3"]
+        assert [spec.contract.operation for spec in registry.specs()] == [name]
     finally:
         sys.modules.pop(module, None)
-        vars(xllm_kernel.ops).pop("ops_transformer", None)
+        parent, attr = module.rsplit(".", 1)
+        vars(importlib.import_module(parent)).pop(attr, None)
 
 
 def test_torch_backend_modules_register_unique_variants_and_execute_public_binding(
@@ -364,6 +370,11 @@ def test_backend_modules_do_not_import_or_register_npu_on_other_platforms(
         "xllm_kernel._ascendc_opp",
         "xllm_kernel._npu_binding",
         "xllm_kernel.ops._tilelang",
+        "xllm_kernel.ops.attention.dsa.indexer.ops_transformer",
+        "xllm_kernel.ops.attention.mla.ops_transformer",
+        "xllm_kernel.ops.gemm.aclnn",
+        "xllm_kernel.ops.gemm.ascendc",
+        "xllm_kernel.ops.moe.ops_transformer",
     }
 
     class _BlockNpuImports(importlib.abc.MetaPathFinder):
@@ -398,13 +409,10 @@ def test_backend_modules_do_not_import_or_register_npu_on_other_platforms(
         "xllm_kernel.ops.attention.rainfusion.mindiesd",
         "xllm_kernel.ops.collectives.hccl",
         "xllm_kernel.ops.collectives.torch",
-        "xllm_kernel.ops.gemm.aclnn",
-        "xllm_kernel.ops.gemm.ascendc",
         "xllm_kernel.ops.gemm.torch",
         "xllm_kernel.ops.kv_cache.decode_metadata",
         "xllm_kernel.ops.kv_cache.tilelang",
         "xllm_kernel.ops.moe.torch",
-        "xllm_kernel.ops.ops_transformer",
         "xllm_kernel.ops.normalization.torch",
         "xllm_kernel.ops.normalization.triton",
         "xllm_kernel.ops.positional_encoding.ascendc",
@@ -418,6 +426,9 @@ def test_backend_modules_do_not_import_or_register_npu_on_other_platforms(
     try:
         for name in modules:
             importlib.import_module(name)
+        for name in ("quant_matmul", "matmul_ein_sum", "pool_key_indexer", "mla_prolog_v3", "transformer_mega_moe"):
+            with pytest.raises(ValueError, match="does not provide"):
+                xllm_kernel.initialize(device=platform.value, operations=(name,))
         compile_kernel.assert_not_called()
         assert {spec.name for spec in registry.specs()} == {
             "cpu.torch.partial_rotary_embedding",

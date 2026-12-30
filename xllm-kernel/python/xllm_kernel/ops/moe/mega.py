@@ -24,7 +24,7 @@ CANN_OPERATIONS = tuple(
         OpContract(name, 1, mutates, False, name),
         (
             BackendModule(
-                module="xllm_kernel.ops.ops_transformer",
+                module="xllm_kernel.ops.moe.ops_transformer",
                 platform=PlatformEnum.NPU,
                 requires=("torch_npu", "cann_ops_transformer"),
                 implementations=(f"npu.ops_transformer.{name}",),

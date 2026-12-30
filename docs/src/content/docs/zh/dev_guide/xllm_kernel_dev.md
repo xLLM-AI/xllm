@@ -79,8 +79,11 @@ Python 模型使用的原生实现位于 `xllm-kernel/csrc/npu/`。主工程的 
 注册入口为 `ops/attention/dsv4/aclnn.py`。`BackendModule.module` 指向该入口。
 按算子或变体拆分的私有实现可以放在 `_triton/` 等子目录，由注册入口导入。
 
-把 NPU 专用依赖的导入和算子注册放在模块级 `if current_platform.is_npu():` 内。
-这样，CPU 和 CUDA 环境导入模块时不会加载 NPU 依赖或注册 NPU 实现。
+对于 `torch.py` 等跨平台模块，把 NPU 依赖的导入和注册放在模块级 `if current_platform.is_npu():` 内。
+对于 `ops/gemm/aclnn.py` 和 `ops/gemm/ascendc.py` 等 NPU 专用模块，在 `BackendModule` 中
+声明 `platform=PlatformEnum.NPU` 和所需依赖。初始化时先筛选平台和依赖再导入模块，模块内无需重复判断。
+如果多个算子族使用同一方案，各自在所属目录注册。例如，DSA 索引、MLA 和 MoE 分别在
+`attention/dsa/indexer/`、`attention/mla/` 和 `moe/` 下的 `ops_transformer.py` 中注册。
 `@register_kernel(...)` 将 callable 登记到共享注册表并原样返回，前向执行时没有额外包装。
 
 `name` 采用以下命名规则：

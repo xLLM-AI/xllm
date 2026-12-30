@@ -411,7 +411,9 @@ def test_main_wheel_includes_independent_package(tmp_path: Path, monkeypatch: py
     command.build_lib = str(tmp_path / "lib")
     command.run()
     package = Path(command.build_lib) / "xllm_kernel"
-    assert (package / "ops/ops_transformer.py").is_file()
+    for family in ("attention/dsa/indexer", "attention/mla", "moe"):
+        assert (package / "ops" / family / "ops_transformer.py").is_file()
+    assert not (package / "ops/ops_transformer.py").exists()
     assert not (package / "npu.py").exists()
     assert not (package / "_model_ops.py").exists()
     assert not (package / "cuda").exists()

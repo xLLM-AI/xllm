@@ -107,9 +107,16 @@ solution share a registration module. For example, sliding-window attention uses
 `BackendModule.module` at that module. It can import private implementations
 organized by operator or variant from subdirectories such as `_triton/`.
 
-Put NPU-specific imports and registrations inside a module-level
-`if current_platform.is_npu():` block. Importing the module on CPU or CUDA then
-loads no NPU dependencies and registers no NPU kernels. `@register_kernel(...)`
+In cross-platform modules such as `torch.py`, guard NPU imports and registrations
+with `if current_platform.is_npu():`. For NPU-only modules such as
+`ops/gemm/aclnn.py` and `ops/gemm/ascendc.py`, declare `platform=PlatformEnum.NPU`
+and the dependencies in `BackendModule`. Initialization checks both before importing
+the module, so the module can register its implementations directly.
+When several families use the same solution, each family owns its registration
+module. For example, `attention/dsa/indexer/`, `attention/mla/` and `moe/` each
+have an `ops_transformer.py`.
+
+`@register_kernel(...)`
 adds the callable to the shared registry and returns it unchanged, without a
 forward wrapper.
 
