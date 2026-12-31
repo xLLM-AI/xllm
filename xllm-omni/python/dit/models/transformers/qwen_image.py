@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import NamedTuple
 
 import torch
@@ -98,50 +98,76 @@ def _gated_residual(
     return states + update
 
 
+_QKV = tuple[torch.Tensor, ...]
+
+
 class _JointAttention:
     def __init__(self, sp: SequenceParallel) -> None:
         self._sp = sp
 
-    def _exchange_qkv(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, length: int) -> tuple[torch.Tensor, ...]:
+    def _exchange_qkv(self, qkv: _QKV, length: int) -> _QKV:
         if self._sp.size == 1:
-            return q, k, v
+            return qkv
         # Exchange Q/K/V together. The image and text streams pad independently.
-        qkv = self._sp.exchange(torch.cat((q, k, v)), True)
-        return qkv[:, :length].chunk(3)
+        return self._sp.exchange(torch.cat(qkv), True)[:, :length].chunk(3)
+
+    def _pad_sequence(self, states: torch.Tensor) -> torch.Tensor:
+        padding = -states.size(1) % self._sp.size
+        if padding:
+            return F.pad(states, (0, 0, 0, 0, 0, padding))
+        return states
 
     def _restore_sequence(self, states: torch.Tensor) -> torch.Tensor:
         if self._sp.size > 1:
-            padding = -states.size(1) % self._sp.size
-            if padding:
-                states = F.pad(states, (0, 0, 0, 0, 0, padding))
-            states = self._sp.exchange(states, False)
+            states = self._sp.exchange(self._pad_sequence(states), False)
         return states.flatten(2).contiguous()
+
+    def start_image_qkv(self, attn: Attention, states: torch.Tensor, length: int) -> _QKV | Callable[[], _QKV]:
+        heads = (-1, attn.inner_dim // attn.heads)
+        image = (
+            attn.norm_q(attn.to_q(states).unflatten(-1, heads)),
+            attn.norm_k(attn.to_k(states).unflatten(-1, heads)),
+            attn.to_v(states).unflatten(-1, heads),
+        )
+        if self._sp.async_exchange is None:
+            return self._exchange_qkv(image, length)
+        wait = self._sp.async_exchange(torch.cat(image), True)
+
+        def finish() -> _QKV:
+            nonlocal wait
+            exchanged = wait()
+            # The native callback owns the packed receive buffer even after unpacking.
+            del wait
+            return exchanged[:, :length].chunk(3)
+
+        return finish
 
     def __call__(
         self,
         attn: Attention,
-        hidden_states: torch.Tensor,
+        image: _QKV | Callable[[], _QKV],
         encoder_hidden_states: torch.Tensor,
         rotary: _JointRotary,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         heads = (-1, attn.inner_dim // attn.heads)
-        image = self._exchange_qkv(
-            attn.norm_q(attn.to_q(hidden_states).unflatten(-1, heads)),
-            attn.norm_k(attn.to_k(hidden_states).unflatten(-1, heads)),
-            attn.to_v(hidden_states).unflatten(-1, heads),
-            rotary.image_tokens,
-        )
-        text = self._exchange_qkv(
+        text = (
             attn.norm_added_q(attn.add_q_proj(encoder_hidden_states).unflatten(-1, heads)),
             attn.norm_added_k(attn.add_k_proj(encoder_hidden_states).unflatten(-1, heads)),
             attn.add_v_proj(encoder_hidden_states).unflatten(-1, heads),
-            rotary.text_tokens,
         )
+        if callable(image):
+            image = image()
+        text = self._exchange_qkv(text, rotary.text_tokens)
         query, key, value = (torch.cat(pair, dim=1) for pair in zip(text, image, strict=True))
         query = interleaved_rotary_mul(query, (rotary.cos, rotary.sin), output_dtype=value.dtype)
         key = interleaved_rotary_mul(key, (rotary.cos, rotary.sin), output_dtype=value.dtype)
         output = fusion_attention(query, key, value)
         text_output, image_output = output.split((rotary.text_tokens, rotary.image_tokens), dim=1)
+        if self._sp.async_exchange is not None:
+            local_text = self._restore_sequence(text_output)
+            restore_image = self._sp.async_exchange(self._pad_sequence(image_output), False)
+            text_update = attn.to_add_out(local_text)
+            return attn.to_out[0](restore_image().flatten(2).contiguous()), text_update
         return attn.to_out[0](self._restore_sequence(image_output)), attn.to_add_out(
             self._restore_sequence(text_output)
         )
@@ -190,10 +216,13 @@ class QwenImageTransformer(QwenImageTransformer2DModel):
         attention = _JointAttention(self._sp)
         for block in self.transformer_blocks:
             img_attn, img_ff = block.img_mod(image_temb).unsqueeze(1).chunk(2, dim=-1)
-            txt_attn, txt_ff = block.txt_mod(text_temb).unsqueeze(1).chunk(2, dim=-1)
             img_input, img_gate = _modulate(block.img_norm1(image), img_attn, lengths)
+            # Overlap the image exchange with text modulation, normalization and QKV projection.
+            image_qkv = attention.start_image_qkv(block.attn, img_input, condition.rotary.image_tokens)
+            txt_attn, txt_ff = block.txt_mod(text_temb).unsqueeze(1).chunk(2, dim=-1)
             txt_input, txt_gate = _modulate(block.txt_norm1(text), txt_attn)
-            img_update, txt_update = attention(block.attn, img_input, txt_input, condition.rotary)
+            img_update, txt_update = attention(block.attn, image_qkv, txt_input, condition.rotary)
+            del image_qkv
             image = _gated_residual(image, img_update, img_gate, lengths)
             text = text + txt_update * txt_gate
             img_input, img_gate = _modulate(block.img_norm2(image), img_ff, lengths)

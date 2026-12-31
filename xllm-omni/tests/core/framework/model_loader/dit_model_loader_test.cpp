@@ -377,13 +377,16 @@ TEST_F(DiTModelLoaderTest,
                "dit_vae_decode_dtype=bf16");
 }
 
-TEST(DiTModelPolicyTest, QwenImageEditPoliciesDistinguishReferenceCounts) {
+TEST(DiTModelPolicyTest,
+     QwenImageEditPoliciesDistinguishOverlapAndReferenceCounts) {
   const auto* edit = find_dit_model_policy(
       resolve_dit_model_type("QwenImageEditPipeline", "edit"));
   const auto* plus = find_dit_model_policy(
       resolve_dit_model_type("QwenImageEditPlusPipeline", "edit-plus"));
   ASSERT_NE(edit, nullptr);
   ASSERT_NE(plus, nullptr);
+  EXPECT_FALSE(edit->sp_communication_overlap);
+  EXPECT_TRUE(plus->sp_communication_overlap);
   DiTRequestParams params;
   params.input_params.prompt = "Change the background";
   auto& media = params.input_params.media_sources;

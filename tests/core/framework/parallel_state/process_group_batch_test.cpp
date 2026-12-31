@@ -22,8 +22,10 @@ limitations under the License.
 #include <memory>
 #include <string>
 #include <torch/csrc/distributed/c10d/FakeProcessGroup.hpp>
+#include <utility>
 #include <vector>
 
+#include "core/framework/parallel_state/parallel_state.h"
 #include "core/framework/parallel_state/process_group.h"
 
 namespace xllm {
@@ -266,6 +268,69 @@ TEST(ProcessGroupBatchTest, StagingBuffersRespectPayloadLimit) {
             op_types.size());
   EXPECT_EQ(process_group.backend().wait_posted_counts(),
             (std::vector<size_t>{1, 2, 3, 4}));
+}
+
+class AllToAllWork final : public c10d::Work {
+ public:
+  explicit AllToAllWork(const torch::Tensor& input)
+      : send_storage_(input.storage().getWeakStorageImpl()) {}
+
+  bool wait(std::chrono::milliseconds /*timeout*/) override {
+    EXPECT_FALSE(send_storage_.expired());
+    waited_ = true;
+    return true;
+  }
+
+  bool waited() const { return waited_; }
+  bool send_expired() const { return send_storage_.expired(); }
+
+ private:
+  c10::weak_intrusive_ptr<c10::StorageImpl> send_storage_;
+  bool waited_ = false;
+};
+
+class AllToAllProcessGroup final : public ProcessGroup {
+ public:
+  AllToAllProcessGroup()
+      : ProcessGroup(/*rank=*/0, /*world_size=*/2, torch::Device(torch::kCPU)) {
+  }
+
+  void all_to_all_single(torch::Tensor output,
+                         torch::Tensor input,
+                         std::vector<int64_t> /*output_split_sizes*/,
+                         std::vector<int64_t> /*input_split_sizes*/,
+                         bool async_op,
+                         c10::intrusive_ptr<c10d::Work>* async_work) override {
+    ASSERT_TRUE(async_op);
+    ASSERT_NE(async_work, nullptr);
+    output.zero_();
+    work_ = c10::make_intrusive<AllToAllWork>(input);
+    *async_work = work_;
+  }
+
+  const c10::intrusive_ptr<AllToAllWork>& work() const { return work_; }
+
+ private:
+  c10::intrusive_ptr<AllToAllWork> work_;
+};
+
+TEST(AllToAll4DTest, KeepsPackedSendAliveUntilWaitReturns) {
+  for (const auto& [scatter, gather] : {std::pair{2, 1}, std::pair{1, 2}}) {
+    SCOPED_TRACE(scatter);
+    AllToAllProcessGroup group;
+    // Both layouts require a contiguous copy. Only the callback owns it.
+    auto finish = parallel_state::all_to_all_4D(torch::zeros({2, 4, 4, 2}),
+                                                scatter,
+                                                gather,
+                                                /*async_ops=*/true,
+                                                &group);
+    ASSERT_NE(group.work(), nullptr);
+    EXPECT_FALSE(group.work()->waited());
+    EXPECT_FALSE(group.work()->send_expired());
+    finish();
+    EXPECT_TRUE(group.work()->waited());
+    EXPECT_TRUE(group.work()->send_expired());
+  }
 }
 
 }  // namespace

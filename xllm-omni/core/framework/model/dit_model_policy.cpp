@@ -667,7 +667,8 @@ const std::unordered_map<std::string, DiTModelPolicy>& policy_table() {
         .validate_request =
             validate_qwen_image_edit_request</*AllowMultipleImages=*/false>}},
       {"QwenImageEditPlusPipeline",
-       {.image_vae_options = true,
+       {.sp_communication_overlap = true,
+        .image_vae_options = true,
         .validate = validate_qwen_image_edit,
         .validate_request =
             validate_qwen_image_edit_request</*AllowMultipleImages=*/true>}},
