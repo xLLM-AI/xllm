@@ -27,7 +27,6 @@ limitations under the License.
 #include <optional>
 #include <string>
 #include <tuple>
-#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -491,17 +490,14 @@ void WorkerService::collect_output(const ForwardOutput& output,
           safe_to(sample.top_logprobs, torch::kCPU, /*non_blocking=*/true);
     }
   };
-  const bool use_default_stream =
-      !options_.multimodal() && !options_.enable_schedule_overlap();
-  if (use_default_stream) {
+  // Non-overlapped graph decode can leave work on the default stream.
+  if (!options_.enable_schedule_overlap() && output.ready_event == nullptr) {
     copy_output_to_host();
     device_.synchronize_default_stream();
   } else {
     c10::StreamGuard stream_guard = stream_->set_stream_guard();
-    if (output.ready_event != nullptr) {
-      CHECK(stream_->wait_event(output.ready_event))
-          << "Failed to wait for worker output";
-    }
+    CHECK(stream_->wait_event(output.ready_event))
+        << "Failed to wait for worker output";
     copy_output_to_host();
     stream_->synchronize();
   }
@@ -554,11 +550,10 @@ void WorkerService::poll_shm(
       options_.enable_schedule_overlap() && options_.enable_graph()
           ? InputDeviceMaterializationPolicy::DEFER_TO_WORKER_PREPARE
           : InputDeviceMaterializationPolicy::MATERIALIZE_ON_READ;
-  const bool use_vlm_transport = options_.multimodal();
   while (true) {
-    ForwardInput input(use_vlm_transport);
+    ForwardInput input;
     if (!input_shm_manager_->input_read(input, device_, policy) ||
-        input.uses_vlm_transport() != use_vlm_transport) {
+        input.uses_vlm_transport() != options_.multimodal()) {
       break;
     }
     Timer timer;
@@ -572,54 +567,14 @@ void WorkerService::poll_shm(
   }
 }
 
-void WorkerService::ExecuteLLMModel(
-    ::google::protobuf::RpcController* controller,
-    const proto::LLMForwardRequest* request,
-    proto::LLMForwardResponse* response,
-    ::google::protobuf::Closure* done) {
-  execute_model(controller, request, response, done);
-}
-
-void WorkerService::GetLastLLMStepResult(
-    ::google::protobuf::RpcController* controller,
-    const proto::Empty* /*request*/,
-    proto::LLMForwardResponse* response,
-    ::google::protobuf::Closure* done) {
-  get_last_step_result(controller, response, done);
-}
-
-void WorkerService::ExecuteVLMModel(
-    ::google::protobuf::RpcController* controller,
-    const proto::VLMForwardRequest* request,
-    proto::VLMForwardResponse* response,
-    ::google::protobuf::Closure* done) {
-  execute_model(controller, request, response, done);
-}
-
-void WorkerService::GetLastVLMStepResult(
-    ::google::protobuf::RpcController* controller,
-    const proto::Empty* /*request*/,
-    proto::VLMForwardResponse* response,
-    ::google::protobuf::Closure* done) {
-  get_last_step_result(controller, response, done);
-}
-
-template <typename Request, typename Response>
-void WorkerService::execute_model(::google::protobuf::RpcController* controller,
-                                  const Request* request,
-                                  Response* response,
-                                  ::google::protobuf::Closure* done) {
+void WorkerService::ExecuteModel(::google::protobuf::RpcController* controller,
+                                 const proto::ForwardRequest* request,
+                                 proto::ForwardResponse* response,
+                                 ::google::protobuf::Closure* done) {
   threadpool_->schedule([this, controller, request, response, done]() mutable {
     brpc::ClosureGuard done_guard(done);
     if (!initialized_) {
       controller->SetFailed("Worker is not initialized");
-      return;
-    }
-    constexpr bool use_vlm_transport =
-        std::is_same_v<Request, proto::VLMForwardRequest>;
-    if (options_.multimodal() != use_vlm_transport) {
-      controller->SetFailed(
-          "Forward RPC does not match the configured input format");
       return;
     }
     Timer timer;
@@ -627,15 +582,15 @@ void WorkerService::execute_model(::google::protobuf::RpcController* controller,
       controller->SetFailed("Forward RPC requires a packed input payload");
       return;
     }
-    ForwardInput input(use_vlm_transport);
-    // The native reader checks schema, layout, and domain before preparation.
+    ForwardInput input;
+    // The packed header identifies the input domain for both transports.
     const auto& attachment =
         static_cast<brpc::Controller*>(controller)->request_attachment();
     const bool decoded =
         attachment.empty()
             ? input.from_packed_proto(request->packed_input())
             : input.from_packed_attachment(request->packed_input(), attachment);
-    if (!decoded || input.uses_vlm_transport() != use_vlm_transport) {
+    if (!decoded || input.uses_vlm_transport() != options_.multimodal()) {
       controller->SetFailed("Invalid forward input domain, schema, or layout");
       return;
     }
@@ -654,10 +609,10 @@ void WorkerService::execute_model(::google::protobuf::RpcController* controller,
   });
 }
 
-template <typename Response>
-void WorkerService::get_last_step_result(
+void WorkerService::GetLastStepResult(
     ::google::protobuf::RpcController* controller,
-    Response* response,
+    const proto::Empty* /*request*/,
+    proto::ForwardResponse* response,
     ::google::protobuf::Closure* done) {
   threadpool_->schedule([this, controller, response, done]() mutable {
     brpc::ClosureGuard done_guard(done);
@@ -665,12 +620,8 @@ void WorkerService::get_last_step_result(
       controller->SetFailed("Worker is not initialized");
       return;
     }
-    constexpr bool use_vlm_transport =
-        std::is_same_v<Response, proto::VLMForwardResponse>;
-    if (options_.multimodal() != use_vlm_transport ||
-        !options_.enable_schedule_overlap()) {
-      controller->SetFailed(
-          "Last-step results require overlap and a matching input format");
+    if (!options_.enable_schedule_overlap()) {
+      controller->SetFailed("Last-step results require schedule overlap");
       return;
     }
     auto output = std::move(worker_->get_last_step_result_async()).get();

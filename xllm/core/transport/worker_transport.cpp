@@ -29,7 +29,7 @@ WorkerTransport::WorkerTransport(const std::string& worker_address,
                                  int32_t dp_local_tp_size,
                                  const runtime::Options& options) {
   CHECK_GT(dp_local_tp_size, 0);
-  auto rpc = std::make_unique<RpcChannel>(options.multimodal());
+  auto rpc = std::make_unique<RpcChannel>();
   CHECK(rpc->init_brpc(worker_address))
       << "Failed to initialize worker transport";
   if (options.enable_shm() &&

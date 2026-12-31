@@ -575,9 +575,8 @@ namespace {
 
 using ForwardPromise = folly::Promise<std::optional<RawForwardOutput>>;
 
-template <typename Response>
 bool finish_forward_rpc(brpc::Controller& controller,
-                        const Response& response,
+                        const proto::ForwardResponse& response,
                         ForwardPromise& promise) {
   if (controller.Failed()) {
     LOG(ERROR) << "Forward RPC failed: " << controller.ErrorText();
@@ -595,7 +594,6 @@ bool finish_forward_rpc(brpc::Controller& controller,
   return true;
 }
 
-template <typename Response>
 class ForwardClosure final : public google::protobuf::Closure {
  public:
   void Run() override {
@@ -603,26 +601,18 @@ class ForwardClosure final : public google::protobuf::Closure {
     finish_forward_rpc(controller, response, promise);
   }
 
-  Response response;
+  proto::ForwardResponse response;
   brpc::Controller controller;
   ForwardPromise promise;
 };
 
-template <typename Request, typename Response>
-using ForwardMethod =
-    void (proto::DistributeWorker_Stub::*)(google::protobuf::RpcController*,
-                                           const Request*,
-                                           Response*,
-                                           google::protobuf::Closure*);
+}  // namespace
 
-template <typename Request, typename Response>
-void submit_forward_rpc(proto::DistributeWorker_Stub& stub,
-                        ForwardMethod<Request, Response> method,
-                        const ForwardInput& input,
-                        ForwardPromise& promise,
-                        ForwardInputEncoding* encoding) {
-  Request request;
-  auto done = std::make_unique<ForwardClosure<Response>>();
+void RpcChannel::execute_model_async(const ForwardInput& input,
+                                     ForwardPromise& promise,
+                                     ForwardInputEncoding* encoding) {
+  proto::ForwardRequest request;
+  auto done = std::make_unique<ForwardClosure>();
   auto& attachment = done->controller.request_attachment();
   const bool encoded =
       encoding
@@ -636,49 +626,16 @@ void submit_forward_rpc(proto::DistributeWorker_Stub& stub,
   }
   done->promise = std::move(promise);
   auto* closure = done.release();
-  (stub.*method)(&closure->controller, &request, &closure->response, closure);
-}
-
-template <typename Response>
-bool fetch_last_step_result(proto::DistributeWorker_Stub& stub,
-                            ForwardMethod<proto::Empty, Response> method,
-                            ForwardPromise& promise) {
-  proto::Empty request;
-  Response response;
-  brpc::Controller controller;
-  (stub.*method)(&controller, &request, &response, nullptr);
-  return finish_forward_rpc(controller, response, promise);
-}
-
-}  // namespace
-
-void RpcChannel::execute_model_async(const ForwardInput& input,
-                                     ForwardPromise& promise,
-                                     ForwardInputEncoding* encoding) {
-  if (input.uses_vlm_transport()) {
-    submit_forward_rpc(*stub_,
-                       &proto::DistributeWorker_Stub::ExecuteVLMModel,
-                       input,
-                       promise,
-                       encoding);
-  } else {
-    submit_forward_rpc(*stub_,
-                       &proto::DistributeWorker_Stub::ExecuteLLMModel,
-                       input,
-                       promise,
-                       encoding);
-  }
+  stub_->ExecuteModel(
+      &closure->controller, &request, &closure->response, closure);
 }
 
 bool RpcChannel::get_last_step_result_async(ForwardPromise& promise) {
-  // Overlap retrieval has no input payload. Use the wire format configured
-  // when this worker's channel was opened.
-  if (use_vlm_transport_) {
-    return fetch_last_step_result(
-        *stub_, &proto::DistributeWorker_Stub::GetLastVLMStepResult, promise);
-  }
-  return fetch_last_step_result(
-      *stub_, &proto::DistributeWorker_Stub::GetLastLLMStepResult, promise);
+  proto::Empty request;
+  proto::ForwardResponse response;
+  brpc::Controller controller;
+  stub_->GetLastStepResult(&controller, &request, &response, nullptr);
+  return finish_forward_rpc(controller, response, promise);
 }
 
 void InitModelClosure::Run() {
