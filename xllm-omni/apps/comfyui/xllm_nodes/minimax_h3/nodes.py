@@ -23,10 +23,11 @@ from typing import TYPE_CHECKING
 import folder_paths
 from comfy_api.latest import io
 
-from .client import XLLMServer
-from .execution import generate_video
-from .minimax_h3 import H3Conditioning, build_parameters
-from .server import SERVER
+from ..client import XLLMServer
+from ..execution import generate_video
+from ..server import SERVER
+from .conditioning import H3Conditioning
+from .request import build_parameters
 
 if TYPE_CHECKING:
     from comfy.sd import CLIP
@@ -114,3 +115,45 @@ class XLLMH3Generate(io.ComfyNode):
             width=width, height=height, num_frames=num_frames, fps=fps, steps=steps, seed=seed
         )
         return generate_video(server, inputs=conditioning.to_input(), parameters=parameters)
+
+
+class XLLMH3Loader(io.ComfyNode):
+    @classmethod
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="XLLMH3Loader",
+            display_name="xLLM MiniMax-H3 DiT Loader",
+            category="xLLM/integrated",
+            inputs=[
+                io.String.Input("transformer_dir", tooltip="Local Diffusers MiniMax-H3 transformer directory"),
+                io.Int.Input("cpu_offload_blocks", default=16, min=0, max=50, optional=True),
+            ],
+            outputs=[io.Model.Output()],
+        )
+
+    @classmethod
+    def execute(cls, transformer_dir: str, cpu_offload_blocks: int = 16) -> io.NodeOutput:
+        from .dit import load_model
+
+        return io.NodeOutput(load_model(Path(transformer_dir), cpu_offload_blocks))
+
+
+class XLLMH3VideoVAELoader(io.ComfyNode):
+    @classmethod
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="XLLMH3VideoVAELoader",
+            display_name="xLLM MiniMax-H3 Video VAE Loader",
+            category="xLLM/integrated",
+            inputs=[io.Combo.Input("vae_name", options=folder_paths.get_filename_list("vae"))],
+            outputs=[io.Vae.Output()],
+        )
+
+    @classmethod
+    def execute(cls, vae_name: str) -> io.NodeOutput:
+        from .vae import load_video_vae
+
+        return io.NodeOutput(load_video_vae(vae_name))
+
+
+NODES = [XLLMH3TextEncode, XLLMH3ConditioningLoader, XLLMH3Generate, XLLMH3Loader, XLLMH3VideoVAELoader]

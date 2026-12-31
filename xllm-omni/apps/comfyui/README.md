@@ -13,7 +13,9 @@ See the License for the specific language governing permissions and
 limitations under the License.
 -->
 
-# xLLM Server Mode for ComfyUI
+# xLLM for ComfyUI
+
+## Server Mode
 
 Generate video with audio on an xLLM Ascend server and return a native ComfyUI
 `VIDEO`. The nodes send MiniMax-H3 text conditioning to the server, which runs
@@ -27,6 +29,10 @@ restart ComfyUI. From the xLLM repository root, run
 ```bash
 cp -R xllm-omni/apps/comfyui/xllm_nodes /path/to/ComfyUI/custom_nodes/
 ```
+
+ComfyUI loads custom nodes dynamically and may not add `custom_nodes` to the
+Python module search path. Use relative imports within `xllm_nodes` so the
+plugin works without changing `PYTHONPATH`.
 
 Use a ComfyUI version with the V3 API (`comfy_api.latest`), native `VIDEO`
 and MiniMax-H3 text encoding. ComfyUI already includes `torch` and `aiohttp`.
@@ -102,9 +108,13 @@ interactive use.
 ## Adding a video model
 
 Keep model inputs and parameter validation together, as in
-[`minimax_h3/`](xllm_nodes/minimax_h3/). Define the ComfyUI nodes alongside
-[`minimax_h3_nodes.py`](xllm_nodes/minimax_h3_nodes.py) and list them in
-[`XLLMExtension.get_node_list`](xllm_nodes/nodes.py). Use the shared `SERVER`
+[`minimax_h3/`](xllm_nodes/minimax_h3/). Define nodes in the model's
+[`nodes.py`](xllm_nodes/minimax_h3/nodes.py). Export `NODES` with model-prefixed
+node IDs. [`XLLMExtension.get_node_list`](xllm_nodes/nodes.py) combines the lists.
+Keep local backend imports inside loader execution so Server Mode
+works without xLLM. For server nodes use the shared `SERVER`
 input and pass the model's `inputs` and `parameters` to
 [`execution.generate_video`](xllm_nodes/execution.py). It handles interruption
 and returns a native `VIDEO` and metadata for a single Base64 MP4 response.
+The `wan/` and `flux/` directories reserve the model layout only. Neither
+registers nodes or introduces a backend dependency.
