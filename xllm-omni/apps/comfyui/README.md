@@ -30,6 +30,10 @@ restart ComfyUI. From the xLLM repository root, run
 cp -R xllm-omni/apps/comfyui/xllm_nodes /path/to/ComfyUI/custom_nodes/
 ```
 
+ComfyUI loads custom nodes dynamically and may not add `custom_nodes` to the
+Python module search path. Use relative imports within `xllm_nodes` so the
+plugin works without changing `PYTHONPATH`.
+
 Use a ComfyUI version with the V3 API (`comfy_api.latest`), native `VIDEO`
 and MiniMax-H3 text encoding. ComfyUI already includes `torch` and `aiohttp`.
 
@@ -114,105 +118,3 @@ input and pass the model's `inputs` and `parameters` to
 and returns a native `VIDEO` and metadata for a single Base64 MP4 response.
 The `wan/` and `flux/` directories reserve the model layout only. Neither
 registers nodes or introduces a backend dependency.
-
-## Integrated Mode: MiniMax-H3
-
-Use the [joint audio/video API workflow](workflows/minimax_h3_integrated_api.json)
-with a ComfyUI version that includes `EmptyMiniMaxH3LatentAV` (tested against
-`cf82f2a`). Unlike Server Mode, this requires `xllm`, `xllm_omni`, Diffusers
-with MiniMax-H3 support and safetensors in ComfyUI's Python environment.
-
-For the original unquantized release, prepare the three native ComfyUI
-components offline from this directory (no model download):
-
-```bash
-python tools/prepare_minimax_h3.py /models/MiniMax-H3 /private/h3-models
-```
-
-Add the output `text_encoders` and `vae` directories to ComfyUI's extra model
-paths. The export includes the first 50 text layers and vision tower, video
-decoder only, and audio VAE. Allow about 58 GiB of output storage and ample
-host RAM. Pass `--native-dit` on the same invocation only for comparisons
-against ComfyUI's `UNETLoader` (another 62 GiB under `diffusion_models`).
-Use a fresh output directory. The integrated loader reads the original DiT.
-
-1. Set `XLLMH3Loader.transformer_dir` to the local unquantized Diffusers
-   `transformer/` directory containing `config.json` and either
-   `diffusion_pytorch_model.safetensors` or the corresponding index and shards.
-   A standalone ComfyUI checkpoint is not a Diffusers directory.
-2. Replace `clip_name` and both `vae_name` values with the matching ComfyUI
-   MiniMax-H3 text encoder, video VAE and audio VAE filenames. Use
-   `XLLMH3VideoVAELoader` for video, including with `--cpu-vae`: it delegates
-   to ComfyUI and disambiguates torch_npu's placement hook only on this VAE's
-   RMSNorm instances. Audio uses the standard `VAELoader`. This does not
-   patch native `UNETLoader` models: a native baseline on torch_npu needs
-   a ComfyUI and backend combination without the RMSNorm hook collision.
-3. Submit the graph as the `prompt` field to ComfyUI. `CLIPTextEncode` feeds
-   `KSampler` with CFG 1. The `MODEL` executes local xLLM DiT forwards; ComfyUI
-   owns the sampler loop and decodes both streams into a 24 fps video.
-
-This adapter targets one sample and one device (TP1/SP1). The workflow keeps
-16 of the 50 DiT blocks in CPU memory and transfers one at a time during each
-forward. Set `cpu_offload_blocks` to zero for full residency only when weights
-and activations fit. CPU execution is for small correctness tests.
-`ModelPatcher` accounts for file bytes of the selected checkpoint shards, not
-actual device residency. For the original 61.73 GiB DiT with 16 blocks offloaded,
-resident weights plus one staged block are estimated at 43.69 GiB. This is not
-a measured memory peak and excludes workspace, activations and runtime overhead.
-For a smoke check use 64x64, five frames and two steps; these settings do not
-measure production quality. For a native comparison replace only node 1 with
-`UNETLoader` (`unet_name=minimax_h3.safetensors`, `weight_dtype=default`).
-The standard multi-device xLLM server configuration does not apply here.
-References, keyframes, masks, control patches and quantized weights are not
-supported. Sampling cleanup releases the DiT before decoding. No xLLM server
-or HTTP generation endpoint participates in this workflow.
-
-### Adding an integrated loader
-
-Return a `MODEL` instead of a generated video. In the loader's `execute` method:
-
-```python
-from ..integrated.base import bind_model
-from .dit import LocalDiT, make_empty_patcher
-
-patcher = make_empty_patcher(path, dtype)  # model-specific ComfyUI shell
-return io.NodeOutput(bind_model(patcher, LocalDiT(path, dtype)))
-```
-
-Implement `LocalDiT` as an `IntegratedDiT` subclass. Call `super().__init__()`,
-set `dtype` and expose any metadata or preprocessing methods the model shell
-needs. Bind a fresh shell before cloning. Only the local backend loads DiT
-weights; keep its modules outside ComfyUI's parameter tree. The adapter owns
-model-specific validation, format conversion and device placement. For a
-Diffusers transformer, construct one `Checkpoint` from `integrated.checkpoint`.
-Pass its `size` to `ModelPatcher` and use `with checkpoint.open(self.check_interrupt)`
-in `load()` so placement and loading use the same unique shards. Use
-`single_device_parallel()` from `integrated.base` for local TP1/SP1 operations.
-Clones share a backend. ComfyUI's `pre_run()` selects one active patcher at a
-time; detaching an idle clone does not interrupt the active sampling run.
-
-- `load()` opens the backend on first use. Wrap pre-sampling work that needs
-  weights in `with self.execution():` as in [`minimax_h3/dit.py`](xllm_nodes/minimax_h3/dit.py).
-  `unload()` must also release a partial load. `bind_model` closes the backend
-  on sampling cleanup even without a detach, so external weights are released
-  before VAE placement. Detach, forward failure or interruption also closes it;
-  the next invocation loads it again. Explicit `close()` is idempotent.
-- `forward_step(x, timestep, **conditions)` runs one local DiT evaluation.
-  Handle `context`, `control`, `transformer_options` and extra conditions in
-  the adapter. Return the native prediction with matching device, dtype and
-  layout, whether a video tensor or separate video and audio streams.
-- Reject unsupported inputs explicitly. Interrupts are checked around local
-  execution; call `self.check_interrupt()` during long operations. Let errors
-  propagate without retries or HTTP fallback.
-
-### CPU regression checks
-
-From the repository root, use a CPU environment with ComfyUI (`cf82f2a`),
-its dependencies and pytest. Run the plugin independently of the native
-xLLM test runtime. No model downloads or server are needed. The H3 placement
-test also needs the Integrated Mode dependencies; it skips without `xllm_omni`.
-
-```bash
-PYTHONPATH="xllm-omni/apps/comfyui:$COMFYUI_DIR" python -m pytest --noconftest -q \
-  xllm-omni/tests/python/test_comfyui_integrated.py
-```
