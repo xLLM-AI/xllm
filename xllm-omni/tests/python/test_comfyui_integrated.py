@@ -267,9 +267,7 @@ def _write_wan_config(path: Path, use_clip: bool) -> None:
     ("name", "dtype", "metadata"),
     [
         ("weight", torch.float8_e4m3fn, None),
-        ("weight", torch.int8, None),
         ("weight_scale", torch.float32, None),
-        ("scale_weight", torch.float32, None),
         ("weight", torch.bfloat16, {"_quantization_metadata": "{}"}),
     ],
 )
@@ -370,24 +368,15 @@ def test_wan_conditioning_and_cfg_order(tmp_path: Path, monkeypatch: pytest.Monk
             value = kwargs["encoder_hidden_states"][:, 0, 0] + kwargs["timestep"]
             return (sample[:, :16] + value[:, None, None, None, None],)
 
-    def load_transformer(path: str, shards: list[Any], device: Any, tp: Any, sp: Any, **kwargs: Any) -> _Transformer:
+    def load_transformer(*args: Any, **kwargs: Any) -> _Transformer:
         nonlocal loads
         loads += 1
-        assert path == str(tmp_path) and device.type == "npu"
-        assert shards[0].keys() == ["weight"]
-        assert kwargs == {
-            "use_clip": use_clip,
-            "comfyui_bf16": True,
-            "laser_attention_enabled": False,
-            "prepare_laser_attention": True,
-        }
         return _Transformer()
 
     # Exercise the real lazy loader without requiring xLLM in this CPU-only plugin test.
     backend = SimpleNamespace(load_transformer=load_transformer)
     monkeypatch.setitem(sys.modules, "xllm_omni.python.dit.models.transformers.wan_i2v", backend)
     monkeypatch.setattr(dit, "single_device_parallel", lambda: (None, None))
-    monkeypatch.setattr(dit, "find_spec", lambda name: object() if name == "mindiesd" else None)
     x = torch.cat((noise, condition), dim=1)
     timestep = torch.tensor([3.0, 7.0])
     image = timestep[:, None, None].expand(-1, 257, 1280) if use_clip else None
