@@ -410,6 +410,16 @@ DECLARE_bool(dit_laser_attention_enabled);
 
 DECLARE_string(dit_h3_task_type);
 
+DECLARE_bool(dit_diffusion_accel_enabled);
+
+DECLARE_double(dit_diffusion_accel_threshold);
+
+DECLARE_double(dit_diffusion_accel_power);
+
+DECLARE_double(dit_diffusion_accel_raic_gain);
+
+DECLARE_bool(dit_diffusion_accel_log_steps);
+
 DECLARE_bool(use_audio_in_video);
 
 // --- kernel config ---

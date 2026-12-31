@@ -19,6 +19,7 @@ limitations under the License.
 #include <torch/torch.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <functional>
@@ -29,6 +30,7 @@ limitations under the License.
 #include <vector>
 
 #include "core/framework/config/dit_config.h"
+#include "core/framework/diffusion_accel/diffusion_accel.h"
 #include "core/framework/config/load_config.h"
 #include "core/framework/model/dit_model_output.h"
 #include "core/framework/model/dit_model_params.h"
@@ -62,6 +64,8 @@ class MiniMaxH3PipelineImpl final : public torch::nn::Module {
       : options_(context.get_tensor_options()),
         tp_group_(context.get_parallel_args().dit_tp_group_),
         vae_group_(context.get_parallel_args().dit_vae_group_),
+        sp_group_(context.get_parallel_args().dit_sp_group_),
+        cfg_group_(context.get_parallel_args().dit_cfg_group_),
         is_tp_driver_(tp_group_ == nullptr || tp_group_->rank() == 0),
         is_vae_parallel_enabled_(vae_group_ != nullptr &&
                                  vae_group_->world_size() > 1),
@@ -312,42 +316,60 @@ class MiniMaxH3PipelineImpl final : public torch::nn::Module {
       };
     }
 #endif
-    for (int64_t step = 0; step < scheduler_.timesteps().numel(); ++step) {
-      torch::Tensor video_timestep = scheduler_.timesteps()[step];
-      torch::Tensor audio_timestep = audio_scheduler_.timesteps()[step];
-      const double video_timestep_value =
-          video_timesteps_cpu[step].item<double>();
-      const double audio_timestep_value =
-          audio_timesteps_cpu[step].item<double>();
-      MiniMaxH3TimestepLayout timestep_layout =
-          build_minimax_h3_timestep_layout(layout,
-                                           video_timestep,
-                                           audio_timestep,
-                                           video_timestep_value,
-                                           audio_timestep_value);
-      MiniMaxH3TransformerOutput prediction =
-          transformer_->forward(video_rows,
-                                audio_rows,
-                                conditioning,
-                                timestep_layout.timesteps,
-                                timestep_layout.indices,
-                                layout.position_ids,
-                                layout.token_tags,
-                                layout.video_indices,
-                                layout.audio_indices,
-                                layout.text_indices,
-                                before_layer_cb,
-                                after_layer_cb);
-      video_rows = step_generated_rows(video_rows,
-                                       prediction.sample,
-                                       layout.num_condition_video_rows,
-                                       scheduler_,
-                                       video_timestep);
-      audio_rows = step_generated_rows(audio_rows,
-                                       prediction.audio_sample,
-                                       layout.num_condition_audio_rows,
-                                       audio_scheduler_,
-                                       audio_timestep);
+    const diffusion_accel::Config diffusion_accel_config =
+        resolve_diffusion_accel_config();
+    if (diffusion_accel_config.enabled) {
+      run_diffusion_accel_loop(diffusion_accel_config,
+                               layout,
+                               conditioning,
+                               video_timesteps_cpu,
+                               audio_timesteps_cpu,
+                               latent_frames,
+                               latent_height,
+                               latent_width,
+                               video_rows,
+                               audio_rows,
+                               before_layer_cb,
+                               after_layer_cb);
+    } else {
+      for (int64_t step = 0; step < scheduler_.timesteps().numel(); ++step) {
+        torch::Tensor video_timestep = scheduler_.timesteps()[step];
+        torch::Tensor audio_timestep = audio_scheduler_.timesteps()[step];
+        const double video_timestep_value =
+            video_timesteps_cpu[step].item<double>();
+        const double audio_timestep_value =
+            audio_timesteps_cpu[step].item<double>();
+        MiniMaxH3TimestepLayout timestep_layout =
+            build_minimax_h3_timestep_layout(layout,
+                                             video_timestep,
+                                             audio_timestep,
+                                             video_timestep_value,
+                                             audio_timestep_value);
+        MiniMaxH3TransformerOutput prediction =
+            transformer_->forward(video_rows,
+                                  audio_rows,
+                                  conditioning,
+                                  timestep_layout.timesteps,
+                                  timestep_layout.indices,
+                                  layout.position_ids,
+                                  layout.token_tags,
+                                  layout.video_indices,
+                                  layout.audio_indices,
+                                  layout.text_indices,
+                                  before_layer_cb,
+                                  after_layer_cb);
+        video_rows = step_generated_rows(video_rows,
+                                         prediction.sample,
+                                         layout.num_condition_video_rows,
+                                         scheduler_,
+                                         video_timestep);
+        audio_rows = step_generated_rows(audio_rows,
+                                         prediction.audio_sample,
+                                         layout.num_condition_audio_rows,
+                                         audio_scheduler_,
+                                         audio_timestep);
+      }
+
     }
 
     if (!is_video_vae_worker_) {
@@ -1337,6 +1359,150 @@ class MiniMaxH3PipelineImpl final : public torch::nn::Module {
         .contiguous();
   }
 
+  diffusion_accel::Config resolve_diffusion_accel_config() const {
+    const DiTConfig& config = DiTConfig::get_instance();
+    diffusion_accel::Config accel_config;
+    accel_config.enabled = config.dit_diffusion_accel_enabled();
+    accel_config.threshold = config.dit_diffusion_accel_threshold();
+    accel_config.power = config.dit_diffusion_accel_power();
+    accel_config.raic_gain = config.dit_diffusion_accel_raic_gain();
+    accel_config.log_steps = config.dit_diffusion_accel_log_steps();
+    return accel_config;
+  }
+
+  static diffusion_accel::ConsensusGroup make_diffusion_accel_consensus_group(
+      ProcessGroup* group) {
+    diffusion_accel::ConsensusGroup consensus;
+    if (group == nullptr) {
+      return consensus;
+    }
+    consensus.world_size = group->world_size();
+    if (consensus.world_size <= 1) {
+      return consensus;
+    }
+    consensus.allreduce_sum = [group](int64_t value) -> int64_t {
+      torch::Tensor flag = torch::tensor(
+          {value},
+          torch::TensorOptions().dtype(torch::kInt64).device(group->device()));
+      group->allreduce(flag);
+      return flag.to(torch::Device(torch::kCPU)).item<int64_t>();
+    };
+    return consensus;
+  }
+
+  static torch::Tensor diffusion_accel_time_grid(
+      const torch::Tensor& scheduler_timesteps) {
+    // scheduler_timesteps holds t_0..t_{N-1}; the terminal grid point is
+    // t_N = 1 - sigma_N = 1 for the MiniMax-H3 flow schedule.
+    torch::Tensor terminal = torch::ones({1}, scheduler_timesteps.options());
+    return torch::cat({scheduler_timesteps, terminal}, /*dim=*/0)
+        .to(torch::Device(torch::kCPU));
+  }
+
+  void run_diffusion_accel_loop(
+      const diffusion_accel::Config& accel_config,
+      const PackedLayout& layout,
+      const MiniMaxH3TransformerConditioning& conditioning,
+      const torch::Tensor& video_timesteps_cpu,
+      const torch::Tensor& audio_timesteps_cpu,
+      int64_t latent_frames,
+      int64_t latent_height,
+      int64_t latent_width,
+      torch::Tensor& video_rows,
+      torch::Tensor& audio_rows,
+      const std::function<void(int32_t)>& before_layer_cb,
+      const std::function<void(int32_t)>& after_layer_cb) {
+    diffusion_accel::DiffusionAccelerationStrategy strategy;
+    std::vector<diffusion_accel::ConsensusGroup> consensus_groups;
+    for (ProcessGroup* group : {sp_group_, cfg_group_}) {
+      diffusion_accel::ConsensusGroup consensus =
+          make_diffusion_accel_consensus_group(group);
+      if (consensus.world_size > 1) {
+        consensus_groups.emplace_back(std::move(consensus));
+      }
+    }
+    const int64_t accel_rank = tp_group_ != nullptr ? tp_group_->rank() : 0;
+    const int64_t accel_world =
+        tp_group_ != nullptr ? tp_group_->world_size() : 1;
+    const std::string request_id =
+        "h3-" + std::to_string(accel_rank) + "-" +
+        std::to_string(++diffusion_accel_request_counter_);
+    const int64_t condition_video_rows = layout.num_condition_video_rows;
+    const int64_t condition_audio_rows = layout.num_condition_audio_rows;
+    strategy.initialize(request_id,
+                        accel_config,
+                        diffusion_accel_time_grid(scheduler_.timesteps()),
+                        diffusion_accel_time_grid(audio_scheduler_.timesteps()),
+                        {condition_video_rows, condition_audio_rows},
+                        {latent_frames, latent_height / patch_h_,
+                         latent_width / patch_w_},
+                        std::move(consensus_groups),
+                        accel_rank,
+                        accel_world);
+    const int64_t accel_steps = scheduler_.timesteps().numel();
+    try {
+    for (int64_t step = 0; step < accel_steps; ++step) {
+      torch::Tensor video_timestep = scheduler_.timesteps()[step];
+      torch::Tensor audio_timestep = audio_scheduler_.timesteps()[step];
+      const double video_timestep_value =
+          video_timesteps_cpu[step].item<double>();
+      const double audio_timestep_value =
+          audio_timesteps_cpu[step].item<double>();
+      diffusion_accel::StepDecision decision = strategy.before_step(
+          step,
+          video_rows,
+          audio_rows,
+          nullptr,
+          [&]() -> std::pair<torch::Tensor, torch::Tensor> {
+            MiniMaxH3TimestepLayout timestep_layout =
+                build_minimax_h3_timestep_layout(layout,
+                                                 video_timestep,
+                                                 audio_timestep,
+                                                 video_timestep_value,
+                                                 audio_timestep_value);
+            MiniMaxH3TransformerOutput prediction = transformer_->forward(
+                video_rows,
+                audio_rows,
+                conditioning,
+                timestep_layout.timesteps,
+                timestep_layout.indices,
+                layout.position_ids,
+                layout.token_tags,
+                layout.video_indices,
+                layout.audio_indices,
+                layout.text_indices,
+                before_layer_cb,
+                after_layer_cb);
+            return std::make_pair(prediction.sample, prediction.audio_sample);
+          });
+      diffusion_accel::AfterStepResult after =
+          strategy.after_step(step, decision);
+      std::pair<torch::Tensor, torch::Tensor> next_rows =
+          strategy.scheduler_step(step,
+                                  video_rows,
+                                  audio_rows,
+                                  after.video_velocity,
+                                  after.audio_velocity,
+                                  video_timestep,
+                                  audio_timestep,
+                                  scheduler_,
+                                  audio_scheduler_);
+      video_rows = std::move(next_rows.first);
+      audio_rows = std::move(next_rows.second);
+      std::pair<torch::Tensor, torch::Tensor> corrected =
+          strategy.apply_correction(video_rows, audio_rows);
+      video_rows = std::move(corrected.first);
+      audio_rows = std::move(corrected.second);
+      strategy.verify_step(step);
+    }
+    } catch (...) {
+      strategy.reset();
+      throw;
+    }
+    strategy.log_summary();
+    strategy.reset();
+  }
+
   int64_t audio_channels_ = 2;
   int64_t video_tag_ = 0;
   int64_t text_tag_ = 1;
@@ -1360,6 +1526,9 @@ class MiniMaxH3PipelineImpl final : public torch::nn::Module {
 
   ProcessGroup* tp_group_ = nullptr;
   ProcessGroup* vae_group_ = nullptr;
+  ProcessGroup* sp_group_ = nullptr;
+  ProcessGroup* cfg_group_ = nullptr;
+  std::atomic<uint64_t> diffusion_accel_request_counter_{0};
   bool is_tp_driver_ = true;
   bool use_rolling_load_ = false;
   bool is_vae_parallel_enabled_ = false;

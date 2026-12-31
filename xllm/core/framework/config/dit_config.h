@@ -55,6 +55,11 @@ class DiTConfig final {
          "dit_debug_print",
          "dit_laser_attention_enabled",
          "dit_h3_task_type",
+         "dit_diffusion_accel_enabled",
+         "dit_diffusion_accel_threshold",
+         "dit_diffusion_accel_power",
+         "dit_diffusion_accel_raic_gain",
+         "dit_diffusion_accel_log_steps",
          "dit_generation_image_area_max",
          "dit_vae_image_size",
          "dit_enable_vae_tiling",
@@ -95,6 +100,16 @@ class DiTConfig final {
   PROPERTY(bool, dit_laser_attention_enabled) = false;
 
   PROPERTY(std::string, dit_h3_task_type) = "fl2va";
+
+  PROPERTY(bool, dit_diffusion_accel_enabled) = false;
+
+  PROPERTY(double, dit_diffusion_accel_threshold) = 0.3;
+
+  PROPERTY(double, dit_diffusion_accel_power) = 3.0;
+
+  PROPERTY(double, dit_diffusion_accel_raic_gain) = 1.0;
+
+  PROPERTY(bool, dit_diffusion_accel_log_steps) = false;
 
   PROPERTY(int64_t, dit_generation_image_area_max) = 0;
 
