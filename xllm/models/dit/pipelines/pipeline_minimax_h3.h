@@ -1381,11 +1381,13 @@ class MiniMaxH3PipelineImpl final : public torch::nn::Module {
       return consensus;
     }
     consensus.allreduce_sum = [group](int64_t value) -> int64_t {
+      // Use an fp32 scalar: existing xLLM allreduce call sites reduce
+      // floating-point tensors, so this is the conservative HCCL/c10d path.
       torch::Tensor flag = torch::tensor(
-          {value},
-          torch::TensorOptions().dtype(torch::kInt64).device(group->device()));
+          {static_cast<float>(value)},
+          torch::TensorOptions().dtype(torch::kFloat32).device(group->device()));
       group->allreduce(flag);
-      return flag.to(torch::Device(torch::kCPU)).item<int64_t>();
+      return static_cast<int64_t>(std::llround(flag.to(torch::Device(torch::kCPU)).item<float>()));
     };
     return consensus;
   }

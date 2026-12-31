@@ -188,6 +188,12 @@ class DiffusionAccelerationStrategy {
       throw std::invalid_argument("diffusion_accel: rank/world_size inconsistent");
     }
     cfg_ = config;
+    for (const auto& group : consensus_groups) {
+      if (group.world_size > 1 && !group.allreduce_sum) {
+        throw std::invalid_argument(
+            "diffusion_accel: consensus group with world_size > 1 needs allreduce_sum");
+      }
+    }
     consensus_groups_ = std::move(consensus_groups);
     rank_ = rank;
     world_size_ = world_size;
@@ -331,6 +337,7 @@ class DiffusionAccelerationStrategy {
     segment_closed_ = false;
     last_raic_applied_ = false;
     last_raic_valid_ = false;
+    last_raic_skip_reason_.clear();
     apply_done_ = false;
     full_video_shape_ = video_latent.sizes().vec();
     full_audio_shape_ = audio_latent.sizes().vec();
@@ -506,13 +513,23 @@ class DiffusionAccelerationStrategy {
       const int64_t segment_len = accum_video_.count;
       std::optional<std::pair<torch::Tensor, torch::Tensor>> correction;
       if (pending_state_valid_ && segment_len > 0) {
-        auto corr = compute_raic(step, gen_vv, gen_av);
+        std::string skip_reason;
+        auto corr = compute_raic(step, gen_vv, gen_av, &skip_reason);
         if (corr.has_value()) {
           correction = corr;
           pending_correction_ = corr;
           last_raic_applied_ = true;
           last_raic_valid_ = true;
+          last_raic_skip_reason_.clear();
+        } else {
+          last_raic_applied_ = false;
+          last_raic_valid_ = false;
+          last_raic_skip_reason_ = skip_reason;
         }
+      } else if (segment_len == 0) {
+        last_raic_skip_reason_ = "no_reuse_segment";
+      } else {
+        last_raic_skip_reason_ = "state_invalid";
       }
       last_segment_reuse_count_ = segment_len;
 
@@ -567,6 +584,7 @@ class DiffusionAccelerationStrategy {
     segment_closed_ = false;
     last_segment_reuse_count_ = 0;
     last_raic_applied_ = false;
+    last_raic_skip_reason_.clear();
 
     AfterStepResult result;
     result.video_velocity =
@@ -720,6 +738,7 @@ class DiffusionAccelerationStrategy {
           << ",\"threshold\":" << json_number(decision.threshold)
           << ",\"raic_applied\":" << (last_raic_applied_ ? "true" : "false")
           << ",\"raic_valid\":" << (last_raic_valid_ ? "true" : "false")
+          << ",\"raic_skip_reason\":\"" << json_escape(last_raic_skip_reason_) << "\""
           << ",\"segment_reuse_count\":" << last_segment_reuse_count_
           << ",\"video_time\":" << json_number(t_video_[step])
           << ",\"audio_time\":" << json_number(t_audio_[step])
@@ -1038,12 +1057,18 @@ class DiffusionAccelerationStrategy {
     }
     torch::Tensor x = generated_video_rows.reshape({batch, t, h, w, channels}).to(torch::kFloat32);
     const auto device = x.device();
-    torch::Tensor bt = dct_matrix(t).to(device);
-    torch::Tensor bh = dct_matrix(h).to(device);
-    torch::Tensor bw = dct_matrix(w).to(device);
-    torch::Tensor f = dct_along(x, bt, 1);
-    f = dct_along(f, bh, 2);
-    f = dct_along(f, bw, 3);
+    if (!dct_bt_.defined() || dct_bt_.device() != device || dct_t_ != t ||
+        dct_h_ != h || dct_w_ != w) {
+      dct_bt_ = dct_matrix(t).to(device);
+      dct_bh_ = dct_matrix(h).to(device);
+      dct_bw_ = dct_matrix(w).to(device);
+      dct_t_ = t;
+      dct_h_ = h;
+      dct_w_ = w;
+    }
+    torch::Tensor f = dct_along(x, dct_bt_, 1);
+    f = dct_along(f, dct_bh_, 2);
+    f = dct_along(f, dct_bw_, 3);
     torch::Tensor spec = torch::log1p(f.abs()).mean(/*dim=*/-1);
     torch::Tensor mean = spec.mean({1, 2, 3}, /*keepdim=*/true);
     torch::Tensor mean_sq = (spec * spec).mean({1, 2, 3}, /*keepdim=*/true);
@@ -1172,28 +1197,39 @@ class DiffusionAccelerationStrategy {
 
   // ------------------------------------------------------------------- RAIC
   std::optional<std::pair<torch::Tensor, torch::Tensor>> compute_raic(
-      int64_t step, const torch::Tensor& gen_vv, const torch::Tensor& gen_av) {
+      int64_t step,
+      const torch::Tensor& gen_vv,
+      const torch::Tensor& gen_av,
+      std::string* skip_reason) {
     std::vector<torch::Tensor> corrections;
     for (int modality = 0; modality < 2; ++modality) {
       const auto& anchors = modality == 0 ? video_anchors_ : audio_anchors_;
       const auto& times = modality == 0 ? t_video_ : t_audio_;
       const auto& acc = modality == 0 ? accum_video_ : accum_audio_;
       torch::Tensor vk = modality == 0 ? gen_vv : gen_av;
-      if (anchors.empty() || !acc.has || acc.count == 0) {
+      if (anchors.empty()) {
+        *skip_reason = "no_anchor";
+        return std::nullopt;
+      }
+      if (!acc.has || acc.count == 0) {
+        *skip_reason = "no_accumulated_reuse";
         return std::nullopt;
       }
       const Anchor& prev = anchors.back();
       const double gap = times[step] - prev.time;
       if (!std::isfinite(gap) || std::abs(gap) <= cfg_.time_epsilon) {
+        *skip_reason = "gap_too_small";
         return std::nullopt;
       }
       if (!same_shape(vk, acc.A.sizes())) {
+        *skip_reason = "shape_mismatch";
         return std::nullopt;
       }
       torch::Tensor err = acc.A - acc.B * prev.velocity -
                           (acc.S / gap) * (vk - prev.velocity);
       torch::Tensor corr = -cfg_.raic_gain * err;
       if (!all_finite(corr)) {
+        *skip_reason = "non_finite";
         return std::nullopt;
       }
       const double peak = std::max(prev.velocity.abs().max().item<double>(),
@@ -1201,6 +1237,7 @@ class DiffusionAccelerationStrategy {
       const double bound =
           (std::abs(acc.B) + std::abs(acc.S / gap) * 2.0) * std::max(peak, cfg_.eps);
       if (corr.abs().max().item<double>() > 4.0 * bound + cfg_.eps) {
+        *skip_reason = "bound_exceeded";
         return std::nullopt;
       }
       corrections.push_back(corr.detach());
@@ -1315,6 +1352,7 @@ class DiffusionAccelerationStrategy {
   Stage stage_ = Stage::kIdle;
   bool last_raic_applied_ = false;
   bool last_raic_valid_ = false;
+  std::string last_raic_skip_reason_;
   bool apply_done_ = false;
   std::string last_estimate_error_;
   torch::ScalarType latent_video_dtype_ = torch::kFloat32;
@@ -1326,6 +1364,14 @@ class DiffusionAccelerationStrategy {
   int64_t refresh_total_ = 0;
   int64_t reuse_total_ = 0;
   int64_t raic_total_ = 0;
+
+  // DCT bases are built once per (t, h, w, device) and reused across probes.
+  mutable torch::Tensor dct_bt_;
+  mutable torch::Tensor dct_bh_;
+  mutable torch::Tensor dct_bw_;
+  mutable int64_t dct_t_ = 0;
+  mutable int64_t dct_h_ = 0;
+  mutable int64_t dct_w_ = 0;
 };
 
 }  // namespace diffusion_accel
