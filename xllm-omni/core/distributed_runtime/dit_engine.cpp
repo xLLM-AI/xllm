@@ -78,13 +78,13 @@ DiTEngine::DiTEngine(const xllm::runtime::Options& options,
     transports_.emplace_back(std::make_unique<DiTWorkerTransport>(
         workers_->worker_transport(rank), options));
   }
-  const auto& video = DiTVideoConfig::get_instance();
-  if (video.uses_shared_encoder()) {
-    const std::string& mode = video.dit_video_encoder_parallel();
-    workers_per_encoder_group_ =
-        mode == "replicate"
-            ? world_size
-            : video.encoder_group_size(world_size, sizes.text_encoder_tp);
+  const auto& video_config = DiTVideoConfig::get_instance();
+  if (video_config.uses_shared_encoder()) {
+    const std::string& mode = video_config.dit_video_encoder_parallel();
+    workers_per_encoder_group_ = mode == "replicate"
+                                     ? world_size
+                                     : video_config.encoder_group_size(
+                                           world_size, sizes.text_encoder_tp);
     if (mode == "dp") {
       encoder_replicas_ = world_size / workers_per_encoder_group_;
     }
