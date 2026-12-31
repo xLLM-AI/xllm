@@ -22,6 +22,7 @@ _PIPELINES: dict[str, tuple[str, str]] = {
     "FluxPipeline": ("xllm_omni.python.dit.pipelines.flux", "FluxT2IPipeline"),
     "FluxFillPipeline": ("xllm_omni.python.dit.pipelines.flux", "FluxFillInpaintPipeline"),
     "FluxControlPipeline": ("xllm_omni.python.dit.pipelines.flux", "FluxControlT2IPipeline"),
+    "Flux3DistilledModularPipeline": ("xllm_omni.python.dit.pipelines.flux3", "Flux3T2IPipeline"),
     "MiniMaxH3ImagePipeline": ("xllm_omni.python.dit.pipelines.minimax_h3_image", "MiniMaxH3ImagePipeline"),
     "MiniMaxH3ModularPipeline": ("xllm_omni.python.dit.pipelines.minimax_h3", "MiniMaxH3Pipeline"),
     "QwenImageEditPipeline": ("xllm_omni.python.dit.pipelines.qwen_image_edit", "QwenImageEditPipeline"),
