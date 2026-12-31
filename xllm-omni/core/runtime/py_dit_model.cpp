@@ -27,7 +27,6 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
-#include "xllm-omni/core/framework/config/dit_config.h"
 #include "xllm-omni/core/framework/model_context/dit_model_context.h"
 #include "xllm-omni/core/framework/model_policy/dit_model_policy.h"
 #include "xllm/core/framework/parallel_state/parallel_state.h"
@@ -63,6 +62,24 @@ void bind_pipeline_collectives(const DiTPipelineOptions& options,
     args["tp_comm_name"] = make_comm_name(options.tp_comm_name);
   }
 #endif
+  if (options.sp_exchange_async != nullptr) {
+    args["sp_exchange_async"] =
+        py::cpp_function([sp = options.sp_exchange_async](
+                             const torch::Tensor& input, bool scatter_heads) {
+          const int32_t scatter_dim = scatter_heads ? 2 : 1;
+          const int32_t gather_dim = scatter_heads ? 1 : 2;
+          std::function<torch::Tensor()> work;
+          {
+            py::gil_scoped_release release;
+            work = xllm::parallel_state::all_to_all_4D(
+                input, scatter_dim, gather_dim, /*async_ops=*/true, sp);
+          }
+          return py::cpp_function([work = std::move(work)]() mutable {
+            py::gil_scoped_release release;
+            return work();
+          });
+        });
+  }
   if (options.encoder_tp.has_value()) {
     xllm::ProcessGroup* const group = *options.encoder_tp;
     args["encoder_tp"] =
@@ -144,7 +161,6 @@ py::dict build_generation_params(const DiTGenerationParams& params) {
 PyDiTModel::PyDiTModel(const DiTModelContext& context)
     : device_(context.tensor_options.device()) {
   const DiTPipelineOptions options = DiTModelPolicy::resolve(context);
-  const DiTModelCapabilities& capabilities = options.capabilities;
   const auto& parallel = context.parallel;
   xllm::ProcessGroup* const tp = parallel.tp.get();
   xllm::ProcessGroup* const sp = parallel.sp.get();
@@ -156,55 +172,18 @@ PyDiTModel::PyDiTModel(const DiTModelContext& context)
   py::object pipeline_class =
       py::module_::import("xllm_omni.python.dit.registry")
           .attr("get_pipeline_class")(context.model_type);
-  const DiTConfig& config = DiTConfig::get_instance();
   py::kwargs pipeline_args;
   for (const auto& [name, value] : options.kwargs) {
     pipeline_args[py::str(name)] = py::cast(value);
   }
   bind_pipeline_collectives(options, pipeline_args);
-  pipeline_args["laser_attention_enabled"] =
-      config.dit_laser_attention_enabled();
-#if defined(USE_NPU)
-  if (capabilities.sparse_attention && config.dit_sparse_attention_enabled()) {
-    py::dict rainfusion;
-    rainfusion["version"] = config.dit_sparse_attention_version();
-    rainfusion["sparsity"] = config.dit_sparse_attention_sparsity();
-    rainfusion["start_step"] = config.dit_sparse_attention_sparse_start_step();
-    pipeline_args["rainfusion"] = std::move(rainfusion);
-  }
-  if (capabilities.online_quantization) {
+  if (options.component_quantization) {
     py::dict quantization;
-    for (const char* component : {"transformer", "transformer_ref"}) {
-      if (!context.loader.has_component(component)) {
-        continue;
-      }
-      const xllm::QuantArgs& args = context.loader.get_quant_args(component);
-      if (!args.quant_method().empty() || !args.quant_descs().empty()) {
-        quantization[component] =
-            py::make_tuple(args.quant_method(), args.quant_descs());
-      }
+    for (const auto& [component, args] : *options.component_quantization) {
+      quantization[py::str(component)] =
+          py::make_tuple(args->quant_method(), args->quant_descs());
     }
     pipeline_args["component_quantization"] = std::move(quantization);
-    pipeline_args["w8a8_enabled"] = config.w8a8_dynamic_enabled();
-  }
-#endif
-  if (capabilities.sp_communication_overlap && group_size(sp) > 1 &&
-      config.dit_sp_communication_overlap()) {
-    pipeline_args["sp_exchange_async"] =
-        py::cpp_function([sp](const torch::Tensor& input, bool scatter_heads) {
-          const int32_t scatter_dim = scatter_heads ? 2 : 1;
-          const int32_t gather_dim = scatter_heads ? 1 : 2;
-          std::function<torch::Tensor()> work;
-          {
-            py::gil_scoped_release release;
-            work = xllm::parallel_state::all_to_all_4D(
-                input, scatter_dim, gather_dim, /*async_ops=*/true, sp);
-          }
-          return py::cpp_function([work = std::move(work)]() mutable {
-            py::gil_scoped_release release;
-            return work();
-          });
-        });
   }
   pipeline_ = pipeline_class(
       c10::str(device()),
@@ -253,12 +232,11 @@ PyDiTModel::PyDiTModel(const DiTModelContext& context)
         }));
   }
 #endif
-  if (config.enable_cache_dit() &&
-      capabilities.cache_dit == CacheDiTMode::PRELOAD) {
+  if (options.cache_dit == CacheDiTMode::PRELOAD) {
     py::module_::import("xllm_omni.python.dit.cache_dit.runtime")
         .attr("load_cache_dit")();
   }
-  if (capabilities.supports_cache_dit()) {
+  if (options.cache_dit != CacheDiTMode::DISABLED) {
     pipeline_.attr("set_cache_reduce_mean")(
         py::cpp_function([tp, sp](torch::Tensor stats) {
           py::gil_scoped_release release;

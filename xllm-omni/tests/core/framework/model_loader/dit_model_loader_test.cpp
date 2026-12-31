@@ -383,6 +383,79 @@ TEST_F(DiTModelLoaderTest, WorkerValidatesParallelismForSelectedPipeline) {
   EXPECT_DEATH(DiTModelPolicy::resolve(context), "FLUX.1 requires one rank");
 }
 
+TEST_F(DiTModelLoaderTest, FluxPreloadsCacheOnlyWhenEnabled) {
+  std::ofstream(model_path_ / "model_index.json") << R"json({
+    "_class_name": "FluxPipeline",
+    "transformer": ["diffusers", "FluxTransformer2DModel"]
+  })json";
+  const auto transformer = model_path_ / "transformer";
+  std::filesystem::create_directory(transformer);
+  std::ofstream(transformer / "model.safetensors");
+  std::ofstream(transformer / "config.json") << "{}";
+  DiTModelLoader loader(model_path_.string());
+  auto& config = DiTConfig::get_instance();
+  const bool saved = config.enable_cache_dit();
+  xllm::ScopeGuard restore([&] { config.enable_cache_dit(saved); });
+  config.enable_cache_dit(false);
+  EXPECT_EQ(pipeline_options(loader, DiTParallelArgs{}).cache_dit,
+            CacheDiTMode::ON_DEMAND);
+  config.enable_cache_dit(true);
+  EXPECT_EQ(pipeline_options(loader, DiTParallelArgs{}).cache_dit,
+            CacheDiTMode::PRELOAD);
+}
+
+TEST_F(DiTModelLoaderTest,
+       WanForwardsCheckpointQuantizationWithoutOnlineQuantization) {
+  std::ofstream(model_path_ / "model_index.json") << R"json({
+    "_class_name": "WanImageToVideoPipeline",
+    "transformer": ["diffusers", "WanTransformer3DModel"]
+  })json";
+  const auto transformer = model_path_ / "transformer";
+  std::filesystem::create_directory(transformer);
+  std::ofstream(transformer / "model.safetensors");
+  std::ofstream(transformer / "config.json") << "{}";
+  std::ofstream(transformer / "quant_desc.json")
+      << R"({"proj.weight":"W8A8_DYNAMIC"})";
+  DiTModelLoader loader(model_path_.string());
+  const auto options = pipeline_options(loader, DiTParallelArgs{});
+  EXPECT_FALSE(std::get<bool>(options.kwargs.at("w8a8_enabled")));
+  ASSERT_TRUE(options.component_quantization.has_value());
+  const auto* args = options.component_quantization->at("transformer");
+  EXPECT_EQ(args->quant_descs().at("proj.weight"), "W8A8_DYNAMIC");
+}
+
+TEST_F(DiTModelLoaderTest, WanResolvesSparseAttentionAndSpOverlapPerWorker) {
+  std::ofstream(model_path_ / "model_index.json")
+      << R"({"_class_name":"WanImageToVideoPipeline"})";
+  DiTModelLoader loader(model_path_.string());
+  auto& config = DiTConfig::get_instance();
+  const DiTConfig saved = config;
+  xllm::ScopeGuard restore([&] { config = saved; });
+  config.dit_sparse_attention_enabled(true);
+  config.dit_sparse_attention_sparse_start_step(3);
+  config.dit_sp_communication_overlap(true);
+  config.enable_cache_dit(true);
+  DiTParallelArgs parallel;
+  const auto single = pipeline_options(loader, parallel);
+  EXPECT_EQ(single.cache_dit, CacheDiTMode::ON_DEMAND);
+  EXPECT_EQ(single.sp_exchange_async, nullptr);
+  const auto& rainfusion =
+      std::get<DiTPipelineOptions::Dictionary>(single.kwargs.at("rainfusion"));
+  EXPECT_EQ(std::get<int64_t>(rainfusion.at("start_step")), 3);
+
+  parallel.world_size = 2;
+  parallel.sizes.sp = 2;
+  parallel.sp = std::make_unique<xllm::ProcessGroup>(
+      /*rank=*/0, parallel.sizes.sp, torch::kCPU);
+  EXPECT_EQ(pipeline_options(loader, parallel).sp_exchange_async,
+            parallel.sp.get());
+  config.dit_sp_communication_overlap(false);
+  config.dit_sparse_attention_enabled(false);
+  const auto dense = pipeline_options(loader, parallel);
+  EXPECT_EQ(dense.sp_exchange_async, nullptr);
+  EXPECT_EQ(dense.kwargs.count("rainfusion"), 0);
+}
+
 TEST_F(DiTModelLoaderTest, WanSelectsExpertsFromCheckpointComponents) {
   auto& config = DiTConfig::get_instance();
   const std::string saved = config.dit_vae_decode_dtype();
@@ -403,8 +476,8 @@ TEST_F(DiTModelLoaderTest, WanSelectsExpertsFromCheckpointComponents) {
     "_class_name": "WanImageToVideoPipeline",
     "transformer": ["diffusers", "WanTransformer3DModel"]
   })json";
-  const auto single =
-      pipeline_options(DiTModelLoader(model_path_.string()), parallel);
+  DiTModelLoader single_loader(model_path_.string());
+  const auto single = pipeline_options(single_loader, parallel);
   EXPECT_FALSE(std::get<bool>(single.kwargs.at("dual_transformer")));
   EXPECT_EQ(std::get<std::string>(single.kwargs.at("vae_decode_dtype")),
             "bf16");
@@ -416,8 +489,8 @@ TEST_F(DiTModelLoaderTest, WanSelectsExpertsFromCheckpointComponents) {
     "transformer": ["diffusers", "WanTransformer3DModel"],
     "transformer_2": ["diffusers", "WanTransformer3DModel"]
   })json";
-  const auto dual =
-      pipeline_options(DiTModelLoader(model_path_.string()), parallel);
+  DiTModelLoader dual_loader(model_path_.string());
+  const auto dual = pipeline_options(dual_loader, parallel);
   EXPECT_TRUE(std::get<bool>(dual.kwargs.at("dual_transformer")));
 }
 
@@ -476,6 +549,9 @@ TEST_F(DiTModelLoaderTest, QwenImageEditLoadsTransformerDtype) {
   EXPECT_EQ(std::get<int64_t>(options.kwargs.at("vae_image_size")),
             DiTConfig::get_instance().dit_vae_image_size());
   EXPECT_EQ(options.kwargs.count("vae_decode_dtype"), 0);
+  EXPECT_FALSE(options.component_quantization.has_value());
+  EXPECT_EQ(options.kwargs.count("w8a8_enabled"), 0);
+  EXPECT_EQ(options.cache_dit, CacheDiTMode::DISABLED);
 
   std::ofstream(transformer / "config.json") << R"({"dtype":"float16"})";
   EXPECT_EQ(DiTModelLoader(model_path_.string()).get_torch_dtype(), "float16");

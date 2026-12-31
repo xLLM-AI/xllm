@@ -40,10 +40,15 @@ enum class FluxTask : int8_t { TEXT_TO_IMAGE, FILL, CONTROL };
 
 template <FluxTask Task>
 class FluxPolicy final : public DiTModelPolicy {
- public:
-  FluxPolicy() : DiTModelPolicy({.cache_dit = CacheDiTMode::PRELOAD}) {}
-
  private:
+  CacheDiTMode cache_dit_mode() const override {
+    // Always install the cache reduction callback. Only enabled services
+    // import Cache-DiT during pipeline construction.
+    return DiTConfig::get_instance().enable_cache_dit()
+               ? CacheDiTMode::PRELOAD
+               : CacheDiTMode::ON_DEMAND;
+  }
+
   void configure_pipeline(const DiTModelContext& context,
                           DiTPipelineOptions& /*options*/) const override {
     const DiTConfig& config = DiTConfig::get_instance();

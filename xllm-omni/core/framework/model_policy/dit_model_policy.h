@@ -28,33 +28,31 @@ limitations under the License.
 namespace xllm {
 class Options;
 class ProcessGroup;
+class QuantArgs;
 }  // namespace xllm
 
 namespace xllm_omni {
 
 struct DiTModelContext;
 
-enum class CacheDiTMode : int8_t { UNSUPPORTED, ON_DEMAND, PRELOAD };
-
-class DiTModelCapabilities final {
- public:
-  bool supports_cache_dit() const {
-    return cache_dit != CacheDiTMode::UNSUPPORTED;
-  }
-
-  CacheDiTMode cache_dit = CacheDiTMode::UNSUPPORTED;
-  bool online_quantization = false;
-  bool sparse_attention = false;
-  bool sp_communication_overlap = false;
-};
+enum class CacheDiTMode : int8_t { DISABLED, ON_DEMAND, PRELOAD };
 
 // Per-worker arguments for the Python pipeline. Process groups are borrowed
 // from the worker. An engaged null group binds the single-rank implementation.
 struct DiTPipelineOptions {
-  using Value = std::variant<bool, int32_t, int64_t, uint64_t, std::string>;
+  using Dictionary =
+      std::unordered_map<std::string,
+                         std::variant<std::string, double, int64_t>>;
+  using Value =
+      std::variant<bool, int32_t, int64_t, uint64_t, std::string, Dictionary>;
+  using ComponentQuantization =
+      std::unordered_map<std::string, const xllm::QuantArgs*>;
 
-  DiTModelCapabilities capabilities;
   std::unordered_map<std::string, Value> kwargs;
+  // Metadata is consumed before the loader releases the component weights.
+  std::optional<ComponentQuantization> component_quantization;
+  CacheDiTMode cache_dit = CacheDiTMode::DISABLED;
+  xllm::ProcessGroup* sp_exchange_async = nullptr;
   std::optional<xllm::ProcessGroup*> encoder_tp;
   xllm::ProcessGroup* encoder_broadcast = nullptr;
   std::optional<xllm::ProcessGroup*> tp_broadcast;
@@ -75,23 +73,22 @@ class DiTModelPolicy {
   static DiTRequestPolicy resolve_request(const xllm::Options& options);
   static DiTPipelineOptions resolve(const DiTModelContext& context);
 
-  const DiTModelCapabilities& capabilities() const { return capabilities_; }
-
  protected:
   enum class PipelineOption : int8_t {
+    W8A8_DYNAMIC,
     VAE_DECODE_BF16,
     VAE_DECODE_FP16,
     RAINFUSION,
     VAE_DECODER_PARTITION,
   };
 
-  explicit DiTModelPolicy(DiTModelCapabilities capabilities = {})
-      : capabilities_(capabilities) {}
+  static xllm::ProcessGroup* async_exchange_group(xllm::ProcessGroup* sp);
   static void require_eager_single_request(const char* pipeline);
 
  private:
   static void validate_pipeline_options(const DiTModelPolicy* policy,
                                         bool python_npu);
+  virtual CacheDiTMode cache_dit_mode() const { return CacheDiTMode::DISABLED; }
   virtual bool supports_option(PipelineOption /*option*/) const {
     return false;
   }
@@ -99,8 +96,6 @@ class DiTModelPolicy {
                                   DiTPipelineOptions& options) const = 0;
   virtual DiTRequestPolicy make_request_policy(
       const xllm::Options& options) const = 0;
-
-  const DiTModelCapabilities capabilities_;
 };
 
 }  // namespace xllm_omni

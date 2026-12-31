@@ -30,16 +30,14 @@ namespace {
 constexpr int32_t kWanSpatialCompressionRatio = 8;
 
 class WanI2VPolicy final : public DiTModelPolicy {
- public:
-  WanI2VPolicy()
-      : DiTModelPolicy({.cache_dit = CacheDiTMode::ON_DEMAND,
-                        .online_quantization = true,
-                        .sparse_attention = true,
-                        .sp_communication_overlap = true}) {}
-
  private:
+  CacheDiTMode cache_dit_mode() const override {
+    return CacheDiTMode::ON_DEMAND;
+  }
+
   bool supports_option(PipelineOption option) const override {
-    return option == PipelineOption::VAE_DECODE_BF16;
+    return option == PipelineOption::W8A8_DYNAMIC ||
+           option == PipelineOption::VAE_DECODE_BF16;
   }
 
   void configure_pipeline(const DiTModelContext& context,
@@ -63,6 +61,10 @@ class WanI2VPolicy final : public DiTModelPolicy {
           << "Python Wan RainFusion requires 128-token blocks";
       CHECK_EQ(config.dit_sparse_attention_mask_refresh_steps(), 1)
           << "Python Wan RainFusion recomputes the mask on each call";
+      options.kwargs["rainfusion"] = DiTPipelineOptions::Dictionary{
+          {"version", config.dit_sparse_attention_version()},
+          {"sparsity", config.dit_sparse_attention_sparsity()},
+          {"start_step", config.dit_sparse_attention_sparse_start_step()}};
     }
     CHECK(parallel.sizes.cfg == 1 && parallel.sizes.dp == 1 &&
           parallel.sizes.text_encoder_tp == 1)
@@ -70,6 +72,7 @@ class WanI2VPolicy final : public DiTModelPolicy {
     CHECK(parallel.sizes.vae == 1 || parallel.vae.get() != nullptr)
         << "Python Wan I2V requires a VAE group when vae_size > 1";
 
+    options.sp_exchange_async = async_exchange_group(parallel.sp.get());
     options.kwargs["vae_decode_dtype"] = config.dit_vae_decode_dtype();
     options.kwargs["dual_transformer"] = dual_transformer;
     options.tp_comm_name = parallel.tp.get();

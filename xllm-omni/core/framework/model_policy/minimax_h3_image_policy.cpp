@@ -29,9 +29,6 @@ namespace xllm_omni::policies {
 namespace {
 
 class MiniMaxH3ImagePolicy final : public DiTModelPolicy {
- public:
-  MiniMaxH3ImagePolicy() : DiTModelPolicy({.sp_communication_overlap = true}) {}
-
  private:
   void configure_pipeline(const DiTModelContext& context,
                           DiTPipelineOptions& options) const override {
@@ -53,6 +50,7 @@ class MiniMaxH3ImagePolicy final : public DiTModelPolicy {
     CHECK(context.loader.get_quant_args("transformer").quant_method().empty())
         << "MiniMax-H3-Image requires floating point weights";
 
+    options.sp_exchange_async = async_exchange_group(parallel.sp.get());
     options.encoder_tp = parallel.world.get();
     options.tp_collectives = parallel.tp.get();
   }

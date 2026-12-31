@@ -58,11 +58,11 @@ const DiTModelPolicy* find_policy(const std::string& model_type) {
 // Only build the diagnostic on rejection. Feature support may still depend
 // on the checkpoint components and worker topology.
 std::string supported_pipelines(
-    const std::function<bool(const DiTModelCapabilities&)>& supports = {}) {
+    const std::function<bool(const DiTModelPolicy&)>& supports = {}) {
   std::vector<std::string> names;
   names.reserve(policy_table().size());
   for (const auto& [name, policy] : policy_table()) {
-    if (!supports || supports(policy->capabilities())) {
+    if (!supports || supports(*policy)) {
       names.emplace_back(name);
     }
   }
@@ -70,13 +70,26 @@ std::string supported_pipelines(
   return absl::StrJoin(names, ", ");
 }
 
+DiTPipelineOptions::ComponentQuantization component_quantization(
+    const DiTModelLoader& loader) {
+  DiTPipelineOptions::ComponentQuantization components;
+  for (const char* name : {"transformer", "transformer_ref"}) {
+    if (!loader.has_component(name)) {
+      continue;
+    }
+    const xllm::QuantArgs& args = loader.get_quant_args(name);
+    if (!args.quant_method().empty() || !args.quant_descs().empty()) {
+      components.emplace(name, &args);
+    }
+  }
+  return components;
+}
+
 }  // namespace
 
 void DiTModelPolicy::validate_pipeline_options(const DiTModelPolicy* policy,
                                                bool python_npu) {
   const auto& config = DiTConfig::get_instance();
-  const DiTModelCapabilities capabilities =
-      policy ? policy->capabilities() : DiTModelCapabilities{};
   const auto supports = [policy](PipelineOption option) {
     return policy != nullptr && policy->supports_option(option);
   };
@@ -89,24 +102,39 @@ void DiTModelPolicy::validate_pipeline_options(const DiTModelPolicy* policy,
         << "dit_vae_decode_dtype=fp16 requires Python MiniMax-H3 on Ascend NPU";
   }
   if (config.w8a8_dynamic_enabled()) {
-    CHECK(python_npu && capabilities.online_quantization)
+    const auto supports_w8a8 = [](const DiTModelPolicy& candidate) {
+      return candidate.supports_option(PipelineOption::W8A8_DYNAMIC);
+    };
+    CHECK(python_npu && policy != nullptr && supports_w8a8(*policy))
         << "dit_online_quantization=w8a8_dynamic requires a Python pipeline "
            "that implements it on Ascend NPU: "
-        << supported_pipelines(&DiTModelCapabilities::online_quantization);
+        << supported_pipelines(supports_w8a8);
   }
   if (config.dit_minimax_h3_rainfusion_enabled()) {
     CHECK(python_npu && supports(PipelineOption::RAINFUSION))
         << "RainFusion requires Python MiniMax-H3 on Ascend NPU";
   }
   if (config.enable_cache_dit()) {
-    CHECK(capabilities.supports_cache_dit())
+    const auto supports_cache_dit = [](const DiTModelPolicy& candidate) {
+      return candidate.cache_dit_mode() != CacheDiTMode::DISABLED;
+    };
+    CHECK(policy != nullptr && supports_cache_dit(*policy))
         << "Cache-DiT requires a Python pipeline that implements it: "
-        << supported_pipelines(&DiTModelCapabilities::supports_cache_dit);
+        << supported_pipelines(supports_cache_dit);
   }
   if (config.dit_minimax_h3_vae_decoder_partition()) {
     CHECK(supports(PipelineOption::VAE_DECODER_PARTITION))
         << "dit_minimax_h3_vae_decoder_partition requires Python MiniMax-H3";
   }
+}
+
+xllm::ProcessGroup* DiTModelPolicy::async_exchange_group(
+    xllm::ProcessGroup* sp) {
+  if (sp != nullptr && sp->world_size() > 1 &&
+      DiTConfig::get_instance().dit_sp_communication_overlap()) {
+    return sp;
+  }
+  return nullptr;
 }
 
 // Every Python DiT pipeline runs one request at a time without graph capture.
@@ -131,8 +159,15 @@ DiTPipelineOptions DiTModelPolicy::resolve(const DiTModelContext& context) {
       << " for model_impl=" << context.model_impl << " on "
       << context.tensor_options.device();
   DiTPipelineOptions options;
-  options.capabilities = policy->capabilities();
   policy->configure_pipeline(context, options);
+  const DiTConfig& config = DiTConfig::get_instance();
+  options.kwargs["laser_attention_enabled"] =
+      config.dit_laser_attention_enabled();
+  options.cache_dit = policy->cache_dit_mode();
+  if (policy->supports_option(PipelineOption::W8A8_DYNAMIC)) {
+    options.kwargs["w8a8_enabled"] = config.w8a8_dynamic_enabled();
+    options.component_quantization = component_quantization(context.loader);
+  }
   return options;
 }
 

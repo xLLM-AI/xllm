@@ -39,15 +39,14 @@ namespace xllm_omni::policies {
 namespace {
 
 class MiniMaxH3Policy final : public DiTModelPolicy {
- public:
-  MiniMaxH3Policy()
-      : DiTModelPolicy({.cache_dit = CacheDiTMode::ON_DEMAND,
-                        .online_quantization = true,
-                        .sp_communication_overlap = true}) {}
-
  private:
+  CacheDiTMode cache_dit_mode() const override {
+    return CacheDiTMode::ON_DEMAND;
+  }
+
   bool supports_option(PipelineOption option) const override {
-    return option == PipelineOption::VAE_DECODE_FP16 ||
+    return option == PipelineOption::W8A8_DYNAMIC ||
+           option == PipelineOption::VAE_DECODE_FP16 ||
            option == PipelineOption::RAINFUSION ||
            option == PipelineOption::VAE_DECODER_PARTITION;
   }
@@ -91,6 +90,7 @@ class MiniMaxH3Policy final : public DiTModelPolicy {
           parallel.vae.get() != nullptr)
         << "Python MiniMax-H3 requires the configured TP, SP and VAE groups";
 
+    options.sp_exchange_async = async_exchange_group(parallel.sp.get());
     options.kwargs["video_vae_fp16"] = config.dit_vae_decode_dtype() == "fp16";
     options.kwargs["rainfusion_enabled"] =
         config.dit_minimax_h3_rainfusion_enabled();
