@@ -17,6 +17,7 @@
 import asyncio
 import base64
 import json
+from importlib.util import find_spec
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -24,17 +25,15 @@ from types import SimpleNamespace
 import pytest
 import torch
 from PIL import Image
-from xllm_nodes import comfy_entrypoint
 
-pytest.importorskip("comfy", reason="Add the ComfyUI checkout to PYTHONPATH to run node tests")
-
-import av
-from aiohttp import web
-from aiohttp.test_utils import TestServer
-from comfy.cli_args import args
+pytestmark = pytest.mark.skipif(
+    find_spec("comfy") is None or find_spec("xllm_nodes") is None, reason="requires the standalone ComfyUI environment"
+)
 
 
 def _encoded_video() -> str:
+    import av
+
     buffer = BytesIO()
     with av.open(buffer, mode="w", format="mp4") as container:
         stream = container.add_stream("mpeg4", rate=16)
@@ -46,6 +45,8 @@ def _encoded_video() -> str:
 
 @pytest.mark.parametrize("version", ["21", "22"])
 def test_wan_node(version: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from comfy.cli_args import args
+
     # ComfyUI selects the device when its server module is imported.
     monkeypatch.setattr(args, "cpu", True)
     asyncio.run(_run_node(version, tmp_path, monkeypatch))
@@ -53,14 +54,17 @@ def test_wan_node(version: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
 
 async def _run_node(version: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import folder_paths
+    from aiohttp import web
+    from aiohttp.test_utils import TestServer
     from comfy_api.latest import InputImpl
     from server import PromptServer
+    from xllm_nodes import comfy_entrypoint
 
     monkeypatch.setattr(folder_paths, "get_temp_directory", lambda: str(tmp_path))
     monkeypatch.setattr(PromptServer, "instance", SimpleNamespace(loop=asyncio.get_running_loop()), raising=False)
     extension = await comfy_entrypoint()
     nodes = {node.define_schema().node_id: node for node in await extension.get_node_list()}
-    workflow = Path(__file__).parents[2] / "workflows" / f"wan{version}_i2v_api.json"
+    workflow = Path(__file__).resolve().parents[2] / "apps/comfyui/workflows" / f"wan{version}_i2v_api.json"
     graph = json.loads(workflow.read_text())
     generation = graph["3"]
     node = nodes[generation["class_type"]]

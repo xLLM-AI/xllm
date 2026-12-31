@@ -17,6 +17,7 @@
 import base64
 import json
 import math
+from importlib.util import find_spec
 from io import BytesIO
 from pathlib import Path
 from typing import Any
@@ -24,11 +25,15 @@ from typing import Any
 import pytest
 import torch
 from PIL import Image
-from xllm_nodes.wan.request import build_input, build_parameters
+
+if find_spec("xllm_nodes") is None:
+    pytestmark = pytest.mark.skip(reason="Add xllm-omni/apps/comfyui to PYTHONPATH to run Wan request tests")
+else:
+    from xllm_nodes.wan.request import build_input, build_parameters
 
 
 def _settings(workflow: str) -> dict[str, Any]:
-    path = Path(__file__).parents[2] / "workflows" / workflow
+    path = Path(__file__).resolve().parents[2] / "apps/comfyui/workflows" / workflow
     graph = json.loads(path.read_text())
     inputs = next(node["inputs"] for node in graph.values() if node["class_type"].startswith("XLLMWan"))
     return {key: value for key, value in inputs.items() if key not in ("image", "server", "prompt", "negative_prompt")}
