@@ -16,8 +16,10 @@ limitations under the License.
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <vector>
 
+#include "core/common/types.h"
 #include "disagg_pd.pb.h"
 
 namespace xllm {
@@ -37,5 +39,13 @@ void append_pd_kv_transfer_groups(
 void append_pd_kv_transfer_groups(const KVCacheState& kv_state,
                                   bool include_linear_state,
                                   proto::DisaggGenerationsRequest* request);
+
+// Decode peer slots before the local sequence has necessarily grown.
+std::optional<TransferKVInfo> decode_pd_push_destination(
+    const proto::DisaggResponse& response,
+    int32_t kv_split_size);
+
+std::vector<KVTransferMapping> decode_pd_pull_source(
+    const proto::DisaggGenerationsRequest& request);
 
 }  // namespace xllm

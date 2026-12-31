@@ -19,17 +19,19 @@ limitations under the License.
 #include <atomic>
 #include <functional>
 #include <memory>
-#include <optional>
+#include <string>
+#include <utility>
 #include <vector>
 
 #include "api_service/api_service_impl.h"
 #include "api_service/call.h"
-#include "api_service/generation_master.h"
 #include "api_service/non_stream_call.h"
+#include "core/framework/request/request_output.h"
 #include "rerank.pb.h"
 
 namespace xllm {
 
+class Master;
 class MasterManager;
 
 using RerankCall = NonStreamCall<proto::RerankRequest, proto::RerankResponse>;
@@ -100,9 +102,6 @@ class RerankServiceImpl : public APIServiceImpl<RerankCall> {
   virtual void process_async_impl(std::shared_ptr<RerankCall> call);
 
  protected:
-  std::optional<GenerationMaster> get_model_master(
-      const std::string& model) const;
-
   DISALLOW_COPY_AND_ASSIGN(RerankServiceImpl);
   std::shared_ptr<MasterManager> master_manager_;
 };

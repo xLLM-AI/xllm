@@ -15,15 +15,9 @@
 cc_library(
   NAME
     omni_model
-  TYPE
-    OBJECT
   HDRS
     dit_model_output.h
     dit_model_params.h
-    dit_model_policy.h
-  SRCS
-    dit_model_policy.cpp
   DEPS
     :omni_sdk
-    :omni_model_context
 )

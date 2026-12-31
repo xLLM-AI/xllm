@@ -49,11 +49,14 @@ void Options::resolve_prefill_options() {
                                      /*enable_fair_budget=*/false);
   max_tokens_per_chunk_for_prefill(
       static_cast<int32_t>(prefill_policy.chunk_tokens()));
-  // Suffix proposes tokens only during generation. A shared launch config
-  // must not replace the pooling worker with a speculative decoder.
-  if ((task_type() == "embed" || task_type() == "mm_embed") &&
-      SpeculativeConfig::is_suffix_algorithm(speculative_algorithm())) {
-    num_speculative_tokens(0);
+  if (task_type() == "embed" || task_type() == "mm_embed") {
+    if (SpeculativeConfig::is_suffix_algorithm(speculative_algorithm())) {
+      num_speculative_tokens(0);
+    }
+    if (num_speculative_tokens() == 0 && enable_schedule_overlap()) {
+      LOG(WARNING) << "Disable schedule overlap for embedding tasks.";
+      enable_schedule_overlap(false);
+    }
   }
   if (task_type() == "mm_embed") {
     enable_chunked_prefill(false);
@@ -140,7 +143,7 @@ void Options::validate(std::string_view model_type) const {
   CHECK(!is_python || !enable_attn_dp_weight_sharding() ||
         is_glm5_2_family(model_type))
       << "--enable_attn_dp_weight_sharding only supports Python GLM MLA models";
-  if (model_type == kDeepseekV41DSparkModelType) {
+  if (model_type == "deepseek_v41_dspark") {
     CHECK(is_python)
         << "DeepSeek-V4.1 DSpark requires the Python model implementation.";
   }
@@ -255,7 +258,7 @@ std::string Options::to_string() const {
      << ", model_impl: " << model_impl()
      << ", extension_impl: " << extension_impl()
      << ", draft_model_path: " << draft_model_path().value_or("null")
-     << ", backend: " << backend()
+     << ", multimodal: " << multimodal()
      << ", limit_image_per_prompt: " << limit_image_per_prompt()
      << ", audio_max_upload_file_mb: " << audio_max_upload_file_mb()
      << ", audio_max_decode_duration_s: " << audio_max_decode_duration_s()

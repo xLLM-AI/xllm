@@ -15,18 +15,20 @@ limitations under the License.
 
 #include <glog/logging.h>
 
-#include "core/kernels/npu/aclnn/pytorch_npu_helper.hpp"
+#include <optional>
+
 #include "core/kernels/npu/npu_ops_api.h"
-#include "core/kernels/npu/utils.h"
+#include "csrc/npu/aclnn/pytorch_npu_helper.hpp"
+#include "csrc/npu/utils.h"
 
 namespace {
 
-c10::optional<torch::Tensor> to_c10_optional_tensor(
+std::optional<torch::Tensor> defined_tensor_or_nullopt(
     const std::optional<torch::Tensor>& tensor_opt) {
   if (tensor_opt.has_value() && tensor_opt.value().defined()) {
     return tensor_opt.value();
   }
-  return c10::nullopt;
+  return std::nullopt;
 }
 
 }  // namespace
@@ -52,15 +54,15 @@ torch::Tensor npu_recurrent_gated_delta_rule(
   CHECK(scale.has_value())
       << "recurrent_gated_delta_rule requires a valid scale value";
 
-  c10::optional<torch::Tensor> beta_tensor = to_c10_optional_tensor(beta);
-  c10::optional<torch::Tensor> actual_seq_lengths_tensor =
-      to_c10_optional_tensor(actual_seq_lengths);
-  c10::optional<torch::Tensor> ssm_state_indices_tensor =
-      to_c10_optional_tensor(ssm_state_indices);
-  c10::optional<torch::Tensor> num_accepted_tokens_tensor =
-      to_c10_optional_tensor(num_accepted_tokens);
-  c10::optional<torch::Tensor> g_tensor = to_c10_optional_tensor(g);
-  c10::optional<torch::Tensor> gk_tensor = to_c10_optional_tensor(gk);
+  std::optional<torch::Tensor> beta_tensor = defined_tensor_or_nullopt(beta);
+  std::optional<torch::Tensor> actual_seq_lengths_tensor =
+      defined_tensor_or_nullopt(actual_seq_lengths);
+  std::optional<torch::Tensor> ssm_state_indices_tensor =
+      defined_tensor_or_nullopt(ssm_state_indices);
+  std::optional<torch::Tensor> num_accepted_tokens_tensor =
+      defined_tensor_or_nullopt(num_accepted_tokens);
+  std::optional<torch::Tensor> g_tensor = defined_tensor_or_nullopt(g);
+  std::optional<torch::Tensor> gk_tensor = defined_tensor_or_nullopt(gk);
   float scale_value = static_cast<float>(scale.value());
   torch::Tensor output = torch::empty_like(value);
 

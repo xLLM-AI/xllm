@@ -16,7 +16,6 @@ export HCCL_IF_BASE_PORT=43432
 
 xllm serve /path/to/Qwen3-VL-8B-Instruct \
   --model_id=Qwen3-VL-8B-Instruct \
-  --backend=vlm \
   --model_impl=python \
   --npu_kernel_backend=TORCH \
   --enable_graph=true \

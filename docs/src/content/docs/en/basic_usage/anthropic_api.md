@@ -184,7 +184,7 @@ if tool_uses:
 
 ### Images in tool results
 
-Serve a vision-language model with `--backend=vlm`. When a tool returns a screenshot, put the block returned by `image_result(block.id, png_path)` in the next user message’s `content` array. Keep the assistant’s original tool call in the history.
+Serve a vision-language model. When a tool returns a screenshot, put the block returned by `image_result(block.id, png_path)` in the next user message’s `content` array. Keep the assistant’s original tool call in the history.
 
 ```python
 import base64
@@ -276,7 +276,7 @@ claude --model "${MODEL}"
 | `tools`, `tool_choice` | Function definitions and choice (`auto`, `none`, `any`, or `tool` with a name); output quality depends on the model/parser. |
 | `chat_template_kwargs` | xLLM extension for model-specific template options. |
 
-- For image input, serve a vision-language model with `--backend=vlm`. In a user message, put `image` blocks alongside `text` blocks or inside a `tool_result.content` array with the matching `tool_use_id`. Set `source.type` to `base64`, `source.media_type` to `image/png` or `image/jpeg`, and `source.data` to the base64 payload without a data URL prefix. For a remote image, use `source.type="url"` and set `source.url` to the image URL. The token count includes the model's expanded image tokens.
+- For image input, serve a vision-language model. In a user message, put `image` blocks alongside `text` blocks or inside a `tool_result.content` array with the matching `tool_use_id`. Set `source.type` to `base64`, `source.media_type` to `image/png` or `image/jpeg`, and `source.data` to the base64 payload without a data URL prefix. For a remote image, use `source.type="url"` and set `source.url` to the image URL. The token count includes the model's expanded image tokens.
 - The LLM backend rejects images. Tool references in tool results are unsupported on both backends.
 - Non-empty `output_config.format.schema` constraints and `kv_transfer_params` are unsupported and return HTTP 400. Accepted tool schemas do not imply constrained JSON generation.
 - `stop_reason="end_turn"` means generation ended normally, `max_tokens` indicates a length limit, and `tool_use` indicates a tool call.

@@ -54,6 +54,7 @@ namespace py = pybind11;
 #include "core/framework/config/scheduler_config.h"
 #include "core/framework/config/service_config.h"
 #include "core/framework/config/speculative_config.h"
+#include "core/framework/model_loader/hf_model_config.h"
 #if defined(USE_NPU) || defined(USE_MLU) || defined(USE_DCU)
 #include "core/framework/transfer/mooncake_transfer_engine.h"
 #endif
@@ -133,7 +134,6 @@ Options create_options(const std::string& instance_name, bool is_local) {
       .extension_impl(execution_config.extension_impl())
       .task_type(model_config.task())
       .draft_model_path(speculative_config.draft_model())
-      .backend(model_config.backend())
       .limit_image_per_prompt(model_config.limit_image_per_prompt())
       .audio_max_upload_file_mb(model_config.audio_max_upload_file_mb())
       .audio_max_decode_duration_s(model_config.audio_max_decode_duration_s())
@@ -264,7 +264,7 @@ Options create_options(const std::string& instance_name, bool is_local) {
   return options;
 }
 
-void validate_config(const std::string& model_type) {
+void validate_config(const ResolvedModel& model) {
   ModelConfig& model_config = ModelConfig::get_instance();
   LoadConfig& load_config = LoadConfig::get_instance();
   KVCacheConfig& kv_cache_config = KVCacheConfig::get_instance();
@@ -277,7 +277,7 @@ void validate_config(const std::string& model_type) {
   ExecutionConfig& execution_config = ExecutionConfig::get_instance();
 
   validate_kv_cache_store_config(
-      model_type, model_config, kv_cache_config, kv_cache_store_config);
+      model, model_config, kv_cache_config, kv_cache_store_config);
 
   if (model_config.max_encoder_cache_size() < 0) {
     LOG(FATAL) << "max_encoder_cache_size must be >= 0.";
@@ -286,24 +286,20 @@ void validate_config(const std::string& model_type) {
     LOG(FATAL) << "max_processor_cache_items must be >= 0.";
   }
 #if defined(USE_MLU)
-  // Disable enable_schedule_overlap for VLM models on MLU backend
-  if (scheduler_config.enable_schedule_overlap() &&
-      model_config.backend() == "vlm") {
+  if (scheduler_config.enable_schedule_overlap() && model.multimodal) {
     LOG(WARNING) << "enable_schedule_overlap is not supported for VLM models "
                     "on MLU backend. "
                  << "Disabling enable_schedule_overlap.";
     scheduler_config.enable_schedule_overlap(false);
   }
   // TODO: support other block sizes in the future
-  if (kv_cache_config.block_size() != 16 && kv_cache_config.block_size() != 1 &&
-      (model_config.backend() == "llm" || model_config.backend() == "vlm")) {
+  if (kv_cache_config.block_size() != 16 && kv_cache_config.block_size() != 1) {
     LOG(FATAL) << "Currently, block_size must be 16 for MLU backend, we will "
                   "support other block sizes in the future.";
   }
   if (disagg_pd_config.enable_disagg_pd()) {
-    if (model_config.backend() != "llm") {
-      LOG(FATAL) << "MLU disaggregated PD only supports backend=llm.";
-    }
+    CHECK(!model.multimodal)
+        << "MLU disaggregated PD requires a text-only model.";
     disagg_pd_config.normalize_mlu(kv_cache_config, scheduler_config);
   }
 #endif
@@ -316,18 +312,16 @@ void validate_config(const std::string& model_type) {
                    << "Disabling enable_schedule_overlap.";
       scheduler_config.enable_schedule_overlap(false);
     }
-    if (model_config.backend() != "llm") {
-      LOG(FATAL) << "DCU disaggregated PD only supports backend=llm.";
-    }
+    CHECK(!model.multimodal)
+        << "DCU disaggregated PD requires a text-only model.";
     disagg_pd_config.normalize_dcu(scheduler_config);
   }
 #endif
 
 #if defined(USE_NPU)
-  CHECK(!load_config.enable_vmm_weights() || model_config.backend() == "llm" ||
-        (model_config.backend() == "vlm" &&
-         ModelConfig::is_python_model_impl(model_config.model_impl())))
-      << "Weight VMM requires the LLM backend or Python VLM models.";
+  CHECK(!load_config.enable_vmm_weights() || !model.multimodal ||
+        ModelConfig::is_python_model_impl(model_config.model_impl()))
+      << "Weight VMM requires a text-only model or a Python multimodal model.";
   CHECK(!load_config.enable_vmm_weights() ||
         kv_cache_config.enable_vmm_kvcache() || kv_cache_config.vmm_elastic())
       << "Weight-only VMM requires --vmm_elastic=true so ordinary KV cache "
@@ -359,7 +353,7 @@ void validate_config(const std::string& model_type) {
 
 }  // namespace
 
-std::optional<Options> prepare_server_options(const std::string& model_type) {
+std::optional<Options> prepare_server_options(const ResolvedModel& model) {
   LoadConfig& load_config = LoadConfig::get_instance();
   KVCacheConfig& kv_cache_config = KVCacheConfig::get_instance();
   SchedulerConfig& scheduler_config = SchedulerConfig::get_instance();
@@ -391,7 +385,7 @@ std::optional<Options> prepare_server_options(const std::string& model_type) {
       static_cast<int32_t>(prefill_policy.chunk_tokens()));
 
   // validate config before creating master
-  validate_config(model_type);
+  validate_config(model);
 
 #if defined(USE_NPU)
   {
@@ -410,6 +404,7 @@ std::optional<Options> prepare_server_options(const std::string& model_type) {
   Options options = create_options(
       service_config.host() + ":" + std::to_string(service_config.port()),
       is_local);
+  options.multimodal(model.multimodal);
 
   InstanceName::name()->set_name(options.instance_name().value_or(""));
 
@@ -475,15 +470,6 @@ int32_t server_main(int argc,
   initialize_configs();
 
   ModelConfig& model_config = ModelConfig::get_instance();
-  const std::string& backend_override = model_config.backend();
-  if (!backend_override.empty() && backend_override != "llm" &&
-      backend_override != "vlm") {
-    HelpFormatter::print_error(
-        "Unsupported backend '" + backend_override +
-        "'. Omit backend for automatic detection or specify 'llm' or 'vlm'.");
-    return 1;
-  }
-
   const ServiceConfig& service_config = ServiceConfig::get_instance();
   const DistributedConfig& distributed_config =
       DistributedConfig::get_instance();

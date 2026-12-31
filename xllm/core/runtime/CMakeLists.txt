@@ -40,7 +40,6 @@ cc_library(
     schedule_overlap_state.h
     executor_impl.h
     executor_impl_factory.h
-    vlm_executor_impl.h
     base_executor_impl.h
     graph_execution_input.h
     $<$<BOOL:${USE_NPU}>:acl_graph_executor_impl.h>
@@ -56,14 +55,11 @@ cc_library(
     worker_cache_layout_creator.h
     worker_impl.h
     worker_residency_state.h
-    decoder_worker_impl.h
     llm_worker_impl.h
-    vlm_worker_impl.h
-    embed_worker_impl.h
-    embed_vlm_worker_impl.h
-    mm_embed_vlm_worker_impl.h
+    embed_llm_worker_impl.h
     worker_client.h
     draft_model_spec_worker_impl.h
+    speculative_model_worker_impl.h
     speculative_worker_impl.h
     mtp_worker_impl.h
     suffix_worker_impl.h
@@ -80,7 +76,6 @@ cc_library(
     schedule_overlap_state.cpp
     executor_impl_factory.cpp
     base_executor_impl.cpp
-    vlm_executor_impl.cpp
     graph_execution_input.cpp
     $<$<BOOL:${USE_NPU}>:acl_graph_executor_impl.cpp>
     $<$<BOOL:${USE_NPU}>:acl_graph_persistent_param.cpp>
@@ -95,14 +90,11 @@ cc_library(
     worker_cache_layout_creator.cpp
     worker_impl.cpp
     worker_rendezvous.cpp
-    decoder_worker_impl.cpp
     llm_worker_impl.cpp
-    vlm_worker_impl.cpp
-    embed_worker_impl.cpp
-    embed_vlm_worker_impl.cpp
-    mm_embed_vlm_worker_impl.cpp
+    embed_llm_worker_impl.cpp
     worker_client.cpp
     draft_model_spec_worker_impl.cpp
+    speculative_model_worker_impl.cpp
     speculative_worker_impl.cpp
     mtp_worker_impl.cpp
     suffix_worker_impl.cpp
@@ -143,6 +135,7 @@ cc_library(
     :kv_transfer_completion
     :models
     :sampler
+    $<$<BOOL:${USE_NPU}>:tilelang_kernels>
     :json_object_grammar
     :tokenizer
     :model_loader

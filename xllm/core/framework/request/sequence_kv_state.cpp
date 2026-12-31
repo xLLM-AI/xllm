@@ -427,13 +427,26 @@ int32_t KVCacheState::get_linear_block_id() const {
   return bs.empty() || !bs.back().is_valid() ? -1 : bs.back().id();
 }
 
-std::vector<PDCacheTransfer::BlockGroup> KVCacheState::pd_block_groups() const {
-  std::vector<PDCacheTransfer::BlockGroup> groups;
-  groups.reserve(legacy_bindings_.size());
-  for (const auto& [type, id] : legacy_bindings_) {
-    groups.emplace_back(PDCacheTransfer::BlockGroup{type, blocks(id)});
+std::vector<PDCacheTransfer::Partition> KVCacheState::pd_partitions() const {
+  std::vector<PDCacheTransfer::Partition> partitions;
+  partitions.reserve(legacy_bindings_.size());
+  const auto append = [&](BlockType type) {
+    const auto& id = partition_id(type);
+    const auto table = blocks(id);
+    if (!table.empty() || type == BlockType::KV) {
+      partitions.push_back({id, type, table, shared_blocks_num(id)});
+    }
+  };
+  if (has_multi_block_export()) {
+    for (const BlockType type : kMultiBlockExportOrder) {
+      append(type);
+    }
+  } else {
+    append(BlockType::KV);
   }
-  return groups;
+  append(BlockType::LINEAR);
+  append(BlockType::EMBEDDING);
+  return partitions;
 }
 
 void KVCacheState::start_pd_send(TransferKVInfo info) {
@@ -443,16 +456,16 @@ void KVCacheState::start_pd_send(TransferKVInfo info) {
 
 void KVCacheState::start_pd_receive(size_t target_tokens) {
   CHECK(pd_transfer_ == nullptr);
-  const auto groups = pd_block_groups();
-  pd_transfer_ =
-      std::make_shared<PDCacheTransfer>(target_tokens, groups, retain_blocks());
+  const auto partitions = pd_partitions();
+  pd_transfer_ = std::make_shared<PDCacheTransfer>(
+      target_tokens, partitions, retain_blocks());
 }
 
 PDCacheTransfer::Chunk KVCacheState::prepare_pd_push(uint32_t seq_len,
                                                      uint32_t kv_split_size) {
-  const auto groups = pd_block_groups();
+  const auto partitions = pd_partitions();
   return pd_transfer_->build_push(
-      groups, seq_len, kv_split_size, retain_blocks());
+      partitions, seq_len, kv_split_size, retain_blocks());
 }
 
 std::shared_ptr<KVCacheBlockLease> KVCacheState::retain_blocks() const {
@@ -475,18 +488,27 @@ std::shared_ptr<KVCacheBlockLease> KVCacheState::retain_blocks() const {
   return std::make_shared<KVCacheBlockLease>(std::move(retained_blocks));
 }
 
-void KVCacheState::collect_virtual_history(
-    std::vector<Slice<Block>>& history) const {
-  // Extra static aliases affect window recycling and recurrent copy-on-write.
-  // History is contiguous, and every block in a partition has the same owner.
+void KVCacheState::collect_virtual_blocks(
+    std::vector<Slice<Block>>& ranges) const {
   for (const auto& [id, blocks] : composite_blocks_) {
     if (blocks.empty()) {
       continue;
     }
-    const auto* manager = blocks.front().manager();
-    if (manager && manager->cache_retention() == CacheRetention::HISTORY &&
-        manager->options().enable_vmm_kvcache()) {
-      history.emplace_back(blocks);
+    // Histories are contiguous. A sparse window may start with restore gaps
+    // or retired positions, and an unwritten decoder may consist only of gaps.
+    const auto& last = blocks.back();
+    const auto* manager = last.manager();
+    if (!manager || !manager->options().enable_vmm_kvcache()) {
+      continue;
+    }
+    if (manager->cache_retention() == CacheRetention::HISTORY) {
+      ranges.emplace_back(blocks);
+    } else if (manager->cache_retention() == CacheRetention::WINDOW) {
+      size_t begin = blocks.size();
+      while (begin && blocks[begin - 1].is_valid()) {
+        --begin;
+      }
+      ranges.emplace_back(blocks.data() + begin, blocks.size() - begin);
     }
   }
 }

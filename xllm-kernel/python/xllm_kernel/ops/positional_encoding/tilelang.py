@@ -31,7 +31,6 @@ if current_platform.is_npu():
                 num_q_heads=num_q_heads,
                 num_kv_heads=num_kv_heads,
                 vec_core_num=VECTOR_CORES,
-                dynamic_launch=True,
             ),
             pass_configs=KERNEL_PASS_CONFIGS,
         )

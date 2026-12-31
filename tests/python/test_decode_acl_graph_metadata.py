@@ -67,9 +67,7 @@ def runner(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> D
         entry.static_output = torch.ones((entry.batch_size, 2))
 
     monkeypatch.setattr(runner, "_capture", Mock(side_effect=capture))
-    monkeypatch.setattr(
-        "xllm.python.model_executor.runners.decode_acl_graph.kernels.update_decode_graph_metadata", Mock()
-    )
+    monkeypatch.setattr("xllm_kernel.update_decode_graph_metadata", Mock())
     return runner
 
 
@@ -77,11 +75,10 @@ def runner(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> D
 def executor(runner: DecodeAclGraphRunner) -> ModelExecutor:
     executor = object.__new__(ModelExecutor)
     executor.model = runner.model
-    executor._layer_caches = [LayerCache(None, None)]
     executor._serving_acl_graph_logged = False
     executor.decode_graph_runner = runner
     executor.inductor_runner = None
-    executor.eager_runner = Mock(execution_metadata_builders=())
+    executor.eager_runner = Mock(execution_metadata_builders=(), layer_caches=[LayerCache(None, None)])
     return executor
 
 
@@ -262,7 +259,7 @@ def test_executor_reuses_non_causal_graph_and_falls_back_on_changed_layout(
             metadata.kv_seq_lens.sub_(1)
             metadata.kv_seq_lens_host_values[:] = metadata.kv_seq_lens.tolist()
 
-        assert executor.execute(tokens, tokens, metadata, mixed_dp=True) is tokens
+        assert executor.execute(tokens, tokens, metadata, execution_mode="no_graph") is tokens
         metadata.q_cu_seq_lens_host_values[-1] += 1
         assert executor.execute(tokens, tokens, metadata) is tokens
 

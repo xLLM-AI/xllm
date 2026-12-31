@@ -125,21 +125,21 @@ BatchInputData BatchState::prepare_batch_input() {
     }
   }
   if (forward_cache_lease_ == nullptr) {
-    std::vector<Slice<Block>> histories;
+    std::vector<Slice<Block>> ranges;
     for (const auto* sequence : sequence_plan_.sequences()) {
       const auto& state = sequence->kv_state();
-      if (!state.pd_transfer()) {
-        state.collect_virtual_history(histories);
+      if (!state.pd_transfer() || state.pd_transfer()->push_failed()) {
+        state.collect_virtual_blocks(ranges);
       }
     }
-    if (!histories.empty() || !pending_cache_leases_.empty()) {
+    if (!ranges.empty() || !pending_cache_leases_.empty()) {
       size_t block_count = 0;
-      for (const auto blocks : histories) {
+      for (const auto blocks : ranges) {
         block_count += blocks.size();
       }
       std::vector<Block> retained_blocks;
       retained_blocks.reserve(block_count);
-      for (const auto blocks : histories) {
+      for (const auto blocks : ranges) {
         retained_blocks.insert(
             retained_blocks.end(), blocks.begin(), blocks.end());
       }

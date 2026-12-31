@@ -44,8 +44,8 @@ limitations under the License.
 #include "core/framework/config/distributed_config.h"
 #include "core/framework/config/model_config.h"
 #include "core/platform/device_name_utils.h"
-#include "core/platform/npu/native_host_path.h"
 #include "core/platform/npu/vendor_paths.h"
+#include "csrc/npu/native_host_path.h"
 
 namespace py = pybind11;
 
@@ -102,6 +102,8 @@ std::vector<int32_t> device_local_cpus(
       << "; specify --cpu_affinity or --enable_cpu_affinity=false";
   return cpus;
 }
+
+}  // namespace
 
 bool configure_bundled_npu_ops() {
   static const int32_t kStartupAnchor = 0;
@@ -162,6 +164,7 @@ bool configure_bundled_npu_ops() {
   return true;
 }
 
+namespace {
 // Initialize Python interpreter and torch_npu runtime early, before any NPU
 // tensor allocation. torch_npu (post4+) calls PyGILState_Ensure inside
 // empty_with_format(), so Python must be alive before the first NPU op.

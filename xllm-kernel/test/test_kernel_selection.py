@@ -20,6 +20,7 @@ import os
 from dataclasses import replace
 
 import pytest
+import xllm_kernel
 from xllm_kernel import runtime
 from xllm_kernel.catalog import BackendModule, Operation
 from xllm_kernel.platform import PlatformEnum
@@ -85,6 +86,58 @@ def test_loads_all_operations_then_selects_and_freezes(
     with pytest.raises(RuntimeError, match="restart"):
         runtime.initialize(device="cpu", execution_mode="eager")
     assert result["add"].function(3) == 4
+
+
+@pytest.mark.parametrize("mode", ["eager", "aclgraph"])
+def test_npu_default_exports_each_available_operation_for_the_mode(
+    monkeypatch: pytest.MonkeyPatch, registry: KernelRegistry, mode: str
+) -> None:
+    backend = BackendModule("npu.backend", PlatformEnum.NPU, ())
+    optional = BackendModule("optional.backend", PlatformEnum.NPU, ("missing_sdk",))
+    common = Operation(_contract("common"), (backend,))
+    eager = Operation(_contract("eager_only"), (backend,))
+    missing = Operation(_contract("optional"), (optional,))
+    monkeypatch.setattr(runtime, "load_operations", lambda: (common, eager, missing))
+    monkeypatch.setattr(runtime, "find_spec", lambda name: None)
+    monkeypatch.setattr(xllm_kernel, "__all__", xllm_kernel.__all__.copy())
+    for name in ("common", "eager_only"):
+        monkeypatch.setattr(xllm_kernel, name, None, raising=False)
+
+    def load(module: str) -> None:
+        assert module == backend.module
+
+    monkeypatch.setattr(runtime, "import_module", load)
+    registry.register(KernelSpec("common.npu", common.contract, PlatformEnum.NPU, ("aclgraph", "eager"), "test"), abs)
+    registry.register(KernelSpec("eager.npu", eager.contract, PlatformEnum.NPU, ("eager",), "test"), sum)
+    bindings = xllm_kernel.initialize(device="npu", execution_mode=mode)
+    expected = {"common", "eager_only"} if mode == "eager" else {"common"}
+    assert bindings.keys() == expected
+    assert expected <= set(xllm_kernel.__all__)
+    assert xllm_kernel.common(-3) == 3
+    if mode == "eager":
+        assert xllm_kernel.eager_only([2, 3]) == 5
+    else:
+        assert eager.prepared is None
+        assert "eager_only" not in xllm_kernel.__all__
+    assert missing.prepared is None
+    assert xllm_kernel.initialize(device="npu", execution_mode=mode) is bindings
+    with pytest.raises(RuntimeError, match="restart"):
+        xllm_kernel.initialize(device="npu", execution_mode=mode, operations=("common", "eager_only", "optional"))
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_npu_unavailable_request_or_override_is_an_error(
+    monkeypatch: pytest.MonkeyPatch, registry: KernelRegistry, explicit: bool
+) -> None:
+    missing = Operation(_contract("optional"), (BackendModule("optional.backend", PlatformEnum.NPU, ("sdk",)),))
+    monkeypatch.setattr(runtime, "load_operations", lambda: (missing,))
+    monkeypatch.setattr(runtime, "find_spec", lambda name: None)
+    if not explicit:
+        monkeypatch.setenv("XLLM_KERNEL_OVERRIDE_OPTIONAL", "native")
+    with pytest.raises(ValueError, match="missing dependencies: sdk"):
+        runtime.initialize(device="npu", operations=("optional",) if explicit else None)
+    assert missing.prepared is None
+    assert "optional" not in xllm_kernel.__all__
 
 
 def _one_operation(

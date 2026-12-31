@@ -55,7 +55,8 @@ def _run_attention(global_rank: int, rendezvous: str, tp_size: int, dp_size: int
     from xllm.python import initialize_runtime
 
     initialize_runtime()
-    from xllm.python import kernels
+    import xllm_kernel
+
     from xllm.python.distributed import collectives
     from xllm.python.model_executor.forward_context import ForwardContext, forward_context
     from xllm.python.models import glm5_2
@@ -162,8 +163,8 @@ def _run_attention(global_rank: int, rendezvous: str, tp_size: int, dp_size: int
             with (
                 forward_context(context),
                 patch.object(glm5_2, "matmul_ein_sum", side_effect=lambda a, b: torch.einsum("thd,hdk->thk", a, b)),
-                patch.object(glm5_2.kernels, "dynamic_quant", side_effect=_quantize),
-                patch.object(kernels, "interleaved_rotary_embedding", side_effect=lambda q, cos, sin: q),
+                patch.object(xllm_kernel, "dynamic_quant", side_effect=_quantize),
+                patch.object(xllm_kernel, "interleaved_rotary_embedding", side_effect=lambda q, cos, sin: q),
                 patch.object(collectives, "_all_reduce", dist.all_reduce),
             ):
                 result, _ = attention(hidden, *rope, (rope[2], rope[3]), torch.zeros(counts[dp_rank], 1, 1))

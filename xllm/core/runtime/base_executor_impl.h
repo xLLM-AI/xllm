@@ -17,40 +17,53 @@ limitations under the License.
 
 #include <torch/types.h>
 
-#include <cstdint>
 #include <memory>
+#include <vector>
 
-#include "common/macros.h"
-#include "core/kv_cache/storage/kv_cache.h"
-#include "executor_impl_factory.h"
-#include "framework/model/causal_lm.h"
-#include "framework/model/model_params.h"
-#include "runtime/executor_impl.h"
-#include "runtime/options.h"
+#include "core/runtime/executor_impl.h"
+#include "core/runtime/executor_impl_factory.h"
 
 namespace xllm {
 
-class BaseExecutorImpl : public ExecutorImpl {
+class EncoderCache;
+
+class BaseExecutorImpl final : public ExecutorImpl {
  public:
   BaseExecutorImpl(CausalLM* model,
                    const ModelArgs& args,
                    const torch::Device& device,
                    const runtime::Options& options);
 
-  ~BaseExecutorImpl() override = default;
+  ~BaseExecutorImpl() override;
 
   ModelOutput run(const torch::Tensor& tokens,
                   const torch::Tensor& positions,
                   std::vector<KVCache>& kv_caches,
                   ModelParams& params) override;
 
- private:
-  // not own
-  CausalLM* model_;
+  void prepare_graph_input(const torch::Tensor& tokens,
+                           const torch::Tensor& positions,
+                           std::vector<KVCache>& kv_caches,
+                           ModelParams& params) override;
+  void set_dp_process_group(ProcessGroup* group) override;
+  void clear_multimodal_cache() override;
 
-  ModelArgs args_;
+ private:
+  void prepare_multimodal_embeddings(const torch::Tensor& tokens,
+                                     ModelParams& params);
+  torch::Tensor decode_positions(const torch::Tensor& positions) const;
+
+  CausalLM* model_;
+  bool multimodal_;
   torch::Device device_;
-  runtime::Options options_;
+  bool use_mrope_;
+  bool enable_decode_graph_;
+  std::unique_ptr<ExecutorImpl> graph_executor_;
+  std::unique_ptr<EncoderCache> encoder_cache_;
 };
+
 REGISTER_EXECUTOR("llm", BaseExecutorImpl);
+// Native extensions can override either registration independently.
+REGISTER_EXECUTOR("vlm", BaseExecutorImpl);
+
 }  // namespace xllm

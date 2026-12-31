@@ -31,7 +31,7 @@ export HCCL_DETERMINISTIC=strict
 MASTER_IP=$(python -c 'import socket; print(socket.gethostbyname(socket.gethostname()))')
 
 xllm serve "$MODEL_PATH" \
-  --model_id=minimax-m3 --backend=llm --model_impl=python \
+  --model_id=minimax-m3 --language_model_only --model_impl=python \
   --host=127.0.0.1 --port=28200 --master_node_addr="$MASTER_IP:28299" \
   --nnodes=8 --communication_backend=hccl --dp_size=2 --cp_size=1 --ep_size=8 \
   --enable_graph=true --enable_chunked_prefill=true \

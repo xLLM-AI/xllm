@@ -775,7 +775,7 @@ VmmKVPageCapacity VmmKVPageAllocatorImpl::page_capacity(
       .available_physical_pages =
           page_budget_.available_pages(model_id, dp_rank),
       .physical_pages_per_virtual_page = state.phy_pages_per_virt_page,
-      .mapped_history_pages = state.dp_group_blocks[dp_rank].mapped_pages()};
+      .mapped_partition_pages = state.dp_group_blocks[dp_rank].mapped_pages()};
 }
 
 size_t VmmKVPageAllocatorImpl::get_num_free_virt_pages(

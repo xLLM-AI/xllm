@@ -19,7 +19,7 @@ limitations under the License.
 // ForwardInput (ForwardInputBuilder), serialises that for the remote worker
 // (packed proto), the worker unpacks it before the H2D copy, and after the
 // model + sampler have run the worker serialises the sampled tokens back
-// (proto::LLMForwardResponse), which the engine turns into a RawForwardOutput
+// (proto::ForwardResponse), which the engine turns into a RawForwardOutput
 // and feeds to Batch::process_sample_output. Everything here is host-side CPU
 // work and is timed with CPU tensors; the model forward, sampler and device
 // copies are the only steps of the pipeline that are not covered. NPU builds
@@ -102,8 +102,7 @@ constexpr int32_t kBlockSize = 128;
 constexpr uint32_t kNumBlocks = 16384;
 constexpr uint32_t kMaxSeqsPerBatch = 1024;
 constexpr size_t kDecodePromptTokens = 512;
-// LLMEngine sizes its "LLMEngine.forward_input" pool with 16 threads; the
-// builder only fans out to it above 65536 query tokens.
+// Match the thread pool that ForwardInputFactory uses to build model inputs.
 constexpr size_t kForwardInputThreads = 16;
 
 // Token ids that do not repeat for ~4M requests (ids are never fed to a model
@@ -363,7 +362,7 @@ void BM_ForwardInput_FromPackedProto(benchmark::State& state) {
   CHECK(forward_input.to_packed_proto(&packed_input));
 
   for (auto _ : state) {
-    // WorkerService::ExecuteLLMModel: proto -> lazily unpacked ForwardInput
+    // WorkerService::ExecuteModel: proto -> lazily unpacked ForwardInput
     // ...
     ForwardInput lazy_input;
     CHECK(lazy_input.from_packed_proto(packed_input));
@@ -380,7 +379,7 @@ void BM_ForwardInput_FromPackedProto(benchmark::State& state) {
 }
 
 // --------------------------------------------------------------------------
-// Worker side: sampled tokens -> proto::LLMForwardResponse
+// Worker side: sampled tokens -> proto::ForwardResponse
 // --------------------------------------------------------------------------
 
 // range(0): batch size, range(1): logprobs (0/1).
@@ -395,11 +394,11 @@ void BM_ForwardOutput_ToProto(benchmark::State& state) {
   ForwardOutput forward_output;
   forward_output.sample_output.next_tokens = next_tokens;
   forward_output.sample_output.logprobs = token_logprobs;
-  proto::LLMForwardResponse pb_output;
+  proto::ForwardResponse pb_output;
 
   for (auto _ : state) {
     pb_output.Clear();
-    CHECK(encode_llm_output(forward_output, /*stats=*/{}, &pb_output));
+    CHECK(encode_forward_output(forward_output, /*stats=*/{}, &pb_output));
     do_not_optimize(pb_output.outputs_size());
   }
   state.SetItemsProcessed(static_cast<int64_t>(state.iterations()) *
@@ -407,7 +406,7 @@ void BM_ForwardOutput_ToProto(benchmark::State& state) {
 }
 
 // --------------------------------------------------------------------------
-// Engine side: proto::LLMForwardResponse -> RawForwardOutput -> Sequence
+// Engine side: proto::ForwardResponse -> RawForwardOutput -> Sequence
 // --------------------------------------------------------------------------
 
 void BM_ForwardOutput_FromProto(benchmark::State& state) {
@@ -421,12 +420,12 @@ void BM_ForwardOutput_FromProto(benchmark::State& state) {
   ForwardOutput forward_output;
   forward_output.sample_output.next_tokens = next_tokens;
   forward_output.sample_output.logprobs = token_logprobs;
-  proto::LLMForwardResponse pb_output;
-  CHECK(encode_llm_output(forward_output, /*stats=*/{}, &pb_output));
+  proto::ForwardResponse pb_output;
+  CHECK(encode_forward_output(forward_output, /*stats=*/{}, &pb_output));
 
   for (auto _ : state) {
     RawForwardOutput raw_output;
-    CHECK(decode_llm_output(pb_output, raw_output));
+    CHECK(decode_forward_output(pb_output, raw_output));
     do_not_optimize(raw_output.outputs.data());
   }
   state.SetItemsProcessed(static_cast<int64_t>(state.iterations()) *
@@ -524,7 +523,12 @@ int main(int argc, char** argv) {
   // statics are destroyed after main returns. Leave Python alive so their
   // pybind11 decrefs remain valid, while releasing torch_npu's runtime state.
   PyEval_RestoreThread(saved_thread_state);
-  const int shutdown_ret = PyRun_SimpleString("torch_npu._npu_shutdown()\n");
+  const int shutdown_ret = PyRun_SimpleString(
+      "_shutdown = getattr(torch_npu, '_npu_shutdown', None)\n"
+      "if _shutdown is None:\n"
+      "    from torch_npu._init.core.runtime_lifecycle import "
+      "_npu_shutdown as _shutdown\n"
+      "_shutdown()\n");
   if (shutdown_ret != 0) {
     return 1;
   }

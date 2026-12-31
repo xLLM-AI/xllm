@@ -21,8 +21,6 @@ limitations under the License.
 #include <optional>
 #include <string>
 
-#include "core/kv_cache/layout/kv_shard_layout.h"
-
 namespace xllm {
 struct ModelArgs;
 class ModelParams;
@@ -32,10 +30,8 @@ namespace layer {
 class AttentionMetadata;
 
 struct AttentionMetadataBuildOptions {
-  bool materialize_linear_state_validity = true;
   bool materialize_fia_attn_mask_ = true;
   bool skip_cu_seq_lens = false;
-  std::optional<KVShardLayout> kv_shard_layout;
 };
 
 // Builder class for AttentionMetadata to avoid circular dependency.

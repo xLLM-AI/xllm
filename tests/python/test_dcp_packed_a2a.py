@@ -52,7 +52,7 @@ def _reference_merge(output: torch.Tensor, lse: torch.Tensor) -> torch.Tensor:
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("head_dim", [128, 256, 512])
 def test_fused_combine_matches_softmax_merge(dtype: torch.dtype, head_dim: int) -> None:
-    from xllm.python.kernels_npu.triton.dcp_packed_a2a import (
+    from xllm_kernel.ops.attention.dcp import (
         fused_dcp_lse_combine,
         pack_dcp_output_lse,
     )
@@ -77,7 +77,7 @@ def test_fused_combine_matches_softmax_merge(dtype: torch.dtype, head_dim: int) 
 
 
 def test_fused_combine_includes_local_attention_contribution() -> None:
-    from xllm.python.kernels_npu.triton.dcp_packed_a2a import (
+    from xllm_kernel.ops.attention.dcp import (
         fused_dcp_lse_combine,
         pack_dcp_output_lse,
     )
@@ -121,7 +121,7 @@ def test_fused_combine_includes_local_attention_contribution() -> None:
 
 
 def test_pack_accepts_noncontiguous_and_graph_lse() -> None:
-    from xllm.python.kernels_npu.triton.dcp_packed_a2a import pack_dcp_output_lse
+    from xllm_kernel.ops.attention.dcp import pack_dcp_output_lse
 
     device = torch.device("npu")
     dcp_size = 4

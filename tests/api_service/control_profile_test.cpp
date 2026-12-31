@@ -31,8 +31,7 @@ namespace {
 
 class ProfileTestMaster final : public Master {
  public:
-  explicit ProfileTestMaster(const Options& options)
-      : Master(options, EngineType::LLM) {}
+  explicit ProfileTestMaster(const Options& options) : Master(options) {}
 
   const ModelArgs* model_args() const override { return nullptr; }
 };
@@ -69,11 +68,9 @@ TEST(ControlProfileTest, GateFollowsDefaultInstanceInsteadOfGlobalConfig) {
   });
 
   Options disabled_options;
-  disabled_options.backend(/*value=*/"llm")
-      .enable_online_profile(/*value=*/false);
+  disabled_options.enable_online_profile(/*value=*/false);
   Options enabled_options;
-  enabled_options.backend(/*value=*/"llm")
-      .enable_online_profile(/*value=*/true);
+  enabled_options.enable_online_profile(/*value=*/true);
   auto manager = std::make_shared<MasterManager>();
   ASSERT_TRUE(manager->register_master(
       /*model_id=*/"disabled",

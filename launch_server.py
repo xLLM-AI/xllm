@@ -32,14 +32,6 @@ __all__ = ["ServerProcess", "launch_server", "main"]
 
 def _select_launcher(options: LaunchOptions) -> Callable[[LaunchOptions], int]:
     argv, config = options.extra_args, options.config_json
-    backend = server_option(argv, "backend", config)
-    if backend:
-        if backend not in ("llm", "vlm"):
-            raise ValueError(
-                f"Unsupported backend '{backend}'. Omit backend for automatic detection or specify 'llm' or 'vlm'."
-            )
-        return launch_language_server
-
     model = server_option(argv, "model")
     # The host build_py stage writes xllm_omni/__init__.py before Omni stages its entry points.
     if not model or find_spec("xllm_omni") is None or find_spec("xllm_omni.entrypoints") is None:

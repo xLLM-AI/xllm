@@ -25,10 +25,10 @@ namespace xllm {
 
 std::unique_ptr<ModelLoader> ModelLoader::create(
     std::string model_weights_path,
-    const std::string& backend,
+    bool multimodal,
     const ModelArgsAdapter& transform_model_args) {
   return std::make_unique<HFModelLoader>(
-      std::move(model_weights_path), backend, transform_model_args);
+      std::move(model_weights_path), multimodal, transform_model_args);
 }
 
 }  // namespace xllm

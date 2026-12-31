@@ -20,12 +20,12 @@ limitations under the License.
 
 #include <cstddef>
 #include <cstdint>
-#include <functional>
 #include <memory>
 #include <optional>
 #include <vector>
 
 #include "core/runtime/forward_input_encoding.h"
+#include "core/runtime/forward_params.h"
 #include "core/runtime/worker_client.h"
 
 namespace xllm {
@@ -46,10 +46,9 @@ inline uint32_t get_workers_per_dp_rank(uint32_t worker_count,
 // completes. A successful empty shard still returns a RawForwardOutput.
 // RPC and shared-memory read failures must stop the step before the engine
 // acknowledges the shared KV mappings or submits EPLB results.
-template <typename Input>
-WorkerStepResults dispatch_worker_step(
+inline WorkerStepResults dispatch_worker_step(
     const std::vector<std::shared_ptr<WorkerClient>>& workers,
-    const std::vector<Input>& inputs,
+    const std::vector<ForwardInput>& inputs,
     uint32_t workers_per_dp_rank) {
   CHECK_EQ(workers.size(), inputs.size() * workers_per_dp_rank);
 
@@ -84,11 +83,9 @@ WorkerStepResults dispatch_worker_step(
 
 // A full DP-local TP/CP width selects drivers; stride 1 retains every EPLB
 // shard.
-template <typename GetResult>
-WorkerStepResults collect_worker_step_results(
+inline WorkerStepResults collect_worker_step_results(
     const std::vector<std::shared_ptr<WorkerClient>>& workers,
-    uint32_t stride,
-    GetResult get_result) {
+    uint32_t stride) {
   // Only the driver engine owns worker clients in multi-node serving.
   if (workers.empty()) {
     return {};
@@ -97,7 +94,7 @@ WorkerStepResults collect_worker_step_results(
   futures.reserve(workers.size() / stride);
   for (size_t worker_rank = 0; worker_rank < workers.size();
        worker_rank += stride) {
-    futures.emplace_back(std::invoke(get_result, *workers[worker_rank]));
+    futures.emplace_back(workers[worker_rank]->get_last_step_result_async());
   }
   auto results = folly::collectAll(futures).get();
   for (size_t index = 0; index < results.size(); ++index) {

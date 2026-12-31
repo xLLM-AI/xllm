@@ -19,30 +19,26 @@ limitations under the License.
 #include <optional>
 #include <unordered_set>
 
-#include "core/framework/model/model_output.h"
-#include "core/framework/model/model_params.h"
 #include "core/framework/multimodal/mposition.h"
-#include "core/layers/common/attention_metadata_builder.h"
-#include "core/layers/common/lm_head.h"
-#include "core/layers/common/rotary_embedding_util.h"
 #include "models/model_registry.h"
-#include "models/vlm/qwen3_vl.h"
-#include "models/vlm/qwen3_vl_base.h"
 #include "processors/multimodal_processor_pipeline.h"
 #include "processors/qwen2_vl_image_processor.h"
 #include "processors/qwen3_vl_prompt_processor.h"
 #include "processors/qwen3_vl_video_processor.h"
 
-#if defined(USE_NPU)
-#include "models/llm/qwen3_5.h"
-#elif defined(USE_MLU) || defined(USE_DCU)
+#if defined(USE_MLU) || defined(USE_DCU)
 #if defined(USE_MLU)
 #include "core/kernels/mlu/mlu_ops_api.h"
 #endif
+#include "core/framework/model/model_output.h"
+#include "core/framework/model/model_params.h"
+#include "core/layers/common/attention_metadata_builder.h"
 #include "core/layers/common/qwen3_next_rms_norm.h"
-#include "core/layers/common/rms_norm.h"
+#include "core/layers/common/rotary_embedding_util.h"
 #include "core/layers/qwen3_5_decoder_layer.h"
 #include "models/llm/llm_model_base.h"
+#include "models/vlm/qwen3_vl.h"
+#include "models/vlm/qwen3_vl_base.h"
 #endif
 
 namespace xllm {
@@ -190,14 +186,14 @@ class Qwen3_5ForCausalLMImpl : public LlmForCausalLMImplBase<Qwen3_5Model> {
 };
 TORCH_MODULE(Qwen3_5ForCausalLM);
 
-#endif  // !defined(USE_NPU)
-
 using Qwen3_5_VisionTransformer = Qwen3_VisionTransformer;
 
 using Qwen3_5ForConditionalGenerationImpl =
     Qwen3VLForConditionalGenerationBase<Qwen3_5_VisionTransformer,
                                         Qwen3_5ForCausalLM>;
 TORCH_MODULE(Qwen3_5ForConditionalGeneration);
+
+#endif  // !defined(USE_NPU)
 
 #define LOAD_QWEN3_5_COMMON_ARGS()                                             \
   LOAD_ARG_OR(model_type, "model_type", "qwen3_5");                            \
@@ -289,16 +285,6 @@ TORCH_MODULE(Qwen3_5ForConditionalGeneration);
     return args->mm_hidden_size() / args->mm_num_attention_heads();            \
   })
 
-// Multimodal entry points reuse the Qwen3.5 text decoder and retain its
-// DCP attention contract.
-#if defined(USE_NPU)
-const bool kQwen35VlmDcpRegistered = []() {
-  ModelRegistry::register_dcp_capability("qwen3_5");
-  ModelRegistry::register_dcp_capability("qwen3_5_moe");
-  return true;
-}();
-#endif
-
 #define LOAD_QWEN3_5_MOE_ARGS()                                               \
   LOAD_ARG_OR(decoder_sparse_step, "text_config.decoder_sparse_step", 1);     \
   LOAD_ARG_OR(                                                                \
@@ -319,7 +305,6 @@ const bool kQwen35VlmDcpRegistered = []() {
   SET_ARG(topk_group, 0);                                                     \
   SET_ARG(routed_scaling_factor, 1.0f);
 
-REGISTER_CAUSAL_VLM_MODEL(qwen3_5, Qwen3_5ForConditionalGeneration);
 REGISTER_MPOSITION_GENERATOR(qwen3_5, Qwen3VLMPositionGenerator);
 using Qwen35MultimodalProcessor = MultimodalProcessor<Qwen3VLPromptProcessor,
                                                       Qwen2VLImageProcessor,
@@ -337,7 +322,6 @@ REGISTER_MODEL_ARGS(qwen3_5, [&] {
           std::unordered_set<int32_t>({args->eos_token_id(), 248046}));
 });
 
-REGISTER_CAUSAL_VLM_MODEL(qwen3_5_moe, Qwen3_5ForConditionalGeneration);
 REGISTER_MPOSITION_GENERATOR(qwen3_5_moe, Qwen3VLMPositionGenerator);
 REGISTER_MULTIMODAL_PROCESSOR(qwen3_5_moe, Qwen35MultimodalProcessor);
 REGISTER_MODEL_ARGS(qwen3_5_moe, [&] {
@@ -349,14 +333,11 @@ REGISTER_MODEL_ARGS(qwen3_5_moe, [&] {
           std::unordered_set<int32_t>({args->eos_token_id(), 248046}));
 });
 
-// Text-only model registrations. On NPU these are handled by llm/qwen3_5.h.
 #if !defined(USE_NPU)
-// qwen3_5 without vision config (text-only serving).
-// Model args are already registered by the VLM registration above.
-REGISTER_CAUSAL_MODEL_WITH_VARNAME(qwen3_5_lm, qwen3_5, Qwen3_5ForCausalLM);
-REGISTER_CAUSAL_MODEL_WITH_VARNAME(qwen3_5_moe_lm,
-                                   qwen3_5_moe,
-                                   Qwen3_5ForCausalLM);
+REGISTER_CAUSAL_MODEL(qwen3_5, Qwen3_5ForConditionalGeneration);
+REGISTER_CAUSAL_MODEL(qwen3_5, Qwen3_5ForCausalLM);
+REGISTER_CAUSAL_MODEL(qwen3_5_moe, Qwen3_5ForConditionalGeneration);
+REGISTER_CAUSAL_MODEL(qwen3_5_moe, Qwen3_5ForCausalLM);
 
 REGISTER_CAUSAL_MODEL(qwen3_5_text, Qwen3_5ForCausalLM);
 REGISTER_MODEL_ARGS(qwen3_5_text, [&] {

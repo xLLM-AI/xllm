@@ -31,7 +31,8 @@ import torch
 
 pytest.importorskip("torch_npu", reason="MLA index-cache graph tests require torch_npu")
 
-from xllm.python import kernels
+import xllm_kernel
+
 from xllm.python.attention.backend import LayerCache
 from xllm.python.attention.npu_paged_attention import NpuPagedAttentionBackend
 from xllm.python.layers.attention import Attention
@@ -62,7 +63,7 @@ def test_native_index_scatter_skips_negative_slots(npu_device: torch.device, dty
     actual = expected.to(npu_device)
     slots = torch.tensor([0, -1, 127, -1], dtype=torch.int64)
     values = torch.arange(4 * width).reshape(4, width).remainder(61).to(dtype)
-    kernels.scatter_nd_update(actual, slots.to(npu_device).view(-1, 1), values.to(npu_device))
+    xllm_kernel.scatter_nd_update(actual, slots.to(npu_device).view(-1, 1), values.to(npu_device))
     _apply_expected(expected, slots, values)
     torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
 

@@ -6,7 +6,6 @@ torchrun --standalone --nproc-per-node=2 -m pytest xllm-kernel/test/npu/test_col
 """
 
 import os
-from collections.abc import Iterator
 
 import pytest
 import torch
@@ -23,16 +22,6 @@ pytestmark = pytest.mark.skipif(
     os.environ.get("LOCAL_WORLD_SIZE") != "2" or os.environ.get("WORLD_SIZE") != "2",
     reason="requires two local NPU ranks launched with torchrun",
 )
-
-
-@pytest.fixture(scope="module")
-def hccl_group() -> Iterator[dist.ProcessGroup]:
-    device = torch.device("npu", torch.npu.current_device())
-    dist.init_process_group("hccl", device_id=device)
-    try:
-        yield dist.group.WORLD
-    finally:
-        dist.destroy_process_group()
 
 
 @pytest.mark.parametrize("capture", [False, True], ids=["eager", "aclgraph"])
@@ -96,3 +85,36 @@ def test_matmul_reduce_scatter_transposed_weight(hccl_group: dist.ProcessGroup) 
     dist.reduce_scatter_tensor(reference, x @ weight, group=hccl_group)
     result = matmul_reduce_scatter(x, weight, hcom, hccl_group.size(), comm_mode="aiv")
     torch.testing.assert_close(result.cpu(), reference.cpu(), rtol=0, atol=0)
+
+
+@torch.inference_mode()
+def test_ep_moe_round_trip_with_an_empty_source_rank(hccl_group: dist.ProcessGroup) -> None:
+    from xllm_kernel import ep_moe_w8a8, prepare_grouped_moe_weights
+
+    # Only rank 0 has live tokens and both tokens use rank 1's expert.
+    # This exercises zero-length sends and receives in both exchanges.
+    rank = hccl_group.rank()
+    hidden, intermediate = 1024, 512
+    w13, w2 = prepare_grouped_moe_weights(
+        torch.ones((1, hidden, 2 * intermediate), dtype=torch.int8, device="npu"),
+        torch.full((1, intermediate, hidden), rank + 1, dtype=torch.int8, device="npu"),
+    )
+    output = ep_moe_w8a8(
+        torch.ones((3, hidden), dtype=torch.bfloat16, device="npu"),
+        torch.ones((3, 1), dtype=torch.float32, device="npu"),
+        torch.ones((3, 1), dtype=torch.int32, device="npu"),
+        w13,
+        w2,
+        torch.full((1, 2 * intermediate), 1 / hidden, dtype=torch.float32, device="npu"),
+        torch.full((1, hidden), 1 / intermediate, dtype=torch.bfloat16, device="npu"),
+        group_ep=hccl_group.group_name,
+        ep_size=hccl_group.size(),
+        ep_rank=rank,
+        num_experts=2,
+        x_active_mask=torch.tensor([rank == 0, False, rank == 0], device="npu"),
+        use_all_to_all=True,
+    )
+    expected = torch.zeros(3, hidden)
+    if rank == 0:
+        expected[[0, 2]] = 2 * torch.nn.functional.silu(torch.ones(2, hidden))
+    torch.testing.assert_close(output.cpu().float(), expected, atol=0.02, rtol=0.01)

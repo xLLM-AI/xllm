@@ -41,10 +41,8 @@ HierarchyCacheConnector::HierarchyCacheConnector(
   host_->set_snapshot_callback([this](int32_t dp_rank,
                                       std::vector<Block> blocks,
                                       std::vector<BlockTransferInfo> mappings) {
-    auto plan = global_->build_transfer_plan(GlobalKVConnector::SnapshotOption(
-        dp_rank, std::move(blocks), std::move(mappings)));
-    CHECK(plan.hasValue());
-    const auto status = global_->submit(std::move(*plan));
+    const auto status = global_->write_snapshot(
+        dp_rank, std::move(blocks), std::move(mappings));
     CHECK(status.ok()) << status.message();
   });
 }
@@ -154,6 +152,14 @@ void HierarchyCacheConnector::prefetch(
           done(request, std::move(progress->status));
         }
       };
+  // Workers can keep the stop predicate after reporting completion. Only the
+  // scheduler continuation retains the request and its writable Host pages.
+  auto stop_requested = [shutdown = shutdown_.get_token(),
+                         weak = std::weak_ptr<Request>(request)] {
+    auto current = weak.lock();
+    return shutdown.stop_requested() || !current || current->cancelled() ||
+           current->finished();
+  };
   KVCacheLookupExecutor executor = execute_lookup;
   if (!executor) {
     executor = &folly::InlineExecutor::instance();
@@ -162,92 +168,96 @@ void HierarchyCacheConnector::prefetch(
     Sequence& sequence = *request_sequence;
     CHECK(!sequence.has_any_blocks())
         << "Store prefetch requires a request awaiting admission";
-    auto match =
-        std::make_shared<KVConnector::PrefixMatch>(host_->lookup_prefix(
-            sequence, sequence.kv_state().kv_cache_tokens_num()));
+    auto match = host_->lookup_prefix(
+        sequence, sequence.kv_state().kv_cache_tokens_num());
     auto probe = std::make_shared<HostKVConnector::StoreProbe>(
-        host_->store_prefix_keys(sequence, match->tokens()));
+        host_->store_prefix_keys(sequence, match.tokens()));
     if (probe->keys.units.empty()) {
-      scheduler_tasks_.post(
-          [this, request, seq = &sequence, match, finish_sequence] {
-            if (!stopping_ && !request->finished() && !request->cancelled()) {
-              std::move(*match).mount(*seq);
-            }
-            finish_sequence();
-          });
+      scheduler_tasks_.post([stop_requested,
+                             seq = &sequence,
+                             match = std::move(match),
+                             finish_sequence]() mutable {
+        if (!stop_requested()) {
+          std::move(match).mount(*seq);
+        }
+        finish_sequence();
+      });
       continue;
     }
 
     ++pending_lookups_;
     const int32_t rank = sequence.dp_rank();
-    folly::via(
-        executor,
-        [this, request, rank, probe, start = StoreLookupContext::Clock::now()] {
-          return global_->match_store_prefix(rank, *probe, start, [request] {
-            return request->cancelled() || request->finished();
-          });
-        })
+    folly::via(executor,
+               [this,
+                stop_requested,
+                rank,
+                probe,
+                start = StoreLookupContext::Clock::now()] {
+                 return global_->match_store_prefix(rank,
+                                                    probe->keys,
+                                                    probe->required_tail_units,
+                                                    start,
+                                                    stop_requested);
+               })
         .via(&scheduler_tasks_)
         .thenTry([this,
-                  request,
+                  stop_requested,
                   seq = &sequence,
-                  match,
+                  match = std::move(match),
                   probe,
                   executor,
                   finish_sequence](
                      folly::Try<StorePrefixMatch> result) mutable noexcept {
           --pending_lookups_;
           auto lookup = std::move(result).value();
-          const bool stopped =
-              stopping_ || request->finished() || request->cancelled();
+          const bool stopped = stop_requested();
           if (!stopped) {
-            std::move(*match).mount(*seq);
+            std::move(match).mount(*seq);
           }
           if (!lookup.hasValue()) {
             finish_sequence({StatusCode::UNAVAILABLE, lookup.error()});
             return;
           }
           std::unique_ptr<HostKVConnector::StoreReservation> reservation;
-          if (!stopped && !lookup->selected.units.empty()) {
-            HostKVConnector::StoreReadOption option(
-                *seq, *probe, lookup->selected);
-            auto dest = host_->allocate_cache(option);
-            if (dest.hasValue()) {
-              reservation.reset(static_cast<HostKVConnector::StoreReservation*>(
-                  dest->release()));
-            }
+          if (!stopped) {
+            reservation =
+                host_->reserve_store_read(*seq, *probe, lookup->selected);
           }
           if (!reservation && !lookup->lease) {
             finish_sequence();
             return;
           }
-          auto plan = global_->build_transfer_plan(
-              GlobalKVConnector::ReadOption(seq->dp_rank(),
-                                            request,
-                                            std::move(reservation),
-                                            std::move(lookup->lease),
-                                            std::move(executor)));
-          CHECK(plan.hasValue());
-          const auto status = global_->submit(
-              std::move(*plan),
-              [finish_sequence](const KVConnector::Result& result) {
-                if (result.outcome == KVConnector::Outcome::FAILED) {
-                  finish_sequence(
-                      {StatusCode::UNAVAILABLE, "Global KV Store Get failed"});
-                } else {
-                  finish_sequence();
-                }
-              });
+          auto transfers = reservation ? reservation->transfers() : nullptr;
+          auto on_read = [stop_requested,
+                          finish_sequence = std::move(finish_sequence),
+                          reservation = std::move(reservation)](
+                             const PrefetchSummary& summary, bool quiescent) {
+            if (reservation) {
+              reservation->finish(summary, quiescent, stop_requested());
+            }
+            if (summary.failed) {
+              finish_sequence(
+                  {StatusCode::UNAVAILABLE, "Global KV Store Get failed"});
+            } else {
+              finish_sequence();
+            }
+          };
+          const auto status =
+              global_->submit_read(seq->dp_rank(),
+                                   {.transfers = std::move(transfers),
+                                    .stop_requested = stop_requested,
+                                    .lease = std::move(lookup->lease),
+                                    .executor = std::move(executor),
+                                    .on_read = std::move(on_read)});
           CHECK(status.ok()) << status.message();
         });
   }
 }
 
 void HierarchyCacheConnector::shutdown() {
-  if (stopping_ || !global_) {
+  if (!global_ || !shutdown_.request_stop()) {
     return;
   }
-  stopping_ = true;
   // A waiting lookup may need a slot held by a scheduler callback. Keep
   // draining completions until every result has handed off its lease.
   while (pending_lookups_) {

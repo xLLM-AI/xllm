@@ -72,12 +72,15 @@ add_subdirectory(server)
 
 # One copy of the runtime owns registrations, configuration and protobuf
 # descriptors for the server, Python bindings, spawned workers and backends.
+# Keep the HTTP and platform startup dependencies out of the worker RPC archive.
 cc_library(
   NAME
     xllm_core
   TYPE
     SHARED
   SRCS
+    server/server_startup.cpp
+    server/xllm_server_api.cpp
     $<TARGET_OBJECTS:xllm_proto>
 )
 add_library(XLLM::core ALIAS xllm_core)

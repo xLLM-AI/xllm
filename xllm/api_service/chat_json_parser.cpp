@@ -73,21 +73,12 @@ Status normalize_tool_choice(nlohmann::json* json, bool* modified) {
 
 }  // namespace
 
-const ChatJsonParser& ChatJsonParser::get(ServingMode mode) {
-  if (mode == ServingMode::VLM) {
-    static const VlmChatJsonParser k_vlm_parser;
-    return k_vlm_parser;
-  }
-  static const LlmChatJsonParser k_llm_parser;
-  return k_llm_parser;
-}
-
 const ChatJsonParser& ChatJsonParser::anthropic() {
   static const AnthropicChatJsonParser k_anthropic_parser;
   return k_anthropic_parser;
 }
 
-std::pair<Status, std::string> VlmChatJsonParser::preprocess(
+std::pair<Status, std::string> MultimodalChatJsonParser::preprocess(
     std::string json_str) const {
   try {
     auto json = nlohmann::json::parse(json_str);
@@ -125,14 +116,15 @@ std::pair<Status, std::string> VlmChatJsonParser::preprocess(
                    "Invalid JSON format: " + std::string(e.what())),
             ""};
   } catch (const std::exception& e) {
-    LOG(ERROR) << "Exception during VLM JSON preprocessing: " << e.what();
+    LOG(ERROR) << "Exception during multimodal chat preprocessing: "
+               << e.what();
     return {Status(StatusCode::UNKNOWN,
                    "Internal server error during JSON processing."),
             ""};
   }
 }
 
-std::pair<Status, std::string> LlmChatJsonParser::preprocess(
+std::pair<Status, std::string> TextChatJsonParser::preprocess(
     std::string json_str) const {
   // Array-valued content, an object tool_choice and a non-object message are
   // the only shapes handled below. Answering that from the bytes avoids

@@ -25,9 +25,9 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-import torch_npu
+import xllm_kernel
 from xllm_kernel.ops.attention import dsv41
-from xllm_kernel.ops.gemm import matmul_ein_sum
+from xllm_kernel.ops.gemm import matmul_ein_sum, pack_fractal_nz
 from xllm_kernel.ops.hyper_connection import has_hc_pre_delayed, hc_pre_delayed
 from xllm_kernel.ops.moe import dispatch_ffn_combine, has_dispatch_ffn_combine
 from xllm_kernel.ops.moe.mega import mega_moe
@@ -35,7 +35,6 @@ from xllm_kernel.ops.normalization import has_rms_norm_cast, rms_norm_cast
 
 from scripts.logger import logger
 from xllm.python import distributed as _distributed
-from xllm.python import kernels
 from xllm.python.attention.dsa_metadata import decoder_swa_start_layer
 from xllm.python.device_stream import get_device_stream
 from xllm.python.distributed.collectives import DecodeTpCollectives, EngramTpAllGather, decode_tp_all_reduce
@@ -312,7 +311,7 @@ class DeepseekV41HyperConnection(_DeepseekHyperConnection):
             mixed = torch.einsum("tij,tid->tjd", comb.float(), residual.float())
             return (expanded + mixed).to(x.dtype)
         # Each row of comb maps one input residual stream to all output streams.
-        return kernels.hc_post(
+        return xllm_kernel.hc_post(
             x.unsqueeze(0),
             residual.unsqueeze(0),
             post.unsqueeze(0),
@@ -537,11 +536,11 @@ class DeepseekV41Attention(Attention):
         qr_quantized = None
         qr = None
         if use_graph and use_a3 and quantized_q and (self.indexer is None or quantized_indexer):
-            qr_quantized = kernels.rms_norm_dynamic_quant(q_a, self.q_a_layernorm.weight, self.q_a_layernorm.eps)
+            qr_quantized = xllm_kernel.rms_norm_dynamic_quant(q_a, self.q_a_layernorm.weight, self.q_a_layernorm.eps)
             q = self.q_b_proj.forward_quantized(*qr_quantized)
         elif quantized_q and quantized_indexer:
             qr = self.q_a_layernorm(q_a)
-            qr_quantized = kernels.dynamic_quant(qr)
+            qr_quantized = xllm_kernel.dynamic_quant(qr)
             q = self.q_b_proj.forward_quantized(*qr_quantized)
         else:
             qr = self.q_a_layernorm(q_a)
@@ -734,7 +733,7 @@ class DeepseekV41MoE(nn.Module):
         if self.norm_topk_prob and self.topk > 1:
             weights = weights / (weights.sum(dim=-1, keepdim=True) + 1e-20)
         weights = weights * self.routed_scaling
-        y = kernels.grouped_moe_bf16(
+        y = xllm_kernel.grouped_moe_bf16(
             x,
             weights,
             indices.to(torch.int32),
@@ -800,8 +799,8 @@ class DeepseekV41AscendMoE(DeepseekV4MoE):
         if limit <= 0:
             raise ValueError("The HCCL window cannot fit one DispatchFFNCombine input row")
         torch.npu.config.allow_internal_format = True
-        self.experts_w13.data = torch_npu.npu_format_cast(self.experts_w13, torch_npu.Format.FRACTAL_NZ)
-        self.experts_w2.data = torch_npu.npu_format_cast(self.experts_w2, torch_npu.Format.FRACTAL_NZ)
+        self.experts_w13.data = pack_fractal_nz(self.experts_w13)
+        self.experts_w2.data = pack_fractal_nz(self.experts_w2)
         self._dispatch_scale13 = self._pack_dequant_scale(self.get_buffer("experts_w13_scale"))
         self._dispatch_scale2 = self._pack_dequant_scale(self.get_buffer("experts_w2_scale"))
         self.max_tokens_per_rank = limit
@@ -832,13 +831,10 @@ class DeepseekV41AscendMoE(DeepseekV4MoE):
         for bank in (self.experts_w13, self.experts_w2):
             if self.w4a8_dynamic:
                 # The W4A8 ABI keeps two INT4 values in each INT8 element.
-                experts = [
-                    torch_npu.npu_format_cast(weight.contiguous(), torch_npu.Format.FRACTAL_NZ)
-                    for weight in bank.detach().transpose(1, 2).unbind()
-                ]
+                experts = [pack_fractal_nz(weight.contiguous()) for weight in bank.detach().transpose(1, 2).unbind()]
             else:
                 # Pack the W8A8 expert bank before taking per-expert NZ views.
-                packed = torch_npu.npu_format_cast(bank.detach(), torch_npu.Format.FRACTAL_NZ)
+                packed = pack_fractal_nz(bank.detach())
                 experts = list(packed.unbind())
             weights.append(experts)
             bank.data = bank.new_empty(0)
@@ -1512,7 +1508,7 @@ class DeepseekV41ForCausalLM(PyModelBase):
 
     def encode(self, pixel_values: torch.Tensor, image_grid_thw: torch.Tensor) -> torch.Tensor:
         if self.visual is None:
-            raise RuntimeError("DeepSeek-V4.1 image encoding requires --backend=vlm")
+            raise RuntimeError("DeepSeek-V4.1 image encoding requires a checkpoint with vision enabled")
         return self.visual(pixel_values, image_grid_thw)
 
     def get_input_embeddings(
@@ -1798,7 +1794,7 @@ class DeepseekV41ForCausalLM(PyModelBase):
             and weight.device.type == "npu"
             and torch.npu.get_device_name(weight.device).startswith("Ascend910_93")
         ):
-            weight.data = kernels.format_cast_nz(weight.detach())
+            weight.data = xllm_kernel.format_cast_nz(weight.detach())
 
     def _load_attention_extras(
         self,

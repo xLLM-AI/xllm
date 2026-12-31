@@ -16,7 +16,7 @@ limitations under the License.
 #pragma once
 
 // Multimodal-processor and config registration for DeepSeek-OCR served as a
-// VLM via --backend=vlm --model_impl=python (PyCausalLM + the pure-torch
+// VLM via --model_impl=python (PyCausalLM + the pure-torch
 // xllm.python.models.deepseek_ocr.DeepseekOCRForCausalLM).
 //
 // deepseek_ocr has no C++ VLM model object (the SAM/CLIP vision towers and
@@ -29,7 +29,7 @@ limitations under the License.
 //      base_size + aspect-ratio crops), delegated to
 //      xllm.python.models.deepseek_ocr.preprocess_images via pybind so the
 //      PIL semantics match the HF reference byte for byte.
-// The engine's create_vlm_model python fallback then instantiates PyCausalLM
+// The engine's create_llm_model Python fallback then instantiates PyCausalLM
 // with the model_type name, which resolves to the registered Python class.
 
 #include <glog/logging.h>

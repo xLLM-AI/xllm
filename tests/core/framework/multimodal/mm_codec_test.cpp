@@ -49,7 +49,62 @@ std::string make_wav(int32_t sample_rate, int32_t num_samples) {
   return wav;
 }
 
+class PaddedFrameSampler final : public VideoFrameSampler {
+ public:
+  torch::Tensor sample_frames(const VideoMetadata& metadata) const override {
+    const int32_t last = metadata.total_num_frames - 1;
+    return torch::tensor({0, last, last}, torch::kLong);
+  }
+};
+
 }  // namespace
+
+TEST(FFmpegVideoDecoderTest, PreservesSourceIndicesAndRepeatedFrames) {
+  const auto frames = torch::arange(8, torch::kUInt8)
+                          .reshape({8, 1, 1, 1})
+                          .expand({8, 3, 64, 64}) *
+                      30;
+  std::string video;
+  ASSERT_TRUE(FFmpegVideoEncoder().encode(frames, /*fps=*/4, "avi", video));
+  torch::Tensor full, sampled;
+  VideoMetadata source, metadata;
+  ASSERT_TRUE(FFmpegVideoDecoder().decode(video, full, source));
+  const PaddedFrameSampler sampler;
+  ASSERT_TRUE(FFmpegVideoDecoder(&sampler).decode(video, sampled, metadata));
+  const auto indices = torch::tensor({0, 7, 7}, torch::kLong);
+  ASSERT_TRUE(metadata.frame_indices.defined());
+  EXPECT_TRUE(metadata.frame_indices.equal(indices));
+  EXPECT_TRUE(sampled.is_contiguous());
+  EXPECT_TRUE(sampled.equal(full.index_select(/*dim=*/0, indices)));
+  EXPECT_EQ(metadata.total_num_frames, 8);
+  EXPECT_DOUBLE_EQ(metadata.duration, 2.0);
+  EXPECT_DOUBLE_EQ(metadata.fps, 4.0);
+}
+
+TEST(FFmpegVideoDecoderTest, UsesActualFrameCountForInaccurateAviHeaders) {
+  const auto frames = torch::zeros({8, 3, 64, 64}, torch::kUInt8);
+  std::string video;
+  ASSERT_TRUE(FFmpegVideoEncoder().encode(frames, /*fps=*/4, "avi", video));
+  // dwLength is 32 bytes into the AVI stream header after the chunk header.
+  const size_t header = video.find("strh");
+  ASSERT_NE(header, std::string::npos);
+  const size_t length = header + 8 + 32;
+  ASSERT_EQ(video.at(length), 8);
+  const PaddedFrameSampler sampler;
+  FFmpegVideoDecoder decoder(&sampler);
+  VideoMetadata metadata;
+  torch::Tensor decoded;
+  ASSERT_TRUE(decoder.decode(video, decoded, metadata));
+  ASSERT_TRUE(metadata.frame_indices.defined());
+  for (const int32_t count : {6, 10, 0}) {
+    video[length] = static_cast<char>(count);
+    ASSERT_TRUE(decoder.decode(video, decoded, metadata));
+    EXPECT_FALSE(metadata.frame_indices.defined()) << count;
+    EXPECT_EQ(decoded.size(0), 8);
+    EXPECT_EQ(metadata.total_num_frames, 8);
+    EXPECT_DOUBLE_EQ(metadata.duration, 2.0);
+  }
+}
 
 TEST(FFmpegVideoDecoderTest, SharedBudgetStopsBeforeRetainingExcessFrames) {
   auto frames = torch::zeros({4, 3, 64, 64}, torch::kUInt8);
@@ -67,7 +122,8 @@ TEST(FFmpegVideoDecoderTest, SharedBudgetStopsBeforeRetainingExcessFrames) {
   };
   VideoMetadata metadata;
   torch::Tensor first, second;
-  FFmpegVideoDecoder decoder;
+  const PaddedFrameSampler sampler;
+  FFmpegVideoDecoder decoder(&sampler);
   ASSERT_TRUE(decoder.decode(video, first, metadata, reserve));
   EXPECT_EQ(first.nbytes(), frames.nbytes());
   EXPECT_FALSE(decoder.decode(video, second, metadata, reserve));

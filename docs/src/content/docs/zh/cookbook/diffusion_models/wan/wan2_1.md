@@ -78,6 +78,24 @@ Laser 可与下文的 Cache-DiT 组合使用。保持 `--enable_graph=false` 和
 `--enable_rolling_load=false`。xLLM 会在 NPU 初始化前配置 MindIE-SD
 算子路径。自行初始化 NPU 的应用需要先执行 `import mindiesd`。
 
+### Ascend 910B2 上的融合预处理
+
+请使用未量化的 BF16 权重、MindIE-SD 3.3.4 和 `triton-ascend`。将
+`ASCEND_RT_VISIBLE_DEVICES` 设为所选设备的编号，并按下表替换[启动命令](#启动配置)中的对应参数。
+
+| 卡数 | 启动参数 |
+|---|---|
+| 4 | `--nnodes=4 --tp_size=1 --sp_size=4 --dit_laser_attention_enabled=true` |
+| 8 | `--nnodes=8 --tp_size=1 --sp_size=8 --dit_laser_attention_enabled=true` |
+
+在上述配置下，如果 MindIE-SD 插件未注册 `torch.ops.mindiesd.la`，服务会启动失败。
+该算子可用时，使用 MindIE-SD 3.3.1 或未安装 `triton-ascend` 的环境会采用常规预处理。
+
+启动日志中的 `wan_packing=True` 表示融合预处理可用。首次使用时 Triton 会编译内核。
+融合预处理适用于单条视频，有效长度为 4,096 至 219,600 个 token，每个 rank 有 5 或
+10 个注意力头，每头 128 维。服务端会检查 Q、K、V 是否形状一致且按 BSND 顺序连续存储为 BF16。
+未满足这些输入条件的 Laser 调用使用常规预处理。按[请求约定](#请求约定)提交提示词和一张完整图像即可。
+
 ## MindIE-SD RainFusion
 
 在 Ascend 910B2 上使用 Python Wan2.1 I2V 时，请安装提供
@@ -123,6 +141,16 @@ Laser 可与下文的 Cache-DiT 组合使用。保持 `--enable_graph=false` 和
 输出沿用原有 MP4 编码和 Base64/binary 返回协议；此模型不生成音频。
 
 
+## ComfyUI Server Mode
+
+按上文启动服务，在 ComfyUI 所在机器上[安装 xLLM 节点](https://github.com/xLLM-AI/xllm/tree/main/xllm-omni/apps/comfyui#install)。
+将 **Load Image** 和 **xLLM Server**（`http://127.0.0.1:8000`，`wan21-i2v`）
+接入 **xLLM Wan2.1 Image to Video**，填写提示词，将 `VIDEO` 接到 **Save Video**。
+服务端完成文本、首帧编码和视频生成，客户端无需加载权重。
+
+使用 [720P API 工作流](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/apps/comfyui/workflows/wan21_i2v_api.json)
+时，将首帧保存为 `ComfyUI/input/input.jpg`。480P 权重请将宽高改为 832×480，`flow_shift` 改为 3.0。
+
 ## 静态交叉注意力 KV 复用
 
 Wan2.1 I2V 默认在同一请求的去噪步骤间复用文本和图像 KV（`XLLM_WAN21_REUSE_CONDITION_KV` 未设置或为 `1`）。
@@ -132,7 +160,24 @@ CFG 正负分支共享图像 KV，分别保存文本 KV。保留各层 KV 可能
 请在启动服务前设置 `XLLM_WAN21_CACHE_DIT_REUSE_CONDITION_KV=1`，
 同时保持 `XLLM_WAN21_REUSE_CONDITION_KV` 未设置或为 `1`。
 此开关不会启用 Cache-DiT，也不会改变跳步策略。KV 仅在单次去噪阶段内复用，
-不会跨请求保留。双专家管线仍不使用此优化。
+不会跨请求保留。双专家管线仍不使用此优化。TP > 1 时，所有 TP/SP 秩在启动时
+必须对启用和禁用 Cache-DiT 两种情况下的实际 KV 复用策略达成一致。
+
+## FFN 下投影融合
+
+实验性融合路径**不保证逐位等价**。此前 TP2/SP2 的 512×320、9 帧对照在加偏置前就出现
+BF16 差异，并改变了解码后的画面。请按实际场景验片。启动检查只确认全组就绪，
+不保证数值等价。要使用原路径，请保持 `XLLM_WAN21_FFN_MMAR` 默认未设置，若已开启则取消设置并重启所有进程。
+
+评估时，启动前在所有进程设置 `XLLM_WAN21_FFN_MMAR=1`，可请求在原生 NPU
+张量并行组（TP > 1）内融合 Wan FFN 下投影矩阵乘和 SUM。
+算子使用实际的本地 token 数和类型一致的 ND FP16 或 BF16 操作数，原有模型、并行和后端约束仍然适用。
+启用 Cache-DiT、双专家或其他注意力实现时，只有实际执行的块参与融合。在线 W8A8
+保留 BF16 下投影，序列化的量化投影沿用原实现。
+
+即使关闭融合，TP > 1 的 NPU 进程在构造流水线和加载每个 Transformer 时仍各按 TP、SP
+顺序汇集一次配置，不逐层投票。开关不一致、缺少通信组名或算子不可用时全组使用普通路径。
+各秩模型或注意力配置不一致时拒绝启动，算子执行失败时不在单秩重试。
 
 ## Cache-DiT
 

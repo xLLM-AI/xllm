@@ -86,6 +86,28 @@ and `--enable_rolling_load=false`. xLLM configures the MindIE-SD operator
 paths before NPU initialization. Applications that initialize the NPU
 themselves must `import mindiesd` first.
 
+### Fused input preparation on Ascend 910B2
+
+Use unquantized BF16 weights, MindIE-SD 3.3.4 and `triton-ascend`. Set
+`ASCEND_RT_VISIBLE_DEVICES` to the IDs of the selected devices and replace the
+corresponding flags in the [server command](#server-configuration).
+
+| Devices | Server flags |
+|---|---|
+| 4 | `--nnodes=4 --tp_size=1 --sp_size=4 --dit_laser_attention_enabled=true` |
+| 8 | `--nnodes=8 --tp_size=1 --sp_size=8 --dit_laser_attention_enabled=true` |
+
+For these configurations, startup fails if the MindIE-SD plugin has not registered
+`torch.ops.mindiesd.la`. With the operator available, MindIE-SD 3.3.1 or an
+environment without `triton-ascend` uses standard preparation.
+
+The startup log shows `wan_packing=True` when fused preparation is available.
+Triton compiles the kernel on first use. Fusion applies to one video with 4,096
+to 219,600 live tokens and 5 or 10 heads of width 128 per rank. The server checks
+that Q, K and V have matching shapes and contiguous BF16 storage in BSND order.
+Other Laser inputs use standard preparation. Send the prompt and one complete
+image as described in the [request contract](#request-contract).
+
 ## MindIE-SD RainFusion
 
 For Python Wan2.1 I2V on Ascend 910B2, install a MindIE-SD package that
@@ -134,6 +156,17 @@ retains xLLM's default of 1.0. Results use the existing MP4 encoding and
 Base64/binary response contract. This model does not generate audio.
 
 
+## ComfyUI Server Mode
+
+Start the server above and [install the xLLM nodes](https://github.com/xLLM-AI/xllm/tree/main/xllm-omni/apps/comfyui#install)
+on the ComfyUI host. Connect **Load Image** and **xLLM Server** (`http://127.0.0.1:8000`,
+`wan21-i2v`) to **xLLM Wan2.1 Image to Video**. Enter a prompt and connect `VIDEO`
+to **Save Video**. The server encodes the text and first frame and generates the video.
+
+For the [720P API workflow](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/apps/comfyui/workflows/wan21_i2v_api.json),
+place the first frame at `ComfyUI/input/input.jpg`. For the 480P checkpoint,
+set the dimensions to 832×480 and `flow_shift` to 3.0.
+
 ## Static cross-attention KV reuse
 
 Wan2.1 I2V reuses text and image keys and values across denoising steps by default
@@ -146,7 +179,30 @@ that Cache-DiT executes, set `XLLM_WAN21_CACHE_DIT_REUSE_CONDITION_KV=1` before
 starting the server and leave `XLLM_WAN21_REUSE_CONDITION_KV` unset or set to
 `1`. This does not enable Cache-DiT or change its skip policy. KV is scoped to
 one denoising stage and is never reused across requests. Dual-transformer
-pipelines still bypass this optimization.
+pipelines still bypass this optimization. With TP > 1, all TP/SP ranks must
+agree on effective KV reuse with and without Cache-DiT at startup.
+
+## Fused FFN down projection
+
+The experimental fused path is **not bitwise equivalent**. An earlier
+TP2/SP2 run at 512x320 with 9 frames differed before the BF16 bias addition
+and changed decoded frames. Check output quality for each workload. Startup
+checks establish group readiness, not numerical equivalence. For the original
+path, leave `XLLM_WAN21_FFN_MMAR` unset (default) and restart all workers.
+
+For evaluation, `XLLM_WAN21_FFN_MMAR=1` on all workers requests fusion
+of the Wan FFN down projection with SUM over its native NPU TP group (TP > 1).
+The kernel uses the actual local token count and matching ND FP16 or BF16
+operands. Existing model, parallelism and backend constraints still apply.
+Only executed blocks participate, including with Cache-DiT, either expert or
+alternative attention. Online W8A8 leaves the down projection in BF16;
+serialized quantized projections keep their original implementation.
+
+Even when off, NPU workers with TP > 1 gather settings across TP then SP at
+pipeline construction and once per transformer load, not per layer. Mixed
+flags, a missing communicator name or an unavailable operator select the
+ordinary path for the group. Inconsistent model or attention settings fail
+startup. A kernel error does not trigger a rank-local retry.
 
 ## Cache-DiT
 

@@ -39,8 +39,8 @@ The top-level CMake project expects the `xllm-omni` directory on every platform.
 Omni registers its native targets and tests only for NPU builds.
 Building the `xllm` target alone skips the Omni library and its protobuf generation.
 
-Use `xllm serve` for all models. For diffusion models, omit `--backend`
-and pass `--model_impl=python`. Use `xllm serve <model-path> --help`
+`xllm serve` detects diffusion pipelines automatically. Pass `--model_impl=python`
+to use the Python implementation. Use `xllm serve <model-path> --help`
 to see the options for that checkpoint.
 
 Before starting any ranks, the [public launcher](https://github.com/xLLM-AI/xllm/blob/main/launch_server.py)
@@ -82,7 +82,7 @@ DiTAPIService → DiTRequestParams → DiTMaster → DiTScheduler
   → DiTBatch → DiTRequest::generate_output() → HTTP callback
 ```
 
-1. [`DiTAPIService`](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/api_service/dit_api_service.cpp) adds the image and video routes. The request layer decodes sources and applies the [model policy](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/core/framework/model/dit_model_policy.cpp).
+1. [`DiTAPIService`](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/api_service/dit_api_service.cpp) adds the image and video routes. The request layer decodes sources and applies the [model policy](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/core/framework/model_policy/dit_model_policy.cpp).
 2. [`DiTScheduler`](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/core/scheduler/dit_scheduler.cpp) groups compatible generation parameters and media/tensor signatures. The [input builder](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/core/framework/batch/dit_forward_input_builder.cpp) retains named tensors and their metadata.
 3. [`DiTWorkerTransport`](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/core/transport/dit_worker_transport.cpp) sends generation input through shared memory when enabled and the payload fits. Otherwise it uses RPC. Encoder and release commands use RPC to address only the ranks that own the conditioning.
 4. [`DiTWorkerService`](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/core/distributed_runtime/dit_worker_service.cpp) runs the model on its device thread. A generation forward includes the denoising loop. Pipelines that support progress checkpoints can stop a cancelled job inside that loop.
@@ -128,7 +128,7 @@ The parallel column concerns the diffusion transformer, not its text encoder.
 ### MiniMax-H3 boundaries
 
 MiniMax-H3 runs with `--model_impl=python` on Ascend. The
-[model policy](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/core/framework/model/dit_model_policy.cpp)
+[model policy](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/core/framework/model_policy/dit_model_policy.cpp)
 preserves the checkpoint type even with a custom `--model_id`.
 [`PyDiTModel`](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/core/runtime/py_dit_model.cpp)
 provides process group operations to the Python pipeline. The

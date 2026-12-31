@@ -22,8 +22,8 @@ from typing import Any
 
 import pytest
 import torch
+import xllm_kernel
 
-from xllm.python import kernels
 from xllm.python.layers import apply_rotary_half
 
 
@@ -86,7 +86,7 @@ def _reference_indexer_rope(
     value = value.clone()
     if interleaved:
         cos, sin = (coefficient.to(value.device).view(-1, 64) for coefficient in coefficients[2:])
-        kernels.npu_inplace_partial_rotary_mul(value, cos, sin, 0)
+        xllm_kernel.npu_inplace_partial_rotary_mul(value, cos, sin, 0)
         return value
     cos, sin = (coefficient.to(value.device).unsqueeze(1) for coefficient in coefficients[:2])
     first, second = value[..., :32], value[..., 32:64]
@@ -130,7 +130,7 @@ def test_indexer_query_and_cache_equal_raw_cache_reference(
     expected_scale = None
     if quantized:
         expected_k = torch.matmul(expected_k, indexer.hadamard) * 128**-0.5
-        expected_k, expected_scale = glm.kernels.dynamic_quant(expected_k)
+        expected_k, expected_scale = xllm_kernel.dynamic_quant(expected_k)
         expected_scale = expected_scale.unsqueeze(-1).to(torch.float16)
     written: list[tuple[torch.Tensor, torch.Tensor | None]] = []
     ctx = SimpleNamespace(
@@ -202,7 +202,7 @@ def test_aclgraph_changed_positions_and_alternating_target_draft_buckets(
             cos_sin = ds._select_indexer_query_cos_sin(interleaved, *coefficients, None)
             value = query.clone()
             for _ in range(consumers):
-                attention_q = kernels.interleaved_rotary_embedding(value[..., :64], *coefficients[2:])
+                attention_q = xllm_kernel.interleaved_rotary_embedding(value[..., :64], *coefficients[2:])
                 if interleaved:
                     value = indexer._apply_interleaved_rope(value, cos_sin)
                 else:
@@ -231,7 +231,7 @@ def test_aclgraph_changed_positions_and_alternating_target_draft_buckets(
             reference_cos, reference_sin = (coefficient.to(query.device) for coefficient in reference_coefficients[2:])
             expected_value = query.clone()
             for _ in range(consumers):
-                expected_attention = kernels.interleaved_rotary_embedding(
+                expected_attention = xllm_kernel.interleaved_rotary_embedding(
                     expected_value[..., :64], reference_cos, reference_sin
                 )
                 expected_value = _reference_indexer_rope(expected_value, reference_coefficients, interleaved)

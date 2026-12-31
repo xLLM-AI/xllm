@@ -15,16 +15,18 @@ limitations under the License.
 
 #include <torch/library.h>
 
-#include "core/kernels/npu/aclnn/pytorch_npu_helper.hpp"
+#include <optional>
+
+#include "csrc/npu/aclnn/pytorch_npu_helper.hpp"
 #include "xllm_ops_api.h"
 
 namespace xllm::kernel::npu {
 
 namespace {
 
-std::tuple<at::Tensor, at::Tensor>
-construct_quant_lightning_indexer_output_tensor(const at::Tensor& query,
-                                                const at::Tensor& key,
+std::tuple<torch::Tensor, torch::Tensor>
+construct_quant_lightning_indexer_output_tensor(const torch::Tensor& query,
+                                                const torch::Tensor& key,
                                                 int64_t sparse_count,
                                                 std::string query_layout_str,
                                                 std::string key_layout_str,
@@ -62,9 +64,9 @@ construct_quant_lightning_indexer_output_tensor(const at::Tensor& query,
   } else {
     output_size = {query.size(DIM_0), key_head_num, sparse_count};
   }
-  at::Tensor sparse_indices_out =
+  torch::Tensor sparse_indices_out =
       at::zeros(output_size, query.options().dtype(at::kInt));
-  at::Tensor sparse_values_out;
+  torch::Tensor sparse_values_out;
   if (return_value) {
     sparse_values_out =
         at::zeros(output_size, query.options().dtype(at::kFloat));
@@ -72,24 +74,24 @@ construct_quant_lightning_indexer_output_tensor(const at::Tensor& query,
     sparse_values_out = at::zeros({0}, query.options().dtype(at::kFloat));
   }
 
-  return std::tuple<at::Tensor, at::Tensor>(sparse_indices_out,
-                                            sparse_values_out);
+  return std::tuple<torch::Tensor, torch::Tensor>(sparse_indices_out,
+                                                  sparse_values_out);
 }
 
 }  // namespace
 
-std::tuple<at::Tensor, at::Tensor> quant_lightning_indexer(
-    const at::Tensor& query,
-    const at::Tensor& key,
-    const at::Tensor& weights,
-    const at::Tensor& query_dequant_scale,
-    const at::Tensor& key_dequant_scale,
+std::tuple<torch::Tensor, torch::Tensor> quant_lightning_indexer(
+    const torch::Tensor& query,
+    const torch::Tensor& key,
+    const torch::Tensor& weights,
+    const torch::Tensor& query_dequant_scale,
+    const torch::Tensor& key_dequant_scale,
     int64_t query_quant_mode,
     int64_t key_quant_mode,
-    const c10::optional<at::Tensor>& actual_seq_lengths_query,
-    const c10::optional<at::Tensor>& actual_seq_lengths_key,
-    const c10::optional<at::Tensor>& block_table,
-    const c10::optional<at::Tensor>& metadata,
+    const std::optional<torch::Tensor>& actual_seq_lengths_query,
+    const std::optional<torch::Tensor>& actual_seq_lengths_key,
+    const std::optional<torch::Tensor>& block_table,
+    const std::optional<torch::Tensor>& metadata,
     c10::string_view layout_query,
     c10::string_view layout_key,
     int64_t sparse_count,
@@ -102,15 +104,16 @@ std::tuple<at::Tensor, at::Tensor> quant_lightning_indexer(
   std::string key_layout_str = std::string(layout_key);
 
   // construct the output tensor
-  std::tuple<at::Tensor, at::Tensor> quant_lightning_indexer_output =
+  std::tuple<torch::Tensor, torch::Tensor> quant_lightning_indexer_output =
       construct_quant_lightning_indexer_output_tensor(query,
                                                       key,
                                                       sparse_count,
                                                       query_layout_str,
                                                       key_layout_str,
                                                       return_value);
-  at::Tensor sparse_indices_out = std::get<0>(quant_lightning_indexer_output);
-  at::Tensor sparse_values_out = std::get<1>(quant_lightning_indexer_output);
+  torch::Tensor sparse_indices_out =
+      std::get<0>(quant_lightning_indexer_output);
+  torch::Tensor sparse_values_out = std::get<1>(quant_lightning_indexer_output);
   // convert str
   char* query_layout_ptr = const_cast<char*>(query_layout_str.c_str());
   char* key_layout_ptr = const_cast<char*>(key_layout_str.c_str());
@@ -142,8 +145,8 @@ std::tuple<at::Tensor, at::Tensor> quant_lightning_indexer(
                sparse_indices_out,
                sparse_values_out);
 
-  return std::tuple<at::Tensor, at::Tensor>(sparse_indices_out,
-                                            sparse_values_out);
+  return std::tuple<torch::Tensor, torch::Tensor>(sparse_indices_out,
+                                                  sparse_values_out);
 }
 
 }  // namespace xllm::kernel::npu

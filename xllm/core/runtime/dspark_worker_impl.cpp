@@ -72,9 +72,8 @@ void DSparkWorkerImpl::init_draft_state() {
   use_greedy_target_ = options_.cp_size() == 1 &&
                        pybind11::hasattr(target.python_model(),
                                          /*name=*/"greedy_target_tokens");
-  reuse_verify_slots_ =
-      pybind11::hasattr(draft.python_model().attr(/*key=*/"model"),
-                        /*name=*/"write_decode_context_kv");
+  reuse_verify_slots_ = draft_impl_->context_.get_model_args().model_type() ==
+                        "deepseek_v41_dspark";
   use_markov_sampler_ =
       draft_impl_->options().enable_graph() && !draft.d2t().defined() &&
       pybind11::hasattr(pybind11::type::of(draft.python_model()),

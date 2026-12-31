@@ -25,7 +25,7 @@ limitations under the License.
 
 #include "common/macros.h"
 #include "core/framework/model/model_input_types.h"
-#include "core/runtime/decoder_worker_impl.h"
+#include "core/runtime/llm_worker_impl.h"
 #include "framework/sampling/sampling_params.h"
 #include "runtime/options.h"
 
@@ -57,8 +57,7 @@ class SpeculativeWorkerImpl : public WorkerImpl {
   SpeculativeWorkerImpl(const ParallelArgs& parallel_args,
                         const torch::Device& device,
                         const runtime::Options& options,
-                        runtime::Options target_options,
-                        WorkerType worker_type);
+                        runtime::Options target_options);
 
  public:
   // initialize model, cache manager. blocking call
@@ -157,7 +156,7 @@ class SpeculativeWorkerImpl : public WorkerImpl {
       std::shared_ptr<HierarchyKVTransfer> draft_transfer);
 
   // Target model worker
-  std::unique_ptr<DecoderWorkerImpl> impl_;
+  std::unique_ptr<LLMWorkerImpl> impl_;
 
  private:
   bool allocate_target_kv_cache(const KVCacheAllocation& allocation,

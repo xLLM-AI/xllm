@@ -15,21 +15,24 @@ limitations under the License.
 
 #pragma once
 
-#include "core/framework/model/model_output.h"
 #include "core/framework/multimodal/mposition.h"
-#include "core/layers/common/lm_head.h"
-#include "core/layers/qwen3_vision_layer.h"
-#include "models/llm/qwen3.h"
 #include "models/model_registry.h"
-#include "models/vlm/qwen3_vl_base.h"
 #include "processors/multimodal_processor_pipeline.h"
 #include "processors/qwen2_vl_image_processor.h"
 #include "processors/qwen3_vl_prompt_processor.h"
 #include "processors/qwen3_vl_video_processor.h"
+#if !defined(USE_NPU)
+#include "core/framework/model/model_output.h"
+#include "core/layers/common/lm_head.h"
+#include "core/layers/qwen3_vision_layer.h"
+#include "models/llm/qwen3.h"
+#include "models/vlm/qwen3_vl_base.h"
 #include "qwen2_5_vl.h"
+#endif
 
 namespace xllm {
 
+#if !defined(USE_NPU)
 class Qwen3_VisionPatchEmbedImpl : public torch::nn::Module {
  public:
   Qwen3_VisionPatchEmbedImpl(const ModelContext& context) {
@@ -605,12 +608,14 @@ class Qwen3_VLForConditionalGenerationImpl
 };
 TORCH_MODULE(Qwen3_VLForConditionalGeneration);
 
+REGISTER_CAUSAL_MODEL(qwen3_vl, Qwen3_VLForConditionalGeneration);
+#endif
+
 using Qwen3VLMultimodalProcessor = MultimodalProcessor<Qwen3VLPromptProcessor,
                                                        Qwen2VLImageProcessor,
                                                        Qwen3VLVideoProcessor>;
 
 REGISTER_MULTIMODAL_PROCESSOR(qwen3_vl, Qwen3VLMultimodalProcessor);
-REGISTER_CAUSAL_VLM_MODEL(qwen3_vl, Qwen3_VLForConditionalGeneration);
 REGISTER_MPOSITION_GENERATOR(qwen3_vl, Qwen3VLMPositionGenerator);
 
 const ModelArgsLoader kQwen3VLModelArgsLoader = [](const JsonReader& json,

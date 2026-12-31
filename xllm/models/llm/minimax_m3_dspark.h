@@ -27,8 +27,6 @@ limitations under the License.
 
 namespace xllm {
 
-REGISTER_MODEL_BACKEND(minimax_m3_dspark, /*Backend=*/"llm");
-
 REGISTER_MODEL_ARGS_LOADER(
     minimax_m3_dspark,
     [](const JsonReader& json, ModelArgs* args) {

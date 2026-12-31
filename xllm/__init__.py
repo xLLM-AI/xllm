@@ -113,8 +113,6 @@ _PUBLIC_NAMES = {
     "Embedding",
     "LLM",
     "LLMMaster",
-    "VLM",
-    "VLMMaster",
     "Options",
     "SamplingParams",
     "PoolingParams",
@@ -144,19 +142,12 @@ def _load_public_api() -> None:
     from xllm.pybind.llm import LLM
     from xllm.pybind.params import PoolingParams, SamplingParams
 
-    try:
-        from xllm.pybind.vlm import VLM
-    except Exception:
-        VLM = None
-
     globals().update(
         {
             "ArgumentParser": ArgumentParser,
             "Embedding": Embedding,
             "LLM": LLM,
             "LLMMaster": xllm_export.LLMMaster,
-            "VLM": VLM,
-            "VLMMaster": xllm_export.VLMMaster,
             "Options": xllm_export.Options,
             "SamplingParams": SamplingParams,
             "PoolingParams": PoolingParams,
@@ -194,8 +185,6 @@ __all__ = [
     "Embedding",
     "LLM",
     "LLMMaster",
-    "VLM",
-    "VLMMaster",
     "Options",
     "SamplingParams",
     "PoolingParams",

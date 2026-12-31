@@ -15,14 +15,16 @@ limitations under the License.
 
 #include <torch/library.h>
 
-#include "core/kernels/npu/aclnn/pytorch_npu_helper.hpp"
+#include <optional>
+
+#include "csrc/npu/aclnn/pytorch_npu_helper.hpp"
 #include "xllm_ops_api.h"
 
 namespace xllm::kernel::npu {
 
 namespace {
 
-auto get_valid_tensor = [](const c10::optional<at::Tensor>& tensor_opt,
+auto get_valid_tensor = [](const std::optional<torch::Tensor>& tensor_opt,
                            at::Device device) {
   return tensor_opt.has_value()
              ? tensor_opt
@@ -31,14 +33,14 @@ auto get_valid_tensor = [](const c10::optional<at::Tensor>& tensor_opt,
 
 }  // namespace
 
-at::Tensor quant_lightning_indexer_metadata(
+torch::Tensor quant_lightning_indexer_metadata(
     int64_t num_heads_q,
     int64_t num_heads_k,
     int64_t head_dim,
     int64_t query_quant_mode,
     int64_t key_quant_mode,
-    const c10::optional<at::Tensor>& actual_seq_lengths_query,
-    const c10::optional<at::Tensor>& actual_seq_lengths_key,
+    const std::optional<torch::Tensor>& actual_seq_lengths_query,
+    const std::optional<torch::Tensor>& actual_seq_lengths_key,
     int64_t batch_size,
     int64_t max_seqlen_q,
     int64_t max_seqlen_k,
@@ -55,7 +57,7 @@ at::Tensor quant_lightning_indexer_metadata(
       : actual_seq_lengths_key ? actual_seq_lengths_key->device()
                                : at::Device(std::string(device));
 
-  at::Tensor output =
+  torch::Tensor output =
       torch::zeros({kDsaMetadataBufferElements},
                    torch::dtype(torch::kInt32).device(output_device));
   auto actual_seq_lengths_query_val =

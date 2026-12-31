@@ -122,7 +122,7 @@ TEST_F(KVCapacityPlannerTest, RejectsKPoolAndGroupedDraftBeforePool) {
   expect_rejection(target, "grouped draft", &grouped_draft);
 }
 
-TEST_F(KVCapacityPlannerTest, BudgetsDeepSeekV4ProHistoryAfterResidentState) {
+TEST_F(KVCapacityPlannerTest, BudgetsDeepSeekV4ProWindowAndHistoryPages) {
   std::vector<int32_t> ratios(61, 128);
   for (size_t layer = 2; layer < ratios.size(); layer += 2) {
     ratios[layer] = 4;
@@ -136,17 +136,15 @@ TEST_F(KVCapacityPlannerTest, BudgetsDeepSeekV4ProHistoryAfterResidentState) {
   estimate_.cache_size_in_bytes = 1024 * kPageSize;
   auto target = capacity();
   ASSERT_EQ(target.swa_count(), 8);
-  // Every layer has a BF16 window. C4 has two pairs of FP32 accumulators
-  // with doubled widths, C128 has one pair at the original head width.
-  const int64_t resident_bytes =
-      target.swa_count() * 128 *
-      (61 * 512 * 2 + 30 * 2 * (512 + 128) * 2 * 4 + 31 * 512 * 2 * 4);
+  // Eight window rows fit one BF16 page per layer. Only the C4 KV and
+  // score accumulators need a second page each at their doubled width.
+  constexpr size_t kWindowPages = 61 + 30 * 6 + 31 * 2;
   // 96 C4 blocks need 6 KEY, 1 INDEX and 1 scale page on each of
   // 30 layers. Three C128 blocks need 1 KEY page on each of 31 layers.
-  constexpr size_t kPages = 30 * 8 + 31;
+  constexpr size_t kPages = kWindowPages + 30 * 8 + 31;
   const auto layout = KVCapacityPlanner::prepare_virtual_memory(
       options_, target, nullptr, [&](int64_t reserved) -> size_t {
-        EXPECT_EQ(reserved, resident_bytes);
+        EXPECT_EQ(reserved, 0);
         return kPages;
       });
   ASSERT_TRUE(layout);
@@ -154,7 +152,7 @@ TEST_F(KVCapacityPlannerTest, BudgetsDeepSeekV4ProHistoryAfterResidentState) {
   EXPECT_EQ(target.c4_count(), 96);
   EXPECT_EQ(target.c128_count(), 3);
   EXPECT_EQ(target.n_blocks(), 384);
-  EXPECT_EQ(target.cache_size_in_bytes(), resident_bytes + kPages * kPageSize);
+  EXPECT_EQ(target.cache_size_in_bytes(), kPages * kPageSize);
   EXPECT_EQ(layout->block_capacity(kPages - 1, kPageSize), 256u);
 }
 
@@ -172,15 +170,15 @@ TEST_F(KVCapacityPlannerTest, BudgetsDeepSeekV41SourceLayersOnly) {
   estimate_.enable_prefix_cache = true;
   estimate_.indexer_cache_dtype = "int8";
   auto target = capacity();
-  // Six BF16 windows and two FP32 accumulators for the sole C2 owner.
-  // The decoder SWA table addresses the same tensors.
-  const int64_t resident = target.swa_count() * 128 * 512 * (6 * 2 + 2 * 4);
+  // The two SWA tables split six window layers. Only the C2 owner has
+  // two accumulator pages, both addressed by the encoder table.
+  constexpr size_t kWindowPages = 6 + 2;
   // Three KEY pages cover 32 C1 and 16 C2 blocks. Each source also
   // pays for its own INT8 index and FP16 scale, including padding.
   const auto layout = KVCapacityPlanner::prepare_virtual_memory(
       options_, target, nullptr, [&](int64_t reserved) -> size_t {
-        EXPECT_EQ(reserved, resident);
-        return 7;
+        EXPECT_EQ(reserved, 0);
+        return kWindowPages + 7;
       });
   ASSERT_TRUE(layout);
   EXPECT_EQ(target.n_blocks(), 32);
@@ -188,8 +186,8 @@ TEST_F(KVCapacityPlannerTest, BudgetsDeepSeekV41SourceLayersOnly) {
   EXPECT_EQ(target.c2_count(), 16);
   EXPECT_EQ(target.c4_count(), 0);
   EXPECT_EQ(target.c128_count(), 0);
-  EXPECT_EQ(target.cache_size_in_bytes(), resident + 7 * kPageSize);
-  EXPECT_EQ(layout->block_capacity(6, kPageSize), 16u);
+  EXPECT_EQ(target.cache_size_in_bytes(), (kWindowPages + 7) * kPageSize);
+  EXPECT_EQ(layout->block_capacity(kWindowPages + 6, kPageSize), 16u);
 }
 
 TEST_F(KVCapacityPlannerTest, SupportsSingleSourceHistoryWithoutPrefix) {
@@ -206,8 +204,11 @@ TEST_F(KVCapacityPlannerTest, SupportsSingleSourceHistoryWithoutPrefix) {
     SCOPED_TRACE(ratio);
     args_.compress_ratios({ratio, 1});
     auto target = capacity();
+    const size_t window_pages = ratio == 1 ? 2 : 4;
     const auto layout = KVCapacityPlanner::prepare_virtual_memory(
-        options_, target, nullptr, [](int64_t) -> size_t { return 3; });
+        options_, target, nullptr, [window_pages](int64_t) -> size_t {
+          return window_pages + 3;
+        });
     ASSERT_TRUE(layout);
     const int64_t blocks = target.enable_indexer_cache_quant() ? 16 : 32;
     EXPECT_EQ(target.n_blocks(), blocks * ratio);
@@ -235,7 +236,7 @@ TEST_F(KVCapacityPlannerTest, RejectsUnsupportedCompressedHistoryBeforePool) {
   expect_rejection(target, "local device-only");
   options_.host_blocks_factor(0.0);
   LoadConfig::get_instance().enable_vmm_weights(true);
-  expect_rejection(target, "resident window");
+  expect_rejection(target, "grouped");
   LoadConfig::get_instance().enable_vmm_weights(false);
   options_.enable_prefix_cache(true);
   args_.compress_ratios({1, 4, 4});

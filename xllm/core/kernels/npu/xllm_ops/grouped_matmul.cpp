@@ -15,9 +15,10 @@ limitations under the License.
 
 #include <torch/torch.h>
 
+#include <optional>
 #include <vector>
 
-#include "core/kernels/npu/aclnn/pytorch_npu_helper.hpp"
+#include "csrc/npu/aclnn/pytorch_npu_helper.hpp"
 #include "xllm_ops_api.h"
 
 namespace xllm::kernel::npu {
@@ -63,7 +64,7 @@ torch::Tensor grouped_matmul_out(const torch::Tensor& x,
   torch::TensorList scale_list(scale_storage);
   torch::TensorList per_token_scale_list(per_token_scale_storage);
   torch::TensorList output_list(output_storage);
-  const c10::optional<torch::TensorList> none = c10::nullopt;
+  const std::optional<torch::TensorList> none = std::nullopt;
   int64_t reserved = 0;
 
   EXEC_NPU_CMD(aclnnGroupedMatmulV4,

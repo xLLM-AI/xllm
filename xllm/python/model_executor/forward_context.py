@@ -26,6 +26,7 @@ import torch
 
 if TYPE_CHECKING:
     from torch_npu.npu import ExternalEvent
+    from xllm_kernel.ops.attention.fia import FIARebindInputs
 
     from xllm.python.attention.backend import (
         AttentionBackend,
@@ -108,53 +109,6 @@ class KVLoadContext:
         groups = (self.num_layers + self.layers_per_event - 1) // self.layers_per_event
         if self._next_group != groups:
             raise RuntimeError("Python model did not consume every Host KV load group")
-
-
-@dataclass(frozen=True, slots=True)
-class FIARebindInputs:
-    """One captured attention task's addresses, plus the parameters its step shares.
-
-    Every layer of a decode step passes the same lengths, workspace and block
-    table, so one prepared executor serves all of them and a layer only has to
-    rebind these addresses. The caches are the flat pages the operator reads.
-    """
-
-    query: torch.Tensor
-    key: torch.Tensor
-    value: torch.Tensor
-    attention_out: torch.Tensor
-    softmax_lse: torch.Tensor
-    block_table: torch.Tensor
-    q_cu_seq_lens: list[int]
-    kv_seq_lens: list[int]
-    scale: float
-    workspace: torch.Tensor
-
-    def prepare(self) -> int:
-        """Build one executor for the step; zero when the operator refuses a reusable one."""
-        token: int = torch.ops.xllm_kernel.fused_infer_attention_decode_rebind_prepare(
-            self.query,
-            self.key,
-            self.value,
-            self.block_table,
-            self.q_cu_seq_lens,
-            self.kv_seq_lens,
-            self.scale,
-            self.workspace,
-            self.attention_out,
-            self.softmax_lse,
-        )
-        return token
-
-    def launch(self, token: int) -> None:
-        torch.ops.xllm_kernel.fused_infer_attention_decode_rebind_launch(
-            token,
-            self.query,
-            self.key,
-            self.value,
-            self.attention_out,
-            self.softmax_lse,
-        )
 
 
 @dataclass(frozen=True, slots=True)

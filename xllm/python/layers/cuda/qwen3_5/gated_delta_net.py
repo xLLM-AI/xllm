@@ -18,8 +18,8 @@ from __future__ import annotations
 
 import torch
 import torch.nn as nn
+import xllm_kernel
 
-from xllm.python import kernels
 from xllm.python.layers.linear import ColumnParallelLinear, RowParallelLinear
 from xllm.python.layers.qwen3_5.common import Qwen3_5GatedDeltaNetConfig
 from xllm.python.layers.qwen3_5.gated_delta_net import load_gdn_weights
@@ -96,7 +96,7 @@ class CudaQwen3_5GatedDeltaNet(nn.Module):
                 device=device,
             )
         )
-        self.gdn_prefill_backend = kernels.resolve_gdn_prefill_backend()
+        self.gdn_prefill_backend = xllm_kernel.resolve_gdn_prefill_backend()
 
     def _cache(self) -> tuple[torch.Tensor, torch.Tensor]:
         cache = get_forward_context().layer_caches[self.layer_id]
@@ -117,7 +117,7 @@ class CudaQwen3_5GatedDeltaNet(nn.Module):
         has_initial_state: torch.Tensor,
         cu_seqlens: torch.Tensor,
     ) -> torch.Tensor:
-        mixed_qkv = kernels.causal_conv1d_prefill(
+        mixed_qkv = xllm_kernel.causal_conv1d_prefill(
             mixed_qkv,
             self.conv1d_weight,
             conv_state,
@@ -132,7 +132,7 @@ class CudaQwen3_5GatedDeltaNet(nn.Module):
         initial_state = ssm_state.index_select(0, cache_indices).float().contiguous()
         initial_state = torch.where(use_initial_state[:, None, None, None], initial_state, 0.0)
         del use_initial_state
-        q, k, v, g, beta = kernels.fused_gdn_prefill_post_conv(
+        q, k, v, g, beta = xllm_kernel.fused_gdn_prefill_post_conv(
             mixed_qkv=mixed_qkv,
             a=a,
             b=b,
@@ -142,7 +142,7 @@ class CudaQwen3_5GatedDeltaNet(nn.Module):
             key_head_dim=self.key_head_dim,
             value_head_dim=self.value_head_dim,
         )
-        output, final_state = kernels.chunk_gated_delta_rule(
+        output, final_state = xllm_kernel.chunk_gated_delta_rule(
             q,
             k,
             v.contiguous(),
@@ -176,13 +176,13 @@ class CudaQwen3_5GatedDeltaNet(nn.Module):
         ssm_state: torch.Tensor,
         state_indices: torch.Tensor,
     ) -> torch.Tensor:
-        mixed_qkv = kernels.causal_conv1d_decode(
+        mixed_qkv = xllm_kernel.causal_conv1d_decode(
             mixed_qkv,
             self.conv1d_weight,
             conv_state,
             state_indices,
         )
-        output = kernels.fused_recurrent_gated_delta_rule_packed_decode(
+        output = xllm_kernel.fused_recurrent_gated_delta_rule_packed_decode(
             mixed_qkv.contiguous(),
             a.contiguous(),
             b.contiguous(),
@@ -248,5 +248,5 @@ class CudaQwen3_5GatedDeltaNet(nn.Module):
                 ssm_state,
                 state_indices,
             )
-        output = kernels.rms_norm_gated(output, z, self.norm_weight, self.norm_eps)
+        output = xllm_kernel.rms_norm_gated(output, z, self.norm_weight, self.norm_eps)
         return self.out_proj(output.reshape(-1, self.value_dim))

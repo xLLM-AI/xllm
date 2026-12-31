@@ -138,11 +138,11 @@ bool append_token(const Token& token,
   return true;
 }
 
-template <typename Response>
-bool decode_token_output(const Response& response,
-                         RawForwardOutput& output,
-                         const char* model_name,
-                         const BinaryPayload* attachment) {
+}  // namespace
+
+bool decode_forward_output(const proto::ForwardResponse& response,
+                           RawForwardOutput& output,
+                           const BinaryPayload* attachment) {
   Timer timer;
   RawForwardOutput decoded_output;
   decoded_output.expert_load_data.assign(response.expert_load_data().begin(),
@@ -160,8 +160,7 @@ bool decode_token_output(const Response& response,
     sample.tokens.reserve(sequence.tokens_size());
     for (const proto::Token& token : sequence.tokens()) {
       if (token.top_tokens_size() != token.top_logprobs_size()) {
-        LOG(ERROR) << "Mismatched " << model_name
-                   << " top-k token and logprob counts";
+        LOG(ERROR) << "Mismatched top-k token and logprob counts";
         return false;
       }
       RawToken decoded_token;
@@ -180,7 +179,7 @@ bool decode_token_output(const Response& response,
             slice.count() == 0 || slice.offset() > attachment->size() ||
             slice.count() >
                 (attachment->size() - slice.offset()) / sizeof(float)) {
-          LOG(ERROR) << "Invalid " << model_name << " embedding attachment";
+          LOG(ERROR) << "Invalid embedding attachment";
           return false;
         }
         decoded_token.embeddings.resize(slice.count());
@@ -203,8 +202,7 @@ bool decode_token_output(const Response& response,
               ? util::proto_to_torch(encoded_tensor)
               : util::proto_to_torch(encoded_tensor, *attachment);
       if (!tensor.defined()) {
-        LOG(ERROR) << "Failed to deserialize " << model_name
-                   << " multimodal embedding tensor";
+        LOG(ERROR) << "Failed to deserialize multimodal embedding tensor";
         return false;
       }
       sample.mm_embeddings.emplace_back(std::move(tensor));
@@ -222,12 +220,10 @@ bool decode_token_output(const Response& response,
   return true;
 }
 
-template <typename Response>
-bool encode_token_output(
+bool encode_forward_output(
     const ForwardOutput& output,
     const std::vector<SpeculativeTokenStats>& speculative_token_stats,
-    Response* response,
-    const char* model_name,
+    proto::ForwardResponse* response,
     butil::IOBuf* attachment) {
   const auto& next_tokens = output.sample_output.next_tokens;
   const auto& logprobs = output.sample_output.logprobs;
@@ -239,8 +235,7 @@ bool encode_token_output(
     return false;
   }
   butil::IOBuf encoded_attachment;
-  Response encoded_output;
-  Response* pb_forward_output = &encoded_output;
+  proto::ForwardResponse encoded_output;
   Timer timer;
   if (!valid_token_output(
           next_tokens, logprobs, top_tokens, top_logprobs, embeddings) ||
@@ -293,9 +288,9 @@ bool encode_token_output(
     }
   }
 
-  pb_forward_output->mutable_outputs()->Reserve(num_seqs);
+  encoded_output.mutable_outputs()->Reserve(num_seqs);
   for (int32_t output_idx = 0; output_idx < num_seqs; ++output_idx) {
-    proto::SquenceOutput* pb_seq_out = pb_forward_output->add_outputs();
+    proto::SquenceOutput* pb_seq_out = encoded_output.add_outputs();
     if (next_tokens.defined() && next_tokens.dim() == 2) {
       const auto curr_embeddings =
           embeddings.defined() ? embeddings[output_idx] : embeddings;
@@ -371,54 +366,26 @@ bool encode_token_output(
     }
   }
 
-  pb_forward_output->set_prepared_token(output.prepared_token);
+  encoded_output.set_prepared_token(output.prepared_token);
   if (output.expert_load_data.defined()) {
     Slice<int64_t> expert_load_data_flattened_slice =
         tensor_slice<int64_t>(output.expert_load_data.view({-1}));
-    ADD_VECTOR_TO_PROTO(pb_forward_output->mutable_expert_load_data(),
+    ADD_VECTOR_TO_PROTO(encoded_output.mutable_expert_load_data(),
                         expert_load_data_flattened_slice);
   }
 
   for (const JsonObjectOutputError& error : output.json_object_errors) {
     proto::JsonObjectOutputError* pb_error =
-        pb_forward_output->add_json_object_errors();
+        encoded_output.add_json_object_errors();
     pb_error->set_sample_sequence_id(error.sample_sequence_id);
     pb_error->set_message(error.message);
   }
-  response->Swap(pb_forward_output);
+  response->Swap(&encoded_output);
   if (attachment != nullptr) {
     attachment->swap(encoded_attachment);
   }
   COUNTER_ADD(proto_latency_seconds_o2proto, timer.elapsed_seconds());
   return true;
-}
-
-}  // namespace
-
-bool encode_llm_output(const ForwardOutput& output,
-                       const std::vector<SpeculativeTokenStats>& stats,
-                       proto::LLMForwardResponse* response,
-                       butil::IOBuf* attachment) {
-  return encode_token_output(output, stats, response, "llm", attachment);
-}
-
-bool decode_llm_output(const proto::LLMForwardResponse& response,
-                       RawForwardOutput& output,
-                       const BinaryPayload* attachment) {
-  return decode_token_output(response, output, "llm", attachment);
-}
-
-bool encode_vlm_output(const ForwardOutput& output,
-                       const std::vector<SpeculativeTokenStats>& stats,
-                       proto::VLMForwardResponse* response,
-                       butil::IOBuf* attachment) {
-  return encode_token_output(output, stats, response, "vlm", attachment);
-}
-
-bool decode_vlm_output(const proto::VLMForwardResponse& response,
-                       RawForwardOutput& output,
-                       const BinaryPayload* attachment) {
-  return decode_token_output(response, output, "vlm", attachment);
 }
 
 }  // namespace xllm

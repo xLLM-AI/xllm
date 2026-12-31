@@ -19,11 +19,14 @@ limitations under the License.
 #include <butil/endpoint.h>
 #include <gtest/gtest.h>
 
+#include <array>
 #include <atomic>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <vector>
 
+#include "xllm-omni/core/distributed_runtime/dit_engine.h"
 #include "xllm-omni/core/distributed_runtime/dit_worker_model_codec.h"
 #include "xllm-omni/core/transport/dit_packed_codec.h"
 #include "xllm-omni/core/transport/dit_shared_memory_transport.h"
@@ -47,6 +50,10 @@ class EchoDiTService final : public xllm::proto::DiTWorker {
       return;
     }
     requests.fetch_add(1);
+    if (fail.load()) {
+      controller->SetFailed("Injected RPC failure");
+      return;
+    }
     DiTForwardOutput output;
     if (auto latent = input.model_params.tensor_sources.get("latent")) {
       output.tensors.push_back(*latent);
@@ -56,6 +63,7 @@ class EchoDiTService final : public xllm::proto::DiTWorker {
     }
   }
   std::atomic<int32_t> requests{0};
+  std::atomic<bool> fail{false};
 };
 
 class DiTTransportTest : public ::testing::Test {
@@ -151,6 +159,52 @@ TEST_F(DiTTransportTest, SharedEncoderRpcKeepsSharedMemoryForGeneration) {
   EXPECT_TRUE(torch::equal(*decoded, latent));
 }
 
+TEST_F(DiTTransportTest, GenerationReportsOnlyTheFailedTransport) {
+  xllm::runtime::Options options;
+  options.enable_shm(true)
+      .master_node_addr(address_)
+      .input_shm_size(4096)
+      .output_shm_size(4096);
+  xllm::WorkerTransport driver(
+      address_, /*rank=*/0, /*dp_local_tp_size=*/2, options);
+  ASSERT_NE(driver.output_shared_memory(), nullptr);
+  bool created = false;
+  xllm::SharedMemoryTransport writer(driver.output_shared_memory()->name(),
+                                     options.output_shm_size(),
+                                     created,
+                                     xllm::ForwardType::RAW_OUTPUT);
+  xllm::runtime::Options rpc_options;
+  rpc_options.enable_shm(false).master_node_addr(address_);
+  xllm::WorkerTransport follower(
+      address_, /*rank=*/1, /*dp_local_tp_size=*/2, rpc_options);
+  const std::array workers{
+      std::make_unique<DiTWorkerTransport>(driver, options),
+      std::make_unique<DiTWorkerTransport>(follower, rpc_options)};
+
+  DiTForwardInput input;
+  DiTForwardOutput media;
+  media.tensors.emplace_back(torch::ones({4096}));
+  DiTSharedMemoryTransport(writer).publish_result(media);
+  auto missing_media = execute_dit_generation(input, workers);
+  ASSERT_TRUE(missing_media.hasError());
+  ASSERT_EQ(service_.requests.load(), 1);
+  EXPECT_EQ(missing_media.error().code(), xllm::StatusCode::UNKNOWN);
+  EXPECT_NE(missing_media.error().message().find("output_shm_size"),
+            std::string::npos);
+  EXPECT_EQ(missing_media.error().message().find("max_body_size"),
+            std::string::npos);
+
+  media.tensors.front() = torch::ones({1});
+  ASSERT_TRUE(DiTSharedMemoryTransport(writer).output_write(media));
+  service_.fail.store(true);
+  auto missing_ack = execute_dit_generation(input, workers);
+  ASSERT_TRUE(missing_ack.hasError());
+  EXPECT_EQ(missing_ack.error().code(), xllm::StatusCode::UNKNOWN);
+  EXPECT_EQ(missing_ack.error().message(),
+            "Failed to receive DiT worker acknowledgment via RPC.");
+  EXPECT_EQ(service_.requests.load(), 2);
+}
+
 TEST_F(DiTTransportTest,
        CapacityOverflowSelectsRpcForEveryRankBeforePublication) {
   xllm::runtime::Options options;
@@ -171,6 +225,15 @@ TEST_F(DiTTransportTest,
   EXPECT_TRUE(first.execute_async(small).get().has_value());
   EXPECT_TRUE(second.execute_async(small).get().has_value());
   EXPECT_EQ(service_.requests.load(), 4);
+  service_.fail.store(true);
+  const std::array workers{
+      std::make_unique<DiTWorkerTransport>(driver, options)};
+  auto failed = execute_dit_generation(oversized, workers);
+  ASSERT_TRUE(failed.hasError());
+  EXPECT_NE(failed.error().message().find("max_body_size"), std::string::npos);
+  EXPECT_EQ(failed.error().message().find("output_shm_size"),
+            std::string::npos);
+  EXPECT_EQ(service_.requests.load(), 5);
   ASSERT_NE(driver.input_shared_memory(), nullptr);
   EXPECT_EQ(static_cast<const xllm::ControlMetadata*>(
                 driver.input_shared_memory()->base_address())

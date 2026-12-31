@@ -33,8 +33,8 @@ from typing import Any, cast
 
 import torch
 import torch.nn as nn
+import xllm_kernel
 
-from xllm.python import kernels
 from xllm.python.layers import (
     ColumnParallelLinear,
     HiddenParallelEmbedding,
@@ -190,8 +190,8 @@ def _apply_vision_rotary(
         q, k: ``(total_tokens, num_heads, head_dim)``.
         cos_full, sin_full: ``(1, total_tokens, 1, head_dim)``.
     """
-    q_embed = kernels.vision_rotary_mul(q, cos_full, sin_full)
-    k_embed = kernels.vision_rotary_mul(k, cos_full, sin_full)
+    q_embed = xllm_kernel.vision_rotary_mul(q, cos_full, sin_full)
+    k_embed = xllm_kernel.vision_rotary_mul(k, cos_full, sin_full)
     return q_embed, k_embed
 
 
@@ -275,7 +275,7 @@ class Qwen3VLVisionAttention(nn.Module):
 
         q, k = _apply_vision_rotary(q, k, rotary_cos_full, rotary_sin_full)
 
-        attn_output = kernels.vision_fusion_attention(q, k, v, q_cu_seq_lens=q_cu_seq_lens)
+        attn_output = xllm_kernel.vision_fusion_attention(q, k, v, q_cu_seq_lens=q_cu_seq_lens)
         attn_output = attn_output.reshape(seq_length, -1).contiguous()
         return self.proj(attn_output)
 

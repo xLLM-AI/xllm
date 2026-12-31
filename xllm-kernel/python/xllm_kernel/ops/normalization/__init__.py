@@ -41,7 +41,6 @@ WAN_LAYER_NORM_MODULATION_OPERATION, WAN_GATED_RESIDUAL_OPERATION = (
                 implementations=implementations,
             ),
         ),
-        include_by_default=False,
     )
     for contract, implementations in (
         (
@@ -75,7 +74,6 @@ INDEXED_ADALN_OPERATION, INDEXED_GATED_RESIDUAL_OPERATION = (
                 implementations=(f"npu.triton.{contract.operation}",),
             ),
         ),
-        include_by_default=False,
     )
     for contract in (INDEXED_ADALN_CONTRACT, INDEXED_GATED_RESIDUAL_CONTRACT)
 )
@@ -136,7 +134,6 @@ WAN_RMS_NORM_OPERATION = Operation(
             implementations=("npu.triton.wan_rms_norm",),
         ),
     ),
-    include_by_default=False,
 )
 
 FUSED_ADD_GEMMA_RMS_NORM_OPERATION = Operation(
@@ -188,7 +185,56 @@ RMS_NORM_DYNAMIC_QUANT_OPERATION = Operation(
     ),
 )
 
+FUSED_ADD_RMS_NORM_DYNAMIC_QUANT = Operation(
+    OpContract("fused_add_rms_norm_dynamic_quant", 1, (), False, "per_row_int8_quant_residual"),
+    (
+        BackendModule(
+            module="xllm_kernel.ops.normalization.torch",
+            platform=PlatformEnum.NPU,
+            requires=("torch_npu",),
+            implementations=("npu.torch.fused_add_rms_norm_dynamic_quant",),
+        ),
+    ),
+)
+TP_ADD_RMS_NORM = Operation(
+    OpContract("tp_add_rms_norm", 1, (), False, "fp32_tp_sum_add_rms_norm"),
+    (
+        BackendModule(
+            module="xllm_kernel.ops.normalization.torch",
+            platform=PlatformEnum.NPU,
+            requires=("torch_npu",),
+            implementations=("npu.torch.tp_add_rms_norm",),
+        ),
+    ),
+)
+RMS_NORM_SIGMOID_GATED = Operation(
+    OpContract("rms_norm_sigmoid_gated", 1, (), False, "fp32_rms_norm_sigmoid_gate"),
+    (
+        BackendModule(
+            module="xllm_kernel.ops.normalization.triton",
+            platform=PlatformEnum.NPU,
+            requires=("torch_npu", "triton"),
+            implementations=("npu.triton.rms_norm_sigmoid_gated",),
+        ),
+    ),
+)
+FUSED_EH_NORM = Operation(
+    OpContract("fused_eh_norm", 1, (), False, "fp32_dual_rms_norm_concat"),
+    (
+        BackendModule(
+            module="xllm_kernel.ops.normalization.triton",
+            platform=PlatformEnum.NPU,
+            requires=("torch_npu", "triton"),
+            implementations=("npu.triton.fused_eh_norm",),
+        ),
+    ),
+)
+
 OPERATIONS = (
+    FUSED_ADD_RMS_NORM_DYNAMIC_QUANT,
+    TP_ADD_RMS_NORM,
+    RMS_NORM_SIGMOID_GATED,
+    FUSED_EH_NORM,
     FUSED_ADD_RMS_NORM_OPERATION,
     FUSED_ADD_GEMMA_RMS_NORM_OPERATION,
     RMS_NORM_GATED_OPERATION,
@@ -325,3 +371,29 @@ def rms_norm_dynamic_quant(input: torch.Tensor, weight: torch.Tensor, eps: float
     input. Quantization is symmetric and reduces over that same dimension.
     """
     return RMS_NORM_DYNAMIC_QUANT_OPERATION.get_prepared().function(input, weight, eps)
+
+
+def fused_add_rms_norm_dynamic_quant(
+    value: torch.Tensor, residual: torch.Tensor, weight: torch.Tensor, eps: float
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Return quantized activations, per-token scales and updated residual."""
+    return FUSED_ADD_RMS_NORM_DYNAMIC_QUANT.get_prepared().function(value, residual, weight, eps)
+
+
+def tp_add_rms_norm(
+    partials: torch.Tensor, residual: torch.Tensor, weight: torch.Tensor, eps: float
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Reduce TP partials in FP32, add the residual and apply RMSNorm."""
+    return TP_ADD_RMS_NORM.get_prepared().function(partials, residual, weight, eps)
+
+
+def rms_norm_sigmoid_gated(value: torch.Tensor, gate: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+    """Apply RMSNorm, then multiply by the sigmoid of the gate."""
+    return RMS_NORM_SIGMOID_GATED.get_prepared().function(value, gate, weight, eps)
+
+
+def fused_eh_norm(
+    embed: torch.Tensor, carried: torch.Tensor, enorm_weight: torch.Tensor, hnorm_weight: torch.Tensor, eps: float
+) -> torch.Tensor:
+    """Normalize embedding and carried states independently, then concatenate them."""
+    return FUSED_EH_NORM.get_prepared().function(embed, carried, enorm_weight, hnorm_weight, eps)

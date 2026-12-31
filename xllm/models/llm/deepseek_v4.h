@@ -537,8 +537,7 @@ class DeepseekV4ModelImpl
                                         /*requires_grad=*/false);
 
     for (int32_t i = 0; i < model_args.n_layers(); ++i) {
-      auto layer = layer::DeepseekV4DecoderLayer(context, i);
-      layers_.push_back(layer);
+      add_decoder_layer(layer::DeepseekV4DecoderLayer(context, i));
     }
   }
 
@@ -868,6 +867,8 @@ class DeepseekV4ForCausalLMImpl
     this->model_->prepare_graph_forward_metadata(
         state, positions, input_params);
   }
+
+  bool supports_eplb() const { return true; }
 
   void prepare_expert_weight(int32_t layer_id,
                              const std::vector<int32_t>& expert_ids) override {

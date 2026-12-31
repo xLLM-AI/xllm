@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "worker.h"
+#include "core/runtime/worker.h"
 
 #include <folly/Unit.h>
 #include <folly/futures/Future.h>
@@ -35,56 +35,47 @@ limitations under the License.
 #include "runtime/dflash_worker_impl.h"
 #include "runtime/dspark_worker_impl.h"
 #include "runtime/eagle3_worker_impl.h"
-#include "runtime/embed_vlm_worker_impl.h"
-#include "runtime/embed_worker_impl.h"
+#include "runtime/embed_llm_worker_impl.h"
 #include "runtime/forward_params.h"
 #include "runtime/llm_worker_impl.h"
-#include "runtime/mm_embed_vlm_worker_impl.h"
 #include "runtime/mtp_worker_impl.h"
 #include "runtime/suffix_worker_impl.h"
-#include "runtime/vlm_worker_impl.h"
 #include "util/timer.h"
 
 namespace xllm {
 Worker::Worker(const ParallelArgs& parallel_args,
                const torch::Device& device,
-               const runtime::Options& options,
-               WorkerType worker_type) {
+               const runtime::Options& options) {
   const std::string& extension_impl = options.extension_impl();
   CHECK(extension_impl.empty() ||
         ExtensionRegistry::get_instance().has_implementation(extension_impl))
       << "Unknown extension implementation: " << extension_impl;
+  const auto& task = options.task_type();
   if (options.num_speculative_tokens() > 0) {
+    CHECK_EQ(task, "generate") << "Unsupported speculative target: " << task;
     const std::string& algorithm = options.speculative_algorithm();
     LOG(INFO) << "Speculative decode is enabled, algorithm: " << algorithm;
     if (SpeculativeConfig::is_eagle3_algorithm(algorithm)) {
-      impl_ = new Eagle3WorkerImpl(parallel_args, device, options, worker_type);
+      impl_ = new Eagle3WorkerImpl(parallel_args, device, options);
     } else if (SpeculativeConfig::is_dflash_algorithm(algorithm)) {
-      impl_ = new DFlashWorkerImpl(parallel_args, device, options, worker_type);
+      impl_ = new DFlashWorkerImpl(parallel_args, device, options);
     } else if (SpeculativeConfig::is_dflash2_algorithm(algorithm)) {
-      impl_ =
-          new DFlash2WorkerImpl(parallel_args, device, options, worker_type);
+      impl_ = new DFlash2WorkerImpl(parallel_args, device, options);
     } else if (SpeculativeConfig::is_dspark_algorithm(algorithm)) {
-      impl_ = new DSparkWorkerImpl(parallel_args, device, options, worker_type);
+      impl_ = new DSparkWorkerImpl(parallel_args, device, options);
     } else if (SpeculativeConfig::is_suffix_algorithm(algorithm)) {
-      impl_ = new SuffixWorkerImpl(parallel_args, device, options, worker_type);
+      impl_ = new SuffixWorkerImpl(parallel_args, device, options);
     } else if (SpeculativeConfig::is_mtp_algorithm(algorithm)) {
-      impl_ = new MTPWorkerImpl(parallel_args, device, options, worker_type);
+      impl_ = new MTPWorkerImpl(parallel_args, device, options);
     } else {
       LOG(FATAL) << "Unsupported speculative decoding algorithm: " << algorithm;
     }
-  } else if (worker_type == WorkerType::LLM) {
+  } else if (task == "generate") {
     impl_ = new LLMWorkerImpl(parallel_args, device, options);
-  } else if (worker_type == WorkerType::VLM) {
-    impl_ = new VLMWorkerImpl(parallel_args, device, options);
-  } else if (worker_type == WorkerType::ELM) {
-    impl_ = new EmbedWorkerImpl(parallel_args, device, options);
-  } else if (worker_type == WorkerType::EVLM) {
-    impl_ = new EmbedVLMWorkerImpl(parallel_args, device, options);
-  } else if (worker_type == WorkerType::MMEVLM) {
-    impl_ = new MMEmbedVLMWorkerImpl(parallel_args, device, options);
+  } else if (task == "embed" || task == "mm_embed") {
+    impl_ = new EmbedLLMWorkerImpl(parallel_args, device, options);
   } else {
-    LOG(ERROR) << "Unknown worker type, please check logic";
+    LOG(FATAL) << "Unsupported worker task: " << task;
   }
 }
 

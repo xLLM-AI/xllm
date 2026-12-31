@@ -12,7 +12,6 @@ cc_library(
     causal_lm.h
     model.h
     moe_execution_input.h
-    causal_vlm.h
     aux_hidden_capture.h
     model_args.h
     model_params.h

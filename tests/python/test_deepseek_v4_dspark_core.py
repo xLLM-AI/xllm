@@ -18,6 +18,7 @@ from unittest.mock import MagicMock
 
 import pytest
 import torch
+import xllm_kernel
 
 from xllm.python.attention.backend import LayerCache
 from xllm.python.models import deepseek_v4
@@ -65,7 +66,7 @@ def test_dspark_context_kv_writes_real_decoder_layer_cache(
         monkeypatch.setattr(attention, "kv_proj", kv_proj)
         monkeypatch.setattr(attention, "kv_a_layernorm", torch.nn.Identity())
     monkeypatch.setattr(
-        deepseek_v4.kernels,
+        xllm_kernel,
         "npu_inplace_partial_rotary_mul",
         lambda *_args, **_kwargs: None,
         raising=False,

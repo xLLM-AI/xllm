@@ -52,7 +52,6 @@ DiTWorkerService::~DiTWorkerService() {
 
 void DiTWorkerService::initialize(
     const xllm::ParallelArgs& startup,
-    xllm::WorkerType,
     std::unique_ptr<xllm::SharedMemoryTransport> input,
     std::unique_ptr<xllm::SharedMemoryTransport> output) {
   worker_ = std::make_unique<DiTWorker>(

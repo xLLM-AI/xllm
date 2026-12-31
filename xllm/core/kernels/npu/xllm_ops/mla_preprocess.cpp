@@ -17,7 +17,7 @@ limitations under the License.
 
 #include <tuple>
 
-#include "core/kernels/npu/aclnn/pytorch_npu_helper.hpp"
+#include "csrc/npu/aclnn/pytorch_npu_helper.hpp"
 #include "xllm_ops_api.h"
 
 namespace xllm::kernel::npu {
@@ -26,11 +26,11 @@ namespace {
 constexpr int64_t kQOutDimCacheMode0 = 576;
 constexpr int64_t kQOutDimOtherCacheMode = 512;
 
-std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor>
-construct_mla_preprocess_output_tensor(const at::Tensor& input,
-                                       const at::Tensor& wuk,
-                                       const at::Tensor& kv_cache,
-                                       const at::Tensor& kv_cache_rope,
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+construct_mla_preprocess_output_tensor(const torch::Tensor& input,
+                                       const torch::Tensor& wuk,
+                                       const torch::Tensor& kv_cache,
+                                       const torch::Tensor& kv_cache_rope,
                                        int64_t cache_mode,
                                        int64_t q_rope_dim) {
   TORCH_CHECK(input.dim() >= 1,
@@ -47,19 +47,19 @@ construct_mla_preprocess_output_tensor(const at::Tensor& input,
   int64_t q_out_dim =
       (cache_mode == 0) ? kQOutDimCacheMode0 : kQOutDimOtherCacheMode;
 
-  at::Tensor q_out = at::empty({token_num, head_num, q_out_dim},
-                               kv_cache.options().dtype(kv_cache.dtype()));
-  at::Tensor kv_cache_out =
+  torch::Tensor q_out = at::empty({token_num, head_num, q_out_dim},
+                                  kv_cache.options().dtype(kv_cache.dtype()));
+  torch::Tensor kv_cache_out =
       at::empty(kv_cache.sizes(), kv_cache.options().dtype(kv_cache.dtype()));
-  at::Tensor q_rope_out = at::empty({token_num, head_num, q_rope_dim},
-                                    input.options().dtype(input.dtype()));
-  at::Tensor kr_cache_out =
+  torch::Tensor q_rope_out = at::empty({token_num, head_num, q_rope_dim},
+                                       input.options().dtype(input.dtype()));
+  torch::Tensor kr_cache_out =
       at::empty(kv_cache_rope.sizes(), input.options().dtype(input.dtype()));
   return std::make_tuple(q_out, kv_cache_out, q_rope_out, kr_cache_out);
 }
 
-void check_mla_preprocess_shape_and_dtype(const at::Tensor& input,
-                                          const at::Tensor& wuk,
+void check_mla_preprocess_shape_and_dtype(const torch::Tensor& input,
+                                          const torch::Tensor& wuk,
                                           int64_t q_rope_dim,
                                           int64_t k_rope_dim,
                                           int64_t cache_mode,
@@ -103,44 +103,44 @@ bool has_mla_preprocess_v2() {
   return is_available;
 }
 
-std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> mla_preprocess(
-    const at::Tensor& input,
-    const at::Tensor& gamma0,
-    const at::Tensor& beta0,
-    const at::Tensor& quant_scale0,
-    const at::Tensor& quant_offset0,
-    const at::Tensor& wdqkv,
-    const at::Tensor& descale0,
-    const at::Tensor& bias0,
-    const at::Tensor& gamma1,
-    const at::Tensor& beta1,
-    const at::Tensor& quant_scale1,
-    const at::Tensor& quant_offset1,
-    const at::Tensor& wuq,
-    const at::Tensor& descale1,
-    const at::Tensor& bias1,
-    const at::Tensor& gamma2,
-    const at::Tensor& cos,
-    const at::Tensor& sin,
-    const at::Tensor& wuk,
-    const at::Tensor& kv_cache,
-    const at::Tensor& kv_cache_rope,
-    const at::Tensor& slot_mapping,
-    const at::Tensor& ctkv_scale,
-    const at::Tensor& q_nope_scale,
-    int64_t wdq_dim,
-    int64_t q_rope_dim,
-    int64_t k_rope_dim,
-    double epsilon,
-    int64_t q_rotary_coeff,
-    int64_t k_rotary_coeff,
-    bool transepose_wdq,
-    bool transepose_wuq,
-    bool transepose_wuk,
-    int64_t cache_mode,
-    int64_t quant_mode,
-    bool do_rms_norm,
-    int64_t wdkv_split_count) {
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+mla_preprocess(const torch::Tensor& input,
+               const torch::Tensor& gamma0,
+               const torch::Tensor& beta0,
+               const torch::Tensor& quant_scale0,
+               const torch::Tensor& quant_offset0,
+               const torch::Tensor& wdqkv,
+               const torch::Tensor& descale0,
+               const torch::Tensor& bias0,
+               const torch::Tensor& gamma1,
+               const torch::Tensor& beta1,
+               const torch::Tensor& quant_scale1,
+               const torch::Tensor& quant_offset1,
+               const torch::Tensor& wuq,
+               const torch::Tensor& descale1,
+               const torch::Tensor& bias1,
+               const torch::Tensor& gamma2,
+               const torch::Tensor& cos,
+               const torch::Tensor& sin,
+               const torch::Tensor& wuk,
+               const torch::Tensor& kv_cache,
+               const torch::Tensor& kv_cache_rope,
+               const torch::Tensor& slot_mapping,
+               const torch::Tensor& ctkv_scale,
+               const torch::Tensor& q_nope_scale,
+               int64_t wdq_dim,
+               int64_t q_rope_dim,
+               int64_t k_rope_dim,
+               double epsilon,
+               int64_t q_rotary_coeff,
+               int64_t k_rotary_coeff,
+               bool transepose_wdq,
+               bool transepose_wuq,
+               bool transepose_wuk,
+               int64_t cache_mode,
+               int64_t quant_mode,
+               bool do_rms_norm,
+               int64_t wdkv_split_count) {
   check_mla_preprocess_shape_and_dtype(input,
                                        wuk,
                                        q_rope_dim,
@@ -151,10 +151,10 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> mla_preprocess(
 
   auto output_tensors = construct_mla_preprocess_output_tensor(
       input, wuk, kv_cache, kv_cache_rope, cache_mode, q_rope_dim);
-  at::Tensor q_out = std::get<0>(output_tensors);
-  at::Tensor kv_cache_out = std::get<1>(output_tensors);
-  at::Tensor q_rope_out = std::get<2>(output_tensors);
-  at::Tensor kr_cache_out = std::get<3>(output_tensors);
+  torch::Tensor q_out = std::get<0>(output_tensors);
+  torch::Tensor kv_cache_out = std::get<1>(output_tensors);
+  torch::Tensor q_rope_out = std::get<2>(output_tensors);
+  torch::Tensor kr_cache_out = std::get<3>(output_tensors);
 
   EXEC_NPU_CMD(aclnnMlaPreprocess,
                input,

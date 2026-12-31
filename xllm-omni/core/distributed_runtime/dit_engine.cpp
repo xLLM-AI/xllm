@@ -19,17 +19,42 @@ limitations under the License.
 #include <glog/logging.h>
 
 #include <algorithm>
+#include <optional>
 #include <utility>
 
 #include "xllm-omni/core/distributed_runtime/dit_worker_service.h"
 #include "xllm-omni/core/framework/config/dit_config.h"
-#include "xllm-omni/core/framework/model/dit_model_policy.h"
+#include "xllm-omni/core/framework/request/dit_request_state.h"
 #include "xllm/core/common/metrics.h"
 #include "xllm/core/common/types.h"
 #include "xllm/core/runtime/forward_params.h"
 #include "xllm/core/util/timer.h"
 
 namespace xllm_omni {
+namespace {
+
+DiTTensorSources prepare_encoder_input(DiTInputParams& inputs,
+                                       const std::string& request_id,
+                                       int32_t encoder_root_rank,
+                                       bool broadcast) {
+  DiTTensorSources encoder = std::exchange(inputs.encoder_inputs, {});
+  for (auto& source : encoder.entries()) {
+    if (source.name != "input_ids") {
+      continue;
+    }
+    source.parameters["request_id"] = request_id;
+    auto metadata = source.parameters;
+    metadata["encoder_root_rank"] = static_cast<int64_t>(encoder_root_rank);
+    metadata["broadcast"] = broadcast;
+    inputs.tensor_sources.add("conditioning",
+                              torch::tensor({encoder_root_rank}, torch::kLong),
+                              std::move(metadata));
+    break;
+  }
+  return encoder;
+}
+
+}  // namespace
 
 DiTEngine::DiTEngine(const xllm::runtime::Options& options,
                      DiTParallelSizes sizes) {
@@ -38,7 +63,6 @@ DiTEngine::DiTEngine(const xllm::runtime::Options& options,
   collective_ = std::make_shared<DiTCollectiveService>();
   workers_ = std::make_unique<xllm::DistributedWorkerManager>(
       options,
-      xllm::WorkerType::DIT,
       [sizes](const xllm::runtime::Options& worker_options,
               const torch::Device& device) {
         return std::make_shared<DiTWorkerService>(
@@ -86,18 +110,13 @@ xllm::Status DiTEngine::step(DiTBatch& batch) {
   }
   COUNTER_ADD(prepare_input_latency_seconds, timer.elapsed_seconds());
 
-  auto output = execute(forward_input,
-                        /*first_rank=*/0,
-                        static_cast<int32_t>(transports_.size()))
-                    .get();
+  auto output = execute_dit_generation(forward_input, transports_);
   if (const uint64_t id =
           forward_input.model_params.generation_params.control_id) {
     collective_->finish_forward(id);
   }
-  if (!output) {
-    return {xllm::StatusCode::UNKNOWN,
-            "Failed to receive DiT generation output. When using shared "
-            "memory, check output_shm_size."};
+  if (!output.hasValue()) {
+    return std::move(output).error();
   }
   batch.process_forward_output(*output);
   return {};
@@ -202,33 +221,22 @@ void DiTEngine::release_conditioning(int32_t encoder_root_rank,
   execute_conditioning(input, encoder_root_rank).get();
 }
 
-folly::Future<DiTForwardOutput> DiTEngine::execute_conditioning(
-    const DiTForwardInput& input,
-    int32_t encoder_root_rank) {
-  // A failed cache mutation leaves the encoder replica in an unknown state.
-  return execute(input, encoder_root_rank, workers_per_encoder_group_)
-      .toUnsafeFuture()
-      .thenValue([](std::optional<DiTForwardOutput> output) {
-        CHECK(output.has_value()) << "DiT conditioning command failed";
-        return std::move(*output);
-      });
-}
+namespace {
+using ExecutionResult = folly::Expected<DiTForwardOutput, int32_t>;
 
-folly::SemiFuture<std::optional<DiTForwardOutput>> DiTEngine::execute(
+folly::SemiFuture<ExecutionResult> execute_workers(
     const DiTForwardInput& forward_input,
-    int32_t first_rank,
-    int32_t worker_count) {
+    std::span<const std::unique_ptr<DiTWorkerTransport>> transports,
+    int32_t first_rank) {
+  CHECK(!transports.empty());
   std::vector<folly::SemiFuture<std::optional<DiTForwardOutput>>> futures;
-  futures.reserve(worker_count);
-  for (int32_t worker_rank = first_rank;
-       worker_rank < first_rank + worker_count;
-       ++worker_rank) {
-    futures.emplace_back(
-        transports_[worker_rank]->execute_async(forward_input));
+  futures.reserve(transports.size());
+  for (const auto& transport : transports) {
+    futures.emplace_back(transport->execute_async(forward_input));
   }
 
   return folly::collectAll(futures).deferValue(
-      [first_rank](auto results) -> std::optional<DiTForwardOutput> {
+      [first_rank](auto results) -> ExecutionResult {
         // Even ranks without output tensors acknowledge a successful transport.
         for (size_t i = 0; i < results.size(); ++i) {
           const auto& result = results[i];
@@ -237,11 +245,51 @@ folly::SemiFuture<std::optional<DiTForwardOutput>> DiTEngine::execute(
           if (!result.value()) {
             LOG(ERROR) << "Missing DiT worker output from rank "
                        << first_rank + i;
-            return std::nullopt;
+            return folly::makeUnexpected(first_rank + static_cast<int32_t>(i));
           }
         }
-        return std::move(results.front()).value();
+        return std::move(*results.front().value());
       });
+}
+}  // namespace
+
+folly::Future<DiTForwardOutput> DiTEngine::execute_conditioning(
+    const DiTForwardInput& input,
+    int32_t encoder_root_rank) {
+  // A failed cache mutation leaves the encoder replica in an unknown state.
+  return execute_workers(
+             input,
+             std::span(transports_)
+                 .subspan(encoder_root_rank, workers_per_encoder_group_),
+             encoder_root_rank)
+      .toUnsafeFuture()
+      .thenValue([](ExecutionResult output) {
+        CHECK(output.hasValue()) << "DiT conditioning command failed";
+        return std::move(*output);
+      });
+}
+
+folly::Expected<DiTForwardOutput, xllm::Status> execute_dit_generation(
+    const DiTForwardInput& input,
+    std::span<const std::unique_ptr<DiTWorkerTransport>> transports) {
+  auto output = execute_workers(input, transports, /*first_rank=*/0).get();
+  if (output.hasValue()) {
+    return std::move(*output);
+  }
+  const int32_t rank = output.error();
+  const bool shm = transports[rank]->uses_shared_memory_for_generation();
+  if (rank != 0) {
+    return folly::makeUnexpected(xllm::Status{
+        xllm::StatusCode::UNKNOWN,
+        shm ? "Failed to receive DiT worker acknowledgment via shared memory."
+            : "Failed to receive DiT worker acknowledgment via RPC."});
+  }
+  return folly::makeUnexpected(xllm::Status{
+      xllm::StatusCode::UNKNOWN,
+      shm ? "Failed to receive DiT generation output via shared memory. "
+            "Check output_shm_size."
+          : "Failed to receive DiT generation output via RPC. Check "
+            "max_body_size on the receiving side."});
 }
 
 }  // namespace xllm_omni

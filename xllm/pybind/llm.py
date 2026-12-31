@@ -14,41 +14,21 @@
 # ==============================================================================
 
 import os
-import signal
-import sys
-import threading
 import time
 import uuid
 from collections.abc import Callable, Sequence
 from typing import Any
 
-from xllm_export import LLMMaster, Options, RequestOutput, RequestParams, VLMMaster
+from xllm_export import LLMMaster, Options, RequestOutput, RequestParams
 
 from . import utils
-from .errors import ValidationError
+from .offline import GenerationModel
 from .params import (
     PoolingParams,
-    SamplingParams,
     _RequestParamsProxy,
     to_request_params,
     to_request_params_list,
 )
-
-
-def _get_tqdm(
-    use_tqdm: bool | Callable[..., Any],
-) -> Callable[..., Any] | None:
-    if not use_tqdm:
-        return None
-    if callable(use_tqdm):
-        return use_tqdm
-    try:
-        from tqdm import tqdm
-    except ImportError as exc:
-        raise ImportError(
-            "tqdm is required when use_tqdm=True. Set use_tqdm=False to disable the progress bar."
-        ) from exc
-    return tqdm
 
 
 class EmbeddingOutputs:
@@ -69,7 +49,13 @@ class EmbeddingOutput:
         self.request_output = output
 
 
-class LLM:
+class LLM(GenerationModel):
+    """Run a text or multimodal checkpoint with the same generation API.
+
+    The checkpoint and registry determine the loading mode. Set
+    language_model_only=True to skip the multimodal components.
+    """
+
     def __init__(
         self,
         model: str,
@@ -118,11 +104,13 @@ class LLM:
         enable_graph_double_buffer: bool = True,
         acl_graph_decode_batch_size_limit: int = 16,
         disable_graph_warmup: bool = False,
+        *,
+        language_model_only: bool = False,
+        model_impl: str = "",
+        max_encoder_cache_size: int = 0,
+        max_processor_cache_items: int = 256,
         **kwargs: Any,
     ) -> None:
-        signal.signal(signal.SIGTERM, lambda s, f: sys.exit(0))
-        signal.signal(signal.SIGINT, lambda s, f: sys.exit(0))
-
         if kwargs:
             unknown = ", ".join(sorted(kwargs.keys()))
             raise TypeError(f"Unexpected keyword arguments: {unknown}")
@@ -135,19 +123,19 @@ class LLM:
         if not os.path.exists(model):
             raise ValueError(f"model {model} not exists")
 
-        backend = utils._infer_backend(model)
-
-        options = Options()
-        options.model_path = model
+        self.model = model
+        options = Options(os.fspath(model), language_model_only=language_model_only)
+        options.model_impl = model_impl
         options.extension_impl = extension_impl
         options.task_type = task
         options.draft_model_path = draft_model
-        options.backend = backend
         options.limit_image_per_prompt = limit_image_per_prompt
         options.block_size = block_size
         options.max_cache_size = max_cache_size
         options.max_memory_utilization = max_memory_utilization
         options.enable_prefix_cache = enable_prefix_cache
+        options.max_encoder_cache_size = max_encoder_cache_size
+        options.max_processor_cache_items = max_processor_cache_items
         options.max_tokens_per_batch = max_tokens_per_batch
         options.max_seqs_per_batch = max_seqs_per_batch
         options.max_tokens_per_chunk_for_prefill = max_tokens_per_chunk_for_prefill
@@ -182,6 +170,7 @@ class LLM:
         options.enable_prefill_piecewise_graph = enable_prefill_piecewise_graph
         options.max_tokens_for_graph_mode = max_tokens_for_graph_mode
         options.enable_offline_inference = True
+        options.max_concurrent_requests = 0
         options.spawn_worker_path = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
         options.enable_shm = enable_shm
         options.is_local = is_local
@@ -189,106 +178,7 @@ class LLM:
         options.output_shm_size = output_shm_size
         options.kv_cache_dtype = kv_cache_dtype
         options.disable_log_stats = disable_log_stats
-        self._backend = backend
-        if backend == "vlm":
-            self.master = VLMMaster(options)
-        else:
-            self.master = LLMMaster(options)
-
-    def finish(self) -> None:
-        try:
-            # os.kill(os.getpid(), signal.SIGTERM)
-            # os.kill(os.getpid(), signal.SIGKILL)
-            utils.terminate_process(os.getpid())
-        except Exception:
-            pass
-
-    def generate(
-        self,
-        prompts: str | list[str] | dict[str, object] | list[dict[str, object]],
-        sampling_params: SamplingParams | list[SamplingParams] | None = None,
-        wait_for_schedule: bool = True,
-        use_tqdm: bool | Callable[..., Any] = True,
-        **kwargs: Any,
-    ) -> list[RequestOutput]:
-        request_params = kwargs.pop("request_params", None)
-        if kwargs:
-            unknown = ", ".join(kwargs.keys())
-            raise TypeError(f"Unexpected keyword arguments: {unknown}")
-        if request_params is None:
-            request_params = sampling_params
-        elif sampling_params is not None:
-            raise ValueError("sampling_params and request_params cannot both be set")
-
-        mm_datas = None
-        image_urls = None
-        if isinstance(prompts, dict) or (
-            isinstance(prompts, list) and prompts and all(isinstance(x, dict) for x in prompts)
-        ):
-            from . import mm_utils
-
-            prompts, mm_datas, image_urls = mm_utils.normalize_vllm_style_inputs(prompts)
-        else:
-            if isinstance(prompts, str):
-                prompts = [prompts]
-            if not isinstance(prompts, list) or not all(isinstance(x, str) for x in prompts):
-                raise TypeError("prompts must be str/list[str] or vLLM-style dicts")
-
-        request_params_list = to_request_params_list(request_params, default_cls=SamplingParams)
-        if len(request_params_list) not in (1, len(prompts)):
-            raise ValueError("The number of request_params must be 1 or equal to the number of prompts.")
-
-        outputs = [None] * len(prompts)
-        progress_bar = None
-        progress_bar_lock = threading.Lock()
-        tqdm_cls = _get_tqdm(use_tqdm)
-        if tqdm_cls is not None:
-            progress_bar = tqdm_cls(total=len(prompts), desc="Processed prompts")
-
-        def callback(index: int, output: RequestOutput) -> bool:
-            outputs[index] = output
-            if progress_bar is not None:
-                with progress_bar_lock:
-                    progress_bar.update(1)
-            return True
-
-        try:
-            # schedule all requests
-            if self._backend == "vlm":
-                if mm_datas is not None:
-                    self.master.handle_batch_request(prompts, mm_datas, request_params_list, callback)
-                else:
-                    if image_urls is None:
-                        image_urls = [[] for _ in prompts]
-                    self.master.handle_batch_request_with_image_urls(prompts, image_urls, request_params_list, callback)
-            else:
-                has_images = image_urls is not None and any(image_urls)
-                if mm_datas is not None or has_images:
-                    raise ValueError("multi_modal_data is only supported for VLM models")
-                self.master.handle_batch_request(prompts, request_params_list, callback)
-
-            # TODO: add wait later
-            if wait_for_schedule:
-                pass
-
-            # generate
-            self.master.generate()
-
-            count = len(prompts)
-            idx = 0
-            while idx < count:
-                # wait async output
-                if outputs[idx] is None:
-                    continue
-                if outputs[idx].status is not None and not outputs[idx].status.ok:
-                    raise ValidationError(outputs[idx].status.code, outputs[idx].status.message)
-                outputs[idx].prompt = prompts[idx]
-                idx += 1
-        finally:
-            if progress_bar is not None:
-                progress_bar.close()
-
-        return outputs
+        super().__init__(LLMMaster(options))
 
     def embed(
         self,

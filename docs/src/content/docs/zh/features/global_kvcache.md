@@ -28,7 +28,7 @@ NPU Python LLM 支持在 eager 和 ACL graph 下使用 Host Cache 与 Global KV 
 
 - **etcd**：注册计算实例并同步服务元数据。
 - **xLLM Service**：路由请求并管理 Fused 或 PD 分离实例。
-- **KVCacheManager** 管理设备分区。HostKVConnector 负责 Host 的恢复、备份和发布，GlobalKVConnector 持有 Store 读取的目的页和写入的快照。
+- **KVCacheManager** 管理设备分区。HostKVConnector 负责 Host 的恢复、备份和发布。Store 读取期间，HierarchyCacheConnector 持有请求和预留的 Host 目标页。GlobalKVConnector 负责 Store 读写、读锁和写入快照。
 - **HierarchyKVTransfer**：统一注册主模型与 Draft 模型缓存域，创建 Host Cache，并执行 Host↔Device 拷贝。
 - **KVCacheStore** 按缓存域和并行分片将逻辑块映射到存储对象。
 - **xLLM Worker** 执行推理、Host 和设备间的拷贝，以及针对本地 Host 内存的 Store Get/Put。
@@ -103,11 +103,13 @@ sequenceDiagram
             G->>M: 用 QueryPrefetchStatus 查询预取结果
         end
         A->>H: 仅为选中范围内的缺页预留空间
+        A->>G: 提交写入预留页的读取任务
         G->>W: 读取已确认前缀
         W->>M: 获取所需分片
         M-->>W: 填入预留的 Host 页
         W-->>G: 报告读取结果
-        G->>H: 所有 Worker 完成并释放读锁后发布
+        G-->>A: 释放读锁后返回命中结果和 Worker 是否已停止写入
+        A->>H: 发布有效前缀，回收未用页或隔离仍可能被写入的页
     end
     S->>H: 为实际批次提交恢复
     H->>W: H2D

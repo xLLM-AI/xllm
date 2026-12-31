@@ -2,24 +2,20 @@
 """Run with torchrun --standalone --nproc-per-node=2 -m pytest <this file>."""
 
 import os
-from datetime import timedelta
 
 import pytest
 
 torch = pytest.importorskip("torch")
+import torch.distributed as dist
 from xllm_kernel.ops.moe import mega
 
 
 @pytest.mark.skipif(int(os.environ.get("WORLD_SIZE", "1")) != 2, reason="Requires a two-rank torchrun job")
-def test_mega_moe_routes_tokens_between_ranks() -> None:
-    import torch.distributed as dist
-
-    rank = int(os.environ["LOCAL_RANK"])
-    dist.init_process_group("hccl", timeout=timedelta(seconds=90))
-    buffer = None
+def test_mega_moe_routes_tokens_between_ranks(hccl_group: dist.ProcessGroup) -> None:
+    rank = hccl_group.rank()
+    dist.all_reduce(torch.ones(1, device="npu"), group=hccl_group)
+    buffer = mega.get_symm_buffer_for_mega_moe(hccl_group, 2, 8, 1, 1024, 512)
     try:
-        dist.all_reduce(torch.ones(1, device="npu"))
-        buffer = mega.get_symm_buffer_for_mega_moe(dist.group.WORLD, 2, 8, 1, 1024, 512)
         output, counts = mega.mega_moe(
             buffer.context,
             torch.ones((1, 1024), dtype=torch.bfloat16, device="npu"),
@@ -37,6 +33,4 @@ def test_mega_moe_routes_tokens_between_ranks() -> None:
         torch.testing.assert_close(output.cpu().float(), expected, atol=0.02, rtol=0.02)
         torch.testing.assert_close(counts.cpu(), torch.tensor([1], dtype=torch.int32))
     finally:
-        if buffer is not None:
-            buffer.destroy()
-        dist.destroy_process_group()
+        buffer.destroy()

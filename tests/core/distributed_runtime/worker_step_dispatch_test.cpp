@@ -69,39 +69,6 @@ class RecordingStepWorker final : public WorkerClient {
     } else {
       ++llm_step_calls_;
     }
-    return record_step(input, std::move(encoding));
-  }
-
-  folly::SemiFuture<std::optional<RawForwardOutput>>
-  get_last_llm_step_result_async() override {
-    ++llm_result_calls_;
-    return response();
-  }
-
-  folly::SemiFuture<std::optional<RawForwardOutput>>
-  get_last_vlm_step_result_async() override {
-    ++vlm_result_calls_;
-    return response();
-  }
-
-  int32_t llm_step_calls_ = 0;
-  int32_t vlm_step_calls_ = 0;
-  int32_t llm_result_calls_ = 0;
-  int32_t vlm_result_calls_ = 0;
-  const void* seen_input_ = nullptr;
-  int64_t seen_tokens_ = -1;
-  std::shared_ptr<ForwardInputEncoding> encoding_;
-  bool rpc_failure_ = false;
-  bool absent_output_ = false;
-  bool empty_output_ = false;
-  std::shared_ptr<folly::Promise<std::optional<RawForwardOutput>>> pending_;
-  std::function<void()> after_dispatch_;
-
- private:
-  template <typename Input>
-  folly::SemiFuture<std::optional<RawForwardOutput>> record_step(
-      const Input& input,
-      std::shared_ptr<ForwardInputEncoding> encoding) {
     seen_input_ = &input;
     seen_tokens_ = input.token_ids.defined() ? input.token_ids.numel() : 0;
     encoding_ = std::move(encoding);
@@ -112,6 +79,25 @@ class RecordingStepWorker final : public WorkerClient {
     return future;
   }
 
+  folly::SemiFuture<std::optional<RawForwardOutput>>
+  get_last_step_result_async() override {
+    ++result_calls_;
+    return response();
+  }
+
+  int32_t llm_step_calls_ = 0;
+  int32_t vlm_step_calls_ = 0;
+  int32_t result_calls_ = 0;
+  const void* seen_input_ = nullptr;
+  int64_t seen_tokens_ = -1;
+  std::shared_ptr<ForwardInputEncoding> encoding_;
+  bool rpc_failure_ = false;
+  bool absent_output_ = false;
+  bool empty_output_ = false;
+  std::shared_ptr<folly::Promise<std::optional<RawForwardOutput>>> pending_;
+  std::function<void()> after_dispatch_;
+
+ private:
   folly::SemiFuture<std::optional<RawForwardOutput>> response() {
     if (pending_) {
       return pending_->getSemiFuture();
@@ -156,20 +142,11 @@ class WorkerStepDispatchTest : public ::testing::TestWithParam<bool> {
     }
   }
 
-  auto result_getter() {
-    if (!GetParam()) {
-      return &WorkerClient::get_last_llm_step_result_async;
-    } else {
-      return &WorkerClient::get_last_vlm_step_result_async;
-    }
-  }
-
   void expect_calls(uint32_t rank, int32_t steps, int32_t results) {
     const auto& worker = recordings_[rank];
     EXPECT_EQ(worker->llm_step_calls_, (!GetParam() ? steps : 0));
     EXPECT_EQ(worker->vlm_step_calls_, (GetParam() ? steps : 0));
-    EXPECT_EQ(worker->llm_result_calls_, (!GetParam() ? results : 0));
-    EXPECT_EQ(worker->vlm_result_calls_, (GetParam() ? results : 0));
+    EXPECT_EQ(worker->result_calls_, results);
   }
 
   std::vector<std::shared_ptr<WorkerClient>> workers_;
@@ -295,9 +272,8 @@ TEST_P(WorkerStepDispatchTest, RejectsTransportFailureEvenOnEmptyShard) {
 TEST_P(WorkerStepDispatchTest, RejectsMissingOverlapResultFromEplbNonDriver) {
   make_workers(/*count=*/4);
   recordings_[3]->absent_output_ = true;
-  EXPECT_DEATH(
-      collect_worker_step_results(workers_, /*stride=*/1, result_getter()),
-      "result has no value at rank 3");
+  EXPECT_DEATH(collect_worker_step_results(workers_, /*stride=*/1),
+               "result has no value at rank 3");
 }
 
 TEST_P(WorkerStepDispatchTest, CollectsDriversWithTheFullTpCpStride) {
@@ -306,8 +282,7 @@ TEST_P(WorkerStepDispatchTest, CollectsDriversWithTheFullTpCpStride) {
   this->recordings_[2]->rpc_failure_ = true;
   this->recordings_[4]->rpc_failure_ = true;
   this->recordings_[5]->rpc_failure_ = true;
-  auto results = collect_worker_step_results(
-      this->workers_, /*stride=*/3, result_getter());
+  auto results = collect_worker_step_results(this->workers_, /*stride=*/3);
   ASSERT_EQ(results.size(), 2u);
   EXPECT_EQ(results[0].value()->prepared_token, 0);
   EXPECT_EQ(results[1].value()->prepared_token, 3);
@@ -320,8 +295,7 @@ TEST_P(WorkerStepDispatchTest, CollectsDriversWithTheFullTpCpStride) {
 
 TEST_P(WorkerStepDispatchTest, CollectsAllShardOutputsWithoutConsumingThem) {
   this->make_workers(/*count=*/4);
-  auto results = collect_worker_step_results(
-      this->workers_, /*stride=*/1, result_getter());
+  auto results = collect_worker_step_results(this->workers_, /*stride=*/1);
   ASSERT_EQ(results.size(), 4u);
   for (uint32_t rank = 0; rank < 4; ++rank) {
     this->expect_calls(rank, /*steps=*/0, /*results=*/1);
@@ -334,22 +308,19 @@ TEST_P(WorkerStepDispatchTest, CollectsAllShardOutputsWithoutConsumingThem) {
 TEST_P(WorkerStepDispatchTest, RejectsMissingCollectedDriverOutput) {
   this->make_workers(/*count=*/4);
   this->recordings_[2]->absent_output_ = true;
-  EXPECT_DEATH(collect_worker_step_results(
-                   this->workers_, /*stride=*/2, result_getter()),
+  EXPECT_DEATH(collect_worker_step_results(this->workers_, /*stride=*/2),
                "Failed to get last step results, result has no value");
 }
 
 TEST_P(WorkerStepDispatchTest, RejectsCollectedDriverRpcFailure) {
   this->make_workers(/*count=*/4);
   this->recordings_[2]->rpc_failure_ = true;
-  EXPECT_DEATH(collect_worker_step_results(
-                   this->workers_, /*stride=*/2, result_getter()),
+  EXPECT_DEATH(collect_worker_step_results(this->workers_, /*stride=*/2),
                "Failed to get last step results, result has no value");
 }
 
 TEST_P(WorkerStepDispatchTest, HasNoOutputsOnAnEngineWithoutWorkers) {
-  auto results = collect_worker_step_results(
-      this->workers_, /*stride=*/0, result_getter());
+  auto results = collect_worker_step_results(this->workers_, /*stride=*/0);
   EXPECT_TRUE(results.empty());
 }
 

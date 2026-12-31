@@ -27,9 +27,8 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
-#include "xllm-omni/core/framework/config/dit_config.h"
-#include "xllm-omni/core/framework/model/dit_model_policy.h"
 #include "xllm-omni/core/framework/model_context/dit_model_context.h"
+#include "xllm-omni/core/framework/model_policy/dit_model_policy.h"
 #include "xllm/core/framework/parallel_state/parallel_state.h"
 #include "xllm/core/framework/parallel_state/process_group.h"
 #include "xllm/core/util/pybind_helper.h"
@@ -45,6 +44,78 @@ int32_t group_rank(const xllm::ProcessGroup* group) {
 
 int32_t group_size(const xllm::ProcessGroup* group) {
   return group == nullptr ? 1 : group->world_size();
+}
+
+#if defined(USE_NPU)
+py::cpp_function make_comm_name(xllm::ProcessGroup* group) {
+  return py::cpp_function([group]() {
+    py::gil_scoped_release release;
+    return group->hccl_comm_name(/*init_comm=*/true);
+  });
+}
+#endif
+
+void bind_pipeline_collectives(const DiTPipelineOptions& options,
+                               py::kwargs& args) {
+#if defined(USE_NPU)
+  if (group_size(options.tp_comm_name) > 1) {
+    args["tp_comm_name"] = make_comm_name(options.tp_comm_name);
+  }
+#endif
+  if (options.sp_exchange_async != nullptr) {
+    args["sp_exchange_async"] =
+        py::cpp_function([sp = options.sp_exchange_async](
+                             const torch::Tensor& input, bool scatter_heads) {
+          const int32_t scatter_dim = scatter_heads ? 2 : 1;
+          const int32_t gather_dim = scatter_heads ? 1 : 2;
+          std::function<torch::Tensor()> work;
+          {
+            py::gil_scoped_release release;
+            work = xllm::parallel_state::all_to_all_4D(
+                input, scatter_dim, gather_dim, /*async_ops=*/true, sp);
+          }
+          return py::cpp_function([work = std::move(work)]() mutable {
+            py::gil_scoped_release release;
+            return work();
+          });
+        });
+  }
+  if (options.encoder_tp.has_value()) {
+    xllm::ProcessGroup* const group = *options.encoder_tp;
+    args["encoder_tp"] =
+        py::make_tuple(group_rank(group),
+                       group_size(group),
+                       py::cpp_function([group](torch::Tensor input) {
+                         py::gil_scoped_release release;
+                         return xllm::parallel_state::reduce(input, group);
+                       }));
+  }
+  if (options.encoder_broadcast != nullptr) {
+    args["encoder_broadcast"] =
+        py::cpp_function([group = options.encoder_broadcast](
+                             torch::Tensor tensor, int32_t root) {
+          py::gil_scoped_release release;
+          group->broadcast(tensor, root);
+        });
+  }
+  if (options.tp_broadcast.has_value()) {
+    args["tp_broadcast"] =
+        py::cpp_function([group = *options.tp_broadcast](
+                             const torch::Tensor& input, int32_t root_rank) {
+          torch::Tensor tensor = input.contiguous();
+          if (group != nullptr) {
+            py::gil_scoped_release release;
+            group->broadcast(tensor, root_rank);
+          }
+          return tensor;
+        });
+  }
+  if (options.vae_barrier != nullptr) {
+    args["vae_barrier"] = py::cpp_function([group = options.vae_barrier]() {
+      py::gil_scoped_release release;
+      group->barrier();
+    });
+  }
 }
 
 py::dict build_generation_params(const DiTGenerationParams& params) {
@@ -89,7 +160,7 @@ py::dict build_generation_params(const DiTGenerationParams& params) {
 
 PyDiTModel::PyDiTModel(const DiTModelContext& context)
     : device_(context.tensor_options.device()) {
-  const DiTModelPolicy& policy = resolve_dit_model_policy(context);
+  const DiTPipelineOptions options = DiTModelPolicy::resolve(context);
   const auto& parallel = context.parallel;
   xllm::ProcessGroup* const tp = parallel.tp.get();
   xllm::ProcessGroup* const sp = parallel.sp.get();
@@ -101,129 +172,18 @@ PyDiTModel::PyDiTModel(const DiTModelContext& context)
   py::object pipeline_class =
       py::module_::import("xllm_omni.python.dit.registry")
           .attr("get_pipeline_class")(context.model_type);
-  const DiTConfig& config = DiTConfig::get_instance();
-  const bool minimax_h3 = policy.minimax_h3;
   py::kwargs pipeline_args;
-  if (policy.image_vae_options) {
-    pipeline_args["vae_image_size"] = config.dit_vae_image_size();
-    pipeline_args["vae_tiling"] = config.dit_enable_vae_tiling();
+  for (const auto& [name, value] : options.kwargs) {
+    pipeline_args[py::str(name)] = py::cast(value);
   }
-  if (policy.wan_vae) {
-    pipeline_args["vae_decode_dtype"] = config.dit_vae_decode_dtype();
-  }
-  if (policy.dual_transformer) {
-    pipeline_args["dual_transformer"] =
-        context.loader.has_component("transformer_2");
-  }
-  pipeline_args["laser_attention_enabled"] =
-      config.dit_laser_attention_enabled();
-#if defined(USE_NPU)
-  if (policy.sparse_attention && config.dit_sparse_attention_enabled()) {
-    py::dict rainfusion;
-    rainfusion["version"] = config.dit_sparse_attention_version();
-    rainfusion["sparsity"] = config.dit_sparse_attention_sparsity();
-    rainfusion["start_step"] = config.dit_sparse_attention_sparse_start_step();
-    pipeline_args["rainfusion"] = std::move(rainfusion);
-  }
-  if (policy.online_quantization) {
+  bind_pipeline_collectives(options, pipeline_args);
+  if (options.component_quantization) {
     py::dict quantization;
-    for (const char* component : {"transformer", "transformer_ref"}) {
-      if (!context.loader.has_component(component)) {
-        continue;
-      }
-      const xllm::QuantArgs& args = context.loader.get_quant_args(component);
-      if (!args.quant_method().empty() || !args.quant_descs().empty()) {
-        quantization[component] =
-            py::make_tuple(args.quant_method(), args.quant_descs());
-      }
+    for (const auto& [component, args] : *options.component_quantization) {
+      quantization[py::str(component)] =
+          py::make_tuple(args->quant_method(), args->quant_descs());
     }
     pipeline_args["component_quantization"] = std::move(quantization);
-    pipeline_args["w8a8_enabled"] = config.w8a8_dynamic_enabled();
-  }
-  if (minimax_h3) {
-    pipeline_args["video_vae_fp16"] = config.dit_vae_decode_dtype() == "fp16";
-  }
-#endif
-  auto bind_encoder_tp = [&pipeline_args](xllm::ProcessGroup* group) {
-    pipeline_args["encoder_tp"] =
-        py::make_tuple(group_rank(group),
-                       group_size(group),
-                       py::cpp_function([group](torch::Tensor input) {
-                         py::gil_scoped_release release;
-                         return xllm::parallel_state::reduce(input, group);
-                       }));
-  };
-  if (policy.minimax_h3_image) {
-    bind_encoder_tp(parallel.world.get());
-  }
-  if (minimax_h3) {
-    if (config.dit_video_encoder_device() == "shared") {
-      const int32_t size = config.encoder_group_size(
-          parallel.world_size, parallel.sizes.text_encoder_tp);
-      pipeline_args["conditioning_cache_mib"] =
-          config.dit_video_conditioning_cache_mib();
-      pipeline_args["encoder_rank"] = parallel.rank;
-      pipeline_args["encoder_offload"] = config.dit_video_encoder_offload();
-      pipeline_args["encoder_broadcast"] = py::cpp_function(
-          [world = parallel.world.get()](torch::Tensor tensor, int32_t root) {
-            py::gil_scoped_release release;
-            world->broadcast(tensor, root);
-          });
-      if ((config.dit_video_encoder_parallel() != "tp" &&
-           config.dit_video_encoder_parallel() != "auto") ||
-          parallel.rank < size) {
-        xllm::ProcessGroup* group = size == parallel.world_size
-                                        ? parallel.world.get()
-                                        : parallel.text_encoder_tp.get();
-        CHECK_EQ(group_size(group), size);
-        bind_encoder_tp(group);
-      }
-    }
-    pipeline_args["rainfusion_enabled"] =
-        config.dit_minimax_h3_rainfusion_enabled();
-    pipeline_args["rainfusion_wide"] = config.dit_minimax_h3_rainfusion_wide();
-    pipeline_args["task_type"] = config.dit_h3_task_type();
-    pipeline_args["tp_broadcast"] =
-        py::cpp_function([tp](const torch::Tensor& input, int32_t root_rank) {
-          torch::Tensor tensor = input.contiguous();
-          if (tp != nullptr) {
-            py::gil_scoped_release release;
-            tp->broadcast(tensor, root_rank);
-          }
-          return tensor;
-        });
-  }
-  if (minimax_h3 && config.dit_h3_task_type() == "ref2va") {
-    if (config.dit_minimax_h3_vae_decoder_partition()) {
-      CHECK_EQ(group_rank(tp), group_rank(vae) % 2)
-          << "MiniMax-H3 video VAE decoder partition requires each TP2 pair to "
-             "own adjacent VAE ranks";
-      pipeline_args["vae_decoder_partition"] = true;
-      pipeline_args["vae_barrier"] = py::cpp_function([vae]() {
-        py::gil_scoped_release release;
-        if (vae != nullptr) {
-          vae->barrier();
-        }
-      });
-    }
-  }
-  if (policy.sp_communication_overlap && group_size(sp) > 1 &&
-      config.dit_sp_communication_overlap()) {
-    pipeline_args["sp_exchange_async"] =
-        py::cpp_function([sp](const torch::Tensor& input, bool scatter_heads) {
-          const int32_t scatter_dim = scatter_heads ? 2 : 1;
-          const int32_t gather_dim = scatter_heads ? 1 : 2;
-          std::function<torch::Tensor()> work;
-          {
-            py::gil_scoped_release release;
-            work = xllm::parallel_state::all_to_all_4D(
-                input, scatter_dim, gather_dim, /*async_ops=*/true, sp);
-          }
-          return py::cpp_function([work = std::move(work)]() mutable {
-            py::gil_scoped_release release;
-            return work();
-          });
-        });
   }
   pipeline_ = pipeline_class(
       c10::str(device()),
@@ -262,23 +222,21 @@ PyDiTModel::PyDiTModel(const DiTModelContext& context)
       }),
       **pipeline_args);
 #if defined(USE_NPU)
-  if ((minimax_h3 || policy.minimax_h3_image) && group_size(tp) > 1) {
+  if (group_size(options.tp_collectives) > 1) {
+    xllm::ProcessGroup* const group = options.tp_collectives;
     pipeline_.attr("set_tp_collectives")(
-        py::cpp_function([tp]() {
+        make_comm_name(group),
+        py::cpp_function([group](const torch::Tensor& input) {
           py::gil_scoped_release release;
-          return tp->hccl_comm_name(/*init_comm=*/true);
-        }),
-        py::cpp_function([tp](const torch::Tensor& input) {
-          py::gil_scoped_release release;
-          return tp->allgather_base_sync(input).flatten(0, 1);
+          return group->allgather_base_sync(input).flatten(0, 1);
         }));
   }
 #endif
-  if (config.enable_cache_dit() && policy.image_cache_blocks) {
+  if (options.cache_dit == CacheDiTMode::PRELOAD) {
     py::module_::import("xllm_omni.python.dit.cache_dit.runtime")
         .attr("load_cache_dit")();
   }
-  if (policy.cache_dit) {
+  if (options.cache_dit != CacheDiTMode::DISABLED) {
     pipeline_.attr("set_cache_reduce_mean")(
         py::cpp_function([tp, sp](torch::Tensor stats) {
           py::gil_scoped_release release;

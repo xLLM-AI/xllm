@@ -16,6 +16,7 @@ limitations under the License.
 #pragma once
 
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -26,51 +27,58 @@ limitations under the License.
 #include "common/message.h"
 #include "common/options.h"
 #include "common/rate_limiter.h"
-#include "core/framework/chat_template/chat_template.h"
+#include "core/common/prompt_text.h"
 #include "core/framework/constrained/json_object_grammar.h"
-#include "core/framework/model/model_args.h"
-#include "core/framework/request/request.h"
-#include "core/framework/request/request_output.h"
-#include "core/framework/request/request_params.h"
-#include "core/framework/request/request_state.h"
-#include "core/framework/request/stopping_checker.h"
+#include "core/framework/multimodal/mm_data.h"
+#include "core/framework/multimodal/mm_input.h"
+#include "framework/chat_template/chat_template.h"
+#include "framework/model/model_args.h"
+#include "framework/request/request.h"
+#include "framework/request/request_output.h"
+#include "framework/request/request_params.h"
+#include "framework/request/request_state.h"
+#include "framework/request/stopping_checker.h"
+#include "framework/sampling/sampling_params.h"
+#include "xllm/processors/multimodal_processor.h"
 
 namespace xllm {
 
-class Call;
 class Tokenizer;
+class Call;
+class JsonObjectGrammar;
 
-// Factory that assembles a domain Request aggregate from raw user input
-// (a text prompt or chat messages) plus RequestParams. It encapsulates prompt
-// encoding, token/length validation, sampling/scheduler/stopping parameter
-// assembly, and optional JSON-object grammar construction.
+// Builds requests from text or chat messages, with optional media. The model
+// processor handles tokenization and any required media expansion.
 //
 // The factory holds non-owning references to model configuration owned by
-// LLMMaster (tokenizer, chat template, model args, options, rate limiter); the
-// owner must outlive the factory. Option-dependent limits and the service-
-// routing callback are derived once in the constructor so create() does not
-// re-branch on process-start flags. Only the JSON-object grammar cache is
-// owned here since it is built lazily and used solely during request creation.
+// LLMMaster (processor, chat template, tokenizer, model args, options, rate
+// limiter); the owner must outlive the factory.
 class LLMRequestFactory final {
  public:
-  // Turns a batch of request outputs into an xllm-service RPC response.
-  // Injected by LLMMaster so the factory can install a batch callback when
-  // service routing is enabled, without depending on LLMMaster directly.
   using RpcResponseHandler =
       std::function<std::vector<bool>(const std::vector<RequestOutput>&)>;
 
-  LLMRequestFactory(const Tokenizer* tokenizer,
-                    const ChatTemplate* chat_template,
+  LLMRequestFactory(MultimodalProcessorBase* processor,
+                    ChatTemplate* chat_template,
+                    const Tokenizer* tokenizer,
                     const ModelArgs* model_args,
                     const Options* options,
                     RateLimiter* rate_limiter,
-                    const std::string& task_type,
-                    RpcResponseHandler rpc_response_handler);
+                    RpcResponseHandler rpc_response_handler = {});
 
-  // completion / encode: prompt carries text and/or pre-tokenized tokens.
+  // completion: a text prompt plus already-decoded multimodal data.
   std::shared_ptr<Request> create(
       std::string prompt,
-      std::optional<std::vector<int>> prompt_tokens,
+      MMData mm_data,
+      const RequestParams& sp,
+      OutputCallback callback,
+      std::chrono::steady_clock::time_point arrival_time =
+          std::chrono::steady_clock::now());
+
+  std::shared_ptr<Request> create(
+      std::string prompt,
+      std::optional<std::vector<int32_t>> prompt_tokens,
+      MMData mm_data,
       const RequestParams& sp,
       std::optional<Call*> call,
       OutputCallback callback,
@@ -78,21 +86,41 @@ class LLMRequestFactory final {
       std::chrono::steady_clock::time_point arrival_time =
           std::chrono::steady_clock::now());
 
-  // Chat requests retain the template output until tokenization.
+  // An offline prompt is already formatted. Its media still need processing.
+  static PromptText extract_offline_prompt(
+      const std::vector<Message>& messages);
+
+  // Render the chat template only when no offline prompt was supplied.
   std::shared_ptr<Request> create(
       const std::vector<Message>& messages,
-      std::optional<std::vector<int>> prompt_tokens,
       const RequestParams& sp,
-      std::optional<Call*> call,
+      MMInput mm_input,
       OutputCallback callback,
+      std::optional<PromptText> offline_prompt = std::nullopt,
       std::chrono::steady_clock::time_point arrival_time =
           std::chrono::steady_clock::now());
 
-  // Verify and build an explicit batch on a request worker. Results retain
-  // input order, with nullptr for requests rejected through callback. Each
-  // input owns one rate-limit slot, as with the master's single-request path.
+  std::shared_ptr<Request> create(
+      const std::vector<Message>& messages,
+      std::optional<std::vector<int32_t>> prompt_tokens,
+      const RequestParams& sp,
+      MMInput mm_input,
+      std::optional<Call*> call,
+      OutputCallback callback,
+      std::optional<PromptText> offline_prompt = std::nullopt,
+      std::chrono::steady_clock::time_point arrival_time =
+          std::chrono::steady_clock::now());
+
+  // Includes processor-expanded image/video/audio placeholders, without
+  // constructing a Request or taking a generation rate-limit slot.
+  Status count_chat_tokens(const std::vector<Message>& messages,
+                           const RequestParams& sp,
+                           MMInput mm_input,
+                           int32_t& token_count);
+
   std::vector<std::shared_ptr<Request>> create_batch(
       std::vector<std::string> prompts,
+      std::vector<MMData> mm_data,
       const std::vector<RequestParams>& params,
       const BatchOutputCallback& callback,
       std::chrono::steady_clock::time_point arrival_time =
@@ -106,77 +134,74 @@ class LLMRequestFactory final {
           std::chrono::steady_clock::now());
 
  private:
+  struct PreparedPrompt {
+    PromptText prompt;
+    MMData mm_data;
+    std::optional<ChatTemplateGenerationMode> generation_mode;
+  };
+
   std::shared_ptr<Request> create_from_prompt(
-      PromptText prompt,
-      std::optional<std::vector<int>> prompt_tokens,
+      PreparedPrompt&& prepared,
+      std::optional<std::vector<int32_t>> prompt_tokens,
+      const RequestParams& sp,
+      std::optional<Call*> call,
+      OutputCallback callback,
+      std::chrono::steady_clock::time_point arrival_time);
+
+  std::optional<std::string> tokenize_prompt(PromptText prompt,
+                                             MMData& mm_data,
+                                             std::vector<int32_t>& tokens,
+                                             bool add_special_tokens) const;
+
+  std::vector<std::shared_ptr<Request>> create_batch(
+      size_t num_requests,
+      const std::vector<RequestParams>& params,
+      const BatchOutputCallback& callback,
+      const std::function<std::optional<PreparedPrompt>(size_t,
+                                                        const OutputCallback&)>&
+          prepare_prompt,
+      std::chrono::steady_clock::time_point arrival_time);
+
+  std::optional<PreparedPrompt> prepare_chat_prompt(
+      const std::vector<Message>& messages,
+      const RequestParams& sp,
+      MMInput mm_input,
+      std::optional<PromptText> prompt,
+      const OutputCallback& callback);
+
+  std::shared_ptr<Request> build_request(
+      std::string prompt,
+      std::vector<int32_t> prompt_tokens,
+      MMData mm_data,
       const RequestParams& sp,
       std::optional<Call*> call,
       OutputCallback callback,
       std::optional<ChatTemplateGenerationMode> generation_mode,
       std::chrono::steady_clock::time_point arrival_time);
 
-  struct BatchPrompt {
-    std::string text;
-    std::optional<ChatTemplateGenerationMode> generation_mode;
-  };
-
-  std::vector<std::shared_ptr<Request>> create_batch(
-      size_t num_requests,
-      const std::vector<RequestParams>& params,
-      const BatchOutputCallback& callback,
-      const std::function<std::optional<BatchPrompt>(size_t)>& prepare_prompt,
-      std::chrono::steady_clock::time_point arrival_time);
-
-  // Encodes the prompt (or accepts pre-tokenized input) and validates it
-  // against the vocabulary range and the context-length limit. Returns the
-  // token ids, or std::nullopt after firing an error callback.
-  std::optional<std::vector<int>> encode_and_validate_prompt(
-      const PromptText& prompt,
-      std::optional<std::vector<int>> prompt_tokens,
-      const RequestParams& sp,
-      const OutputCallback& callback);
-
-  RequestSamplingParam build_sampling_param(const RequestParams& sp,
-                                            size_t best_of) const;
-
   // Builds the stopping checker, encoding any stop sequences. Returns
   // std::nullopt after firing an error callback when a stop sequence fails to
   // encode.
   std::optional<StoppingChecker> build_stopping_checker(
       const RequestParams& sp,
-      uint32_t effective_max_tokens,
+      uint32_t max_tokens,
+      int32_t max_context_len,
       const OutputCallback& callback);
 
-  // Rejects a prompt that already ends in a stop condition (skipped for
-  // embedding tasks). Returns false after firing an error callback.
-  bool validate_prompt_not_finished(const StoppingChecker& stopping_checker,
-                                    const std::vector<int>& prompt_tokens,
-                                    const RequestParams& sp,
-                                    const OutputCallback& callback) const;
-
-  // Attaches the JSON-object grammar to req_state when requested. Returns
-  // false after firing an error callback on failure.
   bool apply_json_object_grammar(
-      RequestState& req_state,
+      RequestState& state,
       const RequestParams& sp,
       std::optional<ChatTemplateGenerationMode> generation_mode,
       const OutputCallback& callback);
 
+  std::unique_ptr<MMInputTransfer> mm_input_transfer_;
+  MultimodalProcessorBase* processor_ = nullptr;
+  ChatTemplate* chat_template_ = nullptr;
   const Tokenizer* tokenizer_ = nullptr;
-  const ChatTemplate* chat_template_ = nullptr;
   const ModelArgs* model_args_ = nullptr;
   const Options* options_ = nullptr;
   RateLimiter* rate_limiter_ = nullptr;
-
-  // Derived from Options / ModelArgs / task_type at construction. These fold
-  // the process-start branches (chunked prefill, speculative tokens, overlap,
-  // embed tasks, service routing) so create() only applies the numbers.
-  int32_t prompt_token_limit_ = 0;
-  int32_t max_generated_context_len_ = 0;
-  size_t seq_capacity_extra_ = 0;
-  bool skip_prompt_finish_check_ = false;
   OutputsFunc batch_callback_;
-
   JsonObjectGrammarCache json_object_grammar_cache_;
 };
 

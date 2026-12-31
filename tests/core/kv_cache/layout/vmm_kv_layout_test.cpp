@@ -24,6 +24,7 @@ limitations under the License.
 #include "core/framework/model/model_args.h"
 #include "core/kv_cache/layout/kv_cache_capacity.h"
 #include "core/kv_cache/layout/model_cache_layout.h"
+#include "tests/core/kv_cache/deepseek_v41_flash_args.h"
 
 namespace xllm {
 namespace {
@@ -125,14 +126,48 @@ TEST(VmmKVLayoutTest, CompressedHistoryPaysForEveryTensorPageAndPadding) {
   attach_model_layout(capacity, args);
   const VmmKVLayout layout(capacity);
 
-  // A single C128 block holds only padding. At seven pages, a second
-  // C128 block and all 64 matching C4 blocks fit.
-  EXPECT_EQ(layout.block_capacity(6, kPageSize), 0u);
-  EXPECT_EQ(layout.block_capacity(7, kPageSize), 256u);
+  // Two windows, two C128 state pages and four C4 state pages cover
+  // padding. At block four the C4 KV and score each need a second page.
+  const auto& tables = capacity.model_layout()->cache_tables();
+  const uint32_t window = tables.slots().front().partition_id.ordinal;
+  EXPECT_EQ(layout.resident_bytes(), 0);
+  EXPECT_EQ(layout.partition_pages(window, 0, kPageSize), 8u);
+  EXPECT_EQ(layout.partition_pages(window, 3, kPageSize), 8u);
+  EXPECT_EQ(layout.partition_pages(window, 4, kPageSize), 10u);
+  EXPECT_EQ(layout.partition_pages(window, 7, kPageSize), 10u);
+  EXPECT_EQ(layout.block_capacity(9, kPageSize), 0u);
+  // After ten window pages, seven more pages fit two C128 blocks
+  // (including padding) and all 64 matching C4 blocks.
+  EXPECT_EQ(layout.block_capacity(16, kPageSize), 0u);
+  EXPECT_EQ(layout.block_capacity(17, kPageSize), 256u);
   // Beyond 128 C4 blocks the INDEX needs a second page, while its scale
   // and the other partition's KEY still use one each.
-  EXPECT_EQ(layout.block_capacity(13, kPageSize), 512u);
-  EXPECT_EQ(layout.block_capacity(14, kPageSize), 640u);
+  EXPECT_EQ(layout.block_capacity(23, kPageSize), 512u);
+  EXPECT_EQ(layout.block_capacity(24, kPageSize), 640u);
+}
+
+TEST(VmmKVLayoutTest, BoundedReplayChargesEachWindowLayerOnce) {
+  auto args = test::deepseek_v41_flash_args();
+  KVCacheCapacity capacity;
+  capacity.n_blocks(128).block_size(128).swa_count(9);
+  attach_model_layout(capacity, args);
+  const VmmKVLayout layout(capacity);
+  const auto& tables = capacity.model_layout()->cache_tables();
+  const uint32_t encoder = tables.slots().front().partition_id.ordinal;
+  ASSERT_NE(tables.decoder_window(), nullptr);
+  const uint32_t decoder = tables.decoder_window()->partition_id.ordinal;
+  // Only the encoder's three C2 sources have two FP32 accumulators each.
+  EXPECT_EQ(layout.partition_pages(encoder, 0, kPageSize), 26u);
+  EXPECT_EQ(layout.partition_pages(encoder, 8, kPageSize), 32u);
+  EXPECT_EQ(layout.partition_pages(decoder, 8, kPageSize), 20u);
+
+  args.enable_swa_bounded_replay(false);
+  attach_model_layout(capacity, args);
+  const VmmKVLayout shared(capacity);
+  EXPECT_EQ(shared.partition_pages(encoder, 8, kPageSize), 52u);
+  ASSERT_GT(layout.block_capacity(100, kPageSize), 0u);
+  EXPECT_EQ(layout.block_capacity(100, kPageSize),
+            shared.block_capacity(100, kPageSize));
 }
 
 TEST(VmmKVLayoutTest, UnownedIndexerDoesNotChangePageAlignment) {

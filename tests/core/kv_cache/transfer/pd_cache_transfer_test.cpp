@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <cstdint>
 #include <future>
 #include <limits>
@@ -47,8 +48,8 @@ TEST(PDCacheTransferTest,
   KVCacheState state;
   const CachePartitionId history{"model", 10};
   const CachePartitionId recurrent{"model", 20};
-  state.bind_partition(history, CacheRetention::HISTORY);
-  state.bind_partition(recurrent, CacheRetention::RECURRENT);
+  state.bind_partition(history, CacheRetention::HISTORY, BlockType::KV);
+  state.bind_partition(recurrent, CacheRetention::RECURRENT, BlockType::LINEAR);
   state.add_blocks(history, manager.allocate(/*num_blocks=*/1));
   std::vector<Block> sparse_state;
   sparse_state.reserve(2);
@@ -59,10 +60,11 @@ TEST(PDCacheTransferTest,
   state.add_blocks(recurrent, sparse_state);
   sparse_state.clear();
 
-  auto operation = std::make_shared<PDCacheTransfer>(
-      /*target_tokens=*/4,
-      Slice<PDCacheTransfer::BlockGroup>(),
-      state.retain_blocks());
+  state.start_pd_receive(/*target_tokens=*/4);
+  auto operation = state.pd_transfer();
+  ASSERT_TRUE(operation->prepare_pull(
+      {{.group_id = cache_group_id(BlockType::KV), .remote_ids = {11}},
+       {.group_id = cache_group_id(BlockType::LINEAR), .remote_ids = {22}}}));
   auto physical_write = operation;
   ASSERT_TRUE(operation->retire());
   state.reset();
@@ -77,7 +79,7 @@ TEST(PDCacheTransferTest,
 
 TEST(PDCacheTransferTest, PullRejectsUnknownGroupsAndIncompleteDestinations) {
   PDCacheTransfer operation(
-      /*target_tokens=*/4, Slice<PDCacheTransfer::BlockGroup>(), nullptr);
+      /*target_tokens=*/4, Slice<PDCacheTransfer::Partition>(), nullptr);
   EXPECT_FALSE(operation.prepare_pull({{.group_id = -1}}));
   EXPECT_FALSE(operation.prepare_pull(
       {{.group_id = cache_group_id(BlockType::KV), .remote_ids = {7}}}));
@@ -96,11 +98,19 @@ TEST(PDCacheTransferTest, PullUsesCapturedDestinationsAfterStateReset) {
   state.add_blocks(BlockType::SWA, std::move(swa));
   state.add_blocks(BlockType::LINEAR, manager.allocate(/*num_blocks=*/1));
   state.add_blocks(BlockType::EMBEDDING, manager.allocate(/*num_blocks=*/1));
-  const std::vector<PDCacheTransfer::BlockGroup> groups = {
-      {BlockType::KV, state.blocks(BlockType::KV)},
-      {BlockType::SWA, state.blocks(BlockType::SWA)},
-      {BlockType::LINEAR, state.blocks(BlockType::LINEAR)},
-      {BlockType::EMBEDDING, state.blocks(BlockType::EMBEDDING)}};
+  const std::vector<PDCacheTransfer::Partition> groups = {
+      {legacy_cache_partition_id(BlockType::KV),
+       BlockType::KV,
+       state.blocks(BlockType::KV)},
+      {legacy_cache_partition_id(BlockType::SWA),
+       BlockType::SWA,
+       state.blocks(BlockType::SWA)},
+      {legacy_cache_partition_id(BlockType::LINEAR),
+       BlockType::LINEAR,
+       state.blocks(BlockType::LINEAR)},
+      {legacy_cache_partition_id(BlockType::EMBEDDING),
+       BlockType::EMBEDDING,
+       state.blocks(BlockType::EMBEDDING)}};
   const std::vector<uint64_t> kv_ids = {
       static_cast<uint64_t>(state.blocks(BlockType::KV)[0].id()),
       static_cast<uint64_t>(state.blocks(BlockType::KV)[1].id())};
@@ -132,13 +142,81 @@ TEST(PDCacheTransferTest, PullUsesCapturedDestinationsAfterStateReset) {
             std::vector<uint64_t>{embedding_id});
 }
 
+TEST(PDCacheTransferTest, RejectsIncompleteOrAmbiguousTablesBeforeAnyWrite) {
+  BlockManager::Options options;
+  options.num_blocks(8).block_size(4).enable_prefix_cache(false);
+  BlockManagerImpl manager(options);
+  KVCacheState state;
+  const CachePartitionId c4{"model", 31};
+  const CachePartitionId c128{"model", 7};
+  state.bind_partition(c4, CacheRetention::HISTORY, BlockType::C4);
+  state.bind_partition(c128, CacheRetention::HISTORY, BlockType::C128);
+  state.add_blocks(c4, manager.allocate(1));
+  state.add_blocks(c128, manager.allocate(1));
+  state.start_pd_receive(4);
+  const KVTransferMapping first{.group_id = cache_group_id(BlockType::C4),
+                                .remote_ids = {100}};
+  const KVTransferMapping second{.group_id = cache_group_id(BlockType::C128),
+                                 .remote_ids = {200}};
+  const std::vector<std::vector<KVTransferMapping>> invalid = {
+      {},
+      {first},
+      {first, first},
+      {first, second, {.group_id = 31}},
+      {first, {.group_id = cache_group_id(BlockType::C128)}}};
+  for (const auto& mappings : invalid) {
+    EXPECT_FALSE(state.pd_transfer()->prepare_pull(mappings));
+    EXPECT_TRUE(state.pd_transfer()->info().mappings.empty());
+    TransferKVInfo info;
+    info.mappings = mappings;
+    PDCacheTransfer send(std::move(info));
+    const auto chunk =
+        send.build_push(state.pd_partitions(), 4, 1, state.retain_blocks());
+    EXPECT_TRUE(chunk.info.mappings.empty());
+    EXPECT_TRUE(chunk.next_block_indices.empty());
+    EXPECT_FALSE(chunk.lease);
+    EXPECT_FALSE(send.wait_for_push());
+  }
+  ASSERT_TRUE(state.pd_transfer()->prepare_pull({second, first}));
+  const auto& pull = state.pd_transfer()->info().mappings;
+  EXPECT_EQ(pull[0].local_ids.front(), state.blocks(c128).front().id());
+  EXPECT_EQ(pull[1].local_ids.front(), state.blocks(c4).front().id());
+}
+
+TEST(PDCacheTransferTest, FailedPushDrainsPriorReceiptsBeforeHandoff) {
+  BlockManager::Options options;
+  options.num_blocks(8).block_size(4).enable_prefix_cache(false);
+  BlockManagerImpl manager(options);
+  KVCacheState state;
+  state.add_blocks(BlockType::KV, manager.allocate(3));
+  TransferKVInfo info;
+  info.mappings = {
+      {.group_id = cache_group_id(BlockType::KV), .remote_ids = {200, 201}}};
+  state.start_pd_send(std::move(info));
+  const auto operation = state.pd_transfer();
+  std::promise<void> first;
+  std::promise<void> last;
+  operation->submit_push(state.prepare_pd_push(4, 1),
+                         first.get_future().share());
+  operation->submit_push(state.prepare_pd_push(8, 1),
+                         last.get_future().share());
+  EXPECT_TRUE(state.prepare_pd_push(12, 1).info.mappings.empty());
+  auto result = std::async(std::launch::async,
+                           [operation] { return operation->wait_for_push(); });
+  first.set_value();
+  EXPECT_EQ(result.wait_for(std::chrono::milliseconds(20)),
+            std::future_status::timeout);
+  last.set_value();
+  EXPECT_FALSE(result.get());
+}
+
 TEST(PDCacheTransferTest, PushResendsPartialTailAndAdvancesOnlyStableBlocks) {
   BlockManager::Options options;
   options.num_blocks(8).block_size(4).enable_prefix_cache(false);
   BlockManagerImpl manager(options);
   std::vector<Block> blocks = manager.allocate(/*num_blocks=*/3);
-  const std::vector<PDCacheTransfer::BlockGroup> groups = {
-      {BlockType::KV, blocks}};
+  const std::vector<PDCacheTransfer::Partition> groups = {
+      {legacy_cache_partition_id(BlockType::KV), BlockType::KV, blocks}};
   TransferKVInfo info;
   info.request_id = "chunked-tail";
   info.mappings = {{.group_id = cache_group_id(BlockType::KV),
@@ -180,8 +258,8 @@ TEST(PDCacheTransferTest, PushStartsAfterRemotePrefixAcrossKvSplitRanks) {
   options.num_blocks(8).block_size(4).enable_prefix_cache(false);
   BlockManagerImpl manager(options);
   const std::vector<Block> blocks = manager.allocate(/*num_blocks=*/4);
-  const std::vector<PDCacheTransfer::BlockGroup> groups = {
-      {BlockType::KV, blocks}};
+  const std::vector<PDCacheTransfer::Partition> groups = {
+      {legacy_cache_partition_id(BlockType::KV), BlockType::KV, blocks}};
   for (const bool rank_local : {false, true}) {
     SCOPED_TRACE(rank_local);
     TransferKVInfo info;
@@ -221,12 +299,14 @@ TEST(PDCacheTransferTest, PushPreservesGroupedTablesAndSequenceScopedSlots) {
   auto live_linear = manager.allocate(/*num_blocks=*/1);
   linear.emplace_back(std::move(live_linear.front()));
   const std::vector<Block> embedding = manager.allocate(/*num_blocks=*/1);
-  const std::vector<PDCacheTransfer::BlockGroup> groups = {
-      {BlockType::SWA, swa},
-      {BlockType::C4, c4},
-      {BlockType::C128, c128},
-      {BlockType::LINEAR, linear},
-      {BlockType::EMBEDDING, embedding}};
+  const std::vector<PDCacheTransfer::Partition> groups = {
+      {legacy_cache_partition_id(BlockType::SWA), BlockType::SWA, swa},
+      {legacy_cache_partition_id(BlockType::C4), BlockType::C4, c4},
+      {legacy_cache_partition_id(BlockType::C128), BlockType::C128, c128},
+      {legacy_cache_partition_id(BlockType::LINEAR), BlockType::LINEAR, linear},
+      {legacy_cache_partition_id(BlockType::EMBEDDING),
+       BlockType::EMBEDDING,
+       embedding}};
   TransferKVInfo info;
   info.mappings = {
       {.group_id = cache_group_id(BlockType::SWA),
@@ -260,8 +340,8 @@ TEST(PDCacheTransferTest, PushSessionDoesNotRetainCompletedChunkResources) {
   BlockManagerImpl manager(options);
   const size_t initial_free = manager.num_free_blocks();
   std::vector<Block> blocks = manager.allocate(/*num_blocks=*/1);
-  const std::vector<PDCacheTransfer::BlockGroup> groups = {
-      {BlockType::KV, blocks}};
+  const std::vector<PDCacheTransfer::Partition> groups = {
+      {legacy_cache_partition_id(BlockType::KV), BlockType::KV, blocks}};
   TransferKVInfo info;
   info.mappings = {
       {.group_id = cache_group_id(BlockType::KV), .remote_ids = {100}}};
@@ -285,8 +365,8 @@ TEST(PDCacheTransferTest, RetiredPushDoesNotAdvanceOrProduceAnotherChunk) {
   options.num_blocks(8).block_size(4).enable_prefix_cache(false);
   BlockManagerImpl manager(options);
   const std::vector<Block> blocks = manager.allocate(/*num_blocks=*/2);
-  const std::vector<PDCacheTransfer::BlockGroup> groups = {
-      {BlockType::KV, blocks}};
+  const std::vector<PDCacheTransfer::Partition> groups = {
+      {legacy_cache_partition_id(BlockType::KV), BlockType::KV, blocks}};
   TransferKVInfo info;
   info.mappings = {{.group_id = cache_group_id(/*type=*/BlockType::KV),
                     .remote_ids = {100, 101}}};

@@ -235,6 +235,10 @@ class RecordingProfileEngine final : public Engine {
 
   const ModelArgs& model_args() const override { return model_args_; }
 
+  void set_encoder_embedding_mode() {
+    model_args_.encoder_embedding_mode(true);
+  }
+
   void set_max_context_len(int32_t max_context_len) {
     model_args_.max_position_embeddings(max_context_len);
   }
@@ -338,6 +342,21 @@ TEST_P(LinearProfileGraphWarmupTest,
     EXPECT_EQ(engine.decode_sequences(), 0);
     EXPECT_EQ(engine.kv_cache_manager()->num_used_blocks(),
               (std::vector<size_t>{0}));
+  }
+}
+
+TEST_P(LinearProfileGraphWarmupTest, EncoderOnlySkipsDecoderProbes) {
+  for (const bool enable_graph : {false, true}) {
+    RecordingProfileEngine engine(std::get<0>(GetParam()));
+    engine.set_encoder_embedding_mode();
+    auto profile_options = options(InstanceRole::DEFAULT);
+    profile_options.enable_graph(enable_graph)
+        .enable_profile_step_time(true)
+        .enable_profile_token_budget(true);
+    ProfileManager profile_manager(&engine, profile_options);
+
+    EXPECT_TRUE(engine.prefill_batches().empty());
+    EXPECT_EQ(engine.decode_sequences(), 0);
   }
 }
 

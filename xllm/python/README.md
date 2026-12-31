@@ -6,7 +6,7 @@ The Python executor separates model semantics from hardware execution. Keep the
 dependency direction one-way:
 
 ```text
-models  ->  layers  ->  kernels
+models  ->  layers  ->  xllm_kernel
         model_executor coordinates execution
         distributed owns parallel collectives
 ```
@@ -22,7 +22,7 @@ operators.
 ### `layers/`
 
 Reusable neural-network layers and parameter ownership. Simple layers call the
-active `kernels` package directly. A complex model may instead own distinct
+`xllm_kernel` package directly. A complex model may instead own distinct
 `layers/<device>/<model>/` lowerings when devices require different operator
 boundaries, parameter layouts, persistent workspaces, or graph lifecycle.
 
@@ -31,94 +31,45 @@ shared, while CUDA and NPU select separate decoder-layer implementations once
 during construction. Backend selection must not occur inside the forward hot
 path, and peer layer packages must not import one another.
 
-### `kernels_<device>/`
+### Device kernels and runtime binding
 
-Hardware kernels, one peer package per platform, mirroring the C++ split under
-`xllm/core/kernels/`:
+Models and layers use `import xllm_kernel` and call functions such as
+`xllm_kernel.rms_norm(hidden, weight, eps)` after runtime initialization.
+The worker selects the implementation once at startup.
 
-```text
-kernels_cuda/
-kernels_npu/
-```
+| Device | Backend | Source |
+| --- | --- | --- |
+| NPU | `xllm_kernel` | `xllm-kernel/python/xllm_kernel/ops/` and `xllm-kernel/csrc/npu/` |
+| CUDA | `xllm.python.kernels_cuda` | `xllm/python/kernels_cuda/` |
 
-The peers share no code and never import each other. Runtime initialization
-publishes the active package as `xllm.python.kernels`; the entry points are
-described under [Import and initialization](#import-and-initialization).
+The xLLM wheel includes `xllm_kernel`. Each operator family declares its NPU
+contracts in `OPERATIONS`. At startup, the worker exports the public API
+and selects one implementation for each operator supported by the device,
+installed dependencies and execution mode. Models can also import public APIs from
+the corresponding family under `xllm_kernel.ops`.
 
-Reusable layers and backend-owned layers may write
-`from xllm.python import kernels` and reach the package selected during runtime
-initialization. A backend-owned layer is imported only after its device has
-been selected, so its API may follow that backend's native fusion boundary.
-`setup.py` ships only the kernel package matching `--device`. xLLM builds for
-more devices than the executor covers, so a device without a peer package ships
-the rest of `xllm.python` and runtime initialization raises for its platform.
-
-`model_executor/executor.py` separately selects the attention backend and graph
-runner. Attention backends hold state across steps (wrappers, workspaces,
-cached plans) and are wired into the executor's lifecycle, whereas a kernel
-package exports stateless functions. Keeping their
-selection in the executor is deliberate.
-
-Use relative imports for sibling modules and `xllm`-rooted absolute imports
-across packages.
-
-A platform package owns everything specific to its hardware:
-
-- Triton, FlashInfer and vendor-library launchers, under a per-framework
-  subdirectory (`triton/`, `flashinfer/`);
-- `torch.library.custom_op` registration and mutation declarations for the
-  operators it implements in Python;
-- the weight layouts its kernels require.
-
-Heavy launchers (TileLang, Triton, FlashInfer) stay lazily imported inside the
-semantic operator body unless a build tool explicitly imports a leaf DSL
-module.
-
-The NPU package contains two independent leaf implementation libraries:
-
-```text
-kernels_npu/
-├── tilelang/
-└── triton/
-```
-
-They depend only on their DSL/framework packages and their own helpers. They do
-not import the NPU semantic API, `torch.ops.xllm_ops`, the AOT
-compiler, or the native xLLM extension. This lets C++ build tooling import the
-same Python DSL implementation before the xLLM binary exists.
+The executor owns the forward context, graph workspaces, process groups and
+attention caches. For device-resident KV lengths the executor creates one
+`xllm_kernel.ops.attention.fia.paged.PagedFIA` per forward. It supplies the
+physical block table, lengths, `causal`, `sliding_window` and graph resources.
+The wrapper selects the window pages, reuses visibility masks across layers
+and passes them to FIA before task capture.
 
 ### Python DSL ownership and AOT reuse
 
-`kernels_npu/tilelang/` and `kernels_npu/triton/` own the Python DSL source.
-A leaf module contains the program builder, JIT launcher, implementation-local
-validation and reference/debug helpers. Runtime semantic modules may call these
-leaf modules, but the leaf modules never depend back on the semantic package.
-
-Ascend TileLang AOT adapters live under
-`xllm/compiler/tilelang/targets/ascend/aot/`. They contain only build metadata
-and lowering concerns such as kernel-family registration, dispatch schemas,
-specializations, exported ABI and source generation. An AOT adapter imports the
-program builder from `kernels_npu/tilelang/`; it must not own or copy the DSL
-kernel body.
-
-The allowed dependency directions are:
-
-```text
-kernels_npu semantic API  ->  kernels_npu/{tilelang,triton}
-Ascend TileLang compiler  ->  kernels_npu/tilelang
-kernels_npu/{tilelang,triton}  ->  DSL/framework dependencies only
-```
-
-Build tooling imports a concrete leaf DSL module directly. It neither imports
-the `kernels_npu` semantic API nor calls `initialize_runtime()`, and build-time
-versus runtime behavior is not selected with an environment variable.
+NPU TileLang and Triton implementations live alongside their operation families.
+For example, the `pack_uniform_decode_tokens` AOT adapter reuses the builder in
+`xllm_kernel.ops.speculative._tilelang`. Descriptors in
+`xllm/compiler/tilelang/targets/ascend/aot/` specify specializations, dispatch
+fields and the exported ABI. The C++ wrappers in
+`xllm/core/kernels/npu/tilelang/` invoke the compiled variants. Build tooling
+can import the DSL before initializing the executor or loading native extensions.
 
 ### Platform-owned kernel APIs
 
-Each platform package owns its public API and declares that API in its own
-`__all__`. Peer packages do not need to export the same names: models and layers
-reuse the stable `xllm.python.kernels` binding, while the active peer supplies
-the operations needed by the models supported on that platform.
+Each backend declares the functions it supports in `__all__`. The package
+publishes that list on `xllm_kernel` after preparing the active backend.
+The supported functions may differ by device.
 
 An existing unsupported stub may remain when its explicit
 `NotImplementedError` is useful, but new operators do not require matching
@@ -167,33 +118,20 @@ library. Each entry point owns the ordering described below.
 
 ### Shared runtime initialization
 
-`initialize_runtime()` requires native operators to be registered already; it
-does not load `xllm_export`. It selects the platform package, calls that
-package's `_initialize_runtime()` hook, and publishes the result both as the
-`xllm.python.kernels` attribute and in `sys.modules`. There is no `kernels/`
-directory. These import forms resolve to the same selected package.
+Call `initialize_runtime()` after native operator registration and device
+setup. On NPU, `xllm_kernel.initialize()` exports the API and prepares available
+operators once per interpreter. On CUDA, the worker calls
+`xllm_kernel.bind_model_ops()` with `xllm.python.kernels_cuda`, which ships
+only in CUDA wheels.
+Model creation, weight loading and process-group setup happen separately.
 
-NPU initialization uses `_EXPORTS` to import semantic modules and publish their
-functions. CUDA imports its Python operator wrappers directly from the platform
-package.
+### Build time and AOT compilation
 
-Successful initialization is reused within each interpreter. Model creation,
-weight loading, and process-group setup happen separately; each worker or
-pytest process has its own initialization state.
-
-### Build time: `setup.py` and AOT compilation
-
-On NPU, `setup.py build` runs TileLang AOT compilation before the C++ build.
-AOT adapters import DSL modules such as
-`kernels_npu.tilelang.fused_gdn_gating`. Python executes the parent packages
-first, but none initializes the runtime on this path. The build then compiles the engine, stages Python packages and platform
-resources, and builds `export_module`. `bdist_wheel` packages the staged files.
-
-The NPU package must defer semantic imports here: modules such as `activation`
-bind `torch.ops.xllm_ops` functions at import time. Importing them eagerly would
-require native operators before the build has produced them. `_EXPORTS`
-currently implements that deferred binding. AOT compilation does not run
-pytest or load its `conftest.py`.
+On NPU, `setup.py` runs TileLang AOT compilation before the C++ build.
+For example, the `pack_uniform_decode_tokens` descriptor imports
+`xllm_kernel.ops.speculative._tilelang._pack_uniform_decode_tokens`. Importing its parent
+packages leaves the device uninitialized. The build then produces the kernel
+extension and engine and stages Python modules and device resources.
 
 ### xLLM server with embedded Python
 
@@ -275,33 +213,27 @@ and cache addressing. `disable_graph_warmup` skips synthetic startup capture.
 
 ## Adding an operator
 
-1. Add the implementation under the matching platform package's framework
-   subdirectory. Keep a Python DSL implementation independent when it is shared
-   by JIT runtime and native AOT builds.
-2. When the native build consumes a TileLang implementation, add a thin AOT
-   adapter under `xllm/compiler/tilelang/targets/ascend/aot/`; do not duplicate
-   the program body there.
-3. Bind the name in that platform's family module and package exports
-   (`_EXPORTS` for NPU, explicit imports for CUDA), and update `__all__`.
-   Use `torch.library.custom_op` when you need a Torch dispatcher entry and
-   declare any mutations in its schema.
-4. Add launcher-level numerical and graph capture/replay tests for that
-   platform. Do not add peer stubs solely to keep export lists aligned.
-5. Update `model_platform_support.py` when the operator changes the supported
-   model set.
-6. Verify that dependencies still flow from models through layers to kernels,
-   never in the reverse direction.
+1. Declare the NPU contract and register the implementation in the appropriate
+   family under `xllm-kernel/python/xllm_kernel/ops/`. Include the contract in
+   the family's `OPERATIONS` tuple. The worker automatically exports the public
+   function with the same name, or the selected callable if there is no wrapper.
+2. Put native NPU implementations used by Python in `xllm-kernel/csrc/npu/`
+   and their ACLNN wrappers in `xllm-kernel/csrc/npu/aclnn/`.
+   Update CMake and `xllm-kernel/setup.py` for the targets that build them.
+   Keep LibTorch-only operators and AOT wrappers in `xllm/core/kernels/npu/`.
+   Reuse the DSL in AOT descriptors. Declare mutations and aliases in Torch schemas.
+3. Cover numerics, state updates and graph replay in `xllm-kernel/test/npu/`
+   and model integration in `tests/python/`. Update `model_platform_support.py`
+   when the supported model set changes.
 
 ## Adding a platform
 
-1. Create `kernels_<device>/` beside the existing peers and implement the API
-   needed by the first models targeted for the platform.
-2. Keep the package independent: it owns its exports and does not import a
-   peer.
-3. Teach `Platform` in `xllm-kernel/python/xllm_kernel/platform.py` to report `<device>` (extend
-   `PlatformEnum` and `_torch_device_type()`) and add the matching
-   branch to `xllm.python.initialize_runtime()`.
-4. `python setup.py build --device <device>` then stages it. Before that, a build
-   for the device logs the packages that do exist and ships none of them.
-5. Mark a model supported in `model_platform_support.py` only after its
-   platform path passes functional tests.
+1. Extend `PlatformEnum` and `_torch_device_type()` in
+   `xllm-kernel/python/xllm_kernel/platform.py` to identify the device.
+2. Register the device implementations in `xllm_kernel.ops`. Export the API
+   needed by the supported models and isolate device-specific dependencies.
+3. Prepare the device operations at worker startup and call
+   `xllm_kernel.bind_model_ops()` with the backend module.
+4. Check package contents with `python setup.py build --device <device>`.
+   Mark the model supported in `model_platform_support.py` once its platform
+   path passes functional tests.

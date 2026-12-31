@@ -2224,10 +2224,11 @@ TEST(BatchTest, ReorderedMtpAcceptedRowsCommitToOwningSequences) {
 
   ForwardOutput forward_output;
   forward_output.sample_output.next_tokens = accepted_output.next_tokens;
-  proto::LLMForwardResponse proto_output;
-  ASSERT_TRUE(encode_llm_output(forward_output, /*stats=*/{}, &proto_output));
+  proto::ForwardResponse proto_output;
+  ASSERT_TRUE(
+      encode_forward_output(forward_output, /*stats=*/{}, &proto_output));
   RawForwardOutput raw_output;
-  ASSERT_TRUE(decode_llm_output(proto_output, raw_output));
+  ASSERT_TRUE(decode_forward_output(proto_output, raw_output));
   ASSERT_EQ(raw_output.outputs.size(), 2u);
   EXPECT_EQ(raw_output.outputs[0].tokens.size(), 6u);
   EXPECT_EQ(raw_output.outputs[0].tokens.back().id, 15);
@@ -2532,12 +2533,12 @@ TEST(BatchTest, ForwardOutputProtoRoundTripPreservesJsonObjectErrors) {
   ForwardOutput forward_output;
   forward_output.sample_output.next_tokens = next_tokens;
   forward_output.json_object_errors = errors;
-  proto::LLMForwardResponse proto_output;
-  ASSERT_TRUE(encode_llm_output(
+  proto::ForwardResponse proto_output;
+  ASSERT_TRUE(encode_forward_output(
       forward_output, speculative_token_stats, &proto_output));
 
   RawForwardOutput round_trip;
-  ASSERT_TRUE(decode_llm_output(proto_output, round_trip));
+  ASSERT_TRUE(decode_forward_output(proto_output, round_trip));
 
   ASSERT_EQ(round_trip.outputs.size(), 2u);
   EXPECT_EQ(
@@ -2578,10 +2579,10 @@ TEST(BatchTest, ForwardOutputShmRoundTripPreservesJsonObjectErrors) {
   forward_output.sample_output.next_tokens = next_tokens;
   forward_output.json_object_errors = errors;
   ASSERT_TRUE(
-      writer_manager.llm_output_write(forward_output, speculative_token_stats));
+      writer_manager.output_write(forward_output, speculative_token_stats));
 
   RawForwardOutput round_trip;
-  ASSERT_TRUE(reader_manager.llm_output_read(round_trip));
+  ASSERT_TRUE(reader_manager.output_read(round_trip));
 
   ASSERT_EQ(round_trip.outputs.size(), 2u);
   EXPECT_EQ(

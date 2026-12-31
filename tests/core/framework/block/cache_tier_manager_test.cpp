@@ -70,6 +70,14 @@ class CacheTierTestPeer final {
   static HierarchyCacheConnector& hierarchy(KVCacheManager& pool) {
     return *pool.hierarchy_connector_;
   }
+  static KVConnector::Plan build_restore(HostKVConnector& host, Batch& batch) {
+    return host.build_restore(batch, /*dp_rank=*/0);
+  }
+  static Status submit_restore(HostKVConnector& host,
+                               KVConnector::Plan plan,
+                               KVConnector::OnDone done) {
+    return host.submit(std::move(plan), std::move(done));
+  }
   static HostKVConnector& host_connector(KVCacheManager& pool) {
     return *pool.hierarchy_connector_->host_;
   }
@@ -383,6 +391,33 @@ class RecordingHostRestoreCoordinator final : public KVTransferCoordinatorBase {
   bool deferred_;
   std::vector<PendingCopy> pending_copies_;
   std::vector<BlockTransferInfo> dispatched_infos_;
+};
+
+class LeasedStoreMetadata final : public KVStoreMetadata {
+ public:
+  LookupFuture lookup_prefix(uint32_t /*dp_rank*/,
+                             const StoragePrefetchRequest& candidates,
+                             size_t /*required_tail_units*/,
+                             StoreLookupContext /*context*/) override {
+    return folly::makeSemiFuture(StorePrefixMatch(
+        StoreLookup{candidates, std::make_unique<Lease>(*this)}));
+  }
+
+  size_t release_count = 0;
+  folly::Promise<bool> release;
+
+ private:
+  class Lease final : public StoreReadLease {
+   public:
+    explicit Lease(LeasedStoreMetadata& store) : store_(store) {}
+    folly::SemiFuture<bool> finish() override {
+      ++store_.release_count;
+      return store_.release.getSemiFuture();
+    }
+
+   private:
+    LeasedStoreMetadata& store_;
+  };
 };
 
 class FakePrefetchCoordinator final : public KVTransferCoordinatorBase {
@@ -1388,22 +1423,18 @@ TEST_F(CacheTierManagerTest, HostRestorePlanRetiresOnceAndCanOutliveItsBatch) {
   KVConnector::Plan abandoned;
   {
     auto batches = BatchFactory(1).create_batches({&sequence}, {1});
-    auto plan = connector.build_transfer_plan(
-        HostKVConnector::RestoreOption(0, batches[0]));
-    ASSERT_TRUE(plan.hasValue());
-    abandoned = std::move(*plan);
+    abandoned = CacheTierTestPeer::build_restore(connector, batches[0]);
+    ASSERT_NE(abandoned, nullptr);
   }
   size_t notifications = 0;
-  ASSERT_TRUE(connector
-                  .submit(abandoned,
-                          [&](const KVConnector::Result& result) {
-                            ++notifications;
-                            EXPECT_EQ(result.outcome,
-                                      KVConnector::Outcome::CANCELLED);
-                          })
-                  .ok());
+  auto on_done = [&](const KVConnector::Result& result) {
+    ++notifications;
+    EXPECT_EQ(result.outcome, KVConnector::Outcome::CANCELLED);
+  };
+  ASSERT_TRUE(
+      CacheTierTestPeer::submit_restore(connector, abandoned, on_done).ok());
   EXPECT_FALSE(
-      connector.submit(abandoned, [&](const auto&) { ++notifications; }).ok());
+      CacheTierTestPeer::submit_restore(connector, abandoned, on_done).ok());
   EXPECT_EQ(transfers->dispatch_count(), 0u);
   EXPECT_EQ(notifications, 0u);
   pool.scheduler_tasks()->run_ready();
@@ -3871,6 +3902,25 @@ TEST_F(CacheTierManagerTest, DeviceOnlyManagerAdmitsWithoutStoreOrHostWork) {
   pool.deallocate(sequence);
 }
 
+TEST_F(CacheTierManagerTest, RejectedStoreSnapshotReleasesCachedHostPages) {
+  KVCacheManager manager(make_flat_kv_options());
+  auto* host = CacheTierTestPeer::host_leaves(manager).at(BlockType::KV).leaf;
+  const std::vector<int32_t> tokens(256, 31);
+  seed_host_prefix(host, tokens);
+  const size_t used = host->num_used_blocks();
+  auto snapshot = host->allocate_shared(tokens);
+  ASSERT_FALSE(snapshot.empty());
+  EXPECT_GT(host->num_used_blocks(), used);
+
+  auto workers = std::make_shared<RecordingHostRestoreCoordinator>();
+  GlobalKVConnector store(*manager.scheduler_tasks(), std::move(workers));
+  const auto status = store.write_snapshot(
+      /*dp_rank=*/0, std::move(snapshot), /*mappings=*/{});
+  EXPECT_EQ(status.code(), StatusCode::INVALID_ARGUMENT);
+  EXPECT_EQ(host->num_used_blocks(), used);
+  EXPECT_EQ(host->num_blocks_in_prefix_cache(), 2u);
+}
+
 TEST_F(CacheTierManagerTest, HostHitIsAdmittedWhileGlobalSnapshotIsPending) {
   for (const bool layerwise : {false, true}) {
     SCOPED_TRACE(layerwise);
@@ -4210,6 +4260,98 @@ TEST_F(CacheTierManagerTest,
   }
 }
 
+TEST_F(CacheTierManagerTest, StoreReadWaitsForLastRpcAndLeaseRelease) {
+  for (const bool released : {true, false}) {
+    SCOPED_TRACE(released);
+    auto options = make_flat_kv_options();
+    options.enable_kvcache_store(true);
+    auto workers =
+        std::make_shared<FakePrefetchCoordinator>(/*worker_count=*/1);
+    KVCacheManager manager(
+        options, /*dp_size=*/1, nullptr, std::nullopt, std::nullopt, workers);
+    auto metadata = std::make_unique<LeasedStoreMetadata>();
+    auto& store = *metadata;
+    manager.configure_store({std::move(metadata)});
+    auto* host = CacheTierTestPeer::host_leaves(manager).at(BlockType::KV).leaf;
+    const size_t available = host->num_free_blocks();
+    auto request = make_test_request(std::vector<int32_t>(257, 73));
+    request->sequences().front()->set_dp_rank(/*dp_rank=*/0);
+    std::weak_ptr<Request> pending = request;
+    const auto scheduler = std::this_thread::get_id();
+    size_t completions = 0;
+    CacheTierTestPeer::hierarchy(manager).prefetch(
+        std::move(request),
+        [&manager, &completions, pending, scheduler, released](
+            std::shared_ptr<Request> ready, Status status) {
+          ++completions;
+          EXPECT_EQ(std::this_thread::get_id(), scheduler);
+          EXPECT_EQ(ready, pending.lock());
+          EXPECT_EQ(status.code(),
+                    released ? StatusCode::OK : StatusCode::UNAVAILABLE);
+          EXPECT_EQ(
+              ready->sequences().front()->host_kv_state().kv_cache_tokens_num(),
+              released ? 256u : 0u);
+          manager.deallocate(ready.get());
+        },
+        {});
+    manager.scheduler_tasks()->run_ready();
+    const auto& result = workers->result();
+    EXPECT_NE(result, nullptr);
+    if (result) {
+      result->begin_worker_rpc(/*worker_index=*/0);
+      workers->finish_worker(/*worker_index=*/0, /*hit_units=*/2);
+      EXPECT_EQ(store.release_count, 0u);
+      result->complete_worker_rpc(/*worker_index=*/0,
+                                  /*rejected_before_start=*/false);
+    }
+    manager.scheduler_tasks()->run_ready();
+    EXPECT_EQ(store.release_count, 1u);
+    EXPECT_EQ(completions, 0u);
+    EXPECT_FALSE(pending.expired());
+    EXPECT_EQ(host->num_free_blocks() + 2, available);
+    EXPECT_EQ(host->num_blocks_in_prefix_cache(), 0u);
+
+    std::thread io([&store, released] { store.release.setValue(released); });
+    io.join();
+    EXPECT_EQ(completions, 0u);
+    EXPECT_FALSE(pending.expired());
+    EXPECT_EQ(host->num_blocks_in_prefix_cache(), 0u);
+    manager.scheduler_tasks()->run_ready();
+    EXPECT_EQ(completions, 1u);
+    EXPECT_TRUE(pending.expired());
+    EXPECT_EQ(host->num_blocks_in_prefix_cache(), released ? 2u : 0u);
+    EXPECT_EQ(host->num_free_blocks(), released ? available - 2 : available);
+  }
+}
+
+TEST_F(CacheTierManagerTest, CancelledLookupReleasesLeaseWithoutHostTargets) {
+  auto options = make_flat_kv_options();
+  options.enable_kvcache_store(true);
+  auto workers = std::make_shared<FakePrefetchCoordinator>(/*worker_count=*/1);
+  KVCacheManager manager(
+      options, /*dp_size=*/1, nullptr, std::nullopt, std::nullopt, workers);
+  auto metadata = std::make_unique<LeasedStoreMetadata>();
+  auto& store = *metadata;
+  manager.configure_store({std::move(metadata)});
+  auto request = make_test_request(std::vector<int32_t>(257, 73));
+  size_t completions = 0;
+  manager.prefetch_from_storage(
+      request,
+      [&completions](std::shared_ptr<Request> /*unused*/) { ++completions; });
+  request->set_cancel();
+  manager.scheduler_tasks()->run_ready();
+  if (workers->result()) {
+    ADD_FAILURE() << "Cancelled lookup dispatched a Store read";
+    workers->finish_worker(/*worker_index=*/0, /*hit_units=*/0);
+  }
+  EXPECT_EQ(store.release_count, 1u);
+  EXPECT_EQ(completions, 0u);
+  EXPECT_FALSE(request->sequences().front()->has_any_blocks());
+  store.release.setValue(/*value=*/true);
+  manager.shutdown_storage_prefetch();
+  EXPECT_EQ(completions, 1u);
+}
+
 TEST_F(CacheTierManagerTest, StoreDuplicateWorkerEndAdmitsRequestOnce) {
   KVCacheManager::Options options = make_flat_kv_options();
   options.enable_kvcache_store(true);
@@ -4282,7 +4424,7 @@ TEST_F(CacheTierManagerTest, StoreMultiSequenceRequestWaitsForEveryRank) {
   pool.deallocate(request.get());
 }
 
-TEST_F(CacheTierManagerTest, StoreShutdownWaitsForWritesAndDrainsCancellation) {
+TEST_F(CacheTierManagerTest, StoreShutdownWaitsForWritesAndReleasesTargets) {
   KVCacheManager::Options options = make_flat_kv_options();
   options.enable_kvcache_store(true);
   auto coordinator =
@@ -4302,7 +4444,6 @@ TEST_F(CacheTierManagerTest, StoreShutdownWaitsForWritesAndDrainsCancellation) {
   pool.prefetch_from_storage(request,
                              [&](std::shared_ptr<Request>) { ++admissions; });
   pool.scheduler_tasks()->run_ready();
-  request->set_cancel();
   std::promise<void> destroying;
   auto teardown = std::async(std::launch::async, [&] {
     destroying.set_value();
@@ -4756,8 +4897,8 @@ TEST_F(CacheTierManagerTest, StoreKeysFollowWorkerSlotsAcrossPartitionLayouts) {
   auto& connector = CacheTierTestPeer::host_connector(manager);
   Sequence replacement = make_test_sequence(1, tokens);
   replacement.set_dp_rank(0);
-  HostKVConnector::StoreReadOption stale(replacement, probe, probe.keys);
-  EXPECT_FALSE(connector.allocate_cache(stale).hasValue());
+  EXPECT_EQ(connector.reserve_store_read(replacement, probe, probe.keys),
+            nullptr);
   EXPECT_FALSE(replacement.host_kv_state().has_any_blocks());
 }
 

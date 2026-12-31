@@ -21,12 +21,15 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import torch
+import xllm_kernel
 from torch import nn
+from xllm_kernel.ops.activation import clipped_swiglu_with_bias
 
 from xllm.python.layers.linear import ColumnParallelLinear, RowParallelLinear
 from xllm.python.layers.moe_parallel import (
     Eplv2CommPolicy,
     TokenParallelLayout,
+    eager_moe_ep_group_name,
     shared_expert_stream,
 )
 from xllm.python.model_executor.forward_context import get_execution_context, get_forward_context, in_acl_graph
@@ -277,9 +280,7 @@ class MiniMaxM3MLP(nn.Module):
             gate_up = self.gate_up_proj(hidden)
         else:
             gate_up = torch.cat((self.gate_proj(hidden), self.up_proj(hidden)), dim=-1)
-        activated = torch.ops.npu.npu_clipped_swiglu(
-            gate_up, dim=-1, alpha=self._alpha, limit=self._limit, bias=self._beta, interleaved=False
-        )
+        activated = clipped_swiglu_with_bias(gate_up, alpha=self._alpha, limit=self._limit, bias=self._beta)
         # On A3 TP4, packing several prefills changes the BF16 dense GEMM
         # reduction order. Keep a stable row tile only for that projection.
         rows = activated.shape[0]
@@ -330,8 +331,6 @@ class MiniMaxM3MoE(nn.Module):
         self._shared_stream: torch.npu.Stream | None = None
 
     def load_weights(self, weights: ScopedWeightLoader, context: ParallelLoadContext) -> None:
-        from xllm.python import kernels
-
         cfg = self._cfg
         first_expert = context.ep_rank * self._local_experts
         weights.load_tensor(self.gate.weight, "gate.weight")
@@ -346,7 +345,7 @@ class MiniMaxM3MoE(nn.Module):
             expert.copy(w13[local_id, :, width:], up.t(), "w3.weight")
             expert.copy(self.experts_w13_scale[local_id, :width], gate_scale, "w1.weight_scale")
             expert.copy(self.experts_w13_scale[local_id, width:], up_scale, "w3.weight_scale")
-        self.experts_w13 = kernels.format_cast_nz(w13)
+        self.experts_w13 = xllm_kernel.format_cast_nz(w13)
         del w13
 
         w2 = self.experts_w2.new_empty((self._local_experts, cfg.moe_intermediate_size, cfg.hidden_size))
@@ -355,7 +354,7 @@ class MiniMaxM3MoE(nn.Module):
             down, down_scale = read_symmetric_w8a8_projection(expert, "w2")
             expert.copy(w2[local_id], down.t(), "w2.weight")
             expert.copy(self.experts_w2_scale[local_id], down_scale, "w2.weight_scale")
-        self.experts_w2 = kernels.format_cast_nz(w2)
+        self.experts_w2 = xllm_kernel.format_cast_nz(w2)
         del w2
         if self.shared_experts is not None:
             self.shared_experts.load_weights(weights.with_prefix("shared_experts."), context)
@@ -363,13 +362,11 @@ class MiniMaxM3MoE(nn.Module):
                 self._shared_stream = shared_expert_stream(self.gate.weight.device)
 
     def _run_routed(self, local: torch.Tensor, moe_batch: MiniMaxM3MoEBatch) -> torch.Tensor:
-        from xllm.python import kernels
-
         cfg = self._cfg
         layout = moe_batch.layout
         topk = cfg.num_experts_per_tok
         if layout.valid_tokens and not moe_batch.is_dummy:
-            weights, indices = kernels.moe_gate_routing(
+            weights, indices = xllm_kernel.moe_gate_routing(
                 self.gate(local.float()),
                 self.e_score_correction_bias,
                 topk,
@@ -387,7 +384,7 @@ class MiniMaxM3MoE(nn.Module):
             local = layout.pad_dispatch(local)
             weights = layout.pad_dispatch(weights)
             indices = layout.pad_dispatch(indices)
-        output = kernels.ep_moe_w8a8(
+        output = xllm_kernel.ep_moe_w8a8(
             local,
             weights,
             indices,
@@ -395,7 +392,7 @@ class MiniMaxM3MoE(nn.Module):
             self.experts_w2,
             self.experts_w13_scale,
             self.experts_w2_scale,
-            group_ep=group if group is not None else "moe_ep",
+            group_ep=group if group is not None else eager_moe_ep_group_name(local.device),
             ep_size=self._parallel.ep_size,
             ep_rank=self._parallel.ep_rank,
             num_experts=cfg.num_experts,

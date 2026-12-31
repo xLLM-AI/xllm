@@ -11,19 +11,19 @@ from xllm_kernel.registry import OpContract
 
 if TYPE_CHECKING:
     import torch
+    from torch.distributed import ProcessGroup
 
 OPERATIONS = tuple(
     Operation(
         OpContract(name, 1, mutates, False, name),
         (
             BackendModule(
-                module=f"xllm_kernel.ops.collectives.{'hccl' if provider == 'hccl' else 'npu'}",
+                module=f"xllm_kernel.ops.collectives.{provider}",
                 platform=PlatformEnum.NPU,
                 requires=("torch_npu",),
                 implementations=(f"npu.{provider}.{name}",),
             ),
         ),
-        include_by_default=name not in {"matmul_all_reduce", "all_gather_matmul"},
     )
     for name, mutates, provider in (
         ("all_reduce", ("x",), "hccl"),
@@ -32,10 +32,21 @@ OPERATIONS = tuple(
         ("matmul_reduce_scatter", (), "torch"),
         ("matmul_all_reduce", (), "torch"),
         ("all_gather_matmul", (), "torch"),
+        ("all_to_all_single", ("output",), "torch"),
     )
 )
-_ALL_REDUCE, _ALL_GATHER, _REDUCE_SCATTER, _MATMUL_REDUCE_SCATTER, _MATMUL_ALL_REDUCE, _ALL_GATHER_MATMUL = OPERATIONS
-HCCL_OPERATIONS = tuple(operation.contract.operation for operation in OPERATIONS[:3])
+(
+    _ALL_REDUCE,
+    _ALL_GATHER,
+    _REDUCE_SCATTER,
+    _MATMUL_REDUCE_SCATTER,
+    _MATMUL_ALL_REDUCE,
+    _ALL_GATHER_MATMUL,
+    ALL_TO_ALL_SINGLE,
+) = OPERATIONS
+MATMUL_OPERATIONS = (_MATMUL_REDUCE_SCATTER, _MATMUL_ALL_REDUCE, _ALL_GATHER_MATMUL)
+HCCL_BINDINGS = (_ALL_REDUCE, _ALL_GATHER, _REDUCE_SCATTER)
+HCCL_OPERATIONS = tuple(operation.contract.operation for operation in HCCL_BINDINGS)
 
 
 def all_reduce(x: torch.Tensor, comm: int) -> None:
@@ -51,6 +62,56 @@ def all_gather(input: torch.Tensor, output: torch.Tensor, comm: int) -> None:
 def reduce_scatter(input: torch.Tensor, output: torch.Tensor, comm: int) -> None:
     """Sum rank-ordered blocks and scatter into caller-owned storage on the current stream."""
     _REDUCE_SCATTER.get_prepared().function(input, output, comm)
+
+
+def all_to_all_single_(
+    output: torch.Tensor,
+    input: torch.Tensor,
+    group: ProcessGroup,
+    *,
+    output_split_sizes: list[int] | None = None,
+    input_split_sizes: list[int] | None = None,
+) -> None:
+    """Exchange rows using the caller's process group and output storage."""
+    world_size = group.size()
+    if (output_split_sizes is None) != (input_split_sizes is None):
+        raise ValueError("output_split_sizes and input_split_sizes must be provided together")
+    if output.device != input.device or output.dtype != input.dtype:
+        raise ValueError("collective buffers must have the same device and dtype")
+    if not output.is_contiguous() or not input.is_contiguous():
+        raise ValueError("collective buffers must be contiguous")
+    if output_split_sizes is None:
+        if input.ndim == 0 or output.shape != input.shape or input.shape[0] % world_size:
+            raise ValueError(
+                f"all-to-all requires equal shapes and a divisible first dimension, "
+                f"got input={tuple(input.shape)}, output={tuple(output.shape)}, world_size={world_size}"
+            )
+    else:
+        if input.ndim == 0 or output.ndim != input.ndim or output.shape[1:] != input.shape[1:]:
+            raise ValueError(
+                f"all-to-all requires matching trailing dimensions, "
+                f"got input={tuple(input.shape)}, output={tuple(output.shape)}"
+            )
+        if len(output_split_sizes) != world_size or len(input_split_sizes) != world_size:
+            raise ValueError(
+                f"all-to-all split sizes must cover all {world_size} ranks, "
+                f"got input={len(input_split_sizes)}, output={len(output_split_sizes)}"
+            )
+        if any(count < 0 for count in output_split_sizes) or any(count < 0 for count in input_split_sizes):
+            raise ValueError("all-to-all split sizes must be non-negative")
+        if sum(input_split_sizes) != input.shape[0]:
+            raise ValueError(f"input split sizes sum to {sum(input_split_sizes)} but input has {input.shape[0]} rows")
+        if sum(output_split_sizes) != output.shape[0]:
+            raise ValueError(
+                f"output split sizes sum to {sum(output_split_sizes)} but output has {output.shape[0]} rows"
+            )
+
+    if input.device.type == "npu":
+        exchange = ALL_TO_ALL_SINGLE.get_prepared().function
+    else:
+        from torch.distributed import all_to_all_single as exchange
+
+    exchange(output, input, group=group, output_split_sizes=output_split_sizes, input_split_sizes=input_split_sizes)
 
 
 def has_matmul_reduce_scatter() -> bool:
@@ -131,3 +192,6 @@ def w8a8_matmul_collective(
         )
         return output
     return _MATMUL_REDUCE_SCATTER.get_prepared().function(input, weight, hcom, world_size, **options)
+
+
+all_to_all_single = all_to_all_single_

@@ -113,10 +113,8 @@ KVCacheManagerFactoryResult KVCacheManagerFactory::create(
       << "Shared KV cache manager requires shared storage capacity metadata.";
   options.enable_shared_kv_cache(enable_shared_kv_cache);
   if (enable_shared_kv_cache) {
-    const std::string& model_type = model_args.model_type();
-    CHECK(model_type == "qwen3_next" ||
-          is_qwen3_5_target_model_type(model_type))
-        << "Shared KV cache requires a supported Qwen hybrid model.";
+    CHECK(is_qwen3_5_target_model_type(model_args.model_type()))
+        << "Shared KV cache requires a Qwen3.5 target.";
     CHECK(options.enable_linear_state() && !options.enable_vmm_kvcache() &&
           !options.enable_host_offload() && !options.enable_disagg_pd() &&
           !options.enable_kvcache_store() &&
@@ -202,7 +200,7 @@ KVCacheManagerFactoryResult KVCacheManagerFactory::create(
       CHECK(page_allocator->register_partitioned_model(model_id,
                                                        model_args.n_layers()));
       options.num_blocks(static_cast<uint32_t>(kv_cache_capacity.n_blocks()))
-          .virtual_history_layout(std::make_shared<VmmKVLayout>(tensors));
+          .virtual_partition_layout(std::make_shared<VmmKVLayout>(tensors));
     } else {
       const size_t page_size = page_allocator->page_size();
       const VmmKVPageLayout layout = tensors.page_layout(page_size);

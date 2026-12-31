@@ -182,61 +182,39 @@ class ModelRoutingService final : public proto::DistributeWorker {
         request->src_weight_segments(0).segments(0).size() == 256);
   }
 
-  void ExecuteLLMModel(google::protobuf::RpcController* controller,
-                       const proto::LLMForwardRequest* request,
-                       proto::LLMForwardResponse* response,
-                       google::protobuf::Closure* done) override {
+  void ExecuteModel(google::protobuf::RpcController* controller,
+                    const proto::ForwardRequest* request,
+                    proto::ForwardResponse* response,
+                    google::protobuf::Closure* done) override {
     brpc::ClosureGuard guard(done);
     const auto& attachment =
         static_cast<brpc::Controller*>(controller)->request_attachment();
-    uint8_t domain = 0;
+    ForwardInput input;
     if (!request->has_packed_input() ||
-        !request->packed_input().payload().empty() ||
-        attachment.copy_to(&domain, sizeof(domain), /*pos=*/10) !=
-            sizeof(domain) ||
-        domain != 1) {
-      controller->SetFailed("Unexpected packed input domain");
+        !input.from_packed_attachment(request->packed_input(), attachment)) {
+      controller->SetFailed("Invalid packed forward attachment");
       return;
     }
-    response->add_outputs()->add_tokens()->set_id(1);
+    const int64_t token = input.uses_vlm_transport() ? 2 : 1;
+    last_token_ = token;
+    response->add_outputs()->add_tokens()->set_id(token);
   }
 
-  void ExecuteVLMModel(google::protobuf::RpcController* controller,
-                       const proto::VLMForwardRequest* request,
-                       proto::VLMForwardResponse* response,
-                       google::protobuf::Closure* done) override {
+  void GetLastStepResult(google::protobuf::RpcController* controller,
+                         const proto::Empty* /*request*/,
+                         proto::ForwardResponse* response,
+                         google::protobuf::Closure* done) override {
     brpc::ClosureGuard guard(done);
-    const auto& attachment =
-        static_cast<brpc::Controller*>(controller)->request_attachment();
-    uint8_t domain = 0;
-    if (!request->has_packed_input() ||
-        !request->packed_input().payload().empty() ||
-        attachment.copy_to(&domain, sizeof(domain), /*pos=*/10) !=
-            sizeof(domain) ||
-        domain != 2) {
-      controller->SetFailed("Unexpected packed input domain");
+    const int64_t token = last_token_.load();
+    if (token == 0) {
+      controller->SetFailed("result unavailable");
       return;
     }
-    response->add_outputs()->add_tokens()->set_id(2);
-  }
-
-  void GetLastLLMStepResult(google::protobuf::RpcController* controller,
-                            const proto::Empty* /*request*/,
-                            proto::LLMForwardResponse* /*response*/,
-                            google::protobuf::Closure* done) override {
-    brpc::ClosureGuard guard(done);
-    controller->SetFailed("result unavailable");
-  }
-
-  void GetLastVLMStepResult(google::protobuf::RpcController* controller,
-                            const proto::Empty* /*request*/,
-                            proto::VLMForwardResponse* /*response*/,
-                            google::protobuf::Closure* done) override {
-    brpc::ClosureGuard guard(done);
-    controller->SetFailed("result unavailable");
+    response->add_outputs()->add_tokens()->set_id(token);
   }
 
  private:
+  std::atomic<int64_t> last_token_{0};
   std::atomic<uint32_t> advertised_version_{0};
   std::atomic<bool> advertised_draft_{false};
   std::atomic<int32_t> draft_allocations_{0};
@@ -258,6 +236,9 @@ class ModelRoutingService final : public proto::DistributeWorker {
 class RpcChannelTest : public ::testing::Test {
  protected:
   void SetUp() override {
+    auto& config = ExecutionConfig::get_instance();
+    previous_contiguous_ = config.use_contiguous_input_buffer();
+    config.use_contiguous_input_buffer(false);
     ASSERT_EQ(server_.AddService(&service_, brpc::SERVER_DOESNT_OWN_SERVICE),
               0);
     ASSERT_EQ(server_.Start("127.0.0.1:0", nullptr), 0);
@@ -268,8 +249,11 @@ class RpcChannelTest : public ::testing::Test {
   void TearDown() override {
     server_.Stop(/*timeout_ms=*/0);
     server_.Join();
+    ExecutionConfig::get_instance().use_contiguous_input_buffer(
+        previous_contiguous_);
   }
 
+  bool previous_contiguous_ = false;
   ModelRoutingService service_;
   brpc::Server server_;
   RpcChannel rpc_;
@@ -323,14 +307,6 @@ TEST_F(RpcChannelTest, NegotiatesCacheAllocationBeforeSendingMetadata) {
 }
 
 TEST_F(RpcChannelTest, RemoteWorkerNegotiatesDraftBeforeEitherAllocationRpc) {
-  // The allocation RPC needs no device stream for forward inputs.
-  auto& execution = ExecutionConfig::get_instance();
-  const bool contiguous = execution.use_contiguous_input_buffer();
-  auto restore = folly::makeGuard([&execution, contiguous] {
-    execution.use_contiguous_input_buffer(contiguous);
-  });
-  execution.use_contiguous_input_buffer(false);
-
   auto allocation = make_cache_allocation(CacheNamespace::MAIN);
   allocation.draft = std::make_shared<const KVCacheAllocation>(
       make_cache_allocation(CacheNamespace::SPEC_DRAFT));
@@ -363,16 +339,29 @@ TEST_F(RpcChannelTest, RemoteWorkerNegotiatesDraftBeforeEitherAllocationRpc) {
   EXPECT_EQ(service_.legacy_allocations(), 0);
 }
 
-TEST_F(RpcChannelTest, RoutesLLMInputToItsOwnRpc) {
-  ForwardInput input;
-  folly::Promise<std::optional<RawForwardOutput>> promise;
-  auto future = promise.getSemiFuture();
-  channel_.execute_llm_model_async(input, promise);
-  const auto output = std::move(future).get();
-  ASSERT_TRUE(output.has_value());
-  ASSERT_EQ(output->outputs.size(), 1);
-  ASSERT_EQ(output->outputs[0].tokens.size(), 1);
-  EXPECT_EQ(output->outputs[0].tokens[0].id, 1);
+TEST_F(RpcChannelTest, PreservesBothInputDomainsOnOneForwardChannel) {
+  for (const bool multimodal : {false, true}) {
+    SCOPED_TRACE(multimodal);
+    ForwardInput input(multimodal);
+    folly::Promise<std::optional<RawForwardOutput>> promise;
+    auto future = promise.getSemiFuture();
+    channel_.execute_model_async(input, promise);
+    const auto output = std::move(future).get();
+    ASSERT_TRUE(output.has_value());
+    ASSERT_EQ(output->outputs.size(), 1);
+    ASSERT_EQ(output->outputs[0].tokens.size(), 1);
+    const int64_t expected_token = multimodal ? 2 : 1;
+    EXPECT_EQ(output->outputs[0].tokens[0].id, expected_token);
+
+    folly::Promise<std::optional<RawForwardOutput>> last_promise;
+    auto last_future = last_promise.getSemiFuture();
+    ASSERT_TRUE(channel_.get_last_step_result_async(last_promise));
+    const auto last = std::move(last_future).get();
+    ASSERT_TRUE(last.has_value());
+    ASSERT_EQ(last->outputs.size(), 1);
+    ASSERT_EQ(last->outputs[0].tokens.size(), 1);
+    EXPECT_EQ(last->outputs[0].tokens[0].id, expected_token);
+  }
 }
 
 TEST_F(RpcChannelTest, PreservesResidencyGenerationAcrossLifecycleRpcs) {
@@ -433,30 +422,10 @@ TEST_F(RpcChannelTest, RejectsCompletionForAnUnregisteredRestore) {
   EXPECT_FALSE(channel_.wait_for_kv_blocks_transfer(/*batch_id=*/73));
 }
 
-TEST_F(RpcChannelTest, RoutesVLMInputToItsOwnRpc) {
-  ForwardInput input(/*is_multimodal=*/true);
+TEST_F(RpcChannelTest, CompletesPromiseWhenLastStepResultRpcFails) {
   folly::Promise<std::optional<RawForwardOutput>> promise;
   auto future = promise.getSemiFuture();
-  channel_.execute_vlm_model_async(input, promise);
-  const auto output = std::move(future).get();
-  ASSERT_TRUE(output.has_value());
-  ASSERT_EQ(output->outputs.size(), 1);
-  ASSERT_EQ(output->outputs[0].tokens.size(), 1);
-  EXPECT_EQ(output->outputs[0].tokens[0].id, 2);
-}
-
-TEST_F(RpcChannelTest, CompletesPromiseWhenLastLLMResultRpcFails) {
-  folly::Promise<std::optional<RawForwardOutput>> promise;
-  auto future = promise.getSemiFuture();
-  EXPECT_FALSE(channel_.get_last_llm_step_result_async(promise));
-  ASSERT_TRUE(future.isReady());
-  EXPECT_FALSE(std::move(future).get().has_value());
-}
-
-TEST_F(RpcChannelTest, CompletesPromiseWhenLastVLMResultRpcFails) {
-  folly::Promise<std::optional<RawForwardOutput>> promise;
-  auto future = promise.getSemiFuture();
-  EXPECT_FALSE(channel_.get_last_vlm_step_result_async(promise));
+  EXPECT_FALSE(channel_.get_last_step_result_async(promise));
   ASSERT_TRUE(future.isReady());
   EXPECT_FALSE(std::move(future).get().has_value());
 }

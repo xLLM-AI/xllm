@@ -46,12 +46,10 @@ class PDSchedulerTestPeer;
 // can share the manager to use the same distributed workers.
 class DistributedWorkerManager final {
  public:
-  explicit DistributedWorkerManager(const runtime::Options& options);
-  DistributedWorkerManager(
-      const runtime::Options& options,
-      WorkerType worker_type,
-      WorkerEndpointFactory factory,
-      std::shared_ptr<google::protobuf::Service> additional_collective);
+  explicit DistributedWorkerManager(const runtime::Options& options,
+                                    WorkerEndpointFactory factory = {},
+                                    std::shared_ptr<google::protobuf::Service>
+                                        additional_collective = nullptr);
   ~DistributedWorkerManager();
 
   // Only the leader node creates clients for all global ranks.
@@ -105,7 +103,6 @@ class DistributedWorkerManager final {
       std::vector<std::shared_ptr<WorkerClient>> worker_clients);
 
   void start_worker_servers(const runtime::Options& options,
-                            WorkerType worker_type,
                             const WorkerEndpointFactory& factory);
   void connect_worker_clients(
       const runtime::Options& options,

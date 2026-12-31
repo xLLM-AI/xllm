@@ -162,12 +162,6 @@ std::tuple<torch::Tensor, torch::Tensor> rms_norm_dynamic_quant(
     const torch::Tensor& weight,
     double eps);
 
-void npu_gemma_rms_norm(const torch::Tensor& x,
-                        const torch::Tensor& gamma,
-                        double epsilon,
-                        torch::Tensor& rstd_out,
-                        torch::Tensor& y_out);
-
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> add_rms_norm(
     const torch::Tensor& x1,
     const torch::Tensor& x2,

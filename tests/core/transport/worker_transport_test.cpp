@@ -53,19 +53,10 @@ class ShmFallbackService final : public proto::DistributeWorker {
     response->set_ok(true);
   }
 
-  void ExecuteLLMModel(google::protobuf::RpcController* /*controller*/,
-                       const proto::LLMForwardRequest* /*request*/,
-                       proto::LLMForwardResponse* response,
-                       google::protobuf::Closure* done) override {
-    brpc::ClosureGuard guard(done);
-    executions_.fetch_add(1);
-    response->add_outputs()->add_tokens()->set_id(99);
-  }
-
-  void ExecuteVLMModel(google::protobuf::RpcController* /*controller*/,
-                       const proto::VLMForwardRequest* /*request*/,
-                       proto::VLMForwardResponse* response,
-                       google::protobuf::Closure* done) override {
+  void ExecuteModel(google::protobuf::RpcController* /*controller*/,
+                    const proto::ForwardRequest* /*request*/,
+                    proto::ForwardResponse* response,
+                    google::protobuf::Closure* done) override {
     brpc::ClosureGuard guard(done);
     executions_.fetch_add(1);
     response->add_outputs()->add_tokens()->set_id(99);
@@ -215,10 +206,10 @@ TEST_F(WorkerTransportTest, SharedMemoryChannelUsesRpcForControlMessages) {
 TEST_F(WorkerTransportTest, ReadsLlmOutputWithoutRpcExecution) {
   ForwardOutput source;
   source.sample_output.next_tokens = torch::tensor({7}, torch::kInt32);
-  ASSERT_TRUE(writer_->llm_output_write(source, {}));
+  ASSERT_TRUE(writer_->output_write(source, {}));
   OutputPromise promise;
   auto future = promise.getSemiFuture();
-  channel_->execute_llm_model_async(ForwardInput(), promise);
+  channel_->execute_model_async(ForwardInput(), promise);
   const auto output = std::move(future).get();
   ASSERT_TRUE(output.has_value());
   ASSERT_EQ(output->outputs.size(), 1);
@@ -229,11 +220,10 @@ TEST_F(WorkerTransportTest, ReadsLlmOutputWithoutRpcExecution) {
 TEST_F(WorkerTransportTest, ReadsVlmOutputWithoutRpcExecution) {
   ForwardOutput source;
   source.sample_output.mm_embeddings = {{torch::tensor({1.0f, 2.0f})}};
-  ASSERT_TRUE(writer_->vlm_output_write(source, {}));
+  ASSERT_TRUE(writer_->output_write(source, {}));
   OutputPromise promise;
   auto future = promise.getSemiFuture();
-  channel_->execute_vlm_model_async(ForwardInput(/*is_multimodal=*/true),
-                                    promise);
+  channel_->execute_model_async(ForwardInput(/*is_multimodal=*/true), promise);
   const auto output = std::move(future).get();
   ASSERT_TRUE(output.has_value());
   ASSERT_EQ(output->outputs.size(), 1);
@@ -250,7 +240,7 @@ TEST_F(WorkerTransportTest, DifferentHostUsesRpcWithoutWaitingForSharedOutput) {
       address_, /*rank=*/0, /*dp_local_tp_size=*/1, options_);
   OutputPromise promise;
   auto future = promise.getSemiFuture();
-  channel_->execute_llm_model_async(ForwardInput(), promise);
+  channel_->execute_model_async(ForwardInput(), promise);
   const auto output = std::move(future).get();
   ASSERT_TRUE(output.has_value());
   EXPECT_EQ(service_.execution_count(), 1);
@@ -263,7 +253,7 @@ TEST_F(WorkerTransportTest, DisabledSharedMemoryUsesRpcOnSameHost) {
       address_, /*rank=*/0, /*dp_local_tp_size=*/1, options_);
   OutputPromise promise;
   auto future = promise.getSemiFuture();
-  channel_->execute_llm_model_async(ForwardInput(), promise);
+  channel_->execute_model_async(ForwardInput(), promise);
   EXPECT_TRUE(std::move(future).get().has_value());
   EXPECT_EQ(service_.execution_count(), 1);
 }
@@ -274,7 +264,7 @@ TEST_F(WorkerTransportTest, InputWriteFailureFallsBackBeforePublishingRequest) {
   use_driver_channel();
   OutputPromise promise;
   auto future = promise.getSemiFuture();
-  channel_->execute_llm_model_async(ForwardInput(), promise);
+  channel_->execute_model_async(ForwardInput(), promise);
   const auto output = std::move(future).get();
   ASSERT_TRUE(output.has_value());
   ASSERT_EQ(output->outputs.size(), 1);
@@ -298,7 +288,7 @@ TEST_F(WorkerTransportTest, LlmOverflowFallsBackForEveryRankAndStaysOnBrpc) {
   ForwardInput oversized;
   oversized.token_ids = torch::zeros({kInputBytes * 2}, torch::kInt32);
   expect_group_input_fallback(
-      oversized, ForwardInput(), &WorkerTransport::execute_llm_model_async);
+      oversized, ForwardInput(), &WorkerTransport::execute_model_async);
 }
 
 TEST_F(WorkerTransportTest, VlmOverflowFallsBackForEveryRankAndStaysOnBrpc) {
@@ -306,21 +296,21 @@ TEST_F(WorkerTransportTest, VlmOverflowFallsBackForEveryRankAndStaysOnBrpc) {
   oversized.token_ids = torch::zeros({kInputBytes * 2}, torch::kInt32);
   expect_group_input_fallback(oversized,
                               ForwardInput(/*is_multimodal=*/true),
-                              &WorkerTransport::execute_vlm_model_async);
+                              &WorkerTransport::execute_model_async);
 }
 
 TEST_F(WorkerTransportTest, DecodeFailureDoesNotReexecuteAndNextReadRecovers) {
   const std::vector<std::function<void(OutputPromise&)>> execute = {
       [this](OutputPromise& promise) {
-        channel_->execute_llm_model_async(ForwardInput(), promise);
+        channel_->execute_model_async(ForwardInput(), promise);
       },
       [this](OutputPromise& promise) {
-        channel_->execute_vlm_model_async(ForwardInput(/*is_multimodal=*/true),
-                                          promise);
+        channel_->execute_model_async(ForwardInput(/*is_multimodal=*/true),
+                                      promise);
       },
   };
   for (const auto& execute_model : execute) {
-    ASSERT_TRUE(writer_->llm_output_write(ForwardOutput(), {}));
+    ASSERT_TRUE(writer_->output_write(ForwardOutput(), {}));
     const uint64_t invalid_count = std::numeric_limits<uint64_t>::max();
     char* payload =
         static_cast<char*>(writer_->base_address()) + sizeof(ControlMetadata);
@@ -334,10 +324,10 @@ TEST_F(WorkerTransportTest, DecodeFailureDoesNotReexecuteAndNextReadRecovers) {
   }
   ForwardOutput source;
   source.sample_output.next_tokens = torch::tensor({7}, torch::kInt32);
-  ASSERT_TRUE(writer_->llm_output_write(source, {}));
+  ASSERT_TRUE(writer_->output_write(source, {}));
   OutputPromise promise;
   auto future = promise.getSemiFuture();
-  channel_->execute_llm_model_async(ForwardInput(), promise);
+  channel_->execute_model_async(ForwardInput(), promise);
   const auto output = std::move(future).get();
   ASSERT_TRUE(output.has_value());
   ASSERT_EQ(output->outputs.size(), 1u);

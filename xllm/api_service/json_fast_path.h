@@ -62,10 +62,10 @@ enum class JsonFastPath : int8_t {
 // bind it at all.
 JsonFastPath completion_prompt_fast_path(std::string_view json);
 
-// LlmChatJsonParser::preprocess acts when a message binds "content" to an array
-// (collapsed into a string), when "tool_choice" is an object (normalised), or
-// when an element of "messages" is not an object (rejected). The pass can be
-// skipped when none of those hold.
+// TextChatJsonParser::preprocess acts when a message binds "content" to an
+// array (collapsed into a string), when "tool_choice" is an object
+// (normalised), or when an element of "messages" is not an object (rejected).
+// The pass can be skipped when none of those hold.
 JsonFastPath llm_chat_fast_path(std::string_view json);
 
 }  // namespace xllm

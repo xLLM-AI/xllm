@@ -18,7 +18,6 @@ limitations under the License.
 #include <c10/util/Exception.h>
 
 #include "core/framework/config/model_config.h"
-#include "core/framework/model/causal_vlm.h"
 #include "core/runtime/executor_impl_factory.h"
 #include "platform/platform.h"
 
@@ -31,7 +30,7 @@ Executor::Executor(CausalLM* model,
   if (executor_type.empty()) {
     if (ModelConfig::is_python_model_impl(context.get_model_impl())) {
       executor_type = "python";
-    } else if (dynamic_cast<CausalVLM*>(model)) {
+    } else if (context.get_model_args().supports_multimodal()) {
       executor_type = "vlm";
     } else {
       executor_type = options.enable_graph() ? Platform::type_str() : "llm";

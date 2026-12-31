@@ -36,7 +36,7 @@ XLLM_BIN="$XLLM_ROOT/build/xllm/core/server/xllm"
 LOG_DIR=$(mktemp -d)
 common=(
   "--model=$MODEL_PATH" --model_id=Qwen3.8-27B
-  --backend=vlm --model_impl=python "--python_model_path=$XLLM_ROOT"
+  --model_impl=python "--python_model_path=$XLLM_ROOT"
   --nnodes=4 --dp_size=1 --ep_size=1 --communication_backend=hccl
   --enable_service_routing=true --enable_disagg_pd=true
   --xservice_rpc_protocol=baidu_std --kv_cache_transfer_mode=PUSH

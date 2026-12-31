@@ -13,22 +13,23 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "llm_master.h"
+#include "core/distributed_runtime/llm_master.h"
 
 #include <glog/logging.h>
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
-#include <filesystem>
+#include <future>
 #include <memory>
 #include <thread>
 #include <type_traits>
 #include <utility>
 #include <vector>
 
-#include "api_service/call.h"
 #include "common/metrics.h"
+#include "core/common/message.h"
+#include "core/common/prompt_text.h"
 #include "core/disaggregation/pd_service_impl.h"
 #include "core/distributed_runtime/engine_dispatch.h"
 #include "core/distributed_runtime/kv_transfer_coordinator.h"
@@ -40,7 +41,12 @@ limitations under the License.
 #include "core/framework/config/parallel_config.h"
 #include "core/framework/config/parallel_config_validation.h"
 #include "core/framework/config/service_config.h"
-#include "core/framework/model_loader/hf_model_args.h"
+#include "core/framework/config/speculative_config.h"
+#include "core/framework/model/model_type.h"
+#include "core/framework/model_loader/hf_model_config.h"
+#include "core/framework/multimodal/mm_codec.h"
+#include "core/framework/multimodal/mm_data.h"
+#include "core/platform/platform.h"
 #include "framework/chat_template/chat_template_factory.h"
 #include "framework/model/model_args.h"
 #include "framework/request/request.h"
@@ -48,46 +54,70 @@ limitations under the License.
 #include "models/model_registry.h"
 #endif
 #include "core/common/types.h"
+#include "core/distributed_runtime/llm_engine.h"
 #include "distributed_runtime/xservice_client.h"
 #include "runtime/options.h"
-#include "scheduler/profile/profile_manager.h"
 #include "scheduler/scheduler_factory.h"
 #include "server/xllm_server_registry.h"
-#include "util/net.h"
 #include "util/scope_guard.h"
 #include "util/timer.h"
 #include "util/utils.h"
 
 namespace xllm {
 
+namespace {
+
+std::vector<Message> build_user_messages_from_image_urls(
+    std::string prompt,
+    const std::vector<std::string>& image_urls) {
+  MMContentVec contents;
+  contents.reserve(image_urls.size() + 1);
+  for (const auto& url : image_urls) {
+    contents.emplace_back("image_url", ImageURL{url});
+  }
+  contents.emplace_back("text", std::move(prompt));
+
+  std::vector<Message> messages;
+  messages.emplace_back("user", std::move(contents));
+  return messages;
+}
+
+}  // namespace
+
 LLMMaster::LLMMaster(const Options& options)
-    : Master(options,
-             options.num_speculative_tokens() > 0 ? EngineType::SSM
-                                                  : EngineType::LLM),
-      master_status_(options.master_status()) {
+    : Master(options), master_status_(options.master_status()) {
+  const bool multimodal = options_.multimodal();
+  const std::string model_type =
+      get_model_type(options_.model_path(), multimodal);
 #if defined(USE_NPU)
-  resolve_npu_kernel_backend(&options_, /*model_component=*/"causal_lm");
+  resolve_npu_kernel_backend(&options_);
 #endif
-  CHECK(load_hf_model_args(
-      options_.model_path(), options_.backend(), &model_args_))
-      << "Failed to load model args from " << options_.model_path();
-  const std::string& model_type = model_args_.model_type();
   options_.validate(model_type);
-  options_.enable_mla(model_args_.enable_mla());
-  const bool speculative_enabled = engine_type() == EngineType::SSM;
+  options_.enable_mla(is_mla_model_type(model_type));
+  const bool is_python_model = options_.uses_python_model();
+  CHECK(!options_.enable_disagg_pd() ||
+        options_.kv_cache_transfer_mode() == "PUSH" ||
+        ((!multimodal || is_python_model) &&
+         options_.kv_cache_transfer_mode() == "PULL"))
+      << "Disaggregated PULL for multimodal models requires a Python model.";
   const std::optional<std::string> cp_error =
-      validate_context_parallel_config(options_, engine_type(), model_type);
+      validate_context_parallel_config(options_, model_type);
   CHECK(!cp_error.has_value()) << cp_error.value();
 
-  if (!speculative_enabled &&
-      (options_.task_type() == "embed" || options_.task_type() == "mm_embed")) {
-    options_.enable_schedule_overlap(false);
-    LOG(WARNING) << "Force to disable schedule overlap for embedding model, "
-                    "avoiding performance degradation.";
-  }
-
   runtime::Options engine_options = create_runtime_options(options_, devices_);
+  engine_options.max_encoder_cache_size(options_.max_encoder_cache_size())
+      .max_processor_cache_items(options_.max_processor_cache_items());
 
+  if (engine_options.draft_model_path() && multimodal) {
+    CHECK(
+        !options_.enable_disagg_pd() ||
+        (Platform::is_npu() && is_python_model &&
+         SpeculativeConfig::is_mtp_algorithm(options_.speculative_algorithm())))
+        << "Disaggregated speculative VLM requires Python NPU MTP.";
+    CHECK(!options_.enable_service_routing() || options_.enable_disagg_pd() ||
+          is_python_model)
+        << "Co-located speculative VLM routing requires a Python model.";
+  }
   auto target = std::make_unique<LLMEngine>(engine_options);
   distributed_worker_manager_ = target->get_distributed_worker_manager();
   if (engine_options.draft_model_path()) {
@@ -113,7 +143,7 @@ LLMMaster::LLMMaster(const Options& options)
           .prefetch_batch_size = options_.prefetch_batch_size()},
       distributed_worker_manager_);
 
-  const DecoderEngine::ModelInitCallback prepare_model =
+  const LLMEngine::ModelInitCallback prepare_model =
       [this](const ModelLoader& model_loader,
              int64_t num_layers,
              int32_t dp_size,
@@ -150,7 +180,6 @@ LLMMaster::LLMMaster(const Options& options)
                                  options_.etcd_namespace().value_or("")))
         << "XServiceClient init fail!";
   }
-  task_type_ = options_.task_type();
 
   SchedulerOptions scheduler_options;
   scheduler_options.model_id(engine_options.model_id())
@@ -184,7 +213,6 @@ LLMMaster::LLMMaster(const Options& options)
       .enable_starve_prevent(options_.enable_starve_prevent())
       .starve_threshold(options_.starve_threshold())
       .enable_disagg_pd(options_.enable_disagg_pd())
-      .enable_schedule_overlap(options_.enable_schedule_overlap())
       .enable_chunked_prefill(options_.enable_chunked_prefill())
       .enable_dp_fair_token_budget(options_.enable_dp_fair_token_budget())
       .instance_name(options_.instance_name())
@@ -203,206 +231,129 @@ LLMMaster::LLMMaster(const Options& options)
       .disable_ttft_profiling(options_.disable_ttft_profiling())
       .max_global_ttft_ms(options_.max_global_ttft_ms())
       .max_global_tpot_ms(options_.max_global_tpot_ms())
+      .enable_schedule_overlap(options_.enable_schedule_overlap())
       .server_idx(options_.server_idx());
-  PDServiceOptions response_options =
-      make_pd_service_options(options_, model_args_);
-  auto create_scheduler =
-      [this, &scheduler_options, &response_options](auto* engine) {
+  dispatch_engine(
+      [&](auto* engine) {
         scheduler_ = create_continuous_scheduler(
             engine,
             scheduler_options,
             distributed_worker_manager_,
             speculative_engine_ ? nullptr : model_residency_coordinator_,
             kv_transfer_coordinator_,
-            std::move(response_options));
-      };
-  dispatch_engine(
-      create_scheduler, llm_engine_.get(), speculative_engine_.get());
+            make_pd_service_options(options_, model_args_));
+      },
+      llm_engine_.get(),
+      speculative_engine_.get());
 
   if (options_.enable_service_routing()) {
     auto& instance_info = scheduler_->get_instance_info();
     XServiceClient::get_instance()->register_instance(instance_info);
   }
 
-  auto initialize_tokenizer = [this](auto* engine) {
-    chat_template_ = ChatTemplateFactory::create(engine->tokenizer_args(),
-                                                 model_args_.model_type());
-    tokenizer_ = engine->tokenizer()->clone();
-  };
   dispatch_engine(
-      initialize_tokenizer, llm_engine_.get(), speculative_engine_.get());
+      [this](auto* engine) {
+        chat_template_ = ChatTemplateFactory::create(engine->tokenizer_args(),
+                                                     model_args_.model_type());
+        tokenizer_ = engine->tokenizer()->clone();
+        processor_ =
+            create_multimodal_processor(options_.model_path(),
+                                        model_args_,
+                                        tokenizer_,
+                                        options_.max_processor_cache_items(),
+                                        engine->tokenizer_args());
+      },
+      llm_engine_.get(),
+      speculative_engine_.get());
+
+  request_factory_ = std::make_unique<LLMRequestFactory>(
+      processor_.get(),
+      chat_template_.get(),
+      tokenizer_.get(),
+      &model_args_,
+      &options_,
+      get_rate_limiter(),
+      [this](const std::vector<RequestOutput>& outputs) {
+        return handle_rpc_responses(outputs);
+      });
+
   Tokenizer* request_tokenizer = tokenizer_.get();
   threadpool_ = std::make_unique<ThreadPool>(
       /*num_threads=*/options_.num_request_handling_threads(),
       [request_tokenizer]() { request_tokenizer->warmup(); },
       /*cpu_binding=*/false,
       /*pool_name=*/"LLMMaster.request");
-
-  request_factory_ = std::make_unique<LLMRequestFactory>(
-      tokenizer_.get(),
-      chat_template_.get(),
-      &model_args_,
-      &options_,
-      get_rate_limiter(),
-      task_type_,
-      [this](const std::vector<RequestOutput>& outputs) {
-        return handle_rpc_responses(outputs);
-      });
 }
 
 LLMMaster::~LLMMaster() {
-  LOG(INFO) << "LLMMaster stopping...";
-
-  // Drain and join the request thread pool before any of the members its
-  // worker lambdas touch are destroyed. Those lambdas dereference
-  // request_factory_ (as well as scheduler_ and the rate limiter), but
-  // request_factory_ is declared after threadpool_ in the header, so member
-  // destruction would otherwise free the factory while pool workers are still
-  // in flight. ~ThreadPool only signals/joins its workers when the pool is
-  // destroyed, so reset it here explicitly while all dependencies are alive.
-  // Done before joining loop_thread_ so the scheduler keeps advancing while the
-  // pool drains.
+  // Keep the scheduler alive while the admission pool drains.
   threadpool_.reset();
-  // Stop accepting work after request handlers have finished admission. The
-  // loop still drains prefetch callbacks before scheduler/engine destruction.
   stoped_.store(true, std::memory_order_release);
-
-  // wait for the loop thread to finish
   if (loop_thread_.joinable()) {
     loop_thread_.join();
   }
-}
-
-void LLMMaster::count_chat_tokens(
-    std::vector<Message> messages,
-    RequestParams params,
-    std::function<void(Status, int32_t)> callback) {
-  threadpool_->schedule([this,
-                         messages = std::move(messages),
-                         params = std::move(params),
-                         callback = std::move(callback)]() {
-    xllm::ScopeGuard rate_limit_guard(
-        [this] { get_rate_limiter()->decrease_one_request(); });
-    auto prompt = chat_template_->render_prompt(
-        messages, params.tools, params.chat_template_kwargs);
-    if (!prompt.has_value()) {
-      callback(Status(StatusCode::INVALID_ARGUMENT,
-                      "Failed to construct prompt from messages"),
-               0);
-      return;
-    }
-    std::vector<int32_t> tokens;
-    if (!tokenizer_->encode_prompt(
-            prompt.value(), &tokens, params.add_special_tokens)) {
-      callback(Status(StatusCode::INVALID_ARGUMENT, "Failed to encode prompt"),
-               0);
-      return;
-    }
-    callback(Status(), static_cast<int32_t>(tokens.size()));
-  });
-}
-
-template <typename Input>
-void LLMMaster::schedule_batch_request(std::vector<Input> inputs,
-                                       std::vector<RequestParams> params,
-                                       BatchOutputCallback callback) {
-  CHECK(inputs.size() == params.size() || params.size() == 1)
-      << "Number of inputs and sampling parameters should be the same";
-  const size_t num_requests = inputs.size();
-  if (num_requests == 0) {
-    return;
+  // Offline run() can still have accepted requests when finish() releases
+  // the last Python reference. Drain them after the scheduling loop exits.
+  if (options_.enable_offline_inference() &&
+      get_rate_limiter()->get_num_concurrent_requests() > 0) {
+    generate();
   }
-  CHECK_GT(threadpool_->size(), 0)
-      << "Request handling requires at least one worker";
-  if (num_requests == 1 || !tokenizer_->parallel_batch_encode_enabled()) {
-    for (size_t i = 0; i < num_requests; ++i) {
-      handle_request(std::move(inputs[i]),
-                     std::nullopt,
-                     params.size() == 1 ? params[0] : std::move(params[i]),
-                     std::nullopt,
-                     [i, callback](RequestOutput output) {
-                       output.log_request_status();
-                       return callback(i, std::move(output));
-                     });
-    }
-    return;
-  }
-
-  scheduler_->incr_pending_requests(num_requests);
-  const auto arrival_time = std::chrono::steady_clock::now();
-  threadpool_->schedule([this,
-                         inputs = std::move(inputs),
-                         params = std::move(params),
-                         callback = std::move(callback),
-                         num_requests,
-                         arrival_time]() mutable {
-    AutoCounter handling_latency(
-        std::is_same_v<Input, std::string>
-            ? COUNTER_request_handling_latency_seconds_completion
-            : COUNTER_request_handling_latency_seconds_chat);
-    SCOPE_GUARD([this, num_requests] {
-      for (size_t i = 0; i < num_requests; ++i) {
-        scheduler_->decr_pending_requests();
-      }
-    });
-    auto requests = request_factory_->create_batch(
-        std::move(inputs), params, callback, arrival_time);
-    for (size_t i = 0; i < requests.size(); ++i) {
-      if (requests[i] == nullptr) {
-        continue;
-      }
-      if (!scheduler_->add_request(requests[i])) {
-        const RequestParams& sp = params[params.size() == 1 ? 0 : i];
-        RequestOutput output{
-            Status{StatusCode::RESOURCE_EXHAUSTED,
-                   "No available resources to schedule request"},
-            sp.service_request_id,
-            sp.source_xservice_addr};
-        output.log_request_status();
-        callback(i, output);
-      }
-    }
-  });
 }
 
-void LLMMaster::handle_batch_request(std::vector<std::string> prompts,
-                                     std::vector<RequestParams> sps,
-                                     BatchOutputCallback callback) {
-  schedule_batch_request(
-      std::move(prompts), std::move(sps), std::move(callback));
-}
-
-void LLMMaster::handle_batch_request(
-    std::vector<std::vector<Message>> conversations,
-    std::vector<RequestParams> sps,
-    BatchOutputCallback callback) {
-  schedule_batch_request(
-      std::move(conversations), std::move(sps), std::move(callback));
+void LLMMaster::handle_request(
+    std::string prompt,
+    std::optional<std::vector<int32_t>> prompt_tokens,
+    RequestParams sp,
+    std::optional<Call*> call,
+    OutputCallback callback) {
+  schedule_completion(std::move(prompt),
+                      std::move(prompt_tokens),
+                      MMData{},
+                      std::move(sp),
+                      call,
+                      std::move(callback));
 }
 
 void LLMMaster::handle_request(std::string prompt,
-                               std::optional<std::vector<int>> prompt_tokens,
+                               MMData mm_data,
                                RequestParams sp,
-                               std::optional<Call*> call,
                                OutputCallback callback) {
+  schedule_completion(std::move(prompt),
+                      std::nullopt,
+                      std::move(mm_data),
+                      std::move(sp),
+                      std::nullopt,
+                      std::move(callback));
+}
+
+void LLMMaster::schedule_completion(
+    std::string prompt,
+    std::optional<std::vector<int32_t>> prompt_tokens,
+    MMData mm_data,
+    RequestParams sp,
+    std::optional<Call*> call,
+    OutputCallback callback) {
   const auto arrival_time = std::chrono::steady_clock::now();
   scheduler_->incr_pending_requests(1);
-  // add into the queue
+  auto cb = [callback = std::move(callback)](const RequestOutput& output) {
+    output.log_request_status();
+    return callback(output);
+  };
+
   threadpool_->schedule([this,
                          prompt = std::move(prompt),
-                         prompt_token = std::move(prompt_tokens),
+                         prompt_tokens = std::move(prompt_tokens),
+                         call,
+                         mm_data = std::move(mm_data),
                          sp = std::move(sp),
-                         callback = std::move(callback),
                          arrival_time,
-                         call]() mutable {
+                         callback = std::move(cb)]() mutable {
     AUTO_COUNTER(request_handling_latency_seconds_completion);
 
     // remove the pending request after scheduling
     SCOPE_GUARD([this] { scheduler_->decr_pending_requests(); });
 
-    // Guard the rate-limit slot acquired at the service entry. If we bail
-    // before the factory has a chance to create the Request, this
-    // releases the slot; otherwise Request itself takes ownership.
+    // Guard the rate-limit slot acquired at the service entry.
     xllm::ScopeGuard rate_limit_guard(
         [this] { get_rate_limiter()->decrease_one_request(); });
 
@@ -414,40 +365,86 @@ void LLMMaster::handle_request(std::string prompt,
 
     rate_limit_guard.dismiss();
     auto request = request_factory_->create(std::move(prompt),
-                                            std::move(prompt_token),
+                                            std::move(prompt_tokens),
+                                            std::move(mm_data),
                                             sp,
                                             call,
-                                            callback,
-                                            /*generation_mode=*/std::nullopt,
+                                            std::move(callback),
+                                            std::nullopt,
                                             arrival_time);
     if (!request) {
       return;
     }
 
     if (!scheduler_->add_request(request)) {
-      CALLBACK_WITH_ERROR(StatusCode::RESOURCE_EXHAUSTED,
-                          "No available resources to schedule request",
-                          sp.service_request_id,
-                          sp.source_xservice_addr);
+      request->state().output_func(
+          RequestOutput{Status{StatusCode::RESOURCE_EXHAUSTED,
+                               "No available resources to schedule request"},
+                        request->service_request_id(),
+                        request->source_xservice_addr()});
     }
   });
 }
 
+void LLMMaster::handle_request(
+    std::vector<Message> messages,
+    std::optional<std::vector<int32_t>> prompt_tokens,
+    RequestParams sp,
+    std::optional<Call*> call,
+    OutputCallback callback) {
+  handle_request(std::move(messages),
+                 std::move(prompt_tokens),
+                 std::move(sp),
+                 MMInput{},
+                 call,
+                 std::move(callback),
+                 /*use_prompt_as_is=*/false);
+}
+
 void LLMMaster::handle_request(std::vector<Message> messages,
-                               std::optional<std::vector<int>> prompt_tokens,
                                RequestParams sp,
-                               std::optional<Call*> call,
-                               OutputCallback callback) {
+                               MMInput mm_input,
+                               OutputCallback callback,
+                               bool use_prompt_as_is) {
+  handle_request(std::move(messages),
+                 std::nullopt,
+                 std::move(sp),
+                 std::move(mm_input),
+                 std::nullopt,
+                 std::move(callback),
+                 use_prompt_as_is);
+}
+
+void LLMMaster::handle_request(
+    std::vector<Message> messages,
+    std::optional<std::vector<int32_t>> prompt_tokens,
+    RequestParams sp,
+    MMInput mm_input,
+    std::optional<Call*> call,
+    OutputCallback callback,
+    bool use_prompt_as_is) {
   const auto arrival_time = std::chrono::steady_clock::now();
+  // Raise invalid offline input on the caller thread before scheduling.
+  std::optional<PromptText> offline_prompt;
+  if (use_prompt_as_is) {
+    offline_prompt = LLMRequestFactory::extract_offline_prompt(messages);
+  }
+
   scheduler_->incr_pending_requests(1);
-  // add into the queue
+  auto cb = [callback = std::move(callback)](const RequestOutput& output) {
+    output.log_request_status();
+    return callback(output);
+  };
+
   threadpool_->schedule([this,
                          messages = std::move(messages),
-                         prompt_token = std::move(prompt_tokens),
+                         prompt_tokens = std::move(prompt_tokens),
+                         call,
                          sp = std::move(sp),
-                         callback = std::move(callback),
+                         mm_input = std::move(mm_input),
+                         offline_prompt = std::move(offline_prompt),
                          arrival_time,
-                         call]() mutable {
+                         callback = std::move(cb)]() mutable {
     AUTO_COUNTER(request_handling_latency_seconds_chat);
 
     // remove the pending request after scheduling
@@ -463,19 +460,272 @@ void LLMMaster::handle_request(std::vector<Message> messages,
     }
 
     rate_limit_guard.dismiss();
-    auto request = request_factory_->create(
-        messages, std::move(prompt_token), sp, call, callback, arrival_time);
+    auto request = request_factory_->create(messages,
+                                            std::move(prompt_tokens),
+                                            sp,
+                                            std::move(mm_input),
+                                            call,
+                                            std::move(callback),
+                                            std::move(offline_prompt),
+                                            arrival_time);
     if (!request) {
       return;
     }
 
     if (!scheduler_->add_request(request)) {
-      CALLBACK_WITH_ERROR(StatusCode::RESOURCE_EXHAUSTED,
-                          "No available resources to schedule request",
-                          sp.service_request_id,
-                          sp.source_xservice_addr);
+      request->state().output_func(
+          RequestOutput{Status{StatusCode::RESOURCE_EXHAUSTED,
+                               "No available resources to schedule request"},
+                        request->service_request_id(),
+                        request->source_xservice_addr()});
     }
   });
+}
+
+template <typename Input>
+void LLMMaster::schedule_batch_request(Input inputs,
+                                       std::vector<RequestParams> params,
+                                       BatchOutputCallback callback) {
+  constexpr bool kIsCompletionBatch =
+      std::is_same_v<Input, CompletionBatchInputs>;
+  const size_t num_requests = [&] {
+    if constexpr (kIsCompletionBatch) {
+      return inputs.prompts.size();
+    } else {
+      return inputs.size();
+    }
+  }();
+  CHECK(num_requests == params.size() || params.size() == 1)
+      << "Number of inputs and sampling parameters should be the same";
+  if constexpr (kIsCompletionBatch) {
+    CHECK_EQ(num_requests, inputs.mm_data.size())
+        << "Number of prompts and multimodal payloads should be the same";
+  }
+  if (num_requests == 0) {
+    return;
+  }
+  const bool text_only = [&] {
+    if constexpr (kIsCompletionBatch) {
+      return std::all_of(inputs.mm_data.begin(),
+                         inputs.mm_data.end(),
+                         [](const MMData& data) { return data.empty(); });
+    } else {
+      return std::all_of(
+          inputs.begin(), inputs.end(), [](const auto& messages) {
+            return std::all_of(
+                messages.begin(), messages.end(), [](const Message& message) {
+                  return !message.has_mm_content();
+                });
+          });
+    }
+  }();
+  if (num_requests == 1 || !text_only ||
+      !tokenizer_->parallel_batch_encode_enabled()) {
+    for (size_t i = 0; i < num_requests; ++i) {
+      auto indexed_callback = [i, callback](const RequestOutput& output) {
+        output.log_request_status();
+        return callback(i, output);
+      };
+      RequestParams sp = params.size() == 1 ? params[0] : std::move(params[i]);
+      if constexpr (kIsCompletionBatch) {
+        handle_request(std::move(inputs.prompts[i]),
+                       std::move(inputs.mm_data[i]),
+                       std::move(sp),
+                       std::move(indexed_callback));
+      } else {
+        handle_request(std::move(inputs[i]),
+                       std::move(sp),
+                       MMInput{},
+                       std::move(indexed_callback));
+      }
+    }
+    return;
+  }
+
+  VLOG(1) << "Batch text preprocessing: count=" << num_requests;
+  scheduler_->incr_pending_requests(num_requests);
+  const auto arrival_time = std::chrono::steady_clock::now();
+  threadpool_->schedule([this,
+                         inputs = std::move(inputs),
+                         params = std::move(params),
+                         callback = std::move(callback),
+                         num_requests,
+                         arrival_time]() mutable {
+    AutoCounter handling_latency(
+        kIsCompletionBatch ? COUNTER_request_handling_latency_seconds_completion
+                           : COUNTER_request_handling_latency_seconds_chat);
+    SCOPE_GUARD([this, num_requests] {
+      for (size_t i = 0; i < num_requests; ++i) {
+        scheduler_->decr_pending_requests();
+      }
+    });
+    std::vector<std::shared_ptr<Request>> requests;
+    if constexpr (kIsCompletionBatch) {
+      requests = request_factory_->create_batch(std::move(inputs.prompts),
+                                                std::move(inputs.mm_data),
+                                                params,
+                                                callback,
+                                                arrival_time);
+    } else {
+      requests = request_factory_->create_batch(
+          inputs, params, callback, arrival_time);
+    }
+    for (auto& request : requests) {
+      if (request == nullptr) {
+        continue;
+      }
+      if (!scheduler_->add_request(request)) {
+        request->state().output_func(
+            RequestOutput{Status{StatusCode::RESOURCE_EXHAUSTED,
+                                 "No available resources to schedule request"},
+                          request->service_request_id(),
+                          request->source_xservice_addr()});
+      }
+    }
+  });
+}
+
+void LLMMaster::handle_batch_request(std::vector<std::string> prompts,
+                                     std::vector<RequestParams> params,
+                                     BatchOutputCallback callback) {
+  std::vector<MMData> mm_data(prompts.size());
+  handle_batch_request(std::move(prompts),
+                       std::move(mm_data),
+                       std::move(params),
+                       std::move(callback));
+}
+
+void LLMMaster::handle_batch_request(std::vector<std::string> prompts,
+                                     std::vector<MMData> mm_datas,
+                                     std::vector<RequestParams> sps,
+                                     BatchOutputCallback callback) {
+  schedule_batch_request(
+      CompletionBatchInputs{std::move(prompts), std::move(mm_datas)},
+      std::move(sps),
+      std::move(callback));
+}
+
+// Offline batch entry aligned with the vllm-ascend offline behavior: each
+// prompt is handed in as the final prompt and is used as-is, without applying
+// the chat template again (double assembly duplicates the vision placeholders
+// and crashes prompt processing). This only affects offline inference; the
+// online serving path still applies the chat template.
+void LLMMaster::handle_batch_request_with_image_urls(
+    std::vector<std::string> prompts,
+    std::vector<std::vector<std::string>> image_urls,
+    std::vector<RequestParams> sps,
+    BatchOutputCallback callback) {
+  CHECK(prompts.size() == image_urls.size())
+      << "Number of prompts and image urls should be the same";
+  CHECK(prompts.size() == sps.size() || sps.size() == 1)
+      << "Number of prompts and sampling parameters should be the same";
+
+  if (std::all_of(image_urls.begin(), image_urls.end(), [](const auto& urls) {
+        return urls.empty();
+      })) {
+    handle_batch_request(
+        std::move(prompts), std::move(sps), std::move(callback));
+    return;
+  }
+
+  const size_t num_requests = prompts.size();
+  std::vector<std::vector<Message>> conversations;
+  conversations.reserve(num_requests);
+  for (size_t i = 0; i < num_requests; ++i) {
+    conversations.push_back(build_user_messages_from_image_urls(
+        std::move(prompts[i]), image_urls[i]));
+  }
+
+  for (size_t i = 0; i < num_requests; ++i) {
+    // Offline vLLM-style requests hand in a final prompt. The text-only
+    // offline path never applies the chat template either, so use the
+    // prompt as-is instead of re-assembling it (double assembly duplicates
+    // the vision placeholders and crashes prompt processing).
+    handle_request(
+        std::move(conversations[i]),
+        // the sampling parameter may be shared
+        sps.size() == 1 ? sps[0] : std::move(sps[i]),
+        MMInput{},
+        [i, callback](const RequestOutput& output) {
+          output.log_request_status();
+          return callback(i, output);
+        },
+        /*use_prompt_as_is=*/true);
+  }
+}
+
+void LLMMaster::handle_batch_request(
+    std::vector<std::vector<Message>> conversations,
+    std::vector<RequestParams> sps,
+    BatchOutputCallback callback) {
+  schedule_batch_request(
+      std::move(conversations), std::move(sps), std::move(callback));
+}
+
+void LLMMaster::count_chat_tokens(
+    std::vector<Message> messages,
+    RequestParams params,
+    std::function<void(Status, int32_t)> callback) {
+  threadpool_->schedule([this,
+                         messages = std::move(messages),
+                         params = std::move(params),
+                         callback = std::move(callback)]() mutable {
+    ScopeGuard rate_limit_guard(
+        [this] { get_rate_limiter()->decrease_one_request(); });
+    int32_t count = 0;
+    Status status =
+        request_factory_->count_chat_tokens(messages, params, MMInput{}, count);
+    callback(std::move(status), count);
+  });
+}
+
+bool LLMMaster::handle_rpc_response(const RequestOutput& output) {
+  if (xservice_client_ == nullptr) {
+    return false;
+  }
+  auto accepted = xservice_client_->generations({output});
+  CHECK_EQ(accepted.size(), 1);
+  return accepted.front();
+}
+
+std::vector<bool> LLMMaster::handle_rpc_responses(
+    const std::vector<RequestOutput>& outputs) {
+  if (xservice_client_ == nullptr) {
+    return std::vector<bool>(outputs.size(), false);
+  }
+  return xservice_client_->generations(outputs);
+}
+
+bool LLMMaster::sleep() {
+  if (speculative_engine_) {
+    LOG(ERROR) << "Sleep is not supported with a separate draft engine.";
+    return false;
+  }
+  return model_residency_coordinator_->sleep(master_status_,
+                                             *llm_engine_->kv_cache_manager());
+}
+
+bool LLMMaster::requires_wakeup() const {
+  return model_residency_coordinator_ != nullptr &&
+         model_residency_coordinator_->is_suspended();
+}
+
+bool LLMMaster::wakeup(const WakeupOptions& options) {
+  if (speculative_engine_) {
+    LOG(ERROR) << "Wakeup is not supported with a separate draft engine.";
+    return false;
+  }
+  WakeupOptions restore_options = options;
+  restore_options.master_status = master_status_;
+  return model_residency_coordinator_->wakeup(restore_options);
+}
+
+bool LLMMaster::link_p2p(const std::vector<std::string>& remote_addrs) {
+  return distributed_worker_manager_->link_p2p(remote_addrs);
+}
+
+bool LLMMaster::unlink_p2p(const std::vector<std::string>& remote_addrs) {
+  return distributed_worker_manager_->unlink_p2p(remote_addrs);
 }
 
 void LLMMaster::run() {
@@ -499,11 +749,62 @@ void LLMMaster::run() {
     }
     running_.store(false, std::memory_order_relaxed);
   });
+
+  if (!is_sleeping() && !requires_wakeup() &&
+      !options_.enable_offline_inference() && !options_.enable_disagg_pd() &&
+      !options_.disable_graph_warmup() && options_.task_type() == "generate" &&
+      supports_multimodal() && model_args_.image_token_id() != 0) {
+    warmup_multimodal();
+  }
+}
+
+void LLMMaster::warmup_multimodal() {
+  // Token-only graph warmup never runs image preprocessing, the vision
+  // encoder or visual embedding injection. Use the serving path before ready.
+  const int64_t image_size =
+      model_args_.mm_image_size() > 0 ? model_args_.mm_image_size() : 448;
+  // Include larger square, portrait and landscape inputs so dynamic-resolution
+  // models also exercise larger vision inputs and chunked prefill.
+  const std::vector<std::pair<int64_t, int64_t>> image_sizes = {
+      {image_size, image_size}, {896, 896}, {1792, 1344}, {1344, 1792}};
+  OpenCVImageEncoder encoder;
+  for (const auto& [height, width] : image_sizes) {
+    Timer timer;
+    const torch::Tensor image = torch::zeros(
+        {3, height, width},
+        torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCPU));
+    std::string payload;
+    CHECK(encoder.encode(image, payload)) << "Failed to encode warmup image";
+    std::vector<Message> messages = build_user_messages_from_image_urls(
+        "Describe the image.",
+        {"data:image/png;binary," + std::to_string(payload.size())});
+
+    RequestParams params;
+    params.request_id = "vlm-image-warmup-" + std::to_string(width) + "x" +
+                        std::to_string(height);
+    params.max_tokens = 1;
+    params.temperature = 0.0f;
+    std::promise<void> completion;
+    std::future<void> result = completion.get_future();
+    CHECK(get_rate_limiter()->acquire().ok());
+    handle_request(
+        std::move(messages),
+        std::move(params),
+        MMInput(std::move(payload)),
+        [&completion](const RequestOutput& output) {
+          CHECK(!output.status.has_value() || output.status->ok())
+              << "VLM image warmup failed: " << output.status->message();
+          CHECK(output.finished) << "VLM image warmup did not finish";
+          completion.set_value();
+          return true;
+        });
+    result.get();
+    LOG(INFO) << "VLM image warmup completed: image=" << width << "x" << height
+              << ", latency=" << timer.elapsed_milliseconds() << " ms";
+  }
 }
 
 void LLMMaster::generate() {
-  DCHECK(options_.enable_schedule_overlap())
-      << "Mode generate does not support schedule overlap yet.";
   const bool already_running = running_.load(std::memory_order_relaxed);
   if (already_running) {
     LOG(WARNING) << "Generate is already running.";
@@ -511,57 +812,12 @@ void LLMMaster::generate() {
   }
 
   running_.store(true, std::memory_order_relaxed);
-  scheduler_->generate();
+  if (options_.enable_schedule_overlap()) {
+    scheduler_->generate_with_schedule_overlap();
+  } else {
+    scheduler_->generate();
+  }
   running_.store(false, std::memory_order_relaxed);
-}
-
-bool LLMMaster::handle_rpc_response(const RequestOutput& output) {
-  // response to xllm service to avoid the redirect cost.
-  if (xservice_client_ == nullptr) return false;
-  auto return_status = xservice_client_->generations({output});
-  CHECK_EQ(return_status.size(), 1)
-      << "return size of generations is not equal to 1";
-  return return_status[0];
-}
-
-std::vector<bool> LLMMaster::handle_rpc_responses(
-    const std::vector<RequestOutput>& outputs) {
-  // response to xllm service to avoid the redirect cost.
-  if (xservice_client_ == nullptr)
-    return std::vector<bool>(outputs.size(), false);
-  return xservice_client_->generations(outputs);
-}
-
-bool LLMMaster::sleep() {
-  if (speculative_engine_) {
-    LOG(ERROR) << "Sleep is not supported with a separate draft engine.";
-    return false;
-  }
-  return model_residency_coordinator_->sleep(master_status_,
-                                             *llm_engine_->kv_cache_manager());
-}
-
-bool LLMMaster::requires_wakeup() const {
-  return model_residency_coordinator_ != nullptr &&
-         model_residency_coordinator_->is_suspended();
-}
-
-bool LLMMaster::wakeup(const WakeupOptions& options) {
-  if (speculative_engine_) {
-    LOG(ERROR) << "Wakeup is not supported with a separate draft engine.";
-    return false;
-  }
-  WakeupOptions opts = options;
-  opts.master_status = master_status_;
-  return model_residency_coordinator_->wakeup(opts);
-}
-
-bool LLMMaster::link_p2p(const std::vector<std::string>& remote_addrs) {
-  return distributed_worker_manager_->link_p2p(remote_addrs);
-}
-
-bool LLMMaster::unlink_p2p(const std::vector<std::string>& remote_addrs) {
-  return distributed_worker_manager_->unlink_p2p(remote_addrs);
 }
 
 bool LLMMaster::start_profile() {

@@ -95,10 +95,8 @@ service DistributeWorker {
   rpc UnlinkCluster(ClusterInfo) returns (Status) {}
   rpc LinkP2P(P2PLinkWorkerRequest) returns (Status) {}
   rpc UnlinkP2P(P2PLinkWorkerRequest) returns (Status) {}
-  rpc ExecuteLLMModel (LLMForwardRequest) returns (LLMForwardResponse);
-  rpc ExecuteVLMModel (VLMForwardRequest) returns (VLMForwardResponse);
-  rpc GetLastLLMStepResult (Empty) returns (LLMForwardResponse);
-  rpc GetLastVLMStepResult (Empty) returns (VLMForwardResponse);
+  rpc ExecuteModel (ForwardRequest) returns (ForwardResponse);
+  rpc GetLastStepResult (Empty) returns (ForwardResponse);
   rpc TransferBlocks(BlockTransferInfos) returns (TransferStatus) {}
   rpc WaitForKVBlocksTransfer(WaitForKVBlocksTransferRequest) returns (Status) {}
   rpc PrefetchFromStorage(PrefetchRequest) returns (Status) {}

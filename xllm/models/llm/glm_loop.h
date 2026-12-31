@@ -58,7 +58,4 @@ REGISTER_MODEL_ARGS(glm_loop_mtp, [&] {
   SET_ARG(combined_draft_target_type, "glm_loop");
 });
 
-REGISTER_MODEL_BACKEND(glm_loop, "llm");
-REGISTER_MODEL_BACKEND(glm_loop_mtp, "llm");
-
 }  // namespace xllm

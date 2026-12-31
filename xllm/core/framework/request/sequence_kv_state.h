@@ -190,6 +190,7 @@ class KVCacheState {
 
   // Adapt sequence storage at the transfer boundary. The operation owns wire
   // mappings and progress; it never borrows the Sequence or this state.
+  std::vector<PDCacheTransfer::Partition> pd_partitions() const;
   void start_pd_send(TransferKVInfo info);
   void start_pd_receive(size_t target_tokens);
   PDCacheTransfer::Chunk prepare_pd_push(uint32_t seq_len,
@@ -203,13 +204,12 @@ class KVCacheState {
   // asynchronous transfer without retaining the Sequence itself.
   std::shared_ptr<KVCacheBlockLease> retain_blocks() const;
 
-  // Borrow the mapped histories that the forward lease must pin.
-  void collect_virtual_history(std::vector<Slice<Block>>& history) const;
+  // Borrow mapped histories and live window ranges for the forward lease.
+  void collect_virtual_blocks(std::vector<Slice<Block>>& ranges) const;
 
   void reset();
 
  private:
-  std::vector<PDCacheTransfer::BlockGroup> pd_block_groups() const;
   const CachePartitionId& partition_id(BlockType type) const;
   const CachePartitionId& writable_partition_id(BlockType type);
   void remember_restore_point(const CachePartitionId& id,

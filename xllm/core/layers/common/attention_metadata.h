@@ -41,25 +41,6 @@ class AclGraphTaskUpdateContext;
 
 namespace xllm::layer {
 
-#if defined(USE_NPU)
-struct MegaGdnPrefillIndicesKey {
-  torch::Device device;
-  int64_t num_slots;
-  int64_t checkpoint_stride;
-  std::vector<int32_t> linear_state_ids;
-  std::vector<int64_t> linear_state_validity_mask;
-  std::vector<int32_t> linear_state_read_ids;
-};
-
-struct MegaGdnPrefillIndicesCache {
-  torch::Tensor conv_read;
-  torch::Tensor conv_write;
-  torch::Tensor ssm_read;
-  torch::Tensor ssm_write;
-  MegaGdnPrefillIndicesKey key;
-};
-#endif
-
 struct KPoolBatchMetadata {
   std::vector<int64_t> q_cu_seq_lens_host_;
   std::vector<int32_t> kv_seq_lens;
@@ -115,13 +96,8 @@ class AttentionMetadata {
 
   torch::Tensor block_table;
   torch::Tensor slot_mapping;
-  // Final bank-relative addresses shared by all static Full-attention layers.
-  torch::Tensor shared_full_block_table;
-  torch::Tensor shared_full_slot_mapping;
   // Framework-managed cache slot ids.
   torch::Tensor linear_state_indices;
-  // Prepared Slots own the final read view as well as the live write view.
-  torch::Tensor linear_state_read_indices;
   std::shared_ptr<const KPoolBatchMetadata> kpool_batch_metadata;
   // Cache-shard derivations are immutable batch data shared by all layers.
   std::shared_ptr<const KVShardBatchMetadata> kv_shard_batch_metadata;
@@ -186,8 +162,6 @@ class AttentionMetadata {
 
 #if defined(USE_NPU)
   int64_t sliding_window = 0;
-  // One set per model forward, reused by every Qwen3.5 GDN prefill layer.
-  mutable std::optional<MegaGdnPrefillIndicesCache> mega_gdn_prefill_indices;
 
   // for npu
   std::shared_ptr<npu::AclGraphTaskUpdateContext> acl_graph_task_update_context;

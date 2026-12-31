@@ -32,11 +32,12 @@ def native_hc_post() -> HcPost:
     from xllm import xllm_export  # noqa: F401 - registers native operators
     from xllm.python import initialize_runtime
 
-    initialize_runtime()
-    from xllm.python import kernels
-
     torch.npu.set_device(0)
-    return kernels.hc_post
+    torch.npu.init()
+    initialize_runtime()
+    import xllm_kernel
+
+    return xllm_kernel.hc_post
 
 
 def _inputs(dtype: torch.dtype, hidden: int, tokens: int) -> tuple[torch.Tensor, ...]:
@@ -64,6 +65,13 @@ def _check(actual: torch.Tensor, expected: torch.Tensor) -> None:
 @torch.inference_mode()
 def test_hc_post_aligned_columns(native_hc_post: HcPost, dtype: torch.dtype, hidden: int, tokens: int) -> None:
     args = _inputs(dtype, hidden, tokens)
+    _check(native_hc_post(*args), _reference(*args))
+
+
+@torch.inference_mode()
+def test_hc_post_strided_inputs(native_hc_post: HcPost) -> None:
+    x, residual, post, comb = _inputs(torch.float16, 256, 6)
+    args = (x[::2], residual[::2], post[::2], comb[::2].transpose(-2, -1))
     _check(native_hc_post(*args), _reference(*args))
 
 

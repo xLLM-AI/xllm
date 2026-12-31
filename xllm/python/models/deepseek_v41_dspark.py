@@ -17,15 +17,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from functools import cached_property, partialmethod
-from typing import Any, Sequence
+from functools import cached_property
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.nn.functional as F
 from torch import nn
 
-from xllm.python import kernels
-from xllm.python.attention.backend import LayerCacheInput, normalize_layer_caches
 from xllm.python.layers.layernorm import RMSNorm
 from xllm.python.layers.linear import ColumnParallelLinear
 from xllm.python.model_executor.forward_context import LayerSynchronizer
@@ -40,6 +38,13 @@ from xllm.python.models.deepseek_v41 import (
     _detect_v41_quant_mode,
 )
 from xllm.python.models.dspark import DSparkForCausalLMBase
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from xllm.python.attention.backend import LayerCache
+
+_SWA_ROPE_MAX_TOKENS = 4096
 
 
 @dataclass
@@ -105,10 +110,8 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
         target_hidden: torch.Tensor,
         positions: torch.Tensor,
         cache_slots: torch.Tensor,
-        kv_caches: Sequence[LayerCacheInput],
+        kv_caches: list[LayerCache],
         layer_synchronizer: LayerSynchronizer | None,
-        *,
-        graph_mode: bool = False,
     ) -> torch.Tensor | None:
         from xllm_kernel.ops.attention import dsv41
 
@@ -122,9 +125,9 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
             # RMSNorm and cache scatter consume contiguous rows for one layer.
             all_kv = all_kv.transpose(0, 1).contiguous()
         rotation = None
-        if graph_mode and self._context_rope_offsets is not None and 0 < positions.numel() <= 4096:
+        if self._context_rope_offsets is not None and 0 < positions.numel() <= _SWA_ROPE_MAX_TOKENS:
             rotation = (*rotary_coefficients(positions, self.rotary.cos_sin_cache), self._context_rope_offsets)
-        for layer_id, (layer, cache) in enumerate(zip(self.layers, normalize_layer_caches(kv_caches), strict=True)):
+        for layer_id, (layer, cache) in enumerate(zip(self.layers, kv_caches, strict=True)):
             if cache.swa is None:
                 raise ValueError("DeepSeek-V4.1 DSpark context requires an SWA cache per draft layer")
             attention = layer.self_attn
@@ -132,22 +135,12 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
             kv = attention.kv_a_layernorm(kv)
             if rotation is not None:
                 dsv41.v41_swa_rope_cache_(kv, *rotation, cache_slots.view(-1), cache.swa.view(-1, kv.size(-1)))
-            elif graph_mode:
-                kv = apply_interleaved_rope(kv, positions, self.rotary.cos_sin_cache)
-                # The A3 scatter skips negative slots, including all warmup
-                # rows and the unused tail of a replay bucket.
-                kernels.scatter_nd_update(
-                    cache.swa.view(-1, kv.shape[-1]), cache_slots.view(-1, 1), kv.to(cache.swa.dtype)
-                )
             else:
                 kv = apply_interleaved_rope(kv, positions, self.rotary.cos_sin_cache)
                 scatter_by_slot(cache.swa, cache_slots, kv)
             if layer_synchronizer is not None and not layer_synchronizer.record_event(layer_id):
                 return None
         return projected
-
-    # Decode uses fixed-width slots, including -1 padding, even on an eager step.
-    write_decode_context_kv = partialmethod(write_context_kv, graph_mode=True)
 
 
 class DeepseekV41DSparkForCausalLM(DeepseekV41ForCausalLM, DSparkForCausalLMBase):

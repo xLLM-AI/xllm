@@ -20,7 +20,6 @@ limitations under the License.
 #if defined(USE_MLU)
 #include "mlu/mlu_ops_api.h"
 #elif defined(USE_NPU)
-#include "core/kernels/npu/tilelang/tilelang_ops_api.h"
 #include "csrc/npu/mega_moe.h"
 #include "csrc/npu/triton_adapter/torch_api/triton_ops_api.h"
 #include "npu/npu_ops_api.h"
@@ -369,18 +368,9 @@ void fused_layernorm(FusedLayerNormParams& params) {
                                       params.beta.value(),
                                       params.eps);
   } else if (params.residual.has_value()) {
-    if (params.add_gamma_offset) {
-      std::tie(params.output, std::ignore, params.residual_out) =
-          npu::gamma_add_rms_norm(params.input,
-                                  params.residual.value(),
-                                  params.weight,
-                                  params.eps,
-                                  params.add_gamma_offset);
-    } else {
-      std::tie(params.output, std::ignore, params.residual_out) =
-          npu::add_rms_norm(
-              params.input, params.residual.value(), params.weight, params.eps);
-    }
+    std::tie(params.output, std::ignore, params.residual_out) =
+        npu::add_rms_norm(
+            params.input, params.residual.value(), params.weight, params.eps);
   } else {
     params.output =
         npu::rms_norm(params.input, params.weight, params.eps, params.mode);
@@ -1267,13 +1257,6 @@ std::pair<torch::Tensor, torch::Tensor> fused_gdn_gating(
                                params.dt_bias,
                                params.beta,
                                params.threshold);
-#elif defined(USE_NPU)
-  return npu::tilelang::fused_gdn_gating(params.A_log,
-                                         params.a,
-                                         params.b,
-                                         params.dt_bias,
-                                         params.beta,
-                                         params.threshold);
 #elif defined(USE_MUSA)
   return musa::fused_gdn_gating(params);
 #else
@@ -1505,153 +1488,6 @@ torch::Tensor causal_conv1d_update(CausalConv1dUpdateParams& params) {
                                           params.num_accepted_tokens,
                                           params.block_idx_last_scheduled_token,
                                           params.initial_state_idx);
-#elif defined(USE_NPU)
-  const bool has_silu = params.activation;
-
-  auto x_work = params.x;
-  auto weight_work = params.weight;
-  auto conv_state_work = params.conv_state;
-
-  const int32_t dim = static_cast<int32_t>(x_work.size(1));
-
-  auto bias_work = params.bias.has_value() && params.bias.value().defined()
-                       ? params.bias.value()
-                       : torch::zeros({dim}, x_work.options());
-
-  auto conv_state_t = conv_state_work;
-  auto weight_t = weight_work;
-
-  auto cu_seqlens =
-      params.query_start_loc.has_value()
-          ? params.query_start_loc.value().to(torch::kInt32)
-          : torch::arange(0,
-                          x_work.size(0) + 1,
-                          std::max(params.max_query_len, int32_t{1}),
-                          torch::TensorOptions()
-                              .dtype(torch::kInt32)
-                              .device(x_work.device()));
-
-  int64_t batch = cu_seqlens.size(0) - 1;
-  if (batch <= 0) {
-    return x_work;
-  }
-
-  auto i32_opts =
-      torch::TensorOptions().dtype(torch::kInt32).device(x_work.device());
-
-  torch::Tensor init_indices;
-  torch::Tensor current_indices;
-  if (params.conv_state_indices.has_value()) {
-    auto ci = params.conv_state_indices.value().to(torch::kInt32);
-    if (ci.dim() == 1) {
-      init_indices = ci;
-      current_indices = ci;
-    } else {
-      auto ci_0 = ci.select(1, 0);
-      auto ci_1 = ci.select(1, 1);
-      if (params.initial_state_idx.has_value()) {
-        auto isi = params.initial_state_idx.value().to(torch::kInt32);
-        init_indices = torch::where(isi == 0, ci_0, ci_1);
-      } else {
-        init_indices = ci_0;
-      }
-      if (params.block_idx_last_scheduled_token.has_value()) {
-        auto bilt =
-            params.block_idx_last_scheduled_token.value().to(torch::kInt32);
-        current_indices = torch::where(bilt == 0, ci_0, ci_1);
-      } else {
-        current_indices = ci_0;
-      }
-    }
-  } else {
-    init_indices = torch::arange(batch, i32_opts);
-    current_indices = init_indices;
-  }
-
-  torch::Tensor initial_state_mode;
-  if (params.initial_state_mode.has_value()) {
-    initial_state_mode = params.initial_state_mode.value().to(torch::kInt32);
-  } else {
-    initial_state_mode = torch::ones({batch}, i32_opts);
-  }
-
-  const bool is_3d = (x_work.dim() == 3);
-  auto x_flat = is_3d ? x_work.reshape({-1, dim}) : x_work;
-
-  if (npu::tilelang::has_causal_conv1d_decode_specialization(
-          batch, dim, has_silu)) {
-    auto conv_state_t_nonconst = conv_state_t;
-    auto y = npu::tilelang::causal_conv1d_decode(
-        /*conv_state=*/conv_state_t_nonconst,
-        /*x=*/x_flat,
-        /*weight=*/weight_t,
-        /*bias=*/bias_work,
-        /*init_indices=*/init_indices,
-        /*current_indices=*/current_indices,
-        /*initial_state_mode=*/initial_state_mode,
-        /*has_silu=*/has_silu);
-
-    if (is_3d) {
-      y = y.view(x_work.sizes());
-    }
-    return y;
-  }
-
-  // Fallback: per-batch loop using causal_conv1d (batch=1 kernel, fp16).
-  auto original_dtype = x_work.scalar_type();
-  bool need_cast = (original_dtype != torch::kFloat16);
-
-  auto x_fp16 = need_cast ? x_flat.to(torch::kFloat16) : x_flat;
-  auto weight_fp16 = need_cast ? weight_work.to(torch::kFloat16) : weight_work;
-  auto conv_state_fp16 = need_cast ? conv_state_work.to(torch::kFloat16).clone()
-                                   : conv_state_work.clone();
-  auto bias_fp16 = need_cast ? bias_work.to(torch::kFloat16) : bias_work;
-
-  auto y_fp16 = torch::empty({x_flat.size(0), dim}, x_fp16.options());
-  auto cu_seqlens_cpu = cu_seqlens.to(torch::kCPU);
-  const int32_t* cu_ptr = cu_seqlens_cpu.data_ptr<int32_t>();
-
-  for (int64_t b = 0; b < batch; ++b) {
-    int32_t seq_start_b = cu_ptr[b];
-    int32_t seq_end_b = cu_ptr[b + 1];
-    int32_t sb_len = seq_end_b - seq_start_b;
-    if (sb_len <= 0) {
-      continue;
-    }
-
-    auto x_b = x_fp16.slice(0, seq_start_b, seq_end_b);
-    auto init_b = init_indices.slice(0, b, b + 1);
-    auto curr_b = current_indices.slice(0, b, b + 1);
-    auto ism_b = initial_state_mode.slice(0, b, b + 1);
-
-    auto cu_b = torch::tensor(
-        {0, sb_len},
-        torch::TensorOptions().dtype(torch::kInt32).device(x_work.device()));
-
-    auto y_b = npu::tilelang::causal_conv1d(conv_state_fp16,
-                                            x_b,
-                                            weight_fp16,
-                                            bias_fp16,
-                                            cu_b,
-                                            init_b,
-                                            curr_b,
-                                            ism_b,
-                                            has_silu);
-
-    y_fp16.slice(0, seq_start_b, seq_end_b).copy_(y_b);
-  }
-
-  if (need_cast) {
-    params.conv_state.copy_(conv_state_fp16.to(original_dtype));
-  } else {
-    params.conv_state.copy_(conv_state_fp16);
-  }
-  auto y = need_cast ? y_fp16.to(original_dtype) : y_fp16;
-
-  if (is_3d) {
-    y = y.view(x_work.sizes());
-  }
-  return y;
 #elif defined(USE_MUSA)
   // Default path has no capture-safe output buffer. MUSA GDN layers that need
   // a persistent buffer must call musa::causal_conv1d_update(params,
@@ -1817,10 +1653,7 @@ fused_qkvzba_split_reshape_cat(FusedQkvzbaSplitReshapeParams& params) {
 }
 
 void gemma_rms_norm(GemmaRMSNormParams& params) {
-#if defined(USE_NPU)
-  npu::npu_gemma_rms_norm(
-      params.x, params.gamma, params.epsilon, params.rstd_out, params.norm_out);
-#elif defined(USE_MLU)
+#if defined(USE_MLU)
   mlu::gemma_rms_norm(params.x,
                       params.gamma,
                       params.epsilon,
@@ -1875,47 +1708,6 @@ compressor(CompressorParams& params) {
                          params.norm_eps,
                          params.rotary_mode,
                          params.enable_grad);
-#else
-  NOT_IMPLEMENTED();
-#endif
-}
-
-std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
-split_qkv_rmsnorm_mrope(SplitQkvRmsnormMropeParams& params) {
-#if defined(USE_NPU)
-  return npu::tilelang::split_qkv_rmsnorm_mrope(params.qkvg,
-                                                params.q_weight,
-                                                params.k_weight,
-                                                params.cos_sin,
-                                                params.gather_pattern,
-                                                params.eps,
-                                                params.num_q_heads,
-                                                params.num_kv_heads,
-                                                params.head_size);
-#else
-  NOT_IMPLEMENTED();
-#endif
-}
-
-bool has_split_qkv_rmsnorm_mrope_specialization(int64_t num_q_heads,
-                                                int64_t num_kv_heads,
-                                                int64_t head_size) {
-#if defined(USE_NPU)
-  return npu::tilelang::has_split_qkv_rmsnorm_mrope_specialization(
-      num_q_heads, num_kv_heads, head_size);
-#else
-  return false;
-#endif
-}
-
-torch::Tensor build_split_qkv_rmsnorm_mrope_gather_pattern(
-    int64_t rope_dim,
-    const std::vector<int64_t>& mrope_section,
-    bool is_interleaved,
-    const torch::Device& device) {
-#if defined(USE_NPU)
-  return npu::tilelang::build_split_qkv_rmsnorm_mrope_gather_pattern(
-      rope_dim, mrope_section, is_interleaved, device);
 #else
   NOT_IMPLEMENTED();
 #endif
@@ -2003,73 +1795,6 @@ std::pair<torch::Tensor, torch::Tensor> mega_chunk_gdn(
                                  params.cu_seqlens,
                                  params.q_cu_seq_lens_host_,
                                  params.use_qk_l2norm_in_kernel);
-#else
-  NOT_IMPLEMENTED();
-#endif
-}
-
-std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> mega_gdn_prefill(
-    MegaGdnPrefillParams& params) {
-#if defined(USE_NPU)
-  return npu::npu_mega_gdn_prefill(params.mixed_qkv,
-                                   params.b,
-                                   params.a,
-                                   params.z,
-                                   params.conv_weight,
-                                   params.conv_state,
-                                   params.a_log,
-                                   params.dt_bias,
-                                   params.conv_state_read_indices,
-                                   params.conv_state_write_indices,
-                                   params.ssm_state_read_indices,
-                                   params.ssm_state_write_indices,
-                                   params.ssm_cache,
-                                   params.cu_seqlens,
-                                   params.norm_weight,
-                                   params.num_matrices);
-#else
-  NOT_IMPLEMENTED();
-#endif
-}
-
-std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
-mega_gdn_decode(MegaGdnDecodeParams& params) {
-#if defined(USE_NPU)
-  return npu::npu_mega_gdn_decode(params.qkv,
-                                  params.z,
-                                  params.b,
-                                  params.a,
-                                  params.conv_weight,
-                                  params.conv_state,
-                                  params.a_log,
-                                  params.dt_bias,
-                                  params.ssm_state,
-                                  params.read_state_indices,
-                                  params.write_state_indices,
-                                  params.norm_weight,
-                                  params.fla_ssm_state_layout);
-#else
-  NOT_IMPLEMENTED();
-#endif
-}
-
-std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
-mega_gdn_mtp_decode(MegaGdnMtpDecodeParams& params) {
-#if defined(USE_NPU)
-  return npu::npu_mega_gdn_mtp_decode(params.qkv,
-                                      params.z,
-                                      params.b,
-                                      params.a,
-                                      params.conv_weight,
-                                      params.conv_state,
-                                      params.a_log,
-                                      params.dt_bias,
-                                      params.ssm_state,
-                                      params.read_state_indices,
-                                      params.write_state_indices,
-                                      params.num_accepted_tokens,
-                                      params.norm_weight,
-                                      params.fla_ssm_state_layout);
 #else
   NOT_IMPLEMENTED();
 #endif

@@ -30,14 +30,14 @@ limitations under the License.
 
 namespace xllm {
 
-class VLMMaster;
+class LLMMaster;
 
 using SpeechToTextCall =
     StreamCall<proto::SpeechToTextRequest, proto::SpeechToTextResponse>;
 
 class SpeechToTextServiceImpl final : public APIServiceImpl<SpeechToTextCall> {
  public:
-  SpeechToTextServiceImpl(VLMMaster* master,
+  SpeechToTextServiceImpl(LLMMaster* master,
                           const std::vector<std::string>& models,
                           SpeechToTextTask task);
 
@@ -51,7 +51,7 @@ class SpeechToTextServiceImpl final : public APIServiceImpl<SpeechToTextCall> {
  private:
   DISALLOW_COPY_AND_ASSIGN(SpeechToTextServiceImpl);
 
-  VLMMaster* master_ = nullptr;
+  LLMMaster* master_ = nullptr;
   SpeechToTextTask task_ = SpeechToTextTask::TRANSCRIBE;
   size_t max_audio_upload_bytes_ = 0;
   double max_audio_decode_duration_s_ = 0.0;

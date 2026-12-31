@@ -18,15 +18,11 @@ def _partial_rotary_embedding(value: torch.Tensor, cos_half: torch.Tensor, sin_h
     return torch.cat((first * cos + (-second) * sin, second * cos + first * sin, passthrough), dim=-1)
 
 
-for _platform, _modes in (
-    (PlatformEnum.CPU, ("eager",)),
-    (PlatformEnum.CUDA, ("eager", "cudagraph")),
-    (PlatformEnum.NPU, ("eager", "aclgraph")),
-):
+def _register_partial_rotary_embedding(platform: PlatformEnum, modes: tuple[str, ...]) -> None:
     register_kernel(
-        name=f"{_platform.value}.torch.partial_rotary_embedding",
-        platform=_platform,
-        execution_modes=_modes,
+        name=f"{platform.value}.torch.partial_rotary_embedding",
+        platform=platform,
+        execution_modes=modes,
         input_domain="[T,H,D] with [T,R] cosine and sine tables; 0 < 2*R <= D.",
         solution="torch",
         binding="torch",
@@ -34,10 +30,15 @@ for _platform, _modes in (
     )(_partial_rotary_embedding)
 
 
+_register_partial_rotary_embedding(PlatformEnum.CPU, ("eager",))
+_register_partial_rotary_embedding(PlatformEnum.CUDA, ("eager", "cudagraph"))
+
 if current_platform.is_npu():
     import torch_npu
 
     from xllm_kernel.ops.positional_encoding import TORCH_NPU_ROTARY_OPERATIONS
+
+    _register_partial_rotary_embedding(PlatformEnum.NPU, ("eager", "aclgraph"))
 
     def apply_rotary_embedding(
         q: torch.Tensor, k: torch.Tensor, cos_sin_cache: torch.Tensor, positions: torch.Tensor
@@ -136,8 +137,48 @@ if current_platform.is_npu():
         """
         return torch_npu.npu_rotary_mul(value.unsqueeze(0).contiguous(), cos_full, sin_full).squeeze(0)
 
+    @torch.library.custom_op("xllm_python::interleaved_rotary_embedding", mutates_args=())
+    def interleaved_rotary_embedding(
+        value: torch.Tensor,
+        cosine: torch.Tensor,
+        sine: torch.Tensor,
+    ) -> torch.Tensor:
+        """Apply RoPE to a tensor whose rotary halves are interleaved.
+
+        Args:
+            value: Tensor of shape ``[num_tokens, num_heads, head_dim]``.
+            cosine: Cosine table broadcastable over ``value``.
+            sine: Sine table broadcastable over ``value``.
+
+        Returns:
+            A tensor with the shape and dtype of ``value``.
+        """
+        num_tokens, num_heads, head_dim = value.shape
+        output = torch_npu.npu_interleave_rope(value.view(num_tokens, num_heads, 1, head_dim), cosine, sine)
+        return output.view(num_tokens, num_heads, head_dim)
+
+    def interleaved_rotary_mul(
+        states: torch.Tensor,
+        rotary: tuple[torch.Tensor, torch.Tensor],
+        *,
+        output_dtype: torch.dtype | None = None,
+    ) -> torch.Tensor:
+        """Apply interleaved RoPE to BSND states in FP32 before the attention cast."""
+        cosine, sine = rotary
+        rotated = torch.ops.npu.npu_rotary_mul(states.float(), cosine, sine, rotary_mode="interleave")
+        return rotated.to(output_dtype or states.dtype)
+
     for operation, function in zip(
-        TORCH_NPU_ROTARY_OPERATIONS, (apply_rotary_embedding, apply_qk_rotary, mrope, vision_rotary_mul), strict=True
+        TORCH_NPU_ROTARY_OPERATIONS,
+        (
+            apply_rotary_embedding,
+            apply_qk_rotary,
+            mrope,
+            vision_rotary_mul,
+            interleaved_rotary_embedding,
+            interleaved_rotary_mul,
+        ),
+        strict=True,
     ):
         register_kernel(
             name=operation.implementations[0],

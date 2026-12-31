@@ -113,34 +113,14 @@ def test_minimax_m3_dense_attention_dispatches_to_its_layer_cache() -> None:
     assert result is caches[1].key
 
 
-def _make_attention_layer(
-    num_heads=8,
-    num_kv_heads=2,
-    head_dim=64,
-    scale=0.125,
-    layer_id=0,
-) -> Attention:
-    return Attention(
-        num_heads=num_heads,
-        num_kv_heads=num_kv_heads,
-        head_dim=head_dim,
-        scale=scale,
-        sliding_window=0,
-        layer_id=layer_id,
-    )
-
-
 class _FakeModel(nn.Module):
-    """Model with configurable number of uniform Attention layers."""
-
-    def __init__(self, num_layers: int = 2, device: str = "cpu", **attn_kwargs):
+    def __init__(self, num_layers: int = 2) -> None:
         super().__init__()
-        self.model = nn.Linear(1, 1)  # execution_model placeholder
-        self.layers = nn.ModuleList([_make_attention_layer(layer_id=i, **attn_kwargs) for i in range(num_layers)])
-        self._param = nn.Parameter(torch.zeros(1, device=device))
-
-    def forward(self, input_ids, positions):
-        return input_ids
+        self.model = nn.Linear(1, 1)
+        self.layers = nn.ModuleList(
+            Attention(num_heads=8, num_kv_heads=2, head_dim=64, sliding_window=0, layer_id=i) for i in range(num_layers)
+        )
+        self._param = nn.Parameter(torch.zeros(1))
 
 
 class _FailingLayerSynchronizer:
@@ -187,7 +167,7 @@ class TestCreateAttentionBackend:
     def test_deepseek_v4_creates_dsa_backend(
         self, _mock_is_npu: MagicMock, model_type: str, n_layers: int, history_ratios: list[int]
     ) -> None:
-        attn = _make_attention_layer(head_dim=512)
+        attn = Attention(num_heads=8, num_kv_heads=2, head_dim=512, sliding_window=0, layer_id=0)
         device = torch.device("cpu")
         module = types.ModuleType("xllm.python.attention.dsa_attention")
         module.DsaAttentionBackend = StubAttentionBackend
@@ -219,7 +199,7 @@ class TestCreateAttentionBackend:
     )
     @pytest.mark.parametrize("model_type", ["glm_moe_dsa", "glm_moe_dsa_mtp", "qwen3"])
     def test_prefill_cp_selects_model_backend(self, _mock_is_npu: MagicMock, model_type: str) -> None:
-        attn = _make_attention_layer(num_kv_heads=1, head_dim=256)
+        attn = Attention(num_heads=8, num_kv_heads=1, head_dim=256, sliding_window=0, layer_id=0)
         device = torch.device("cpu")
         dcp_group = MagicMock()
         dcp_group.size.return_value = 2
@@ -256,7 +236,7 @@ class TestCreateAttentionBackend:
         return_value=True,
     )
     def test_qwen35_uses_dense_dcp_backend(self, _mock_is_npu: MagicMock) -> None:
-        attn = _make_attention_layer(num_kv_heads=1, head_dim=128)
+        attn = Attention(num_heads=8, num_kv_heads=1, head_dim=128, sliding_window=0, layer_id=0)
         dcp_group = MagicMock()
         dcp_group.size.return_value = 2
         dense_module = types.ModuleType("xllm.python.attention.dense_dcp_backend")
@@ -292,7 +272,7 @@ class TestCreateAttentionBackend:
         return_value=True,
     )
     def test_qwen35_rejects_dcp_outside_kv_replica_group(self, _mock_is_npu: MagicMock) -> None:
-        attn = _make_attention_layer(num_kv_heads=1, head_dim=128)
+        attn = Attention(num_heads=8, num_kv_heads=1, head_dim=128, sliding_window=0, layer_id=0)
         dcp_group = MagicMock()
         dcp_group.size.return_value = 4
 
@@ -323,7 +303,7 @@ class TestCreateAttentionBackend:
         return_value=True,
     )
     def test_qwen35_dcp_rejects_disaggregated_pd(self, _mock_is_npu: MagicMock) -> None:
-        attn = _make_attention_layer(num_kv_heads=1, head_dim=128)
+        attn = Attention(num_heads=8, num_kv_heads=1, head_dim=128, sliding_window=0, layer_id=0)
         dcp_group = MagicMock()
         dcp_group.size.return_value = 2
 
@@ -354,7 +334,7 @@ class TestCreateAttentionBackend:
         return_value=True,
     )
     def test_decode_cp1_uses_sfa_dcp_backend(self, _mock_is_npu: MagicMock) -> None:
-        attn = _make_attention_layer(num_kv_heads=1, head_dim=256)
+        attn = Attention(num_heads=8, num_kv_heads=1, head_dim=256, sliding_window=0, layer_id=0)
         device = torch.device("cpu")
         dcp_group = MagicMock()
         dcp_group.size.return_value = 2
@@ -464,29 +444,13 @@ class TestModelExecutorConstruction:
         return_value=StubAttentionBackend(),
     )
     def test_glm_next_mixed_layers_build_backend_from_dsa(self, mock_backend: MagicMock) -> None:
-        class _DsaAttention(Attention):
-            uses_kpool = True
+        model = _FakeModel(num_layers=1)
+        dsa = Attention(num_heads=8, num_kv_heads=1, head_dim=512, sliding_window=0, layer_id=3)
+        dsa.uses_kpool = True
+        model.layers.append(dsa)
 
-        class _FakeGlmNext(nn.Module):
-            def __init__(self) -> None:
-                super().__init__()
-                self.model = nn.Linear(1, 1)
-                self.kda = _make_attention_layer(num_heads=16, num_kv_heads=16, head_dim=64, scale=0.125, layer_id=0)
-                self.dsa = _DsaAttention(
-                    num_heads=8,
-                    num_kv_heads=1,
-                    head_dim=512,
-                    scale=0.044,
-                    sliding_window=0,
-                    layer_id=3,
-                )
-                self._param = nn.Parameter(torch.zeros(1))
-
-        ModelExecutor(_FakeGlmNext(), {"max_seqs_per_batch": 4}, {})
-        first_attention = mock_backend.call_args.args[0]
-        assert first_attention.num_heads == 8
-        assert first_attention.num_kv_heads == 1
-        assert first_attention.head_dim == 512
+        ModelExecutor(model, {"max_seqs_per_batch": 4}, {})
+        assert mock_backend.call_args.args[0] is dsa
 
 
 class TestDecodeAclGraphSpeculativeMetadata:
@@ -626,7 +590,7 @@ def test_runners_share_bound_layer_caches(mock_create: MagicMock, _mock_platform
     backend = StubAttentionBackend()
     mock_create.return_value = backend
     executor = ModelExecutor(
-        _FakeModel(num_layers=2),
+        _FakeModel(),
         *split_parallel_config({"max_seqs_per_batch": 4, "enable_graph": True, "max_position_embeddings": 128}),
     )
     caches = [LayerCache(torch.ones(1), torch.full((1,), 2.0)) for _ in range(2)]
@@ -833,19 +797,13 @@ def test_acl_graph_capacity_preserves_complete_decode_requests(
 def test_context_kv_eager_fallback_keeps_cache_and_synchronizer(
     _mock_platform: MagicMock, layer_synchronized: bool
 ) -> None:
-    config = {
-        "num_speculative_tokens": 2,
-        "enable_graph": True,
-        "max_position_embeddings": 128,
-    }
+    config = {"enable_graph": True, "max_position_embeddings": 128, "max_seqs_per_batch": 2}
     model = _FakeModel()
     hidden = torch.zeros(1, 4)
     expected_success = not layer_synchronized
-    model.model.context_projection_weight = hidden
     model.model.write_context_kv = MagicMock(return_value=hidden if expected_success else None)
-    model.model.write_decode_context_kv = MagicMock(return_value=hidden if expected_success else None)
     with patch("xllm.python.model_executor.executor._create_attention_backend", return_value=StubAttentionBackend()):
-        executor = ModelExecutor(model, *split_parallel_config({**config, "max_seqs_per_batch": 2}))
+        executor = ModelExecutor(model, *split_parallel_config(config))
     cache = torch.empty(2, 4, 2, 64)
     caches = [LayerCache(cache, cache), LayerCache(cache, cache)]
     executor.bind_kv_caches(caches)
@@ -854,9 +812,6 @@ def test_context_kv_eager_fallback_keeps_cache_and_synchronizer(
     runner = executor.decode_graph_runner
     assert isinstance(runner, DecodeAclGraphRunner)
     with patch.object(runner, "replay_context_kv", wraps=runner.replay_context_kv) as replay:
-        assert executor.write_context_kv(hidden, slots, slots, synchronizer, is_decode=False) is expected_success
-        replay.assert_not_called()
-        assert executor.write_context_kv(hidden, slots, slots, synchronizer, is_decode=True) is expected_success
+        assert executor.write_context_kv(hidden, slots, slots, synchronizer) is expected_success
     assert replay.call_count == int(not layer_synchronized)
     model.model.write_context_kv.assert_called_once_with(hidden, slots, slots, caches, synchronizer)
-    model.model.write_decode_context_kv.assert_called_once_with(hidden, slots, slots, caches, synchronizer)

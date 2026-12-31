@@ -14,8 +14,6 @@
 # ==============================================================================
 
 import os
-import signal
-import sys
 import time
 from typing import Any
 
@@ -23,9 +21,10 @@ from xllm_export import LLMMaster, Options, RequestOutput, RequestParams
 
 from . import utils
 from .errors import ValidationError
+from .offline import OfflineModel
 
 
-class Embedding:
+class Embedding(OfflineModel):
     def __init__(
         self,
         model: str,
@@ -64,9 +63,6 @@ class Embedding:
         disable_graph_warmup: bool = False,
         **kwargs: Any,
     ) -> None:
-        signal.signal(signal.SIGTERM, lambda s, f: sys.exit(0))
-        signal.signal(signal.SIGINT, lambda s, f: sys.exit(0))
-
         if kwargs:
             unknown = ", ".join(sorted(kwargs.keys()))
             raise TypeError(f"Unexpected keyword arguments: {unknown}")
@@ -74,12 +70,10 @@ class Embedding:
         if not os.path.exists(model):
             raise ValueError(f"model {model} not exists")
 
-        options = Options()
-        options.model_path = model
+        options = Options(os.fspath(model), language_model_only=True)
         options.extension_impl = extension_impl
         options.task_type = "embed"
         options.draft_model_path = None
-        options.backend = "llm"
         options.limit_image_per_prompt = limit_image_per_prompt
         options.block_size = block_size
         options.max_cache_size = max_cache_size
@@ -111,20 +105,13 @@ class Embedding:
         options.enable_prefill_piecewise_graph = enable_prefill_piecewise_graph
         options.max_tokens_for_graph_mode = max_tokens_for_graph_mode
         options.enable_offline_inference = True
+        options.max_concurrent_requests = 0
         options.spawn_worker_path = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
         options.enable_shm = enable_shm
         options.is_local = is_local
         options.input_shm_size = input_shm_size
         options.output_shm_size = output_shm_size
-        self.master = LLMMaster(options)
-
-    def finish(self) -> None:
-        try:
-            # os.kill(os.getpid(), signal.SIGTERM)
-            # os.kill(os.getpid(), signal.SIGKILL)
-            utils.terminate_process(os.getpid())
-        except Exception:
-            pass
+        super().__init__(LLMMaster(options))
 
     def embedding(
         self,

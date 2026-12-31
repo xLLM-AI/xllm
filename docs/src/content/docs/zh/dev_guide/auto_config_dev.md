@@ -52,6 +52,7 @@ xllm 二进制提供了两个 gflags（参见 [服务启动参数](/zh/cli_refer
 
 ```bash
 xllm serve --model /path/to/Qwen3-0.6B \
+  --model_impl=python \
   --enable_dump_config_json=true \
   --dump_config_json_file=qwen3.dumped.json \
   <你平时调优用的其它参数...>

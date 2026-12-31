@@ -15,6 +15,13 @@ limitations under the License.
 
 #pragma once
 
+#include <cstdint>
+#include <string>
+#include <unordered_set>
+#include <vector>
+
+#include "models/model_registry.h"
+#if !defined(USE_NPU)
 #include <torch/nn/functional/normalization.h>
 
 #include <algorithm>
@@ -22,9 +29,11 @@ limitations under the License.
 #include "core/framework/model/model_output.h"
 #include "core/layers/qwen3_decoder_layer.h"
 #include "models/llm/llm_model_base.h"
+#endif
 
 namespace xllm {
 
+#if !defined(USE_NPU)
 class QWen3ModelImpl : public LlmModelImplBase<layer::Qwen3DecoderLayer> {
  public:
   explicit QWen3ModelImpl(const ModelContext& context)
@@ -45,7 +54,7 @@ class QWen3ModelImpl : public LlmModelImplBase<layer::Qwen3DecoderLayer> {
     embed_tokens_ = register_module(
         /*name=*/"embed_tokens", layer::WordEmbedding(context));
     for (int32_t i = 0; i < model_args.n_layers(); ++i) {
-      layers_.emplace_back(context, i);
+      add_decoder_layer(layer::Qwen3DecoderLayer(context, i));
     }
   }
 
@@ -165,6 +174,7 @@ TORCH_MODULE(QWen3ForCausalLM);
 
 // register the causal model
 REGISTER_CAUSAL_MODEL(qwen3, QWen3ForCausalLM);
+#endif
 
 // register the model args
 REGISTER_MODEL_ARGS(qwen3, [&] {
