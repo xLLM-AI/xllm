@@ -15,7 +15,6 @@ limitations under the License.
 
 #pragma once
 
-#include <glog/logging.h>
 #include <pybind11/pybind11.h>
 #include <torch/types.h>
 
@@ -28,7 +27,6 @@ limitations under the License.
 #include <vector>
 
 #include "core/framework/model/causal_lm.h"
-#include "core/framework/model/causal_vlm.h"
 #include "core/framework/model_context/model_context.h"
 
 namespace xllm {
@@ -38,10 +36,8 @@ class ProcessGroup;
 class MegaMoeCommResource;
 #endif
 
-// PyExecutorImpl drives both text and multimodal checkpoints. It calls the
-// Python model's encode and get_input_embeddings directly, bypassing the
-// CausalVLM stubs on this adapter.
-class __attribute__((visibility("hidden"))) PyCausalLM : public CausalVLM {
+// PyExecutorImpl calls the Python model's multimodal methods via pybind.
+class __attribute__((visibility("hidden"))) PyCausalLM : public CausalLM {
  public:
   explicit PyCausalLM(const ModelContext& context,
                       std::string python_model_name = {});
@@ -51,19 +47,6 @@ class __attribute__((visibility("hidden"))) PyCausalLM : public CausalVLM {
                       const torch::Tensor& positions,
                       std::vector<KVCache>& kv_caches,
                       const ModelParams& parameters) override;
-
-  MMDict encode(const ModelParams& parameters) override {
-    LOG(FATAL) << "PyCausalLM::encode must not be called directly; "
-               << "PyExecutorImpl drives the Python model's encode via pybind.";
-    return MMDict{};
-  }
-
-  torch::Tensor get_input_embeddings(const torch::Tensor& input_ids,
-                                     ModelParams& input_params) override {
-    LOG(FATAL) << "PyCausalLM::get_input_embeddings must not be called "
-               << "directly; PyExecutorImpl drives it via pybind.";
-    return torch::Tensor();
-  }
 
   torch::Tensor pooler(const torch::Tensor& hidden_states,
                        const torch::Tensor& selected_idxes) override;

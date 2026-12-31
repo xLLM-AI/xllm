@@ -97,8 +97,11 @@ class EplbInitWorker final : public LLMWorkerImpl {
   static constexpr const char* kModelType = "eplb_worker_load_test";
 
   bool initialize_model() {
-    static const bool registered = ModelRegistry::register_causallm_factory(
-        kModelType, "native", [](const ModelContext& context) {
+    static const bool registered = ModelRegistry::register_causal_factory(
+        kModelType,
+        "native",
+        /*multimodal=*/false,
+        [](const ModelContext& context) {
           return std::make_unique<EplbLoadTestModel>(context);
         });
     if (!registered) {
@@ -347,8 +350,11 @@ TEST_P(EplbWorkerInitializationTest,
     GTEST_SKIP() << "An accelerator is required for worker initialization.";
   }
   GTEST_FLAG_SET(death_test_style, "threadsafe");
-  static const bool registered = ModelRegistry::register_causallm_factory(
-      EplbInitWorker::kModelType, "python", [](const ModelContext& context) {
+  static const bool registered = ModelRegistry::register_causal_factory(
+      EplbInitWorker::kModelType,
+      "python",
+      /*multimodal=*/false,
+      [](const ModelContext& context) {
         return std::make_unique<EplbLoadTestModel>(context,
                                                    /*supports_eplb=*/false);
       });

@@ -85,16 +85,32 @@ select the model backend (`native` or `python`); it does not select extensions.
 Each registry chooses the highest-priority registration for its concrete type
 and implementation family. Equal priorities keep the first registration.
 
-Model implementations use the same registration boundary. The built-in
-two-argument `REGISTER_CAUSAL_MODEL` and `REGISTER_CAUSAL_VLM_MODEL` macros
-remain the default native registrations, while an extension can register a
-direct subclass with `REGISTER_CAUSAL_LM` or `REGISTER_CAUSAL_VLM`:
+Text and multimodal extensions derive from `CausalLM` in
+`core/framework/model/causal_lm.h` and register with `REGISTER_CAUSAL_LM`.
+The macro detects multimodal extensions at compile time by their public
+overrides of `encode` and `get_input_embeddings`. Text extensions inherit
+both defaults. Overriding only one of these methods is a compile error.
+
+A checkpoint can register both modes under the same model name and
+extension family. `ModelArgs::supports_multimodal()` selects the
+loading mode, and each mode has independent priorities. If an extension family
+registers only one mode, the other keeps its usual model backend. If the family
+registers the selected mode but lacks the requested model, loading fails.
+
+Built-in native modules use `REGISTER_CAUSAL_MODEL` for both modes. The
+adapter detects `get_multimodal_embeddings` at compile time. Text and
+multimodal modules can register under the same name without a variable alias.
+
+Direct registry callers use `ModelRegistry::register_causal_factory` and
+`ModelRegistry::get_causal_factory`. Pass `false` for text or `true` for
+multimodal as the third argument, `multimodal`. Both factories return
+`std::unique_ptr<CausalLM>`.
 
 ```cpp
 #include "models/model_registry.h"
 
 REGISTER_CAUSAL_LM(example_model, "custom", ExampleCausalLM, 100);
-REGISTER_CAUSAL_VLM(example_vlm, "custom", ExampleCausalVLM, 100);
+REGISTER_CAUSAL_LM(example_model, "custom", ExampleMultimodalModel, 100);
 ```
 
 Start xLLM with the matching extension family, for example

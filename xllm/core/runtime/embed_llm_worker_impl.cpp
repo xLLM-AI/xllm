@@ -29,7 +29,7 @@ limitations under the License.
 #include "core/common/macros.h"
 #include "core/common/metrics.h"
 #include "core/framework/config/load_config.h"
-#include "core/framework/model/causal_vlm.h"
+#include "core/framework/model/causal_lm.h"
 #include "core/framework/model/model_output.h"
 #include "core/framework/multimodal/mm_batch_data.h"
 #include "core/framework/multimodal/mm_type.h"
@@ -100,9 +100,7 @@ std::optional<ForwardOutput> EmbedLLMWorkerImpl::step(
   if (encoder_only) {
     CHECK(sampling_params.is_embeddings())
         << "mm_embed requires an embedding request.";
-    auto* encoder = dynamic_cast<CausalVLM*>(model_.get());
-    CHECK(encoder != nullptr) << "mm_embed requires a multimodal model.";
-    auto encoded = encoder->encode(params);
+    auto encoded = model_->encode(params);
     const auto it = encoded.find(get_embedding_key(MMType::IMAGE));
     auto* images = it == encoded.end()
                        ? nullptr

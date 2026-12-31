@@ -41,7 +41,7 @@ using Qwen3VLMoeMultimodalProcessor =
                         Qwen2VLImageProcessor,
                         Qwen3VLVideoProcessor>;
 REGISTER_MULTIMODAL_PROCESSOR(qwen3_vl_moe, Qwen3VLMoeMultimodalProcessor);
-REGISTER_CAUSAL_VLM_MODEL(qwen3_vl_moe, Qwen3_VLMoeForConditionalGeneration);
+REGISTER_CAUSAL_MODEL(qwen3_vl_moe, Qwen3_VLMoeForConditionalGeneration);
 REGISTER_MPOSITION_GENERATOR(qwen3_vl_moe, Qwen3VLMPositionGenerator);
 
 // register the model args

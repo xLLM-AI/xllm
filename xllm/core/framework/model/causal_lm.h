@@ -35,6 +35,7 @@ limitations under the License.
 #include "core/framework/model/model_output.h"
 #include "core/framework/model/model_params.h"
 #include "core/framework/model/model_traits.h"
+#include "core/framework/multimodal/mm_data_item.h"
 #include "core/framework/quantization/quant_args.h"
 #include "core/framework/state_dict/state_dict.h"
 #include "core/kv_cache/storage/kv_cache.h"
@@ -61,6 +62,18 @@ class CausalLM : public torch::nn::Module, public Model {
   virtual bool supports_tensor_weight_storage() const { return false; }
 
   virtual std::vector<torch::Tensor> weight_parameters() { return {}; }
+
+  // Native multimodal execution prepares embeddings before decoder forward.
+  virtual MMDict encode(const ModelParams& /*parameters*/) {
+    NOT_IMPLEMENTED();
+    return {};
+  }
+
+  virtual torch::Tensor get_input_embeddings(const torch::Tensor& /*input_ids*/,
+                                             ModelParams& /*parameters*/) {
+    NOT_IMPLEMENTED();
+    return {};
+  }
 
   // tokens: [num_tokens]
   // positions: [num_tokens]
@@ -167,21 +180,41 @@ class CausalLM : public torch::nn::Module, public Model {
 };
 
 template <typename ModelType>
-class CausalLMImpl : public CausalLM {
+class CausalLMImpl final : public CausalLM {
  public:
+  static constexpr bool kIsMultimodal =
+      requires(ModelType& model, const ModelParams& params) {
+        model->get_multimodal_embeddings(params);
+      };
+
   CausalLMImpl(ModelType model, const torch::TensorOptions& options)
       : model_(std::move(model)), options_(options) {}
 
   bool supports_tensor_weight_storage() const override {
-    return !detail::has_lazy_load_model<ModelType>::value &&
+    return !kIsMultimodal && !detail::has_lazy_load_model<ModelType>::value &&
            requires { model_->parameters(); };
   }
 
   std::vector<torch::Tensor> weight_parameters() override {
-    if constexpr (requires { model_->parameters(); }) {
+    if constexpr (!kIsMultimodal && requires { model_->parameters(); }) {
       return model_->parameters();
     }
     return {};
+  }
+
+  MMDict encode(const ModelParams& parameters) override {
+    if constexpr (kIsMultimodal) {
+      return model_->get_multimodal_embeddings(parameters);
+    }
+    return CausalLM::encode(parameters);
+  }
+
+  torch::Tensor get_input_embeddings(const torch::Tensor& input_ids,
+                                     ModelParams& parameters) override {
+    if constexpr (kIsMultimodal) {
+      return model_->get_input_embeddings(input_ids, parameters);
+    }
+    return CausalLM::get_input_embeddings(input_ids, parameters);
   }
 
   ModelOutput forward(const torch::Tensor& tokens,
@@ -237,7 +270,10 @@ class CausalLMImpl : public CausalLM {
 
   torch::Tensor pooler(const torch::Tensor& hidden_states,
                        const torch::Tensor& seleted_idxes) override {
-    return model_->pooler(hidden_states, seleted_idxes);
+    if constexpr (detail::has_pooler<ModelType>::value) {
+      return model_->pooler(hidden_states, seleted_idxes);
+    }
+    return CausalLM::pooler(hidden_states, seleted_idxes);
   }
 
   torch::Tensor logits(const torch::Tensor& hidden_states,
@@ -256,9 +292,13 @@ class CausalLMImpl : public CausalLM {
   }
 
   void load_model(std::unique_ptr<ModelLoader> loader) override {
-    load_d2t(loader->get_state_dicts());
+    // Multimodal modules load the vision tower and decoder weights themselves.
+    if constexpr (!kIsMultimodal) {
+      load_d2t(loader->get_state_dicts());
+    }
     model_->load_model(std::move(loader));
-    if constexpr (detail::has_tie_word_embeddings<ModelType>::value &&
+    if constexpr (!kIsMultimodal &&
+                  detail::has_tie_word_embeddings<ModelType>::value &&
                   detail::has_get_word_embedding<ModelType>::value) {
       model_->tie_word_embeddings(model_->get_word_embedding());
     }
@@ -298,7 +338,8 @@ class CausalLMImpl : public CausalLM {
   }
 
   bool supports_eplb() const override {
-    if constexpr (detail::has_supports_eplb<ModelType>::value) {
+    if constexpr (!kIsMultimodal &&
+                  detail::has_supports_eplb<ModelType>::value) {
       return model_->supports_eplb();
     }
     return false;
@@ -306,21 +347,27 @@ class CausalLMImpl : public CausalLM {
 
   void prepare_expert_weight(int32_t layer_id,
                              const std::vector<int32_t>& expert_ids) override {
-    return model_->prepare_expert_weight(layer_id, expert_ids);
+    if constexpr (!kIsMultimodal) {
+      model_->prepare_expert_weight(layer_id, expert_ids);
+    }
   }
 
   void start_expert_weight_transfer(int32_t layer_id) override {
-    if constexpr (detail::has_start_expert_weight_transfer<ModelType>::value) {
+    if constexpr (!kIsMultimodal &&
+                  detail::has_start_expert_weight_transfer<ModelType>::value) {
       model_->start_expert_weight_transfer(layer_id);
     }
   }
 
   void update_expert_weight(int32_t layer_id) override {
-    return model_->update_expert_weight(layer_id);
+    if constexpr (!kIsMultimodal) {
+      model_->update_expert_weight(layer_id);
+    }
   }
 
   bool last_prepare_expert_weight_ok(int32_t layer_id) const override {
-    if constexpr (detail::has_last_prepare_expert_weight_ok<ModelType>::value) {
+    if constexpr (!kIsMultimodal &&
+                  detail::has_last_prepare_expert_weight_ok<ModelType>::value) {
       return model_->last_prepare_expert_weight_ok(layer_id);
     } else {
       return CausalLM::last_prepare_expert_weight_ok(layer_id);

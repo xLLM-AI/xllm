@@ -334,14 +334,10 @@ REGISTER_MODEL_ARGS(qwen3_5_moe, [&] {
 });
 
 #if !defined(USE_NPU)
-REGISTER_CAUSAL_VLM_MODEL(qwen3_5, Qwen3_5ForConditionalGeneration);
-REGISTER_CAUSAL_VLM_MODEL(qwen3_5_moe, Qwen3_5ForConditionalGeneration);
-
-// Model args are already registered by the VLM registration above.
-REGISTER_CAUSAL_MODEL_WITH_VARNAME(qwen3_5_lm, qwen3_5, Qwen3_5ForCausalLM);
-REGISTER_CAUSAL_MODEL_WITH_VARNAME(qwen3_5_moe_lm,
-                                   qwen3_5_moe,
-                                   Qwen3_5ForCausalLM);
+REGISTER_CAUSAL_MODEL(qwen3_5, Qwen3_5ForConditionalGeneration);
+REGISTER_CAUSAL_MODEL(qwen3_5, Qwen3_5ForCausalLM);
+REGISTER_CAUSAL_MODEL(qwen3_5_moe, Qwen3_5ForConditionalGeneration);
+REGISTER_CAUSAL_MODEL(qwen3_5_moe, Qwen3_5ForCausalLM);
 
 REGISTER_CAUSAL_MODEL(qwen3_5_text, Qwen3_5ForCausalLM);
 REGISTER_MODEL_ARGS(qwen3_5_text, [&] {

@@ -608,7 +608,7 @@ class Qwen3_VLForConditionalGenerationImpl
 };
 TORCH_MODULE(Qwen3_VLForConditionalGeneration);
 
-REGISTER_CAUSAL_VLM_MODEL(qwen3_vl, Qwen3_VLForConditionalGeneration);
+REGISTER_CAUSAL_MODEL(qwen3_vl, Qwen3_VLForConditionalGeneration);
 #endif
 
 using Qwen3VLMultimodalProcessor = MultimodalProcessor<Qwen3VLPromptProcessor,
