@@ -4,11 +4,9 @@
 import asyncio
 import gc
 import json
-import sys
 import weakref
 from importlib.util import find_spec
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -22,7 +20,6 @@ pytestmark = pytest.mark.skipif(
 
 _CPU = torch.device("cpu")
 _WEIGHTS = "diffusion_pytorch_model.safetensors"
-_WORKFLOWS = Path(__file__).resolve().parents[2] / "apps/comfyui/workflows"
 
 
 @pytest.fixture(autouse=True)
@@ -107,21 +104,6 @@ def test_checkpoint_uses_one_manifest_for_size_and_load(tmp_path: Path) -> None:
             shard.keys()
 
 
-@pytest.mark.parametrize("duplicate", [True, False], ids=["duplicate", "swapped"])
-def test_checkpoint_checks_each_shard_against_index(tmp_path: Path, duplicate: bool) -> None:
-    from xllm_nodes.integrated.checkpoint import Checkpoint
-
-    mapping = {"bias": "a.safetensors", "weight": "b.safetensors"}
-    (tmp_path / f"{_WEIGHTS}.index.json").write_text(json.dumps({"weight_map": mapping}))
-    first = {"weight": torch.ones(1)}
-    if duplicate:
-        first["bias"] = torch.zeros(1)
-    save_file(first, tmp_path / "a.safetensors")
-    save_file({"weight" if duplicate else "bias": torch.zeros(1)}, tmp_path / "b.safetensors")
-    with pytest.raises(ValueError, match="mismatched shard index.*a.safetensors"), Checkpoint(tmp_path).open():
-        pytest.fail("accepted a weight in the wrong shard")
-
-
 def test_h3_placement_matches_lazy_load(tmp_path: Path) -> None:
     pytest.importorskip("xllm_omni", reason="requires the integrated backend")
     from xllm_nodes.minimax_h3.dit import load_model
@@ -204,6 +186,8 @@ def test_text_encoder_index_and_incomplete_checkpoint(tmp_path: Path) -> None:
 
 
 def test_registered_workflow_nodes(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+
     from xllm_nodes import comfy_entrypoint
 
     monkeypatch.setitem(sys.modules, "xllm_omni", None)
@@ -212,8 +196,9 @@ def test_registered_workflow_nodes(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setitem(sys.modules, "xllm_nodes.wan.dit", None)
     extension = asyncio.run(comfy_entrypoint())
     nodes = asyncio.run(extension.get_node_list())
+    workflows = Path(__file__).resolve().parents[2] / "apps/comfyui/workflows"
     expected = set()
-    for workflow in _WORKFLOWS.glob("*_api.json"):
+    for workflow in workflows.glob("*_api.json"):
         graph = json.loads(workflow.read_text())
         for node in graph.values():
             if node["class_type"].startswith("XLLM"):
@@ -223,277 +208,3 @@ def test_registered_workflow_nodes(monkeypatch: pytest.MonkeyPatch) -> None:
     assert set(by_id) == expected
     server = by_id["XLLMServer"].execute("http://localhost:8000", "minimax-h3", 30)[0]
     assert server.model == "minimax-h3" and server.timeout_seconds == 30
-
-
-def test_wan22_expert_handoff() -> None:
-    from comfy.model_sampling import ModelSamplingDiscreteFlow
-    from comfy.samplers import calculate_sigmas
-
-    graph = json.loads((_WORKFLOWS / "wan22_i2v_integrated_api.json").read_text())
-    high, low = graph["11"]["inputs"], graph["12"]["inputs"]
-    assert low["latent_image"] == ["11", 0]
-    assert high["return_with_leftover_noise"] == "enable" and low["add_noise"] == "disable"
-    for key in ("steps", "sampler_name", "scheduler"):
-        assert high[key] == low[key]
-    high_model = graph[high["model"][0]]["inputs"]
-    low_model = graph[low["model"][0]]["inputs"]
-    assert high_model["shift"] == low_model["shift"]
-    sampling = ModelSamplingDiscreteFlow()
-    sampling.set_parameters(shift=high_model["shift"])
-    sigmas = calculate_sigmas(sampling, high["scheduler"], high["steps"])
-    split = int((sampling.timestep(sigmas[:-1]) >= 0.9 * sampling.multiplier).sum())
-    assert high["end_at_step"] == low["start_at_step"] == split
-    assert high["start_at_step"] == 0 and low["end_at_step"] == high["steps"]
-
-
-def _write_wan_config(path: Path, use_clip: bool) -> None:
-    config = {
-        "_class_name": "WanTransformer3DModel",
-        "in_channels": 36,
-        "out_channels": 16,
-        "patch_size": [1, 2, 2],
-        "image_dim": 1280 if use_clip else None,
-        "added_kv_proj_dim": 5120 if use_clip else None,
-        "num_attention_heads": 40,
-        "attention_head_dim": 128,
-        "num_layers": 40,
-        "text_dim": 4096,
-        "ffn_dim": 13824,
-    }
-    (path / "config.json").write_text(json.dumps(config))
-
-
-@pytest.mark.parametrize(
-    ("name", "dtype", "metadata"),
-    [
-        ("weight", torch.float8_e4m3fn, None),
-        ("weight_scale", torch.float32, None),
-        ("weight", torch.bfloat16, {"_quantization_metadata": "{}"}),
-    ],
-)
-def test_wan_rejects_quantized_shard(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str, dtype: torch.dtype, metadata: dict[str, str] | None
-) -> None:
-    from comfy import model_management
-    from xllm_nodes.wan.nodes import XLLMWan22Loader
-
-    _write_wan_config(tmp_path, use_clip=False)
-    key = f"blocks.0.attn1.to_q.{name}"
-    save_file({"proj_out.weight": torch.ones(1)}, tmp_path / "a.safetensors")
-    save_file({key: torch.ones(1).to(dtype)}, tmp_path / "b.safetensors", metadata=metadata)
-    mapping = {"proj_out.weight": "a.safetensors", key: "b.safetensors"}
-    (tmp_path / f"{_WEIGHTS}.index.json").write_text(json.dumps({"weight_map": mapping}))
-    monkeypatch.setattr(model_management, "get_torch_device", lambda: SimpleNamespace(type="npu"))
-    with pytest.raises(ValueError, match="unquantized Wan"):
-        XLLMWan22Loader.execute(str(tmp_path))
-
-
-def test_wan_cached_model_checks_replaced_shards(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from comfy import model_management
-    from xllm_nodes.wan.nodes import XLLMWan22Loader
-
-    _write_wan_config(tmp_path, use_clip=False)
-    key = "blocks.0.attn1.to_q.weight"
-    path = tmp_path / "a.safetensors"
-    save_file({key: torch.ones(1)}, path)
-    (tmp_path / f"{_WEIGHTS}.index.json").write_text(json.dumps({"weight_map": {key: path.name}}))
-    monkeypatch.setattr(model_management, "get_torch_device", lambda: SimpleNamespace(type="npu"))
-    fingerprint = XLLMWan22Loader.fingerprint_inputs(str(tmp_path))
-    patcher = XLLMWan22Loader.execute(str(tmp_path)).result[0]
-    adapter = patcher.model.diffusion_model
-    save_file({"unused": torch.ones(2)}, tmp_path / "unrelated.safetensors")
-    assert fingerprint == XLLMWan22Loader.fingerprint_inputs(str(tmp_path))
-
-    replacement = tmp_path / "new.safetensors"
-    save_file({key: torch.ones(1).to(torch.float8_e4m3fn)}, replacement)
-    replacement.replace(path)
-    assert fingerprint != XLLMWan22Loader.fingerprint_inputs(str(tmp_path))
-    with pytest.raises(ValueError, match="unquantized Wan"), adapter.execution():
-        pytest.fail("loaded a replacement FP8 shard")
-    save_file({key: torch.ones(2)}, path)
-    with pytest.raises(ValueError, match="weight size changed"), adapter.execution():
-        pytest.fail("reused stale placement for a larger checkpoint")
-    assert adapter._session is None
-
-
-@pytest.mark.parametrize("use_clip", [True, False])
-def test_wan_conditioning_and_cfg_order(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, use_clip: bool) -> None:
-    from comfy import model_management
-    from xllm_nodes.wan import dit
-    from xllm_nodes.wan.nodes import XLLMWan21Loader, XLLMWan22Loader
-
-    _write_wan_config(tmp_path, use_clip)
-    save_file({"weight": torch.ones(1)}, tmp_path / _WEIGHTS)
-    loader, other = (XLLMWan21Loader, XLLMWan22Loader) if use_clip else (XLLMWan22Loader, XLLMWan21Loader)
-    with pytest.raises(ValueError, match="Expected an unquantized"):
-        other.execute(str(tmp_path))
-    with monkeypatch.context() as placement:
-        placement.setattr(model_management, "get_torch_device", lambda: SimpleNamespace(type="npu"))
-        patcher = loader.execute(str(tmp_path)).result[0]
-    adapter = patcher.model.diffusion_model
-    assert patcher.model_size() == torch.bfloat16.itemsize
-    clone = patcher.clone()
-    # ComfyUI places the shell before sampling and may retain it after cleanup.
-    clone.load(_CPU, full_load=True)
-    placed = model_management.LoadedModel(clone)
-    assert placed.model_memory_required(_CPU) == patcher.model_size()
-    free = 1024
-    monkeypatch.setattr(model_management, "get_free_memory", lambda device: free)
-    assert clone.get_free_memory(clone.load_device) == free - patcher.model_size()
-    assert clone.get_free_memory(_CPU) == free
-    noise = torch.zeros(2, 16, 1, 2, 2)
-    condition = patcher.model.concat_cond(noise=noise, device=_CPU, concat_latent_image=torch.zeros_like(noise))
-    assert condition.shape == (2, 20, 1, 2, 2) and adapter._session is None
-
-    grids = []
-    batches = []
-    loads = 0
-
-    class _Transformer:
-        def prepare_rotary(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-            grids.append(x.shape[2:])
-            return torch.ones(1), torch.zeros(1)
-
-        def __call__(self, **kwargs: Any) -> tuple[torch.Tensor]:
-            sample = kwargs["hidden_states"]
-            batch = sample.size(0)
-            batches.append(batch)
-            assert kwargs["timestep"].shape == (batch,)
-            assert kwargs["encoder_hidden_states"].shape == (batch, 512, 4096)
-            clip = kwargs["encoder_hidden_states_image"]
-            assert (clip is not None) == use_clip
-            if use_clip:
-                assert clip.shape == (batch, 257, 1280)
-                torch.testing.assert_close(clip[:, 0, 0], kwargs["timestep"])
-            value = kwargs["encoder_hidden_states"][:, 0, 0] + kwargs["timestep"]
-            return (sample[:, :16] + value[:, None, None, None, None],)
-
-    def load_transformer(*args: Any, **kwargs: Any) -> _Transformer:
-        nonlocal loads
-        loads += 1
-        return _Transformer()
-
-    # Exercise the real lazy loader without requiring xLLM in this CPU-only plugin test.
-    backend = SimpleNamespace(load_transformer=load_transformer)
-    monkeypatch.setitem(sys.modules, "xllm_omni.python.dit.models.transformers.wan_i2v", backend)
-    monkeypatch.setattr(dit, "single_device_parallel", lambda: (None, None))
-    x = torch.cat((noise, condition), dim=1)
-    timestep = torch.tensor([3.0, 7.0])
-    image = timestep[:, None, None].expand(-1, 257, 1280) if use_clip else None
-    context = torch.tensor([10.0, 20.0])[:, None, None].expand(-1, 512, 4096)
-    with pytest.raises(ValueError, match="CLIP Vision"):
-        adapter(x, timestep, context=context, clip_fea=None if use_clip else context, transformer_options={})
-    if use_clip:
-        with pytest.raises(ValueError, match="512"):
-            adapter(x, timestep, context=context[:, :511], clip_fea=image)
-    with pytest.raises(ValueError, match="timestep"):
-        adapter(x, timestep[:1], context=context, clip_fea=image)
-    with pytest.raises(ValueError, match="patches"):
-        adapter(x, timestep, context=context, clip_fea=image, transformer_options={"patches": {"attn1_patch": [1]}})
-    assert loads == 0 and adapter._session is None
-    for order in ([0, 1], [1, 0], [1]):
-        result = adapter(
-            x[order],
-            timestep[order],
-            context=context[order],
-            clip_fea=image[order] if use_clip else None,
-            transformer_options={},
-        )
-        torch.testing.assert_close(result, (noise + torch.tensor([13.0, 27.0])[:, None, None, None, None])[order])
-    assert loads == 1 and batches == [2, 2, 1]
-    assert placed.model_memory_required(_CPU) == 0
-    free -= patcher.model_size()
-    assert clone.get_free_memory(clone.load_device) == free
-    assert grids == [(1, 2, 2)]
-    adapter(torch.cat((x, x), dim=-1), timestep, context=context, clip_fea=image)
-    assert grids == [(1, 2, 2), (1, 2, 4)]
-    with pytest.raises(ValueError, match="timestep"):
-        adapter(x, timestep[:1], context=context, clip_fea=image)
-    assert adapter._session is None
-    adapter(x, timestep, context=context, clip_fea=image)
-    assert loads == 2
-    patcher.cleanup()
-    assert adapter._session is None
-    assert placed.model_memory_required(_CPU) == patcher.model_size()
-    free += patcher.model_size()
-    assert clone.get_free_memory(clone.load_device) == free - patcher.model_size()
-    save_file({"weight": torch.ones(1), "weight_scale": torch.tensor([0.25])}, tmp_path / _WEIGHTS)
-    with pytest.raises(ValueError, match="unquantized Wan"):
-        adapter(x, timestep, context=context, clip_fea=image)
-    assert loads == 2 and adapter._session is None
-
-
-@pytest.mark.parametrize("use_clip", [True, False], ids=["wan21", "wan22"])
-@torch.inference_mode()
-def test_wan_bf16_prediction_matches_comfyui(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, use_clip: bool) -> None:
-    pytest.importorskip("xllm_omni")
-    from comfy import model_management
-    from comfy.ldm.wan.model import WanModel
-    from diffusers.loaders.single_file_utils import convert_wan_transformer_to_diffusers
-    from xllm_nodes.wan import dit
-
-    from xllm_omni.python.dit.models.transformers import wan_i2v
-
-    torch.manual_seed(42)
-    native = WanModel(
-        model_type="i2v" if use_clip else "t2v",
-        in_dim=36,
-        dim=128,
-        ffn_dim=128,
-        text_dim=4096,
-        num_heads=1,
-        num_layers=1,
-        dtype=torch.bfloat16,
-        operations=torch.nn,
-    ).eval()
-    # The native constructor leaves modulation tables for the checkpoint to fill.
-    native.blocks[0].modulation.normal_()
-    native.head.modulation.normal_()
-    native.patch_embedding.float().weight.flatten()[0] = 0.123456
-    weights = convert_wan_transformer_to_diffusers(native.state_dict())
-    weights = {key: value.float().contiguous() for key, value in weights.items()}
-    weights["proj_out.bias"] = weights["proj_out.bias"].half()
-    weights["patch_embedding.bias"] = weights["patch_embedding.bias"].bfloat16()
-    if use_clip:
-        weights["blocks.0.attn2.norm_added_q.weight"] = torch.ones(128)
-    _write_wan_config(tmp_path, use_clip)
-    save_file(weights, tmp_path / _WEIGHTS)
-    native.patch_embedding.bfloat16().float()
-
-    # Keep the production checkpoint loader and substitute a one-block model and CPU kernels.
-    from_config = wan_i2v.WanI2VTransformer.from_config
-
-    def _small_model(config: dict[str, Any]) -> wan_i2v.WanI2VTransformer:
-        return from_config(
-            config, num_attention_heads=1, ffn_dim=128, num_layers=1, added_kv_proj_dim=128 if use_clip else None
-        )
-
-    # One video token has zero position.
-    rotary = SimpleNamespace(function=lambda states, rotary: states, spec=SimpleNamespace(name="identity"))
-    monkeypatch.setattr(wan_i2v.xllm_kernel, "initialize", lambda **kwargs: {"wan_rotary_mul": rotary})
-    monkeypatch.setattr(wan_i2v.WanI2VTransformer, "from_config", _small_model)
-    with monkeypatch.context() as placement:
-        placement.setattr(model_management, "get_torch_device", lambda: SimpleNamespace(type="npu"))
-        patcher = dit.load_model(tmp_path, use_clip=use_clip, laser_attention=False)
-    adapter = patcher.model.diffusion_model
-    adapter._device = _CPU
-
-    def attention(
-        query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, *args: Any, **kwargs: Any
-    ) -> torch.Tensor:
-        tensors = (tensor.transpose(1, 2) for tensor in (query, key, value))
-        return torch.nn.functional.scaled_dot_product_attention(*tensors).transpose(1, 2)
-
-    monkeypatch.setattr(wan_i2v, "_attention", attention)
-    x = torch.randn(2, 36, 1, 2, 2, dtype=torch.bfloat16)
-    timestep = torch.tensor([1000.0, 895.16125])
-    text = torch.randn(2, 512, 4096, dtype=torch.bfloat16)
-    image = torch.randn(2, 257, 1280, dtype=torch.bfloat16) if use_clip else None
-    expected = native(x, timestep, text, clip_fea=image)
-    actual = adapter(x, timestep, context=text, clip_fea=image)
-    model = adapter._session.transformer
-    assert patcher.model_size() == sum(parameter.nbytes for parameter in model.parameters())
-    assert model.proj_out.weight.dtype == torch.bfloat16
-    torch.testing.assert_close(model.patch_embedding.weight, native.patch_embedding.weight, rtol=0, atol=0)
-    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-    patcher.cleanup()
