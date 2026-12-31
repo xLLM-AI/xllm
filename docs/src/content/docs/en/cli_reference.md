@@ -250,19 +250,28 @@ Current support covers ordinary non-PD text inference with prefix caching enable
 | `npu_kernel_backend` | `string` | `"AUTO"` | NPU kernel backend. Supported values: `AUTO`, `TORCH`. |
 | `enable_fused_mc2` | `int32` | `-1` | Fused MC2 mode for NPU. `-1` uses the auto default, `0` disables fused MC2, positive values enable dense matmul-allreduce, `1` uses DispatchFFNCombine for MoE, `2` uses DispatchGmmCombineDecode for MoE. |
 
-## DiTModelConfig
+## DiT configuration
 
 These options are available when serving a diffusion checkpoint with xLLM-Omni. Use the same top-level keys in the JSON configuration file.
 
 Omit `--tp_size` when launching a language model. The server derives tensor parallelism from the worker topology.
 
-### Model options
+### DiTModelConfig
 
 | Parameter | Type | Default | Description |
 |:----------|:-----|:--------|:------------|
 | `max_requests_per_batch` | `int32` | `1` | Maximum number of requests per batch. |
 | `dit_generation_image_area_max` | `int64` | `0` | Maximum allowed image area (`width * height`) for image generation requests. `0` means no limit. |
 | `dit_online_quantization` | `string` | `"none"` | Online DiT quantization mode. `none` disables online quantization. `w8a8_dynamic` loads the original floating-point checkpoint and applies W8A8 to the attention and FFN projections in the main DiT blocks, with BF16 projection outputs. Available for Python Wan2.1 I2V 14B (FFN down projections stay in BF16) and MiniMax-H3 T2VA (`dit_h3_task_type=fl2va`, text-only requests) on Ascend NPU and Ref2VA (`dit_h3_task_type=ref2va`) on Ascend A3 under the respective parallelism requirements. |
+
+#### MiniMaxH3Config
+
+| Parameter | Type | Default | Description |
+|:----------|:-----|:--------|:------------|
+| `dit_h3_task_type` | `string` | `"fl2va"` | MiniMax-H3 task type: `fl2va` or `ref2va`. |
+| `dit_minimax_h3_rainfusion_enabled` | `bool` | `false` | Enable Python MiniMax-H3 RainFusion with TileLang. T2VA (`fl2va` without keyframes) uses the existing 4- or 8-rank FL2VA topologies on Ascend A2 or A3. Ref2VA supports TP2/SP2/VAE4, TP2/SP4/VAE8, TP4/SP2/VAE8 and TP8/SP1/VAE8 on 910B2, or TP2/SP8/VAE16 on A3. Eligible 50-step requests use sparse attention at zero-based steps `[8, 36)`. FL2VA keyframes, other step counts and unsupported token geometries use dense attention. |
+| `dit_minimax_h3_rainfusion_wide` | `bool` | `false` | Requires `dit_minimax_h3_rainfusion_enabled=true` and `fl2va`. Extend the T2VA sparse window to `[4, 46)`. Both windows approximate dense attention; the wider window may further reduce quality. |
+| `dit_minimax_h3_vae_decoder_partition` | `bool` | `false` | Partition the MiniMax-H3 video VAE decoder blocks between TP2 peers on the PyTorch Ref2VA path. Requires A3, TP2/SP8/VAE16, and adjacent VAE ranks within each TP2 pair. |
 
 ### DiTParallelConfig
 
@@ -307,15 +316,6 @@ Omit `--tp_size` when launching a language model. The server derives tensor para
 | `dit_vae_decode_dtype` | `string` | `"fp32"` | Video VAE decode precision. Python Wan I2V accepts `fp32` or `bf16` for `post_quant_conv` and the decoder. Encoding uses FP32. BF16 can change output pixels. Python MiniMax-H3 accepts `fp32` or `fp16`. FP16 uses NPU autocast and requires `dit_minimax_h3_vae_decoder_partition=false`. Audio precision is independent. Other models accept only `fp32`. |
 | `dit_vae_image_size` | `int64` | `1048576` | Target pixel area per reference image for the Qwen-Image-Edit and Edit Plus VAE. |
 | `dit_enable_vae_tiling` | `bool` | `false` | Enable VAE tiling for Qwen-Image-Edit and Edit Plus. |
-
-### MiniMaxH3Config
-
-| Parameter | Type | Default | Description |
-|:----------|:-----|:--------|:------------|
-| `dit_h3_task_type` | `string` | `"fl2va"` | MiniMax-H3 task type: `fl2va` or `ref2va`. |
-| `dit_minimax_h3_rainfusion_enabled` | `bool` | `false` | Enable Python MiniMax-H3 RainFusion with TileLang. T2VA (`fl2va` without keyframes) uses the existing 4- or 8-rank FL2VA topologies on Ascend A2 or A3. Ref2VA supports TP2/SP2/VAE4, TP2/SP4/VAE8, TP4/SP2/VAE8 and TP8/SP1/VAE8 on 910B2, or TP2/SP8/VAE16 on A3. Eligible 50-step requests use sparse attention at zero-based steps `[8, 36)`. FL2VA keyframes, other step counts and unsupported token geometries use dense attention. |
-| `dit_minimax_h3_rainfusion_wide` | `bool` | `false` | Requires `dit_minimax_h3_rainfusion_enabled=true` and `fl2va`. Extend the T2VA sparse window to `[4, 46)`. Both windows approximate dense attention; the wider window may further reduce quality. |
-| `dit_minimax_h3_vae_decoder_partition` | `bool` | `false` | Partition the MiniMax-H3 video VAE decoder blocks between TP2 peers on the PyTorch Ref2VA path. Requires A3, TP2/SP8/VAE16, and adjacent VAE ranks within each TP2 pair. |
 
 ### CacheDiTOptions
 

@@ -30,6 +30,8 @@ namespace xllm_omni {
 
 class DiTKernelConfig final {
  public:
+  static DiTKernelConfig& get_instance();
+
   void from_flags();
   void from_json(const xllm::JsonReader& json);
   void append_config_json(nlohmann::ordered_json& config_json) const;

@@ -20,7 +20,7 @@ cc_library(
   HDRS
     cache_dit_config.h
     cache_dit_options.h
-    dit_config.h
+    config_utils.h
     dit_kernel_config.h
     dit_model_config.h
     dit_parallel_config.h
@@ -29,7 +29,7 @@ cc_library(
   SRCS
     cache_dit_config.cpp
     cache_dit_options.cpp
-    dit_config.cpp
+    config_utils.cpp
     dit_kernel_config.cpp
     dit_model_config.cpp
     dit_parallel_config.cpp

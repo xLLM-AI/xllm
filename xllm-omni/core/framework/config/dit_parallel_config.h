@@ -29,6 +29,8 @@ namespace xllm_omni {
 
 class DiTParallelConfig final {
  public:
+  static DiTParallelConfig& get_instance();
+
   void from_flags();
   void from_json(const xllm::JsonReader& json);
   void append_config_json(nlohmann::ordered_json& config_json) const;

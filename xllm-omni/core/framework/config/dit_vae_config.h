@@ -30,6 +30,8 @@ namespace xllm_omni {
 
 class DiTVaeConfig final {
  public:
+  static DiTVaeConfig& get_instance();
+
   void validate() const;
 
   void from_flags();

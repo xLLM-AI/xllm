@@ -22,7 +22,8 @@ limitations under the License.
 #include <vector>
 
 #include "xllm-omni/core/distributed_runtime/dit_master.h"
-#include "xllm-omni/core/framework/config/dit_model_config.h"
+#include "xllm-omni/core/framework/config/config_utils.h"
+#include "xllm-omni/core/framework/config/dit_kernel_config.h"
 #include "xllm-omni/core/framework/model_policy/dit_model_policy.h"
 #include "xllm-omni/server/xllm_omni_server.h"
 #include "xllm/core/framework/config/config_utils.h"
@@ -60,10 +61,9 @@ int32_t serve_diffusion_model() {
     LOG(ERROR) << status.message();
     return 1;
   }
-  auto& config = DiTModelConfig::get_instance();
-  config.initialize();
+  config::initialize(xllm::config::get_parsed_json_config());
   if (xllm::ModelConfig::is_python_model_impl(model.model_impl()) &&
-      !configure_attention(config.kernel)) {
+      !configure_attention(DiTKernelConfig::get_instance())) {
     return 1;
   }
 
@@ -72,9 +72,7 @@ int32_t serve_diffusion_model() {
     return 1;
   }
   if (options->node_rank() == 0) {
-    xllm::config::dump_startup_config([](nlohmann::ordered_json& json) {
-      DiTModelConfig::get_instance().append_config_json(json);
-    });
+    xllm::config::dump_startup_config(config::append_config_json);
   }
 
   DiTMaster master(*options);
@@ -100,7 +98,7 @@ int32_t serve(std::vector<std::string> args) {
   return xllm::server_main(static_cast<int>(args.size() + 1),
                            argv.data(),
                            serve_diffusion_model,
-                           DiTModelConfig::option_categories());
+                           config::option_categories());
 }
 
 }  // namespace

@@ -53,6 +53,11 @@ DEFINE_int64(dit_sparse_attention_mask_refresh_steps,
 
 namespace xllm_omni {
 
+DiTKernelConfig& DiTKernelConfig::get_instance() {
+  static DiTKernelConfig config;
+  return config;
+}
+
 void DiTKernelConfig::from_flags() {
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_laser_attention_enabled);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_sparse_attention_enabled);

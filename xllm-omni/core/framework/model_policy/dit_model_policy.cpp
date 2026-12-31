@@ -22,7 +22,11 @@ limitations under the License.
 #include <functional>
 #include <vector>
 
+#include "xllm-omni/core/framework/config/cache_dit_options.h"
+#include "xllm-omni/core/framework/config/dit_kernel_config.h"
 #include "xllm-omni/core/framework/config/dit_model_config.h"
+#include "xllm-omni/core/framework/config/dit_parallel_config.h"
+#include "xllm-omni/core/framework/config/dit_vae_config.h"
 #include "xllm-omni/core/framework/model_context/dit_model_context.h"
 #include "xllm-omni/core/framework/model_loader/dit_model_loader.h"
 #include "xllm-omni/core/framework/model_policy/registry.h"
@@ -93,7 +97,8 @@ void DiTModelPolicy::validate_pipeline_options(const DiTModelPolicy* policy,
   const auto supports = [policy](PipelineOption option) {
     return policy != nullptr && policy->supports_option(option);
   };
-  const std::string& dtype = model_config.vae.dit_vae_decode_dtype();
+  const std::string& dtype =
+      DiTVaeConfig::get_instance().dit_vae_decode_dtype();
   if (dtype == "bf16") {
     CHECK(supports(PipelineOption::VAE_DECODE_BF16))
         << "dit_vae_decode_dtype=bf16 requires Python Wan I2V";
@@ -114,7 +119,7 @@ void DiTModelPolicy::validate_pipeline_options(const DiTModelPolicy* policy,
     CHECK(python_npu && supports(PipelineOption::RAINFUSION))
         << "RainFusion requires Python MiniMax-H3 on Ascend NPU";
   }
-  if (model_config.cache.enable_cache_dit()) {
+  if (CacheDiTOptions::get_instance().enable_cache_dit()) {
     const auto supports_cache_dit = [](const DiTModelPolicy& candidate) {
       return candidate.cache_dit_mode() != CacheDiTMode::DISABLED;
     };
@@ -131,7 +136,7 @@ void DiTModelPolicy::validate_pipeline_options(const DiTModelPolicy* policy,
 xllm::ProcessGroup* DiTModelPolicy::async_exchange_group(
     xllm::ProcessGroup* sp) {
   if (sp != nullptr && sp->world_size() > 1 &&
-      DiTModelConfig::get_instance().parallel.dit_sp_communication_overlap()) {
+      DiTParallelConfig::get_instance().dit_sp_communication_overlap()) {
     return sp;
   }
   return nullptr;
@@ -160,12 +165,12 @@ DiTPipelineOptions DiTModelPolicy::resolve(const DiTModelContext& context) {
       << context.tensor_options.device();
   DiTPipelineOptions options;
   policy->configure_pipeline(context, options);
-  const DiTModelConfig& config = DiTModelConfig::get_instance();
   options.kwargs["laser_attention_enabled"] =
-      config.kernel.dit_laser_attention_enabled();
+      DiTKernelConfig::get_instance().dit_laser_attention_enabled();
   options.cache_dit = policy->cache_dit_mode();
   if (policy->supports_option(PipelineOption::W8A8_DYNAMIC)) {
-    options.kwargs["w8a8_enabled"] = config.w8a8_dynamic_enabled();
+    options.kwargs["w8a8_enabled"] =
+        DiTModelConfig::get_instance().w8a8_dynamic_enabled();
     options.component_quantization = component_quantization(context.loader);
   }
   return options;

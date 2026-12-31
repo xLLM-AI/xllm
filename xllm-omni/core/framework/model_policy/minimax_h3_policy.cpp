@@ -24,7 +24,10 @@ limitations under the License.
 #include <string>
 #include <vector>
 
+#include "xllm-omni/core/framework/config/dit_kernel_config.h"
 #include "xllm-omni/core/framework/config/dit_model_config.h"
+#include "xllm-omni/core/framework/config/dit_vae_config.h"
+#include "xllm-omni/core/framework/config/dit_video_config.h"
 #include "xllm-omni/core/framework/model_context/dit_model_context.h"
 #include "xllm-omni/core/framework/model_policy/dit_model_policy.h"
 #include "xllm-omni/core/framework/model_policy/registry.h"
@@ -53,15 +56,15 @@ class MiniMaxH3Policy final : public DiTModelPolicy {
 
   void configure_pipeline(const DiTModelContext& context,
                           DiTPipelineOptions& options) const override {
-    const auto& model_config = DiTModelConfig::get_instance();
-    const auto& h3 = model_config.minimax_h3_config;
+    const auto& h3 = DiTModelConfig::get_instance().minimax_h3_config;
+    const auto& kernel = DiTKernelConfig::get_instance();
     const DiTParallelArgs& parallel = context.parallel;
     const std::string& task_type = h3.task_type();
     const bool ref2va = h3.is_ref2va();
-    CHECK(!ref2va || !model_config.kernel.dit_laser_attention_enabled())
+    CHECK(!ref2va || !kernel.dit_laser_attention_enabled())
         << "Python MiniMax-H3 Ref2VA requires "
            "dit_laser_attention_enabled=false";
-    CHECK(!model_config.kernel.dit_sparse_attention_enabled())
+    CHECK(!kernel.dit_sparse_attention_enabled())
         << "Python MiniMax-H3 requires dense attention";
     require_eager_single_request("Python MiniMax-H3");
     MiniMaxH3Ref2VATarget ref2va_target = MiniMaxH3Ref2VATarget::DISABLED;
@@ -93,14 +96,15 @@ class MiniMaxH3Policy final : public DiTModelPolicy {
 
     options.sp_exchange_async = async_exchange_group(parallel.sp.get());
     options.kwargs["video_vae_fp16"] =
-        model_config.vae.dit_vae_decode_dtype() == "fp16";
+        DiTVaeConfig::get_instance().dit_vae_decode_dtype() == "fp16";
     options.kwargs["rainfusion_enabled"] = h3.enable_rainfusion();
     options.kwargs["rainfusion_wide"] = h3.rainfusion_wide();
     options.kwargs["task_type"] = task_type;
     options.tp_broadcast = parallel.tp.get();
     options.tp_collectives = parallel.tp.get();
-    if (model_config.video.uses_shared_encoder()) {
-      configure_shared_encoder(model_config.video, parallel, options);
+    const auto& video = DiTVideoConfig::get_instance();
+    if (video.uses_shared_encoder()) {
+      configure_shared_encoder(video, parallel, options);
     }
     if (ref2va && h3.vae_decoder_partition()) {
       const int32_t tp_rank = parallel.tp ? parallel.tp->rank() : 0;
@@ -149,7 +153,7 @@ class MiniMaxH3Policy final : public DiTModelPolicy {
   }
 
   static std::optional<int32_t> encoder_tp(const xllm::Options& options) {
-    const auto& video = DiTModelConfig::get_instance().video;
+    const auto& video = DiTVideoConfig::get_instance();
     if (!video.uses_shared_encoder() ||
         video.dit_video_encoder_parallel() != "auto") {
       return std::nullopt;

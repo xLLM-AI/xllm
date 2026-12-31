@@ -19,6 +19,7 @@ limitations under the License.
 #include <cmath>
 #include <optional>
 
+#include "xllm-omni/core/framework/config/cache_dit_options.h"
 #include "xllm-omni/core/framework/config/dit_model_config.h"
 #include "xllm-omni/core/framework/request/dit_source_decoder.h"
 #include "xllm/core/common/instance_name.h"
@@ -207,7 +208,7 @@ template <typename ParamsProto>
 void apply_cache_dit(DiTGenerationParams& generation_params,
                      const ParamsProto& params,
                      xllm::Status& request_parse_status) {
-  const auto& cache = DiTModelConfig::get_instance().cache;
+  const auto& cache = CacheDiTOptions::get_instance();
   generation_params.enable_cache_dit = params.has_enable_cache_dit()
                                            ? params.enable_cache_dit()
                                            : cache.enable_cache_dit();

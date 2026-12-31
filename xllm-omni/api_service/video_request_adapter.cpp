@@ -25,6 +25,7 @@ limitations under the License.
 #include <vector>
 
 #include "xllm-omni/core/framework/config/dit_model_config.h"
+#include "xllm-omni/core/framework/config/dit_video_config.h"
 #include "xllm-omni/core/framework/request/dit_request_params.h"
 #include "xllm/core/util/binary_payload.h"
 #include "xllm/core/util/pybind_helper.h"
@@ -208,16 +209,17 @@ VideoRequestAdapter::VideoRequestAdapter(const std::string& path,
     : policy_(std::move(policy)) {
   CHECK(Py_IsInitialized())
       << "Video prompt encoding requires the Python runtime";
-  const auto& config = DiTModelConfig::get_instance();
+  const auto& video = DiTVideoConfig::get_instance();
   py::gil_scoped_acquire gil;
-  processor_ = py::module_::import(policy_.module)
-                   .attr("VideoRequestProcessor")(
-                       path,
-                       model,
-                       config.video.dit_video_encoder_device(),
-                       policy_.task,
-                       config.dit_generation_image_area_max(),
-                       config.video.dit_video_conditioning_cache_mib());
+  processor_ =
+      py::module_::import(policy_.module)
+          .attr("VideoRequestProcessor")(
+              path,
+              model,
+              video.dit_video_encoder_device(),
+              policy_.task,
+              DiTModelConfig::get_instance().dit_generation_image_area_max(),
+              video.dit_video_conditioning_cache_mib());
 }
 
 VideoRequestAdapter::~VideoRequestAdapter() {
@@ -236,7 +238,7 @@ xllm::Status VideoRequestAdapter::parse(
       return {xllm::StatusCode::INVALID_ARGUMENT, reason};
     }
     // Avoid pinning shared visual inputs while the job waits in the host queue.
-    if (!DiTModelConfig::get_instance().video.uses_shared_encoder()) {
+    if (!DiTVideoConfig::get_instance().uses_shared_encoder()) {
       parsed.cached_ = processor_.attr("lookup")(parsed.spec_);
       parsed.cache_hit = !parsed.cached_.is_none();
     }

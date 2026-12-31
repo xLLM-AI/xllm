@@ -30,6 +30,8 @@ namespace xllm_omni {
 
 class DiTVideoConfig final {
  public:
+  static DiTVideoConfig& get_instance();
+
   void validate() const;
   [[nodiscard]] bool uses_shared_encoder() const {
     return dit_video_encoder_device() == "shared";

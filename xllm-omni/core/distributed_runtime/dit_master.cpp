@@ -25,6 +25,8 @@ limitations under the License.
 
 #include "xllm-omni/core/distributed_runtime/dit_engine.h"
 #include "xllm-omni/core/framework/config/dit_model_config.h"
+#include "xllm-omni/core/framework/config/dit_parallel_config.h"
+#include "xllm-omni/core/framework/config/dit_video_config.h"
 #include "xllm-omni/core/framework/model_policy/dit_model_policy.h"
 #include "xllm-omni/core/framework/request/dit_request.h"
 #include "xllm/core/common/metrics.h"
@@ -48,14 +50,14 @@ DiTMaster::DiTMaster(const xllm::Options& options) : xllm::Master(options) {
       << "Disaggregated PD is not supported by the DiT engine.";
   CHECK(options_.host_blocks_factor() <= 1.0)
       << "Basic host KV cache offload is not supported by the DiT engine.";
-  const auto& config = DiTModelConfig::get_instance();
+  const auto& model_config = DiTModelConfig::get_instance();
   request_policy_ = DiTModelPolicy::resolve_request(options_);
   if (request_policy_.required_batch_size.has_value()) {
-    CHECK_EQ(config.max_requests_per_batch(),
+    CHECK_EQ(model_config.max_requests_per_batch(),
              *request_policy_.required_batch_size);
   }
   CHECK(request_policy_.video_request_policy.has_value() ||
-        config.video.dit_video_encoder_device().empty())
+        DiTVideoConfig::get_instance().dit_video_encoder_device().empty())
       << "The loaded pipeline does not support raw video prompts";
 
   xllm::runtime::Options engine_options;
@@ -73,21 +75,22 @@ DiTMaster::DiTMaster(const xllm::Options& options) : xllm::Master(options) {
       .input_shm_size(options_.input_shm_size() * 1024 * 1024)
       .output_shm_size(options_.output_shm_size() * 1024 * 1024)
       .is_local(options_.is_local());
+  const auto& parallel_config = DiTParallelConfig::get_instance();
   const DiTParallelSizes sizes{
       .dp = options_.dp_size(),
-      .tp = static_cast<int32_t>(config.parallel.tp_size()),
-      .sp = config.parallel.sp_size(),
-      .cfg = config.parallel.cfg_size(),
-      .vae = config.parallel.vae_size(),
+      .tp = static_cast<int32_t>(parallel_config.tp_size()),
+      .sp = parallel_config.sp_size(),
+      .cfg = parallel_config.cfg_size(),
+      .vae = parallel_config.vae_size(),
       .text_encoder_tp = request_policy_.encoder_tp.value_or(
-          config.parallel.text_encoder_tp_size())};
+          parallel_config.text_encoder_tp_size())};
   dit_engine_ = std::make_unique<DiTEngine>(engine_options, sizes);
   if (!is_leader()) {
     return;
   }
 
   DiTScheduler::Options scheduler_options;
-  scheduler_options.max_request_per_batch(config.max_requests_per_batch())
+  scheduler_options.max_request_per_batch(model_config.max_requests_per_batch())
       .num_response_handling_threads(
           xllm::ServiceConfig::get_instance().num_response_handling_threads())
       .disable_log_stats(options.disable_log_stats());

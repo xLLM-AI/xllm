@@ -30,6 +30,8 @@ namespace xllm_omni {
 
 class CacheDiTOptions final {
  public:
+  static CacheDiTOptions& get_instance();
+
   void load_params();
 
   void from_flags();

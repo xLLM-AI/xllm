@@ -24,7 +24,7 @@ limitations under the License.
 #include <utility>
 
 #include "xllm-omni/core/distributed_runtime/dit_worker_service.h"
-#include "xllm-omni/core/framework/config/dit_model_config.h"
+#include "xllm-omni/core/framework/config/dit_video_config.h"
 #include "xllm-omni/core/framework/request/dit_request_state.h"
 #include "xllm/core/common/metrics.h"
 #include "xllm/core/common/types.h"
@@ -78,7 +78,7 @@ DiTEngine::DiTEngine(const xllm::runtime::Options& options,
     transports_.emplace_back(std::make_unique<DiTWorkerTransport>(
         workers_->worker_transport(rank), options));
   }
-  const auto& video = DiTModelConfig::get_instance().video;
+  const auto& video = DiTVideoConfig::get_instance();
   if (video.uses_shared_encoder()) {
     const std::string& mode = video.dit_video_encoder_parallel();
     workers_per_encoder_group_ =

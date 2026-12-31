@@ -18,7 +18,10 @@ limitations under the License.
 #include <cmath>
 #include <cstdint>
 
+#include "xllm-omni/core/framework/config/dit_kernel_config.h"
 #include "xllm-omni/core/framework/config/dit_model_config.h"
+#include "xllm-omni/core/framework/config/dit_parallel_config.h"
+#include "xllm-omni/core/framework/config/dit_vae_config.h"
 #include "xllm-omni/core/framework/model_context/dit_model_context.h"
 #include "xllm-omni/core/framework/model_policy/dit_model_policy.h"
 #include "xllm-omni/core/framework/model_policy/registry.h"
@@ -42,30 +45,29 @@ class WanI2VPolicy final : public DiTModelPolicy {
 
   void configure_pipeline(const DiTModelContext& context,
                           DiTPipelineOptions& options) const override {
-    const DiTModelConfig& config = DiTModelConfig::get_instance();
+    const auto& kernel = DiTKernelConfig::get_instance();
     const DiTParallelArgs& parallel = context.parallel;
     require_eager_single_request("Python Wan I2V");
     // A second transformer component is what tells Wan2.2 from Wan2.1.
     const bool dual_transformer = context.loader.has_component("transformer_2");
     if (dual_transformer) {
-      CHECK(!config.kernel.dit_sparse_attention_enabled())
+      CHECK(!kernel.dit_sparse_attention_enabled())
           << "Python Wan2.2 I2V requires dense attention";
       CHECK(
-          !config.w8a8_dynamic_enabled() &&
+          !DiTModelConfig::get_instance().w8a8_dynamic_enabled() &&
           context.loader.get_quant_args("transformer").quant_method().empty() &&
           context.loader.get_quant_args("transformer_2").quant_method().empty())
           << "Python Wan2.2 I2V requires floating point weights for both "
              "experts";
-    } else if (config.kernel.dit_sparse_attention_enabled()) {
-      CHECK_EQ(config.kernel.dit_sparse_attention_pool_size(), 128)
+    } else if (kernel.dit_sparse_attention_enabled()) {
+      CHECK_EQ(kernel.dit_sparse_attention_pool_size(), 128)
           << "Python Wan RainFusion requires 128-token blocks";
-      CHECK_EQ(config.kernel.dit_sparse_attention_mask_refresh_steps(), 1)
+      CHECK_EQ(kernel.dit_sparse_attention_mask_refresh_steps(), 1)
           << "Python Wan RainFusion recomputes the mask on each call";
       options.kwargs["rainfusion"] = DiTPipelineOptions::Dictionary{
-          {"version", config.kernel.dit_sparse_attention_version()},
-          {"sparsity", config.kernel.dit_sparse_attention_sparsity()},
-          {"start_step",
-           config.kernel.dit_sparse_attention_sparse_start_step()}};
+          {"version", kernel.dit_sparse_attention_version()},
+          {"sparsity", kernel.dit_sparse_attention_sparsity()},
+          {"start_step", kernel.dit_sparse_attention_sparse_start_step()}};
     }
     CHECK(parallel.sizes.cfg == 1 && parallel.sizes.dp == 1 &&
           parallel.sizes.text_encoder_tp == 1)
@@ -74,14 +76,15 @@ class WanI2VPolicy final : public DiTModelPolicy {
         << "Python Wan I2V requires a VAE group when vae_size > 1";
 
     options.sp_exchange_async = async_exchange_group(parallel.sp.get());
-    options.kwargs["vae_decode_dtype"] = config.vae.dit_vae_decode_dtype();
+    options.kwargs["vae_decode_dtype"] =
+        DiTVaeConfig::get_instance().dit_vae_decode_dtype();
     options.kwargs["dual_transformer"] = dual_transformer;
     options.tp_comm_name = parallel.tp.get();
   }
 
   DiTRequestPolicy make_request_policy(
       const xllm::Options& /*options*/) const override {
-    const int32_t vae_size = DiTModelConfig::get_instance().parallel.vae_size();
+    const int32_t vae_size = DiTParallelConfig::get_instance().vae_size();
     return DiTRequestPolicy([vae_size](const DiTRequestParams& params) {
       return validate_request(params, vae_size);
     });

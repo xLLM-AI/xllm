@@ -19,10 +19,16 @@ limitations under the License.
 #include <gtest/gtest.h>
 
 #include <nlohmann/json.hpp>
+#include <optional>
 #include <string>
 #include <string_view>
 
+#include "xllm-omni/core/framework/config/config_utils.h"
+#include "xllm-omni/core/framework/config/dit_parallel_config.h"
+#include "xllm-omni/core/framework/config/dit_vae_config.h"
+#include "xllm-omni/core/framework/config/dit_video_config.h"
 #include "xllm/core/util/json_reader.h"
+#include "xllm/core/util/scope_guard.h"
 
 namespace xllm_omni {
 namespace {
@@ -33,12 +39,13 @@ xllm::JsonReader parse_json_string(std::string_view config_json) {
   return reader;
 }
 
-TEST(DiTModelConfigTest, RoundTripsFlatJsonAcrossOptionGroups) {
+TEST(DiTStartupConfigTest, RoundTripsFlatJsonAcrossOptionGroups) {
+  // Restore the gflags before reloading the shared configurations.
+  xllm::ScopeGuard restore([] { config::initialize(std::nullopt); });
   google::FlagSaver flag_saver;
-  DiTModelConfig model_config;
-  model_config.from_flags();
+  config::initialize(std::nullopt);
   nlohmann::ordered_json serialized = nlohmann::ordered_json::object();
-  model_config.append_config_json(serialized);
+  config::append_config_json(serialized);
   EXPECT_TRUE(serialized.empty());
 
   const nlohmann::json input = {{"dit_generation_image_area_max", 1048576},
@@ -50,13 +57,15 @@ TEST(DiTModelConfigTest, RoundTripsFlatJsonAcrossOptionGroups) {
                                 {"dit_h3_task_type", "ref2va"},
                                 {"dit_minimax_h3_rainfusion_enabled", true},
                                 {"enable_cache_dit", true}};
-  model_config.from_json(parse_json_string(input.dump()));
-  EXPECT_EQ(model_config.parallel.tp_size(), 2);
+  config::initialize(parse_json_string(input.dump()));
+  const auto& model_config = DiTModelConfig::get_instance();
+  EXPECT_EQ(DiTParallelConfig::get_instance().tp_size(), 2);
   EXPECT_EQ(model_config.minimax_h3_config.task_type(), "ref2va");
   EXPECT_TRUE(model_config.minimax_h3_config.enable_rainfusion());
-  EXPECT_EQ(model_config.video.encoder_group_size(/*world=*/8, /*text_tp=*/2),
+  EXPECT_EQ(DiTVideoConfig::get_instance().encoder_group_size(/*world=*/8,
+                                                              /*text_tp=*/2),
             8);
-  model_config.append_config_json(serialized);
+  config::append_config_json(serialized);
   EXPECT_EQ(nlohmann::json(serialized), input);
 }
 
@@ -77,25 +86,25 @@ TEST(DiTModelConfigTest, MiniMaxH3FlagsOverrideFlatJsonKeys) {
   EXPECT_EQ(serialized.at("dit_minimax_h3_vae_decoder_partition"), true);
 }
 
-TEST(DiTModelConfigTest, ExplicitDefaultTensorParallelSizeOverridesJson) {
+TEST(DiTParallelConfigTest, ExplicitDefaultTensorParallelSizeOverridesJson) {
   google::FlagSaver flag_saver;
   google::SetCommandLineOption("tp_size", "1");
-  DiTModelConfig config;
+  DiTParallelConfig config;
   config.from_flags();
   config.from_json(parse_json_string(R"({"tp_size":4,"sp_size":2})"));
-  EXPECT_EQ(config.parallel.tp_size(), 1);
-  EXPECT_EQ(config.parallel.sp_size(), 2);
+  EXPECT_EQ(config.tp_size(), 1);
+  EXPECT_EQ(config.sp_size(), 2);
   nlohmann::ordered_json serialized = nlohmann::ordered_json::object();
   config.append_config_json(serialized);
   EXPECT_FALSE(serialized.contains("tp_size"));
   EXPECT_EQ(serialized.at("sp_size"), 2);
 }
 
-TEST(DiTModelConfigTest, SerializesCanonicalVideoDecodePrecision) {
+TEST(DiTVaeConfigTest, SerializesCanonicalVideoDecodePrecision) {
   google::FlagSaver flag_saver;
-  DiTModelConfig config;
+  DiTVaeConfig config;
   config.from_flags();
-  EXPECT_EQ(config.vae.dit_vae_decode_dtype(), "fp32");
+  EXPECT_EQ(config.dit_vae_decode_dtype(), "fp32");
 
   nlohmann::ordered_json serialized = nlohmann::ordered_json::object();
   config.append_config_json(serialized);
@@ -106,17 +115,17 @@ TEST(DiTModelConfigTest, SerializesCanonicalVideoDecodePrecision) {
   EXPECT_EQ(serialized.at("dit_vae_decode_dtype"), "bf16");
 }
 
-TEST(DiTModelConfigTest, CommandLineOverridesCanonicalVideoDecodeJson) {
+TEST(DiTVaeConfigTest, CommandLineOverridesCanonicalVideoDecodeJson) {
   google::FlagSaver flag_saver;
   google::SetCommandLineOption("dit_vae_decode_dtype", "fp32");
-  DiTModelConfig config;
+  DiTVaeConfig config;
   config.from_flags();
   config.from_json(parse_json_string(R"({"dit_vae_decode_dtype":"bf16"})"));
-  EXPECT_EQ(config.vae.dit_vae_decode_dtype(), "fp32");
+  EXPECT_EQ(config.dit_vae_decode_dtype(), "fp32");
 }
 
-TEST(DiTModelConfigTest, RejectsInvalidVideoDecodeJsonTypes) {
-  DiTModelConfig config;
+TEST(DiTVaeConfigTest, RejectsInvalidVideoDecodeJsonTypes) {
+  DiTVaeConfig config;
   for (const char* value : {"null", "{}", "[]", "false", "16"}) {
     const auto json = parse_json_string(
         std::string(R"({"dit_vae_decode_dtype":)") + value + "}");
@@ -131,15 +140,16 @@ TEST(DiTModelConfigTest, RejectsWideRainFusionForRef2VA) {
   google::SetCommandLineOption("dit_minimax_h3_rainfusion_enabled", "true");
   google::SetCommandLineOption("dit_minimax_h3_rainfusion_wide", "true");
   DiTModelConfig config;
-  EXPECT_DEATH(config.initialize(), "requires enabled T2VA RainFusion");
+  config.from_flags();
+  EXPECT_DEATH(config.validate(), "requires enabled T2VA RainFusion");
 }
 
-TEST(DiTModelConfigTest, RejectsFp16WithDecoderPartition) {
+TEST(DiTStartupConfigTest, RejectsFp16WithDecoderPartition) {
   google::FlagSaver flag_saver;
   google::SetCommandLineOption("dit_vae_decode_dtype", "fp16");
   google::SetCommandLineOption("dit_minimax_h3_vae_decoder_partition", "true");
-  DiTModelConfig config;
-  EXPECT_DEATH(config.initialize(), "dit_minimax_h3_vae_decoder_partition");
+  EXPECT_DEATH(config::initialize(std::nullopt),
+               "dit_minimax_h3_vae_decoder_partition");
 }
 
 }  // namespace

@@ -17,7 +17,7 @@ limitations under the License.
 
 #include <cstdint>
 
-#include "xllm-omni/core/framework/config/dit_config.h"
+#include "xllm-omni/core/framework/config/dit_model_config.h"
 #include "xllm-omni/core/framework/parallel_state/dit_parallel_args.h"
 
 namespace xllm_omni {
@@ -32,7 +32,7 @@ enum class MiniMaxH3Ref2VATarget {
 inline const char* minimax_h3_ref2va_topology_reject_reason(
     MiniMaxH3Ref2VATarget target,
     const DiTParallelArgs& parallel,
-    const MiniMaxH3Config& config) {
+    const DiTModelConfig::MiniMaxH3Config& config) {
   const int32_t ranks = parallel.world_size;
   const bool a3 = target == MiniMaxH3Ref2VATarget::ASCEND_A3;
   const bool b2 = target == MiniMaxH3Ref2VATarget::ASCEND_910B2;

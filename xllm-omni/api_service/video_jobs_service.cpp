@@ -31,7 +31,7 @@ limitations under the License.
 
 #include "xllm-omni/api_service/video_request_adapter.h"
 #include "xllm-omni/core/distributed_runtime/dit_master.h"
-#include "xllm-omni/core/framework/config/dit_model_config.h"
+#include "xllm-omni/core/framework/config/dit_video_config.h"
 #include "xllm/api_service/multipart_form_data.h"
 #include "xllm/api_service/openai_json.h"
 #include "xllm/api_service/request_id.h"
@@ -285,7 +285,7 @@ class __attribute__((visibility("hidden"))) VideoJobService::Impl {
  public:
   DiTMaster* master;
   std::shared_ptr<VideoJobStore> store =
-      std::make_shared<VideoJobStore>(DiTModelConfig::get_instance().video);
+      std::make_shared<VideoJobStore>(DiTVideoConfig::get_instance());
   api_service::VideoRequestAdapter request_adapter;
   Impl(DiTMaster* owner, const std::string& model)
       : master(owner),
@@ -294,7 +294,7 @@ class __attribute__((visibility("hidden"))) VideoJobService::Impl {
                         owner->video_request_policy()) {}
   xllm::ThreadPool encoding_pool{/*num_threads=*/1};
   std::unique_ptr<xllm::ThreadPool> cache_hit_pool =
-      DiTModelConfig::get_instance().video.uses_shared_encoder()
+      DiTVideoConfig::get_instance().uses_shared_encoder()
           ? nullptr
           : std::make_unique<xllm::ThreadPool>(/*num_threads=*/1);
   xllm::ThreadPool parsing_pool{/*num_threads=*/1};

@@ -37,6 +37,11 @@ DEFINE_string(cache_dit_config,
 
 namespace xllm_omni {
 
+CacheDiTOptions& CacheDiTOptions::get_instance() {
+  static CacheDiTOptions config;
+  return config;
+}
+
 void CacheDiTOptions::from_flags() {
   XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_cache_dit);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(cache_dit_config);

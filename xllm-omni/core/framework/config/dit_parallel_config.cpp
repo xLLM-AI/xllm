@@ -35,6 +35,11 @@ DEFINE_bool(dit_sp_communication_overlap,
 
 namespace xllm_omni {
 
+DiTParallelConfig& DiTParallelConfig::get_instance() {
+  static DiTParallelConfig config;
+  return config;
+}
+
 void DiTParallelConfig::from_flags() {
   XLLM_CONFIG_ASSIGN_FROM_FLAG(tp_size);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(sp_size);

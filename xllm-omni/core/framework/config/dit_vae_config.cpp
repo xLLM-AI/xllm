@@ -53,6 +53,11 @@ std::optional<std::string> parse_vae_decode_dtype(
 
 }  // namespace
 
+DiTVaeConfig& DiTVaeConfig::get_instance() {
+  static DiTVaeConfig config;
+  return config;
+}
+
 void DiTVaeConfig::from_flags() {
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_vae_decode_dtype);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_vae_image_size);

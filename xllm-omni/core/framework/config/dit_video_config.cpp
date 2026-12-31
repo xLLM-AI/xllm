@@ -52,6 +52,11 @@ DEFINE_uint64(dit_video_conditioning_cache_mib,
 
 namespace xllm_omni {
 
+DiTVideoConfig& DiTVideoConfig::get_instance() {
+  static DiTVideoConfig config;
+  return config;
+}
+
 void DiTVideoConfig::from_flags() {
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_video_max_jobs);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_video_inputs_mib);
