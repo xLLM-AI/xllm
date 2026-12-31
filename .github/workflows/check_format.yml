@@ -4,98 +4,39 @@ on:
   push:
     branches: [main]
     paths-ignore:
-      - '.github/**'
-      - 'cmake/**'
-      - 'docs/**'
       - 'third_party/**'
   pull_request:
     types: [opened, synchronize, reopened]
     branches: [main]
     paths-ignore:
-      - '.github/**'
-      - 'cmake/**'
-      - 'docs/**'
       - 'third_party/**'
 
 jobs:
   format-check:
     runs-on: ubuntu-latest
     steps:
-      - name: Install clang-format
-        run: |
-          pip install clang-format==20.1.6
-          clang-format --version
-
       - name: Checkout code
         uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
 
-      - name: Determine base commit for comparison
-        id: get_base_commit
+      - name: Install pre-commit
+        run: pip install pre-commit==4.7.0
+
+      - name: Check C++ formatting
         run: |
-          # pull_request action
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            echo "base_commit=${{ github.event.pull_request.base.sha }}" >> $GITHUB_OUTPUT
-          else
-            # push action
-            echo "base_commit=${{ github.sha }}~1" >> $GITHUB_OUTPUT
-          fi
+          test -f .clang-format
+          pre-commit run clang-format --all-files --show-diff-on-failure
 
-      - name: Verify clang-format configuration
-        run: |
-          if [ ! -f ".clang-format" ]; then
-            echo "❌ .clang-format file not found in repository root"
-            exit 1
-          fi
-          clang-format --style=file --dump-config > /dev/null || {
-            echo "❌ .clang-format file has invalid format"
-            exit 1
-          }
+  codespell:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
 
-      - name: Check code format
-        shell: /usr/bin/bash {0}
-        run: |
-          BASE_COMMIT="${{ steps.get_base_commit.outputs.base_commit }}"
-          CLANG_FORMAT_FILE="$(pwd)/.clang-format"
+      - name: Install pre-commit
+        run: pip install pre-commit==4.7.0
 
-          # ignore path
-          IGNORED_PATHS=(
-            "^.github/.*"
-            "^cmake/.*"
-            "^docs/.*"
-            "^third_party/.*"
-            "^tools/.*"
-          )
-
-          # ignore files
-          FILES=$(git diff --name-only "$BASE_COMMIT" -- '*.c' '*.h' '*.cc' '*.cp' '*.cpp' '*.c++' '*.cxx' '*.hh' '*.hpp' '*.hxx' '*.inc' '*.cu' '*.cuh' | \
-            grep -v -E "$(IFS=\|; echo "${IGNORED_PATHS[*]}")")
-
-          if [ -z "$FILES" ]; then
-            echo "✅ No files to check (all excluded)"
-            exit 0
-          fi
-
-          # run clang-format
-          diff=$(git-clang-format \
-            --style=file:"$CLANG_FORMAT_FILE" \
-            --extensions="c,h,cc,cp,cpp,c++,cxx,hh,hpp,hxx,inc,cu,cuh" \
-            --commit "$BASE_COMMIT" \
-            --diff \
-            -- $FILES)
-
-          # check diff
-          if [ "$diff" = "no modified files to format" ] || [ "$diff" = "clang-format did not modify any files" ]; then
-            echo "✅ Code format is correct"
-            exit 0
-          fi
-
-          printf "\n❌ You have introduced coding style breakages.\n"
-
-          printf "\n\033[1mSuggested changes:\n\n"
-          echo "$diff"
-          exit 1
+      - name: Check spelling
+        run: pre-commit run codespell --all-files
 
   python-lint:
     runs-on: ubuntu-latest
