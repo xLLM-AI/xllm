@@ -23,6 +23,7 @@ limitations under the License.
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <deque>
 #include <functional>
 #include <limits>
@@ -47,6 +48,9 @@ struct Config {
   double power = 3.0;
   // Internal safety defaults; keep fixed for acceptance runs.
   double raic_gain = 1.0;
+  // Replace a reuse step at the final sampling step with a true forward so
+  // no uncorrected reuse tail reaches the decoder.
+  bool force_final_refresh = true;
   double max_extrapolation_ratio = 4.0;
   double time_epsilon = 1e-6;
   double estimate_relative_bound = 8.0;
@@ -73,6 +77,34 @@ struct Config {
     if (estimate_relative_bound <= 1.0 || !std::isfinite(estimate_relative_bound)) {
       throw std::invalid_argument("diffusion_accel: estimate_relative_bound must be > 1");
     }
+  }
+
+  uint64_t fingerprint() const {
+    // FNV-1a over the normalized scalar fields; used only to detect config
+    // divergence across ranks within one process group.
+    uint64_t hash = 1469598103934665603ULL;
+    auto mix = [&hash](uint64_t value) {
+      for (int i = 0; i < 8; ++i) {
+        hash ^= (value >> (8 * i)) & 0xFFULL;
+        hash *= 1099511628211ULL;
+      }
+    };
+    auto mix_double = [&mix](double value) {
+      uint64_t bits = 0;
+      std::memcpy(&bits, &value, sizeof(bits));
+      mix(bits);
+    };
+    mix(enabled ? 1ULL : 0ULL);
+    mix(force_final_refresh ? 1ULL : 0ULL);
+    mix(log_steps ? 1ULL : 0ULL);
+    mix_double(threshold);
+    mix_double(power);
+    mix_double(raic_gain);
+    mix_double(max_extrapolation_ratio);
+    mix_double(time_epsilon);
+    mix_double(estimate_relative_bound);
+    mix_double(eps);
+    return hash;
   }
 };
 
@@ -194,6 +226,9 @@ class DiffusionAccelerationStrategy {
             "diffusion_accel: consensus group with world_size > 1 needs allreduce_sum");
       }
     }
+    if (config.enabled) {
+      verify_config_consensus(consensus_groups, config.fingerprint());
+    }
     consensus_groups_ = std::move(consensus_groups);
     rank_ = rank;
     world_size_ = world_size;
@@ -236,6 +271,23 @@ class DiffusionAccelerationStrategy {
   void reset() {
     reset_runtime_state();
     initialized_ = false;
+  }
+
+  static void verify_config_consensus(const std::vector<ConsensusGroup>& groups,
+                                      uint64_t fingerprint) {
+    for (const auto& group : groups) {
+      if (group.world_size <= 1) {
+        continue;
+      }
+      for (int shift = 0; shift < 64; shift += 16) {
+        const int64_t chunk = static_cast<int64_t>((fingerprint >> shift) & 0xFFFFULL);
+        const int64_t sum = group.allreduce_sum(chunk);
+        if (sum != chunk * group.world_size) {
+          throw std::invalid_argument(
+              "diffusion_accel: config fingerprint mismatch across ranks");
+        }
+      }
+    }
   }
 
   bool initialized() const { return initialized_; }
@@ -387,6 +439,11 @@ class DiffusionAccelerationStrategy {
       reason = "state_invalid";
     } else {
       decide(step, video_latent, audio_latent, &local_refresh, &reason, &score, &probe, &estimate);
+    }
+    if (cfg_.force_final_refresh && step == num_steps_ - 1 && !local_refresh) {
+      local_refresh = true;
+      reason = "final_refresh";
+      estimate.reset();
     }
     const std::string local_branch = local_refresh ? "refresh" : "reuse";
     const std::string local_reason = reason;
@@ -552,6 +609,8 @@ class DiffusionAccelerationStrategy {
         } else {
           ref_spectrum_.reset();
         }
+        pending_probe_.reset();
+        pending_anchor_state_.reset();
       } else {
         invalidate_cache();
       }
