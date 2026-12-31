@@ -78,10 +78,6 @@ REGISTER_EXECUTOR("llm", "custom", ExampleExecutor, 100);
 `encode` 和 `get_input_embeddings`。多模态扩展覆写这两个方法，文本扩展继承
 基类的默认实现。只覆写其中一个方法会导致编译报错。
 
-迁移已有的 `CausalVLM` 子类时，更新头文件和基类，保留这两个方法的实现，
-将旧注册宏替换为 `REGISTER_CAUSAL_LM`。如需指定变量名，使用
-`REGISTER_CAUSAL_LM_WITH_VARNAME`。随后使用匹配的 SDK 重新编译。
-
 同一扩展族可以为同一模型名注册两种实现，加载时由
 `ModelArgs::supports_multimodal()` 选择，两种模式的优先级相互独立。
 扩展族只注册一种模式时，另一种模式仍使用原有模型后端。扩展族已注册当前模式

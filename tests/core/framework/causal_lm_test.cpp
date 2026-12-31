@@ -78,6 +78,16 @@ class VisionDecoderImpl final : public TestDecoder, public torch::nn::Module {
                                      ModelParams& params) {
     return params.embedding.input_embedding.index_select(/*dim=*/0, input_ids);
   }
+
+  bool supports_eplb() const { return true; }
+
+  void start_expert_weight_transfer(int32_t /*layer_id*/) {
+    ADD_FAILURE() << "Multimodal models must not start expert transfers";
+  }
+
+  bool last_prepare_expert_weight_ok(int32_t /*layer_id*/) const {
+    return false;
+  }
 };
 TORCH_MODULE(VisionDecoder);
 
@@ -108,6 +118,14 @@ TEST(CausalLMImplTest, SameNameNativeModulesSelectTextAndVisionFactories) {
                            torch::tensor({{1.0f}})));
   EXPECT_FALSE(vision->supports_tensor_weight_storage());
   EXPECT_TRUE(vision->weight_parameters().empty());
+}
+
+TEST(CausalLMImplTest, MultimodalAdapterSkipsExpertMigrationHooks) {
+  CausalLMImpl<VisionDecoder> vision(VisionDecoder(ModelContext{}),
+                                     torch::TensorOptions{});
+  EXPECT_FALSE(vision.supports_eplb());
+  vision.start_expert_weight_transfer(/*layer_id=*/1);
+  EXPECT_TRUE(vision.last_prepare_expert_weight_ok(/*layer_id=*/1));
 }
 
 TEST(CausalLMWeightStorageTest, ReturnsLiveNestedModuleParameters) {

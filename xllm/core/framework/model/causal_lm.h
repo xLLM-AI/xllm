@@ -353,7 +353,8 @@ class CausalLMImpl final : public CausalLM {
   }
 
   void start_expert_weight_transfer(int32_t layer_id) override {
-    if constexpr (detail::has_start_expert_weight_transfer<ModelType>::value) {
+    if constexpr (!kIsMultimodal &&
+                  detail::has_start_expert_weight_transfer<ModelType>::value) {
       model_->start_expert_weight_transfer(layer_id);
     }
   }
@@ -365,7 +366,8 @@ class CausalLMImpl final : public CausalLM {
   }
 
   bool last_prepare_expert_weight_ok(int32_t layer_id) const override {
-    if constexpr (detail::has_last_prepare_expert_weight_ok<ModelType>::value) {
+    if constexpr (!kIsMultimodal &&
+                  detail::has_last_prepare_expert_weight_ok<ModelType>::value) {
       return model_->last_prepare_expert_weight_ok(layer_id);
     } else {
       return CausalLM::last_prepare_expert_weight_ok(layer_id);

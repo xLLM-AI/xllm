@@ -28,6 +28,7 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "core/common/macros.h"
 #include "core/framework/model/causal_lm.h"
 #include "core/framework/model_context/model_context.h"
 #include "core/framework/tokenizer/tokenizer_args.h"
@@ -217,33 +218,23 @@ std::unique_ptr<CausalLM> make_causal_extension(const ModelContext& context) {
 
 }  // namespace detail
 
-#define CONCAT_MODEL_REGISTRATION_IMPL(left, right) left##right
-#define CONCAT_MODEL_REGISTRATION(left, right) \
-  CONCAT_MODEL_REGISTRATION_IMPL(left, right)
-
-#define REGISTER_CAUSAL_MODEL_WITH_VARNAME(                                   \
-    VarName, ModelType, ModelClass, ...)                                      \
-  const bool CONCAT_MODEL_REGISTRATION(VarName, _registered) =                \
+// The text and multimodal modules of a checkpoint can share a model name.
+#define REGISTER_CAUSAL_MODEL(ModelType, ModelClass, ...)                     \
+  namespace {                                                                 \
+  const bool SAFE_CONCAT(xllm_native_registration_, __COUNTER__) =            \
       ::xllm::ModelRegistry::register_causal_factory(                         \
           #ModelType,                                                         \
           "native",                                                           \
           ::xllm::CausalLMImpl<ModelClass>::kIsMultimodal,                    \
           ::xllm::detail::make_native_causal_model<ModelClass> __VA_OPT__(, ) \
-              __VA_ARGS__)
-
-// The text and multimodal modules of a checkpoint can share a model name.
-#define REGISTER_CAUSAL_MODEL(ModelType, ModelClass, ...)                \
-  REGISTER_CAUSAL_MODEL_WITH_VARNAME(                                    \
-      CONCAT_MODEL_REGISTRATION(xllm_native_registration_, __COUNTER__), \
-      ModelType,                                                         \
-      ModelClass __VA_OPT__(, ) __VA_ARGS__)
+              __VA_ARGS__);                                                   \
+  }
 
 // Register a CausalLM subclass directly. Higher priorities replace lower
 // priorities for the same model, implementation and mode. Ties keep the first.
-#define REGISTER_CAUSAL_LM_WITH_VARNAME(                                   \
-    VarName, ModelType, Implementation, ModelClass, ...)                   \
+#define REGISTER_CAUSAL_LM(ModelType, Implementation, ModelClass, ...)     \
   namespace {                                                              \
-  const bool CONCAT_MODEL_REGISTRATION(VarName, _registered) =             \
+  const bool SAFE_CONCAT(xllm_causal_lm_registration_, __COUNTER__) =      \
       ::xllm::ModelRegistry::register_causal_factory(                      \
           #ModelType,                                                      \
           Implementation,                                                  \
@@ -251,13 +242,6 @@ std::unique_ptr<CausalLM> make_causal_extension(const ModelContext& context) {
           ::xllm::detail::make_causal_extension<ModelClass> __VA_OPT__(, ) \
               __VA_ARGS__);                                                \
   }
-
-#define REGISTER_CAUSAL_LM(ModelType, Implementation, ModelClass, ...)      \
-  REGISTER_CAUSAL_LM_WITH_VARNAME(                                          \
-      CONCAT_MODEL_REGISTRATION(xllm_causal_lm_registration_, __COUNTER__), \
-      ModelType,                                                            \
-      Implementation,                                                       \
-      ModelClass __VA_OPT__(, ) __VA_ARGS__)
 
 #define REGISTER_MULTIMODAL_PROCESSOR_WITH_VARNAME(                     \
     VarName, ModelType, ProcessorClass)                                 \

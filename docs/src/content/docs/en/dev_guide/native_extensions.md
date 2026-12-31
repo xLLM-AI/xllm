@@ -91,11 +91,6 @@ The macro detects multimodal extensions at compile time by their public
 overrides of `encode` and `get_input_embeddings`. Text extensions inherit
 both defaults. Overriding only one of these methods is a compile error.
 
-To migrate a `CausalVLM` subclass, update the include and base class, keep
-both overrides and replace the old registration macro with `REGISTER_CAUSAL_LM`.
-Use `REGISTER_CAUSAL_LM_WITH_VARNAME` for an explicit variable name.
-Rebuild against the matching SDK.
-
 A checkpoint can register both modes under the same model name and
 extension family. `ModelArgs::supports_multimodal()` selects the
 loading mode, and each mode has independent priorities. If an extension family
