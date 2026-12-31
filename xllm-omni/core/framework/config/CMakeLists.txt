@@ -19,10 +19,22 @@ cc_library(
     OBJECT
   HDRS
     cache_dit_config.h
+    cache_dit_options.h
     dit_config.h
+    dit_kernel_config.h
+    dit_model_config.h
+    dit_parallel_config.h
+    dit_vae_config.h
+    dit_video_config.h
   SRCS
     cache_dit_config.cpp
+    cache_dit_options.cpp
     dit_config.cpp
+    dit_kernel_config.cpp
+    dit_model_config.cpp
+    dit_parallel_config.cpp
+    dit_vae_config.cpp
+    dit_video_config.cpp
   DEPS
     :omni_sdk
 )

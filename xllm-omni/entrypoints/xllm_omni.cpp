@@ -22,7 +22,7 @@ limitations under the License.
 #include <vector>
 
 #include "xllm-omni/core/distributed_runtime/dit_master.h"
-#include "xllm-omni/core/framework/config/dit_config.h"
+#include "xllm-omni/core/framework/config/dit_model_config.h"
 #include "xllm-omni/core/framework/model_policy/dit_model_policy.h"
 #include "xllm-omni/server/xllm_omni_server.h"
 #include "xllm/core/framework/config/config_utils.h"
@@ -34,7 +34,7 @@ namespace xllm_omni {
 namespace {
 namespace py = pybind11;
 
-bool configure_attention(const DiTConfig& config) {
+bool configure_attention(const DiTKernelConfig& config) {
   const bool rainfusion = config.dit_sparse_attention_enabled() &&
                           config.dit_sparse_attention_sparsity() > 0.0;
   if (!config.dit_laser_attention_enabled() && !rainfusion) {
@@ -55,15 +55,14 @@ bool configure_attention(const DiTConfig& config) {
 int32_t serve_diffusion_model() {
   const auto& model = xllm::ModelConfig::get_instance();
   const auto status =
-      DiTModelPolicy::validate_checkpoint(model.model(), model.model_id());
+      DiTModelPolicy::initialize_config(model.model(), model.model_id());
   if (!status.ok()) {
     LOG(ERROR) << status.message();
     return 1;
   }
-  auto& config = DiTConfig::get_instance();
-  config.initialize();
+  const auto& config = DiTModelConfig::get_instance();
   if (xllm::ModelConfig::is_python_model_impl(model.model_impl()) &&
-      !configure_attention(config)) {
+      !configure_attention(config.kernel)) {
     return 1;
   }
 
@@ -73,7 +72,7 @@ int32_t serve_diffusion_model() {
   }
   if (options->node_rank() == 0) {
     xllm::config::dump_startup_config([](nlohmann::ordered_json& json) {
-      DiTConfig::get_instance().append_config_json(json);
+      DiTModelConfig::get_instance().append_config_json(json);
     });
   }
 
@@ -100,7 +99,7 @@ int32_t serve(std::vector<std::string> args) {
   return xllm::server_main(static_cast<int>(args.size() + 1),
                            argv.data(),
                            serve_diffusion_model,
-                           &DiTConfig::option_category());
+                           DiTModelConfig::option_categories());
 }
 
 }  // namespace

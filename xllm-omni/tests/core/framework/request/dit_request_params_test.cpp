@@ -24,7 +24,7 @@ limitations under the License.
 #include <vector>
 
 #include "butil/base64.h"
-#include "xllm-omni/core/framework/config/dit_config.h"
+#include "xllm-omni/core/framework/config/dit_model_config.h"
 #include "xllm-omni/proto/image_generation.pb.h"
 #include "xllm-omni/proto/video_generation.pb.h"
 #include "xllm/core/framework/config/execution_config.h"
@@ -627,8 +627,8 @@ TEST(DiTRequestParamsVerifyTest, NonMiniMaxVideoRequestSkipsH3Validation) {
 }  // namespace
 
 TEST(CacheDiTRequestTest, OverridesPreserveFalseZeroAndMinusOne) {
-  auto& config = DiTConfig::get_instance();
-  const DiTConfig saved = config;
+  auto& config = DiTModelConfig::get_instance().cache;
+  const CacheDiTOptions saved = config;
   config.enable_cache_dit(true);
   CacheDiTConfig defaults;
   defaults.fn_compute_blocks = 2;
@@ -669,8 +669,8 @@ TEST(CacheDiTRequestTest, RejectsUnknownAndNonfiniteParameters) {
 }
 
 TEST(CacheDiTRequestTest, MissingFieldsInheritServiceValues) {
-  auto& config = DiTConfig::get_instance();
-  const DiTConfig saved = config;
+  auto& config = DiTModelConfig::get_instance().cache;
+  const CacheDiTOptions saved = config;
   CacheDiTConfig defaults;
   defaults.fn_compute_blocks = 2;
   defaults.taylorseer_order = 2;

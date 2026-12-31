@@ -32,7 +32,7 @@ enum class MiniMaxH3Ref2VATarget {
 inline const char* minimax_h3_ref2va_topology_reject_reason(
     MiniMaxH3Ref2VATarget target,
     const DiTParallelArgs& parallel,
-    const DiTConfig& config) {
+    const MiniMaxH3Config& config) {
   const int32_t ranks = parallel.world_size;
   const bool a3 = target == MiniMaxH3Ref2VATarget::ASCEND_A3;
   const bool b2 = target == MiniMaxH3Ref2VATarget::ASCEND_910B2;

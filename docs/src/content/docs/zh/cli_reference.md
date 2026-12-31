@@ -149,7 +149,6 @@ xLLM 使用 gflags 管理服务启动参数。`--model <PATH>` 是唯一必填�
 | `ep_size` | `int32` | `1` | MoE 模型的 expert parallel 规模。 |
 | `cp_size` | `int32` | `1` | Context parallel 规模，需要后端和模型支持；设为 `1` 表示禁用 context parallel。|
 | `kv_split_size` | `int32` | `1` | KV Cache split 宽度；`0` 表示沿用 `cp_size`（旧行为），`1` 表示不切分 KV（每个 CP rank 存储完整 KV 并跳过 prefix AllGather），其他可整除 `cp_size` 的 K 表示 KV 在 K 个 rank 间分片，而 token-CP 仍使用 `cp_size`。 |
-| `tp_size` | `int64` | `1` | Tensor parallel 规模，仅 DiT 模型使用。 |
 | `communication_backend` | `string` | `"hccl"` | NPU 通信后端，例如 `lccl`、`hccl`；启用 DP 时使用 `hccl`。 |
 | `enable_mm_encoder_dp` | `bool` | `false` | 是否为多模态模型启用 encoder data parallel。 |
 | `enable_multi_stream_parallel` | `bool` | `false` | 是否在 prefill 阶段通过双 stream 和双 micro batch 启用计算通信并行；详见 [多流并行](/zh/features/multi_streams/)。 |
@@ -251,20 +250,35 @@ xLLM 使用 gflags 管理服务启动参数。`--model <PATH>` 是唯一必填�
 | `npu_kernel_backend` | `string` | `"AUTO"` | NPU kernel 后端，支持 `AUTO`、`TORCH`。 |
 | `enable_fused_mc2` | `int32` | `-1` | NPU 的 Fused MC2 模式；`-1` 使用自动默认值，`0` 禁用 fused MC2，正值启用 dense matmul-allreduce，`1` 对 MoE 使用 DispatchFFNCombine，`2` 对 MoE 使用 DispatchGmmCombineDecode。 |
 
-## DiTConfig
+## DiTModelConfig
+
+使用 xLLM-Omni 启动扩散模型时可用以下参数。JSON 配置文件沿用相同的顶层键名。
+
+启动语言模型时请移除 `--tp_size`。服务会根据工作进程的并行拓扑计算张量并行规模。
+
+### 模型参数
 
 | 参数名称 | 类型 | 默认值 | 参数含义 |
 |:---------|:-----|:-------|:---------|
+| `max_requests_per_batch` | `int32` | `1` | 每个 batch 的最大 request 数。 |
+| `dit_generation_image_area_max` | `int64` | `0` | 图像生成请求允许的最大图像面积（宽 * 高）；`0` 表示不限制。 |
+| `dit_online_quantization` | `string` | `"none"` | DiT 在线量化模式。`none` 关闭在线量化。`w8a8_dynamic` 加载原始浮点权重，对 DiT 主块中的注意力和 FFN 投影使用 W8A8，投影输出为 BF16。可用于昇腾 NPU 上的 Python Wan2.1 I2V 14B（FFN 下投影保留 BF16）、MiniMax-H3 T2VA（`dit_h3_task_type=fl2va`，纯文本请求）和昇腾 A3 上的 Ref2VA（`dit_h3_task_type=ref2va`），需满足相应的并行配置要求。 |
+
+### DiTParallelConfig
+
+| 参数名称 | 类型 | 默认值 | 参数含义 |
+|:---------|:-----|:-------|:---------|
+| `tp_size` | `int64` | `1` | Tensor parallel 规模，仅 DiT 模型使用。 |
 | `sp_size` | `int32` | `1` | Sequence parallel 规模。 |
 | `cfg_size` | `int32` | `1` | Classifier-free guidance parallel 规模。 |
 | `vae_size` | `int32` | `1` | VAE patch parallel 规模。 |
 | `text_encoder_tp_size` | `int32` | `1` | 文本编码器的张量并行规模。 |
-| `max_requests_per_batch` | `int32` | `1` | 每个 batch 的最大 request 数。 |
-| `enable_cache_dit` | `bool` | `false` | 为 Python eager 的 FLUX.1-dev、FLUX.1 Fill、FLUX.1 Canny、MiniMax-H3 T2VA、4、8 或 16 张昇腾 A3 NPU 上的 MiniMax-H3 Ref2VA 及 Wan2.1、Wan2.2 I2V 启用可选 Cache-DiT，需要常驻权重。 |
-| `cache_dit_config` | `string` | `""` | Cache-DiT 参数覆盖的 JSON 文件路径，请求中的显式字段优先。 |
 | `dit_sp_communication_overlap` | `bool` | `true` | 是否为 sequence parallel 启用通信与计算的 overlap。 |
-| `dit_generation_image_area_max` | `int64` | `0` | 图像生成请求允许的最大图像面积（宽 * 高）；`0` 表示不限制。 |
-| `dit_h3_task_type` | `string` | `"fl2va"` | MiniMax-H3 任务类型：`fl2va` 或 `ref2va`。 |
+
+### DiTVideoConfig
+
+| 参数名称 | 类型 | 默认值 | 参数含义 |
+|:---------|:-----|:-------|:---------|
 | `dit_video_max_jobs` | `int32` | `64` | 每个服务实例中执行和保留的视频任务总数上限。 |
 | `dit_video_inputs_mib` | `int32` | `1024` | 每个实例的排队上传数据和已准备输入张量预算（MiB）。 |
 | `dit_video_results_mib` | `int32` | `1024` | 每个实例保留 MP4 的内存预算（MiB）。 |
@@ -273,16 +287,39 @@ xLLM 使用 gflags 管理服务启动参数。`--model <PATH>` 是唯一必填�
 | `dit_video_encoder_parallel` | `string` | `auto` | 仅用于共卡编码。`auto` 选择与注意力头数和卡数兼容的最宽单组；`fold` 使用全部 TP × SP 卡。按 `text_encoder_tp_size` 分组时，`tp` 仅使用第一组，`replicate` 各组编码相同提示词，`dp` 将并发提示词分配给不同组。 |
 | `dit_video_encoder_offload` | `string` | `auto` | 共卡编码器权重卸载策略。`auto` 根据显存、任务、量化与分片选择，`always` 编码后移回 CPU，`never` 常驻设备。 |
 | `dit_video_conditioning_cache_mib` | `uint64` | `256` | 每个编码器的主机缓存预算（MiB）。共卡时主机缓存视觉预处理结果，每个 Worker 另有同等显存预算缓存提示词嵌入。设为 `0` 禁用复用。 |
-| `dit_vae_decode_dtype` | `string` | `"fp32"` | 视频 VAE 解码精度。Python Wan I2V 的 `post_quant_conv` 和解码器可选 `fp32` 或 `bf16`，编码使用 FP32。BF16 解码可能改变输出像素。Python MiniMax-H3 可选 `fp32` 或 `fp16`，FP16 使用 NPU autocast，要求 `dit_minimax_h3_vae_decoder_partition=false`。音频精度独立。其他模型仅支持 `fp32`。 |
-| `dit_online_quantization` | `string` | `"none"` | DiT 在线量化模式。`none` 关闭在线量化。`w8a8_dynamic` 加载原始浮点权重，对 DiT 主块中的注意力和 FFN 投影使用 W8A8，投影输出为 BF16。可用于昇腾 NPU 上的 Python Wan2.1 I2V 14B（FFN 下投影保留 BF16）、MiniMax-H3 T2VA（`dit_h3_task_type=fl2va`，纯文本请求）和昇腾 A3 上的 Ref2VA（`dit_h3_task_type=ref2va`），需满足相应的并行配置要求。 |
-| `dit_minimax_h3_rainfusion_enabled` | `bool` | `false` | 使用 TileLang 在 Python 组图路径启用 MiniMax-H3 RainFusion。T2VA（`fl2va` 不传首尾帧）沿用 Ascend A2 或 A3 上 FL2VA 的 4 卡或 8 卡并行配置。Ref2VA 支持 910B2 TP2/SP2/VAE4、TP2/SP4/VAE8、TP4/SP2/VAE8、TP8/SP1/VAE8 或 A3 TP2/SP8/VAE16。符合条件的 50 步请求在从 0 开始计数的 `[8, 36)` 步使用稀疏注意力。带首尾帧的 FL2VA 请求、其他步数或不支持的 token 布局使用稠密注意力。 |
-| `dit_minimax_h3_rainfusion_wide` | `bool` | `false` | 要求 `dit_minimax_h3_rainfusion_enabled=true` 且任务类型为 `fl2va`。将 T2VA 稀疏窗口扩展到 `[4, 46)`。两种窗口均为近似计算，扩窗可能进一步降低生成质量。 |
-| `dit_minimax_h3_vae_decoder_partition` | `bool` | `false` | 在 PyTorch Ref2VA 路径上将 MiniMax-H3 video VAE decoder block 划分到 TP2 对等节点。需要 A3、TP2/SP8/VAE16，且每个 TP2 对内使用相邻的 VAE rank。 |
-| `dit_enable_vae_tiling` | `bool` | `false` | 为 Qwen-Image-Edit 和 Edit Plus 启用 VAE 分块。 |
-| `dit_vae_image_size` | `int64` | `1048576` | Qwen-Image-Edit 和 Edit Plus 的 VAE 编码每张参考图时使用的目标像素面积。 |
+
+### DiTKernelConfig
+
+| 参数名称 | 类型 | 默认值 | 参数含义 |
+|:---------|:-----|:-------|:---------|
+| `dit_laser_attention_enabled` | `bool` | `false` | 在支持的 DiT 流水线中启用昇腾 NPU 的 MindIE-SD Laser Attention 算子。 |
 | `dit_sparse_attention_enabled` | `bool` | `false` | 为 Wan2.1 I2V 启用 MindIE-SD RainFusion。Wan2.2 要求使用稠密注意力。 |
 | `dit_sparse_attention_sparsity` | `double` | `0.5` | 目标稀疏率表示要丢弃的块占总块数的比例，取值范围为 `[0.0, 1.0)`。`0.0` 表示使用稠密注意力。MindIE-SD 的首帧保护可能使实际稀疏率低于目标值。 |
 | `dit_sparse_attention_pool_size` | `int64` | `128` | Wan2.1 RainFusion 要求每个分块包含 `128` 个 token。 |
 | `dit_sparse_attention_sparse_start_step` | `int64` | `0` | 开始使用 sparse attention 的 step 索引；此前的 step 使用 dense attention。 |
 | `dit_sparse_attention_version` | `string` | `"rain_fusion"` | Wan2.1 中，`rain_fusion` 对应 MindIE-SD 的 `rf_v2`，`sparse_attention` 对应 `rf_v3`。 |
 | `dit_sparse_attention_mask_refresh_steps` | `int64` | `1` | Wan2.1 RainFusion 每次调用都重新计算掩码，该参数必须设为 `1`。 |
+
+### DiTVaeConfig
+
+| 参数名称 | 类型 | 默认值 | 参数含义 |
+|:---------|:-----|:-------|:---------|
+| `dit_vae_decode_dtype` | `string` | `"fp32"` | 视频 VAE 解码精度。Python Wan I2V 的 `post_quant_conv` 和解码器可选 `fp32` 或 `bf16`，编码使用 FP32。BF16 解码可能改变输出像素。Python MiniMax-H3 可选 `fp32` 或 `fp16`，FP16 使用 NPU autocast，要求 `dit_minimax_h3_vae_decoder_partition=false`。音频精度独立。其他模型仅支持 `fp32`。 |
+| `dit_vae_image_size` | `int64` | `1048576` | Qwen-Image-Edit 和 Edit Plus 的 VAE 编码每张参考图时使用的目标像素面积。 |
+| `dit_enable_vae_tiling` | `bool` | `false` | 为 Qwen-Image-Edit 和 Edit Plus 启用 VAE 分块。 |
+
+### MiniMaxH3Config
+
+| 参数名称 | 类型 | 默认值 | 参数含义 |
+|:---------|:-----|:-------|:---------|
+| `dit_h3_task_type` | `string` | `"fl2va"` | MiniMax-H3 任务类型：`fl2va` 或 `ref2va`。 |
+| `dit_minimax_h3_rainfusion_enabled` | `bool` | `false` | 使用 TileLang 在 Python 组图路径启用 MiniMax-H3 RainFusion。T2VA（`fl2va` 不传首尾帧）沿用 Ascend A2 或 A3 上 FL2VA 的 4 卡或 8 卡并行配置。Ref2VA 支持 910B2 TP2/SP2/VAE4、TP2/SP4/VAE8、TP4/SP2/VAE8、TP8/SP1/VAE8 或 A3 TP2/SP8/VAE16。符合条件的 50 步请求在从 0 开始计数的 `[8, 36)` 步使用稀疏注意力。带首尾帧的 FL2VA 请求、其他步数或不支持的 token 布局使用稠密注意力。 |
+| `dit_minimax_h3_rainfusion_wide` | `bool` | `false` | 要求 `dit_minimax_h3_rainfusion_enabled=true` 且任务类型为 `fl2va`。将 T2VA 稀疏窗口扩展到 `[4, 46)`。两种窗口均为近似计算，扩窗可能进一步降低生成质量。 |
+| `dit_minimax_h3_vae_decoder_partition` | `bool` | `false` | 在 PyTorch Ref2VA 路径上将 MiniMax-H3 video VAE decoder block 划分到 TP2 对等节点。需要 A3、TP2/SP8/VAE16，且每个 TP2 对内使用相邻的 VAE rank。 |
+
+### CacheDiTOptions
+
+| 参数名称 | 类型 | 默认值 | 参数含义 |
+|:---------|:-----|:-------|:---------|
+| `enable_cache_dit` | `bool` | `false` | 为 Python eager 的 FLUX.1-dev、FLUX.1 Fill、FLUX.1 Canny、MiniMax-H3 T2VA、4、8 或 16 张昇腾 A3 NPU 上的 MiniMax-H3 Ref2VA 及 Wan2.1、Wan2.2 I2V 启用可选 Cache-DiT，需要常驻权重。 |
+| `cache_dit_config` | `string` | `""` | Cache-DiT 参数覆盖的 JSON 文件路径，请求中的显式字段优先。 |

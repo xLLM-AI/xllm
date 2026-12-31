@@ -1,4 +1,4 @@
-/* Copyright 2025-2026 The xLLM Authors.
+/* Copyright 2026 The xLLM Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -15,123 +15,36 @@ limitations under the License.
 
 #pragma once
 
-#include <cstdint>
-#include <nlohmann/json_fwd.hpp>
-#include <string>
-
-#include "xllm-omni/core/framework/config/cache_dit_config.h"
-#include "xllm/core/common/macros.h"
-#include "xllm/core/framework/config/option_category.h"
-#include "xllm/core/util/json_reader.h"
+#include "xllm-omni/core/framework/config/dit_model_config.h"
 
 namespace xllm_omni {
 
-class DiTConfig final {
+class MiniMaxH3Config final : public DiTModelConfig {
  public:
-  DiTConfig() = default;
-  ~DiTConfig() = default;
+  static MiniMaxH3Config& get_instance();
 
-  static DiTConfig& get_instance();
-
-  void from_flags();
-  void from_json(const xllm::JsonReader& json);
-  void append_config_json(nlohmann::ordered_json& config_json) const;
-  void initialize();
-  [[nodiscard]] bool w8a8_dynamic_enabled() const;
-  [[nodiscard]] int32_t encoder_group_size(int32_t world,
-                                           int32_t text_tp) const;
-
-  [[nodiscard]] static const xllm::OptionCategory& option_category() {
-    static const xllm::OptionCategory kOptionCategory = {
-        "DiT MODEL OPTIONS",
-        {"sp_size",
-         "cfg_size",
-         "vae_size",
-         "text_encoder_tp_size",
-         "max_requests_per_batch",
-         "enable_cache_dit",
-         "cache_dit_config",
-         "dit_sp_communication_overlap",
-         "dit_laser_attention_enabled",
-         "dit_h3_task_type",
-         "dit_video_max_jobs",
-         "dit_video_inputs_mib",
-         "dit_video_results_mib",
-         "dit_video_ttl_s",
-         "dit_video_encoder_device",
-         "dit_video_encoder_parallel",
-         "dit_video_encoder_offload",
-         "dit_video_conditioning_cache_mib",
-         "dit_online_quantization",
-         "dit_vae_decode_dtype",
-         "dit_minimax_h3_rainfusion_enabled",
-         "dit_minimax_h3_rainfusion_wide",
-         "dit_minimax_h3_vae_decoder_partition",
-         "dit_generation_image_area_max",
-         "dit_vae_image_size",
-         "dit_enable_vae_tiling",
-         "dit_sparse_attention_enabled",
-         "dit_sparse_attention_sparsity",
-         "dit_sparse_attention_pool_size",
-         "dit_sparse_attention_sparse_start_step",
-         "dit_sparse_attention_version",
-         "dit_sparse_attention_mask_refresh_steps"}};
-    return kOptionCategory;
+  [[nodiscard]] bool is_ref2va() const {
+    return dit_h3_task_type() == "ref2va";
   }
 
-  PROPERTY(int32_t, sp_size) = 1;
-
-  PROPERTY(int32_t, cfg_size) = 1;
-
-  PROPERTY(int32_t, vae_size) = 1;
-
-  PROPERTY(int32_t, text_encoder_tp_size) = 1;
-
-  PROPERTY(int32_t, max_requests_per_batch) = 1;
-
-  PROPERTY(bool, enable_cache_dit) = false;
-  PROPERTY(std::string, cache_dit_config);
-  PROPERTY(CacheDiTConfig, cache_dit_params);
-
-  PROPERTY(bool, dit_sp_communication_overlap) = true;
-
-  PROPERTY(bool, dit_laser_attention_enabled) = false;
+  [[nodiscard]] static xllm::OptionCategory option_category() {
+    return {"DiT MINIMAX-H3 OPTIONS",
+            {"dit_h3_task_type",
+             "dit_minimax_h3_rainfusion_enabled",
+             "dit_minimax_h3_rainfusion_wide",
+             "dit_minimax_h3_vae_decoder_partition"}};
+  }
 
   PROPERTY(std::string, dit_h3_task_type) = "fl2va";
-  PROPERTY(int32_t, dit_video_max_jobs) = 64;
-  PROPERTY(int32_t, dit_video_inputs_mib) = 1024;
-  PROPERTY(int32_t, dit_video_results_mib) = 1024;
-  PROPERTY(int32_t, dit_video_ttl_s) = 3600;
-  PROPERTY(std::string, dit_video_encoder_device) = "";
-  PROPERTY(std::string, dit_video_encoder_parallel) = "auto";
-  PROPERTY(std::string, dit_video_encoder_offload) = "auto";
-  PROPERTY(uint64_t, dit_video_conditioning_cache_mib) = 256;
-
-  PROPERTY(std::string, dit_online_quantization) = "none";
-  PROPERTY(std::string, dit_vae_decode_dtype) = "fp32";
-
   PROPERTY(bool, dit_minimax_h3_rainfusion_enabled) = false;
   PROPERTY(bool, dit_minimax_h3_rainfusion_wide) = false;
-
   PROPERTY(bool, dit_minimax_h3_vae_decoder_partition) = false;
 
-  PROPERTY(int64_t, dit_generation_image_area_max) = 0;
-
-  PROPERTY(int64_t, dit_vae_image_size) = 1048576;
-
-  PROPERTY(bool, dit_enable_vae_tiling) = false;
-
-  PROPERTY(bool, dit_sparse_attention_enabled) = false;
-
-  PROPERTY(double, dit_sparse_attention_sparsity) = 0.5;
-
-  PROPERTY(int64_t, dit_sparse_attention_pool_size) = 128;
-
-  PROPERTY(int64_t, dit_sparse_attention_sparse_start_step) = 0;
-
-  PROPERTY(std::string, dit_sparse_attention_version) = "rain_fusion";
-
-  PROPERTY(int64_t, dit_sparse_attention_mask_refresh_steps) = 1;
+ private:
+  void load_model_flags() override;
+  void load_model_json(const xllm::JsonReader& json) override;
+  void append_model_json(nlohmann::ordered_json& config_json) const override;
+  void validate_model_options() const override;
 };
 
 }  // namespace xllm_omni

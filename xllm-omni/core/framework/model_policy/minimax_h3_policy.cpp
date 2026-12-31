@@ -40,6 +40,10 @@ namespace {
 
 class MiniMaxH3Policy final : public DiTModelPolicy {
  private:
+  MiniMaxH3Config* model_config() const override {
+    return &MiniMaxH3Config::get_instance();
+  }
+
   CacheDiTMode cache_dit_mode() const override {
     return CacheDiTMode::ON_DEMAND;
   }
@@ -53,14 +57,14 @@ class MiniMaxH3Policy final : public DiTModelPolicy {
 
   void configure_pipeline(const DiTModelContext& context,
                           DiTPipelineOptions& options) const override {
-    const DiTConfig& config = DiTConfig::get_instance();
+    const MiniMaxH3Config& config = MiniMaxH3Config::get_instance();
     const DiTParallelArgs& parallel = context.parallel;
     const std::string& task_type = config.dit_h3_task_type();
-    const bool ref2va = task_type == "ref2va";
-    CHECK(!ref2va || !config.dit_laser_attention_enabled())
+    const bool ref2va = config.is_ref2va();
+    CHECK(!ref2va || !config.kernel.dit_laser_attention_enabled())
         << "Python MiniMax-H3 Ref2VA requires "
            "dit_laser_attention_enabled=false";
-    CHECK(!config.dit_sparse_attention_enabled())
+    CHECK(!config.kernel.dit_sparse_attention_enabled())
         << "Python MiniMax-H3 requires dense attention";
     require_eager_single_request("Python MiniMax-H3");
     MiniMaxH3Ref2VATarget ref2va_target = MiniMaxH3Ref2VATarget::DISABLED;
@@ -91,15 +95,16 @@ class MiniMaxH3Policy final : public DiTModelPolicy {
         << "Python MiniMax-H3 requires the configured TP, SP and VAE groups";
 
     options.sp_exchange_async = async_exchange_group(parallel.sp.get());
-    options.kwargs["video_vae_fp16"] = config.dit_vae_decode_dtype() == "fp16";
+    options.kwargs["video_vae_fp16"] =
+        config.vae.dit_vae_decode_dtype() == "fp16";
     options.kwargs["rainfusion_enabled"] =
         config.dit_minimax_h3_rainfusion_enabled();
     options.kwargs["rainfusion_wide"] = config.dit_minimax_h3_rainfusion_wide();
     options.kwargs["task_type"] = task_type;
     options.tp_broadcast = parallel.tp.get();
     options.tp_collectives = parallel.tp.get();
-    if (config.dit_video_encoder_device() == "shared") {
-      configure_shared_encoder(config, parallel, options);
+    if (config.video.uses_shared_encoder()) {
+      configure_shared_encoder(config.video, parallel, options);
     }
     if (ref2va && config.dit_minimax_h3_vae_decoder_partition()) {
       const int32_t tp_rank = parallel.tp ? parallel.tp->rank() : 0;
@@ -111,17 +116,17 @@ class MiniMaxH3Policy final : public DiTModelPolicy {
     }
   }
 
-  static void configure_shared_encoder(const DiTConfig& config,
+  static void configure_shared_encoder(const DiTVideoConfig& video,
                                        const DiTParallelArgs& parallel,
                                        DiTPipelineOptions& options) {
     options.kwargs["conditioning_cache_mib"] =
-        config.dit_video_conditioning_cache_mib();
+        video.dit_video_conditioning_cache_mib();
     options.kwargs["encoder_rank"] = parallel.rank;
-    options.kwargs["encoder_offload"] = config.dit_video_encoder_offload();
+    options.kwargs["encoder_offload"] = video.dit_video_encoder_offload();
     options.encoder_broadcast = parallel.world.get();
-    const int32_t size = config.encoder_group_size(
+    const int32_t size = video.encoder_group_size(
         parallel.world_size, parallel.sizes.text_encoder_tp);
-    const std::string& mode = config.dit_video_encoder_parallel();
+    const std::string& mode = video.dit_video_encoder_parallel();
     if ((mode == "tp" || mode == "auto") && parallel.rank >= size) {
       return;
     }
@@ -135,7 +140,7 @@ class MiniMaxH3Policy final : public DiTModelPolicy {
   DiTRequestPolicy make_request_policy(
       const xllm::Options& options) const override {
     DiTRequestPolicy request(validate_request);
-    const auto& config = DiTConfig::get_instance();
+    const auto& config = MiniMaxH3Config::get_instance();
     const std::string& task = config.dit_h3_task_type();
     request.encoder_tp = encoder_tp(options);
     request.video_request_policy = VideoRequestPolicy{
@@ -144,14 +149,14 @@ class MiniMaxH3Policy final : public DiTModelPolicy {
         .fps = 24,
         .validate = minimax_h3_generation_reject_reason,
         .validate_references =
-            task == "ref2va" ? minimax_h3_reference_reject_reason : nullptr};
+            config.is_ref2va() ? minimax_h3_reference_reject_reason : nullptr};
     return request;
   }
 
   static std::optional<int32_t> encoder_tp(const xllm::Options& options) {
-    const auto& config = DiTConfig::get_instance();
-    if (config.dit_video_encoder_device() != "shared" ||
-        config.dit_video_encoder_parallel() != "auto") {
+    const auto& config = MiniMaxH3Config::get_instance();
+    if (!config.video.uses_shared_encoder() ||
+        config.video.dit_video_encoder_parallel() != "auto") {
       return std::nullopt;
     }
     xllm::JsonReader reader;
@@ -167,8 +172,7 @@ class MiniMaxH3Policy final : public DiTModelPolicy {
   }
 
   static const char* validate_request(const DiTRequestParams& params) {
-    const bool ref2va =
-        DiTConfig::get_instance().dit_h3_task_type() == "ref2va";
+    const bool ref2va = MiniMaxH3Config::get_instance().is_ref2va();
     if (params.request_kind != DiTRequestKind::kVideo) {
       return ref2va ? "Python MiniMax-H3 supports Ref2VA with one video per "
                       "request"

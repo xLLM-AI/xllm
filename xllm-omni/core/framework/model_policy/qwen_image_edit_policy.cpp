@@ -18,7 +18,7 @@ limitations under the License.
 #include <cmath>
 #include <cstdint>
 
-#include "xllm-omni/core/framework/config/dit_config.h"
+#include "xllm-omni/core/framework/config/dit_model_config.h"
 #include "xllm-omni/core/framework/model_context/dit_model_context.h"
 #include "xllm-omni/core/framework/model_policy/dit_model_policy.h"
 #include "xllm-omni/core/framework/model_policy/registry.h"
@@ -33,10 +33,10 @@ class QwenImageEditPolicy final : public DiTModelPolicy {
   void configure_pipeline(const DiTModelContext& context,
                           DiTPipelineOptions& options) const override {
     require_eager_single_request("Python Qwen Image Edit");
-    const DiTConfig& config = DiTConfig::get_instance();
+    const DiTModelConfig& config = DiTModelConfig::get_instance();
     const DiTParallelArgs& parallel = context.parallel;
-    CHECK(!config.dit_sparse_attention_enabled() &&
-          !config.dit_laser_attention_enabled())
+    CHECK(!config.kernel.dit_sparse_attention_enabled() &&
+          !config.kernel.dit_laser_attention_enabled())
         << "Python Qwen Image Edit requires dense attention";
     CHECK(context.loader.get_quant_args("transformer").quant_method().empty())
         << "Python Qwen Image Edit requires floating point weights";
@@ -48,8 +48,8 @@ class QwenImageEditPolicy final : public DiTModelPolicy {
           (parallel.sizes.sp == 1 || parallel.sp.get() != nullptr))
         << "Python Qwen Image Edit requires the configured TP and SP groups";
 
-    options.kwargs["vae_image_size"] = config.dit_vae_image_size();
-    options.kwargs["vae_tiling"] = config.dit_enable_vae_tiling();
+    options.kwargs["vae_image_size"] = config.vae.dit_vae_image_size();
+    options.kwargs["vae_tiling"] = config.vae.dit_enable_vae_tiling();
   }
 
   DiTRequestPolicy make_request_policy(

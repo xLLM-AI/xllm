@@ -149,7 +149,6 @@ Current support covers ordinary non-PD text inference with prefix caching enable
 | `ep_size` | `int32` | `1` | Expert parallel size for MoE models. |
 | `cp_size` | `int32` | `1` | Context parallel size. Backend and model support is required; `1` disables context parallelism. |
 | `kv_split_size` | `int32` | `1` | KV Cache split width. `0` falls back to `cp_size` (legacy). `1` disables KV split: each CP rank stores the full KV and skips the prefix AllGather. Other K values (K divides `cp_size`) shard KV across K ranks while token-CP still uses `cp_size`. |
-| `tp_size` | `int64` | `1` | Tensor parallelism size. Only used for DiT models. |
 | `communication_backend` | `string` | `"hccl"` | NPU communication backend, for example `lccl` or `hccl`. Uses `hccl` when DP is enabled. |
 | `enable_mm_encoder_dp` | `bool` | `false` | Whether to enable encoder data parallelism for multimodal models. |
 | `enable_multi_stream_parallel` | `bool` | `false` | Whether to enable computation/communication parallelism with two streams and two micro batches in the prefill stage. See [Multi-Stream Parallelism](/en/features/multi_streams/). |
@@ -251,20 +250,35 @@ Current support covers ordinary non-PD text inference with prefix caching enable
 | `npu_kernel_backend` | `string` | `"AUTO"` | NPU kernel backend. Supported values: `AUTO`, `TORCH`. |
 | `enable_fused_mc2` | `int32` | `-1` | Fused MC2 mode for NPU. `-1` uses the auto default, `0` disables fused MC2, positive values enable dense matmul-allreduce, `1` uses DispatchFFNCombine for MoE, `2` uses DispatchGmmCombineDecode for MoE. |
 
-## DiTConfig
+## DiTModelConfig
+
+These options are available when serving a diffusion checkpoint with xLLM-Omni. Use the same top-level keys in the JSON configuration file.
+
+Omit `--tp_size` when launching a language model. The server derives tensor parallelism from the worker topology.
+
+### Model options
 
 | Parameter | Type | Default | Description |
 |:----------|:-----|:--------|:------------|
+| `max_requests_per_batch` | `int32` | `1` | Maximum number of requests per batch. |
+| `dit_generation_image_area_max` | `int64` | `0` | Maximum allowed image area (`width * height`) for image generation requests. `0` means no limit. |
+| `dit_online_quantization` | `string` | `"none"` | Online DiT quantization mode. `none` disables online quantization. `w8a8_dynamic` loads the original floating-point checkpoint and applies W8A8 to the attention and FFN projections in the main DiT blocks, with BF16 projection outputs. Available for Python Wan2.1 I2V 14B (FFN down projections stay in BF16) and MiniMax-H3 T2VA (`dit_h3_task_type=fl2va`, text-only requests) on Ascend NPU and Ref2VA (`dit_h3_task_type=ref2va`) on Ascend A3 under the respective parallelism requirements. |
+
+### DiTParallelConfig
+
+| Parameter | Type | Default | Description |
+|:----------|:-----|:--------|:------------|
+| `tp_size` | `int64` | `1` | Tensor parallelism size. Only used for DiT models. |
 | `sp_size` | `int32` | `1` | Sequence parallelism size. |
 | `cfg_size` | `int32` | `1` | Classifier-free guidance parallelism size. |
 | `vae_size` | `int32` | `1` | VAE patch parallelism size. |
 | `text_encoder_tp_size` | `int32` | `1` | Text encoder tensor parallelism size. |
-| `max_requests_per_batch` | `int32` | `1` | Maximum number of requests per batch. |
-| `enable_cache_dit` | `bool` | `false` | Enable optional Cache-DiT for Python eager FLUX.1-dev, FLUX.1 Fill, FLUX.1 Canny, MiniMax-H3 T2VA, MiniMax-H3 Ref2VA on supported 4- or 8-NPU Ascend 910B2 or 4-, 8-, or 16-NPU Ascend A3 layouts, and Wan2.1 / Wan2.2 I2V. Requires resident weights. |
-| `cache_dit_config` | `string` | `""` | JSON file containing Cache-DiT parameter overrides. Request fields override these values. |
 | `dit_sp_communication_overlap` | `bool` | `true` | Whether to overlap communication and computation for sequence parallelism. |
-| `dit_generation_image_area_max` | `int64` | `0` | Maximum allowed image area (`width * height`) for image generation requests. `0` means no limit. |
-| `dit_h3_task_type` | `string` | `"fl2va"` | MiniMax-H3 task type: `fl2va` or `ref2va`. |
+
+### DiTVideoConfig
+
+| Parameter | Type | Default | Description |
+|:----------|:-----|:--------|:------------|
 | `dit_video_max_jobs` | `int32` | `64` | Maximum number of active and retained video jobs per server. |
 | `dit_video_inputs_mib` | `int32` | `1024` | Per-server budget for queued uploads and prepared input tensors in MiB. |
 | `dit_video_results_mib` | `int32` | `1024` | Per-server memory budget for retained MP4s in MiB. |
@@ -273,16 +287,39 @@ Current support covers ordinary non-PD text inference with prefix caching enable
 | `dit_video_encoder_parallel` | `string` | `auto` | Shared encoder only. `auto` uses the widest single group compatible with the attention heads and world size. `fold` uses all TP × SP ranks. With groups of `text_encoder_tp_size` ranks, `tp` uses the first group, `replicate` runs the same prompt on every group and `dp` distributes concurrent prompts across groups. |
 | `dit_video_encoder_offload` | `string` | `auto` | Shared encoder weights. `auto` considers device memory, task, quantization and sharding. `always` returns weights to CPU after encoding. `never` keeps them resident. |
 | `dit_video_conditioning_cache_mib` | `uint64` | `256` | Host cache budget in MiB per encoder. Shared mode caches visual inputs on the host and allows the same budget per worker for embeddings. `0` disables reuse. |
-| `dit_vae_decode_dtype` | `string` | `"fp32"` | Video VAE decode precision. Python Wan I2V accepts `fp32` or `bf16` for `post_quant_conv` and the decoder. Encoding uses FP32. BF16 can change output pixels. Python MiniMax-H3 accepts `fp32` or `fp16`. FP16 uses NPU autocast and requires `dit_minimax_h3_vae_decoder_partition=false`. Audio precision is independent. Other models accept only `fp32`. |
-| `dit_online_quantization` | `string` | `"none"` | Online DiT quantization mode. `none` disables online quantization. `w8a8_dynamic` loads the original floating-point checkpoint and applies W8A8 to the attention and FFN projections in the main DiT blocks, with BF16 projection outputs. Available for Python Wan2.1 I2V 14B (FFN down projections stay in BF16) and MiniMax-H3 T2VA (`dit_h3_task_type=fl2va`, text-only requests) on Ascend NPU and Ref2VA (`dit_h3_task_type=ref2va`) on Ascend A3 under the respective parallelism requirements. |
-| `dit_minimax_h3_rainfusion_enabled` | `bool` | `false` | Enable Python MiniMax-H3 RainFusion with TileLang. T2VA (`fl2va` without keyframes) uses the existing 4- or 8-rank FL2VA topologies on Ascend A2 or A3. Ref2VA supports TP2/SP2/VAE4, TP2/SP4/VAE8, TP4/SP2/VAE8 and TP8/SP1/VAE8 on 910B2, or TP2/SP8/VAE16 on A3. Eligible 50-step requests use sparse attention at zero-based steps `[8, 36)`. FL2VA keyframes, other step counts and unsupported token geometries use dense attention. |
-| `dit_minimax_h3_rainfusion_wide` | `bool` | `false` | Requires `dit_minimax_h3_rainfusion_enabled=true` and `fl2va`. Extend the T2VA sparse window to `[4, 46)`. Both windows approximate dense attention; the wider window may further reduce quality. |
-| `dit_minimax_h3_vae_decoder_partition` | `bool` | `false` | Partition the MiniMax-H3 video VAE decoder blocks between TP2 peers on the PyTorch Ref2VA path. Requires A3, TP2/SP8/VAE16, and adjacent VAE ranks within each TP2 pair. |
-| `dit_enable_vae_tiling` | `bool` | `false` | Enable VAE tiling for Qwen-Image-Edit and Edit Plus. |
-| `dit_vae_image_size` | `int64` | `1048576` | Target pixel area per reference image for the Qwen-Image-Edit and Edit Plus VAE. |
+
+### DiTKernelConfig
+
+| Parameter | Type | Default | Description |
+|:----------|:-----|:--------|:------------|
+| `dit_laser_attention_enabled` | `bool` | `false` | Enable the MindIE-SD laser attention kernel for supported DiT pipelines on Ascend NPU. |
 | `dit_sparse_attention_enabled` | `bool` | `false` | Enable MindIE-SD RainFusion for Wan2.1 I2V. Wan2.2 requires dense attention. |
 | `dit_sparse_attention_sparsity` | `double` | `0.5` | Target fraction of blocks to drop in `[0.0, 1.0)`. `0.0` selects dense attention. First-frame protection can reduce the actual sparsity in MindIE-SD. |
 | `dit_sparse_attention_pool_size` | `int64` | `128` | Wan2.1 RainFusion requires blocks of `128` tokens. |
 | `dit_sparse_attention_sparse_start_step` | `int64` | `0` | Sparse attention step index to start sparse attention. Steps before this use dense attention. |
 | `dit_sparse_attention_version` | `string` | `"rain_fusion"` | Wan2.1 maps `rain_fusion` to MindIE-SD `rf_v2` and `sparse_attention` to `rf_v3`. |
 | `dit_sparse_attention_mask_refresh_steps` | `int64` | `1` | Wan2.1 RainFusion recomputes the mask on each call. Set this to `1`. |
+
+### DiTVaeConfig
+
+| Parameter | Type | Default | Description |
+|:----------|:-----|:--------|:------------|
+| `dit_vae_decode_dtype` | `string` | `"fp32"` | Video VAE decode precision. Python Wan I2V accepts `fp32` or `bf16` for `post_quant_conv` and the decoder. Encoding uses FP32. BF16 can change output pixels. Python MiniMax-H3 accepts `fp32` or `fp16`. FP16 uses NPU autocast and requires `dit_minimax_h3_vae_decoder_partition=false`. Audio precision is independent. Other models accept only `fp32`. |
+| `dit_vae_image_size` | `int64` | `1048576` | Target pixel area per reference image for the Qwen-Image-Edit and Edit Plus VAE. |
+| `dit_enable_vae_tiling` | `bool` | `false` | Enable VAE tiling for Qwen-Image-Edit and Edit Plus. |
+
+### MiniMaxH3Config
+
+| Parameter | Type | Default | Description |
+|:----------|:-----|:--------|:------------|
+| `dit_h3_task_type` | `string` | `"fl2va"` | MiniMax-H3 task type: `fl2va` or `ref2va`. |
+| `dit_minimax_h3_rainfusion_enabled` | `bool` | `false` | Enable Python MiniMax-H3 RainFusion with TileLang. T2VA (`fl2va` without keyframes) uses the existing 4- or 8-rank FL2VA topologies on Ascend A2 or A3. Ref2VA supports TP2/SP2/VAE4, TP2/SP4/VAE8, TP4/SP2/VAE8 and TP8/SP1/VAE8 on 910B2, or TP2/SP8/VAE16 on A3. Eligible 50-step requests use sparse attention at zero-based steps `[8, 36)`. FL2VA keyframes, other step counts and unsupported token geometries use dense attention. |
+| `dit_minimax_h3_rainfusion_wide` | `bool` | `false` | Requires `dit_minimax_h3_rainfusion_enabled=true` and `fl2va`. Extend the T2VA sparse window to `[4, 46)`. Both windows approximate dense attention; the wider window may further reduce quality. |
+| `dit_minimax_h3_vae_decoder_partition` | `bool` | `false` | Partition the MiniMax-H3 video VAE decoder blocks between TP2 peers on the PyTorch Ref2VA path. Requires A3, TP2/SP8/VAE16, and adjacent VAE ranks within each TP2 pair. |
+
+### CacheDiTOptions
+
+| Parameter | Type | Default | Description |
+|:----------|:-----|:--------|:------------|
+| `enable_cache_dit` | `bool` | `false` | Enable optional Cache-DiT for Python eager FLUX.1-dev, FLUX.1 Fill, FLUX.1 Canny, MiniMax-H3 T2VA, MiniMax-H3 Ref2VA on supported 4- or 8-NPU Ascend 910B2 or 4-, 8-, or 16-NPU Ascend A3 layouts, and Wan2.1 / Wan2.2 I2V. Requires resident weights. |
+| `cache_dit_config` | `string` | `""` | JSON file containing Cache-DiT parameter overrides. Request fields override these values. |

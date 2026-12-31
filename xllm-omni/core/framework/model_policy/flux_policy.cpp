@@ -18,7 +18,7 @@ limitations under the License.
 #include <cmath>
 #include <cstdint>
 
-#include "xllm-omni/core/framework/config/dit_config.h"
+#include "xllm-omni/core/framework/config/dit_model_config.h"
 #include "xllm-omni/core/framework/model_context/dit_model_context.h"
 #include "xllm-omni/core/framework/model_policy/dit_model_policy.h"
 #include "xllm-omni/core/framework/model_policy/registry.h"
@@ -44,17 +44,17 @@ class FluxPolicy final : public DiTModelPolicy {
   CacheDiTMode cache_dit_mode() const override {
     // Always install the cache reduction callback. Only enabled services
     // import Cache-DiT during pipeline construction.
-    return DiTConfig::get_instance().enable_cache_dit()
+    return DiTModelConfig::get_instance().cache.enable_cache_dit()
                ? CacheDiTMode::PRELOAD
                : CacheDiTMode::ON_DEMAND;
   }
 
   void configure_pipeline(const DiTModelContext& context,
                           DiTPipelineOptions& /*options*/) const override {
-    const DiTConfig& config = DiTConfig::get_instance();
-    CHECK(!config.dit_laser_attention_enabled())
+    const DiTModelConfig& config = DiTModelConfig::get_instance();
+    CHECK(!config.kernel.dit_laser_attention_enabled())
         << "Python FLUX.1 requires dit_laser_attention_enabled=false";
-    CHECK(!config.dit_sparse_attention_enabled())
+    CHECK(!config.kernel.dit_sparse_attention_enabled())
         << "Python FLUX.1 requires dense attention";
     require_eager_single_request("Python FLUX.1");
     CHECK_EQ(context.parallel.world_size, 1)
@@ -65,7 +65,7 @@ class FluxPolicy final : public DiTModelPolicy {
 
   DiTRequestPolicy make_request_policy(
       const xllm::Options& options) const override {
-    if (!DiTConfig::get_instance().enable_cache_dit()) {
+    if (!DiTModelConfig::get_instance().cache.enable_cache_dit()) {
       return DiTRequestPolicy(validate_request);
     }
     xllm::JsonReader reader;

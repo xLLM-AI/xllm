@@ -26,8 +26,7 @@ DEFINE_bool(enable_vmm_weights,
 
 DEFINE_bool(enable_rolling_load,
             false,
-            "Budget NPU weight memory for a limited number of decoder layers. "
-            "Python DiT requires this option to be disabled.");
+            "Budget NPU weight memory for a limited number of decoder layers.");
 
 DEFINE_int32(rolling_load_num_cached_layers,
              2,

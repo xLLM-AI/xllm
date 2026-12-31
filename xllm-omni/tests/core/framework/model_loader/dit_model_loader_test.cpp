@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "xllm-omni/core/framework/model_loader/dit_model_loader.h"
 
+#include <gflags/gflags.h>
 #include <gtest/gtest.h>
 
 #include <cstdint>
@@ -22,6 +23,7 @@ limitations under the License.
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <nlohmann/json.hpp>
 #include <string>
 #include <variant>
 #include <vector>
@@ -85,7 +87,7 @@ TEST_F(DiTModelLoaderTest, LoadsIndexedDiffusionModelWithoutRootConfig) {
   })json";
 
   EXPECT_TRUE(
-      DiTModelPolicy::validate_checkpoint(model_path_, "minimax-h3").ok());
+      DiTModelPolicy::initialize_config(model_path_, "minimax-h3").ok());
   DiTModelLoader loader(model_path_.string());
   EXPECT_EQ(loader.get_model_type(), "MiniMaxH3ModularPipeline");
 }
@@ -111,7 +113,7 @@ TEST_F(DiTModelLoaderTest, MiniMaxH3ImageResolvesModularComponents) {
     std::ofstream(path / "model.safetensors");
   }
 
-  EXPECT_TRUE(DiTModelPolicy::validate_checkpoint(model_path_, "art").ok());
+  EXPECT_TRUE(DiTModelPolicy::initialize_config(model_path_, "art").ok());
   DiTModelLoader loader(model_path_.string());
   EXPECT_EQ(loader.get_model_type(), "MiniMaxH3ImagePipeline");
   EXPECT_EQ(loader.get_torch_dtype(), "bfloat16");
@@ -200,10 +202,10 @@ TEST_F(DiTModelLoaderTest, FluxEnforcesCheckpointBlockBudgetBeforeInputs) {
   std::filesystem::create_directory(transformer);
   std::ofstream(transformer / "config.json")
       << R"({"num_layers":2,"num_single_layers":3})";
-  auto& config = DiTConfig::get_instance();
-  const bool saved = config.enable_cache_dit();
-  xllm::ScopeGuard restore([&] { config.enable_cache_dit(saved); });
-  config.enable_cache_dit(true);
+  auto& config = DiTModelConfig::get_instance();
+  const bool saved = config.cache.enable_cache_dit();
+  xllm::ScopeGuard restore([&] { config.cache.enable_cache_dit(saved); });
+  config.cache.enable_cache_dit(true);
   const auto policy = request_policy("FluxPipeline");
   DiTRequestParams params;
   params.input_params.prompt = "An origami bird";
@@ -232,7 +234,7 @@ TEST_F(DiTModelLoaderTest, Flux2KleinTakesTextInsteadOfPromptEmbeddings) {
 }
 
 TEST_F(DiTModelLoaderTest, MiniMaxH3AliasChecksReferencesForConfiguredTask) {
-  auto& config = DiTConfig::get_instance();
+  auto& config = MiniMaxH3Config::get_instance();
   const std::string saved = config.dit_h3_task_type();
   xllm::ScopeGuard restore([&] { config.dit_h3_task_type(saved); });
   DiTRequestParams params;
@@ -263,11 +265,11 @@ TEST_F(DiTModelLoaderTest, MiniMaxH3AliasChecksReferencesForConfiguredTask) {
 TEST_F(DiTModelLoaderTest, MiniMaxH3ImageRequiresMatchingModularIndex) {
   std::ofstream(model_path_ / "model_index.json")
       << R"({"_class_name":"MiniMaxH3ImagePipeline"})";
-  EXPECT_EQ(DiTModelPolicy::validate_checkpoint(model_path_, "art").code(),
+  EXPECT_EQ(DiTModelPolicy::initialize_config(model_path_, "art").code(),
             xllm::StatusCode::NOT_FOUND);
   std::ofstream(model_path_ / "modular_model_index.json")
       << R"({"_class_name":"MiniMaxH3ModularPipeline"})";
-  EXPECT_EQ(DiTModelPolicy::validate_checkpoint(model_path_, "art").code(),
+  EXPECT_EQ(DiTModelPolicy::initialize_config(model_path_, "art").code(),
             xllm::StatusCode::INVALID_ARGUMENT);
 }
 
@@ -275,7 +277,7 @@ TEST_F(DiTModelLoaderTest, DetectsRegisteredPipelineWithoutVersion) {
   std::ofstream(model_path_ / "model_index.json")
       << R"({"_class_name":"FluxPipeline"})";
   EXPECT_TRUE(
-      DiTModelPolicy::validate_checkpoint(model_path_, "custom-name").ok());
+      DiTModelPolicy::initialize_config(model_path_, "custom-name").ok());
   DiTModelLoader loader(model_path_.string());
   EXPECT_EQ(loader.get_model_type(), "FluxPipeline");
 }
@@ -285,42 +287,64 @@ TEST_F(DiTModelLoaderTest,
   std::ofstream(model_path_ / "modular_model_index.json")
       << R"({"_class_name":"MiniMaxH3ModularPipeline"})";
   EXPECT_TRUE(
-      DiTModelPolicy::validate_checkpoint(model_path_, "minimax-h3").ok());
+      DiTModelPolicy::initialize_config(model_path_, "minimax-h3").ok());
   DiTModelLoader modular(model_path_.string());
   EXPECT_EQ(modular.get_model_type(), "MiniMaxH3ModularPipeline");
 
   std::ofstream(model_path_ / "model_index.json")
       << R"({"_class_name":"WanImageToVideoPipeline"})";
-  EXPECT_TRUE(DiTModelPolicy::validate_checkpoint(model_path_, "wan").ok());
+  EXPECT_TRUE(DiTModelPolicy::initialize_config(model_path_, "wan").ok());
   DiTModelLoader standard(model_path_.string());
   EXPECT_EQ(standard.get_model_type(), "WanImageToVideoPipeline");
+}
+
+TEST_F(DiTModelLoaderTest, CheckpointSelectsModelOptionsDespiteAlias) {
+  google::FlagSaver flag_saver;
+  auto& h3 = MiniMaxH3Config::get_instance();
+  const std::string saved = h3.dit_h3_task_type();
+  xllm::ScopeGuard restore([&] { h3.dit_h3_task_type(saved); });
+  google::SetCommandLineOption("dit_h3_task_type", "ref2va");
+  const auto index = model_path_ / "model_index.json";
+  std::ofstream(index) << R"({"_class_name":"MiniMaxH3ModularPipeline"})";
+  ASSERT_TRUE(DiTModelPolicy::initialize_config(model_path_, "alias").ok());
+  nlohmann::ordered_json video = nlohmann::ordered_json::object();
+  DiTModelConfig::get_instance().append_config_json(video);
+  EXPECT_EQ(video.at("dit_h3_task_type"), "ref2va");
+  const auto policy = request_policy("MiniMaxH3ModularPipeline");
+  ASSERT_TRUE(policy.video_request_policy);
+  EXPECT_EQ(policy.video_request_policy->task, "ref2va");
+
+  std::ofstream(index) << R"({"_class_name":"Flux2KleinPipeline"})";
+  ASSERT_TRUE(DiTModelPolicy::initialize_config(model_path_, "alias").ok());
+  nlohmann::ordered_json image = nlohmann::ordered_json::object();
+  DiTModelConfig::get_instance().append_config_json(image);
+  EXPECT_FALSE(image.contains("dit_h3_task_type"));
 }
 
 TEST_F(DiTModelLoaderTest, RequiresIndexEvenForRegisteredModelIds) {
   std::ofstream(model_path_ / "config.json") << R"({"model_type":"qwen3"})";
   EXPECT_EQ(
-      DiTModelPolicy::validate_checkpoint(model_path_, "FluxPipeline").code(),
+      DiTModelPolicy::initialize_config(model_path_, "FluxPipeline").code(),
       xllm::StatusCode::NOT_FOUND);
 }
 
 TEST_F(DiTModelLoaderTest, RejectsInvalidOrUnsupportedDiffusionIndexes) {
   const auto path = model_path_ / "model_index.json";
   std::ofstream(path) << "{";
-  EXPECT_EQ(DiTModelPolicy::validate_checkpoint(model_path_, "broken").code(),
+  EXPECT_EQ(DiTModelPolicy::initialize_config(model_path_, "broken").code(),
             xllm::StatusCode::INVALID_ARGUMENT);
   std::ofstream(path) << R"({"_class_name":42})";
-  EXPECT_EQ(DiTModelPolicy::validate_checkpoint(model_path_, "broken").code(),
+  EXPECT_EQ(DiTModelPolicy::initialize_config(model_path_, "broken").code(),
             xllm::StatusCode::INVALID_ARGUMENT);
   std::ofstream(path)
       << R"({"_class_name":"CustomPipeline","_diffusers_version":"0.36.0"})";
-  const auto status =
-      DiTModelPolicy::validate_checkpoint(model_path_, "custom");
+  const auto status = DiTModelPolicy::initialize_config(model_path_, "custom");
   EXPECT_EQ(status.code(), xllm::StatusCode::INVALID_ARGUMENT);
   EXPECT_NE(status.message().find("CustomPipeline"), std::string::npos);
   EXPECT_NE(status.message().find("Flux2KleinPipeline"), std::string::npos);
   RecordProperty("checkpoint_error", status.message());
   EXPECT_TRUE(
-      DiTModelPolicy::validate_checkpoint(model_path_, "FluxPipeline").ok());
+      DiTModelPolicy::initialize_config(model_path_, "FluxPipeline").ok());
 }
 
 TEST_F(DiTModelLoaderTest, RejectsUnsupportedOptionsBeforeWorkerSetup) {
@@ -331,10 +355,10 @@ TEST_F(DiTModelLoaderTest, RejectsUnsupportedOptionsBeforeWorkerSetup) {
       .model_id("FluxPipeline")
       .model_impl("python");
   EXPECT_EQ(DiTModelPolicy::resolve_request(options).required_batch_size, 1);
-  auto& config = DiTConfig::get_instance();
+  auto& config = DiTModelConfig::get_instance();
   EXPECT_DEATH(
       {
-        config.enable_cache_dit(true);
+        config.cache.enable_cache_dit(true);
         DiTModelPolicy::resolve_request(options);
       },
       "Cache-DiT requires .*FluxPipeline");
@@ -347,13 +371,17 @@ TEST_F(DiTModelLoaderTest, RejectsUnsupportedOptionsBeforeWorkerSetup) {
       "WanImageToVideoPipeline");
   EXPECT_DEATH(
       {
-        config.dit_minimax_h3_rainfusion_enabled(true);
+        google::SetCommandLineOption("dit_minimax_h3_rainfusion_enabled",
+                                     "true");
+        DiTModelPolicy::initialize_config(model_path_, options.model_id());
         DiTModelPolicy::resolve_request(options);
       },
       "RainFusion requires Python MiniMax-H3");
   EXPECT_DEATH(
       {
-        config.dit_minimax_h3_vae_decoder_partition(true);
+        google::SetCommandLineOption("dit_minimax_h3_vae_decoder_partition",
+                                     "true");
+        DiTModelPolicy::initialize_config(model_path_, options.model_id());
         DiTModelPolicy::resolve_request(options);
       },
       "dit_minimax_h3_vae_decoder_partition requires Python MiniMax-H3");
@@ -393,13 +421,13 @@ TEST_F(DiTModelLoaderTest, FluxPreloadsCacheOnlyWhenEnabled) {
   std::ofstream(transformer / "model.safetensors");
   std::ofstream(transformer / "config.json") << "{}";
   DiTModelLoader loader(model_path_.string());
-  auto& config = DiTConfig::get_instance();
-  const bool saved = config.enable_cache_dit();
-  xllm::ScopeGuard restore([&] { config.enable_cache_dit(saved); });
-  config.enable_cache_dit(false);
+  auto& config = DiTModelConfig::get_instance();
+  const bool saved = config.cache.enable_cache_dit();
+  xllm::ScopeGuard restore([&] { config.cache.enable_cache_dit(saved); });
+  config.cache.enable_cache_dit(false);
   EXPECT_EQ(pipeline_options(loader, DiTParallelArgs{}).cache_dit,
             CacheDiTMode::ON_DEMAND);
-  config.enable_cache_dit(true);
+  config.cache.enable_cache_dit(true);
   EXPECT_EQ(pipeline_options(loader, DiTParallelArgs{}).cache_dit,
             CacheDiTMode::PRELOAD);
 }
@@ -428,13 +456,13 @@ TEST_F(DiTModelLoaderTest, WanResolvesSparseAttentionAndSpOverlapPerWorker) {
   std::ofstream(model_path_ / "model_index.json")
       << R"({"_class_name":"WanImageToVideoPipeline"})";
   DiTModelLoader loader(model_path_.string());
-  auto& config = DiTConfig::get_instance();
-  const DiTConfig saved = config;
+  auto& config = DiTModelConfig::get_instance();
+  const DiTModelConfig saved = config;
   xllm::ScopeGuard restore([&] { config = saved; });
-  config.dit_sparse_attention_enabled(true);
-  config.dit_sparse_attention_sparse_start_step(3);
-  config.dit_sp_communication_overlap(true);
-  config.enable_cache_dit(true);
+  config.kernel.dit_sparse_attention_enabled(true);
+  config.kernel.dit_sparse_attention_sparse_start_step(3);
+  config.parallel.dit_sp_communication_overlap(true);
+  config.cache.enable_cache_dit(true);
   DiTParallelArgs parallel;
   const auto single = pipeline_options(loader, parallel);
   EXPECT_EQ(single.cache_dit, CacheDiTMode::ON_DEMAND);
@@ -449,18 +477,18 @@ TEST_F(DiTModelLoaderTest, WanResolvesSparseAttentionAndSpOverlapPerWorker) {
       /*rank=*/0, parallel.sizes.sp, torch::kCPU);
   EXPECT_EQ(pipeline_options(loader, parallel).sp_exchange_async,
             parallel.sp.get());
-  config.dit_sp_communication_overlap(false);
-  config.dit_sparse_attention_enabled(false);
+  config.parallel.dit_sp_communication_overlap(false);
+  config.kernel.dit_sparse_attention_enabled(false);
   const auto dense = pipeline_options(loader, parallel);
   EXPECT_EQ(dense.sp_exchange_async, nullptr);
   EXPECT_EQ(dense.kwargs.count("rainfusion"), 0);
 }
 
 TEST_F(DiTModelLoaderTest, WanSelectsExpertsFromCheckpointComponents) {
-  auto& config = DiTConfig::get_instance();
-  const std::string saved = config.dit_vae_decode_dtype();
-  xllm::ScopeGuard restore([&] { config.dit_vae_decode_dtype(saved); });
-  config.dit_vae_decode_dtype("bf16");
+  auto& config = DiTModelConfig::get_instance();
+  const std::string saved = config.vae.dit_vae_decode_dtype();
+  xllm::ScopeGuard restore([&] { config.vae.dit_vae_decode_dtype(saved); });
+  config.vae.dit_vae_decode_dtype("bf16");
   DiTParallelArgs parallel;
   parallel.world_size = 2;
   parallel.sizes.tp = 2;
@@ -498,13 +526,13 @@ TEST_F(DiTModelLoaderTest, SharedVideoEncoderBindsOnlyParticipatingRanks) {
   std::ofstream(model_path_ / "model_index.json")
       << R"({"_class_name":"MiniMaxH3ModularPipeline"})";
   DiTModelLoader loader(model_path_.string());
-  auto& config = DiTConfig::get_instance();
-  const DiTConfig saved = config;
+  auto& config = MiniMaxH3Config::get_instance();
+  const MiniMaxH3Config saved = config;
   xllm::ScopeGuard restore([&] { config = saved; });
   config.dit_h3_task_type("fl2va");
-  config.dit_video_encoder_device("shared");
-  config.dit_video_encoder_parallel("tp");
-  config.dit_vae_decode_dtype("fp16");
+  config.video.dit_video_encoder_device("shared");
+  config.video.dit_video_encoder_parallel("tp");
+  config.vae.dit_vae_decode_dtype("fp16");
   for (int32_t rank : {0, 2}) {
     DiTParallelArgs parallel;
     parallel.rank = rank;
@@ -547,7 +575,7 @@ TEST_F(DiTModelLoaderTest, QwenImageEditLoadsTransformerDtype) {
   EXPECT_EQ(loader.get_torch_dtype(), "bfloat16");
   const auto options = pipeline_options(loader, DiTParallelArgs{});
   EXPECT_EQ(std::get<int64_t>(options.kwargs.at("vae_image_size")),
-            DiTConfig::get_instance().dit_vae_image_size());
+            DiTModelConfig::get_instance().vae.dit_vae_image_size());
   EXPECT_EQ(options.kwargs.count("vae_decode_dtype"), 0);
   EXPECT_FALSE(options.component_quantization.has_value());
   EXPECT_EQ(options.kwargs.count("w8a8_enabled"), 0);
@@ -612,23 +640,23 @@ TEST(DiTModelPolicyTest, ResolvesPythonOnlyDiTWithCustomModelId) {
 }
 
 TEST_F(DiTModelLoaderTest, VideoDecodePrecisionDependsOnPipeline) {
-  auto& config = DiTConfig::get_instance();
-  const std::string saved = config.dit_vae_decode_dtype();
-  xllm::ScopeGuard restore([&] { config.dit_vae_decode_dtype(saved); });
+  auto& config = DiTModelConfig::get_instance();
+  const std::string saved = config.vae.dit_vae_decode_dtype();
+  xllm::ScopeGuard restore([&] { config.vae.dit_vae_decode_dtype(saved); });
 
-  config.dit_vae_decode_dtype("fp32");
+  config.vae.dit_vae_decode_dtype("fp32");
   EXPECT_EQ(request_policy("QwenImageEditPipeline").required_batch_size, 1);
   EXPECT_EQ(request_policy("WanImageToVideoPipeline").required_batch_size, 1);
   EXPECT_TRUE(request_policy("MiniMaxH3ModularPipeline").video_request_policy);
 
-  config.dit_vae_decode_dtype("bf16");
+  config.vae.dit_vae_decode_dtype("bf16");
   EXPECT_EQ(request_policy("WanImageToVideoPipeline").required_batch_size, 1);
   EXPECT_DEATH(request_policy("MiniMaxH3ModularPipeline"),
                "requires Python Wan I2V");
   EXPECT_DEATH(request_policy("QwenImageEditPipeline"),
                "requires Python Wan I2V");
 
-  config.dit_vae_decode_dtype("fp16");
+  config.vae.dit_vae_decode_dtype("fp16");
   if (xllm::Platform::is_npu()) {
     EXPECT_TRUE(
         request_policy("MiniMaxH3ModularPipeline").video_request_policy);
@@ -649,7 +677,7 @@ TEST_F(DiTModelLoaderTest, RejectsUnsupportedVideoDecodeBeforeWorkerSetup) {
   options.model_impl("native");
   EXPECT_FALSE(DiTModelPolicy::resolve_request(options).required_batch_size);
   const auto resolve = [&](const std::string& impl) {
-    DiTConfig::get_instance().dit_vae_decode_dtype("bf16");
+    DiTModelConfig::get_instance().vae.dit_vae_decode_dtype("bf16");
     options.model_impl(impl);
     DiTModelPolicy::resolve_request(options);
   };
@@ -670,7 +698,7 @@ TEST_F(DiTModelLoaderTest,
                                   torch::TensorOptions().device(torch::kCPU),
                                   model_type,
                                   impl};
-    DiTConfig::get_instance().dit_vae_decode_dtype(dtype);
+    DiTModelConfig::get_instance().vae.dit_vae_decode_dtype(dtype);
     DiTModelPolicy::resolve(context);
   };
   EXPECT_DEATH(create("WanImageToVideoPipeline", "fp16", "python"),
@@ -724,12 +752,12 @@ TEST_F(DiTModelLoaderTest, QwenImageEditValidatesPackedLatentsBeforeBatching) {
 }
 
 TEST_F(DiTModelLoaderTest, WanI2VRequiresOneLatentRowPerVaeRank) {
-  auto& config = DiTConfig::get_instance();
-  const int32_t saved = config.vae_size();
-  xllm::ScopeGuard restore([&] { config.vae_size(saved); });
-  config.vae_size(4);
+  auto& config = DiTModelConfig::get_instance();
+  const int32_t saved = config.parallel.vae_size();
+  xllm::ScopeGuard restore([&] { config.parallel.vae_size(saved); });
+  config.parallel.vae_size(4);
   const auto parallel = request_policy("WanImageToVideoPipeline");
-  config.vae_size(1);
+  config.parallel.vae_size(1);
   const auto single = request_policy("WanImageToVideoPipeline");
 
   DiTRequestParams params;
