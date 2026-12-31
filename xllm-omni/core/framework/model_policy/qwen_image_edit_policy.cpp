@@ -66,6 +66,9 @@ class QwenImageEditPolicy final : public DiTModelPolicy {
                    "images"
                  : "Python Qwen Image Edit requires exactly one input image";
     }
+    if (media.contains("mask_image")) {
+      return "Python Qwen Image Edit does not support masks";
+    }
     for (const auto& source : media.entries()) {
       const auto& image = source.tensor;
       if (source.modality != "image" || image.dim() != 3 ||

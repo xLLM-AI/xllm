@@ -45,6 +45,7 @@ LLM 和 VLM 由原生 `xllm` 程序处理。
 `XllmOmniServer` 在服务端口上注册 [`xllm.proto.XllmOmniAPIService`](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/proto/xllm_omni_service.proto)。
 原生 brpc 客户端需要重新生成 stub，改用新服务的 `ImageGeneration` 和 `VideoGeneration` 方法。
 HTTP 客户端继续使用 `/v1/image/generation`、`/v1/video/generation`、`/v1/videos` 和各视频任务路径。
+`ImagesHttp` 负责 `/v1/images` 下的[图像生成与编辑](/zh/basic_usage/openai_api_images/)。
 主服务继续提供 `/v1/models` 和管理接口。`xllm-service` 只需使用主库的协议文件即可编译 `XllmAPIService` 客户端。
 
 [DiT 内部服务](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/proto/dit.proto) 复用原有的 worker 和主节点端口。

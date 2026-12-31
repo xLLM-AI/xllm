@@ -169,10 +169,25 @@ GenerationService::GenerationService(DiTMaster* master,
   if (!DiTConfig::get_instance().dit_video_encoder_device().empty()) {
     video_job_service_ =
         std::make_unique<VideoJobService>(master_, models.front());
+  } else {
+    image_service_ = std::make_unique<ImageService>(master_, models.front());
   }
 }
 
+void GenerationService::process_images(brpc::Controller* ctrl,
+                                       google::protobuf::Closure* done) {
+  brpc::ClosureGuard guard(done);
+  if (!image_service_) {
+    ctrl->http_response().set_status_code(404);
+    return;
+  }
+  image_service_->process(ctrl, guard.release());
+}
+
 void GenerationService::prepare_for_shutdown() {
+  if (image_service_) {
+    image_service_->prepare_for_shutdown();
+  }
   if (video_job_service_) {
     video_job_service_->prepare_for_shutdown();
   }

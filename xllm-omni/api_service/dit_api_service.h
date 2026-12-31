@@ -45,6 +45,11 @@ class DiTAPIService final : public xllm::proto::XllmOmniAPIService {
                        xllm::proto::VideoGenerationResponse* response,
                        ::google::protobuf::Closure* done) override;
 
+  void ImagesHttp(::google::protobuf::RpcController* controller,
+                  const xllm::proto::HttpRequest* request,
+                  xllm::proto::HttpResponse* response,
+                  ::google::protobuf::Closure* done) override;
+
   void AsyncVideoGenerationHttp(::google::protobuf::RpcController* controller,
                                 const xllm::proto::HttpRequest* request,
                                 xllm::proto::HttpResponse* response,

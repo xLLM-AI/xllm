@@ -102,6 +102,9 @@ class MiniMaxH3ImagePolicy final : public DiTModelPolicy {
       return "MiniMax-H3-Image accepts a single positive prompt and optional "
              "reference images";
     }
+    if (input.media_sources.contains("mask_image")) {
+      return "MiniMax-H3-Image does not support masks";
+    }
     if (input.media_sources.size() > 16) {
       return "MiniMax-H3-Image supports at most 16 reference images";
     }

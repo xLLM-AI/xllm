@@ -26,6 +26,8 @@ XllmOmniServer::XllmOmniServer(DiTMaster& master)
 bool XllmOmniServer::run() {
   constexpr const char* kRoutes =
       "v1/image/generation => ImageGenerationHttp,"
+      "v1/images => ImagesHttp,"
+      "v1/images/* => ImagesHttp,"
       "v1/video/generation => VideoGenerationHttp,"
       "v1/videos => AsyncVideoGenerationHttp,"
       "v1/videos/* => AsyncVideoGenerationHttp";
@@ -35,7 +37,7 @@ bool XllmOmniServer::run() {
     return false;
   }
   server_.wait_for_shutdown();
-  // Wake pending video jobs before brpc joins their RPC closures.
+  // Wake pending generation jobs before brpc joins their RPC closures.
   generation_service_.prepare_for_shutdown();
   server_.stop_http();
   return true;
