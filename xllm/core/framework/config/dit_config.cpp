@@ -70,6 +70,52 @@ DEFINE_string(dit_h3_task_type,
               "fl2va",
               "MiniMax-H3 task type: fl2va or ref2va.");
 
+DEFINE_bool(dit_h3_da_enabled,
+            false,
+            "Enable per-request Diffusion Acceleration for MiniMax-H3 "
+            "joint audio-video denoising.");
+
+DEFINE_double(dit_h3_da_threshold,
+              0.3,
+              "Cumulative spectral change threshold that triggers a full "
+              "denoiser refresh.");
+
+DEFINE_double(dit_h3_da_power,
+              3.0,
+              "Frequency exponent of the low-pass spectral gate weight.");
+
+DEFINE_double(dit_h3_da_raic_gain,
+              1.0,
+              "Gain applied to the refresh-anchored integral correction.");
+
+DEFINE_double(dit_h3_da_velocity_gain,
+              0.5,
+              "Damping factor for state-guided velocity extrapolation.");
+
+DEFINE_double(dit_h3_da_error_budget,
+              0.0,
+              "Optional residual-feedback error budget: force a refresh when "
+              "the predicted cumulative relative drift reaches this value "
+              "(0 disables the guard).");
+
+DEFINE_int64(dit_h3_da_warmup_steps,
+             1,
+             "Number of leading steps forced to run the full denoiser.");
+
+DEFINE_int64(dit_h3_da_tail_steps,
+             1,
+             "Number of trailing steps forced to run the full denoiser "
+             "(0 disables the tail safeguard).");
+
+DEFINE_int64(dit_h3_da_max_reuse_steps,
+             0,
+             "Maximum consecutive reuse steps (0 disables the cap).");
+
+DEFINE_bool(dit_h3_da_log_steps,
+            false,
+            "Emit per-request step logs and summary for Diffusion "
+            "Acceleration.");
+
 DEFINE_int64(dit_generation_image_area_max,
              0,
              "Maximum allowed image area (width * height) for image generation "
@@ -139,6 +185,16 @@ void DiTConfig::from_flags() {
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_debug_print);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_laser_attention_enabled);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_h3_task_type);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_h3_da_enabled);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_h3_da_threshold);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_h3_da_power);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_h3_da_raic_gain);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_h3_da_velocity_gain);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_h3_da_error_budget);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_h3_da_warmup_steps);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_h3_da_tail_steps);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_h3_da_max_reuse_steps);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_h3_da_log_steps);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_generation_image_area_max);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_vae_image_size);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_enable_vae_tiling);
@@ -166,6 +222,16 @@ void DiTConfig::from_json(const JsonReader& json) {
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_debug_print);
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_laser_attention_enabled);
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_h3_task_type);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(dit_h3_da_enabled);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(dit_h3_da_threshold);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(dit_h3_da_power);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(dit_h3_da_raic_gain);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(dit_h3_da_velocity_gain);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(dit_h3_da_error_budget);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(dit_h3_da_warmup_steps);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(dit_h3_da_tail_steps);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(dit_h3_da_max_reuse_steps);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(dit_h3_da_log_steps);
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_generation_image_area_max);
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_vae_image_size);
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_enable_vae_tiling);
@@ -208,6 +274,26 @@ void DiTConfig::append_config_json(nlohmann::ordered_json& config_json) const {
       config_json, default_config, dit_laser_attention_enabled);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, dit_h3_task_type);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, dit_h3_da_enabled);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, dit_h3_da_threshold);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, dit_h3_da_power);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, dit_h3_da_raic_gain);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, dit_h3_da_velocity_gain);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, dit_h3_da_error_budget);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, dit_h3_da_warmup_steps);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, dit_h3_da_tail_steps);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, dit_h3_da_max_reuse_steps);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, dit_h3_da_log_steps);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, dit_generation_image_area_max);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(

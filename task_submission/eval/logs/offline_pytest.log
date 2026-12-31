@@ -1,0 +1,18 @@
+﻿============================= test session starts =============================
+platform win32 -- Python 3.14.7, pytest-9.2.0, pluggy-1.7.0 -- C:\Users\86180\AppData\Local\Programs\Python\Python314\python.exe
+rootdir: D:\昇腾活动\xllm
+configfile: pyproject.toml
+plugins: anyio-4.15.1
+collecting ... collected 9 items
+
+xllm\task_submission\tests\test_diffusion_accel_ref.py::test_disabled_zero_cache_and_native_equivalence PASSED [ 11%]
+xllm\task_submission\tests\test_diffusion_accel_ref.py::test_refresh_reuse_and_single_correction PASSED [ 22%]
+xllm\task_submission\tests\test_diffusion_accel_ref.py::test_strict_stage_order_and_verify_mismatch PASSED [ 33%]
+xllm\task_submission\tests\test_diffusion_accel_ref.py::test_peer_refresh_and_request_isolation PASSED [ 44%]
+xllm\task_submission\tests\test_diffusion_accel_ref.py::test_nonfinite_and_invalid_options_fallbacks PASSED [ 55%]
+xllm\task_submission\tests\test_diffusion_accel_ref.py::test_spectral_gate_rejects_high_frequency_noise PASSED [ 66%]
+xllm\task_submission\tests\test_diffusion_accel_ref.py::test_max_reuse_cap_forces_periodic_refresh PASSED [ 77%]
+xllm\task_submission\tests\test_diffusion_accel_ref.py::test_reference_selfcheck_script PASSED [ 88%]
+xllm\task_submission\tests\test_diffusion_accel_ref.py::test_raic_reduces_error_and_error_budget_adds_refresh PASSED [100%]
+
+============================== 9 passed in 0.32s ==============================

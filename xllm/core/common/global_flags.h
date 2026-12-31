@@ -410,6 +410,26 @@ DECLARE_bool(dit_laser_attention_enabled);
 
 DECLARE_string(dit_h3_task_type);
 
+DECLARE_bool(dit_h3_da_enabled);
+
+DECLARE_double(dit_h3_da_threshold);
+
+DECLARE_double(dit_h3_da_power);
+
+DECLARE_double(dit_h3_da_raic_gain);
+
+DECLARE_double(dit_h3_da_velocity_gain);
+
+DECLARE_double(dit_h3_da_error_budget);
+
+DECLARE_int64(dit_h3_da_warmup_steps);
+
+DECLARE_int64(dit_h3_da_tail_steps);
+
+DECLARE_int64(dit_h3_da_max_reuse_steps);
+
+DECLARE_bool(dit_h3_da_log_steps);
+
 DECLARE_bool(use_audio_in_video);
 
 // --- kernel config ---

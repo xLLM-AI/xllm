@@ -1,0 +1,24 @@
+﻿{
+  "ok": true,
+  "checks": {
+    "baseline_all_refresh": true,
+    "baseline_zero_cache": true,
+    "accelerated_reuses_steps": true,
+    "accelerated_has_corrections": true,
+    "budget_guard_triggered": true,
+    "condition_rows_untouched": true
+  },
+  "baseline_forward_calls": 49,
+  "accelerated_forward_calls": 5,
+  "accelerated_reuse_steps": 44,
+  "accelerated_corrections": 2,
+  "budget_guard_reasons": {
+    "cache_not_ready": 1,
+    "error_budget": 15,
+    "max_reuse": 5,
+    "none": 26,
+    "tail": 1,
+    "warmup": 1
+  },
+  "output": "D:\\昇腾活动\\xllm\\task_submission\\eval\\selfcheck_report.json"
+}

@@ -26,6 +26,7 @@ add_subdirectory(sampling)
 add_subdirectory(request)
 add_subdirectory(eplb)
 add_subdirectory(dit_cache)
+add_subdirectory(diffusion_accel)
 add_subdirectory(speculative)
 
 # Manager construction uses the shared VMM allocator backend.

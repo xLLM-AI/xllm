@@ -1,0 +1,16 @@
+{
+  "note": "Default options for the independent DiffusionAccelStrategy. These are starting values only and are NOT a validated acceptance configuration.",
+  "flags": {
+    "dit_h3_task_type": "fl2va",
+    "dit_h3_da_enabled": true,
+    "dit_h3_da_threshold": 0.3,
+    "dit_h3_da_power": 3.0,
+    "dit_h3_da_raic_gain": 1.0,
+    "dit_h3_da_velocity_gain": 0.5,
+    "dit_h3_da_error_budget": 0.0,
+    "dit_h3_da_warmup_steps": 1,
+    "dit_h3_da_tail_steps": 1,
+    "dit_h3_da_max_reuse_steps": 0,
+    "dit_h3_da_log_steps": true
+  }
+}
