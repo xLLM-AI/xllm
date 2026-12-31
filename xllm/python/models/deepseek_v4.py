@@ -15,7 +15,7 @@
 """DeepSeek-V4 Python model (DSA sparse attention, TORCH backend).
 
 Structural port of the C++ ``DeepseekV4ModelImpl`` /
-``DeepseekV4DecoderLayerImpl`` / ``DSAttentionImpl`` (xllm/models/llm/
+``DeepseekV4DecoderLayerImpl`` / ``DSAttentionImpl`` (xllm/models/
 deepseek_v4.h, xllm/core/layers/deepseek_v4_decoder_layer.cpp,
 xllm/core/layers/npu_torch/deepseek_sparse_attention.cpp). Reuses the W8A8
 linear / MLP / MoE / YaRN-RoPE / weight-loader primitives from

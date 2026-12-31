@@ -77,13 +77,14 @@ from xllm.python.model_executor.forward_context import (
 )
 from xllm.python.model_loader import QLinearWeightLoader, StateDictLike
 from xllm.python.models.aux_hidden_capture import AuxHiddenCapture
-from xllm.python.models.base import PyModelBase, pick_config_value
+from xllm.python.models.base import MultimodalEmbeddings, PyModelBase, pick_config_value
 from xllm.python.models.glm5_next_kpool import (
     append_causal_tail,
     gather_index_history,
     pooled_states,
     update_compressed_kpool,
 )
+from xllm.python.models.glm5_next_vision import Glm5NextVisionConfig, Glm5NextVisionModel
 
 if TYPE_CHECKING:
     from xllm.python.attention.backend import ExecutionMetadataSource, LayerCache
@@ -216,14 +217,16 @@ class Glm5NextConfig:
 
     @classmethod
     def from_dict(cls, d: dict[str, Any], parallel_config: dict[str, Any]) -> Glm5NextConfig:
-        # Multimodal full-weight configs nest text-model fields under
-        # "text_config"; single-model configs are flat. Merge text_config into
-        # the top level (without clobbering top-level overrides) so the flat
-        # picks below work for both layouts. Mirrors JsonReader::resolve.
-        dtype = PyModelBase.resolve_dtype(d)
         tc = d.get("text_config")
-        if isinstance(tc, dict):
-            d = {**tc, **d}
+        if isinstance(tc, dict) and d.get("enable_vision"):
+            # Nested VL checkpoints own the decoder fields. Runtime switches
+            # and the executor's explicit dtype come from the outer config.
+            dtype = PyModelBase.resolve_dtype(d if d.get("dtype") or d.get("torch_dtype") else tc)
+            d = {**tc, **{key: d[key] for key in ("enable_mega_moe", "enable_fused_mc2") if key in d}}
+        else:
+            dtype = PyModelBase.resolve_dtype(d)
+            if isinstance(tc, dict):
+                d = {**tc, **d}
 
         hidden = int(pick_config_value(d, "hidden_size", default=4096))
         n_heads = int(pick_config_value(d, "n_heads", "num_attention_heads", default=64))
@@ -2123,6 +2126,75 @@ class Glm5NextForCausalLM(PyModelBase):
         # this cast — the reference's conv1d is also bf16 after .to(dtype).
         self.to(device=self.device, dtype=self.cfg.dtype)
 
+        self.vision_model = None
+        if config.get("enable_vision", False):
+            vision_cfg = Glm5NextVisionConfig.from_dict(config.get("vision_config", config), parallel_config)
+            self.vision_model = Glm5NextVisionModel(vision_cfg).to(device=device, dtype=self.cfg.dtype)
+            text_config = config.get("text_config", config)
+            self.image_token_id = int(config.get("image_token_id", text_config.get("image_token_id", 154854)))
+            model_dir = config.get("model_path")
+            if model_dir:
+                self._load_vision_rotation(model_dir)
+
+    def _load_vision_rotation(self, model_dir: str) -> None:
+        # QuaRot changes the decoder's hidden basis. Vision features need
+        # the same rotation before they can be merged with token embeddings.
+        path = os.path.join(model_dir, "optional", "quarot.safetensors")
+        if not os.path.exists(path):
+            return
+        from safetensors.torch import load_file
+
+        weights = load_file(path)
+        if "global_rotation" not in weights:
+            raise RuntimeError(f"{path} has no 'global_rotation' key")
+        self.hidden_rotation = weights["global_rotation"].to(device=self.device, dtype=self.cfg.dtype)
+
+    def encode(
+        self,
+        pixel_values: torch.Tensor,
+        grid_thw: torch.Tensor,
+    ) -> torch.Tensor:
+        """Encode patches into one row per spatially merged visual token."""
+        if self.vision_model is None:
+            raise RuntimeError("Vision is disabled for this model")
+        return cast("torch.Tensor", self.vision_model(pixel_values, grid_thw))
+
+    def get_input_embeddings(
+        self,
+        input_ids: torch.Tensor,
+        image_embeds: Optional[torch.Tensor] = None,
+        video_embeds: Optional[torch.Tensor] = None,
+    ) -> MultimodalEmbeddings:
+        """Merge still images and video frames in GLM4V prompt order.
+
+        GLM4VPromptProcessor expands both modalities into image_token_id rows.
+        The video token only marks the frame sequence in the original prompt.
+        """
+        # The runner owns packed token rows; the decoder adds its batch axis.
+        input_ids = input_ids.reshape(-1)
+        model = cast("Glm5NextModel", self.model)
+        inputs_embeds = cast("torch.Tensor", model.embed_tokens(input_ids))
+
+        combined = image_embeds
+        if video_embeds is not None:
+            combined = video_embeds if combined is None else torch.cat((combined, video_embeds), dim=0)
+
+        if combined is not None:
+            mask = input_ids == self.image_token_id
+            n_mm_tokens = mask.sum().item()
+            expected = combined.shape[0]
+            if n_mm_tokens != expected:
+                raise ValueError(
+                    f"Multimodal features and tokens do not match: "
+                    f"token_id={self.image_token_id}, tokens={n_mm_tokens}, "
+                    f"features={expected}"
+                )
+            if self.hidden_rotation is not None:
+                combined = combined @ self.hidden_rotation
+            inputs_embeds = inputs_embeds.masked_scatter(mask.unsqueeze(-1), combined.to(inputs_embeds.dtype))
+
+        return MultimodalEmbeddings(inputs_embeds)
+
     def forward(
         self, input_ids: torch.Tensor, position_ids: torch.Tensor, attention_mask: Optional[torch.Tensor] = None
     ) -> torch.Tensor:
@@ -2136,6 +2208,8 @@ class Glm5NextForCausalLM(PyModelBase):
 
     # -- weight loading ---------------------------------------------------
     def load_weights(self, state_dicts: Sequence[StateDictLike]) -> None:
+        if self.vision_model is not None:
+            self.vision_model.load_weights(state_dicts)
         L = QLinearWeightLoader(
             self,
             state_dicts,

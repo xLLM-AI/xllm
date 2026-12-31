@@ -31,7 +31,7 @@ limitations under the License.
 #include "core/framework/speculative/rejection_sampler.h"
 #include "core/util/pybind_helper.h"
 #include "core/util/tensor_helper.h"
-#include "models/llm/py_causal_lm.h"
+#include "models/py_causal_lm.h"
 #include "runtime/forward_params.h"
 #include "util/timer.h"
 #include "util/utils.h"

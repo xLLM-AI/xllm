@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "models/llm/py_causal_lm.h"
+#include "models/py_causal_lm.h"
 
 #include <gtest/gtest.h>
 #include <pybind11/eval.h>
@@ -159,6 +159,20 @@ TEST(PyCausalLMConfigBridgeTest, AscendCheckpointCreatesEngramOffloadGroup) {
                   .attr(/*key=*/"config")[/*key=*/"enable_engram_host_offload"]
                   .cast<bool>());
   EXPECT_EQ(groups, std::vector<std::string>{"engram_tp"});
+}
+
+TEST(PyCausalLMConfigBridgeTest, PassesVisionModeForTheSameModelType) {
+  for (const bool multimodal : {false, true}) {
+    ModelArgs args;
+    args.supports_multimodal(multimodal);
+    PyCausalLM model(make_bridge_model_context("glm5_next", args),
+                     kBridgeTestModelType);
+    py::gil_scoped_acquire gil;
+    EXPECT_EQ(model.python_model()
+                  .attr(/*key=*/"config")[/*key=*/"enable_vision"]
+                  .cast<bool>(),
+              multimodal);
+  }
 }
 
 TEST(PyCausalLMConfigBridgeTest, UsesWorkerEplbInsteadOfGlobalConfig) {

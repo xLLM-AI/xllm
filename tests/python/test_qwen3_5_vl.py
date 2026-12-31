@@ -32,13 +32,8 @@ from xllm.python.model_loader import ParallelLoadContext, ScopedWeightLoader
 from xllm.python.models.aux_hidden_capture import AuxHiddenCapture
 from xllm.python.models.qwen3 import Qwen3Config
 from xllm.python.models.qwen3_5 import Qwen3_5ForCausalLM, Qwen3_5Model
-from xllm.python.models.qwen3_5_vl import Qwen3_5ForConditionalGeneration
-from xllm.python.models.qwen3_vl import (
-    Qwen3VLForConditionalGeneration,
-    Qwen3VLModel,
-    Qwen3VLVisionConfig,
-    Qwen3VLVisionTransformer,
-)
+from xllm.python.models.qwen3_vision import Qwen3VLVisionConfig, Qwen3VLVisionTransformer
+from xllm.python.models.qwen3_vl import Qwen3VLForConditionalGeneration, Qwen3VLModel
 from xllm.python.platform import current_platform
 from xllm.python.registry import get_model_class
 
@@ -70,6 +65,22 @@ class _IdentityVLDecoder(nn.Module):
         mrope_section: list[int] | None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         return hidden, residual
+
+
+def test_qwen3_vl_text_only_skips_vision_graph_and_deepstack() -> None:
+    config = {
+        "enable_vision": False,
+        "hidden_size": 4,
+        "n_heads": 1,
+        "n_layers": 0,
+        "vocab_size": 16,
+        "max_position_embeddings": 16,
+        "mm_deepstack_visual_indexes": [0],
+    }
+    model = Qwen3VLForConditionalGeneration(config, {}, torch.device("cpu"))
+    model.configure_runtime({"enable_graph": True})
+    assert model.vision_model is None
+    assert model.get_input_embeddings(torch.tensor([1, 2])).deepstack_input_embeds == ()
 
 
 def test_deepstack_inputs_survive_interleaved_embedding_preparation() -> None:
@@ -188,8 +199,8 @@ def test_unfused_attention_rejects_invalid_position_layouts(shape: tuple[int, ..
         layer(torch.zeros(shape, dtype=torch.long), torch.zeros(2, 64))
 
 
-def _model() -> Qwen3_5ForConditionalGeneration:
-    model = Qwen3_5ForConditionalGeneration.__new__(Qwen3_5ForConditionalGeneration)
+def _model() -> Qwen3_5ForCausalLM:
+    model = Qwen3_5ForCausalLM.__new__(Qwen3_5ForCausalLM)
     nn.Module.__init__(model)
     model.cfg = SimpleNamespace(hidden_size=4)
     model.image_token_id = 10
@@ -205,12 +216,15 @@ def _model() -> Qwen3_5ForConditionalGeneration:
     return model
 
 
-@pytest.mark.parametrize("name", ["qwen3_5", "qwen3_5_moe", "Qwen3_5ForConditionalGeneration"])
-def test_multimodal_registry_selects_vision_composer(name: str) -> None:
+@pytest.mark.parametrize(
+    "name", ["qwen3_5", "qwen3_5_moe", "Qwen3_5ForConditionalGeneration", "Qwen3_5MoeForConditionalGeneration"]
+)
+def test_qwen35_registry_shares_the_decoder(name: str) -> None:
     if current_platform.device_type() != "npu":
         pytest.skip("Qwen3.5 vision tower currently supports NPU only")
-    assert get_model_class(name) is Qwen3_5ForConditionalGeneration
+    assert get_model_class(name) is Qwen3_5ForCausalLM
     assert get_model_class("qwen3_5_text") is Qwen3_5ForCausalLM
+    assert get_model_class("qwen3_5_moe_text") is Qwen3_5ForCausalLM
 
 
 def test_explicit_image_video_rows_do_not_leak_into_decode() -> None:
@@ -265,10 +279,39 @@ def test_visual_shape_mismatch_does_not_change_decoder_input(shape: tuple[int, i
     torch.testing.assert_close(model.model(tokens, torch.tensor([0, 1])), model.model.embed_tokens(tokens))
 
 
+@pytest.mark.skipif(not current_platform.is_npu() or not torch.npu.is_available(), reason="requires NPU")
+def test_qwen35_text_mode_omits_visual_weights_from_full_checkpoint() -> None:
+    config = {
+        "hidden_size": 128,
+        "n_layers": 1,
+        "n_heads": 2,
+        "n_kv_heads": 1,
+        "layer_types": ["full_attention"],
+        "intermediate_size": 256,
+        "vocab_size": 256,
+        "max_position_embeddings": 64,
+        "mm_num_hidden_layers": 1,
+        "mm_hidden_size": 64,
+        "mm_num_attention_heads": 2,
+        "mm_intermediate_size": 128,
+        "mm_projection_dim": 128,
+        "mm_num_position_embeddings": 16,
+        "mm_patch_size": 2,
+    }
+    device = torch.device("npu:0")
+    text = Qwen3_5ForCausalLM({**config, "enable_vision": False}, {}, device)
+    multimodal = Qwen3_5ForCausalLM({**config, "enable_vision": True}, {}, device)
+    assert text.vision_model is None
+    assert multimodal.vision_model is not None
+    visual_keys = {key for key in multimodal.state_dict() if key.startswith("vision_model.")}
+    assert visual_keys
+    assert text.state_dict().keys() == multimodal.state_dict().keys() - visual_keys
+
+
 def test_qwen35_rejects_deepstack_before_constructing_decoder() -> None:
     with pytest.raises(ValueError, match="DeepStack"):
-        Qwen3_5ForConditionalGeneration(
-            *split_parallel_config({"mm_deepstack_visual_indexes": [1]}), torch.device("cpu")
+        Qwen3_5ForCausalLM(
+            *split_parallel_config({"enable_vision": True, "mm_deepstack_visual_indexes": [1]}), torch.device("cpu")
         )
 
 

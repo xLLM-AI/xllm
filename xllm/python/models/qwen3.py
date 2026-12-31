@@ -285,8 +285,8 @@ class Qwen3DecoderLayer(nn.Module):
         self.mlp.process_weights_after_loading()
 
 
-class Qwen3Model(nn.Module):
-    embedding_rotation: torch.Tensor | None = None
+class Qwen3DecoderBase(nn.Module):
+    """Shared Qwen3 parameters for text and DeepStack decoders."""
 
     def __init__(
         self,
@@ -324,15 +324,22 @@ class Qwen3Model(nn.Module):
         self.norm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, dtype=dtype, device=device)
         self.aux_hidden_capture = AuxHiddenCapture(cfg.layers_to_capture)
 
+    def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
+        if self.embed_tokens is None:
+            raise RuntimeError("input embedding has not been initialized")
+        return self.embed_tokens(input_ids)
+
+
+class Qwen3Model(Qwen3DecoderBase):
+    embedding_rotation: torch.Tensor | None = None
+
     def forward(
         self,
         input_ids: torch.Tensor,
         positions: torch.Tensor,
         mrope_section: list[int] | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-        if self.embed_tokens is None:
-            raise RuntimeError("input embedding has not been initialized")
-        hidden = self.embed_tokens(input_ids)
+        hidden = self.embed_input_ids(input_ids)
         rotation = self.embedding_rotation
         if rotation is not None:
             hidden = (hidden.to(rotation.dtype) @ rotation.T).to(self.norm.weight.dtype)

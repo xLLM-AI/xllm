@@ -10,7 +10,7 @@ cc_library(
     py_model_helper.h
   SRCS
     model_registry.cpp
-    llm/py_causal_lm.cpp
+    py_causal_lm.cpp
     py_model_helper.cpp
   DEPS
     :model

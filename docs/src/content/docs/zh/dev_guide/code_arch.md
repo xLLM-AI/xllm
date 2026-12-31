@@ -81,8 +81,8 @@ title: "代码架构与请求流程"
 │   │   ├── platform/                      # 设备、流、内存与通信接口
 │   │   └── util/                          # 辅助工具
 │   ├── models/                            # C++ 模型注册与实现
-│   │   ├── llm/                           # 语言模型及 Python 模型桥接
-│   │   └── vlm/                           # 视觉语言模型
+│   │   ├── qwen3.h                        # 按模型家族组织的入口，如 Qwen3
+│   │   └── vision/                        # 可复用的视觉编码器
 │   ├── python/                            # Python 模型执行
 │   │   ├── models/                        # Python 模型定义
 │   │   ├── model_executor/                # 执行协调与 eager/graph runner
@@ -394,7 +394,7 @@ POST /v1/chat/completions
 | 关注点 | C++ 模型路径 | Python 模型路径 |
 | --- | --- | --- |
 | 选择方式 | `model_impl` 为空，或 `--model_impl=native` | `--model_impl=python`，同时需要模型和平台支持 |
-| 模型入口 | [`models/model_registry.h`](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/model_registry.h)，可从 [`models/llm/qwen3.h`](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/llm/qwen3.h) 开始阅读 | [`models/llm/py_causal_lm.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/llm/py_causal_lm.cpp)、[`python/registry.py`](https://github.com/xLLM-AI/xllm/blob/main/xllm/python/registry.py) 与 [`python/models/qwen3.py`](https://github.com/xLLM-AI/xllm/blob/main/xllm/python/models/qwen3.py) |
+| 模型入口 | [`models/model_registry.h`](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/model_registry.h)，可从 [`models/qwen3.h`](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/qwen3.h) 开始阅读 | [`models/py_causal_lm.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/py_causal_lm.cpp)、[`python/registry.py`](https://github.com/xLLM-AI/xllm/blob/main/xllm/python/registry.py) 与 [`python/models/qwen3.py`](https://github.com/xLLM-AI/xllm/blob/main/xllm/python/models/qwen3.py) |
 | 执行方式 | [`core/runtime/`](https://github.com/xLLM-AI/xllm/tree/main/xllm/core/runtime) 中的基础 executor 和设备专用 executor | [`py_executor_impl.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/runtime/py_executor_impl.cpp) 桥接到 [`ModelExecutor`](https://github.com/xLLM-AI/xllm/blob/main/xllm/python/model_executor/executor.py) 及其 runner |
 | 层与算子 | `core/layers/`、`core/kernels/`、`core/platform/`、`xllm-kernel/csrc/npu/` | `python/layers/`、`python/attention/`、`python/kernels_cuda/`、`xllm-kernel/python/xllm_kernel/ops/` |
 | 权重加载 | `core/framework/model_loader/`、`core/framework/state_dict/` 及模型/层的 loader | C++ 模型桥接、`python/model_loader/` 及模型自身的加载逻辑 |

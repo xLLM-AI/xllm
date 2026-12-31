@@ -53,7 +53,7 @@ limitations under the License.
 #include "core/runtime/speculative_worker_impl.h"
 #include "core/util/scope_guard.h"
 #include "core/util/tensor_helper.h"
-#include "models/llm/deepseek_v4.h"
+#include "models/deepseek_v4.h"
 #include "models/model_registry.h"
 #include "tests/npu_test_environment.h"
 

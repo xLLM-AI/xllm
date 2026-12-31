@@ -29,6 +29,7 @@ limitations under the License.
 #include "core/framework/config/kernel_config.h"
 #include "core/framework/config/model_config.h"
 #include "core/framework/model/model_args.h"
+#include "core/framework/parallel_state/process_group.h"
 #include "core/util/json_reader.h"
 #include "core/util/scope_guard.h"
 
@@ -54,6 +55,59 @@ TEST(ModelRegistryTest, PythonModelsExposeLoadersAndImageProcessors) {
   EXPECT_NE(ModelRegistry::get_multimodal_processor_factory("glm4v"), nullptr);
   EXPECT_NE(ModelRegistry::get_multimodal_processor_factory("kimi_k25"),
             nullptr);
+}
+
+TEST(ModelRegistryTest, Qwen25VLOnlyReplacesMaskedEmbeddingRows) {
+  const auto factory = ModelRegistry::get_causal_factory(
+      "qwen2_5_vl", "native", /*multimodal=*/true);
+  ASSERT_TRUE(factory);
+
+  ProcessGroup group(/*rank=*/0, /*world_size=*/1, torch::Device(torch::kCPU));
+  ParallelArgs parallel(/*rank=*/0, /*world_size=*/1, &group);
+  parallel.tp_group_ = &group;
+  ModelArgs args;
+  args.model_type("qwen2_5_vl");
+  args.supports_multimodal(true);
+  args.embedding_mode(true);
+  args.hidden_size(4);
+  args.n_heads(1);
+  args.n_layers(0);
+  args.vocab_size(8);
+  args.mm_num_channels(3);
+  args.mm_hidden_size(4);
+  args.mm_head_dim(4);
+  args.mm_projection_dim(4);
+  args.mm_patch_size(2);
+  args.mm_temporal_patch_size(1);
+  args.mm_spatial_merge_size(2);
+  args.mm_image_merge_size(2);
+  ModelContext context(
+      parallel,
+      args,
+      QuantArgs(),
+      torch::TensorOptions().device(torch::kCPU).dtype(torch::kFloat32));
+  context.set_enable_return_mm_full_embeddings(true);
+  auto model = factory(context);
+  model->get_word_embedding()->weight().fill_(1.0f);
+
+  ModelParams params(/*is_multimodal=*/true);
+  const auto tokens = torch::tensor({1, 2, 3}, torch::kLong);
+  const auto image = torch::full({1, 4}, 2.0f);
+  const auto video = torch::full({1, 4}, 3.0f);
+  params.multimodal->mm_data = MMBatchData(MMType::IMAGE | MMType::VIDEO,
+                                           {{"image|embedding", image},
+                                            {"image|mask", tokens == 2},
+                                            {"video|embedding", video},
+                                            {"video|mask", tokens == 3}});
+  const auto merged = model->get_input_embeddings(tokens, params);
+  EXPECT_TRUE(
+      torch::equal(merged, torch::cat({torch::ones({1, 4}), image, video})));
+  EXPECT_TRUE(torch::equal(
+      model->pooler(merged, torch::tensor({2}, torch::kLong)), merged));
+
+  ModelParams text(/*is_multimodal=*/true);
+  EXPECT_TRUE(torch::equal(model->get_input_embeddings(tokens, text),
+                           torch::ones({3, 4})));
 }
 
 TEST(ModelRegistryTest, ExtensionModelUsesTorchRouting) {

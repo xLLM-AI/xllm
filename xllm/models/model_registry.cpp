@@ -33,8 +33,8 @@ limitations under the License.
 #include "core/framework/model/model_type.h"
 #include "core/framework/model_loader/hf_model_config.h"
 #include "core/platform/platform.h"
-#include "llm/py_causal_lm.h"
-#include "models.h"
+#include "models/models.h"
+#include "models/py_causal_lm.h"
 #include "processors/cacheable_multimodal_processor.h"
 #include "processors/multimodal_processor_pipeline.h"
 #include "processors/text_prompt_processor.h"
@@ -510,9 +510,6 @@ std::unique_ptr<CausalLM> create_llm_model(const ModelContext& context) {
 
   if (is_python) {
     if (multimodal) {
-      if (is_glm5_next_target_model_type(model_type)) {
-        resolved_name = "glm5_next_vl";
-      }
       return std::make_unique<PyCausalLM>(context, std::move(resolved_name));
     }
 #if defined(USE_CUDA) || defined(USE_NPU)

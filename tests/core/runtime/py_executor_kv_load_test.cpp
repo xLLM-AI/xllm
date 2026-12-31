@@ -27,7 +27,7 @@ limitations under the License.
 #include "core/platform/layer_synchronizer.h"
 #include "core/runtime/py_executor_impl.h"
 #include "core/util/scope_guard.h"
-#include "models/llm/py_causal_lm.h"
+#include "models/py_causal_lm.h"
 
 namespace py = pybind11;
 

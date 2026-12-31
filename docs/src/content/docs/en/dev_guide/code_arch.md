@@ -83,8 +83,8 @@ entry is **`xllm/entrypoints/xllm.cpp`**, inside the source directory.
 │   │   ├── platform/                      # Devices, streams, memory, and communication APIs
 │   │   └── util/                          # Supporting utilities
 │   ├── models/                            # C++ model registration and implementations
-│   │   ├── llm/                           # Language models and Python model bridge
-│   │   └── vlm/                           # Vision-language models
+│   │   ├── qwen3.h                        # Model entry points by family, e.g. Qwen3
+│   │   └── vision/                        # Reusable vision encoders
 │   ├── python/                            # Python model execution
 │   │   ├── models/                        # Python model definitions
 │   │   ├── model_executor/                # Execution coordination and eager/graph runners
@@ -461,7 +461,7 @@ worker coordination, and sampling remain in C++.
 | Area | C++ model path | Python model path |
 | --- | --- | --- |
 | Selection | Empty `model_impl` or `--model_impl=native` | `--model_impl=python`, subject to model/platform support |
-| Model entry | [`models/model_registry.h`](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/model_registry.h) and [`models/llm/qwen3.h`](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/llm/qwen3.h) as a reading example | [`models/llm/py_causal_lm.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/llm/py_causal_lm.cpp), [`python/registry.py`](https://github.com/xLLM-AI/xllm/blob/main/xllm/python/registry.py), and [`python/models/qwen3.py`](https://github.com/xLLM-AI/xllm/blob/main/xllm/python/models/qwen3.py) |
+| Model entry | [`models/model_registry.h`](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/model_registry.h) and [`models/qwen3.h`](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/qwen3.h) as a reading example | [`models/py_causal_lm.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/py_causal_lm.cpp), [`python/registry.py`](https://github.com/xLLM-AI/xllm/blob/main/xllm/python/registry.py), and [`python/models/qwen3.py`](https://github.com/xLLM-AI/xllm/blob/main/xllm/python/models/qwen3.py) |
 | Execution | [`core/runtime/`](https://github.com/xLLM-AI/xllm/tree/main/xllm/core/runtime): base and device-specific executors | [`py_executor_impl.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/runtime/py_executor_impl.cpp) bridges to [`ModelExecutor`](https://github.com/xLLM-AI/xllm/blob/main/xllm/python/model_executor/executor.py) and its runners |
 | Layers and operators | `core/layers/`, `core/kernels/`, `core/platform/`, `xllm-kernel/csrc/npu/` | `python/layers/`, `python/attention/`, `python/kernels_cuda/`, `xllm-kernel/python/xllm_kernel/ops/` |
 | Weights | `core/framework/model_loader/`, `core/framework/state_dict/`, and model/layer loaders | The C++ model bridge plus `python/model_loader/` and model-specific loading |

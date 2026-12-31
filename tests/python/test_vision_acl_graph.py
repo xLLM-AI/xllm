@@ -23,7 +23,7 @@ import torch
 
 from xllm.python.model_executor.runners.vision_acl_graph import VisionAclGraphRunner
 from xllm.python.model_loader import ParallelLoadContext
-from xllm.python.models.qwen3_vl import Qwen3VLVisionConfig, Qwen3VLVisionTransformer
+from xllm.python.models.qwen3_vision import Qwen3VLVisionConfig, Qwen3VLVisionTransformer
 
 _PIXEL_COLUMNS = 8
 
@@ -139,5 +139,6 @@ def test_vision_forward_passes_frame_boundaries_in_order(monkeypatch: pytest.Mon
     block = Mock(side_effect=lambda hidden, *_: hidden)
     monkeypatch.setattr(vision.blocks[0], "forward", block)
     output = vision(torch.ones(24, 12), torch.tensor([[2, 2, 2], [1, 4, 4]]))
-    assert block.call_args.args[1] == [4, 8, 24]
+    # Packed attention offsets start at zero. The NPU binding strips it for CANN.
+    assert block.call_args.args[1] == [0, 4, 8, 24]
     assert output.shape == (6, 4)

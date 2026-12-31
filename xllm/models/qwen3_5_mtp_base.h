@@ -1,0 +1,218 @@
+/* Copyright 2026 The xLLM Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+
+#pragma once
+
+#include <glog/logging.h>
+
+#include <algorithm>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "core/layers/common/linear.h"
+#include "core/layers/qwen3_5_decoder_layer.h"
+#include "models/model_registry.h"
+#include "models/qwen3_hybrid_base.h"
+
+namespace xllm {
+
+namespace qwen3_5_mtp {
+
+inline StateDict get_lm_head_dict(const StateDict& state_dict) {
+  static const std::vector<std::string> kLmHeadPrefixes = {
+      "lm_head.",
+      "model.lm_head.",
+      "language_model.lm_head.",
+      "model.language_model.lm_head."};
+  for (const std::string& prefix : kLmHeadPrefixes) {
+    StateDict sub_dict = state_dict.get_dict_with_prefix(prefix);
+    if (sub_dict.get_tensor("weight").defined() ||
+        sub_dict.get_tensor("qweight").defined()) {
+      return sub_dict;
+    }
+  }
+  return StateDict({}, "");
+}
+
+inline StateDict get_embed_tokens_dict(const StateDict& state_dict) {
+  static const std::vector<std::string> kEmbeddingPrefixes = {
+      "model.language_model.embed_tokens.",
+      "language_model.model.embed_tokens.",
+      "model.embed_tokens.",
+      "embed_tokens."};
+  return state_dict.get_dict_with_prefix(kEmbeddingPrefixes);
+}
+
+}  // namespace qwen3_5_mtp
+
+class Qwen3_5MtpModelImplBase : public Qwen3HybridModelImplBase {
+ public:
+  explicit Qwen3_5MtpModelImplBase(const ModelContext& context)
+      : Qwen3HybridModelImplBase(context) {
+    const torch::TensorOptions& options = context.get_tensor_options();
+    const int32_t n_layers =
+        std::max<int32_t>(static_cast<int32_t>(model_args_.n_layers()), 1);
+
+    pre_fc_norm_embedding_ = register_module(
+        "pre_fc_norm_embedding",
+        layer::Qwen3NextRMSNorm(
+            model_args_.hidden_size(), model_args_.rms_norm_eps(), options));
+    pre_fc_norm_hidden_ = register_module(
+        "pre_fc_norm_hidden",
+        layer::Qwen3NextRMSNorm(
+            model_args_.hidden_size(), model_args_.rms_norm_eps(), options));
+    fc_ = register_module("fc",
+                          layer::ReplicatedLinear(model_args_.hidden_size() * 2,
+                                                  model_args_.hidden_size(),
+                                                  /*bias=*/false,
+                                                  QuantArgs(),
+                                                  options));
+
+    layers_.reserve(n_layers);
+    for (int32_t layer_id = 0; layer_id < n_layers; ++layer_id) {
+      add_decoder_layer(
+          std::make_shared<layer::Qwen3_5DecoderLayerImpl>(context, layer_id));
+    }
+  }
+
+  ModelOutput forward(torch::Tensor tokens,
+                      torch::Tensor positions,
+                      std::vector<KVCache>& kv_caches,
+                      const ModelParams& input_params) override {
+    torch::NoGradGuard no_grad;
+
+    if (dp_size_ > 1 && tokens.sizes() == 0) {
+      tokens = torch::tensor({1}).to(torch::kInt32).to(device_);
+      positions = torch::tensor({0}).to(torch::kInt32).to(device_);
+    }
+
+    layer::AttentionMetadata attn_metadata =
+        layer::AttentionMetadataBuilder::build(
+            input_params,
+            model_args_.enable_mla(),
+            build_attention_mask(input_params),
+            /*device=*/device_);
+    prepare_mrope(positions, attn_metadata);
+
+    torch::Tensor embedding = embed_tokens_(tokens);
+    torch::Tensor hidden = input_params.embedding.input_embedding;
+    if (hidden.defined() == false) {
+      hidden = embedding;
+    }
+
+    embedding = std::get<0>(pre_fc_norm_embedding_->forward(embedding));
+    hidden = std::get<0>(pre_fc_norm_hidden_->forward(hidden));
+    torch::Tensor mtp_hidden = fc_(torch::cat({embedding, hidden}, -1));
+
+    CHECK_EQ(kv_caches.size(), layers_.size());
+    std::optional<torch::Tensor> residual = std::nullopt;
+    if (!input_params.parallel.synchronize_layer(/*layer_idx=*/0)) {
+      return ModelOutput();
+    }
+    for (size_t i = 0; i < layers_.size(); ++i) {
+      mtp_hidden = layers_[i]->forward(mtp_hidden,
+                                       residual,
+                                       positions,
+                                       attn_metadata,
+                                       kv_caches[i],
+                                       input_params);
+    }
+    auto [new_mtp_hidden, new_res] = norm_->forward(mtp_hidden, residual);
+    mtp_hidden = new_mtp_hidden;
+    return ModelOutput(mtp_hidden);
+  }
+
+  void load_state_dict(const StateDict& state_dict) override {
+    embed_tokens_->load_state_dict(
+        qwen3_5_mtp::get_embed_tokens_dict(state_dict));
+    static const std::vector<std::string> kMtpPrefixes = {"mtp.", "model.mtp."};
+    StateDict mtp_dict = state_dict.get_dict_with_prefix(kMtpPrefixes);
+    pre_fc_norm_embedding_->load_state_dict(
+        mtp_dict.get_dict_with_prefix("pre_fc_norm_embedding."));
+    pre_fc_norm_hidden_->load_state_dict(
+        mtp_dict.get_dict_with_prefix("pre_fc_norm_hidden."));
+    fc_->load_state_dict(mtp_dict.get_dict_with_prefix("fc."));
+    for (size_t i = 0; i < layers_.size(); ++i) {
+      layers_[i]->load_state_dict(
+          mtp_dict.get_dict_with_prefix("layers." + std::to_string(i) + "."));
+    }
+    norm_->load_state_dict(mtp_dict.get_dict_with_prefix("norm."));
+  }
+
+  void verify_loaded_weights(const std::string& prefix) const override {
+    CHECK(embed_tokens_->is_weight_loaded())
+        << "Failed to find embedding weights for qwen3.5 mtp draft "
+           "model";
+    CHECK(pre_fc_norm_embedding_->is_weight_loaded())
+        << "Failed to find mtp pre_fc_norm_embedding weights for qwen3.5 mtp "
+           "draft model";
+    CHECK(pre_fc_norm_hidden_->is_weight_loaded())
+        << "Failed to find mtp pre_fc_norm_hidden weights for qwen3.5 mtp "
+           "draft model";
+    CHECK(fc_->is_weight_loaded())
+        << "Failed to find mtp fc weights for qwen3.5 mtp draft "
+           "model";
+    CHECK(norm_->is_weight_loaded())
+        << "Failed to find mtp norm weights for qwen3.5 mtp draft model";
+    for (size_t i = 0; i < layers_.size(); ++i) {
+      layers_[i]->verify_loaded_weights(prefix + "layers." + std::to_string(i) +
+                                        ".");
+    }
+  }
+
+ protected:
+  virtual void prepare_mrope(const torch::Tensor& positions,
+                             layer::AttentionMetadata& attn_metadata) const {
+    UNUSED_PARAMETER(positions);
+    UNUSED_PARAMETER(attn_metadata);
+  }
+
+ private:
+  layer::Qwen3NextRMSNorm pre_fc_norm_embedding_{nullptr};
+  layer::Qwen3NextRMSNorm pre_fc_norm_hidden_{nullptr};
+  layer::ReplicatedLinear fc_{nullptr};
+};
+
+class Qwen3_5MtpForCausalLMImplBase : public Qwen3HybridForCausalLMImplBase {
+ public:
+  void load_model(std::unique_ptr<ModelLoader> loader) {
+    Qwen3HybridForCausalLMImplBase::load_lm_head(loader);
+    for (const std::unique_ptr<StateDict>& state_dict :
+         loader->get_state_dicts()) {
+      model_->load_state_dict(*state_dict);
+    }
+
+    model_->verify_loaded_weights("mtp.");
+    CHECK(lm_head_->is_weight_loaded())
+        << "Failed to find lm_head weights for qwen3.5 mtp draft model";
+  }
+
+  void load_lm_head(const StateDict& state_dict,
+                    const std::string& /*prefix*/) override {
+    lm_head_->load_state_dict(
+        tie_word_embeddings_ ? qwen3_5_mtp::get_embed_tokens_dict(state_dict)
+                             : qwen3_5_mtp::get_lm_head_dict(state_dict));
+  }
+
+ protected:
+  Qwen3_5MtpForCausalLMImplBase(
+      const ModelContext& context,
+      std::shared_ptr<Qwen3_5MtpModelImplBase> mtp_model)
+      : Qwen3HybridForCausalLMImplBase(context, std::move(mtp_model)) {}
+};
+
+}  // namespace xllm

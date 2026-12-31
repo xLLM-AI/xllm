@@ -23,33 +23,33 @@ import torch
 from xllm.python import registry
 
 
-def test_unsupported_model_fails_before_import(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("name", ["qwen3_vl", "qwen3_5", "Qwen3_5MoeForConditionalGeneration"])
+def test_unsupported_model_fails_before_import(monkeypatch: pytest.MonkeyPatch, name: str) -> None:
     import_model = Mock()
     monkeypatch.setattr(registry.current_platform, "device_type", lambda: "cuda")
     monkeypatch.setattr(registry, "import_module", import_model)
 
-    with pytest.raises(NotImplementedError, match="qwen3_vl.*cuda"):
-        registry.get_model_class("qwen3_vl")
+    with pytest.raises(NotImplementedError, match=f"{name}.*cuda"):
+        registry.get_model_class(name)
 
     import_model.assert_not_called()
 
 
 def test_glm_mtp_checkpoint_names_are_registered() -> None:
-    expected = ("xllm.python.models.glm5_2_mtp", "Glm52MtpForCausalLM")
+    expected = registry._ModelPath("xllm.python.models.glm5_2_mtp", "Glm52MtpForCausalLM", "glm5_2_mtp")
 
     assert registry._REGISTRY["GlmMoeDsaMtpForCausalLM"] == expected
     assert registry._REGISTRY["glm_moe_dsa_mtp"] == expected
 
 
-def test_glm5_next_text_and_vl_registry_entries_are_distinct(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_glm5_next_text_and_vl_share_one_model(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(registry.current_platform, "device_type", lambda: "npu")
 
     text_cls = registry.get_model_class("glm5_next")
     assert registry.get_model_class("glm5_next_text") is text_cls
-    vl_cls = registry.get_model_class("glm5_next_vl")
-
+    assert registry.get_model_class("glm5_next_vl") is text_cls
+    assert registry.get_model_class("glm5_3_flash") is text_cls
     assert text_cls.__name__ == "Glm5NextForCausalLM"
-    assert vl_cls.__name__ == "Glm5NextVLModel"
 
 
 @pytest.mark.skipif(

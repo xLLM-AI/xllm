@@ -37,7 +37,8 @@ from xllm.python.model_loader import (
     load_causal_lm_weights,
 )
 from xllm.python.models.aux_hidden_capture import AuxHiddenCapture
-from xllm.python.models.base import PyModelBase, pick_config_value
+from xllm.python.models.base import MultimodalEmbeddings, PyModelBase, pick_config_value
+from xllm.python.models.qwen3_vision import Qwen3VLVisionConfig, Qwen3VLVisionTransformer
 
 
 @dataclass
@@ -361,6 +362,14 @@ class Qwen3_5ForCausalLM(PyModelBase):
 
     def __init__(self, config: dict[str, Any], parallel_config: dict[str, Any], device: torch.device) -> None:
         super().__init__()
+        vision_cfg = None
+        if config.get("enable_vision", False):
+            vision_cfg = Qwen3VLVisionConfig.from_dict({"mm_deepstack_visual_indexes": [], **config})
+            if vision_cfg.deepstack_visual_indexes:
+                raise ValueError("Qwen3.5 VLM does not support DeepStack visual indexes")
+            if vision_cfg.out_hidden_size != config["hidden_size"]:
+                raise ValueError("vision output dimension must match the language model hidden size")
+
         self.cfg = Qwen3_5Config.from_dict(config, parallel_config)
         self.cfg.validate()
         self.model = self.model_cls(self.cfg, device)  # pyright: ignore[reportIncompatibleVariableOverride]
@@ -373,7 +382,47 @@ class Qwen3_5ForCausalLM(PyModelBase):
             device=device,
         )
 
+        self.image_token_id = int(config.get("image_token_id", 248056))
+        self.video_token_id = int(config.get("video_token_id", 248057))
+        self.vision_model = None
+        if vision_cfg is not None:
+            self.vision_model = Qwen3VLVisionTransformer(vision_cfg, device, ParallelLoadContext.from_config(self.cfg))
+
+    def encode(self, pixel_values: torch.Tensor, grid_thw: torch.Tensor) -> torch.Tensor:
+        """Encode image patches or video frames with the shared vision tower."""
+        if self.vision_model is None:
+            raise RuntimeError("Vision is disabled for this model")
+        return cast("torch.Tensor", self.vision_model(pixel_values, grid_thw))
+
+    def get_input_embeddings(
+        self,
+        input_ids: torch.Tensor,
+        image_embeds: torch.Tensor | None = None,
+        video_embeds: torch.Tensor | None = None,
+    ) -> MultimodalEmbeddings:
+        """Merge the current chunk's visual rows selected by the C++ MM gather."""
+        modalities = [(image_embeds, self.image_token_id), (video_embeds, self.video_token_id)]
+        visual_rows = []
+        for embeds, token_id in modalities:
+            if embeds is None:
+                continue
+            indices = (input_ids == token_id).nonzero().flatten()
+            expected_shape = (indices.numel(), self.cfg.hidden_size)
+            if tuple(embeds.shape) != expected_shape:
+                raise ValueError(f"visual embedding shape {tuple(embeds.shape)} does not match {expected_shape}")
+            if expected_shape[0] == 0:
+                continue
+            visual_rows.append((embeds, indices))
+
+        inputs_embeds = self.model.embed_tokens(input_ids)
+        for embeds, indices in visual_rows:
+            # Copy whole token rows; elementwise masked_scatter uses AI CPU on Ascend.
+            inputs_embeds.index_copy_(0, indices, embeds.to(device=inputs_embeds.device, dtype=inputs_embeds.dtype))
+        return MultimodalEmbeddings(inputs_embeds)
+
     def load_weights(self, state_dicts: Sequence[StateDictLike]) -> None:
+        if self.vision_model is not None:
+            self.vision_model.load_weights(ScopedWeightLoader(state_dicts, src_prefixes=("model.visual.",)))
         all_weights = ScopedWeightLoader(
             state_dicts,
             src_prefixes=("model.language_model.", "model.", ""),

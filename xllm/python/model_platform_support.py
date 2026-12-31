@@ -40,7 +40,6 @@ MODEL_PLATFORM_SUPPORT: dict[str, dict[str, bool]] = {
     "glm_loop_mtp": {"cuda": False, "npu": True},
     "glm_loop": {"cuda": False, "npu": True},
     "glm5_next": {"cuda": False, "npu": True},
-    "glm5_next_vl": {"cuda": False, "npu": True},
     "glm5_next_mtp": {"cuda": False, "npu": True},
     "deepseek_v32_mtp": {"cuda": False, "npu": True},
     "deepseek_ocr": {"cuda": False, "npu": True},

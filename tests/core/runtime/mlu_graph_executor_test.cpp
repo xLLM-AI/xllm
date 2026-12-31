@@ -35,7 +35,7 @@ limitations under the License.
 #include "core/kv_cache/storage/kv_cache.h"
 #include "core/runtime/mlu_graph_planner.h"
 #include "mlu_graph_executor_impl.h"
-#include "models/llm/mlu/mtp_topk_state.h"
+#include "models/mlu/mtp_topk_state.h"
 #include "platform/device.h"
 #include "runtime/decode_graph_bucket.h"
 #include "runtime/options.h"

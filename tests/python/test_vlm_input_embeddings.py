@@ -14,6 +14,7 @@
 
 """Per-step visual embeddings must survive interleaved request preparation."""
 
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import create_autospec
 
@@ -28,7 +29,6 @@ from xllm.python.model_executor.forward_context import ForwardContext, forward_c
 from xllm.python.model_executor.runners.eager import EagerRunner
 from xllm.python.models.deepseek_ocr import DeepseekOCRConfig, DeepseekOCRForCausalLM, DeepseekOCRModel
 from xllm.python.models.glm5_next import Glm5NextConfig, Glm5NextForCausalLM, Glm5NextModel
-from xllm.python.models.glm5_next_vl import Glm5NextVLModel
 
 
 @pytest.fixture(autouse=True)
@@ -75,7 +75,7 @@ class _ZeroResidualUpdate(nn.Module):
         return torch.zeros_like(hidden), hidden
 
 
-def _make_vlm(kind: str, device: torch.device) -> DeepseekOCRForCausalLM | Glm5NextVLModel:
+def _make_vlm(kind: str, device: torch.device) -> DeepseekOCRForCausalLM | Glm5NextForCausalLM:
     # Keep the real embedding, decoder forward, mHC and norm. Vision encoding
     # and attention weights are independent of the per-step input contract.
     if kind == "ocr":
@@ -96,7 +96,7 @@ def _make_vlm(kind: str, device: torch.device) -> DeepseekOCRForCausalLM | Glm5N
         # OCR's final fused norm requires the first layer's residual stream.
         model.model.layers = nn.ModuleList([_ZeroResidualUpdate()])
     else:
-        model = Glm5NextVLModel.__new__(Glm5NextVLModel)
+        model = Glm5NextForCausalLM.__new__(Glm5NextForCausalLM)
         nn.Module.__init__(model)
         model.model = Glm5NextModel(
             Glm5NextConfig(hidden_size=4, n_layers=0, n_heads=1, vocab_size=16, dtype=torch.float32),
@@ -161,6 +161,34 @@ def test_explicit_embeddings_accept_chunk_local_rows_without_image_placeholders(
         runner.execute(tokens, positions, metadata, embedding),
         runner.execute(tokens, positions, metadata),
     )
+
+
+def test_glm_vision_rotation_is_only_loaded_for_multimodal_instances(tmp_path: Path) -> None:
+    from safetensors.torch import save_file
+
+    (tmp_path / "optional").mkdir()
+    rotation = torch.eye(4).flip(1)
+    save_file({"global_rotation": rotation}, str(tmp_path / "optional" / "quarot.safetensors"))
+    config = {
+        "model_path": str(tmp_path),
+        "dtype": torch.float32,
+        "hidden_size": 4,
+        "n_layers": 0,
+        "n_heads": 1,
+        "vocab_size": 16,
+        "image_token_id": 3,
+        "vision_config": {"depth": 0, "hidden_size": 8, "num_heads": 1, "out_hidden_size": 4},
+    }
+    device = torch.device("cpu")
+    text = Glm5NextForCausalLM({**config, "enable_vision": False}, {}, device)
+    assert text.vision_model is None
+    assert text.hidden_rotation is None
+
+    multimodal = Glm5NextForCausalLM({**config, "enable_vision": True}, {}, device)
+    image = torch.tensor([[1.0, 2.0, 3.0, 4.0]])
+    video = torch.tensor([[5.0, 6.0, 7.0, 8.0]])
+    merged = multimodal.get_input_embeddings(torch.tensor([3, 3]), image, video)
+    torch.testing.assert_close(merged.input_embedding, torch.tensor([[4.0, 3.0, 2.0, 1.0], [8.0, 7.0, 6.0, 5.0]]))
 
 
 def test_glm_accepts_flat_runner_embeddings_and_preserves_text_wrapper_mask(device: torch.device) -> None:

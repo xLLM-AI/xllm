@@ -114,16 +114,16 @@ def test_config_preserves_tp_defaults_and_nested_text_fields() -> None:
     ],
 )
 def test_vl_nested_entry_merges_runtime_axes_before_moe_defaults(axes: dict[str, int]) -> None:
-    from xllm.python.models.glm5_next_vl import Glm5NextVLModel
-
     config = {
+        "enable_vision": True,
         "dtype": "bfloat16",
         "linear_attn_config": None,
         "text_config": {"num_hidden_layers": 0, "linear_attn_config": {"short_conv_kernel_size": 3}},
         "vision_config": {"depth": 0},
         **axes,
     }
-    model = Glm5NextVLModel(*split_parallel_config(config), torch.device("meta"))
+    model = glm5_next.Glm5NextForCausalLM(*split_parallel_config(config), torch.device("meta"))
+    assert model.vision_model is not None
     expected = glm5_next.Glm5NextConfig.from_dict(*split_parallel_config(config))
     for name in ("tp_size", "tp_rank", "dp_size", "dp_rank", "ep_size", "ep_rank", "moe_tp_size", "moe_tp_rank"):
         assert getattr(model.cfg, name) == getattr(expected, name)

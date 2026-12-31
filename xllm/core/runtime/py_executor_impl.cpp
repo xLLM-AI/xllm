@@ -42,7 +42,7 @@ limitations under the License.
 #include "core/runtime/acl_graph_bucket_policy.h"
 #include "core/runtime/py_attention_metadata.h"
 #include "core/util/pybind_helper.h"
-#include "models/llm/py_causal_lm.h"
+#include "models/py_causal_lm.h"
 #include "models/py_model_helper.h"
 #include "platform/layer_synchronizer.h"
 
