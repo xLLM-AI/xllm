@@ -70,7 +70,7 @@ DiTAPIService → DiTRequestParams → DiTMaster → DiTScheduler
   → DiTBatch → DiTRequest::generate_output() → HTTP callback
 ```
 
-1. [`DiTAPIService`](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/api_service/dit_api_service.cpp) 注册图像和视频路由。请求层解码输入并执行[模型策略](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/core/framework/model/dit_model_policy.cpp)中的校验。
+1. [`DiTAPIService`](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/api_service/dit_api_service.cpp) 注册图像和视频路由。请求层解码输入并执行[模型策略](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/core/framework/model_policy/dit_model_policy.cpp)中的校验。
 2. [`DiTScheduler`](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/core/scheduler/dit_scheduler.cpp) 按生成参数和媒体、张量签名组批。[输入构造器](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/core/framework/batch/dit_forward_input_builder.cpp) 保留命名张量及其参数。
 3. [`DiTWorkerTransport`](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/core/transport/dit_worker_transport.cpp) 在启用共享内存且容量足够时广播生成请求，其他情况使用 RPC。编码和释放命令通过 RPC 只发给持有对应条件数据的 worker 组。
 4. [`DiTWorkerService`](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/core/distributed_runtime/dit_worker_service.cpp) 在绑定设备的线程上执行模型。一次生成包含完整的去噪循环，支持进度检查点的 pipeline 可以在循环内响应取消请求。
@@ -115,7 +115,7 @@ DiTAPIService → DiTRequestParams → DiTMaster → DiTScheduler
 ### MiniMax-H3 的具体边界
 
 MiniMax-H3 在昇腾上使用 `--model_impl=python`。
-[模型策略](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/core/framework/model/dit_model_policy.cpp)
+[模型策略](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/core/framework/model_policy/dit_model_policy.cpp)
 保留 checkpoint 中的模型类型，允许用户自定义 `--model_id`。
 [`PyDiTModel`](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/core/runtime/py_dit_model.cpp)
 为 Python pipeline 提供进程组通信操作。

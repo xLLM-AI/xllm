@@ -25,9 +25,9 @@ limitations under the License.
 #include <utility>
 
 #include "xllm-omni/core/framework/config/dit_config.h"
-#include "xllm-omni/core/framework/model/dit_model_policy.h"
 #include "xllm-omni/core/framework/model_context/dit_model_context.h"
 #include "xllm-omni/core/framework/model_loader/dit_model_loader.h"
+#include "xllm-omni/core/framework/model_policy/dit_model_policy.h"
 #include "xllm-omni/core/runtime/py_dit_model.h"
 #include "xllm-omni/proto/dit.pb.h"
 #include "xllm/core/common/metrics.h"
@@ -67,7 +67,8 @@ void DiTWorker::init_model(const std::string& model_path,
       .parallel = parallel_args_,
       .loader = loader,
       .tensor_options = torch::dtype(dtype).device(device_),
-      .model_type = resolve_dit_model_type(loader.get_model_type(), model_id),
+      .model_type =
+          DiTModelPolicy::resolve_model_type(loader.get_model_type(), model_id),
       .model_impl = model_impl};
   model_ = std::make_unique<PyDiTModel>(context);
   model_->load_model(loader);

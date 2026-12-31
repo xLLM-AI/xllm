@@ -25,6 +25,7 @@ limitations under the License.
 
 #include "xllm-omni/core/distributed_runtime/dit_engine.h"
 #include "xllm-omni/core/framework/config/dit_config.h"
+#include "xllm-omni/core/framework/model_policy/dit_model_policy.h"
 #include "xllm-omni/core/framework/request/dit_request.h"
 #include "xllm/core/common/metrics.h"
 #include "xllm/core/framework/config/service_config.h"
@@ -48,7 +49,7 @@ DiTMaster::DiTMaster(const xllm::Options& options) : xllm::Master(options) {
   CHECK(options_.host_blocks_factor() <= 1.0)
       << "Basic host KV cache offload is not supported by the DiT engine.";
   const auto& config = DiTConfig::get_instance();
-  request_policy_ = resolve_dit_request_policy(options_);
+  request_policy_ = DiTModelPolicy::resolve_request(options_);
   if (request_policy_.required_batch_size.has_value()) {
     CHECK_EQ(config.max_requests_per_batch(),
              *request_policy_.required_batch_size);

@@ -79,6 +79,7 @@ target_link_libraries(xllm_omni PRIVATE
   :omni_config
   :omni_model
   :omni_model_loader
+  :omni_model_policy
   :omni_parallel_state
   :omni_request
   :omni_runtime

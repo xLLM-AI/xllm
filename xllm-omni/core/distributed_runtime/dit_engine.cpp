@@ -24,13 +24,37 @@ limitations under the License.
 
 #include "xllm-omni/core/distributed_runtime/dit_worker_service.h"
 #include "xllm-omni/core/framework/config/dit_config.h"
-#include "xllm-omni/core/framework/model/dit_model_policy.h"
+#include "xllm-omni/core/framework/request/dit_request_state.h"
 #include "xllm/core/common/metrics.h"
 #include "xllm/core/common/types.h"
 #include "xllm/core/runtime/forward_params.h"
 #include "xllm/core/util/timer.h"
 
 namespace xllm_omni {
+namespace {
+
+DiTTensorSources prepare_encoder_input(DiTInputParams& inputs,
+                                       const std::string& request_id,
+                                       int32_t encoder_root_rank,
+                                       bool broadcast) {
+  DiTTensorSources encoder = std::exchange(inputs.encoder_inputs, {});
+  for (auto& source : encoder.entries()) {
+    if (source.name != "input_ids") {
+      continue;
+    }
+    source.parameters["request_id"] = request_id;
+    auto metadata = source.parameters;
+    metadata["encoder_root_rank"] = static_cast<int64_t>(encoder_root_rank);
+    metadata["broadcast"] = broadcast;
+    inputs.tensor_sources.add("conditioning",
+                              torch::tensor({encoder_root_rank}, torch::kLong),
+                              std::move(metadata));
+    break;
+  }
+  return encoder;
+}
+
+}  // namespace
 
 DiTEngine::DiTEngine(const xllm::runtime::Options& options,
                      DiTParallelSizes sizes) {
