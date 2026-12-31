@@ -32,7 +32,6 @@ limitations under the License.
 #include "core/framework/model/aux_hidden_capture.h"
 #include "core/framework/model/causal_lm.h"
 #include "core/framework/model/model_args.h"
-#include "core/framework/model/model_type.h"
 #include "core/framework/model_loader/hf_model_args.h"
 #include "core/framework/model_loader/hf_model_config.h"
 #include "core/framework/model_loader/model_loader.h"
@@ -963,7 +962,7 @@ TEST(HFModelLoaderTest, DeepseekV41ModelArgsFromConfig) {
   const auto adapt = build_draft_model_args_adapter(/*algorithm=*/"dspark",
                                                     /*model_impl=*/"python");
   adapt(args, reader);
-  EXPECT_EQ(args.model_type(), kDeepseekV41DSparkModelType);
+  EXPECT_EQ(args.model_type(), "deepseek_v41_dspark");
   EXPECT_FALSE(args.enable_swa_bounded_replay());
 #endif
 }

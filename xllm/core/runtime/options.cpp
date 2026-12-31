@@ -98,7 +98,7 @@ void Options::validate_startup() const {
 void Options::validate(std::string_view model_type) const {
   SpeculativeConfig::validate_model_impl(
       num_speculative_tokens(), speculative_algorithm(), model_impl());
-  if (model_type == kDeepseekV41DSparkModelType) {
+  if (model_type == "deepseek_v41_dspark") {
     CHECK(ModelConfig::is_python_model_impl(model_impl()))
         << "DeepSeek-V4.1 DSpark requires the Python model implementation.";
   }

@@ -156,7 +156,6 @@ class DecodeAclGraphRunner(AclGraphRunner):
         self._group_infos = getattr(attention_backend, "group_infos", ())
         self._private_swa_window = getattr(attention_backend, "private_swa_window", False)
         self._fixed_dp_graph_layout = self._private_swa_window or fixed_dp_graph_layout
-        self._graph_context_kv_writer: Callable[..., torch.Tensor] | None = None
         self._max_capture_tokens: int | None = getattr(model, "graph_capture_token_limit", None)
         self._enable_decode_no_padding = enable_graph_mode_decode_no_padding
         # New exact shapes can arrive while native input preparation copies
@@ -216,18 +215,11 @@ class DecodeAclGraphRunner(AclGraphRunner):
             ),
             None,
         )
-        self._graph_context_kv_writer = getattr(self.model, "write_decode_context_kv", None)
-        if (
-            self._graph_context_kv_writer is None
-            and getattr(self.model, "context_projection_weight", None) is not None
-            and all(cache.key is not None and cache.value is not None and cache.swa is None for cache in layer_caches)
-        ):
-            self._graph_context_kv_writer = self.model.write_context_kv
 
     @torch.inference_mode()
     def _capture_kv_write_variants(self, metadata: AttentionMetadata) -> None:
-        write_context_kv = self._graph_context_kv_writer
-        if write_context_kv is None:
+        weight = getattr(self.model, "context_projection_weight", None)
+        if weight is None:
             return
         max_rows = (metadata.q_cu_seq_lens.numel() - 1) * (self.num_speculative_tokens + 1)
         missing_rows = [
@@ -235,7 +227,7 @@ class DecodeAclGraphRunner(AclGraphRunner):
         ]
         if not missing_rows:
             return
-        weight = cast("torch.Tensor", self.model.context_projection_weight)
+        write_context_kv = cast("Callable[..., torch.Tensor]", self.model.write_context_kv)
 
         def write(entry: AclGraphEntry) -> torch.Tensor:
             return write_context_kv(*entry.static_tensor_inputs, self.layer_caches, None)
@@ -1156,10 +1148,14 @@ class DecodeAclGraphRunner(AclGraphRunner):
                 ):
                     raise ValueError("shared Full graph addresses must match the final native batch layout")
 
-        host_slots = getattr(metadata, "new_cache_slots_host_values", None)
         dsa_positions = static_metadata.dsa_positions
         slot_mapping = getattr(metadata, "slot_mapping", None)
-        if slot_mapping is not None and slot_mapping.shape == (batch_size,):
+        if slot_mapping is not None and slot_mapping.shape != (batch_size,):
+            slot_mapping = None
+        host_slots = None
+        if slot_mapping is None or dsa_positions is not None:
+            host_slots = getattr(metadata, "new_cache_slots_host_values", None)
+        if slot_mapping is not None:
             slot_mapping = slot_mapping.to(device=input_ids.device, dtype=torch.int32).contiguous()
         elif host_slots is not None and len(host_slots) == batch_size:
             slot_mapping = torch.tensor(host_slots, dtype=torch.int32, device=input_ids.device)
@@ -1177,18 +1173,15 @@ class DecodeAclGraphRunner(AclGraphRunner):
                 accepted_host = tuple(getattr(checkpoint, "num_accepted_tokens_host_values", ()))
                 if accepted is not None and accepted.shape != (num_requests,):
                     raise ValueError("linear verify accepted counts must be sequence-scoped")
-                if accepted_host and len(accepted_host) != num_requests:
-                    raise ValueError("checkpoint accepted counts must be sequence-scoped")
-                if accepted is None and accepted_host:
-                    accepted = torch.tensor(accepted_host, dtype=torch.int32, device=accepted_buffer.device)
-                elif (
-                    accepted is not None
-                    and not accepted_host
-                    and (
-                        accepted.dtype != torch.int32
-                        or accepted.device != state_indices.device
-                        or not accepted.is_contiguous()
-                    )
+                if accepted_host:
+                    if len(accepted_host) != num_requests:
+                        raise ValueError("checkpoint accepted counts must be sequence-scoped")
+                    if accepted is None:
+                        accepted = torch.tensor(accepted_host, dtype=torch.int32, device=accepted_buffer.device)
+                elif accepted is not None and (
+                    accepted.dtype != torch.int32
+                    or accepted.device != cast("torch.Tensor", state_indices).device
+                    or not accepted.is_contiguous()
                 ):
                     raise ValueError("linear verify requires final contiguous int32 accepted counts")
                 if accepted is None:
@@ -1249,7 +1242,7 @@ class DecodeAclGraphRunner(AclGraphRunner):
         input_embedding, mtp_topk_indices = preparation.input_embedding, preparation.mtp_topk_indices
         if input_embedding is not None:
             entry.static_input_embedding[:batch_size].copy_(input_embedding)
-            if entry.batch_size > batch_size:
+            if padded_batch_size > batch_size:
                 entry.static_input_embedding[batch_size:].zero_()
 
         if mtp_topk_indices is not None:
