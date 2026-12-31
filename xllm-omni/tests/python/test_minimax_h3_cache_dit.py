@@ -87,20 +87,23 @@ def test_nondecoder_policy(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.parametrize(
-    ("option", "local_vote", "group_vote", "staged"),
+    ("option", "cache_bytes", "local_vote", "group_vote", "staged"),
     [
-        (None, (0, 0), (0, 0), False),
-        ("0", (0, 0), (0, 0), False),
-        ("1", (1, 0), (4, 0), True),
-        (None, (0, 0), (1, 0), None),
-        ("1", (1, 0), (3, 0), None),
-        ("0", (0, 0), (0, 1), None),
-        ("", (0, 1), (0, 1), None),
+        (None, 0, (1, 0), (4, 0), True),
+        (None, 1 << 20, (0, 0), (0, 0), False),
+        ("1", 1 << 20, (0, 1), (0, 1), None),
+        ("0", 0, (0, 0), (0, 0), False),
+        ("1", 0, (1, 0), (4, 0), True),
+        (None, 0, (1, 0), (1, 0), None),
+        ("1", 0, (1, 0), (3, 0), None),
+        ("0", 0, (0, 0), (0, 1), None),
+        ("", 0, (0, 1), (0, 1), None),
     ],
 )
 def test_fasth3_omni_load_vote(
     monkeypatch: pytest.MonkeyPatch,
     option: str | None,
+    cache_bytes: int,
     local_vote: tuple[int, int],
     group_vote: tuple[int, int],
     staged: bool | None,
@@ -124,7 +127,7 @@ def test_fasth3_omni_load_vote(
 
     # Emulate the protected four-rank topology without initializing device groups.
     pipeline._offload_encoder = True
-    pipeline._conditioning_cache_budget_bytes = 0
+    pipeline._conditioning_cache_budget_bytes = cache_bytes
     pipeline._tp = replace(pipeline._tp, size=2)
     pipeline._sp = replace(pipeline._sp, size=2)
     pipeline._tiles = replace(pipeline._tiles, size=4)

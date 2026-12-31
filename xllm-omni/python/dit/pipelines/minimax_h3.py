@@ -500,7 +500,6 @@ class MiniMaxH3Pipeline:
         return hidden
 
     def _select_omni_staging(self) -> bool:
-        option = os.getenv("XLLM_FASTH3_OMNI_STAGE_DECODER", "0")
         _, size, reduce = self._encoder_tp
         supported = (
             self._auto_offload
@@ -509,6 +508,9 @@ class MiniMaxH3Pipeline:
             and size == self._tiles.size == 4
             and not self._conditioning_cache_budget_bytes
         )
+        # Reloading all Qwen layers alongside the warm video working set can
+        # exhaust the allocator on 64 GiB ranks. Keep an explicit opt-out.
+        option = os.getenv("XLLM_FASTH3_OMNI_STAGE_DECODER", "1" if supported else "0")
         # Even disabled ranks must vote. Reject invalid settings on every rank
         # before any worker starts placing weights or enters Qwen collectives.
         enabled = option == "1" and supported
