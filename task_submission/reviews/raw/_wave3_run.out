@@ -1,0 +1,3 @@
+[gpt-6.3-astra] 52.0s usage={'prompt_tokens': 25412, 'completion_tokens': 3370, 'total_tokens': 28782, 'completion_tokens_details': {'reasoning_tokens': 31}} chars=5497
+{"lane": "astra_06_doc_review", "seconds": 52.0, "chars": 5497, "error": false, "path": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/reviews/raw/astra_06_doc_review.md"}
+done

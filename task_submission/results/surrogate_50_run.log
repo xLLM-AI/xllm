@@ -1,0 +1,69 @@
+Setting up [LPIPS] perceptual loss: trunk [alex], v[0.1], spatial [off]
+/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/.venv/lib/python3.14/site-packages/torchvision/models/_utils.py:208: UserWarning: The parameter 'pretrained' is deprecated since 0.13 and may be removed in the future, please use 'weights' instead.
+  warnings.warn(
+/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/.venv/lib/python3.14/site-packages/torchvision/models/_utils.py:223: UserWarning: Arguments other than a weight enum or `None` for 'weights' are deprecated since 0.13 and may be removed in the future. The current behavior is equivalent to passing `weights=AlexNet_Weights.IMAGENET1K_V1`. You can also use `weights=AlexNet_Weights.DEFAULT` to get the most up-to-date weights.
+  warnings.warn(msg)
+Setting up [LPIPS] perceptual loss: trunk [alex], v[0.1], spatial [off]
+/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/.venv/lib/python3.14/site-packages/torchvision/models/_utils.py:208: UserWarning: The parameter 'pretrained' is deprecated since 0.13 and may be removed in the future, please use 'weights' instead.
+  warnings.warn(
+/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/.venv/lib/python3.14/site-packages/torchvision/models/_utils.py:223: UserWarning: Arguments other than a weight enum or `None` for 'weights' are deprecated since 0.13 and may be removed in the future. The current behavior is equivalent to passing `weights=AlexNet_Weights.IMAGENET1K_V1`. You can also use `weights=AlexNet_Weights.DEFAULT` to get the most up-to-date weights.
+  warnings.warn(msg)
+Setting up [LPIPS] perceptual loss: trunk [alex], v[0.1], spatial [off]
+/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/.venv/lib/python3.14/site-packages/torchvision/models/_utils.py:208: UserWarning: The parameter 'pretrained' is deprecated since 0.13 and may be removed in the future, please use 'weights' instead.
+  warnings.warn(
+/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/.venv/lib/python3.14/site-packages/torchvision/models/_utils.py:223: UserWarning: Arguments other than a weight enum or `None` for 'weights' are deprecated since 0.13 and may be removed in the future. The current behavior is equivalent to passing `weights=AlexNet_Weights.IMAGENET1K_V1`. You can also use `weights=AlexNet_Weights.DEFAULT` to get the most up-to-date weights.
+  warnings.warn(msg)
+Loading model from: /Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/.venv/lib/python3.14/site-packages/lpips/weights/v0.1/alex.pth
+Loading model from: /Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/.venv/lib/python3.14/site-packages/lpips/weights/v0.1/alex.pth
+Loading model from: /Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/.venv/lib/python3.14/site-packages/lpips/weights/v0.1/alex.pth
+[1/50] sample 654 last_speedup=1.3447 psnr=100.0
+[3/50] sample 25 last_speedup=1.4193 psnr=100.0
+[2/50] sample 114 last_speedup=1.3623 psnr=100.0
+[6/50] sample 250 last_speedup=0.8643 psnr=100.0
+[4/50] sample 759 last_speedup=0.8485 psnr=100.0
+[5/50] sample 281 last_speedup=0.8116 psnr=100.0
+[7/50] sample 228 last_speedup=1.3665 psnr=100.0
+[8/50] sample 142 last_speedup=1.4675 psnr=100.0
+[9/50] sample 754 last_speedup=1.4299 psnr=100.0
+[11/50] sample 692 last_speedup=0.9826 psnr=100.0
+[10/50] sample 104 last_speedup=0.9315 psnr=100.0
+[12/50] sample 758 last_speedup=0.9235 psnr=100.0
+[13/50] sample 913 last_speedup=0.9646 psnr=100.0
+[15/50] sample 89 last_speedup=0.9854 psnr=100.0
+[14/50] sample 558 last_speedup=0.97 psnr=100.0
+[16/50] sample 604 last_speedup=0.8387 psnr=100.0
+[17/50] sample 432 last_speedup=0.8506 psnr=100.0
+[18/50] sample 32 last_speedup=0.8353 psnr=100.0
+[20/50] sample 95 last_speedup=0.7928 psnr=100.0
+[21/50] sample 223 last_speedup=0.8303 psnr=100.0
+[19/50] sample 30 last_speedup=0.636 psnr=100.0
+[22/50] sample 238 last_speedup=0.7298 psnr=100.0
+[23/50] sample 517 last_speedup=0.7561 psnr=100.0
+[24/50] sample 616 last_speedup=0.7691 psnr=100.0
+[25/50] sample 27 last_speedup=0.5214 psnr=100.0
+[26/50] sample 574 last_speedup=0.5143 psnr=100.0
+[27/50] sample 203 last_speedup=0.5154 psnr=100.0
+[29/50] sample 665 last_speedup=1.3688 psnr=100.0
+[28/50] sample 733 last_speedup=1.1771 psnr=100.0
+[30/50] sample 718 last_speedup=1.303 psnr=100.0
+[31/50] sample 429 last_speedup=0.9356 psnr=100.0
+[32/50] sample 225 last_speedup=1.0728 psnr=100.0
+[33/50] sample 459 last_speedup=1.04 psnr=100.0
+[34/50] sample 603 last_speedup=0.9565 psnr=100.0
+[35/50] sample 284 last_speedup=0.9775 psnr=100.0
+[36/50] sample 828 last_speedup=1.2557 psnr=100.0
+[37/50] sample 890 last_speedup=0.9102 psnr=100.0
+[38/50] sample 6 last_speedup=0.6865 psnr=100.0
+[39/50] sample 777 last_speedup=0.7236 psnr=100.0
+[40/50] sample 825 last_speedup=0.7107 psnr=100.0
+[41/50] sample 163 last_speedup=0.7828 psnr=100.0
+[42/50] sample 714 last_speedup=1.1998 psnr=100.0
+[43/50] sample 348 last_speedup=0.8389 psnr=100.0
+[45/50] sample 220 last_speedup=1.222 psnr=100.0
+[44/50] sample 159 last_speedup=1.2282 psnr=100.0
+[46/50] sample 781 last_speedup=0.4807 psnr=100.0
+[48/50] sample 94 last_speedup=0.7387 psnr=100.0
+[47/50] sample 344 last_speedup=0.8387 psnr=100.0
+[49/50] sample 389 last_speedup=1.2791 psnr=100.0
+[50/50] sample 99 last_speedup=1.3572 psnr=100.0
+{"elapsed_seconds": 255.49, "exceptions": 0}

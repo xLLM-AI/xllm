@@ -1,0 +1,16 @@
+[
+  {
+    "lane": "astra_04_contract",
+    "seconds": 45.1,
+    "chars": 3868,
+    "error": false,
+    "path": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/reviews/raw/astra_04_contract.md"
+  },
+  {
+    "lane": "astra_05_evidence",
+    "seconds": 45.1,
+    "chars": 3082,
+    "error": false,
+    "path": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/reviews/raw/astra_05_evidence.md"
+  }
+]

@@ -1,0 +1,4 @@
+[gpt-6.3-astra] 45.1s usage={'prompt_tokens': 11975, 'completion_tokens': 2334, 'total_tokens': 14309, 'prompt_tokens_details': {'cached_tokens': 3328}} chars=3868
+{"lane": "astra_04_contract", "seconds": 45.1, "chars": 3868, "error": false, "path": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/reviews/raw/astra_04_contract.md"}
+[gpt-6.3-astra] 45.1s usage={'prompt_tokens': 10827, 'completion_tokens': 2382, 'total_tokens': 13209, 'prompt_tokens_details': {'cached_tokens': 3328}, 'completion_tokens_details': {'reasoning_tokens': 397}} chars=3082
+{"lane": "astra_05_evidence", "seconds": 45.1, "chars": 3082, "error": false, "path": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/reviews/raw/astra_05_evidence.md"}

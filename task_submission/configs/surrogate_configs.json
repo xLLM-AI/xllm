@@ -1,0 +1,26 @@
+{
+  "native": {"description": "xLLM v0.12.0 MiniMax-H3 joint denoise baseline (all 49 joint DiT calls)"},
+  "configs": {
+    "accel": {"enabled": true, "threshold": 0.3, "power": 3.0, "raic_gain": 1.0},
+    "accel_no_raic": {"enabled": true, "threshold": 0.3, "power": 3.0, "raic_gain": 0.0},
+    "accel_all_refresh": {"enabled": true, "threshold": 1e-12, "power": 3.0, "raic_gain": 1.0}
+  },
+  "surrogate": {
+    "num_steps": 49,
+    "video_shift": 12.0,
+    "audio_shift": 7.0,
+    "latent_frames": 4,
+    "latent_height": 24,
+    "latent_width": 24,
+    "latent_channels": 24,
+    "hidden_channels": 384,
+    "audio_rows": 64,
+    "audio_channels": 8,
+    "audio_hidden": 128,
+    "frames": 124,
+    "decoded_height": 64,
+    "decoded_width": 64,
+    "seed_base": 42,
+    "device": "cpu"
+  }
+}

@@ -1,0 +1,30 @@
+[
+  {
+    "lane": "astra_04_contract",
+    "seconds": 93.4,
+    "chars": 10012,
+    "error": false,
+    "path": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/reviews/raw/astra_04_contract.md"
+  },
+  {
+    "lane": "astra_03_cpp",
+    "seconds": 97.7,
+    "chars": 5705,
+    "error": false,
+    "path": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/reviews/raw/astra_03_cpp.md"
+  },
+  {
+    "lane": "astra_02_pycode",
+    "seconds": 107.8,
+    "chars": 6827,
+    "error": false,
+    "path": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/reviews/raw/astra_02_pycode.md"
+  },
+  {
+    "lane": "astra_01_design",
+    "seconds": 113.0,
+    "chars": 8362,
+    "error": false,
+    "path": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/reviews/raw/astra_01_design.md"
+  }
+]

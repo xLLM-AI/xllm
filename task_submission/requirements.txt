@@ -1,0 +1,8 @@
+# Python reference implementation + CPU surrogate experiments (tested on macOS arm64, Python 3.14.7)
+torch==2.10.0
+torchvision==0.25.0
+numpy==2.6.0
+scipy==1.18.1
+pillow==13.0.0
+pytest==9.2.0
+lpips==0.1.4
