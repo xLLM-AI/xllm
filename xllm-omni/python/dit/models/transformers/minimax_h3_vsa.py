@@ -79,7 +79,20 @@ class FastH3VSA:
         selected = torch.cat(choices, dim=-1)
         # Bound temporary gathered K/V independently of the total query length.
         chunk = max(1, _WORKSPACE_BYTES // (heads * selected.size(-1) * size * dim * k.element_size()))
-        base = torch.arange(heads, device=q.device)[:, None, None] * tiles
+        # Replacing a gathered pair can keep three buffers live. On the V2
+        # SDPA layout, trade three two-tile buffers for two three-tile ones.
+        # Keep the original schedule when there is no second full group.
+        if (
+            chunk == 2
+            and tiles - prefix >= 2 * chunk
+            and (size, dim) == (64, 128)
+            and q.device.type == "npu"
+            and q.dtype == torch.bfloat16
+            and heads * tiles <= torch.iinfo(torch.int32).max
+        ):
+            chunk = 3
+            selected = selected.int()
+        base = torch.arange(heads, device=q.device, dtype=selected.dtype)[:, None, None] * tiles
         for start in range(prefix, tiles, chunk):
             indices = selected[:, start - prefix : start - prefix + chunk]
             flat = (indices + base).flatten()
@@ -90,6 +103,7 @@ class FastH3VSA:
             output[:, start : start + count] = F.scaled_dot_product_attention(
                 q[:, start : start + count], keys, values, valid
             )
+            del keys, values, valid
         return output
 
     def attention(
