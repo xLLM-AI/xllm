@@ -34,10 +34,10 @@ class QwenImageEditPolicy final : public DiTModelPolicy {
   void configure_pipeline(const DiTModelContext& context,
                           DiTPipelineOptions& options) const override {
     require_eager_single_request("Python Qwen Image Edit");
-    const auto& kernel = DiTKernelConfig::get_instance();
+    const auto& kernel_config = DiTKernelConfig::get_instance();
     const DiTParallelArgs& parallel = context.parallel;
-    CHECK(!kernel.dit_sparse_attention_enabled() &&
-          !kernel.dit_laser_attention_enabled())
+    CHECK(!kernel_config.dit_sparse_attention_enabled() &&
+          !kernel_config.dit_laser_attention_enabled())
         << "Python Qwen Image Edit requires dense attention";
     CHECK(context.loader.get_quant_args("transformer").quant_method().empty())
         << "Python Qwen Image Edit requires floating point weights";

@@ -209,17 +209,17 @@ VideoRequestAdapter::VideoRequestAdapter(const std::string& path,
     : policy_(std::move(policy)) {
   CHECK(Py_IsInitialized())
       << "Video prompt encoding requires the Python runtime";
-  const auto& video = DiTVideoConfig::get_instance();
+  const auto& video_config = DiTVideoConfig::get_instance();
   py::gil_scoped_acquire gil;
   processor_ =
       py::module_::import(policy_.module)
           .attr("VideoRequestProcessor")(
               path,
               model,
-              video.dit_video_encoder_device(),
+              video_config.dit_video_encoder_device(),
               policy_.task,
               DiTModelConfig::get_instance().dit_generation_image_area_max(),
-              video.dit_video_conditioning_cache_mib());
+              video_config.dit_video_conditioning_cache_mib());
 }
 
 VideoRequestAdapter::~VideoRequestAdapter() {

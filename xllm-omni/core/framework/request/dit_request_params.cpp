@@ -318,7 +318,7 @@ const char* minimax_h3_video_reject_reason(
   }
   return minimax_h3_media_reject_reason(
       input_params.media_sources,
-      DiTModelConfig::get_instance().minimax_h3_config.is_ref2va());
+      DiTModelConfig::get_instance().is_minimax_h3_ref2va());
 }
 
 const char* minimax_h3_media_reject_reason(const DiTMediaSources& media_sources,

@@ -52,10 +52,10 @@ class FluxPolicy final : public DiTModelPolicy {
 
   void configure_pipeline(const DiTModelContext& context,
                           DiTPipelineOptions& /*options*/) const override {
-    const auto& kernel = DiTKernelConfig::get_instance();
-    CHECK(!kernel.dit_laser_attention_enabled())
+    const auto& kernel_config = DiTKernelConfig::get_instance();
+    CHECK(!kernel_config.dit_laser_attention_enabled())
         << "Python FLUX.1 requires dit_laser_attention_enabled=false";
-    CHECK(!kernel.dit_sparse_attention_enabled())
+    CHECK(!kernel_config.dit_sparse_attention_enabled())
         << "Python FLUX.1 requires dense attention";
     require_eager_single_request("Python FLUX.1");
     CHECK_EQ(context.parallel.world_size, 1)

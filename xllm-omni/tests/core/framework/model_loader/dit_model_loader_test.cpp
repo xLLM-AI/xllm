@@ -239,9 +239,9 @@ TEST_F(DiTModelLoaderTest, Flux2KleinTakesTextInsteadOfPromptEmbeddings) {
 }
 
 TEST_F(DiTModelLoaderTest, MiniMaxH3AliasChecksReferencesForConfiguredTask) {
-  auto& config = DiTModelConfig::get_instance().minimax_h3_config;
-  const std::string saved = config.task_type();
-  xllm::ScopeGuard restore([&] { config.task_type(saved); });
+  auto& minimax_h3_config = DiTModelConfig::get_instance().minimax_h3_config;
+  const std::string saved = minimax_h3_config.task_type();
+  xllm::ScopeGuard restore([&] { minimax_h3_config.task_type(saved); });
   DiTRequestParams params;
   params.request_kind = DiTRequestKind::kVideo;
   params.generation_params.width = 64;
@@ -250,13 +250,13 @@ TEST_F(DiTModelLoaderTest, MiniMaxH3AliasChecksReferencesForConfiguredTask) {
       "prompt_embed",
       torch::zeros({1, 5120}),
       {{"prompt_token_tags", std::vector<int64_t>{1}}});
-  config.task_type("fl2va");
+  minimax_h3_config.task_type("fl2va");
   const auto fl2va = request_policy("MiniMaxH3ModularPipeline");
   ASSERT_TRUE(fl2va.video_request_policy.has_value());
   EXPECT_EQ(fl2va.video_request_policy->validate_references, nullptr);
   EXPECT_EQ(fl2va.validate(params), nullptr);
 
-  config.task_type("ref2va");
+  minimax_h3_config.task_type("ref2va");
   const auto ref2va = request_policy("MiniMaxH3ModularPipeline");
   ASSERT_TRUE(ref2va.video_request_policy.has_value());
   ASSERT_NE(ref2va.video_request_policy->validate_references, nullptr);
@@ -439,14 +439,14 @@ TEST_F(DiTModelLoaderTest, WanResolvesSparseAttentionAndSpOverlapPerWorker) {
   std::ofstream(model_path_ / "model_index.json")
       << R"({"_class_name":"WanImageToVideoPipeline"})";
   DiTModelLoader loader(model_path_.string());
-  auto& kernel = DiTKernelConfig::get_instance();
+  auto& kernel_config = DiTKernelConfig::get_instance();
   auto& parallel_config = DiTParallelConfig::get_instance();
   auto& cache = CacheDiTOptions::get_instance();
-  const auto saved = std::make_tuple(kernel, parallel_config, cache);
+  const auto saved = std::make_tuple(kernel_config, parallel_config, cache);
   xllm::ScopeGuard restore(
-      [&] { std::tie(kernel, parallel_config, cache) = saved; });
-  kernel.dit_sparse_attention_enabled(true);
-  kernel.dit_sparse_attention_sparse_start_step(3);
+      [&] { std::tie(kernel_config, parallel_config, cache) = saved; });
+  kernel_config.dit_sparse_attention_enabled(true);
+  kernel_config.dit_sparse_attention_sparse_start_step(3);
   parallel_config.dit_sp_communication_overlap(true);
   cache.enable_cache_dit(true);
   DiTParallelArgs parallel;
@@ -464,7 +464,7 @@ TEST_F(DiTModelLoaderTest, WanResolvesSparseAttentionAndSpOverlapPerWorker) {
   EXPECT_EQ(pipeline_options(loader, parallel).sp_exchange_async,
             parallel.sp.get());
   parallel_config.dit_sp_communication_overlap(false);
-  kernel.dit_sparse_attention_enabled(false);
+  kernel_config.dit_sparse_attention_enabled(false);
   const auto dense = pipeline_options(loader, parallel);
   EXPECT_EQ(dense.sp_exchange_async, nullptr);
   EXPECT_EQ(dense.kwargs.count("rainfusion"), 0);
@@ -512,14 +512,15 @@ TEST_F(DiTModelLoaderTest, SharedVideoEncoderBindsOnlyParticipatingRanks) {
   std::ofstream(model_path_ / "model_index.json")
       << R"({"_class_name":"MiniMaxH3ModularPipeline"})";
   DiTModelLoader loader(model_path_.string());
-  auto& h3 = DiTModelConfig::get_instance().minimax_h3_config;
-  auto& video = DiTVideoConfig::get_instance();
+  auto& minimax_h3_config = DiTModelConfig::get_instance().minimax_h3_config;
+  auto& video_config = DiTVideoConfig::get_instance();
   auto& vae = DiTVaeConfig::get_instance();
-  const auto saved = std::make_tuple(h3, video, vae);
-  xllm::ScopeGuard restore([&] { std::tie(h3, video, vae) = saved; });
-  h3.task_type("fl2va");
-  video.dit_video_encoder_device("shared");
-  video.dit_video_encoder_parallel("tp");
+  const auto saved = std::make_tuple(minimax_h3_config, video_config, vae);
+  xllm::ScopeGuard restore(
+      [&] { std::tie(minimax_h3_config, video_config, vae) = saved; });
+  minimax_h3_config.task_type("fl2va");
+  video_config.dit_video_encoder_device("shared");
+  video_config.dit_video_encoder_parallel("tp");
   vae.dit_vae_decode_dtype("fp16");
   for (int32_t rank : {0, 2}) {
     DiTParallelArgs parallel;

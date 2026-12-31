@@ -45,13 +45,13 @@ class WanI2VPolicy final : public DiTModelPolicy {
 
   void configure_pipeline(const DiTModelContext& context,
                           DiTPipelineOptions& options) const override {
-    const auto& kernel = DiTKernelConfig::get_instance();
+    const auto& kernel_config = DiTKernelConfig::get_instance();
     const DiTParallelArgs& parallel = context.parallel;
     require_eager_single_request("Python Wan I2V");
     // A second transformer component is what tells Wan2.2 from Wan2.1.
     const bool dual_transformer = context.loader.has_component("transformer_2");
     if (dual_transformer) {
-      CHECK(!kernel.dit_sparse_attention_enabled())
+      CHECK(!kernel_config.dit_sparse_attention_enabled())
           << "Python Wan2.2 I2V requires dense attention";
       CHECK(
           !DiTModelConfig::get_instance().w8a8_dynamic_enabled() &&
@@ -59,15 +59,16 @@ class WanI2VPolicy final : public DiTModelPolicy {
           context.loader.get_quant_args("transformer_2").quant_method().empty())
           << "Python Wan2.2 I2V requires floating point weights for both "
              "experts";
-    } else if (kernel.dit_sparse_attention_enabled()) {
-      CHECK_EQ(kernel.dit_sparse_attention_pool_size(), 128)
+    } else if (kernel_config.dit_sparse_attention_enabled()) {
+      CHECK_EQ(kernel_config.dit_sparse_attention_pool_size(), 128)
           << "Python Wan RainFusion requires 128-token blocks";
-      CHECK_EQ(kernel.dit_sparse_attention_mask_refresh_steps(), 1)
+      CHECK_EQ(kernel_config.dit_sparse_attention_mask_refresh_steps(), 1)
           << "Python Wan RainFusion recomputes the mask on each call";
       options.kwargs["rainfusion"] = DiTPipelineOptions::Dictionary{
-          {"version", kernel.dit_sparse_attention_version()},
-          {"sparsity", kernel.dit_sparse_attention_sparsity()},
-          {"start_step", kernel.dit_sparse_attention_sparse_start_step()}};
+          {"version", kernel_config.dit_sparse_attention_version()},
+          {"sparsity", kernel_config.dit_sparse_attention_sparsity()},
+          {"start_step",
+           kernel_config.dit_sparse_attention_sparse_start_step()}};
     }
     CHECK(parallel.sizes.cfg == 1 && parallel.sizes.dp == 1 &&
           parallel.sizes.text_encoder_tp == 1)

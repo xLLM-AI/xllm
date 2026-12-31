@@ -88,11 +88,12 @@ DiTForwardOutput DiTWorker::step(const DiTForwardInput& inputs) {
         inputs.model_params.stage == DiTModelParams::Stage::ENCODE;
     xllm::ProcessGroup* group = nullptr;
     if (encoding) {
-      const auto& video = DiTVideoConfig::get_instance();
+      const auto& video_config = DiTVideoConfig::get_instance();
       const bool world =
-          video.dit_video_encoder_parallel() == "replicate" ||
-          video.encoder_group_size(parallel_args_.world_size,
-                                   parallel_args_.sizes.text_encoder_tp) ==
+          video_config.dit_video_encoder_parallel() == "replicate" ||
+          video_config.encoder_group_size(
+              parallel_args_.world_size,
+              parallel_args_.sizes.text_encoder_tp) ==
               parallel_args_.world_size;
       group = world ? parallel_args_.world.get()
                     : parallel_args_.text_encoder_tp.get();
