@@ -275,15 +275,22 @@ class DiffusionAccelerationStrategy {
       return true;
     }
     bool any_refresh = local_refresh;
-    for (const auto& group : consensus_groups_) {
-      if (group.world_size <= 1 || !group.allreduce_sum) {
-        continue;
-      }
-      // Chain the decision so far into every subsequent group: overlapping
-      // sp/cfg groups then propagate a refresh across the connected rank set.
-      const int64_t sum = group.allreduce_sum(any_refresh ? 1 : 0);
-      if (sum > 0) {
-        any_refresh = true;
+    // One pass only propagates a refresh forward through the group order.  With
+    // G groups an adverse ordering (SP={0,1} then CFG={1,2}, only rank 2
+    // refreshing) needs a second pass to reach rank 0.  Every rank runs exactly
+    // world_size-1 passes over its ordered group list: the pass count comes
+    // from the shared world_size (local group count can differ between ranks),
+    // so collectives stay in lockstep and a refresh crosses any path of at most
+    // N-1 group edges in an N-rank graph.
+    for (int64_t pass = 0; pass + 1 < world_size_; ++pass) {
+      for (const auto& group : consensus_groups_) {
+        if (group.world_size <= 1 || !group.allreduce_sum) {
+          continue;
+        }
+        const int64_t sum = group.allreduce_sum(any_refresh ? 1 : 0);
+        if (sum > 0) {
+          any_refresh = true;
+        }
       }
     }
     return any_refresh;
