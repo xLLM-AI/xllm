@@ -22,7 +22,7 @@ limitations under the License.
 #include <functional>
 #include <string>
 
-#include "xllm-omni/core/framework/model/dit_model_policy.h"
+#include "xllm-omni/core/framework/model_policy/dit_request_policy.h"
 #include "xllm-omni/proto/video_generation.pb.h"
 #include "xllm/api_service/multipart_form_data.h"
 #include "xllm/core/common/types.h"

@@ -16,8 +16,8 @@ from __future__ import annotations
 from importlib import import_module
 from typing import Any
 
-# Keyed the way resolve_dit_model_type reports a model: by the checkpoint
-# _class_name when the C++ registry knows it, by the model id otherwise.
+# Match DiTModelPolicy::resolve_model_type by using the checkpoint _class_name
+# when the C++ registry knows it and the model id otherwise.
 _PIPELINES: dict[str, tuple[str, str]] = {
     "FluxPipeline": ("xllm_omni.python.dit.pipelines.flux", "FluxT2IPipeline"),
     "FluxFillPipeline": ("xllm_omni.python.dit.pipelines.flux", "FluxFillInpaintPipeline"),

@@ -24,7 +24,7 @@ limitations under the License.
 #include <vector>
 
 #include "xllm-omni/core/distributed_runtime/dit_engine.h"
-#include "xllm-omni/core/framework/model/dit_model_policy.h"
+#include "xllm-omni/core/framework/model_policy/dit_request_policy.h"
 #include "xllm-omni/core/framework/request/dit_request_params.h"
 #include "xllm-omni/core/scheduler/dit_scheduler.h"
 #include "xllm/api_service/call.h"

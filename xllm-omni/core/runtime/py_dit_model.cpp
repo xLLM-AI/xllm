@@ -28,8 +28,8 @@ limitations under the License.
 #include <vector>
 
 #include "xllm-omni/core/framework/config/dit_config.h"
-#include "xllm-omni/core/framework/model/dit_model_policy.h"
 #include "xllm-omni/core/framework/model_context/dit_model_context.h"
+#include "xllm-omni/core/framework/model_policy/dit_model_policy.h"
 #include "xllm/core/framework/parallel_state/parallel_state.h"
 #include "xllm/core/framework/parallel_state/process_group.h"
 #include "xllm/core/util/pybind_helper.h"
@@ -89,7 +89,7 @@ py::dict build_generation_params(const DiTGenerationParams& params) {
 
 PyDiTModel::PyDiTModel(const DiTModelContext& context)
     : device_(context.tensor_options.device()) {
-  const DiTModelPolicy& policy = resolve_dit_model_policy(context);
+  const DiTModelCapabilities& policy = DiTModelPolicy::resolve(context);
   const auto& parallel = context.parallel;
   xllm::ProcessGroup* const tp = parallel.tp.get();
   xllm::ProcessGroup* const sp = parallel.sp.get();
@@ -280,11 +280,11 @@ PyDiTModel::PyDiTModel(const DiTModelContext& context)
         }));
   }
 #endif
-  if (config.enable_cache_dit() && policy.image_cache_blocks) {
+  if (config.enable_cache_dit() && policy.cache_dit == CacheDiTMode::PRELOAD) {
     py::module_::import("xllm_omni.python.dit.cache_dit.runtime")
         .attr("load_cache_dit")();
   }
-  if (policy.cache_dit) {
+  if (policy.supports_cache_dit()) {
     pipeline_.attr("set_cache_reduce_mean")(
         py::cpp_function([tp, sp](torch::Tensor stats) {
           py::gil_scoped_release release;
