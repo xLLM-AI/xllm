@@ -18,9 +18,10 @@ limitations under the License.
 ## Server Mode
 
 Generate video on an xLLM Ascend server and return a native ComfyUI `VIDEO`
-and JSON metadata. Wan2.1 and Wan2.2 animate an input image. MiniMax-H3
-generates video with audio from text conditioning. ComfyUI needs no local
-xLLM installation.
+and JSON metadata. [Wan2.1](../../../docs/src/content/docs/en/cookbook/diffusion_models/wan/wan2_1.md#comfyui-server-mode)
+and [Wan2.2](../../../docs/src/content/docs/en/cookbook/diffusion_models/wan/wan2_2.md#comfyui-server-mode)
+animate an input image. MiniMax-H3 generates video with audio from text
+conditioning. ComfyUI needs no local xLLM installation.
 
 ## Install
 
@@ -40,43 +41,7 @@ ComfyUI already includes `torch` and `aiohttp`.
 Set **xLLM Server** to the server's `--model_id` and base URL, for example
 `http://127.0.0.1:8000` without `/v1`.
 
-## Wan image to video
-
-Start the Python server for the matching checkpoint. The examples use these settings.
-
-| Model | Server ID | Width × height | Flow shift | Guidance | API workflow |
-| --- | --- | --- | --- | --- | --- |
-| [Wan2.1 I2V 14B](../../../docs/src/content/docs/en/cookbook/diffusion_models/wan/wan2_1.md) | `wan21-i2v` | 1280×720 | 5.0 | 5.0 | [Wan2.1](workflows/wan21_i2v_api.json) |
-| [Wan2.2 I2V A14B](../../../docs/src/content/docs/en/cookbook/diffusion_models/wan/wan2_2.md) | `wan22-i2v` | 832×480 | 3.0 | 3.5 / 3.5 | [Wan2.2](workflows/wan22_i2v_api.json) |
-
-1. Connect **Load Image** and **xLLM Server** to **xLLM Wan2.1 Image to Video**
-   or **xLLM Wan2.2 Image to Video**. Enter a prompt and an optional negative prompt.
-2. Choose dimensions divisible by 16. For the Wan2.1 480P checkpoint, use
-   832×480 and `flow_shift=3.0`. Both nodes default to 81 frames at 16 FPS.
-   The server aligns the frame count to `4 * floor(num_frames / 4) + 1`.
-3. Connect `VIDEO` to **Save Video**. Wan returns a silent MP4. The `metadata`
-   output contains the actual frame count, size, FPS, seed and request ID.
-
-The node sends one RGB image as a Base64 PNG and both prompts to xLLM. The
-server handles text and image encoding, denoising and VAE decoding. On Wan2.2,
-`guidance_scale` controls the high-noise expert and `guidance_scale_2` controls
-the low-noise expert. A negative second scale reuses the first. Set the first
-scale above 1 to enable CFG for both stages. `boundary_ratio` defaults to 0.9
-of the training timestep range. Both experts run in one request.
-
-For the API examples, put `input.jpg` in `ComfyUI/input/` and submit the
-workflow from the repository root. For Wan2.2, use `wan22_i2v_api.json`.
-
-```bash
-jq '{prompt: .}' xllm-omni/apps/comfyui/workflows/wan21_i2v_api.json |
-  curl -sS -H 'Content-Type: application/json' --data-binary @- http://127.0.0.1:8188/api/prompt
-```
-
-Use the returned `prompt_id` to query `GET /api/history/{prompt_id}` on ComfyUI.
-The examples save the MP4 under `ComfyUI/output/video/`.
-
 ## MiniMax-H3
-
 
 Follow the [MiniMax-H3 cookbook](../../../docs/src/content/docs/en/cookbook/diffusion_models/minimax/minimax_h3.md#comfyui-server-mode)
 to start `xllm serve`, prepare the text encoder and submit an example workflow.
@@ -139,7 +104,8 @@ nodes and cached `VIDEO` objects. Use Save Video for durable output.
 
 ## Example API workflows
 
-The Wan workflows above and the MiniMax-H3 [conditioning](workflows/minimax_h3_conditioning_api.json)
+The [Wan2.1](workflows/wan21_i2v_api.json), [Wan2.2](workflows/wan22_i2v_api.json),
+MiniMax-H3 [conditioning](workflows/minimax_h3_conditioning_api.json)
 and [text-to-video](workflows/minimax_h3_text_to_video_api.json) examples are
 ComfyUI **API prompt dictionaries**, for submission in the `prompt` field to
 ComfyUI's `/api/prompt` endpoint. They are not UI-exported canvas layouts. Set the
