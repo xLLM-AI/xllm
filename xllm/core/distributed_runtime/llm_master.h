@@ -18,6 +18,8 @@ limitations under the License.
 #include <glog/logging.h>
 
 #include <atomic>
+#include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -25,64 +27,93 @@ limitations under the License.
 #include <vector>
 
 #include "common/options.h"
-#include "common/rate_limiter.h"
 #include "common/types.h"
+#include "core/distributed_runtime/llm_engine.h"
+#include "core/distributed_runtime/master.h"
+#include "core/distributed_runtime/speculative_engine.h"
+#include "core/framework/multimodal/mm_input.h"
 #include "framework/chat_template/chat_template.h"
 #include "framework/request/llm_request_factory.h"
 #include "framework/request/request_output.h"
 #include "framework/request/request_params.h"
-#include "llm_engine.h"
-#include "master.h"
+#include "framework/tokenizer/tokenizer.h"
 #include "scheduler/continuous_scheduler.h"
-#include "speculative_engine.h"
+#include "xllm/processors/multimodal_processor.h"
 
 namespace xllm {
 
-class Call;
-class Tokenizer;
 class ModelResidencyCoordinator;
 class KVTransferCoordinator;
+class Call;
+class XServiceClient;
 
-class LLMMaster : public Master {
+class LLMMaster final : public Master {
  public:
   explicit LLMMaster(const Options& options);
   ~LLMMaster() override;
 
   const ModelArgs* model_args() const override { return &model_args_; }
 
-  // handle a request, the engine will execute the request asynchronously
-  // completion/encode
   void handle_request(std::string prompt,
-                      std::optional<std::vector<int>> prompt_tokens,
+                      std::optional<std::vector<int32_t>> prompt_tokens,
                       RequestParams sp,
                       std::optional<Call*> call,
+                      OutputCallback callback);
+
+  void handle_request(std::vector<Message> messages,
+                      std::optional<std::vector<int32_t>> prompt_tokens,
+                      RequestParams sp,
+                      std::optional<Call*> call,
+                      OutputCallback callback);
+
+  void handle_request(std::vector<Message> messages,
+                      std::optional<std::vector<int32_t>> prompt_tokens,
+                      RequestParams sp,
+                      MMInput mm_input,
+                      std::optional<Call*> call,
+                      OutputCallback callback,
+                      bool use_prompt_as_is = false);
+
+  // completion
+  void handle_request(std::string prompt,
+                      MMData mm_data,
+                      RequestParams sp,
                       OutputCallback callback);
 
   // chat
   void handle_request(std::vector<Message> messages,
-                      std::optional<std::vector<int>> prompt_tokens,
                       RequestParams sp,
-                      std::optional<Call*> call,
-                      OutputCallback callback);
+                      MMInput mm_input,
+                      OutputCallback callback,
+                      bool use_prompt_as_is = false);
 
-  // Render and tokenize on the request workers without scheduling generation.
+  // batch completion
+  void handle_batch_request(std::vector<std::string> prompts,
+                            std::vector<RequestParams> sps,
+                            BatchOutputCallback callback);
+
+  void handle_batch_request(std::vector<std::string> prompts,
+                            std::vector<MMData> mm_datas,
+                            std::vector<RequestParams> sps,
+                            BatchOutputCallback callback);
+
+  // batch completion with image urls/paths (no python image processor)
+  void handle_batch_request_with_image_urls(
+      std::vector<std::string> prompts,
+      std::vector<std::vector<std::string>> image_urls,
+      std::vector<RequestParams> sps,
+      BatchOutputCallback callback);
+
+  // batch chat
+  void handle_batch_request(std::vector<std::vector<Message>> conversations,
+                            std::vector<RequestParams> sps,
+                            BatchOutputCallback callback);
+
   void count_chat_tokens(std::vector<Message> messages,
                          RequestParams params,
                          std::function<void(Status, int32_t)> callback);
 
-  // batch completion
-  void handle_batch_request(std::vector<std::string> prompts,
-                            std::vector<RequestParams> sp,
-                            BatchOutputCallback callback);
-
-  // batch chat
-  void handle_batch_request(std::vector<std::vector<Message>> conversations,
-                            std::vector<RequestParams> sp,
-                            BatchOutputCallback callback);
-
-  // handle rpc response, send stream generations to xllm service
   bool handle_rpc_response(const RequestOutput& output);
-
   std::vector<bool> handle_rpc_responses(
       const std::vector<RequestOutput>& outputs);
 
@@ -97,54 +128,69 @@ class LLMMaster : public Master {
     return *chat_template_;
   }
 
-  // start running loop
+  // start the handling loop
   void run() override;
 
-  // generate will run all request done at once,
-  // this is a blocking call
+  // generate will run all requests, this is an blocking call
   void generate();
-
-  MasterStatus get_master_status() const { return master_status_; }
-
-  bool is_sleeping() const { return master_status_ != MasterStatus::WAKEUP; }
-
-  void set_master_status(MasterStatus master_status) {
-    master_status_ = master_status;
-  }
-
-  bool sleep();
-
-  // Includes pending worker acknowledgements after memory restoration.
-  bool requires_wakeup() const;
-
-  bool wakeup(const WakeupOptions& options = {});
-
-  bool link_p2p(const std::vector<std::string>& remote_addrs);
-
-  bool unlink_p2p(const std::vector<std::string>& remote_addrs);
 
   bool start_profile();
   bool stop_profile();
 
+  MasterStatus get_master_status() const { return master_status_; }
+  bool is_sleeping() const { return master_status_ != MasterStatus::WAKEUP; }
+  void set_master_status(MasterStatus status) { master_status_ = status; }
+  bool sleep();
+  bool requires_wakeup() const;
+  bool wakeup(const WakeupOptions& options = {});
+  bool link_p2p(const std::vector<std::string>& remote_addrs);
+  bool unlink_p2p(const std::vector<std::string>& remote_addrs);
+
+  bool supports_multimodal() const {
+    return processor_ && processor_->supports_multimodal();
+  }
+
+  bool supports_image_input() const {
+    return supports_multimodal() && model_args_.image_token_id() != 0;
+  }
+
+  bool supports_text_embeddings() const {
+    return options_.task_type() == "embed" &&
+           (!supports_multimodal() ||
+            !options_.enable_return_mm_full_embeddings());
+  }
+
+  int32_t get_image_limit() const { return options_.limit_image_per_prompt(); }
+
+  const std::string& model_type() const { return model_args_.model_type(); }
+
  private:
+  struct CompletionBatchInputs {
+    std::vector<std::string> prompts;
+    std::vector<MMData> mm_data;
+  };
+
   template <typename Input>
-  void schedule_batch_request(std::vector<Input> inputs,
+  void schedule_batch_request(Input inputs,
                               std::vector<RequestParams> params,
                               BatchOutputCallback callback);
 
-  std::shared_ptr<KVTransferCoordinator> kv_transfer_coordinator_;
+  void schedule_completion(std::string prompt,
+                           std::optional<std::vector<int32_t>> prompt_tokens,
+                           MMData mm_data,
+                           RequestParams sp,
+                           std::optional<Call*> call,
+                           OutputCallback callback);
+
+  void warmup_multimodal();
 
   MasterStatus master_status_;
+  std::shared_ptr<DistributedWorkerManager> distributed_worker_manager_;
+  std::shared_ptr<ModelResidencyCoordinator> model_residency_coordinator_;
+  std::shared_ptr<KVTransferCoordinator> kv_transfer_coordinator_;
   XServiceClient* xservice_client_ = nullptr;
 
-  // Shared workers outlive the scheduler and every engine using them.
-  std::shared_ptr<DistributedWorkerManager> distributed_worker_manager_;
-
-  // Created by the master after worker setup and shared with serving consumers.
-  std::shared_ptr<ModelResidencyCoordinator> model_residency_coordinator_;
-
-  // Exactly one of these owners is populated, depending on the configured
-  // LLM execution mode.
+  // Only an external draft needs a SpeculativeEngine to own the target.
   std::unique_ptr<LLMEngine> llm_engine_;
   std::unique_ptr<SpeculativeEngine> speculative_engine_;
 
@@ -154,17 +200,16 @@ class LLMMaster : public Master {
   // model args
   ModelArgs model_args_;
 
-  // thread pool for handling requests
+  // thread pool for handling requests. Its worker lambdas dereference
+  // request_factory_ and scheduler_, so the pool is explicitly reset
+  // (drained/joined) in ~LLMMaster before those members are destroyed.
   std::unique_ptr<ThreadPool> threadpool_;
 
-  // we don't know if tokenizer is thread safe, so we create one for each thread
-  // for now
-  std::unique_ptr<Tokenizer> tokenizer_;
-
-  // chat template instance
   std::unique_ptr<ChatTemplate> chat_template_;
+  std::unique_ptr<MultimodalProcessorBase> processor_;
+  std::shared_ptr<Tokenizer> tokenizer_;
 
-  // builds Request aggregates from prompts/messages + RequestParams
+  // builds Request aggregates from prompts/messages + multimodal data
   std::unique_ptr<LLMRequestFactory> request_factory_;
 
   // thread for moving forward the scheduler
@@ -175,8 +220,6 @@ class LLMMaster : public Master {
 
   // flag to indicate if the handler is running
   std::atomic_bool running_{false};
-
-  std::string task_type_;
 };
 
 }  // namespace xllm

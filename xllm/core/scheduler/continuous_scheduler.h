@@ -285,20 +285,20 @@ class ContinuousSchedulerBase : public Scheduler {
   void create_queues(const Options& options);
 };
 
-template <typename EngineType = Engine>
-  requires std::derived_from<EngineType, Engine>
+template <typename EngineT = Engine>
+  requires std::derived_from<EngineT, Engine>
 class ContinuousScheduler : public ContinuousSchedulerBase {
  public:
   using Options = SchedulerOptions;
 
   ContinuousScheduler(
-      EngineType* engine,
+      EngineT* engine,
       const Options& options,
       std::shared_ptr<ModelResidencyCoordinator> model_residency_coordinator =
           nullptr,
       std::shared_ptr<DistributedWorkerManager> distributed_worker_manager =
           nullptr)
-    requires requires(EngineType* typed_engine, BatchGroup& batch) {
+    requires requires(EngineT* typed_engine, BatchGroup& batch) {
       { typed_engine->step(batch) } -> std::same_as<ForwardOutput>;
       {
         typed_engine->collect_step_outputs(batch)
@@ -317,7 +317,7 @@ class ContinuousScheduler : public ContinuousSchedulerBase {
         engine_(engine) {}
 
   template <typename TargetEngine>
-    requires std::same_as<EngineType, Engine> &&
+    requires std::same_as<EngineT, Engine> &&
                  requires(TargetEngine* typed_engine, BatchGroup& batch) {
                    static_cast<Engine*>(typed_engine);
                    { typed_engine->step(batch) } -> std::same_as<ForwardOutput>;
@@ -347,7 +347,7 @@ class ContinuousScheduler : public ContinuousSchedulerBase {
   ~ContinuousScheduler() override = default;
 
  protected:
-  EngineType* engine_;
+  EngineT* engine_;
 };
 
 }  // namespace xllm

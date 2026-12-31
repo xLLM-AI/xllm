@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from functools import cache
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -14,60 +15,36 @@ from xllm_kernel.registry import OpContract
 
 MATMUL_EIN_SUM_CONTRACT = OpContract("matmul_ein_sum", 1, (), False, "bf16_matmul")
 MATMUL_EIN_SUM_OUT_CONTRACT = OpContract("matmul_ein_sum_out", 1, ("out",), True, "bf16_matmul")
-
-
-def _operation(contract: OpContract) -> Operation:
-    return Operation(
-        contract,
-        (
-            BackendModule(
-                module="xllm_kernel.ops.gemm.ascendc",
-                platform=PlatformEnum.NPU,
-                requires=("torch_npu",),
-                implementations=("npu.ascendc." + contract.operation,),
-            ),
-        ),
-    )
-
-
-MATMUL_EIN_SUM_OPERATION = _operation(MATMUL_EIN_SUM_CONTRACT)
-MATMUL_EIN_SUM_OUT_OPERATION = _operation(MATMUL_EIN_SUM_OUT_CONTRACT)
 QUANT_MATMUL_OUT_CONTRACT = OpContract("quant_matmul_out", 1, ("out",), True, "quant_matmul")
-QUANT_MATMUL_OUT_OPERATION = _operation(QUANT_MATMUL_OUT_CONTRACT)
 QUANT_MATMUL_CONTRACT = OpContract("quant_matmul", 1, (), False, "quant_matmul")
-QUANT_MATMUL_OPERATION = Operation(
-    QUANT_MATMUL_CONTRACT,
-    (
-        BackendModule(
-            module="xllm_kernel.ops.gemm.ascendc",
-            platform=PlatformEnum.NPU,
-            requires=("torch_npu",),
-            implementations=("npu.aclnn.quant_matmul",),
-        ),
-    ),
-)
 GROUPED_MATMUL_CONTRACT = OpContract("grouped_matmul", 1, (), False, "grouped_matmul")
 GROUPED_MATMUL_OUT_CONTRACT = OpContract("grouped_matmul_out", 1, ("output",), True, "grouped_matmul")
+PACK_FRACTAL_NZ_CONTRACT = OpContract("pack_fractal_nz", 1, (), False, "pack_fractal_nz")
+ROW_PARALLEL_WEIGHT_CONTRACT = OpContract("prepare_row_parallel_weight", 1, (), True, "row_parallel_weight_layout")
 
 
-def _npu_operation(contract: OpContract, implementation: str) -> Operation:
+def _operation(contract: OpContract, solution: str) -> Operation:
     return Operation(
         contract,
         (
             BackendModule(
-                module="xllm_kernel.ops.gemm.npu",
+                module=f"xllm_kernel.ops.gemm.{solution}",
                 platform=PlatformEnum.NPU,
                 requires=("torch_npu",),
-                implementations=(implementation,),
+                implementations=(f"npu.{solution}.{contract.operation}",),
             ),
         ),
     )
 
 
-GROUPED_MATMUL_OPERATION = _npu_operation(GROUPED_MATMUL_CONTRACT, "npu.torch.grouped_matmul")
-GROUPED_MATMUL_OUT_OPERATION = _npu_operation(GROUPED_MATMUL_OUT_CONTRACT, "npu.aclnn.grouped_matmul_out")
-PACK_FRACTAL_NZ_CONTRACT = OpContract("pack_fractal_nz", 1, (), False, "pack_fractal_nz")
-PACK_FRACTAL_NZ_OPERATION = _npu_operation(PACK_FRACTAL_NZ_CONTRACT, "npu.torch.pack_fractal_nz")
+MATMUL_EIN_SUM_OPERATION = _operation(MATMUL_EIN_SUM_CONTRACT, "ascendc")
+MATMUL_EIN_SUM_OUT_OPERATION = _operation(MATMUL_EIN_SUM_OUT_CONTRACT, "ascendc")
+QUANT_MATMUL_OUT_OPERATION = _operation(QUANT_MATMUL_OUT_CONTRACT, "ascendc")
+QUANT_MATMUL_OPERATION = _operation(QUANT_MATMUL_CONTRACT, "aclnn")
+GROUPED_MATMUL_OPERATION = _operation(GROUPED_MATMUL_CONTRACT, "torch")
+GROUPED_MATMUL_OUT_OPERATION = _operation(GROUPED_MATMUL_OUT_CONTRACT, "aclnn")
+PACK_FRACTAL_NZ_OPERATION = _operation(PACK_FRACTAL_NZ_CONTRACT, "torch")
+ROW_PARALLEL_WEIGHT_OPERATION = _operation(ROW_PARALLEL_WEIGHT_CONTRACT, "torch")
 OPERATIONS = (
     MATMUL_EIN_SUM_OPERATION,
     MATMUL_EIN_SUM_OUT_OPERATION,
@@ -76,14 +53,24 @@ OPERATIONS = (
     GROUPED_MATMUL_OPERATION,
     GROUPED_MATMUL_OUT_OPERATION,
     PACK_FRACTAL_NZ_OPERATION,
+    ROW_PARALLEL_WEIGHT_OPERATION,
 )
 
+__all__ = [
+    *(op.contract.operation for op in OPERATIONS),
+    "grouped_linear",
+    "prepare_quant_weight",
+]
 
+
+@cache
 def has_grouped_matmul_out() -> bool:
     """Return whether CANN provides the grouped out kernel on this host."""
-    from xllm_kernel.ops.gemm.npu import HAS_GROUPED_MATMUL_OUT
+    import torch
 
-    return HAS_GROUPED_MATMUL_OUT
+    from xllm_kernel import _npu_binding  # noqa: F401
+
+    return bool(torch.ops.xllm_kernel.has_grouped_matmul_out())
 
 
 def matmul_ein_sum(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
@@ -195,3 +182,55 @@ def pack_fractal_nz(weight: torch.Tensor) -> torch.Tensor:
     With internal formats disabled the base-format tensor is returned.
     """
     return PACK_FRACTAL_NZ_OPERATION.get_prepared().function(weight)
+
+
+def grouped_linear(hidden: torch.Tensor, weights: list[torch.Tensor]) -> list[torch.Tensor]:
+    """Project a shared input into separate contiguous outputs in one launch.
+
+    The input has shape ``[tokens, in_features]``. Weights are transpose
+    views in ``[in_features, out_features]`` order.
+    Keeping the outputs separate avoids splitting and copying a concatenated
+    projection before consumers that require contiguous tensors.
+    """
+    # Normalize a strided input once rather than once per grouped operand.
+    hidden = hidden.contiguous()
+    return grouped_matmul([hidden] * len(weights), weights, split_item=0, group_type=-1)
+
+
+def prepare_row_parallel_weight(
+    weight: torch.Tensor,
+) -> tuple[torch.Tensor, bool]:
+    """Lay out a row-parallel weight for the NPU matmul kernels.
+
+    The matmul kernels read ``[K, N]`` in the fractal-NZ format, so the
+    checkpoint layout is transposed and cast when private formats are enabled.
+    Host weights and runtimes without private formats keep the checkpoint
+    layout for the ordinary linear path.
+
+    Args:
+        weight: Row-parallel weight of shape ``[N, K]``.
+
+    Returns:
+        The weight and whether it was transposed to ``[K, N]``.
+    """
+    if weight.device.type == "cpu":
+        return weight, False
+    return ROW_PARALLEL_WEIGHT_OPERATION.get_prepared().function(weight)
+
+
+def prepare_quant_weight(
+    weight: torch.Tensor,
+) -> torch.Tensor:
+    """Pack an INT8 ``[out, in]`` weight for quantized matmul.
+
+    ``torch_npu.npu_quant_matmul`` reads the right-hand operand as ``[K, N]``
+    and benefits substantially from the NPU Fractal-NZ layout. Quantized Python
+    linear layers use the same layout as the checkpoint before this helper is
+    called, so keep the transpose and format conversion together here.  The
+    CPU branch is intentionally a plain transpose for unit tests and weight
+    loading without an initialized NPU.
+    """
+    transposed = weight.transpose(0, 1).contiguous()
+    if weight.device.type == "cpu":
+        return transposed
+    return pack_fractal_nz(transposed)

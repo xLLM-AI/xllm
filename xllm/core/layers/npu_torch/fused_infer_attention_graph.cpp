@@ -20,11 +20,10 @@ limitations under the License.
 #include <memory>
 #include <utility>
 
-#include "core/framework/parallel_state/process_group.h"
 #include "kernels/npu/npu_ops_api.h"
 #include "platform/npu/acl_graph_task_update_context.h"
 
-torch::Tensor xllm::layer::detail::run_fused_infer_attention_graph(
+void xllm::layer::detail::run_fused_infer_attention_graph(
     const std::shared_ptr<xllm::npu::AclGraphTaskUpdateContext>& graph_context,
     const torch::Tensor& query,
     const torch::Tensor& key,
@@ -33,14 +32,11 @@ torch::Tensor xllm::layer::detail::run_fused_infer_attention_graph(
     const std::vector<int64_t>& actual_seq_lengths,
     const std::vector<int64_t>& actual_seq_lengths_kv,
     double scale,
-    const ProcessGroup* dcp_group,
     torch::Tensor& output,
     torch::Tensor mask,
     int64_t sliding_window) {
   CHECK(graph_context != nullptr && graph_context->capturing)
       << "FIA graph update can only be registered during capture";
-  const int32_t dcp_size = dcp_group ? dcp_group->world_size() : 1;
-  const bool softmax_lse_flag = dcp_size > 1;
   xllm::npu::FusedInferAttentionWorkspaceSignature workspace_signature{
       .query_dtype = query.scalar_type(),
       .key_dtype = key.scalar_type(),
@@ -52,15 +48,10 @@ torch::Tensor xllm::layer::detail::run_fused_infer_attention_graph(
       .value_shape = value.sizes().vec(),
       .block_table_shape = block_table.sizes().vec(),
       .actual_seq_lengths = actual_seq_lengths,
-      .actual_seq_lengths_kv =
-          softmax_lse_flag ? std::vector<int64_t>(actual_seq_lengths_kv.size(),
-                                                  block_table.size(/*dim=*/1) *
-                                                      key.size(/*dim=*/1))
-                           : actual_seq_lengths_kv,
+      .actual_seq_lengths_kv = actual_seq_lengths_kv,
       .scale = scale,
       .sliding_window_ = sliding_window,
       .masked_ = mask.defined(),
-      .softmax_lse_flag = softmax_lse_flag,
   };
   torch::Tensor workspace = graph_context->fused_infer_attention_workspace;
   if (workspace.defined()) {
@@ -77,7 +68,7 @@ torch::Tensor xllm::layer::detail::run_fused_infer_attention_graph(
             actual_seq_lengths,
             workspace_signature.actual_seq_lengths_kv,
             scale,
-            softmax_lse_flag,
+            /*softmax_lse_flag=*/false,
             mask,
             sliding_window);
     CHECK(workspace.defined()) << "FIA graph workspace must be defined";
@@ -86,10 +77,7 @@ torch::Tensor xllm::layer::detail::run_fused_infer_attention_graph(
     graph_context->fused_infer_attention_workspace = workspace;
   }
   torch::Tensor softmax_lse =
-      softmax_lse_flag
-          ? torch::empty({query.size(/*dim=*/0), query.size(/*dim=*/1), 1},
-                         query.options().dtype(torch::kFloat32))
-          : torch::empty({0}, query.options().dtype(torch::kFloat32));
+      torch::empty({0}, query.options().dtype(torch::kFloat32));
   c10_npu::NPUStream stream = c10_npu::getCurrentNPUStream();
   auto event = std::make_shared<c10_npu::NPUEvent>(ACL_EVENT_EXTERNAL);
   event->block(stream);
@@ -118,11 +106,8 @@ torch::Tensor xllm::layer::detail::run_fused_infer_attention_graph(
   task.value = value;
   task.block_table = block_table;
   task.mask_ = std::move(mask);
-  task.dcp_size = dcp_size;
-  task.dcp_rank = dcp_group ? dcp_group->rank() : 0;
   task.capture_order = graph_context->next_capture_order++;
   task.handle = handle;
   task.event = std::move(event);
   graph_context->fused_infer_attention_tasks.emplace_back(std::move(task));
-  return softmax_lse;
 }

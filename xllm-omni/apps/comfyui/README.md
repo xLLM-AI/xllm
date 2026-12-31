@@ -13,7 +13,9 @@ See the License for the specific language governing permissions and
 limitations under the License.
 -->
 
-# xLLM Server Mode for ComfyUI
+# xLLM for ComfyUI
+
+## Server Mode
 
 Generate video on an xLLM Ascend server and return a native ComfyUI `VIDEO`
 and JSON metadata. Wan2.1 and Wan2.2 animate an input image. MiniMax-H3
@@ -29,7 +31,12 @@ restart ComfyUI. From the xLLM repository root, run
 cp -R xllm-omni/apps/comfyui/xllm_nodes /path/to/ComfyUI/custom_nodes/
 ```
 
+ComfyUI loads custom nodes dynamically and may not add `custom_nodes` to the
+Python module search path. Use relative imports within `xllm_nodes` so the
+plugin works without changing `PYTHONPATH`.
+
 Use a ComfyUI version with the V3 API (`comfy_api.latest`) and native `VIDEO`.
+ComfyUI already includes `torch` and `aiohttp`.
 Set **xLLM Server** to the server's `--model_id` and base URL, for example
 `http://127.0.0.1:8000` without `/v1`.
 
@@ -69,6 +76,7 @@ Use the returned `prompt_id` to query `GET /api/history/{prompt_id}` on ComfyUI.
 The examples save the MP4 under `ComfyUI/output/video/`.
 
 ## MiniMax-H3
+
 
 Follow the [MiniMax-H3 cookbook](../../../docs/src/content/docs/en/cookbook/diffusion_models/minimax/minimax_h3.md#comfyui-server-mode)
 to start `xllm serve`, prepare the text encoder and submit an example workflow.
@@ -153,9 +161,13 @@ PYTHONPATH=/path/to/ComfyUI python -m pytest xllm-omni/apps/comfyui/tests/python
 ## Adding a video model
 
 Keep model inputs and parameter validation together, as in
-[`minimax_h3/`](xllm_nodes/minimax_h3/). Define the ComfyUI nodes alongside
-[`minimax_h3_nodes.py`](xllm_nodes/minimax_h3_nodes.py) and list them in
-[`XLLMExtension.get_node_list`](xllm_nodes/nodes.py). Use the shared `SERVER`
+[`minimax_h3/`](xllm_nodes/minimax_h3/). Define nodes in the model's
+[`nodes.py`](xllm_nodes/minimax_h3/nodes.py). Export `NODES` with model-prefixed
+node IDs. [`XLLMExtension.get_node_list`](xllm_nodes/nodes.py) combines the lists.
+Keep local backend imports inside loader execution so Server Mode
+works without xLLM. For server nodes use the shared `SERVER`
 input and pass the model's `inputs` and `parameters` to
 [`execution.generate_video`](xllm_nodes/execution.py). It handles interruption
 and returns a native `VIDEO` and metadata for a single Base64 MP4 response.
+See [`wan/request.py`](xllm_nodes/wan/request.py) for first-frame encoding and
+parameter validation. The `flux/` directory reserves the layout for future nodes.

@@ -15,14 +15,16 @@ limitations under the License.
 
 #include <torch/library.h>
 
-#include "core/kernels/npu/aclnn/pytorch_npu_helper.hpp"
+#include <optional>
+
+#include "csrc/npu/aclnn/pytorch_npu_helper.hpp"
 #include "xllm_ops_api.h"
 
 namespace xllm::kernel::npu {
 
 namespace {
 
-auto get_valid_tensor = [](const c10::optional<at::Tensor>& tensor_opt,
+auto get_valid_tensor = [](const std::optional<torch::Tensor>& tensor_opt,
                            at::Device device) {
   return tensor_opt.has_value()
              ? tensor_opt
@@ -31,15 +33,15 @@ auto get_valid_tensor = [](const c10::optional<at::Tensor>& tensor_opt,
 
 }  // namespace
 
-at::Tensor sparse_attn_sharedkv_metadata(
+torch::Tensor sparse_attn_sharedkv_metadata(
     int64_t num_heads_q,
     int64_t num_heads_kv,
     int64_t head_dim,
-    const c10::optional<at::Tensor>& cu_seqlens_q,
-    const c10::optional<at::Tensor>& cu_seqlens_ori_kv,
-    const c10::optional<at::Tensor>& cu_seqlens_cmp_kv,
-    const c10::optional<at::Tensor>& seqused_q,
-    const c10::optional<at::Tensor>& seqused_kv,
+    const std::optional<torch::Tensor>& cu_seqlens_q,
+    const std::optional<torch::Tensor>& cu_seqlens_ori_kv,
+    const std::optional<torch::Tensor>& cu_seqlens_cmp_kv,
+    const std::optional<torch::Tensor>& seqused_q,
+    const std::optional<torch::Tensor>& seqused_kv,
     int64_t batch_size,
     int64_t max_seqlen_q,
     int64_t max_seqlen_kv,
@@ -67,7 +69,7 @@ at::Tensor sparse_attn_sharedkv_metadata(
     output_device = seqused_kv.value().device();
   }
 
-  at::Tensor output =
+  torch::Tensor output =
       torch::zeros({kDsaMetadataBufferElements},
                    torch::dtype(torch::kInt32).device(output_device));
   auto cu_seqlens_q_val = get_valid_tensor(cu_seqlens_q, output_device);

@@ -32,6 +32,8 @@ class Qwen3VLVideoProcessor final : public VideoProcessor {
  public:
   explicit Qwen3VLVideoProcessor(const ModelArgs& args);
 
+  torch::Tensor sample_frames(const VideoMetadata& metadata) const override;
+
   bool process(const torch::Tensor& origin_video,
                const VideoMetadata& metadata,
                MMDataItem& output_item) const override;
@@ -42,13 +44,6 @@ class Qwen3VLVideoProcessor final : public VideoProcessor {
                      torch::Tensor& pixel_values,
                      torch::Tensor& thw) const;
 
-  torch::Tensor sample_frames(const VideoMetadata& metadata,
-                              int32_t min_frames,
-                              int32_t max_frames,
-                              int32_t num_frames = -1,
-                              double set_fps = -1.0) const;
-
- private:
   bool do_convert_rgb_ = true;
   bool do_normalize_ = true;
   bool do_rescale_ = true;
@@ -66,7 +61,6 @@ class Qwen3VLVideoProcessor final : public VideoProcessor {
   std::unordered_map<std::string, int32_t> size_;
   int32_t temporal_patch_size_ = 2;
 
-  bool do_sample_frame_ = true;
   int32_t min_frames_ = 4;
   int32_t max_frames_ = 768;
 };

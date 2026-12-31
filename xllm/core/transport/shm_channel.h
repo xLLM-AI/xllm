@@ -74,12 +74,7 @@ class ShmChannel final : public CommChannel {
                       const std::string& src_addr,
                       const std::vector<KVTransferMapping>& mappings) override;
 
-  void execute_llm_model_async(
-      const ForwardInput& input,
-      folly::Promise<std::optional<RawForwardOutput>>& promise,
-      ForwardInputEncoding* encoding = nullptr) override;
-
-  void execute_vlm_model_async(
+  void execute_model_async(
       const ForwardInput& input,
       folly::Promise<std::optional<RawForwardOutput>>& promise,
       ForwardInputEncoding* encoding = nullptr) override;
@@ -104,10 +99,7 @@ class ShmChannel final : public CommChannel {
                              std::shared_ptr<PrefetchResult> result,
                              size_t worker_index) override;
 
-  bool get_last_llm_step_result_async(
-      folly::Promise<std::optional<RawForwardOutput>>& promise) override;
-
-  bool get_last_vlm_step_result_async(
+  bool get_last_step_result_async(
       folly::Promise<std::optional<RawForwardOutput>>& promise) override;
 
   // Check if the connection to worker is healthy

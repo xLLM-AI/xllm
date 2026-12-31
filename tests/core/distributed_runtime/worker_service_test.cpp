@@ -47,12 +47,11 @@ class WorkerServiceOutputTest : public ::testing::Test {
                const ForwardOutput& source,
                ForwardOutput& destination) {
     std::vector<SpeculativeTokenStats> stats;
-    service.collect_decoder_output(source, destination, stats);
+    service.collect_output(source, destination, stats);
   }
 
   void collect(const ForwardOutput& source, ForwardOutput& destination) {
     runtime::Options options;
-    options.backend("llm");
     WorkerService service(options, torch::Device("npu:0"), nullptr);
     collect(service, source, destination);
   }
@@ -63,7 +62,7 @@ namespace {
 TEST_F(WorkerServiceOutputTest, WaitsForPendingCpuTokenSnapshot) {
   using namespace std::chrono_literals;
   runtime::Options options;
-  options.backend("llm").enable_schedule_overlap(true);
+  options.enable_schedule_overlap(true);
   WorkerService service(options, torch::Device("npu:0"), nullptr);
   Stream producer(torch::Device("npu:0"));
   ForwardOutput source;
@@ -411,14 +410,12 @@ TEST(WorkerServiceTransferTest, IndependentStoreWritebacksCanOverlap) {
   block->set_hash_key(std::string(XXH3_128BITS_HASH_VALUE_LEN, 'a'));
 
   runtime::Options options;
-  options.backend("llm").host_blocks_factor(4).enable_kvcache_store(true);
+  options.host_blocks_factor(4).enable_kvcache_store(true);
   const torch::Device device("npu:0");
   const ParallelArgs parallel(
       /*rank=*/0, /*world_size=*/1, /*process_group=*/nullptr);
   WorkerService service(
-      options,
-      device,
-      std::make_unique<Worker>(parallel, device, options, WorkerType::LLM));
+      options, device, std::make_unique<Worker>(parallel, device, options));
   service.TransferBlocks(&controllers[0], &request, &responses[0], &first);
   ASSERT_EQ(first.entered.get_future().wait_for(5s), std::future_status::ready);
   block->set_src_block_id(1);
@@ -472,11 +469,11 @@ void make_packed_inputs(std::vector<proto::PackedForwardInput>& packed_inputs) {
 }
 
 template <typename Request, typename Response>
-void expect_execute_rejections(const std::string& backend,
+void expect_execute_rejections(bool multimodal,
                                size_t input_index,
                                ModelRpc<Request, Response> rpc) {
   runtime::Options options;
-  options.backend(backend);
+  options.multimodal(multimodal);
   Request request;
   expect_rpc_rejection(options,
                        /*initialized=*/true,
@@ -511,33 +508,33 @@ void expect_execute_rejections(const std::string& backend,
                        request,
                        rpc,
                        "Worker is not initialized");
-  options.backend(backend == "llm" ? "vlm" : "llm");
+  options.multimodal(!multimodal);
   expect_rpc_rejection(options,
                        /*initialized=*/true,
                        request,
                        rpc,
-                       "RPC does not match the configured backend");
+                       "RPC does not match the configured input format");
 }
 
 TEST(WorkerServiceModelRpcTest,
      ExecuteLLMRejectsInvalidRequestsBeforeExecution) {
-  expect_execute_rejections("llm",
+  expect_execute_rejections(/*multimodal=*/false,
                             /*input_index=*/0,
                             &WorkerService::ExecuteLLMModel);
 }
 
 TEST(WorkerServiceModelRpcTest,
      ExecuteVLMRejectsInvalidRequestsBeforeExecution) {
-  expect_execute_rejections("vlm",
+  expect_execute_rejections(/*multimodal=*/true,
                             /*input_index=*/1,
                             &WorkerService::ExecuteVLMModel);
 }
 
 template <typename Response>
-void expect_last_step_rejections(const std::string& backend,
+void expect_last_step_rejections(bool multimodal,
                                  ModelRpc<proto::Empty, Response> rpc) {
   runtime::Options options;
-  options.backend(backend).enable_schedule_overlap(true);
+  options.multimodal(multimodal).enable_schedule_overlap(true);
   proto::Empty request;
   expect_rpc_rejection(options,
                        /*initialized=*/false,
@@ -545,29 +542,31 @@ void expect_last_step_rejections(const std::string& backend,
                        rpc,
                        "Worker is not initialized");
 
-  options.backend(backend == "llm" ? "vlm" : "llm");
+  options.multimodal(!multimodal);
   expect_rpc_rejection(
       options,
       /*initialized=*/true,
       request,
       rpc,
-      "last-step results require the matching overlap backend");
+      "Last-step results require overlap and a matching input format");
 
-  options.backend(backend).enable_schedule_overlap(false);
+  options.multimodal(multimodal).enable_schedule_overlap(false);
   expect_rpc_rejection(
       options,
       /*initialized=*/true,
       request,
       rpc,
-      "last-step results require the matching overlap backend");
+      "Last-step results require overlap and a matching input format");
 }
 
-TEST(WorkerServiceModelRpcTest, LastLLMStepRequiresInitializedOverlapBackend) {
-  expect_last_step_rejections("llm", &WorkerService::GetLastLLMStepResult);
+TEST(WorkerServiceModelRpcTest, LastLLMStepRequiresInitializedOverlapWorker) {
+  expect_last_step_rejections(/*multimodal=*/false,
+                              &WorkerService::GetLastLLMStepResult);
 }
 
-TEST(WorkerServiceModelRpcTest, LastVLMStepRequiresInitializedOverlapBackend) {
-  expect_last_step_rejections("vlm", &WorkerService::GetLastVLMStepResult);
+TEST(WorkerServiceModelRpcTest, LastVLMStepRequiresInitializedOverlapWorker) {
+  expect_last_step_rejections(/*multimodal=*/true,
+                              &WorkerService::GetLastVLMStepResult);
 }
 
 class WorkerServiceInputLifetimeTest : public ::testing::Test {
@@ -649,15 +648,15 @@ TEST_F(WorkerServiceInputLifetimeTest,
   expect_deferred_input_rebuilds_owned_host_views(/*is_multimodal=*/true);
 }
 
-TEST(WorkerServiceShutdownTest, JoinsIdleShmPollingThreadForEveryBackend) {
-  for (const std::string& backend : {"llm", "vlm"}) {
-    SCOPED_TRACE(backend);
+TEST(WorkerServiceShutdownTest, JoinsIdleShmPollingThreadForBothInputFormats) {
+  for (bool multimodal : {false, true}) {
+    SCOPED_TRACE(multimodal);
     runtime::Options options;
-    options.backend(backend);
+    options.multimodal(multimodal);
     auto service =
         std::make_unique<WorkerService>(options, torch::Device("npu:0"));
-    const std::string prefix =
-        "worker_shutdown_" + std::to_string(getpid()) + "_" + backend;
+    const std::string prefix = "worker_shutdown_" + std::to_string(getpid()) +
+                               "_" + std::to_string(multimodal);
     bool is_creator = false;
     auto input =
         std::make_unique<SharedMemoryTransport>(prefix + "_input",

@@ -20,11 +20,11 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+import xllm_kernel
 from torch import nn
 
 from tests.python.model_config_test_utils import split_parallel_config
 from tests.python.qwen3_5_test_utils import ConstantModule, StateDict, gemma_rms_norm, make_config
-from xllm.python import kernels
 from xllm.python.layers.npu.qwen3_5.attention import NpuQwen3_5Attention
 from xllm.python.layers.qwen3_5.attention import Qwen3_5Attention
 from xllm.python.layers.qwen3_5.common import PartialRotaryEmbedding
@@ -141,7 +141,7 @@ def test_unfused_attention_accepts_multimodal_positions(
     interleaved: bool,
     output_gate: bool,
 ) -> None:
-    monkeypatch.setattr(kernels, "gemma_rms_norm", gemma_rms_norm)
+    monkeypatch.setattr(xllm_kernel, "gemma_rms_norm", gemma_rms_norm)
     layer = _unfused_attention(attention_cls, interleaved, output_gate)
     assert not layer.use_fused_qkv
     query = torch.arange(128, dtype=torch.float32).reshape(2, 2, 32) / 64 - 0.5

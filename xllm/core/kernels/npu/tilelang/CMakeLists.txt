@@ -144,26 +144,6 @@ tilelang_register_runtime_kernel(
   WRAPPER_SRCS pack_uniform_decode_tokens_wrapper.cpp
 )
 
-tilelang_register_runtime_kernel(
-  NAME fused_gdn_gating
-  WRAPPER_SRCS fused_gdn_gating_wrapper.cpp
-)
-
-tilelang_register_runtime_kernel(
-  NAME split_qkv_rmsnorm_mrope
-  WRAPPER_SRCS split_qkv_rmsnorm_mrope_wrapper.cpp
-)
-
-tilelang_register_runtime_kernel(
-  NAME causal_conv1d_decode
-  WRAPPER_SRCS causal_conv1d_decode_wrapper.cpp
-)
-
-tilelang_register_runtime_kernel(
-  NAME causal_conv1d
-  WRAPPER_SRCS causal_conv1d_wrapper.cpp
-)
-
 cc_library(
   NAME
     tilelang_kernels

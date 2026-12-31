@@ -79,6 +79,68 @@ def test_laser_attention_excludes_sp_padding(
     assert len(calls) == int(tokens >= 4000)
 
 
+def _check_wan_laser(_: int) -> None:
+    from xllm_kernel.ops.attention import laser as laser_ops
+    from xllm_kernel.runtime import prepare_operation
+
+    from xllm_omni.python.dit import configure_mindiesd_ops
+
+    configure_mindiesd_ops()
+    operation = laser_ops.OPERATION
+    kernel = prepare_operation(operation.contract.operation, "npu", "eager", operation.implementations[0])
+
+    device = torch.device("npu:0")
+    laser = laser_ops.wan_laser_attention(device)
+    from xllm_kernel.ops.attention.laser import mindiesd
+    from xllm_kernel.ops.attention.laser.triton import _pack as pack_module
+
+    assert laser is mindiesd.packed_laser_attention
+
+    # Exercise the actual dispatch without allocating a video-sized tensor.
+    def meta_input(tokens: int, heads: int = 5) -> torch.Tensor:
+        return torch.empty(1, tokens, heads, 128, dtype=torch.bfloat16, device="meta").transpose(1, 2)
+
+    with (
+        patch.object(pack_module, "_pack", side_effect=AssertionError),
+        patch.object(mindiesd, "laser_attention") as standard,
+    ):
+        for tokens, heads in ((4095, 5), (219601, 10), (4096, 8)):
+            tensor = meta_input(tokens, heads)
+            assert laser(tensor, tensor, tensor, 128**-0.5) is standard.return_value
+        query = meta_input(4096)
+        longer = meta_input(4097)
+        assert laser(query, longer, longer, 128**-0.5) is standard.return_value
+
+    generator = torch.Generator().manual_seed(31)
+    with torch.inference_mode():
+        for tokens, heads in ((4096, 5), (4097, 10), (4351, 5)):
+            inputs = [torch.randn(1, tokens, heads, 128, generator=generator).bfloat16().npu() for _ in range(3)]
+            expected = _attention(*inputs, laser=kernel.function)
+            with patch.object(pack_module, "_pack", wraps=pack_module._pack) as pack:
+                actual = _attention(*inputs, laser=laser)
+            assert pack.call_count == 3
+            assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+
+    tensor = inputs[0].transpose(1, 2)
+    short = tensor[:, :, :2048]
+    half = tensor.half()
+    with torch.inference_mode(), patch.object(pack_module, "_pack", side_effect=AssertionError):
+        for inputs in ((short,) * 3, (half,) * 3, (tensor, tensor, tensor.contiguous())):
+            expected = kernel.function(*inputs, scale=128**-0.5)
+            actual = laser(*inputs, scale=128**-0.5)
+            assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+
+
+def test_wan_laser_packing() -> None:
+    pytest.importorskip("mindiesd")
+    from xllm_kernel.ops.attention.laser import supports_wan_laser_packing
+
+    if not supports_wan_laser_packing(torch.device("npu:0")):
+        pytest.skip("requires Wan LASER packing support")
+    # The shared test runtime freezes the registry without the opt-in LASER backend.
+    torch.multiprocessing.spawn(_check_wan_laser, nprocs=1)
+
+
 def _check_wan_rainfusion(_: int) -> None:
     from xllm_kernel.ops.attention.rainfusion import WAN_RAINFUSION_OPERATION
     from xllm_kernel.runtime import prepare_operation
@@ -158,6 +220,48 @@ def _exchange(tensor: torch.Tensor, scatter_heads: bool) -> torch.Tensor:
 
 
 @torch.no_grad()
+def test_wan_sp8_rainfusion_head_order() -> None:
+    from xllm_kernel.ops.positional_encoding._triton.wan_rotary_mul import wan_rotary_mul
+
+    torch.manual_seed(56)
+    attn = WanAttention(dim=128, heads=40, dim_head=128).to(device="npu:0", dtype=torch.bfloat16)
+    states = torch.randn(1, 17, 128, device="npu:0", dtype=torch.bfloat16)
+    angles = torch.randn(1, 17, 1, 64, device="npu:0").repeat_interleave(2, dim=-1)
+    rotary = angles.cos(), angles.sin()
+    sent: list[torch.Tensor] = []
+
+    def exchange(tensor: torch.Tensor, scatter_heads: bool) -> torch.Tensor:
+        if scatter_heads:
+            sent.append(tensor.reshape(1, 17, 40, 128).clone())
+            return torch.cat(tensor.chunk(8, dim=2), dim=1)
+        return torch.cat(tensor.chunk(8, dim=1), dim=2)
+
+    def async_exchange(tensor: torch.Tensor, scatter_heads: bool) -> Callable[[], torch.Tensor]:
+        result = exchange(tensor, scatter_heads)
+        return lambda: result
+
+    def sparse(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+        assert q.size(1) == 135
+        return q * k + v
+
+    sp = SequenceParallel(0, 8, _identity, exchange, async_exchange)
+    processor = _WanAttentionProcessor(sp, rotary=partial(wan_rotary_mul, sp_size=8))
+    processor.rainfusion = sparse
+    processor.live_rows = 135  # One padded row in the simulated 8 x 17 token exchange.
+    expected = processor(attn, states, rotary_emb=rotary)
+    original = sent.copy()
+    sent.clear()
+    processor.head_swap = (14, 34)
+    actual = processor(attn, states, rotary_emb=rotary)
+    order = torch.arange(40)
+    order[[14, 34]] = order[[34, 14]]
+    assert len(sent) == 3
+    for before, after in zip(original, sent, strict=True):
+        torch.testing.assert_close(after.cpu(), before.cpu()[:, :, order], atol=0, rtol=0)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+@torch.no_grad()
 def test_wan22_text_only_cross_attention() -> None:
     torch.manual_seed(42)
     attention = WanAttention(
@@ -226,9 +330,8 @@ def test_processor_fused_rotary_matches_fp32_path() -> None:
 @pytest.mark.parametrize("with_rotary", [False, True])
 @pytest.mark.parametrize("projections", [(), ("to_q", "to_k"), ("to_q", "to_k", "to_v")])
 def test_sp_overlap_matches_synchronous_wan_attention(with_rotary: bool, projections: tuple[str, ...]) -> None:
+    from xllm_kernel.ops import quantization
     from xllm_kernel.ops.positional_encoding._triton.wan_rotary_mul import wan_rotary_mul
-
-    from xllm.python.kernels_npu import quantization
 
     torch.manual_seed(42)
     attn = WanAttention(dim=512, heads=4, dim_head=128, added_kv_proj_dim=512).to(device="npu:0", dtype=torch.bfloat16)

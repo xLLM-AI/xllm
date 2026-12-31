@@ -235,7 +235,7 @@ void resolve_npu_kernel_backend(Options* options,
   }
 
   const std::string model_type =
-      get_model_type(options->model_path(), options->backend());
+      get_model_type(options->model_path(), options->multimodal());
   std::string effective_backend;
   std::string resolved_name;
   std::string error_message;
@@ -258,7 +258,6 @@ void resolve_npu_kernel_backend(Options* options,
 
 int64_t get_npu_linear_state_cache_block_limit(const std::string& model_type) {
 #if defined(USE_NPU)
-  // Native and Python Qwen3.5 use the same MegaGdn state-slot layout.
   if (is_qwen3_5_target_model_type(model_type) ||
       is_qwen3_5_mtp_model_type(model_type)) {
     return 1024;
@@ -287,10 +286,6 @@ bool is_npu_model_cp_capable(const std::string& resolved_name) {
   static const std::unordered_set<std::string> kCpCapableModels = {
       "deepseek_v4", "deepseek_v4_mtp"};
   return kCpCapableModels.contains(resolved_name);
-}
-
-bool is_npu_model_dcp_capable(const std::string& resolved_name) {
-  return ModelRegistry::supports_dcp(resolved_name);
 }
 
 bool is_mlu_model_cp_capable(const std::string& resolved_name) {
@@ -339,7 +334,6 @@ bool ModelRegistry::register_causallm_factory(std::string name,
   factories.insert_or_assign(
       std::move(implementation),
       CausalLMRegistration{std::move(factory), priority});
-  instance->model_backend_[std::move(name)] = "llm";
   return true;
 }
 
@@ -375,19 +369,7 @@ bool ModelRegistry::register_causalvlm_factory(std::string name,
   factories.insert_or_assign(
       std::move(implementation),
       CausalVLMRegistration{std::move(factory), priority});
-  instance->model_backend_[std::move(name)] = "vlm";
   return true;
-}
-
-void ModelRegistry::register_model_backend(const std::string& name,
-                                           const std::string& backend) {
-  ModelRegistry* instance = get_instance();
-  auto [it, inserted] = instance->model_backend_.emplace(name, backend);
-  if (!inserted && it->second != backend) {
-    SAFE_LOG_WARNING("model backend for "
-                     << name << " already registered as " << it->second
-                     << "; ignoring conflicting backend " << backend << ".");
-  }
 }
 
 void ModelRegistry::register_multimodal_processor_factory(
@@ -426,16 +408,6 @@ void ModelRegistry::register_tokenizer_args_loader(const std::string& name,
   } else {
     instance->model_registry_[name].tokenizer_args_loader = loader;
   }
-}
-
-void ModelRegistry::register_dcp_capability(const std::string& name) {
-  get_instance()->model_registry_[name].supports_dcp = true;
-}
-
-bool ModelRegistry::supports_dcp(const std::string& name) {
-  const ModelRegistry* instance = get_instance();
-  const auto it = instance->model_registry_.find(name);
-  return it != instance->model_registry_.end() && it->second.supports_dcp;
 }
 
 CausalLMFactory ModelRegistry::get_causallm_factory(
@@ -498,9 +470,9 @@ SpeechModelFactory ModelRegistry::get_speech_model_factory(
 }
 
 ModelArgsLoader ModelRegistry::get_model_args_loader(const std::string& name) {
-  ModelRegistry* instance = get_instance();
-
-  return instance->model_registry_[name].model_args_loader;
+  const auto& registry = get_instance()->model_registry_;
+  const auto it = registry.find(name);
+  return it == registry.end() ? nullptr : it->second.model_args_loader;
 }
 
 TokenizerArgsLoader ModelRegistry::get_tokenizer_args_loader(
@@ -525,17 +497,6 @@ int64_t ModelRegistry::get_graph_kv_capacity(const std::string& name,
     return default_capacity;
   }
   return it->second.graph_kv_capacity_adapter(args);
-}
-
-std::string ModelRegistry::get_model_backend(const std::string& name) {
-  ModelRegistry* instance = get_instance();
-  auto it = instance->model_backend_.find(name);
-  if (it != instance->model_backend_.end()) {
-    return it->second;
-  }
-  const std::string canonical_name = canonical_model_registration_name(name);
-  it = instance->model_backend_.find(canonical_name);
-  return it == instance->model_backend_.end() ? "" : it->second;
 }
 
 std::unique_ptr<MultimodalProcessorBase> create_multimodal_processor(
@@ -578,6 +539,10 @@ std::unique_ptr<MultimodalProcessorBase> create_multimodal_processor(
 }
 
 std::unique_ptr<CausalLM> create_llm_model(const ModelContext& context) {
+  // A checkpoint can have both text and multimodal factories.
+  if (context.get_model_args().supports_multimodal()) {
+    return create_vlm_model(context);
+  }
   if (!validate_implementation_selection(context)) {
     return nullptr;
   }
@@ -635,13 +600,6 @@ std::unique_ptr<CausalLM> create_llm_model(const ModelContext& context) {
              << " for model_impl=" << canonical_model_impl(model_impl);
 
   return nullptr;
-}
-
-std::unique_ptr<CausalLM> create_decoder_model(const ModelContext& context) {
-  // Both factories can be registered for the same checkpoint.
-  return context.get_model_args().supports_multimodal()
-             ? create_vlm_model(context)
-             : create_llm_model(context);
 }
 
 std::unique_ptr<CausalVLM> create_vlm_model(const ModelContext& context) {

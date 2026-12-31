@@ -63,12 +63,6 @@ KERNEL_PASS_CONFIGS = {
 }
 
 
-def _select_task_num(*, max_num_tokens: int, vec_core_num: int) -> int:
-    raw = min(max_num_tokens, vec_core_num)
-    aligned = ((raw + VEC_NUM - 1) // VEC_NUM) * VEC_NUM
-    return min(aligned, vec_core_num)
-
-
 def _validate_head_spec(head_size: int, rope_dim: int) -> None:
     if (head_size, rope_dim) not in SUPPORTED_HEAD_SPECS:
         raise ValueError(
@@ -88,8 +82,6 @@ def build_split_qkv_rmsnorm_mrope_kernel(
     num_q_heads: int,
     num_kv_heads: int,
     vec_core_num: int,
-    max_num_tokens: int = COMPILE_MAX_TOKENS,
-    dynamic_launch: bool = False,
 ) -> tvm.tir.PrimFunc:
     _validate_head_spec(head_size=head_size, rope_dim=rope_dim)
     if vec_core_num <= 0:
@@ -109,8 +101,7 @@ def build_split_qkv_rmsnorm_mrope_kernel(
 
     acc_dtype = "float32"
     input_dtype = "bfloat16"
-    task_num = _select_task_num(max_num_tokens=max_num_tokens, vec_core_num=vec_core_num)
-    m_num = task_num // VEC_NUM
+    m_num = vec_core_num // VEC_NUM
     gather_pad_dim = ((3 * rope_dim + 127) // 128) * 128
     E = SyncEvent
 
@@ -210,12 +201,12 @@ def build_split_qkv_rmsnorm_mrope_kernel(
         num_tokens: T.int32,
         eps: T.float32,
     ):
-        with T.Kernel(T.min(m_num, T.ceildiv(num_tokens, VEC_NUM)) if dynamic_launch else m_num, is_npu=True) as (
+        with T.Kernel(T.min(m_num, T.ceildiv(num_tokens, VEC_NUM)), is_npu=True) as (
             cid,
             vid,
         ):
             task_id = cid * VEC_NUM + vid
-            active_tasks = T.min(task_num, T.ceildiv(num_tokens, VEC_NUM) * VEC_NUM) if dynamic_launch else task_num
+            active_tasks = T.min(vec_core_num, T.ceildiv(num_tokens, VEC_NUM) * VEC_NUM)
             block_m = (num_tokens + active_tasks - 1) // active_tasks
             row_start = task_id * block_m
             rows_left = T.if_then_else(num_tokens > row_start, num_tokens - row_start, 0)

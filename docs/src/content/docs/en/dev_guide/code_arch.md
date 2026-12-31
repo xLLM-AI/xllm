@@ -92,7 +92,6 @@ entry is **`xllm/entrypoints/xllm.cpp`**, inside the source directory.
 │   │   ├── model_loader/                  # Weight loading and sharding
 │   │   ├── layers/                        # Python neural-network layers
 │   │   ├── kernels_cuda/                  # CUDA operators
-│   │   ├── kernels_npu/                   # NPU operators, including TileLang/Triton sources
 │   │   └── distributed/                   # Model-side collectives
 │   ├── processors/                        # Multimodal input preprocessing
 │   ├── parser/                            # Reasoning-output parsers
@@ -106,6 +105,9 @@ entry is **`xllm/entrypoints/xllm.cpp`**, inside the source directory.
 │   ├── server/                            # Image and video routes and server lifecycle
 │   ├── core/                              # Scheduling, inference and distributed execution
 │   └── python/dit/                        # Diffusion models and pipelines
+├── xllm-kernel/                           # Model operators and standalone tests
+│   ├── python/xllm_kernel/ops/            # Contracts, TileLang, Triton and backend bindings
+│   └── csrc/npu/                          # Native NPU operators and shared code
 ├── examples/                              # Offline inference examples
 ├── tests/                                 # C++ and Python tests, including device tests
 ├── scripts/                               # Build, test, launch, and development helpers
@@ -288,7 +290,7 @@ commits physical handles only for active KV mappings and weight reservations.
 Idle KV pages are unmapped and their backing is released after their last block
 is returned; live pages, the padding block, weights, and transfer leases remain
 pinned. Only the consumers enabled by the two VMM flags use these pages.
-`vmm_elastic=false` uses a fixed, eagerly resident VMM arena. Weight VMM supports the LLM backend and Python models on the VLM backend. Weight-only VMM requires `vmm_elastic=true`; a fixed weight pool would consume the memory needed by the physical KV Cache.
+`vmm_elastic=false` uses a fixed, eagerly resident VMM arena. Weight VMM supports text decoders in both loading modes. Multimodal models require the Python implementation for weight VMM. Weight-only VMM requires `vmm_elastic=true`; a fixed weight pool would consume the memory needed by the physical KV Cache.
 
 Elastic VMM ignores `max_memory_utilization` for startup sizing, virtual arena
 reservation, and physical growth, including explicitly configured values such
@@ -376,11 +378,10 @@ The wheel installs this file as `xllm.launch_server`. Both services share
 argument parsing and process supervision. The launcher selects a service
 before starting any ranks. For a chat model, [`xllm/entrypoints/launch_server.py`](https://github.com/xLLM-AI/xllm/blob/main/xllm/entrypoints/launch_server.py)
 launches the native `xllm` executable. `server_main()` initializes the shared
-configuration and `serve_language_model()` creates the master through
-[`create_master()`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/distributed_runtime/master_factory.cpp).
-For the `llm` backend, `LLMMaster` sets up the engine, scheduler, tokenizer,
-and request factory. `master->run()` starts its loop, and the serving rank
-starts `APIService` through
+configuration. [`serve_language_model()`](https://github.com/xLLM-AI/xllm/blob/main/xllm/entrypoints/xllm.cpp)
+constructs `LLMMaster` for text and multimodal models. The master sets up the
+engine, scheduler, tokenizer, and request factory. `master.run()` starts its loop.
+The serving rank starts `APIService` through
 [`server/xllm_server_api.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm/server/xllm_server_api.cpp).
 
 ### Request and response flow
@@ -462,15 +463,15 @@ worker coordination, and sampling remain in C++.
 | Selection | Empty `model_impl` or `--model_impl=native` | `--model_impl=python`, subject to model/platform support |
 | Model entry | [`models/model_registry.h`](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/model_registry.h) and [`models/llm/qwen3.h`](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/llm/qwen3.h) as a reading example | [`models/llm/py_causal_lm.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/llm/py_causal_lm.cpp), [`python/registry.py`](https://github.com/xLLM-AI/xllm/blob/main/xllm/python/registry.py), and [`python/models/qwen3.py`](https://github.com/xLLM-AI/xllm/blob/main/xllm/python/models/qwen3.py) |
 | Execution | [`core/runtime/`](https://github.com/xLLM-AI/xllm/tree/main/xllm/core/runtime): base and device-specific executors | [`py_executor_impl.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/runtime/py_executor_impl.cpp) bridges to [`ModelExecutor`](https://github.com/xLLM-AI/xllm/blob/main/xllm/python/model_executor/executor.py) and its runners |
-| Layers and operators | `core/layers/`, `core/kernels/`, `core/platform/` | `python/layers/`, `python/attention/`, `python/kernels_cuda/`, `python/kernels_npu/` |
+| Layers and operators | `core/layers/`, `core/kernels/`, `core/platform/`, `xllm-kernel/csrc/npu/` | `python/layers/`, `python/attention/`, `python/kernels_cuda/`, `xllm-kernel/python/xllm_kernel/ops/` |
 | Weights | `core/framework/model_loader/`, `core/framework/state_dict/`, and model/layer loaders | The C++ model bridge plus `python/model_loader/` and model-specific loading |
 
 Keep three choices separate when tracing configuration:
 
-- **Model detection** starts in `launch_server.py`. Diffusion models use
-  the Omni C++ service. For other models, `xllm/entrypoints/xllm.cpp` looks
-  up the LLM or VLM in the registry. You can explicitly select `llm` or
-  `vlm` with `--backend`.
+- **Model detection** starts in `launch_server.py`, which routes registered
+  diffusion pipelines to Omni. For other models, `resolve_checkpoint_model()`
+  checks the checkpoint and the model registry. Text and multimodal requests
+  share `LLMMaster` and `LLMEngine`. `--language_model_only` skips multimodal loading.
 - **Model implementation** (`native` or `python`) chooses the model execution
   path. Start at `core/runtime/executor.cpp` and
   [`model_config.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/framework/config/model_config.cpp).

@@ -19,7 +19,7 @@ import uuid
 from collections.abc import Callable, Sequence
 from typing import Any
 
-from xllm_export import LLMMaster, Options, RequestOutput, RequestParams, VLMMaster
+from xllm_export import LLMMaster, Options, RequestOutput, RequestParams
 
 from . import utils
 from .offline import GenerationModel
@@ -50,6 +50,12 @@ class EmbeddingOutput:
 
 
 class LLM(GenerationModel):
+    """Run a text or multimodal checkpoint with the same generation API.
+
+    The checkpoint and registry determine the loading mode. Set
+    language_model_only=True to skip the multimodal components.
+    """
+
     def __init__(
         self,
         model: str,
@@ -98,6 +104,11 @@ class LLM(GenerationModel):
         enable_graph_double_buffer: bool = True,
         acl_graph_decode_batch_size_limit: int = 16,
         disable_graph_warmup: bool = False,
+        *,
+        language_model_only: bool = False,
+        model_impl: str = "",
+        max_encoder_cache_size: int = 0,
+        max_processor_cache_items: int = 256,
         **kwargs: Any,
     ) -> None:
         if kwargs:
@@ -112,19 +123,19 @@ class LLM(GenerationModel):
         if not os.path.exists(model):
             raise ValueError(f"model {model} not exists")
 
-        backend = utils._infer_backend(model)
-
-        options = Options()
-        options.model_path = model
+        self.model = model
+        options = Options(os.fspath(model), language_model_only=language_model_only)
+        options.model_impl = model_impl
         options.extension_impl = extension_impl
         options.task_type = task
         options.draft_model_path = draft_model
-        options.backend = backend
         options.limit_image_per_prompt = limit_image_per_prompt
         options.block_size = block_size
         options.max_cache_size = max_cache_size
         options.max_memory_utilization = max_memory_utilization
         options.enable_prefix_cache = enable_prefix_cache
+        options.max_encoder_cache_size = max_encoder_cache_size
+        options.max_processor_cache_items = max_processor_cache_items
         options.max_tokens_per_batch = max_tokens_per_batch
         options.max_seqs_per_batch = max_seqs_per_batch
         options.max_tokens_per_chunk_for_prefill = max_tokens_per_chunk_for_prefill
@@ -167,8 +178,7 @@ class LLM(GenerationModel):
         options.output_shm_size = output_shm_size
         options.kv_cache_dtype = kv_cache_dtype
         options.disable_log_stats = disable_log_stats
-        master_type = VLMMaster if backend == "vlm" else LLMMaster
-        super().__init__(master_type(options), backend)
+        super().__init__(LLMMaster(options))
 
     def embed(
         self,

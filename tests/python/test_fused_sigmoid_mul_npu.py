@@ -5,8 +5,7 @@ from __future__ import annotations
 
 import pytest
 import torch
-
-from xllm.python import kernels
+import xllm_kernel
 
 pytestmark = pytest.mark.skipif(not hasattr(torch, "npu") or not torch.npu.is_available(), reason="NPU required")
 
@@ -60,7 +59,7 @@ def test_values_strides_and_no_mutation(
     x, gate, x_storage, qkv = _case(tokens, heads, head_dim, dtype, layout)
     saved_x, saved_qkv, saved_gate = x_storage.clone(), qkv.clone(), gate.clone()
     reference = x * torch.sigmoid(gate.reshape(tokens, heads * head_dim))
-    output = kernels.fused_sigmoid_mul(x, gate)
+    output = xllm_kernel.fused_sigmoid_mul(x, gate)
     _assert_close(output, reference)
     assert output.is_contiguous()
     assert output.device == x.device and output.dtype == x.dtype
@@ -76,15 +75,15 @@ def test_values_strides_and_no_mutation(
 def test_reference_layout_and_dtype_paths(dtype: torch.dtype) -> None:
     x = torch.randn(3, 514, device="npu", dtype=dtype)[:, ::2]
     gate = torch.randn_like(x.T).T
-    _assert_close(kernels.fused_sigmoid_mul(x, gate), x * torch.sigmoid(gate))
+    _assert_close(xllm_kernel.fused_sigmoid_mul(x, gate), x * torch.sigmoid(gate))
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 def test_saturation_and_zero(dtype: torch.dtype) -> None:
     gate = torch.tensor([-100, -20, -1, -0.01, 0, 0.01, 1, 20, 100], device="npu", dtype=dtype).repeat(5, 1)
     x = torch.linspace(-8, 8, 45, device="npu", dtype=dtype).reshape(5, 9)
-    _assert_close(kernels.fused_sigmoid_mul(x, gate), x * torch.sigmoid(gate))
-    _assert_close(kernels.fused_sigmoid_mul(x, torch.zeros_like(gate)), x * 0.5)
+    _assert_close(xllm_kernel.fused_sigmoid_mul(x, gate), x * torch.sigmoid(gate))
+    _assert_close(xllm_kernel.fused_sigmoid_mul(x, torch.zeros_like(gate)), x * 0.5)
 
 
 @pytest.mark.parametrize("layout", ["contiguous", "grouped", "interleaved"])
@@ -95,11 +94,11 @@ def test_graph_replay_reads_new_inputs(layout: str, heads: int) -> None:
     stream.wait_stream(torch.npu.current_stream())
     with torch.npu.stream(stream):
         for _ in range(3):
-            kernels.fused_sigmoid_mul(x, gate)
+            xllm_kernel.fused_sigmoid_mul(x, gate)
     stream.synchronize()
     graph = torch.npu.NPUGraph()
     with torch.npu.graph(graph, stream=stream):
-        result = kernels.fused_sigmoid_mul(x, gate)
+        result = xllm_kernel.fused_sigmoid_mul(x, gate)
     for step in range(5):
         x.fill_(step - 2)
         gate.fill_(step * 0.25 - 1)
@@ -115,7 +114,7 @@ def test_current_stream_and_device_guard() -> None:
     stream.wait_stream(torch.npu.current_stream(device))
     with torch.npu.stream(stream):
         x.fill_(3)
-        result = kernels.fused_sigmoid_mul(x, gate)
+        result = xllm_kernel.fused_sigmoid_mul(x, gate)
         reference = x * torch.sigmoid(gate.reshape_as(x))
     stream.synchronize()
     _assert_close(result, reference)
@@ -134,7 +133,7 @@ def test_operator_schema_alias_contract() -> None:
 def test_nonfinite_values(dtype: torch.dtype) -> None:
     x = torch.tensor([[0.0, 1.0, -1.0, float("inf"), -float("inf"), float("nan")]], device="npu", dtype=dtype)
     gate = torch.tensor([[-float("inf"), float("inf"), float("nan"), 0.0, 0.0, 1.0]], device="npu", dtype=dtype)
-    actual = kernels.fused_sigmoid_mul(x, gate)
+    actual = xllm_kernel.fused_sigmoid_mul(x, gate)
     reference = x * torch.sigmoid(gate)
     torch.testing.assert_close(actual, reference, equal_nan=True)
 
@@ -143,7 +142,7 @@ def test_nonfinite_values(dtype: torch.dtype) -> None:
 def test_packed_three_dimensional_gate(dtype: torch.dtype) -> None:
     x = torch.randn(8, 8192, device="npu", dtype=dtype)
     gate = torch.randn(8, 32, 256, device="npu", dtype=dtype)
-    _assert_close(kernels.fused_sigmoid_mul(x, gate), x * torch.sigmoid(gate.view_as(x)))
+    _assert_close(xllm_kernel.fused_sigmoid_mul(x, gate), x * torch.sigmoid(gate.view_as(x)))
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
@@ -155,38 +154,43 @@ def test_row_coalescing_and_tp_widths(dtype: torch.dtype, width: int, layout: st
     gate = qkv[:, width : 2 * width]
     if layout == "contiguous":
         gate = gate.contiguous()
-    _assert_close(kernels.fused_sigmoid_mul(x, gate), x * torch.sigmoid(gate))
+    _assert_close(xllm_kernel.fused_sigmoid_mul(x, gate), x * torch.sigmoid(gate))
 
 
 @pytest.mark.parametrize("heads", [4, 8, 16, 32])
 @pytest.mark.parametrize("head_dim", [128, 256])
 def test_interleaved_tile_sizes(heads: int, head_dim: int) -> None:
     x, gate, _, _ = _case(128, heads, head_dim, torch.bfloat16, "interleaved")
-    _assert_close(kernels.fused_sigmoid_mul(x, gate), x * torch.sigmoid(gate.reshape_as(x)))
+    _assert_close(xllm_kernel.fused_sigmoid_mul(x, gate), x * torch.sigmoid(gate.reshape_as(x)))
 
 
 def test_large_packed_buffer_uses_final_rounding() -> None:
     x = torch.randn(256, 8192, device="npu", dtype=torch.bfloat16)
     gate = torch.randn_like(x)
-    actual = kernels.fused_sigmoid_mul(x, gate)
+    actual = xllm_kernel.fused_sigmoid_mul(x, gate)
     _assert_close(actual, (x.float() * torch.sigmoid(gate.float())).to(x.dtype))
 
 
-def test_internal_storage_format_is_converted_to_nd() -> None:
+def test_internal_storage_format_is_converted_to_nd(request: pytest.FixtureRequest) -> None:
     import torch_npu
 
+    previous = torch_npu._C._npu_getOption("ALLOW_INTERNAL_FORMAT") == b"enable"
+    request.addfinalizer(lambda: setattr(torch.npu.config, "allow_internal_format", previous))
+    torch.npu.config.allow_internal_format = True
     x = torch.randn(32, 256, device="npu", dtype=torch.float16)
     gate = torch.randn_like(x)
-    x_nz = torch_npu.npu_format_cast(x, 29)
-    gate_nz = torch_npu.npu_format_cast(gate, 29)
-    _assert_close(kernels.fused_sigmoid_mul(x_nz, gate_nz), x * torch.sigmoid(gate))
+    x_nz = torch_npu.npu_format_cast(x, torch_npu.Format.FRACTAL_NZ)
+    gate_nz = torch_npu.npu_format_cast(gate, torch_npu.Format.FRACTAL_NZ)
+    assert torch_npu.get_npu_format(x_nz) == torch_npu.Format.FRACTAL_NZ
+    assert torch_npu.get_npu_format(gate_nz) == torch_npu.Format.FRACTAL_NZ
+    _assert_close(xllm_kernel.fused_sigmoid_mul(x_nz, gate_nz), x * torch.sigmoid(gate))
 
 
 @pytest.mark.parametrize("heads", [4, 8, 16])
 def test_large_strided_gate_uses_fp32_intermediates(heads: int) -> None:
     x, gate, _, _ = _case(2048, heads, 256, torch.bfloat16, "interleaved")
     _assert_close(
-        kernels.fused_sigmoid_mul(x, gate), (x.float() * torch.sigmoid(gate.float().reshape_as(x))).to(x.dtype)
+        xllm_kernel.fused_sigmoid_mul(x, gate), (x.float() * torch.sigmoid(gate.float().reshape_as(x))).to(x.dtype)
     )
 
 
@@ -196,7 +200,7 @@ def test_large_strided_gate_uses_fp32_intermediates(heads: int) -> None:
 def test_every_gate_batch_calls_triton_kernel(
     monkeypatch: pytest.MonkeyPatch, dtype: torch.dtype, tokens: int, gate_rank: int
 ) -> None:
-    from xllm.python.kernels_npu.triton import fused_sigmoid_mul as implementation
+    from xllm_kernel.ops.activation._triton import fused_sigmoid_mul as implementation
 
     x = torch.randn(tokens, 3072, device="npu", dtype=dtype)
     backing = torch.randn(tokens, 6656, device="npu", dtype=dtype)
@@ -213,7 +217,7 @@ def test_every_gate_batch_calls_triton_kernel(
         return original(value, weight)
 
     monkeypatch.setattr(implementation, "fused_sigmoid_mul", record_kernel)
-    actual = kernels.fused_sigmoid_mul(x, gate)
+    actual = xllm_kernel.fused_sigmoid_mul(x, gate)
     _assert_close(actual, expected)
     assert calls == [(gate.shape, gate.shape)]
     torch.testing.assert_close(backing, saved, rtol=0, atol=0)
@@ -224,7 +228,7 @@ def test_single_rounding_matches_fp32_reference(dtype: torch.dtype) -> None:
     x = torch.full((1, 1), 3.0, device="npu", dtype=dtype)
     gate = torch.full_like(x, 0.3)
     expected = (x.float() * torch.sigmoid(gate.float())).to(dtype)
-    actual = kernels.fused_sigmoid_mul(x, gate)
+    actual = xllm_kernel.fused_sigmoid_mul(x, gate)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     assert not torch.equal(actual, x * torch.sigmoid(gate))
 
@@ -254,11 +258,11 @@ def test_invalid_gate_is_rejected_before_launch(
     x = torch.zeros(input_shape, device="npu", dtype=input_dtype)
     gate = torch.zeros(gate_shape, device="npu", dtype=gate_dtype)
     with pytest.raises(RuntimeError):
-        kernels.fused_sigmoid_mul(x, gate)
+        xllm_kernel.fused_sigmoid_mul(x, gate)
 
 
 def test_mixed_devices_are_rejected_before_launch() -> None:
     x = torch.zeros(2, 4, device="npu", dtype=torch.bfloat16)
     gate = torch.zeros(2, 4, device="cpu", dtype=x.dtype)
     with pytest.raises(RuntimeError):
-        kernels.fused_sigmoid_mul(x, gate)
+        xllm_kernel.fused_sigmoid_mul(x, gate)

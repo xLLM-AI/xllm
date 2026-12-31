@@ -22,9 +22,9 @@ from typing import Any, Sequence
 
 import torch
 import torch.nn.functional as F
+import xllm_kernel
 from torch import nn
 
-from xllm.python import kernels
 from xllm.python.attention.backend import LayerCacheInput, normalize_layer_caches
 from xllm.python.layers.layernorm import RMSNorm
 from xllm.python.layers.linear import ColumnParallelLinear
@@ -136,7 +136,7 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
                 kv = apply_interleaved_rope(kv, positions, self.rotary.cos_sin_cache)
                 # The A3 scatter skips negative slots, including all warmup
                 # rows and the unused tail of a replay bucket.
-                kernels.scatter_nd_update(
+                xllm_kernel.scatter_nd_update(
                     cache.swa.view(-1, kv.shape[-1]), cache_slots.view(-1, 1), kv.to(cache.swa.dtype)
                 )
             else:

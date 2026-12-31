@@ -18,6 +18,8 @@ def _reference(value: torch.Tensor, cosine: torch.Tensor, sine: torch.Tensor, st
 @pytest.mark.parametrize(
     ("shape", "start", "end", "strided"),
     [
+        ((3, 128), 32, 96, False),
+        ((3, 4, 128), 32, 96, False),
         ((3, 1, 4, 128), 32, 96, False),
         ((7, 3, 1, 128), 64, 128, False),
         ((2, 4, 1, 96), 16, 80, True),
@@ -40,7 +42,8 @@ def test_inplace_partial_rotary_mul(
     assert inplace_partial_rotary_mul(value_npu, cosine_npu, sine_npu, start, end) is None
     assert value_npu.data_ptr() == pointer and value_npu.stride() == stride
     actual = value_npu.cpu()
-    expected = _reference(value, cosine, sine, start, end)
+    coefficients = (shape[0], *([1] * (len(shape) - 2)), end - start)
+    expected = _reference(value, cosine.view(coefficients), sine.view(coefficients), start, end)
     tol = {torch.float16: 1e-3, torch.bfloat16: 8e-3, torch.float32: 1e-6}[dtype]
     torch.testing.assert_close(actual[..., start:end], expected[..., start:end], atol=tol, rtol=tol)
     torch.testing.assert_close(actual[..., :start], value[..., :start], atol=0, rtol=0)

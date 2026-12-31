@@ -258,7 +258,7 @@ std::string Options::to_string() const {
      << ", model_impl: " << model_impl()
      << ", extension_impl: " << extension_impl()
      << ", draft_model_path: " << draft_model_path().value_or("null")
-     << ", backend: " << backend()
+     << ", multimodal: " << multimodal()
      << ", limit_image_per_prompt: " << limit_image_per_prompt()
      << ", audio_max_upload_file_mb: " << audio_max_upload_file_mb()
      << ", audio_max_decode_duration_s: " << audio_max_decode_duration_s()

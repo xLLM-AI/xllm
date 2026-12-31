@@ -34,7 +34,7 @@ def _exchange(tensor: torch.Tensor, scatter_heads: bool) -> torch.Tensor:
     return tensor
 
 
-def _pipeline(offload: str) -> "MiniMaxH3Pipeline":
+def _pipeline(offload: str, task_type: str = "fl2va") -> "MiniMaxH3Pipeline":
     pytest.importorskip("diffusers", minversion="0.43.0")
     from xllm_omni.python.dit.pipelines.minimax_h3 import MiniMaxH3Pipeline
 
@@ -55,7 +55,112 @@ def _pipeline(offload: str) -> "MiniMaxH3Pipeline":
         encoder_tp=(0, 1, _identity),
         conditioning_cache_mib=1,
         encoder_offload=offload,
+        task_type=task_type,
     )
+
+
+def test_nondecoder_policy(monkeypatch: pytest.MonkeyPatch) -> None:
+    key = "XLLM_H3_QWEN_RESIDENT_LAYERS"
+    monkeypatch.delenv(key, raising=False)
+    assert not _pipeline("auto")._stage_decoder
+    monkeypatch.setenv(key, "0")
+    assert not _pipeline("auto")._stage_decoder
+    for value in ("", "30", "-1", "off"):
+        monkeypatch.setenv(key, value)
+        with pytest.raises(ValueError, match=key):
+            _pipeline("auto")
+    for value in ("30", "nondecoder"):
+        monkeypatch.setenv(key, value)
+        for policy in ("always", "never"):
+            pipeline = _pipeline(policy)
+            assert pipeline._offload_encoder == (policy == "always")
+            assert not pipeline._stage_decoder
+
+    from xllm_omni.python.dit.pipelines import minimax_h3
+
+    device = SimpleNamespace(type="npu")
+    npu = SimpleNamespace(get_device_properties=lambda _: SimpleNamespace(total_memory=64 << 30))
+    monkeypatch.setattr(minimax_h3, "torch", SimpleNamespace(device=lambda _: device, npu=npu))
+    protected = _pipeline("auto", "ref2va")
+    assert protected._offload_encoder and not protected._stage_decoder
+
+
+def test_nondecoder_conditioning_recovery(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("XLLM_H3_QWEN_RESIDENT_LAYERS", "nondecoder")
+    pipeline = _pipeline("auto")
+    from transformers.models.qwen3_vl.modeling_qwen3_vl import Qwen3VLTextConfig, Qwen3VLTextModel
+
+    from xllm_omni.python.dit import minimax_h3_conditioning
+
+    class Encoder(nn.Module):
+        def forward(self, input_ids: torch.Tensor, use_cache: bool) -> SimpleNamespace:
+            hidden = self.language_model(input_ids, use_cache=use_cache).last_hidden_state
+            return SimpleNamespace(last_hidden_state=hidden.repeat(1, 1, 5120 // hidden.size(-1)))
+
+    config = Qwen3VLTextConfig(
+        vocab_size=64,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=16,
+        rope_scaling={"rope_type": "default", "mrope_section": [2, 3, 3]},
+    )
+    encoder = Encoder()
+    encoder.visual = nn.Identity()
+    text = encoder.language_model = Qwen3VLTextModel(config).eval().bfloat16().requires_grad_(False)
+    text.norm = nn.Identity()
+    first, second = text.layers
+    first.mlp.up_proj.weight = first.mlp.gate_proj.weight
+    inputs = {"input_ids": torch.tensor([[1, 2, 3, 4]])}
+    expected = encoder(**inputs, use_cache=False).last_hidden_state
+    monkeypatch.setattr(minimax_h3_conditioning, "load_parallel_encoder", lambda *_: encoder)
+    pipeline.load_component("text_encoder", "", [])
+    originals = dict(text.layers.named_parameters(remove_duplicate=False))
+    events = []
+
+    def check(active: nn.Module | None = None) -> None:
+        for index, layer in enumerate(text.layers):
+            for name, weight in layer.named_parameters(remove_duplicate=False):
+                assert (weight is originals[f"{index}.{name}"]) == (layer is not active)
+        assert first.mlp.up_proj.weight is first.mlp.gate_proj.weight
+
+    def observe(layer: nn.Module, args: tuple, output: torch.Tensor | None = None) -> None:
+        check(layer)
+        events.append((layer, output is not None))
+
+    def fail_copy(*args: object, **kwargs: object) -> None:
+        assert first.mlp.gate_proj.weight is not originals["0.mlp.gate_proj.weight"]
+        raise RuntimeError("partial transfer")
+
+    def fail_forward(*args: object, **kwargs: object) -> None:
+        check(second)
+        raise RuntimeError("forward failed")
+
+    for layer in text.layers:
+        layer.register_forward_pre_hook(observe)
+        layer.register_forward_hook(observe)
+    with monkeypatch.context() as patch:
+        patch.setattr(first.mlp.down_proj.weight, "to", fail_copy)
+        with pytest.raises(RuntimeError, match="partial transfer"):
+            pipeline.prepare_conditioning(inputs, "a", ["id"])
+    check()
+    assert not events
+    with monkeypatch.context() as patch:
+        patch.setattr(second.mlp, "forward", fail_forward)
+        with pytest.raises(RuntimeError, match="forward failed"):
+            pipeline.prepare_conditioning(inputs, "a", ["id"])
+    check()
+    assert events == [(first, False), (first, True), (second, False)]
+    assert not pipeline._conditioning_by_request_id and not pipeline._conditioning_cache
+    events.clear()
+    assert not pipeline.prepare_conditioning(inputs, "a", ["id"])
+    assert torch.equal(pipeline._conditioning_by_request_id["id"], expected)
+    assert events == [(first, False), (first, True), (second, False), (second, True)]
+    check()
+    for layer in text.layers:
+        assert len(layer._forward_pre_hooks) == len(layer._forward_hooks) == 1
 
 
 def test_shared_conditioning_retains_only_live_candidates() -> None:

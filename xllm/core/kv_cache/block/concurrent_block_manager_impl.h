@@ -70,7 +70,8 @@ class ConcurrentBlockManagerImpl : public BlockManager {
       SlabPlacement* placement = nullptr) override;
   std::optional<CacheGrowthReservation> reserve_window_blocks(
       size_t count,
-      const Slice<Block>& expired) override;
+      const Slice<Block>& expired,
+      WindowAllocation allocation = WindowAllocation::PREFER_FREE) override;
   std::optional<CacheGrowthReservation> reserve_recurrent_slot(
       const Slice<Block>& recyclable,
       SlabPlacement* placement = nullptr) override;

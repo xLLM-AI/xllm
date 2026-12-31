@@ -38,7 +38,7 @@ class BlockDeviceImports(importlib.abc.MetaPathFinder):
             raise AssertionError(f'unexpected dependency: {fullname}')
 
 sys.meta_path.insert(0, BlockDeviceImports())
-from xllm_kernel.catalog import load_operations
+from xllm_kernel.catalog import load_operations, operation_exports
 from xllm_kernel.ops.attention.fia import get_fused_attention
 from xllm_kernel.ops.attention.gdn import OPERATIONS as GDN_OPERATIONS
 from xllm_kernel.ops.attention.gdn import (
@@ -47,11 +47,15 @@ from xllm_kernel.ops.attention.gdn import (
     fused_sigmoid_gating_delta_rule_update,
 )
 from xllm_kernel.ops.attention.kda import OPERATIONS as KDA_OPERATIONS, causal_conv1d_update_v2
-from xllm_kernel.ops.attention import dsa, mla
+from xllm_kernel.ops.attention import dsa, mha, mla
 from xllm_kernel.ops.attention.dsa import indexer
 from xllm_kernel.ops.attention.mla import mla_preprocess_v2
 from xllm_kernel.ops.moe import mega
+from xllm_kernel.ops.collectives import all_to_all_single_
 from xllm_kernel.ops.gemm import (
+    grouped_linear,
+    prepare_quant_weight,
+    prepare_row_parallel_weight,
     MATMUL_EIN_SUM_OPERATION,
     MATMUL_EIN_SUM_OUT_OPERATION,
     matmul_ein_sum,
@@ -61,9 +65,25 @@ from xllm_kernel.ops.gemm import (
 from xllm_kernel.ops.hyper_connection import hc_post, hc_pre
 from xllm_kernel.ops.kv_cache import convert_xqa_pages, reshape_paged_cache, write_fp8_kv
 from xllm_kernel.ops.quantization import quantize_query_fp8
-from xllm_kernel.ops.positional_encoding import partial_rotary_embedding
+from xllm_kernel.ops.positional_encoding import (
+    has_fused_qk_rotary,
+    interleaved_rotary_mul,
+    npu_inplace_partial_rotary_mul,
+    partial_rotary_embedding,
+)
+assert all(callable(fn) for fn in (
+    all_to_all_single_, grouped_linear, prepare_quant_weight, prepare_row_parallel_weight,
+    has_fused_qk_rotary, interleaved_rotary_mul, npu_inplace_partial_rotary_mul,
+))
 catalog = {operation.contract.operation: operation for operation in load_operations()}
-for family in (indexer, dsa, mla, mega):
+family_api = operation_exports(("matmul_ein_sum", "causal_conv1d_prefill"))
+assert family_api["matmul_ein_sum"] is matmul_ein_sum
+assert family_api["prepare_quant_weight"] is prepare_quant_weight
+assert "matmul_ein_sum_out" not in family_api
+assert "causal_conv1d_prefill" in family_api
+assert "causal_conv1d_qkv_prefill" not in family_api
+assert "has_mla_preprocess_v2" not in family_api
+for family in (indexer, dsa, mha, mla, mega):
     for operation in family.OPERATIONS:
         assert catalog[operation.contract.operation] is operation
         assert operation.prepared is None
@@ -152,6 +172,17 @@ assert not KernelRegistry.get().specs()
 """
     env = {**os.environ, "PYTHONPATH": str(Path(xllm_kernel.__file__).resolve().parent.parent)}
     subprocess.run([sys.executable, "-S", "-c", script], cwd=tmp_path, env=env, check=True)
+
+
+def test_weight_preparation_on_cpu_preserves_checkpoint_layout_without_npu() -> None:
+    from xllm_kernel.ops.gemm import prepare_quant_weight, prepare_row_parallel_weight
+
+    weight = torch.arange(24, dtype=torch.int8).reshape(4, 6)
+    original, transposed = prepare_row_parallel_weight(weight)
+    assert original is weight and not transposed
+    packed = prepare_quant_weight(weight)
+    assert packed.is_contiguous()
+    torch.testing.assert_close(packed, weight.t())
 
 
 @pytest.mark.parametrize("generation", ["a2", "a3", "a5"])
@@ -258,14 +289,38 @@ def test_fused_attention_prepares_optional_split_rope_and_preserves_graph_buffer
         sys.modules.pop(module_name, None)
 
 
+@pytest.mark.parametrize("name", ["pool_key_indexer", "mla_prolog_v3", "transformer_mega_moe"])
+def test_cann_backend_registers_only_available_operators_in_its_family(
+    monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    registry = KernelRegistry()
+    monkeypatch.setattr(KernelRegistry, "_instance", registry)
+    monkeypatch.setattr(Platform, "enum", classmethod(lambda cls: PlatformEnum.NPU))
+    vendor = SimpleNamespace(pool_key_indexer=abs, mla_prolog=abs, sparse_flash_mla=None, npu_mega_moe=abs)
+    monkeypatch.setitem(sys.modules, "cann_ops_transformer", vendor)
+    operation = next(op for op in load_operations() if op.contract.operation == name)
+    module = operation.backends[0].module
+    monkeypatch.delitem(sys.modules, module, raising=False)
+    try:
+        importlib.import_module(module)
+        assert [spec.contract.operation for spec in registry.specs()] == [name]
+    finally:
+        sys.modules.pop(module, None)
+        parent, attr = module.rsplit(".", 1)
+        vars(importlib.import_module(parent)).pop(attr, None)
+
+
 def test_torch_backend_modules_register_unique_variants_and_execute_public_binding(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(Platform, "enum", classmethod(lambda cls: PlatformEnum.NPU))
     registry = KernelRegistry()
     monkeypatch.setattr(KernelRegistry, "_instance", registry)
-    monkeypatch.setitem(sys.modules, "torch_npu", _Vendor())
-    monkeypatch.setattr(torch, "npu", SimpleNamespace(get_device_name=lambda: "Ascend910B2"), raising=False)
+    vendor = _Vendor()
+    monkeypatch.setitem(sys.modules, "torch_npu", vendor)
+    monkeypatch.setattr(torch.ops.npu, "npu_grouped_matmul", vendor.npu_grouped_matmul, raising=False)
+    monkeypatch.setattr(Platform, "get_ascend_soc_generation", classmethod(lambda cls: "a5"))
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(get_device_name=lambda: "Ascend950"), raising=False)
     operations = tuple(
         operation
         for operation in load_operations()
@@ -302,12 +357,25 @@ def test_torch_backend_modules_register_unique_variants_and_execute_public_bindi
 
 
 @pytest.mark.parametrize("platform", [PlatformEnum.CPU, PlatformEnum.CUDA])
-def test_torch_modules_do_not_import_or_register_npu_on_other_platforms(
+def test_backend_modules_do_not_import_or_register_npu_on_other_platforms(
     monkeypatch: pytest.MonkeyPatch, platform: PlatformEnum
 ) -> None:
     import importlib.abc
 
-    blocked_imports = {"torch_npu", "xllm_kernel._npu_binding", "xllm_kernel.ops._tilelang"}
+    blocked_imports = {
+        "torch_npu",
+        "cann_ops_transformer",
+        "mindiesd",
+        "triton",
+        "xllm_kernel._ascendc_opp",
+        "xllm_kernel._npu_binding",
+        "xllm_kernel.ops._tilelang",
+        "xllm_kernel.ops.attention.dsa.indexer.ops_transformer",
+        "xllm_kernel.ops.attention.mla.ops_transformer",
+        "xllm_kernel.ops.gemm.aclnn",
+        "xllm_kernel.ops.gemm.ascendc",
+        "xllm_kernel.ops.moe.ops_transformer",
+    }
 
     class _BlockNpuImports(importlib.abc.MetaPathFinder):
         def find_spec(self, fullname: str, path: Any = None, target: Any = None) -> None:
@@ -321,28 +389,51 @@ def test_torch_modules_do_not_import_or_register_npu_on_other_platforms(
     monkeypatch.setitem(sys.modules, "tilelang", SimpleNamespace(compile=compile_kernel))
     for name in blocked_imports:
         monkeypatch.delitem(sys.modules, name, raising=False)
+    monkeypatch.delattr(xllm_kernel, "_ascendc_opp", raising=False)
     monkeypatch.delattr(xllm_kernel, "_npu_binding", raising=False)
     monkeypatch.setattr(sys, "meta_path", [_BlockNpuImports(), *sys.meta_path])
     modules = (
         "xllm_kernel.ops.activation.torch",
-        "xllm_kernel.ops.normalization.torch",
-        "xllm_kernel.ops.normalization.triton",
+        "xllm_kernel.ops.activation.triton",
+        "xllm_kernel.ops.attention.dcp.triton",
+        "xllm_kernel.ops.attention.dsa.indexer.triton",
+        "xllm_kernel.ops.attention.dsa.tilelang",
+        "xllm_kernel.ops.attention.dsv4.aclnn",
+        "xllm_kernel.ops.attention.dsv4.ascendc",
+        "xllm_kernel.ops.attention.dsv41.ascendc",
         "xllm_kernel.ops.attention.gdn.triton",
         "xllm_kernel.ops.attention.kda.triton",
-        "xllm_kernel.ops.gemm.ascendc",
-        "xllm_kernel.ops.attention.dsa.tilelang",
+        "xllm_kernel.ops.attention.laser.mindiesd",
+        "xllm_kernel.ops.attention.mha.torch",
+        "xllm_kernel.ops.attention.mla.torch",
+        "xllm_kernel.ops.attention.rainfusion.mindiesd",
+        "xllm_kernel.ops.collectives.hccl",
+        "xllm_kernel.ops.collectives.torch",
+        "xllm_kernel.ops.gemm.torch",
         "xllm_kernel.ops.kv_cache.decode_metadata",
         "xllm_kernel.ops.kv_cache.tilelang",
-        "xllm_kernel.ops.speculative.tilelang",
+        "xllm_kernel.ops.moe.torch",
+        "xllm_kernel.ops.normalization.torch",
+        "xllm_kernel.ops.normalization.triton",
+        "xllm_kernel.ops.positional_encoding.ascendc",
+        "xllm_kernel.ops.positional_encoding.torch",
+        "xllm_kernel.ops.quantization.torch",
         "xllm_kernel.ops.sampling.npu",
+        "xllm_kernel.ops.speculative.tilelang",
     )
     for name in modules:
         monkeypatch.delitem(sys.modules, name, raising=False)
     try:
         for name in modules:
             importlib.import_module(name)
+        for name in ("quant_matmul", "matmul_ein_sum", "pool_key_indexer", "mla_prolog_v3", "transformer_mega_moe"):
+            with pytest.raises(ValueError, match="does not provide"):
+                xllm_kernel.initialize(device=platform.value, operations=(name,))
         compile_kernel.assert_not_called()
-        assert not registry.specs()
+        assert {spec.name for spec in registry.specs()} == {
+            "cpu.torch.partial_rotary_embedding",
+            "cuda.torch.partial_rotary_embedding",
+        }
         assert blocked_imports.isdisjoint(sys.modules)
     finally:
         for name in modules:

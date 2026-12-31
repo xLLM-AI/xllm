@@ -25,8 +25,9 @@ from __future__ import annotations
 
 import torch
 import torch.nn as nn
+import xllm_kernel
 
-from xllm.python import distributed, kernels
+from xllm.python import distributed
 
 
 class ColumnParallelLinear(nn.Module):
@@ -122,7 +123,7 @@ class RowParallelLinear(nn.Module):
         """Prepare the weight layout selected by the active device backend."""
         if self._use_checkpoint_layout or self._weight_is_transposed:
             return
-        prepared, is_transposed = kernels.prepare_row_parallel_weight(self.weight.data)
+        prepared, is_transposed = xllm_kernel.prepare_row_parallel_weight(self.weight.data)
         self.weight.data = prepared
         self._weight_is_transposed = is_transposed
 

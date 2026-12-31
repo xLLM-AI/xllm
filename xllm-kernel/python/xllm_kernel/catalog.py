@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from importlib import import_module
+from types import ModuleType
 
 from xllm_kernel.platform import PlatformEnum
 from xllm_kernel.registry import OpContract, PreparedKernel
@@ -68,11 +69,13 @@ _BUILTINS = (
     "xllm_kernel.ops.collectives",
     "xllm_kernel.ops.speculative",
     "xllm_kernel.ops.sampling",
+    "xllm_kernel.ops.attention.dcp",
     "xllm_kernel.ops.attention.fia",
     "xllm_kernel.ops.attention.gdn",
     "xllm_kernel.ops.attention.gdn.mega",
     "xllm_kernel.ops.attention.kda",
     "xllm_kernel.ops.attention.laser",
+    "xllm_kernel.ops.attention.mha",
     "xllm_kernel.ops.attention.mla",
     "xllm_kernel.ops.attention.msa",
     "xllm_kernel.ops.attention.rainfusion",
@@ -84,6 +87,31 @@ _BUILTINS = (
 )
 
 
+def operation_groups() -> tuple[ModuleType, ...]:
+    """Import public APIs and contracts without importing device backends."""
+    return tuple(import_module(module) for module in _BUILTINS)
+
+
 def load_operations() -> tuple[Operation, ...]:
-    """Import operation definitions without importing their device backends."""
-    return tuple(operation for module in _BUILTINS for operation in import_module(module).OPERATIONS)
+    return tuple(operation for group in operation_groups() for operation in group.OPERATIONS)
+
+
+def operation_exports(requested: tuple[str, ...]) -> dict[str, object]:
+    """Collect public wrappers and helpers only for the requested families."""
+    exports: dict[str, object] = {}
+    wanted = set(requested)
+    for group in operation_groups():
+        names = tuple(op.contract.operation for op in group.OPERATIONS)
+        if wanted.isdisjoint(names):
+            continue
+        # Wrappers remain importable even when a device lacks an implementation.
+        # Load composite APIs only after device setup and only for this family.
+        modules = group.public_modules() if hasattr(group, "public_modules") else ()
+        for module in (group, *modules):
+            public = getattr(module, "__all__", None)
+            if public is None:
+                public = (name for name in names if callable(getattr(module, name, None)))
+            for name in public:
+                if name in wanted or name not in names:
+                    exports[name] = getattr(module, name)
+    return exports

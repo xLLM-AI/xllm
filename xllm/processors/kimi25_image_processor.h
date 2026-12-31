@@ -97,6 +97,8 @@ class KimiK25VideoProcessor final : public VideoProcessor {
   explicit KimiK25VideoProcessor(const ModelArgs& args);
   ~KimiK25VideoProcessor() override = default;
 
+  torch::Tensor sample_frames(const VideoMetadata& metadata) const override;
+
   bool process(const torch::Tensor& origin_video,
                const VideoMetadata& metadata,
                MMDataItem& output_item) const override;
@@ -109,7 +111,6 @@ class KimiK25VideoProcessor final : public VideoProcessor {
                            torch::Tensor& pixel_values,
                            torch::Tensor& thw) const;
 
-  torch::Tensor sample_frames(const VideoMetadata& metadata) const;
   std::string timestamp_as_str(double timestamp,
                                const std::string& timestamp_mode) const;
 

@@ -183,7 +183,8 @@ class MMHandlerSet;
 class ThreadPool;
 class MMInputTransfer {
  public:
-  explicit MMInputTransfer(bool offline);
+  explicit MMInputTransfer(bool offline,
+                           const VideoFrameSampler* sampler = nullptr);
   ~MMInputTransfer();
 
   MMErrCode trans(const std::vector<Message>& messages, MMInput& inputs);

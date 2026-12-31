@@ -26,7 +26,6 @@ limitations under the License.
 
 #include "api_service/anthropic_request_utils.h"
 #include "api_service/anthropic_stream_utils.h"
-#include "api_service/generation_master.h"
 #include "api_service/stream_output_parser.h"
 #include "api_service/tool_call_response.h"
 #include "core/common/types.h"
@@ -503,19 +502,17 @@ AnthropicServiceImpl::AnthropicServiceImpl(
 Status AnthropicServiceImpl::validate_backend(
     const proto::AnthropicMessagesRequest& request,
     bool count_tokens) const {
-  auto master =
-      GenerationMaster::from(master_manager_->find_master(request.model()));
+  auto master = master_manager_->find_llm_master(request.model());
   return api_service::validate_anthropic_backend(
       request,
       count_tokens,
-      master.has_value() && master->supports_image_input(),
-      master.has_value() ? master->options().limit_image_per_prompt() : 0);
+      master && master->supports_image_input(),
+      master ? master->options().limit_image_per_prompt() : 0);
 }
 
 void AnthropicServiceImpl::count_tokens(std::shared_ptr<AnthropicCall> call) {
   const auto& request = call->request();
-  auto model_master =
-      GenerationMaster::from(master_manager_->find_master(request.model()));
+  auto model_master = master_manager_->find_llm_master(request.model());
   if (!model_master) {
     call->finish_with_error(
         StatusCode::NOT_FOUND,
@@ -555,8 +552,7 @@ void AnthropicServiceImpl::process_async_impl(
     std::shared_ptr<AnthropicCall> call) {
   const auto& rpc_request = call->request();
   const auto& model = rpc_request.model();
-  auto model_master =
-      GenerationMaster::from(master_manager_->find_master(model));
+  auto model_master = master_manager_->find_llm_master(model);
   if (!model_master) {
     call->finish_with_error(StatusCode::UNKNOWN, "Model not supported");
     return;
@@ -630,7 +626,7 @@ void AnthropicServiceImpl::process_async_impl(
   // VLM preprocessing expands media placeholders before tokenization. Let the
   // master produce these tokens and report their actual count in output usage.
   if (saved_streaming && !prompt_tokens.has_value() &&
-      !model_master->uses_multimodal_processor()) {
+      !model_master->supports_multimodal()) {
     prompt_tokens.emplace();
     if (!model_master->tokenizer().encode_prompt(
             rendered->prompt,

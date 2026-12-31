@@ -41,13 +41,9 @@ from typing import TYPE_CHECKING, Any, ClassVar, Optional, cast
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import xllm_kernel
 
-try:
-    import torch_npu  # noqa: F401
-except ImportError:
-    torch_npu = None  # type: ignore[assignment]
-
-from xllm.python import distributed, kernels
+from xllm.python import distributed
 from xllm.python.attention.mla_index_context import (
     KPoolMlaIndexContext,
     is_compact_kpool_tail,
@@ -61,6 +57,7 @@ from xllm.python.layers.moe_parallel import (
     Eplv2CommPolicy,
     TokenParallelLayout,
     dp_gather_tokens,
+    eager_moe_ep_group_name,
     reduce_and_scatter,
     shared_expert_stream,
 )
@@ -97,9 +94,9 @@ if TYPE_CHECKING:
 @functools.cache
 def _load_compact_kpool_update_op() -> Callable[..., None] | None:
     """Load the NPU-only compact KPool updater without affecting other backends."""
-    if torch_npu is None or importlib.util.find_spec("triton") is None:
+    if not xllm_kernel.current_platform.is_npu() or importlib.util.find_spec("triton") is None:
         return None
-    from xllm.python.kernels_npu.triton.kpool_compress import (
+    from xllm_kernel.ops.attention.dsa.indexer import (
         update_compact_kpool_fast,
     )
 
@@ -125,8 +122,8 @@ class _RMSNormGated(nn.Module):
 
     def forward(self, x: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
         # Fused sigmoid-gated kernel (one launch over all rows). Must be the
-        # sigmoid-gated kernel — never kernels.rms_norm_gated, which is SiLU.
-        return kernels.rms_norm_sigmoid_gated(x, gate, self.weight, self.variance_epsilon)
+        # sigmoid-gated kernel — never xllm_kernel.rms_norm_gated, which is SiLU.
+        return xllm_kernel.rms_norm_sigmoid_gated(x, gate, self.weight, self.variance_epsilon)
 
 
 # ---------------------------------------------------------------------------
@@ -669,7 +666,9 @@ class Glm5NextIndexer(nn.Module):
     ) -> torch.Tensor:
         rate = self.index_kpool
         token_count = kv_seq_lens.int()
-        indices = kernels.pool_key_indexer(query, pool_cache, weights, token_count, pool_block_table, self.topk, rate)
+        indices = xllm_kernel.pool_key_indexer(
+            query, pool_cache, weights, token_count, pool_block_table, self.topk, rate
+        )
         if self.index_kpool_always_select_tail and query.shape[1] > 1:
             query_width = query.shape[1]
             visible = (token_count[:, None] + torch.arange(1 - query_width, 1, device=query.device)).clamp_min_(0)
@@ -709,7 +708,7 @@ class Glm5NextIndexer(nn.Module):
                 and ctx.slot_mapping.numel() == batch_size * seq_len
                 and cache.dtype == q.dtype
                 and q.dtype in (torch.float16, torch.bfloat16)
-                and kernels.supports_pool_key_indexer(q, self.topk, rate)
+                and xllm_kernel.supports_pool_key_indexer(q, self.topk, rate)
             ):
                 return self._select_topk_fused_pa(q, weights, kv_seq_lens, attention_mask, cache, table)
             pool_keys = gather_index_history(cache, table, max(1, (limit + rate - 1) // rate))
@@ -1479,7 +1478,7 @@ class Glm5NextMoE(nn.Module):
         for param in (self.experts_w13, self.experts_w2):
             transposed = param.data.transpose(1, 2).contiguous()
             param.data = torch.empty(0, dtype=param.dtype, device=param.device)
-            param.data = kernels.format_cast_nz(transposed)
+            param.data = xllm_kernel.format_cast_nz(transposed)
             del transposed
         self.experts_w13_scale.data = self.experts_w13_scale.data.view(self.num_local_experts, -1).contiguous()
         self.experts_w13_offset.data = self.experts_w13_offset.data.view(self.num_local_experts, -1).contiguous()
@@ -1564,7 +1563,7 @@ class Glm5NextMoE(nn.Module):
         flat = moe_hidden.view(-1, self.hidden)
         flat, scatter_state = dp_gather_tokens(flat, self.cfg.dp_size, self.cfg.dp_rank)
         logits = self.gate(flat.float())
-        topk_weights, topk_ids = kernels.moe_gate_routing(
+        topk_weights, topk_ids = xllm_kernel.moe_gate_routing(
             logits,
             self.e_score_correction_bias,
             self.topk,
@@ -1574,7 +1573,7 @@ class Glm5NextMoE(nn.Module):
             routed_scaling_factor=1.0,
         )
         # The V2 provider consumes [gate | up] columns and retains GLM clamp.
-        out = kernels.grouped_moe_with_selected_experts(
+        out = xllm_kernel.grouped_moe_with_selected_experts(
             flat,
             topk_weights,
             topk_ids,
@@ -1620,7 +1619,7 @@ class Glm5NextMoE(nn.Module):
         if layout.valid_tokens:
             # Match the FP32 router in _forward_w8a8 without changing expert
             # inputs. Apply routed_scaling once after expert computation.
-            weights, indices = kernels.moe_gate_routing(
+            weights, indices = xllm_kernel.moe_gate_routing(
                 self.gate(hidden.float()),
                 self.e_score_correction_bias,
                 self.topk,
@@ -1643,8 +1642,8 @@ class Glm5NextMoE(nn.Module):
             indices = layout.pad_dispatch(indices)
             mask = layout.pad_dispatch(mask)
         else:
-            group_ep = "moe_ep"
-        output = kernels.ep_moe_w8a8(
+            group_ep = eager_moe_ep_group_name(hidden.device)
+        output = xllm_kernel.ep_moe_w8a8(
             hidden,
             weights,
             indices,
@@ -1744,7 +1743,7 @@ class Glm5NextHyperConnection(nn.Module):
     def forward(self, hidden_streams: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         if self._fn_compute is None:
             raise RuntimeError("Full HcPre requires prepared kernel parameters")
-        collapsed, post, comb = kernels.hc_pre(
+        collapsed, post, comb = xllm_kernel.hc_pre(
             hidden_streams,
             self._fn_compute,
             self._scale_compute,
@@ -1878,13 +1877,13 @@ class Glm5NextDecoderLayer(nn.Module):
         if hidden.numel() != output_layout.shard_tokens * self.cfg.hidden_size:
             raise ValueError("Attention must return reduced local SP rows")
         hidden = hidden.reshape(1, output_layout.shard_tokens, -1)
-        hidden_states = kernels.hc_post(hidden, residual, post, comb)
+        hidden_states = xllm_kernel.hc_post(hidden, residual, post, comb)
 
         residual = hidden_states
         post, comb, hidden = self.ffn_hc(hidden_states)
         hidden = self.post_attention_layernorm(hidden)
         hidden = self.mlp(hidden, token_layout=output_layout, token_mask=token_mask)
-        return kernels.hc_post(hidden, residual, post, comb), topk
+        return xllm_kernel.hc_post(hidden, residual, post, comb), topk
 
     def _forward_fused(
         self,
@@ -1904,13 +1903,13 @@ class Glm5NextDecoderLayer(nn.Module):
         # MLA returns [B*S, D]; mHC post expects [B, S, D].
         if hidden_states.dim() == 2:
             hidden_states = hidden_states.view(residual.shape[0], residual.shape[1], -1)
-        hidden_states = kernels.hc_post(hidden_states, residual, post, comb)
+        hidden_states = xllm_kernel.hc_post(hidden_states, residual, post, comb)
 
         residual = hidden_states
         post, comb, hidden_states = self.ffn_hc(hidden_states)
         hidden_states = self.post_attention_layernorm(hidden_states)
         hidden_states = self.mlp(hidden_states)
-        hidden_states = kernels.hc_post(hidden_states, residual, post, comb)
+        hidden_states = xllm_kernel.hc_post(hidden_states, residual, post, comb)
         return hidden_states, topk
 
 

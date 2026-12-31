@@ -33,9 +33,9 @@ limitations under the License.
 namespace xllm {
 namespace {
 
-class RuntimeOptionsCreatorTest : public ::testing::TestWithParam<std::string> {
+class RuntimeOptionsCreatorTest : public ::testing::TestWithParam<bool> {
  protected:
-  void SetUp() override { options_.backend(GetParam()); }
+  void SetUp() override { options_.multimodal(GetParam()); }
 
   void TearDown() override {
     EPLBConfig::get_instance() = eplb_config_;
@@ -68,7 +68,7 @@ TEST_P(RuntimeOptionsCreatorTest,
 
   const runtime::Options actual = create_runtime_options(options_, {});
 
-  EXPECT_EQ(actual.backend(), GetParam());
+  EXPECT_EQ(actual.multimodal(), GetParam());
   EXPECT_EQ(actual.transfer_listen_port(), 27123);
   EXPECT_TRUE(actual.enable_service_routing());
   EXPECT_EQ(actual.server_idx(), 37);
@@ -240,7 +240,7 @@ TEST_P(RuntimeOptionsCreatorTest, EmbeddingOutputUsesInstanceSettings) {
   config.enable_return_mm_full_embeddings(/*value=*/true)
       .enable_return_embedding_modality_tags(/*value=*/true);
   Options defaults;
-  defaults.backend(GetParam());
+  defaults.multimodal(GetParam());
   const runtime::Options pooled_output = create_runtime_options(defaults, {});
 
   EXPECT_TRUE(full_output.enable_return_mm_full_embeddings());
@@ -259,7 +259,7 @@ TEST_P(RuntimeOptionsCreatorTest, ModelImplementationFollowsEachInstance) {
   options_.model_impl(/*value=*/"native");
   const runtime::Options native = create_runtime_options(options_, {});
   Options defaults;
-  defaults.backend(GetParam());
+  defaults.multimodal(GetParam());
   const runtime::Options default_runtime = create_runtime_options(defaults, {});
 
   EXPECT_EQ(python.model_impl(), "py");
@@ -283,7 +283,7 @@ TEST_P(RuntimeOptionsCreatorTest,
   const runtime::Options disabled = create_runtime_options(options_, {});
 
   Options default_options;
-  default_options.backend(GetParam());
+  default_options.multimodal(GetParam());
   config.enable_attn_dp_weight_sharding(/*value=*/true);
   const runtime::Options defaults = create_runtime_options(default_options, {});
   options_.enable_dsa_multi_stream(/*value=*/true)
@@ -309,7 +309,7 @@ TEST_P(RuntimeOptionsCreatorTest,
   const runtime::Options first = create_runtime_options(options_, {});
 
   Options second_options;
-  second_options.backend(GetParam())
+  second_options.multimodal(GetParam())
       .layerwise_split_size(/*value=*/1)
       .enable_mm_encoder_dp(/*value=*/false);
   config.layerwise_split_size(/*value=*/4).enable_mm_encoder_dp(/*value=*/true);
@@ -321,7 +321,7 @@ TEST_P(RuntimeOptionsCreatorTest,
       .enable_mm_encoder_dp(/*value=*/true);
   config.layerwise_split_size(/*value=*/8).enable_mm_encoder_dp(/*value=*/true);
   Options default_options;
-  default_options.backend(GetParam());
+  default_options.multimodal(GetParam());
   const runtime::Options defaults = create_runtime_options(default_options, {});
 
   EXPECT_EQ(first.layerwise_split_size(), 2);
@@ -354,7 +354,7 @@ TEST_P(RuntimeOptionsCreatorTest, KvSplitUsesIndependentInstanceSnapshots) {
   }
 
   Options default_options;
-  default_options.backend(GetParam()).cp_size(/*value=*/4);
+  default_options.multimodal(GetParam()).cp_size(/*value=*/4);
   const runtime::Options defaults = create_runtime_options(default_options, {});
   EXPECT_EQ(defaults.kv_split_size(), 1);
   EXPECT_EQ(defaults.cp_size(), 4);
@@ -368,7 +368,8 @@ TEST_P(RuntimeOptionsCreatorTest,
   const runtime::Options ordinary = create_runtime_options(options_, {});
 
   Options quantized_options;
-  quantized_options.backend(GetParam()).indexer_cache_dtype(/*value=*/"int8");
+  quantized_options.multimodal(GetParam())
+      .indexer_cache_dtype(/*value=*/"int8");
   config.indexer_cache_dtype(/*value=*/"auto");
   const runtime::Options quantized =
       create_runtime_options(quantized_options, {});
@@ -377,7 +378,7 @@ TEST_P(RuntimeOptionsCreatorTest,
   quantized_options.indexer_cache_dtype(/*value=*/"auto");
   config.indexer_cache_dtype(/*value=*/"int8");
   Options default_options;
-  default_options.backend(GetParam());
+  default_options.multimodal(GetParam());
   const runtime::Options defaults = create_runtime_options(default_options, {});
 
   EXPECT_EQ(ordinary.indexer_cache_dtype(), "auto");
@@ -420,7 +421,7 @@ TEST_P(RuntimeOptionsCreatorTest,
   config.enable_torch_compile(/*value=*/true)
       .mm_encoder_graph_capture_shapes(/*value=*/24);
   Options default_options;
-  default_options.backend(GetParam());
+  default_options.multimodal(GetParam());
   const runtime::Options defaults = create_runtime_options(default_options, {});
 
   EXPECT_TRUE(first.enable_fia_decode());
@@ -466,7 +467,7 @@ TEST_P(RuntimeOptionsCreatorTest, RandomSeedUsesAnIndependentInstanceSnapshot) {
     config.random_seed(303);
 
     Options second_options;
-    second_options.backend(GetParam()).random_seed(404);
+    second_options.multimodal(GetParam()).random_seed(404);
     const runtime::Options second = create_runtime_options(second_options, {});
 
     EXPECT_EQ(first.random_seed(), seed);
@@ -569,9 +570,9 @@ TEST_P(RuntimeOptionsCreatorTest, PreservesCacheAndSchedulingLimits) {
   EXPECT_EQ(actual.max_tokens_for_graph_mode(), 14);
 }
 
-INSTANTIATE_TEST_SUITE_P(GenerationBackends,
+INSTANTIATE_TEST_SUITE_P(LoadingModes,
                          RuntimeOptionsCreatorTest,
-                         ::testing::Values("llm", "vlm"));
+                         ::testing::Bool());
 
 }  // namespace
 }  // namespace xllm

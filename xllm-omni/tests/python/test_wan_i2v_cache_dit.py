@@ -28,8 +28,9 @@ from xllm_omni.python.dit.models.transformers.wan_i2v import (
     WanI2VTransformer,
     WanRainFusionConfig,
     _WanAttentionProcessor,
+    _WanDownMMAR,
 )
-from xllm_omni.python.dit.parallel import SequenceParallel
+from xllm_omni.python.dit.parallel import ParallelLinear, SequenceParallel, TensorParallel
 from xllm_omni.python.dit.pipelines.wan_i2v import WanI2VPipeline, _DenoisingStage, _to_rgb8
 
 
@@ -204,6 +205,67 @@ def test_wan_cache_lifecycle_and_cfg_isolation(do_cfg: bool, device_name: str, m
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
+@torch.no_grad()
+def test_mmar_executes_only_computed_cache_blocks(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("xllm_omni.python.dit.models.transformers.wan_i2v._attention", _sdpa)
+    monkeypatch.setenv("XLLM_WAN21_REUSE_CONDITION_KV", "1")
+    monkeypatch.setenv("XLLM_WAN21_CACHE_DIT_REUSE_CONDITION_KV", "1")
+    pipeline, model = _make_pipeline(torch.device("cpu"))
+    model.bfloat16()
+    model.rope.float()
+    for block in model.blocks:
+        block.attn2.set_processor(_WanAttentionProcessor(model._sp))
+    keys = []
+    model.blocks[1].attn2.to_k.register_forward_pre_hook(lambda module, args: keys.append(module))
+    calls = []
+
+    def fused(x: torch.Tensor, weight: torch.Tensor, comm: str) -> torch.Tensor:
+        calls.append(x.shape[0])
+        return x @ weight
+
+    # Exercise the real cache adapter with a CPU stand-in for the prepared collective.
+    base = model.blocks[1].ffn.net[2]
+    tp = TensorParallel(0, 1, _identity, _identity)
+    down = ParallelLinear(base, tp, row=True, row_matmul=_WanDownMMAR("native", fused))
+    down.load_state_dict(base.state_dict(), assign=True)
+    model.blocks[1].ffn.net[2] = down
+    stage = _DenoisingStage(model, slice(0, 3), 1.0)
+    params = dict(
+        Fn_compute_blocks=1,
+        Bn_compute_blocks=1,
+        max_warmup_steps=0,
+        residual_diff_threshold=0.2,
+        max_continuous_cached_steps=3,
+        enable_taylorseer=False,
+        taylorseer_order=1,
+        static_step_mask="101",
+    )
+    for cache, width in [(False, 4), (True, 6), (False, 8)]:
+        calls.clear()
+        keys.clear()
+        runtimes = []
+        pipeline._begin_cache_request(dict(enable_cache_dit=cache, cache_dit_params=params), stage, False, runtimes)
+        conditions = {} if cache and pipeline._reuse_cache_dit_kv else None
+        text = torch.randn(1, 512, 32, dtype=model.dtype)
+        image = torch.randn(1, 257, 8, dtype=model.dtype)
+        for step in range(3):
+            model(
+                hidden_states=torch.randn(1, 36, 1, 4, width, dtype=model.dtype),
+                timestep=torch.ones(1, dtype=model.dtype),
+                encoder_hidden_states=text,
+                encoder_hidden_states_image=image,
+                stage_conditions=conditions,
+                step_idx=step,
+                return_dict=False,
+            )
+        if cache:
+            assert runtimes[0].end_request()["cached_steps"] == [1]
+        else:
+            assert not model.cache_stacks and not pipeline._cache_runtimes
+        assert len(keys) == (1 if cache else 3)
+        assert calls == [width] * (2 if cache else 3)
+
+
 def test_wan_rainfusion_options() -> None:
     parse = WanRainFusionConfig.from_options
     assert parse(version="sparse_attention", sparsity=0.8, start_step=12) == WanRainFusionConfig("rf_v3", 0.8, 12)
@@ -275,8 +337,7 @@ def test_rainfusion_switch_on_cached_step_and_reset() -> None:
     assert calls == [(8, 32, 16)] * 7
 
 
-def _sdpa(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, *, bsnd: bool) -> torch.Tensor:
-    assert bsnd
+def _sdpa(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor) -> torch.Tensor:
     return torch.nn.functional.scaled_dot_product_attention(
         query.transpose(1, 2), key.transpose(1, 2), value.transpose(1, 2)
     ).transpose(1, 2)

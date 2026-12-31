@@ -14,15 +14,12 @@
 
 import tilelang
 from compiler.tilelang.common.spec import DispatchField, TilelangKernel, register_kernel
+from xllm_kernel import _tilelang_config as tilelang_utils
 from xllm_kernel.ops.sampling._tilelang import _apply_token_bitmask as kernel_impl
 from xllm_kernel.ops.sampling._tilelang._apply_token_bitmask import (
     DEFAULT_ASCEND_PASS_CONFIGS,
     SUPPORTED_DTYPES,
     build_apply_token_bitmask_kernel,
-)
-
-from xllm.python.kernels_npu.tilelang import (
-    utils as tilelang_utils,
 )
 
 DEPENDENCY_MODULES = (kernel_impl, tilelang_utils)

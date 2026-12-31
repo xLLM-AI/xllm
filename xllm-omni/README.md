@@ -33,8 +33,7 @@ and [rank management](../xllm/entrypoints/server_process.py).
 The [Omni launcher](entrypoints/launch_server.py) reads
 `model_index.json` or, if absent, `modular_model_index.json`. It matches
 `_class_name` against the registered pipelines. A recognized pipeline does
-not require `_diffusers_version`. For diffusion models, omit `--backend`
-and pass `--model_impl=python`.
+not require `_diffusers_version`. For diffusion models, pass `--model_impl=python`.
 
 Each diffusion rank loads `libxllm_omni.so` through its Python binding and
 starts [XllmOmniServer](server/xllm_omni_server.cpp). Language and vision-language

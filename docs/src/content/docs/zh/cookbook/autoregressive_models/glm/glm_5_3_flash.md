@@ -149,7 +149,6 @@ for ((i=0; i<NNODES; i++)); do
     --enable_shm=false \
     --enable_graph=true \
     --model_impl=python \
-    --backend=vlm \
     --max_seqs_per_batch=16 \
     --max_body_size=268435456 \
     --speculative_algorithm=MTP \

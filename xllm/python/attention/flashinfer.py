@@ -21,9 +21,9 @@ from typing import TYPE_CHECKING
 
 import flashinfer
 import torch
+import xllm_kernel
 from flashinfer.decode import fast_decode_plan
 
-from xllm.python import kernels
 from xllm.python.attention.backend import AttentionBackend
 
 if TYPE_CHECKING:
@@ -244,7 +244,7 @@ class FlashInferBackend(AttentionBackend):
         # The cache writer requires packed head axes after Dynamo layout selection.
         k_3d = k.view(-1, layer.num_kv_heads, layer.head_dim).contiguous()
         v_3d = v.view(-1, layer.num_kv_heads, layer.head_dim).contiguous()
-        kernels.reshape_paged_cache(metadata.slot_mapping, k_3d, v_3d, k_cache, v_cache)
+        xllm_kernel.reshape_paged_cache(metadata.slot_mapping, k_3d, v_3d, k_cache, v_cache)
 
         if self._active_paged_wrapper is None:
             output: torch.Tensor = self._prefill_ragged_wrapper.run(q_3d, k_3d, v_3d)

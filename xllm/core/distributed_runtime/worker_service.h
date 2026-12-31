@@ -37,7 +37,6 @@ class WorkerService final : public WorkerEndpoint {
   ~WorkerService() override;
 
   void initialize(const ParallelArgs& startup,
-                  WorkerType type,
                   std::unique_ptr<SharedMemoryTransport> input,
                   std::unique_ptr<SharedMemoryTransport> output) override;
 
@@ -185,28 +184,25 @@ class WorkerService final : public WorkerEndpoint {
                          bool with_transfer);
 
   template <typename Request, typename Response>
-  void execute_decoder_model(::google::protobuf::RpcController* controller,
-                             const Request* request,
-                             Response* response,
-                             ::google::protobuf::Closure* done);
+  void execute_model(::google::protobuf::RpcController* controller,
+                     const Request* request,
+                     Response* response,
+                     ::google::protobuf::Closure* done);
 
   template <typename Response>
-  void get_last_decoder_step_result(
-      ::google::protobuf::RpcController* controller,
-      Response* response,
-      ::google::protobuf::Closure* done);
+  void get_last_step_result(::google::protobuf::RpcController* controller,
+                            Response* response,
+                            ::google::protobuf::Closure* done);
 
-  void step_decoder_model(
-      ForwardInput& input,
-      ForwardOutput& cpu_output,
-      std::vector<SpeculativeTokenStats>& speculative_token_stats);
+  void run_step(ForwardInput& input,
+                ForwardOutput& cpu_output,
+                std::vector<SpeculativeTokenStats>& speculative_token_stats);
 
-  void collect_decoder_output(const ForwardOutput& output,
-                              ForwardOutput& cpu_output,
-                              std::vector<SpeculativeTokenStats>& stats);
+  void collect_output(const ForwardOutput& output,
+                      ForwardOutput& cpu_output,
+                      std::vector<SpeculativeTokenStats>& stats);
 
-  void poll_decoder_shm(
-      std::unique_ptr<SharedMemoryTransport> output_shm_manager);
+  void poll_shm(std::unique_ptr<SharedMemoryTransport> output_shm_manager);
 
   DISALLOW_COPY_AND_ASSIGN(WorkerService);
 

@@ -19,8 +19,7 @@ limitations under the License.
 #include <filesystem>
 #include <string>
 
-#include "core/distributed_runtime/master.h"
-#include "core/distributed_runtime/master_factory.h"
+#include "core/distributed_runtime/llm_master.h"
 #include "core/framework/config/config_utils.h"
 #include "core/framework/config/load_config.h"
 #include "core/framework/config/model_config.h"
@@ -36,38 +35,33 @@ int32_t serve_language_model() {
   ModelConfig& model_config = ModelConfig::get_instance();
   const auto model_path =
       std::filesystem::path(model_config.model()).lexically_normal();
-  if (model_config.backend().empty()) {
-    model_config.backend(get_model_backend(model_path));
-    if (model_config.backend().empty()) {
-      LOG(FATAL) << "Model is not supported currently, model type: "
-                 << get_model_type(model_path);
-    }
-  }
-  const std::string model_type =
-      get_model_type(model_path, model_config.backend());
+  const ResolvedModel model =
+      resolve_checkpoint_model(model_path, model_config.language_model_only());
+  CHECK(!model.model_type.empty())
+      << "Missing config.json or model_type in " << model_path;
   model_config.tool_call_parser(
       function_call::FunctionCallParser::get_parser_auto(
-          model_config.tool_call_parser(), model_type));
+          model_config.tool_call_parser(), model.model_type));
   model_config.reasoning_parser(ReasoningParser::get_parser_auto(
-      model_config.reasoning_parser(), model_type));
+      model_config.reasoning_parser(), model.model_type));
 
-  auto options = prepare_server_options(model_type);
+  auto options = prepare_server_options(model);
   if (!options) {
     return 1;
   }
   if (options->node_rank() == 0) {
     config::dump_startup_config();
   }
-  auto master = create_master(model_config.backend(), *options);
-  master->run();
+  LLMMaster master(*options);
+  master.run();
   if (options->node_rank() != 0 &&
       !LoadConfig::get_instance().enable_vmm_weights()) {
-    master->wait();
+    master.wait();
     return 0;
   }
 
   XllmServer server;
-  return server.start(*master) ? 0 : 1;
+  return server.start(master) ? 0 : 1;
 }
 
 }  // namespace

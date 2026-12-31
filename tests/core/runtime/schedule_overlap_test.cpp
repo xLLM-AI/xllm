@@ -247,10 +247,10 @@ TEST(ScheduleOverlapTest, PreparationUsesInstanceGraphMode) {
       ScopedConfigValue<bool> global_double_buffer(
           ExecutionConfig::get_instance().enable_graph_double_buffer(),
           !double_buffer);
-      for (const std::string backend : {"llm", "vlm"}) {
-        SCOPED_TRACE(backend);
+      for (bool multimodal : {false, true}) {
+        SCOPED_TRACE(multimodal);
         runtime::Options options;
-        options.backend(backend)
+        options.multimodal(multimodal)
             .enable_graph(enable_graph)
             .enable_graph_double_buffer(double_buffer);
         GraphPreparationTestWorker worker(options);

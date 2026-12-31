@@ -29,9 +29,9 @@ from typing import TYPE_CHECKING, Any, cast
 
 import torch
 import torch.nn as nn
+import xllm_kernel
 from xllm_kernel.ops.normalization import rms_norm
 
-from xllm.python import kernels
 from xllm.python.layers import (
     Attention,
     ColumnParallelLinear,
@@ -188,7 +188,7 @@ class Qwen3Attention(nn.Module):
 
         if mrope_section is not None and positions.dim() == 2:
             # mRoPE prefill: per-head Q/K RMSNorm (same math as the fused
-            # kernel) then kernels.mrope, which does the time/height/width
+            # kernel) then xllm_kernel.mrope, which does the time/height/width
             # section combination + rotation in one op.
             # cos_sin_cache here is the [max_pos, head_dim]=[cos_half|sin_half]
             # table; q/k stay 2D [N, num_heads*head_dim] as npu_mrope requires.
@@ -204,7 +204,7 @@ class Qwen3Attention(nn.Module):
                 self.k_norm.eps,
             ).view(num_tokens, self.kv_size)
             v = qkv[:, self.q_size + self.kv_size :]
-            q, k = kernels.mrope(
+            q, k = xllm_kernel.mrope(
                 positions,
                 q,
                 k,
@@ -215,7 +215,7 @@ class Qwen3Attention(nn.Module):
                 cache_mode="interleave",
             )
         else:
-            q, k, v = kernels.fused_qk_norm_rope(
+            q, k, v = xllm_kernel.fused_qk_norm_rope(
                 qkv,
                 num_heads_q=self.num_heads,
                 num_heads_k=self.num_kv_heads,

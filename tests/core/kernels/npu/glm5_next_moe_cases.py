@@ -33,10 +33,26 @@ _MOE_RTOL = 0.02
 _MOE_ATOL = 0.1
 
 
-def _require_real_binding() -> ModuleType:
-    from xllm_kernel.ops.moe import dequant_swiglu_quant
+def initialize_moe_kernels() -> None:
+    """Prepare local experts without loading unrelated model or attention libraries."""
+    from xllm_kernel import initialize
 
-    from xllm.python import kernels
+    initialize(
+        device="npu",
+        operations=(
+            "dequant_swiglu_quant",
+            "dynamic_quant",
+            "grouped_matmul",
+            "moe_init_routing_v2",
+            "moe_token_unpermute",
+            "pack_fractal_nz",
+        ),
+    )
+
+
+def _require_real_binding() -> ModuleType:
+    import xllm_kernel as kernels
+    from xllm_kernel.ops.moe import dequant_swiglu_quant
 
     assert kernels.dequant_swiglu_quant is dequant_swiglu_quant
     assert torch._C._dispatch_has_kernel_for_dispatch_key("xllm_kernel::dequant_swiglu_quant", "PrivateUse1")
@@ -161,7 +177,7 @@ def _grouped_reference(case: dict[str, torch.Tensor], start: int, end: int) -> t
 
 
 def _device_case(case: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
-    from xllm.python import kernels
+    import xllm_kernel as kernels
 
     result = {name: tensor.to("npu:0") for name, tensor in case.items() if name not in ("w13", "w2")}
     # Format each weight partition independently, as in real expert loading.
@@ -172,7 +188,7 @@ def _device_case(case: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
 
 
 def _run_shard(case: dict[str, torch.Tensor], start: int) -> torch.Tensor:
-    from xllm.python import kernels
+    import xllm_kernel as kernels
 
     return kernels.grouped_moe_with_selected_experts(
         case["hidden"],

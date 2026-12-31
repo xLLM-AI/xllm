@@ -37,7 +37,8 @@ xLLM 使用 gflags 管理服务启动参数。`--model <PATH>` 是唯一必填�
 |:---------|:-----|:-------|:---------|
 | `model_id` | `string` | `""` | Hugging Face 模型名称，非路径。 |
 | `model` | `string` | `""` | Hugging Face 模型名称或模型路径。 |
-| `backend` | `string` | `""` | 默认根据模型目录自动识别。仅可手动指定 `llm` 或 `vlm`。启动扩散模型时请省略此参数。 |
+| `model_impl` | `string` | `""` | 默认使用原生模型实现。在昇腾 NPU 上，Qwen3、Qwen3-MoE 和 Qwen3-VL 的 eager 和组图模式都需要指定 `--model_impl=python`。 |
+| `language_model_only` | `bool` | `false` | 只加载多模态权重中的语言模型。默认根据模型配置和注册信息自动识别多模态能力。 |
 | `task` | `string` | `"generate"` | 模型任务类型，例如 `generate`、`embed`、`mm_embed`。 |
 | `enable_engram_host_offload` | `bool` | `true` | 将 DeepSeek-V4.1 Ascend INT8 Engram 权重表存放在主存，由同节点 DP 组共享。优先使用大页，在辅助流查表并提前发起 TP AllGather。 |
 | `enable_return_embedding_modality_tags` | `bool` | `false` | 是否在完整序列 embedding 中返回每个 token 的 modality tag。 |
@@ -78,7 +79,7 @@ xLLM 使用 gflags 管理服务启动参数。`--model <PATH>` 是唯一必填�
 | `max_linear_state_cache_slots` | `int64` | `0` | linear-attention state cache 的最大活跃槽位数；`0` 表示根据可用 KV Cache 预算自动推导容量。 |
 | `xxh3_128bits_seed` | `uint32` | `1024` | XXH3 128-bit 哈希的默认 seed。 |
 | `enable_vmm_kvcache` | `bool` | `false` | 为 KV Cache 启用 VMM，与 `enable_vmm_weights` 独立；`false` 使用原有物理 KV Cache 实现，仅 NPU 支持。 |
-| `enable_shared_kv_cache` | `bool` | `false` | target Full KV、Linear state extents 与兼容的 Full-only MTP draft KV 共享固定物理 arena。target/draft 使用不同 bank 视图及相同最终页号，Linear state 可复用 draft bank 空间。draft Full 行几何须与 target 一致，draft 层数须能填满 companion bank。原生 NPU Torch Qwen hybrid 路径仍限普通 eager；Python 路径支持 eager/chunked prefill、ACL decode/verify 和普通 Qwen3.5/3.8 MTP。 |
+| `enable_shared_kv_cache` | `bool` | `false` | target Full KV、Linear state extents 与兼容的 Full-only MTP draft KV 共享固定物理 arena。target/draft 使用不同 bank 视图及相同最终页号，Linear state 可复用 draft bank 空间。draft Full 行几何须与 target 一致，draft 层数须能填满 companion bank。在 NPU 上需指定 `--model_impl=python`，支持 eager/chunked prefill、ACL decode/verify 和普通 Qwen3.5/3.8 MTP。 |
 | `vmm_elastic` | `bool` | `true` | 任一 VMM 开关启用后，按需扩张活动逻辑槽位及物理页，并释放空闲页的物理内存；`false` 使用固定驻留池。 |
 | `vmm_memory_reserve_bytes` | `int64` | `0` | 弹性虚拟内存增长时额外保留的设备空闲显存，单位 byte，须非负；在运行时执行预留空间之外叠加生效。 |
 | `vmm_startup_timeout_ms` | `int32` | `120000` | VMM 启动时，master 等待节点注册、各非 master 等待物理池就绪分别使用的超时，单位毫秒，须为正数。独立于单次 RPC 超时，每个等待阶段单独计时。 |

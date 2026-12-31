@@ -41,17 +41,17 @@ cc_library(
     qwen2_decoder_layer.h
     qwen2_vision_layer.h
     qwen2_5_vision_layer.h
-    qwen3_vision_layer.h
-    qwen3_decoder_layer.h
-    qwen3_moe_decoder_layer.h
+    $<$<NOT:$<BOOL:${USE_NPU}>>:qwen3_vision_layer.h>
+    $<$<NOT:$<BOOL:${USE_NPU}>>:qwen3_decoder_layer.h>
+    $<$<NOT:$<BOOL:${USE_NPU}>>:qwen3_moe_decoder_layer.h>
   SRCS
     $<$<BOOL:${USE_NPU}>:deepseek_v4_decoder_layer.cpp>
     qwen2_vision_layer.cpp
     qwen2_decoder_layer.cpp
-    qwen3_decoder_layer.cpp
+    $<$<NOT:$<BOOL:${USE_NPU}>>:qwen3_decoder_layer.cpp>
     qwen2_5_vision_layer.cpp
-    qwen3_vision_layer.cpp
-    qwen3_moe_decoder_layer.cpp
+    $<$<NOT:$<BOOL:${USE_NPU}>>:qwen3_vision_layer.cpp>
+    $<$<NOT:$<BOOL:${USE_NPU}>>:qwen3_moe_decoder_layer.cpp>
   DEPS
     $<$<BOOL:${USE_NPU}>:npu_torch_layers>
     $<$<BOOL:${USE_MLU}>:mlu_layers>

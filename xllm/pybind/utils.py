@@ -12,12 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import json
-import os
 import socket
 
 import psutil
-import xllm_export
 
 
 def terminate_process(pid: int, timeout: int | float = 30) -> None:
@@ -48,36 +45,3 @@ def get_free_port() -> int:
         s.bind(("0.0.0.0", 0))
         _, port = s.getsockname()
     return port
-
-
-def _read_json(path: str) -> dict[str, object]:
-    with open(path, encoding="utf-8") as f:
-        return json.load(f)
-
-
-def _infer_model_type(model_path: str) -> str:
-    config_path = os.path.join(model_path, "config.json")
-    if not os.path.exists(config_path):
-        raise ValueError("LLM requires a config.json file for backend detection")
-    data = _read_json(config_path)
-    model_type = data.get("model_type")
-    if not model_type:
-        raise ValueError("config.json must contain model_type")
-    return str(model_type)
-
-
-def _get_model_backend(model_type: str) -> str:
-    get_backend = getattr(xllm_export, "get_model_backend", None)
-    if not callable(get_backend):
-        raise ValueError("xllm_export.get_model_backend is not available. Please rebuild xllm_export.")
-    try:
-        backend = get_backend(model_type)
-    except Exception as exc:
-        raise ValueError(f"Failed to resolve backend for model_type: {model_type}") from exc
-    if not backend:
-        raise ValueError(f"Unsupported model_type: {model_type}")
-    return backend
-
-
-def _infer_backend(model_path: str) -> str:
-    return _get_model_backend(_infer_model_type(model_path))

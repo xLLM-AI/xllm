@@ -1,0 +1,35 @@
+{
+  "1": {
+    "_meta": {"title": "xLLM MiniMax-H3 DiT Loader", "copyright": "Copyright 2026 The xLLM Authors. Apache-2.0"},
+    "class_type": "XLLMH3Loader",
+    "inputs": {"transformer_dir": "/models/MiniMax-H3/transformer", "cpu_offload_blocks": 16}
+  },
+  "2": {
+    "class_type": "CLIPLoader",
+    "inputs": {"clip_name": "minimax_h3_text_encoder.safetensors", "type": "minimax", "device": "default"}
+  },
+  "3": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {"clip": ["2", 0], "text": "Waves break on a rocky shore. The sound of surf fills the air."}
+  },
+  "4": {
+    "class_type": "EmptyMiniMaxH3LatentAV",
+    "inputs": {"width": 1344, "height": 768, "length": 124}
+  },
+  "5": {
+    "class_type": "KSampler",
+    "inputs": {
+      "model": ["1", 0], "positive": ["3", 0], "negative": ["3", 0], "latent_image": ["4", 0],
+      "seed": 42, "steps": 50, "cfg": 1.0, "sampler_name": "euler", "scheduler": "simple", "denoise": 1.0
+    }
+  },
+  "6": {"class_type": "XLLMH3VideoVAELoader", "inputs": {"vae_name": "minimax_h3_video_vae.safetensors"}},
+  "7": {"class_type": "VAELoader", "inputs": {"vae_name": "minimax_h3_audio_vae.safetensors"}},
+  "8": {"class_type": "VAEDecode", "inputs": {"samples": ["5", 0], "vae": ["6", 0]}},
+  "9": {"class_type": "VAEDecodeAudio", "inputs": {"samples": ["5", 0], "vae": ["7", 0]}},
+  "10": {"class_type": "CreateVideo", "inputs": {"images": ["8", 0], "audio": ["9", 0], "fps": 24.0}},
+  "11": {
+    "class_type": "SaveVideo",
+    "inputs": {"video": ["10", 0], "filename_prefix": "video/xllm_h3", "format": "mp4", "format.codec": "auto"}
+  }
+}

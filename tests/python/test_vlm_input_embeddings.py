@@ -21,8 +21,8 @@ import pytest
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import xllm_kernel
 
-from xllm.python import kernels
 from xllm.python.attention.backend import AttentionBackend
 from xllm.python.model_executor.forward_context import ForwardContext, forward_context
 from xllm.python.model_executor.runners.eager import EagerRunner
@@ -33,8 +33,8 @@ from xllm.python.models.glm5_next_vl import Glm5NextVLModel
 
 @pytest.fixture(autouse=True)
 def _cpu_normalization(monkeypatch: pytest.MonkeyPatch) -> None:
-    native_rms_norm = kernels.rms_norm
-    native_add_rms_norm = kernels.fused_add_rms_norm
+    native_rms_norm = xllm_kernel.rms_norm
+    native_add_rms_norm = xllm_kernel.fused_add_rms_norm
 
     def rms_norm(value: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
         if value.device.type == "cpu":
@@ -49,8 +49,8 @@ def _cpu_normalization(monkeypatch: pytest.MonkeyPatch) -> None:
             return F.rms_norm(combined, (combined.shape[-1],), weight, eps), combined
         return native_add_rms_norm(value, residual, weight, eps)
 
-    monkeypatch.setattr(kernels, "rms_norm", rms_norm)
-    monkeypatch.setattr(kernels, "fused_add_rms_norm", add_rms_norm)
+    monkeypatch.setattr(xllm_kernel, "rms_norm", rms_norm)
+    monkeypatch.setattr(xllm_kernel, "fused_add_rms_norm", add_rms_norm)
 
 
 @pytest.fixture(

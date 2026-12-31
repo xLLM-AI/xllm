@@ -18,8 +18,8 @@ from __future__ import annotations
 
 import torch
 import torch.nn as nn
+import xllm_kernel
 
-from xllm.python import kernels
 from xllm.python.layers.moe_parallel import dp_gather_tokens, reduce_and_scatter
 
 
@@ -74,7 +74,7 @@ class FusedMoE(nn.Module):
         self.reduce_results = reduce_results
         # Top-k routing runs on every architecture; only the native expert GEMMs
         # need Hopper/Blackwell, so the kernel package decides per device.
-        self._use_cutlass = kernels.supports_cutlass_moe(device)
+        self._use_cutlass = xllm_kernel.supports_cutlass_moe(device)
 
         self.gate = nn.Linear(
             hidden_size,
@@ -105,14 +105,14 @@ class FusedMoE(nn.Module):
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         hidden_states, scatter_state = dp_gather_tokens(hidden_states, self.dp_size, self.dp_rank)
         router_logits = self.gate(hidden_states)
-        topk_weights, topk_ids = kernels.moe_fused_topk(
+        topk_weights, topk_ids = xllm_kernel.moe_fused_topk(
             router_logits,
             self.top_k,
             self.renormalize,
             self.scoring_func,
         )
         if self._use_cutlass:
-            output = kernels.cutlass_fused_moe(
+            output = xllm_kernel.cutlass_fused_moe(
                 hidden_states,
                 topk_ids,
                 topk_weights,
@@ -124,7 +124,7 @@ class FusedMoE(nn.Module):
                 self.ep_rank,
             )
         elif self.moe_tp_size == 1 and self.ep_size == 1:
-            output = kernels.fused_moe(
+            output = xllm_kernel.fused_moe(
                 hidden_states,
                 topk_ids,
                 topk_weights,

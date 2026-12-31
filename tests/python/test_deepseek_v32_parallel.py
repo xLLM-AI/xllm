@@ -21,9 +21,10 @@ from unittest.mock import MagicMock
 
 import pytest
 import torch
+import xllm_kernel
 
 from tests.python.model_config_test_utils import split_parallel_config
-from xllm.python import distributed, kernels
+from xllm.python import distributed
 from xllm.python.distributed import collectives
 from xllm.python.model_executor.forward_context import (  # noqa: E402
     AclGraphExecutionState,
@@ -39,7 +40,7 @@ from xllm.python.models.deepseek_v32 import (  # noqa: E402
 
 @pytest.fixture(autouse=True)
 def _mock_parallel_ops(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(kernels, "grouped_moe", MagicMock(), raising=False)
+    monkeypatch.setattr(xllm_kernel, "grouped_moe", MagicMock(), raising=False)
     monkeypatch.setattr(collectives, "all_gather_variable", MagicMock())
     monkeypatch.setattr(distributed, "all_reduce_", MagicMock())
     monkeypatch.setattr(
@@ -220,11 +221,11 @@ class TestDeepseekV3MoEForward:
     def test_expert_range_and_reduction(self, ep_size: int, ep_rank: int, moe_tp_size: int, groups: list[str]) -> None:
         moe = _make_moe(ep_size=ep_size, ep_rank=ep_rank, moe_tp_size=moe_tp_size)
         hidden = torch.ones(4, 64)
-        kernels.grouped_moe.return_value = hidden
+        xllm_kernel.grouped_moe.return_value = hidden
         moe.shared_experts.forward = MagicMock(return_value=torch.zeros_like(hidden))
         with forward_context(_mock_forward_context()):
             moe.forward(hidden)
-        assert kernels.grouped_moe.call_args.args[12] == [16 * ep_rank // ep_size, 16 * (ep_rank + 1) // ep_size]
+        assert xllm_kernel.grouped_moe.call_args.args[12] == [16 * ep_rank // ep_size, 16 * (ep_rank + 1) // ep_size]
         assert [args.args[1] for args in distributed.all_reduce_.call_args_list] == groups
         distributed.all_gather.assert_not_called()
 
@@ -241,14 +242,14 @@ class TestDeepseekV3MoEForward:
         distributed.all_gather.side_effect = None
         distributed.all_gather.return_value = gathered
         collectives.all_gather_variable.return_value = gathered
-        kernels.grouped_moe.return_value = gathered + 10
+        xllm_kernel.grouped_moe.return_value = gathered + 10
         moe.shared_experts.forward = MagicMock(return_value=torch.zeros_like(gathered))
         with forward_context(_mock_forward_context((3, 4), is_graph=is_graph)):
             result = moe.forward(hidden)
         expected_rows = torch.arange(offset + 10, offset + local_tokens + 10, dtype=torch.float32)
         expected = expected_rows.view(-1, 1).expand(-1, 64)
         torch.testing.assert_close(result, expected, rtol=0, atol=0)
-        torch.testing.assert_close(kernels.grouped_moe.call_args.args[0], gathered, rtol=0, atol=0)
+        torch.testing.assert_close(xllm_kernel.grouped_moe.call_args.args[0], gathered, rtol=0, atol=0)
         if is_graph:
             distributed.all_gather.assert_called_once()
             assert distributed.all_gather.call_args.kwargs == {"dim": 0, "world_size": 2, "group_name": "dp"}
@@ -278,8 +279,8 @@ def test_static_attention_projection_writes_to_caller_buffer(
         args[-1].copy_(expected)
         return args[-1]
 
-    monkeypatch.setattr(kernels, "quantize_per_tensor", lambda *args: input_int8)
-    monkeypatch.setattr(kernels, "quant_matmul_out", quant_matmul_out)
+    monkeypatch.setattr(xllm_kernel, "quantize_per_tensor", lambda *args: input_int8)
+    monkeypatch.setattr(xllm_kernel, "quant_matmul_out", quant_matmul_out)
     result = projection.forward_out(torch.zeros(2, 4), output)
 
     assert result is output
@@ -289,7 +290,7 @@ def test_static_attention_projection_writes_to_caller_buffer(
 def test_attention_projection_out_requires_quantization_format(monkeypatch: pytest.MonkeyPatch) -> None:
     projection = W8A8AttentionLinear(4, 6, torch.device("cpu"))
     native_out = MagicMock()
-    monkeypatch.setattr(kernels, "quant_matmul_out", native_out)
+    monkeypatch.setattr(xllm_kernel, "quant_matmul_out", native_out)
     with pytest.raises(RuntimeError, match="quantization format must be selected"):
         projection.forward_out(torch.zeros(2, 4), torch.empty(2, 6, dtype=torch.bfloat16))
     native_out.assert_not_called()

@@ -583,7 +583,7 @@ class MiniMaxM3ForCausalLM(PyModelBase):
     def configure_runtime(self, config: dict[str, Any]) -> None:
         if config.get("enable_torch_compile"):
             raise ValueError("MiniMax-M3 paged sparse attention does not support torch.compile")
-        if config.get("backend") == "vlm":
+        if config.get("enable_vision"):
             from xllm.python.models.minimax_m3_vl import MiniMaxM3Vision
 
             self.vision_model = MiniMaxM3Vision(config, self.model.embed_tokens.weight.device).eval()

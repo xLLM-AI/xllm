@@ -36,7 +36,6 @@ class DiTWorkerService final : public xllm::WorkerEndpoint {
   ~DiTWorkerService() override;
 
   void initialize(const xllm::ParallelArgs& startup,
-                  xllm::WorkerType type,
                   std::unique_ptr<xllm::SharedMemoryTransport> input,
                   std::unique_ptr<xllm::SharedMemoryTransport> output) override;
   void begin_shutdown() override;

@@ -15,7 +15,7 @@ if TYPE_CHECKING:
 
     import torch
 
-OPERATIONS = tuple(
+ASCENDC_OPERATIONS = tuple(
     Operation(
         OpContract(name, 1, mutates, False, name),
         (
@@ -33,7 +33,29 @@ OPERATIONS = tuple(
         ("sparse_attn_sharedkv_metadata", ()),
     )
 )
-_COMPRESSOR, _SPARSE_ATTN_SHAREDKV, _SPARSE_ATTN_SHAREDKV_METADATA = OPERATIONS
+_COMPRESSOR, _SPARSE_ATTN_SHAREDKV, _SPARSE_ATTN_SHAREDKV_METADATA = ASCENDC_OPERATIONS
+
+SWA_OPERATIONS = tuple(
+    Operation(
+        OpContract(name, 1, (), False, name),
+        (
+            BackendModule(
+                module="xllm_kernel.ops.attention.dsv4.aclnn",
+                platform=PlatformEnum.NPU,
+                requires=("torch_npu",),
+                implementations=(f"npu.aclnn.{name}",),
+            ),
+        ),
+    )
+    for name in ("sparse_flash_mla_swa_metadata", "sparse_flash_mla_swa")
+)
+_SWA_METADATA, _SWA = SWA_OPERATIONS
+OPERATIONS = (*ASCENDC_OPERATIONS, *SWA_OPERATIONS)
+
+__all__ = [
+    *(op.contract.operation for op in OPERATIONS),
+    "supports_sparse_flash_mla_swa",
+]
 
 
 def compressor(
@@ -166,4 +188,45 @@ def sparse_attn_sharedkv_metadata(
         "PA_ND",
         True,
         cmp_ratio > 1,
+    )
+
+
+def supports_sparse_flash_mla_swa() -> bool:
+    """Check the SoC and the installed sparse MLA operator ABI."""
+    import torch
+
+    from xllm_kernel import _npu_binding  # noqa: F401
+
+    return torch.ops.xllm_kernel.supports_sparse_flash_mla_swa()
+
+
+def sparse_flash_mla_swa_metadata(
+    cu_seqlens_q: torch.Tensor,
+    kv_seq_lens: torch.Tensor,
+    ori_block_table: torch.Tensor,
+    max_kv_len: int,
+    num_heads: int,
+    page_size: int,
+    max_swa_kv_len: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Return SWA indices, per-request lengths and the ACLNN tiling metadata."""
+    return _SWA_METADATA.get_prepared().function(
+        cu_seqlens_q, kv_seq_lens, ori_block_table, max_kv_len, num_heads, page_size, max_swa_kv_len
+    )
+
+
+def sparse_flash_mla_swa(
+    q: torch.Tensor,
+    ori_kv: torch.Tensor,
+    ori_block_table: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    kv_seq_lens: torch.Tensor,
+    ori_sparse_indices: torch.Tensor,
+    ori_topk_length: torch.Tensor,
+    sinks: torch.Tensor | None,
+    metadata: torch.Tensor,
+) -> torch.Tensor:
+    """Run sliding-window MLA decode on the original paged KV cache."""
+    return _SWA.get_prepared().function(
+        q, ori_kv, ori_block_table, cu_seqlens_q, kv_seq_lens, ori_sparse_indices, ori_topk_length, sinks, metadata
     )

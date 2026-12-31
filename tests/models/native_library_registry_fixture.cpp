@@ -21,7 +21,10 @@ DEFINE_NATIVE_LIBRARY()
 
 namespace xllm {
 
-REGISTER_MODEL_BACKEND(native_library_fixture, "shared_object");
+REGISTER_MODEL_ARGS_LOADER(native_library_fixture,
+                           [](const JsonReader& /*json*/, ModelArgs* /*args*/) {
+                             return true;
+                           });
 
 class NativeLibraryExecutor final : public ExecutorImpl {
  public:

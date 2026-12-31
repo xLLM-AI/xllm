@@ -315,11 +315,8 @@ def build_kernel_family(
 
     if worker_args_list:
         max_workers = _resolve_tilelang_jobs(jobs)
-        # Use spawn rather than Linux's default fork.  Fork can inherit
-        # TileLang/TVM lowering state from the parent process; in repeated full
-        # builds this intermittently stalled after 242 variants
-        # (fused_gdn_gating 240 + rope 2), before split_qkv_rmsnorm_mrope made
-        # bisheng progress.
+        # Fork can inherit TileLang/TVM lowering state and stall compilation
+        # of later kernel families during a full build.
         multiprocessing_context = multiprocessing.get_context("spawn")
         with ProcessPoolExecutor(
             max_workers=max_workers,

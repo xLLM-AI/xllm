@@ -15,8 +15,8 @@ limitations under the License.
 
 #include <tuple>
 
-#include "core/kernels/npu/aclnn/pytorch_npu_helper.hpp"
 #include "core/kernels/npu/xllm_ops/xllm_ops_api.h"
+#include "csrc/npu/aclnn/pytorch_npu_helper.hpp"
 
 namespace xllm::kernel::npu {
 

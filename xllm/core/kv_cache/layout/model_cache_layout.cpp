@@ -564,6 +564,26 @@ void ModelCacheLayout::initialize_allocation_rows(const ModelArgs& args) {
   }
 }
 
+std::span<const int32_t> ModelCacheLayout::layers_for_slot(
+    const CacheTableSlot& slot,
+    const CacheAllocationRow& row) const {
+  if (row.pool() != slot.pool) {
+    return {};
+  }
+  const auto start = cache_tables_.decoder_swa_start_layer();
+  const std::span<const int32_t> layers = row.layers();
+  if (slot.pool != BlockType::SWA || !start) {
+    return layers;
+  }
+  // The two SWA tables address disjoint layers of the same allocation row.
+  // Both window and compressor rows are in model layer order.
+  const size_t split =
+      std::ranges::lower_bound(layers, *start) - layers.begin();
+  const auto& decoder = cache_tables_.decoder_window()->partition_id;
+  return slot.partition_id.ordinal == decoder.ordinal ? layers.subspan(split)
+                                                      : layers.first(split);
+}
+
 void ModelCacheLayout::initialize_grouped_rows() {
   using Role = KVCacheTensorRole;
   using Shape = std::vector<int64_t>;

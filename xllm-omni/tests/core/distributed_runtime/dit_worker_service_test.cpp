@@ -55,7 +55,7 @@ TEST(DiTWorkerServiceTest, ServesControlAndExecutionOnTheSameConnection) {
 
   expect_rejected("Worker is not initialized");
   const xllm::ParallelArgs startup(/*rank=*/0, /*world_size=*/1, nullptr);
-  service->initialize(startup, xllm::WorkerType::DIT, nullptr, nullptr);
+  service->initialize(startup, nullptr, nullptr);
   brpc::Controller controller;
   xllm::proto::Status hello;
   xllm::proto::Status status;

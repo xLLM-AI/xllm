@@ -47,11 +47,19 @@ CausalVLMFactory unused_vlm_factory() {
   };
 }
 
-TEST(ModelRegistryTest, PythonModelMetadataRetainsBackendDiscovery) {
-  EXPECT_EQ(ModelRegistry::get_model_backend("deepseek_v32"), "llm");
-  EXPECT_EQ(ModelRegistry::get_model_backend("glm_moe_dsa"), "llm");
-  EXPECT_EQ(ModelRegistry::get_model_backend("glm4v"), "vlm");
-  EXPECT_EQ(ModelRegistry::get_model_backend("kimi_k25"), "vlm");
+TEST(ModelRegistryTest, PythonModelsExposeLoadersAndImageProcessors) {
+  for (const char* name :
+       {"deepseek_v32", "glm_moe_dsa", "glm4v", "kimi_k25"}) {
+    SCOPED_TRACE(name);
+    EXPECT_NE(ModelRegistry::get_model_args_loader(name), nullptr);
+  }
+  EXPECT_EQ(ModelRegistry::get_multimodal_processor_factory("deepseek_v32"),
+            nullptr);
+  EXPECT_EQ(ModelRegistry::get_multimodal_processor_factory("glm_moe_dsa"),
+            nullptr);
+  EXPECT_NE(ModelRegistry::get_multimodal_processor_factory("glm4v"), nullptr);
+  EXPECT_NE(ModelRegistry::get_multimodal_processor_factory("kimi_k25"),
+            nullptr);
 }
 
 TEST(ModelRegistryTest, ExtensionModelUsesTorchRouting) {
@@ -126,11 +134,12 @@ TEST(ModelRegistryTest, NpuResolutionUsesEachInstanceExtensionSelection) {
       "qwen2", family, unused_lm_factory()));
 
   Options selected_options;
-  selected_options.model_path(model_path.string())
-      .backend("llm")
+  selected_options
+      .model_path(model_path.string())
+
       .extension_impl(family);
   Options builtin_options;
-  builtin_options.model_path(model_path.string()).backend("llm");
+  builtin_options.model_path(model_path.string());
 
   resolve_npu_kernel_backend(&selected_options,
                              /*model_component=*/"causal_lm");

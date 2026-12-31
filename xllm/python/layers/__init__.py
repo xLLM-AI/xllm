@@ -14,7 +14,7 @@
 
 """Reusable and backend-owned layers for Python model execution.
 
-Simple layers use the active :mod:`python.kernels` package directly. Complex
+Simple layers use the active :mod:`xllm_kernel` package directly. Complex
 models whose native fusion boundaries differ by device keep their lowering in
 ``layers/<device>/`` and select it once when the model is constructed.
 """

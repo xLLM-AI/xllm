@@ -19,7 +19,9 @@ cc_library(
     npu_kernels
   HDRS
     npu_ops_api.h
-    aclnn/pytorch_npu_helper.hpp
+    npu_ops_library.h
+    paged_attention_tiling_layout.h
+    "${PROJECT_SOURCE_DIR}/xllm-kernel/csrc/npu/aclnn/pytorch_npu_helper.hpp"
   SRCS
     active.cpp
     attention.cpp
@@ -28,7 +30,6 @@ cc_library(
     matmul_reduce_scatter.cpp
     npu_causal_conv1d.cpp
     npu_fused_infer_attention.cpp
-    npu_gemma_rms_norm.cpp
     npu_grouped_matmul.cpp
     npu_moe_gating_topk_softmax.cpp
     "${PROJECT_SOURCE_DIR}/xllm-kernel/csrc/npu/mega_moe.cpp"
@@ -40,7 +41,6 @@ cc_library(
     npu_moe_token_unpermute.cpp
     rope.cpp
     npu_recurrent_gated_delta_rule.cpp
-    utils.cpp
     w4a8_dynamic_moe_preprocess.cpp
     npu_ops_library.cpp
   INCLUDES
@@ -49,7 +49,6 @@ cc_library(
   DEPS
     :util
     :atb_adapter
-    :tilelang_kernels
     xllm_ops
     nnopbase
     # The monolithic opapi duplicates CANN 9.3 split-library metadata at exit.

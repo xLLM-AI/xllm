@@ -16,8 +16,8 @@ cc_test(
 
 cc_test(
   NO_NPU_RUNTIME
-  NAME vlm_executor_impl_test
-  SRCS vlm_executor_impl_test.cpp
+  NAME executor_test
+  SRCS executor_test.cpp
   DEPS :runtime GTest::gtest_main
 )
 

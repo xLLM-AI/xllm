@@ -23,19 +23,43 @@ if current_platform.is_npu():
     import triton.language as tl
 
     from xllm_kernel.ops.normalization import (
+        FUSED_EH_NORM,
         INDEXED_ADALN_CONTRACT,
         INDEXED_GATED_RESIDUAL_CONTRACT,
+        RMS_NORM_SIGMOID_GATED,
         WAN_GATED_RESIDUAL_CONTRACT,
         WAN_LAYER_NORM_MODULATION_CONTRACT,
         WAN_RMS_NORM_CONTRACT,
     )
+    from xllm_kernel.ops.normalization._triton.eh_norm import fused_eh_norm
     from xllm_kernel.ops.normalization._triton.indexed_adaln import minimax_h3_residual_mean_square, round_to_bf16
+    from xllm_kernel.ops.normalization._triton.rms_norm import rms_norm_sigmoid_gated
     from xllm_kernel.ops.normalization._triton.wan_gated_residual import wan_gated_residual
     from xllm_kernel.ops.normalization._triton.wan_layer_norm_modulation import (
         wan_fused_layer_norm,
         wan_layer_norm_modulation,
     )
     from xllm_kernel.ops.normalization._triton.wan_rms_norm import supports_wan_rms_norm_5120, wan_rms_norm_5120
+
+    register_kernel(
+        name=FUSED_EH_NORM.implementations[0],
+        contract=FUSED_EH_NORM.contract,
+        platform=PlatformEnum.NPU,
+        execution_modes=("eager", "aclgraph"),
+        input_domain="Embedding and carried states with identical shape and dtype.",
+        solution="triton",
+        binding="python",
+    )(fused_eh_norm)
+
+    register_kernel(
+        name=RMS_NORM_SIGMOID_GATED.implementations[0],
+        contract=RMS_NORM_SIGMOID_GATED.contract,
+        platform=PlatformEnum.NPU,
+        execution_modes=("eager", "aclgraph"),
+        input_domain="Same-shaped value and sigmoid gate with a last-dimension RMSNorm weight.",
+        solution="triton",
+        binding="python",
+    )(rms_norm_sigmoid_gated)
 
     register_kernel(
         name="npu.triton.wan_layer_norm_modulation",

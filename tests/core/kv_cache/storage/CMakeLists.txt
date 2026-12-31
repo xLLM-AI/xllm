@@ -121,7 +121,8 @@ if(USE_NPU)
     VmmCompressedKVCacheRegistryTest.DeepSeekV4ProMapsOnlyTouchedC4Pages
     VmmCompressedKVCacheRegistryTest.DeepSeekV41FlashMapsOnlySourceHistory
     VmmKVRegistryTest.DeepSeekV41C2OnlyUsesSecondHistoryCount
-    VmmKVRegistryTest.DeepSeekV4GraphReplaysAcrossHistoryPartitions
+    VmmWindowKVCacheRegistryTest.DeepSeekV4GraphReplaysAcrossHistoryPartitions
+    VmmWindowKVCacheRegistryTest.WindowAndCompressorShareBlockLifetime
     VmmKVRegistryTest.TransferRejectsBlocksThatDoNotDivideOnePage
     VmmMLAKVCacheRegistryTest.LatentAndRopeBoundariesKeepIndependentMappings
     VmmMLAKVCacheRegistryTest.TransferOffsetsUseIndependentRoleBlockSizes

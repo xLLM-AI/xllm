@@ -115,7 +115,8 @@ class BlockManagerImpl : public BlockManager {
       size_t count,
       SlabPlacement* placement,
       const Slice<Block>& recyclable,
-      std::vector<size_t>* recycled_positions);
+      std::vector<size_t>* recycled_positions,
+      WindowAllocation allocation = WindowAllocation::PREFER_FREE);
 
   void activate_cached_blocks(const Slice<Block>& blocks);
 

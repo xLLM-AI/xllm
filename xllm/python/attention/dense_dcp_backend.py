@@ -21,6 +21,11 @@ from typing import TYPE_CHECKING
 import torch
 import torch.distributed as dist
 from torch.distributed import ProcessGroup
+from xllm_kernel.ops.attention.dcp import (
+    fused_dcp_lse_combine,
+    pack_dcp_output_lse,
+    packed_send_shape,
+)
 from xllm_kernel.ops.kv_cache import reshape_paged_cache
 
 from xllm.python.attention.backend import (
@@ -33,11 +38,6 @@ from xllm.python.attention.dense_dcp_execution import DenseDcpFia
 from xllm.python.attention.dense_dcp_metadata import DenseDcpMetadata
 from xllm.python.attention.npu_paged_attention import NpuPagedAttentionBackend
 from xllm.python.distributed import AllGatherContext, finish_all_gather, start_all_gather
-from xllm.python.kernels_npu.triton.dcp_packed_a2a import (
-    fused_dcp_lse_combine,
-    pack_dcp_output_lse,
-    packed_send_shape,
-)
 from xllm.python.model_executor.forward_context import get_execution_buffer, get_execution_context
 
 if TYPE_CHECKING:

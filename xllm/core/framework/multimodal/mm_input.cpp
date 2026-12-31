@@ -105,8 +105,9 @@ bool MMInput::foreach (MMInputItem::IVisitor& v) const {
   return true;
 }
 
-MMInputTransfer::MMInputTransfer(bool offline) {
-  mm_handlers_ = std::make_unique<MMHandlerSet>(offline);
+MMInputTransfer::MMInputTransfer(bool offline,
+                                 const VideoFrameSampler* sampler) {
+  mm_handlers_ = std::make_unique<MMHandlerSet>(offline, sampler);
   threadpool_ = std::make_unique<ThreadPool>(/*num_threads=*/16,
                                              /*cpu_binding=*/false,
                                              /*name=*/"MMInputTransfer");

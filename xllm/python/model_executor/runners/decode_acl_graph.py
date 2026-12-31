@@ -42,9 +42,10 @@ from typing import Literal, cast
 import torch
 import torch.distributed as dist
 import torch.nn as nn
+import xllm_kernel
 
 from scripts.logger import logger
-from xllm.python import distributed, kernels
+from xllm.python import distributed
 from xllm.python.attention.backend import (
     AttentionBackend,
     AttentionMetadata,
@@ -1229,7 +1230,7 @@ class DecodeAclGraphRunner(AclGraphRunner):
             dsa_positions[:batch_size].copy_(positions)
             if padded_batch_size > batch_size:
                 dsa_positions[batch_size:].zero_()
-        kernels.update_decode_graph_metadata(
+        xllm_kernel.update_decode_graph_metadata(
             input_ids,
             positions,
             slot_mapping,

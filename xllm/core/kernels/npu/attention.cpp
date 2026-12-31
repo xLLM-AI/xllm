@@ -17,10 +17,10 @@ limitations under the License.
 #include <glog/logging.h>
 
 #include "core/kernels/npu/npu_ops_api.h"
-#include "core/kernels/npu/utils.h"
 #include "core/kernels/npu/xllm_ops/xllm_ops_api.h"
 #include "core/platform/platform.h"
 #include "csrc/npu/atb_adapter/ops_api.h"
+#include "csrc/npu/utils.h"
 
 namespace {
 

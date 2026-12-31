@@ -17,12 +17,8 @@ limitations under the License.
 
 #include "core/common/types.h"
 #include "core/framework/config/eplb_config.h"
-#include "core/framework/config/kv_cache_config.h"
-#include "core/framework/config/load_config.h"
-#include "core/framework/config/model_config.h"
 #include "core/framework/config/speculative_config.h"
 #include "core/framework/model/model_type.h"
-#include "core/framework/parallel_state/parallel_topology.h"
 #include "core/platform/platform.h"
 #include "models/model_registry.h"
 
@@ -30,7 +26,6 @@ namespace xllm {
 
 std::optional<std::string> validate_context_parallel_config(
     const Options& options,
-    EngineType engine_type,
     const std::string& model_type) {
   const int32_t global_world_size = options.nnodes();
   const int32_t cp_size = options.cp_size();
@@ -41,67 +36,22 @@ std::optional<std::string> validate_context_parallel_config(
     if (!Platform::is_npu() || kv_split == 1) {
       return std::nullopt;
     }
-    if (ModelConfig::is_python_model_impl(options.model_impl())) {
-      if (dp_size == 1) {
-        return std::nullopt;
-      }
-      // Python DCP groups span the process world, including other DP replicas.
-      return "Python DCP requires dp_size == 1 until DP-local KV groups are "
-             "implemented (world_size=" +
-             std::to_string(global_world_size) +
-             ", dp_size=" + std::to_string(dp_size) +
-             ", tp_size=" + std::to_string(global_world_size / dp_size) +
-             ", cp_size=1, kv_split_size=" + std::to_string(kv_split) + ").";
+    if (!options.uses_python_model()) {
+      return "NPU DCP with cp_size == 1 requires --model_impl=python.";
     }
-    if (Platform::is_ascend950()) {
-      return "Qwen3.5 DCP is not supported on Ascend950 because its TND "
-             "attention fallback does not return softmax LSE";
+    if (dp_size == 1) {
+      return std::nullopt;
     }
-    if (const auto error = parallel_state::ParallelTopology::validate_dcp_tp(
-            global_world_size, dp_size, kv_split)) {
-      return error;
-    }
-    const EPLBConfig& eplb_config = EPLBConfig::get_instance();
-    const bool supported_runtime =
-        (engine_type == EngineType::LLM || engine_type == EngineType::VLM) &&
-        options.task_type() == "generate" && options.ep_size() == 1 &&
-        !options.eplb_controller_config().enabled &&
-        options.expert_parallel_degree().value_or(
-            eplb_config.expert_parallel_degree()) <= 1 &&
-        options.is_local() &&
-        options.rank_tablefile()
-            .value_or(eplb_config.rank_tablefile())
-            .empty() &&
-        options.host_blocks_factor() <= 1.0 &&
-        !options.enable_kvcache_store() &&
-        !KVCacheConfig::get_instance().enable_vmm_kvcache() &&
-        !LoadConfig::get_instance().enable_vmm_weights() &&
-        !options.enable_disagg_pd() &&
-        options.instance_role() == InstanceRole::DEFAULT &&
-        options.num_speculative_tokens() == 0 && options.enable_fia_decode() &&
-        is_npu_model_dcp_capable(canonical_model_registration_name(model_type));
-    if (!supported_runtime) {
-      return "Qwen3.5 DCP supports only replicated-GQA local NPU TORCH "
-             "generation without CP, EP/EPLB, host/KVStore/VirtualMemory "
-             "offload, "
-             "P/D, or speculative decoding, and requires "
-             "enable_fia_decode=true";
-    }
-    return std::nullopt;
-  }
-
-  // Only existing text decoder implementations have CP/DCP contracts. A VLM
-  // worker may execute these decoders without a vision encoder.
-  if ((engine_type == EngineType::VLM || engine_type == EngineType::VLMSSM) &&
-      ModelRegistry::get_model_backend(model_type) == "llm") {
-    engine_type =
-        engine_type == EngineType::VLM ? EngineType::LLM : EngineType::SSM;
+    // Python DCP groups span the process world, including other DP replicas.
+    return "Python DCP requires dp_size == 1 until DP-local KV groups are "
+           "implemented (world_size=" +
+           std::to_string(global_world_size) +
+           ", dp_size=" + std::to_string(dp_size) +
+           ", tp_size=" + std::to_string(global_world_size / dp_size) +
+           ", cp_size=1, kv_split_size=" + std::to_string(kv_split) + ").";
   }
 
   if (Platform::is_mlu()) {
-    if (engine_type != EngineType::LLM && engine_type != EngineType::SSM) {
-      return "MLU CP supports only LLM text generation";
-    }
     if (!is_mlu_model_cp_capable(model_type)) {
       return "MLU CP does not support model_type=" + model_type;
     }
@@ -131,15 +81,12 @@ std::optional<std::string> validate_context_parallel_config(
   }
 
   if (Platform::is_npu()) {
-    if (engine_type != EngineType::LLM && engine_type != EngineType::SSM) {
-      return "Model-side CP supports only LLM text generation";
-    }
     if (options.task_type() != "generate") {
       return "Model-side CP supports only the generate task";
     }
-    const bool is_python =
-        ModelConfig::is_python_model_impl(options.model_impl());
-    if (engine_type == EngineType::SSM &&
+    const bool is_python = options.uses_python_model();
+    const int32_t speculative_tokens = options.num_speculative_tokens();
+    if (speculative_tokens > 0 &&
         SpeculativeConfig::requires_aux_hidden_capture(
             options.speculative_algorithm()) &&
         (is_python || !is_deepseek_v4_family(model_type))) {
@@ -189,13 +136,10 @@ std::optional<std::string> validate_context_parallel_config(
           return "Python GLM-5.x Loop CP requires cp_size=2, kv_split_size=1, "
                  "TP >= 2 and ep_size equal to world_size";
         }
-        const auto tokens = options.num_speculative_tokens();
-        const bool plain = engine_type == EngineType::LLM && tokens == 0;
-        const bool mtp = engine_type == EngineType::SSM &&
-                         SpeculativeConfig::is_mtp_algorithm(
+        const bool mtp = SpeculativeConfig::is_mtp_algorithm(
                              options.speculative_algorithm()) &&
-                         (tokens == 1 || tokens == 3);
-        if ((!plain && !mtp) ||
+                         (speculative_tokens == 1 || speculative_tokens == 3);
+        if ((speculative_tokens > 0 && !mtp) ||
             options.instance_role() != InstanceRole::DEFAULT ||
             options.enable_disagg_pd()) {
           return "Python GLM-5.x Loop CP requires DEFAULT generation "
@@ -203,7 +147,7 @@ std::optional<std::string> validate_context_parallel_config(
         }
       }
       if (is_glm5_next) {
-        if (engine_type == EngineType::SSM) {
+        if (speculative_tokens > 0) {
           return "Python GLM-5 Next CP does not support target-side "
                  "speculative "
                  "verification; run speculation on a cp_size=1 Decode instance";

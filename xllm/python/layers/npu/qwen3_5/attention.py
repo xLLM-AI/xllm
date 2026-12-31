@@ -17,9 +17,9 @@
 from __future__ import annotations
 
 import torch
+import xllm_kernel
 from xllm_kernel.ops.positional_encoding import prepare_split_qkv_rmsnorm_mrope
 
-from xllm.python import kernels
 from xllm.python.layers.flash_comm1 import get_flash_comm1_context
 from xllm.python.layers.npu.flash_comm1 import FlashComm1RowParallelLinear
 from xllm.python.layers.npu.layernorm import NpuGemmaRMSNorm
@@ -32,7 +32,7 @@ from xllm.python.model_loader import ParallelLoadContext, ScopedWeightLoader
 
 
 class NpuQwen3_5Attention(Qwen3_5Attention):
-    """Qwen3.5 attention using the same fused QKV kernel as native C++."""
+    """Qwen3.5 attention with optional fused QKV splitting, RMSNorm and M-RoPE."""
 
     normalization_cls = NpuGemmaRMSNorm
     row_parallel_cls = FlashComm1RowParallelLinear
@@ -54,7 +54,7 @@ class NpuQwen3_5Attention(Qwen3_5Attention):
             and self.attn_output_gate
             and len(cfg.rope_scaling_mrope_section) == 3
             and rotary_dim == 64
-            and kernels.has_split_qkv_rmsnorm_mrope_specialization(
+            and xllm_kernel.has_split_qkv_rmsnorm_mrope_specialization(
                 self.num_heads,
                 self.num_kv_heads,
                 self.head_dim,
@@ -63,7 +63,7 @@ class NpuQwen3_5Attention(Qwen3_5Attention):
         self._weights_reordered = False
         if self.use_fused_qkv:
             prepare_split_qkv_rmsnorm_mrope(self.num_heads, self.num_kv_heads, self.head_dim)
-            gather_pattern = kernels.build_split_qkv_rmsnorm_mrope_gather_pattern(
+            gather_pattern = xllm_kernel.build_split_qkv_rmsnorm_mrope_gather_pattern(
                 rotary_dim,
                 cfg.rope_scaling_mrope_section,
                 cfg.rope_scaling_mrope_interleaved,
@@ -116,7 +116,7 @@ class NpuQwen3_5Attention(Qwen3_5Attention):
         if mrope_cos_sin is None:
             mrope_cos_sin = self.rotary.build_mrope_cos_sin(positions)
         qkvg = self.qkv_proj(hidden)
-        query, key, value, gate = kernels.split_qkv_rmsnorm_mrope(
+        query, key, value, gate = xllm_kernel.split_qkv_rmsnorm_mrope(
             qkvg,
             self.q_norm.weight,
             self.k_norm.weight,

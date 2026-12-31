@@ -57,8 +57,8 @@ class Options {
 
   PROPERTY(std::optional<std::string>, draft_model_path);
 
-  // model backend
-  PROPERTY(std::string, backend);
+  // Resolved before workers open their transport channels.
+  PROPERTY(bool, multimodal) = false;
 
   // devices for execute model
   PROPERTY(std::vector<torch::Device>, devices);
@@ -299,8 +299,7 @@ class Options {
   // current replay. Without schedule overlap there is no thread to fill it on.
   bool prepares_graph_input() const {
     return enable_graph() && enable_graph_double_buffer() &&
-           enable_schedule_overlap() &&
-           (backend() == "llm" || backend() == "vlm");
+           enable_schedule_overlap();
   }
   // enable graph-mode decode without padding
   PROPERTY(bool, enable_graph_mode_decode_no_padding) = false;

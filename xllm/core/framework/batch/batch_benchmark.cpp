@@ -102,8 +102,7 @@ constexpr int32_t kBlockSize = 128;
 constexpr uint32_t kNumBlocks = 16384;
 constexpr uint32_t kMaxSeqsPerBatch = 1024;
 constexpr size_t kDecodePromptTokens = 512;
-// LLMEngine sizes its "LLMEngine.forward_input" pool with 16 threads; the
-// builder only fans out to it above 65536 query tokens.
+// Match the thread pool that ForwardInputFactory uses to build model inputs.
 constexpr size_t kForwardInputThreads = 16;
 
 // Token ids that do not repeat for ~4M requests (ids are never fed to a model
@@ -399,7 +398,7 @@ void BM_ForwardOutput_ToProto(benchmark::State& state) {
 
   for (auto _ : state) {
     pb_output.Clear();
-    CHECK(encode_llm_output(forward_output, /*stats=*/{}, &pb_output));
+    CHECK(encode_forward_output(forward_output, /*stats=*/{}, &pb_output));
     do_not_optimize(pb_output.outputs_size());
   }
   state.SetItemsProcessed(static_cast<int64_t>(state.iterations()) *
@@ -422,11 +421,11 @@ void BM_ForwardOutput_FromProto(benchmark::State& state) {
   forward_output.sample_output.next_tokens = next_tokens;
   forward_output.sample_output.logprobs = token_logprobs;
   proto::LLMForwardResponse pb_output;
-  CHECK(encode_llm_output(forward_output, /*stats=*/{}, &pb_output));
+  CHECK(encode_forward_output(forward_output, /*stats=*/{}, &pb_output));
 
   for (auto _ : state) {
     RawForwardOutput raw_output;
-    CHECK(decode_llm_output(pb_output, raw_output));
+    CHECK(decode_forward_output(pb_output, raw_output));
     do_not_optimize(raw_output.outputs.data());
   }
   state.SetItemsProcessed(static_cast<int64_t>(state.iterations()) *
@@ -524,7 +523,12 @@ int main(int argc, char** argv) {
   // statics are destroyed after main returns. Leave Python alive so their
   // pybind11 decrefs remain valid, while releasing torch_npu's runtime state.
   PyEval_RestoreThread(saved_thread_state);
-  const int shutdown_ret = PyRun_SimpleString("torch_npu._npu_shutdown()\n");
+  const int shutdown_ret = PyRun_SimpleString(
+      "_shutdown = getattr(torch_npu, '_npu_shutdown', None)\n"
+      "if _shutdown is None:\n"
+      "    from torch_npu._init.core.runtime_lifecycle import "
+      "_npu_shutdown as _shutdown\n"
+      "_shutdown()\n");
   if (shutdown_ret != 0) {
     return 1;
   }

@@ -105,10 +105,8 @@ void populate_fa3_attention_metadata(AttentionMetadata& attn_metadata,
 }
 #endif
 
-void materialize_linear_state_validity(
-    const ModelParams& params,
-    const AttentionMetadataBuildOptions& build_options,
-    AttentionMetadata& attn_metadata) {
+void materialize_linear_state_validity(const ModelParams& params,
+                                       AttentionMetadata& attn_metadata) {
   const auto forward_type = params.meta.batch_forward_type;
   if (forward_type.is_decode() || forward_type.is_empty()) {
     return;
@@ -137,10 +135,6 @@ void materialize_linear_state_validity(
     CHECK_EQ(mask_rows, metadata_rows)
         << "linear state mask row count mismatch: mask_rows=" << mask_rows
         << ", metadata_rows=" << metadata_rows;
-  }
-
-  if (!build_options.materialize_linear_state_validity) {
-    return;
   }
 
   const auto& indices = params.embedding.linear_state_indices;
@@ -201,10 +195,6 @@ AttentionMetadata build_common_attention_metadata(
   attn_metadata.use_paged_prefill_ =
       forward_type.is_chunked_prefill() || forward_type.is_mixed();
   attn_metadata.slot_mapping = params.attention.device.new_cache_slots;
-  attn_metadata.shared_full_block_table =
-      params.attention.device.shared_full_block_table;
-  attn_metadata.shared_full_slot_mapping =
-      params.attention.device.shared_full_slot_mapping;
   attn_metadata.linear_state_indices = params.embedding.linear_state_indices;
   attn_metadata.compute_dtype = compute_dtype;
 
@@ -300,7 +290,7 @@ AttentionMetadata build_common_attention_metadata(
     attn_metadata.max_seq_len = std::max<int64_t>(attn_metadata.max_seq_len, 1);
     attn_metadata.total_kv_len = 1;
   }
-  materialize_linear_state_validity(params, build_options, attn_metadata);
+  materialize_linear_state_validity(params, attn_metadata);
 
   // Copy graph mode flag from params. AttentionMetadata keeps the historical
   // CUDA-oriented name for CUDA/MUSA attention plan handling.
@@ -315,12 +305,6 @@ AttentionMetadata build_common_attention_metadata(
   attn_metadata.block_table = params.attention.device.block_tables;
 #endif
 
-  if (build_options.kv_shard_layout.has_value()) {
-    attn_metadata.kv_shard_batch_metadata =
-        build_kv_shard_batch_metadata(attn_metadata,
-                                      build_options.kv_shard_layout.value(),
-                                      /*materialize_attention_lengths=*/true);
-  }
   return attn_metadata;
 }
 

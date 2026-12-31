@@ -28,8 +28,6 @@ limitations under the License.
 
 namespace xllm {
 
-REGISTER_MODEL_BACKEND(minimax_m3_vl, "llm");
-
 using MiniMaxM3Processor = MultimodalProcessor<MiniMaxM3PromptProcessor,
                                                MiniMaxM3ImageProcessor,
                                                MiniMaxM3VideoProcessor>;

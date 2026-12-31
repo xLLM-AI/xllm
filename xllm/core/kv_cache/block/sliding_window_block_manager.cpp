@@ -48,10 +48,11 @@ size_t SlidingWindowBlockManager::num_recyclable_window_blocks(
 
 std::optional<CacheGrowthReservation>
 SlidingWindowBlockManager::reserve_window_blocks(size_t count,
-                                                 const Slice<Block>& expired) {
+                                                 const Slice<Block>& expired,
+                                                 WindowAllocation allocation) {
   std::vector<size_t> recycled_positions;
   auto blocks = reserve_growth_blocks(
-      count, /*placement=*/nullptr, expired, &recycled_positions);
+      count, /*placement=*/nullptr, expired, &recycled_positions, allocation);
   if (blocks.size() != count) {
     return std::nullopt;
   }

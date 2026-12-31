@@ -48,7 +48,6 @@ class ModelContext {
                int32_t num_speculative_tokens = 0,
                bool enable_chunked_prefill = true,
                ModelBatchLimits batch_limits = {},
-               bool enable_fia_decode = false,
                bool is_draft_engine = false,
                std::string speculative_algorithm = {});
 
@@ -93,8 +92,6 @@ class ModelContext {
   bool enable_prefix_cache() const { return enable_prefix_cache_; }
 
   void set_enable_prefix_cache(bool enabled) { enable_prefix_cache_ = enabled; }
-
-  bool enable_fia_decode() const { return enable_fia_decode_; }
 
   bool enable_dsa_multi_stream() const { return enable_dsa_multi_stream_; }
 
@@ -155,7 +152,6 @@ class ModelContext {
   bool is_draft_engine_ = false;
   bool enable_chunked_prefill_ = true;
   bool enable_prefix_cache_ = true;
-  bool enable_fia_decode_ = false;
   bool enable_dsa_multi_stream_ = false;
   bool enable_attn_dp_weight_sharding_ = false;
   bool enable_return_mm_full_embeddings_ = false;

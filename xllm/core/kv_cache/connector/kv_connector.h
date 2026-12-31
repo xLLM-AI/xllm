@@ -15,7 +15,6 @@ limitations under the License.
 
 #pragma once
 
-#include <folly/Expected.h>
 #include <folly/Function.h>
 
 #include <atomic>
@@ -24,7 +23,6 @@ limitations under the License.
 #include <functional>
 #include <memory>
 #include <optional>
-#include <utility>
 
 #include "core/common/scheduler_task_queue.h"
 #include "core/common/types.h"
@@ -32,48 +30,10 @@ limitations under the License.
 
 namespace xllm {
 
-class Sequence;
-
 class KVConnector {
  public:
   virtual ~KVConnector() = default;
 
-  class PrefixMatch final {
-   public:
-    PrefixMatch() = default;
-    PrefixMatch(size_t tokens, folly::Function<void(Sequence&)> mount)
-        : tokens_(tokens), mount_(std::move(mount)) {}
-    size_t tokens() const { return tokens_; }
-    void mount(Sequence& sequence) &&;
-
-   private:
-    size_t tokens_ = 0;
-    folly::Function<void(Sequence&)> mount_;
-  };
-  virtual PrefixMatch lookup_prefix(Sequence& sequence, size_t hbm_tokens);
-
-  class AllocationOption {
-   public:
-    virtual ~AllocationOption() = default;
-  };
-  enum class NoAllocation {
-    ALREADY_CACHED,
-    NO_WRITABLE_RANGE,
-    NO_CAPACITY,
-    UNSUPPORTED
-  };
-  class Reservation {
-   public:
-    virtual ~Reservation() = default;
-  };
-  using Allocation =
-      folly::Expected<std::unique_ptr<Reservation>, NoAllocation>;
-  virtual Allocation allocate_cache(AllocationOption& option);
-
-  class TransferOption {
-   public:
-    virtual ~TransferOption() = default;
-  };
   enum class Outcome { SUCCEEDED, INCOMPLETE, CANCELLED, FAILED };
   struct Result {
     Outcome outcome;
@@ -101,11 +61,10 @@ class KVConnector {
     mutable std::atomic_flag submitted_ = ATOMIC_FLAG_INIT;
   };
   using Plan = std::shared_ptr<const TransferPlan>;
-  using BuildResult = folly::Expected<Plan, Status>;
-  virtual BuildResult build_transfer_plan(TransferOption&& option) = 0;
-  Status submit(Plan plan, OnDone on_done = {});
 
  protected:
+  Status submit(Plan plan, OnDone on_done = {});
+
   explicit KVConnector(SchedulerTaskQueue& scheduler_tasks)
       : scheduler_tasks_(scheduler_tasks) {}
   void wait_for_transfers();

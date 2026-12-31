@@ -38,12 +38,9 @@ class ProcessGroup;
 class MegaMoeCommResource;
 #endif
 
-// Inherits CausalVLM so that ``--backend vlm --model_impl python`` can route a
-// Python VLM (e.g. GLM-5.3-Flash-VL) through the VLM engine while
-// PyExecutorImpl drives it. The CausalVLM ``encode`` / ``get_input_embeddings``
-// virtuals are stubbed: in the Python path, PyExecutorImpl::forward calls the
-// Python model's own encode/get_input_embeddings via pybind (they are never
-// reached here).
+// PyExecutorImpl drives both text and multimodal checkpoints. It calls the
+// Python model's encode and get_input_embeddings directly, bypassing the
+// CausalVLM stubs on this adapter.
 class __attribute__((visibility("hidden"))) PyCausalLM : public CausalVLM {
  public:
   explicit PyCausalLM(const ModelContext& context,

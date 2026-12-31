@@ -67,7 +67,6 @@ class DraftModelSpecWorkerImpl : public SpeculativeWorkerImpl {
   DraftModelSpecWorkerImpl(const ParallelArgs& parallel_args,
                            const torch::Device& device,
                            const runtime::Options& options,
-                           WorkerType worker_type,
                            ParallelArgs draft_parallel_args,
                            const runtime::Options& draft_opts);
 
@@ -110,7 +109,7 @@ class DraftModelSpecWorkerImpl : public SpeculativeWorkerImpl {
   void maybe_broadcast_spec_tokens(torch::Tensor& tokens,
                                    SamplingMode sampling_mode) const;
 
-  std::unique_ptr<DecoderWorkerImpl> draft_impl_;
+  std::unique_ptr<LLMWorkerImpl> draft_impl_;
 
 #if defined(USE_NPU)
   void prepare_draft_padding(ModelParams& params,

@@ -11,6 +11,7 @@ cc_test(
     torch_npu
     kernels
     npu_kernels
+    npu_startup
     GTest::gtest
     glog::glog
     unified_dlog

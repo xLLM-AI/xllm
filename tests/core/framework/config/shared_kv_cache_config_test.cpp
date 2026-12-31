@@ -18,15 +18,34 @@ limitations under the License.
 #include <string>
 
 #include "core/framework/config/kv_cache_config.h"
+#include "core/framework/config/kv_cache_store_config.h"
 #include "core/framework/config/kv_cache_store_config_validation.h"
 #include "core/framework/config/model_config.h"
 #include "core/framework/model/model_args.h"
+#include "core/framework/model_loader/hf_model_config.h"
 #include "core/framework/parallel_state/parallel_args.h"
 #include "core/runtime/options.h"
 #include "core/util/scope_guard.h"
 
 namespace xllm {
 namespace {
+
+TEST(KVCacheStoreConfigTest, DiffusionSkipsOnlyLanguageModelValidation) {
+  ModelConfig model_config;
+  model_config.model("pipeline-without-root-config");
+  KVCacheConfig cache;
+  KVCacheStoreConfig store;
+  validate_kv_cache_store_config(ResolvedModel{}, model_config, cache, store);
+
+  const ResolvedModel text_model{.model_type = "qwen3"};
+  EXPECT_DEATH(
+      validate_kv_cache_store_config(text_model, model_config, cache, store),
+      "Failed to load model args");
+  store.enable_fabric_host_kv(/*value=*/true);
+  EXPECT_DEATH(validate_kv_cache_store_config(
+                   ResolvedModel{}, model_config, cache, store),
+               "host_blocks_factor");
+}
 
 TEST(SharedKVCacheConfigTest, IndexerCacheDtypeUsesInstanceOptions) {
   KVCacheConfig& cache_config = KVCacheConfig::get_instance();
@@ -44,7 +63,7 @@ TEST(SharedKVCacheConfigTest, IndexerCacheDtypeUsesInstanceOptions) {
   cache_config.enable_shared_kv_cache(/*value=*/true)
       .enable_vmm_kvcache(/*value=*/false)
       .indexer_cache_dtype(/*value=*/"int8");
-  model_config.model_impl(/*value=*/"python");
+  model_config.model_impl(/*value=*/"native");
 
   ModelArgs args;
   args.model_type(/*value=*/"qwen3_5_text");
@@ -52,11 +71,13 @@ TEST(SharedKVCacheConfigTest, IndexerCacheDtypeUsesInstanceOptions) {
       /*rank=*/0, /*world_size=*/1, /*process_group=*/nullptr);
   runtime::Options options;
   options.model_impl(/*value=*/"native")
-      .backend(/*value=*/"llm")
       .task_type(/*value=*/"generate")
-      .npu_kernel_backend(/*value=*/"AUTO")
+      .npu_kernel_backend(/*value=*/"TORCH")
       .host_blocks_factor(/*value=*/0.0)
       .indexer_cache_dtype(/*value=*/"auto");
+  EXPECT_DEATH(validate_shared_kv_cache_config(args, options, parallel_args),
+               "requires a Python NPU Torch decoder");
+  options.model_impl(/*value=*/"python");
   validate_shared_kv_cache_config(args, options, parallel_args);
   EXPECT_EQ(cache_config.indexer_cache_dtype(), "int8");
 

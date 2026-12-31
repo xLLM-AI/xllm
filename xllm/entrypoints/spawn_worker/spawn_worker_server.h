@@ -25,7 +25,6 @@ limitations under the License.
 namespace xllm {
 
 class WorkerServer;
-class WorkerType;
 
 namespace runtime {
 class Options;
@@ -36,7 +35,6 @@ class SpawnWorkerServer final {
   SpawnWorkerServer(int32_t local_rank,
                     int32_t global_rank,
                     int32_t device_idx,
-                    WorkerType worker_type,
                     const runtime::Options& options,
                     const std::string& communication_backend,
                     const std::string& rank_tablefile);

@@ -95,15 +95,14 @@ TEST(AttentionMetadataBuilderTest, MaterializesChunkedPrefillMask) {
                            torch::tensor({false, true, false}, torch::kBool)));
 }
 
-TEST(AttentionMetadataBuilderTest, SkipsNativeMasksOnRequest) {
+TEST(AttentionMetadataBuilderTest, SkipsFiaMaskOnRequest) {
   ModelParams params = make_params();
   const AttentionMetadataBuildOptions build_options{
-      .materialize_linear_state_validity = false,
       .materialize_fia_attn_mask_ = false};
 
   AttentionMetadata metadata = AttentionMetadataBuilder::build(
       params, /*enable_mla=*/false, {}, std::nullopt, build_options);
-  EXPECT_FALSE(metadata.has_initial_states.defined());
+  EXPECT_TRUE(metadata.has_initial_states.defined());
 #if defined(USE_NPU)
   EXPECT_FALSE(metadata.fia_attn_mask.defined());
 #endif

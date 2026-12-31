@@ -82,12 +82,11 @@ struct ModelMeta {
   MultimodalProcessorFactory multimodal_processor_factory;
   ModelArgsLoader model_args_loader;
   TokenizerArgsLoader tokenizer_args_loader;
-  bool supports_dcp = false;
   GraphKVCapacityAdapter graph_kv_capacity_adapter;
 };
 
 // Model config names may be aliases, but registry lookups use one canonical
-// key across backend, args-loader, and multimodal registrations.
+// key for argument loaders and multimodal processors.
 inline std::string canonical_model_registration_name(
     std::string_view model_type) {
   if (model_type == "glm5_3_flash") {
@@ -131,9 +130,6 @@ class ModelRegistry {
                                          CausalVLMFactory factory,
                                          int32_t priority = 0);
 
-  static void register_model_backend(const std::string& name,
-                                     const std::string& backend);
-
   static void register_model_args_loader(const std::string& name,
                                          ModelArgsLoader loader);
 
@@ -146,9 +142,6 @@ class ModelRegistry {
 
   static void register_speech_model_factory(const std::string& name,
                                             SpeechModelFactory factory);
-
-  static void register_dcp_capability(const std::string& name);
-  static bool supports_dcp(const std::string& name);
 
   static void register_graph_kv_capacity(const std::string& name,
                                          GraphKVCapacityAdapter adapter);
@@ -174,11 +167,8 @@ class ModelRegistry {
 
   static SpeechModelFactory get_speech_model_factory(const std::string& name);
 
-  static std::string get_model_backend(const std::string& name);
-
  private:
   std::unordered_map<std::string, ModelMeta> model_registry_;
-  std::unordered_map<std::string, std::string> model_backend_;
 };
 
 bool resolve_model_registration_name(const std::string& model_type,
@@ -187,9 +177,6 @@ bool resolve_model_registration_name(const std::string& model_type,
 
 // Return whether a native NPU model owns context-parallel sharding.
 bool is_npu_model_cp_capable(const std::string& resolved_name);
-
-// Native DCP capability is distinct from prefill CP sharding capability.
-bool is_npu_model_dcp_capable(const std::string& resolved_name);
 
 int64_t get_npu_linear_state_cache_block_limit(const std::string& model_type);
 
@@ -221,8 +208,6 @@ void resolve_npu_kernel_backend(Options* options,
 std::unique_ptr<CausalLM> create_llm_model(const ModelContext& context);
 
 std::unique_ptr<CausalVLM> create_vlm_model(const ModelContext& context);
-
-std::unique_ptr<CausalLM> create_decoder_model(const ModelContext& context);
 
 // Macro to register a model with the ModelRegistry
 #define REGISTER_CAUSAL_MODEL_WITH_VARNAME(                        \
@@ -306,15 +291,6 @@ std::unique_ptr<CausalLM> create_decoder_model(const ModelContext& context);
       ModelType,                                                             \
       Implementation,                                                        \
       ModelClass __VA_OPT__(, ) __VA_ARGS__)
-
-#define REGISTER_MODEL_BACKEND_WITH_VARNAME(VarName, ModelType, Backend) \
-  const bool VarName##_backend_registered = []() {                       \
-    ModelRegistry::register_model_backend(#ModelType, Backend);          \
-    return true;                                                         \
-  }()
-
-#define REGISTER_MODEL_BACKEND(ModelType, Backend) \
-  REGISTER_MODEL_BACKEND_WITH_VARNAME(ModelType, ModelType, Backend)
 
 #define REGISTER_MULTIMODAL_PROCESSOR_WITH_VARNAME(                     \
     VarName, ModelType, ProcessorClass)                                 \

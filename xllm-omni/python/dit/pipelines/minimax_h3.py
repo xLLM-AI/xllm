@@ -11,9 +11,10 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 
+import os
 from collections import OrderedDict
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from copy import copy
 from dataclasses import dataclass, replace
 from functools import lru_cache
@@ -314,6 +315,12 @@ class MiniMaxH3Pipeline:
                 and encoder_tp[1] <= 4
                 and torch.npu.get_device_properties(self._device).total_memory <= 64 << 30
             )
+        self._stage_decoder = False
+        if encoder_tp and encoder_offload == "auto" and not self._offload_encoder:
+            resident = os.getenv("XLLM_H3_QWEN_RESIDENT_LAYERS", "0")
+            if resident not in ("0", "nondecoder"):
+                raise ValueError("Expected XLLM_H3_QWEN_RESIDENT_LAYERS to be 0 or nondecoder")
+            self._stage_decoder = resident == "nondecoder"
         if w8a8_enabled and self._serialized_w8a8_tensors:
             raise ValueError("Disable dit_online_quantization when loading a serialized MiniMax-H3 W8A8 checkpoint")
         self._rainfusion_enabled = rainfusion_enabled
@@ -350,8 +357,44 @@ class MiniMaxH3Pipeline:
             ComponentLoad("audio_scheduler", required=False, load_weights=False),
         )
 
+    def _place_nondecoder(self, encoder: torch.nn.Module) -> None:
+        text = encoder.language_model
+        if not isinstance(text.norm, torch.nn.Identity):
+            raise ValueError("Expected pre-norm H3 conditioning")
+        resident = (encoder.visual, text.embed_tokens, text.rotary_emb)
+        seen = {weight for module in resident for weight in module.parameters()}
+        for layer in text.layers:
+            if next(layer.buffers(), None) is not None or not seen.isdisjoint(layer.parameters()):
+                raise ValueError("Expected independent buffer-free Qwen decoder layers")
+            seen.update(layer.parameters())
+        for module in resident:
+            module.to(self._device)
+
     @contextmanager
     def _encoder_on_device(self) -> Iterator[None]:
+        if self._stage_decoder:
+            with ExitStack() as hooks, ExitStack() as restore:
+
+                def load(layer: torch.nn.Module, args: tuple) -> None:
+                    # Snapshot tied names before swapping any read-only CPU weights.
+                    copies = {}
+                    for name, weight in list(layer.named_parameters(remove_duplicate=False)):
+                        if weight not in copies:
+                            copies[weight] = torch.nn.Parameter(weight.to(self._device, copy=True), requires_grad=False)
+                        path, _, key = name.rpartition(".")
+                        owner = layer.get_submodule(path)
+                        restore.callback(setattr, owner, key, weight)
+                        setattr(owner, key, copies[weight])
+
+                def unload(layer: torch.nn.Module, args: tuple, output: Any) -> None:
+                    restore.close()
+
+                # Existing local hooks must see the same weights as the forward pass.
+                for layer in self._encoder.language_model.layers:
+                    hooks.enter_context(layer.register_forward_pre_hook(load, prepend=True))
+                    hooks.enter_context(layer.register_forward_hook(unload))
+                yield
+            return
         if not self._offload_encoder:
             yield
             return
@@ -438,8 +481,11 @@ class MiniMaxH3Pipeline:
 
             rank, size, reduce = self._encoder_tp
             group = TensorParallel(rank, size, reduce, self._tp.gather)
-            device = torch.device("cpu") if self._offload_encoder else self._device
-            self._encoder = load_parallel_encoder(path, shards, device, group)
+            device = torch.device("cpu") if self._offload_encoder or self._stage_decoder else self._device
+            encoder = load_parallel_encoder(path, shards, device, group)
+            if self._stage_decoder:
+                self._place_nondecoder(encoder)
+            self._encoder = encoder
         elif name == self._transformer_component:
             self._denoiser = MiniMaxH3Denoiser(
                 path,

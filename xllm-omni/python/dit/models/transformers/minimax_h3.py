@@ -17,17 +17,18 @@ from dataclasses import dataclass
 from functools import cache, partial
 from importlib.util import find_spec
 from math import lcm, sqrt
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
+import xllm_kernel
 from diffusers import MiniMaxH3ImageTransformer2DModel, MiniMaxH3Transformer3DModel
 from diffusers.models.transformers.transformer_minimax_h3 import (
     MiniMaxH3Attention,
 )
 from torch import nn
 from torch.nn import functional as F
+from xllm_kernel.ops.attention.mha import PACKED_ATTENTION, packed_attention
 
-from xllm.python import _load_kernel_package
 from xllm_omni.python.dit.models.transformers.minimax_h3_weights import (
     MINIMAX_H3_BLOCK_PROJECTIONS,
     minimax_h3_w8a8_weight_names,
@@ -452,6 +453,13 @@ def _apply_attention(
     if rainfusion is not None:
         # This branch consumes the same post-Ulysses packed Q/K/V as dense attention.
         attended = rainfusion.attention(query, key, value, live_rows)
+    elif query.device.type == "cpu":
+        # Padded rows are a separate attention document on Ascend.
+        attended = F.scaled_dot_product_attention(
+            *(tensor[:, :live_rows].transpose(1, 2) for tensor in (query, key, value))
+        ).transpose(1, 2)
+        if live_rows != rows:
+            attended = F.pad(attended, (0, 0, 0, 0, 0, rows - live_rows))
     elif laser is not None and live_rows >= 2048 and head_dim <= 128:
         # Exclude sequence-parallel padding from the softmax, then restore the
         # full sequence for the reverse all-to-all.
@@ -479,15 +487,7 @@ def _apply_attention(
                 for tensor in qkv
             )
             sequence_ends = [group * rows + end for group in range(groups) for end in sequence_ends]
-        attended, _ = torch.ops.npu.npu_fused_infer_attention_score(
-            *(tensor.contiguous() for tensor in qkv),
-            actual_seq_lengths=sequence_ends,
-            actual_seq_lengths_kv=sequence_ends,
-            num_heads=group_heads,
-            num_key_value_heads=group_heads,
-            scale=head_dim**-0.5,
-            input_layout="TND",
-        )
+        attended = packed_attention(*qkv, sequence_ends)
         if groups > 1:
             attended = attended.unflatten(0, (groups, rows)).transpose(0, 1).reshape(rows, heads, head_dim)
         attended = attended.unsqueeze(0)
@@ -501,7 +501,6 @@ def supports_h3_tp_collectives(device: torch.device, tp_size: int) -> bool:
         or not torch.npu.get_device_name(device).startswith("Ascend910B")
     ):
         return False
-    _load_kernel_package()
     from xllm_kernel.ops.collectives import has_matmul_all_reduce, has_matmul_reduce_scatter
 
     return has_matmul_all_reduce() and has_matmul_reduce_scatter()
@@ -634,6 +633,16 @@ def _forward_block(
     return hidden
 
 
+def _forward_staged_block(block: nn.Module, hidden: torch.Tensor, **kwargs: Any) -> torch.Tensor:
+    # Keep the original CPU storage so eviction never copies weights back from the device.
+    host = block.state_dict()
+    try:
+        block.to(hidden.device)
+        return _forward_block(block, hidden, **kwargs)
+    finally:
+        block.load_state_dict(host, assign=True)
+
+
 class _RefinerAttention:
     def __init__(self, laser: _LaserAttention | None) -> None:
         self._laser = laser
@@ -664,6 +673,7 @@ class _MiniMaxH3Backbone(nn.Module):
         rainfusion_enabled: bool = False,
         w8a8_enabled: bool = False,
         serialized_w8a8_tensors: frozenset[str] = frozenset(),
+        cpu_offload_blocks: int = 0,
     ) -> None:
         super().__init__()
         self._tp = tp
@@ -674,6 +684,16 @@ class _MiniMaxH3Backbone(nn.Module):
         with torch.device("meta"):
             model = self._model_class.from_config(config)
         image = isinstance(model, MiniMaxH3ImageTransformer2DModel)
+        if cpu_offload_blocks and (
+            image
+            or not 0 < cpu_offload_blocks <= len(model.transformer_blocks)
+            or tp.size != 1
+            or sp.size != 1
+            or w8a8_enabled
+            or serialized_w8a8_tensors
+        ):
+            raise ValueError("Block offload requires a valid layer count and dense single-device H3 video weights")
+        self._cpu_offload_blocks = cpu_offload_blocks
         serialized = {name for name in serialized_w8a8_tensors if name.endswith(".weight")}
         if serialized:
             unsupported = serialized - minimax_h3_w8a8_weight_names(len(model.transformer_blocks))
@@ -682,7 +702,6 @@ class _MiniMaxH3Backbone(nn.Module):
         operations = []
         deterministic = os.getenv("HCCL_DETERMINISTIC") in {"true", "strict"}
         if w8a8_enabled or serialized:
-            _load_kernel_package()
             from xllm_kernel.ops.collectives import has_w8a8_matmul_collectives
 
             if deterministic or not self._fuse_block or not has_w8a8_matmul_collectives():
@@ -699,16 +718,19 @@ class _MiniMaxH3Backbone(nn.Module):
         if tp_collectives is not None:
             operations.extend(("matmul_all_reduce", "matmul_reduce_scatter"))
             if deterministic_tp4 or local_rows:
-                _load_kernel_package()
                 from xllm_kernel.ops.collectives import has_all_gather_matmul
 
                 if has_all_gather_matmul():
                     operations.append("all_gather_matmul")
         if self._fuse_block:
             operations.extend(("indexed_adaln", "indexed_gated_residual", "rms_norm_rotary", "swiglu"))
+        kernel_device = "npu" if device.type == "privateuseone" else device.type
+        # Repeated standalone loads must request the same set. A general worker already has dense attention.
+        if kernel_device == "npu" and (operations or PACKED_ATTENTION.prepared is None):
+            operations.append("packed_attention")
         if operations:
-            _load_kernel_package().initialize(
-                device="npu" if device.type == "privateuseone" else device.type,
+            xllm_kernel.initialize(
+                device=kernel_device,
                 execution_mode="eager",
                 operations=tuple(operations),
             )
@@ -799,7 +821,7 @@ class _MiniMaxH3Backbone(nn.Module):
         model.time_embedder.linear_1 = ParallelLinear(model.time_embedder.linear_1, tp)
         model.time_embedder.linear_2 = ParallelLinear(model.time_embedder.linear_2, tp, row=True)
         model.norm_out.linear = ParallelLinear(model.norm_out.linear, tp, gather=True)
-        cpu_prefixes = ()
+        cpu_prefixes = tuple(f"transformer_blocks.{i}." for i in range(cpu_offload_blocks))
         if image:
             model.pdd_proj_out = nn.ModuleList(ParallelLinear(head, tp) for head in model.pdd_proj_out)
             # Pure SP replicates the backbone. Stage the 24 GiB of AdaLN weights
@@ -828,7 +850,12 @@ class _MiniMaxH3Backbone(nn.Module):
         return batch_block_adaln(self.model.transformer_blocks, temb, self._tp)
 
     def prepare_conditioning(self, prompt_embed: torch.Tensor, layout: PackedLayout) -> PackedConditioning:
-        text = self.model.token_refiner(self.model.context_embedder(prompt_embed.to(torch.bfloat16)))
+        return self.pack_conditioning(self.refine_text(prompt_embed), layout)
+
+    def refine_text(self, prompt_embed: torch.Tensor) -> torch.Tensor:
+        return self.model.token_refiner(self.model.context_embedder(prompt_embed.to(torch.bfloat16)))
+
+    def pack_conditioning(self, text: torch.Tensor, layout: PackedLayout) -> PackedConditioning:
         alignment = lcm(64, self._sp.size)
         rows = layout.tags.numel()
         padded_rows = rows + (-rows) % alignment
@@ -942,7 +969,8 @@ class MiniMaxH3Denoiser(_MiniMaxH3Backbone):
                 self._batch_block_adaln(temb) if self._tp.size > 1 and not torch.compiler.is_compiling() else None
             )
             for layer_index, block in enumerate(model.transformer_blocks):
-                hidden = _forward_block(
+                forward_block = _forward_staged_block if layer_index < self._cpu_offload_blocks else _forward_block
+                hidden = forward_block(
                     block,
                     hidden,
                     sp=self._sp,

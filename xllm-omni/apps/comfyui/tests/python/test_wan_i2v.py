@@ -24,7 +24,7 @@ from typing import Any
 import pytest
 import torch
 from PIL import Image
-from xllm_nodes.wan_i2v import build_input, build_parameters
+from xllm_nodes.wan.request import build_input, build_parameters
 
 
 def _settings(workflow: str) -> dict[str, Any]:

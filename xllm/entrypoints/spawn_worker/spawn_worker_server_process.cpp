@@ -44,9 +44,10 @@ int main(int argc, char* argv[]) {
     return 1;
   }
 
-  const xllm::WorkerType worker_type(argv[12]);
-  if (worker_type == xllm::WorkerType::INVALID) {
-    LOG(ERROR) << "Unsupported worker_type: " << argv[12];
+  const auto multimodal =
+      protocol::parse_bool(argv[protocol::kMultimodalArgumentIndex]);
+  if (!multimodal) {
+    LOG(ERROR) << "Spawn worker expects a boolean multimodal flag.";
     return 1;
   }
 
@@ -207,7 +208,7 @@ int main(int argc, char* argv[]) {
   int32_t max_seqs_per_batch = atoi(argv[8]);
   int32_t enable_shm = atoi(argv[9]);
   int32_t is_local = atoi(argv[10]);
-  std::string task_type = std::string(argv[11]);
+  const std::string task_type(argv[protocol::kTaskTypeArgumentIndex]);
   std::string speculative_algorithm = std::string(argv[14]);
   uint64_t input_shm_size = static_cast<uint64_t>(atoll(argv[15]));
   uint64_t output_shm_size = static_cast<uint64_t>(atoll(argv[16]));
@@ -228,11 +229,6 @@ int main(int argc, char* argv[]) {
   const bool enable_mtp_draft_body_tp1 =
       atoi(argv[protocol::kEnableMtpDraftBodyTp1ArgumentIndex]) > 0;
   xllm::runtime::Options runner_options;
-  const char* backend = "vlm";
-  if (worker_type == xllm::WorkerType::LLM ||
-      worker_type == xllm::WorkerType::ELM) {
-    backend = "llm";
-  }
   const xllm::PrefillPolicy prefill_policy(max_tokens_per_batch,
                                            *prefill_chunk,
                                            *chunked_prefill,
@@ -240,7 +236,7 @@ int main(int argc, char* argv[]) {
   runner_options.block_size(kv_cache_config.block_size())
       .kv_cache_dtype(kv_cache_config.kv_cache_dtype())
       .indexer_cache_dtype(kv_cache_config.indexer_cache_dtype())
-      .backend(backend)
+      .multimodal(*multimodal)
       .profile_backend(profile_backend)
       .profile_dir(profile_dir)
       .model_impl(model_impl)
@@ -304,8 +300,7 @@ int main(int argc, char* argv[]) {
       << ", is_local = " << (is_local > 0) << ", global_rank = " << global_rank
       << ", cp_size = " << cp_size << ", ep_size = " << ep_size
       << ", instance_role = " << instance_role.to_string()
-      << ", task_type = " << task_type
-      << ", worker_type = " << worker_type.to_string()
+      << ", task_type = " << task_type << ", multimodal = " << *multimodal
       << ", num_speculative_tokens = " << *num_speculative_tokens
       << ", speculative_algorithm = " << speculative_algorithm
       << ", communication_backend = " << communication_backend
@@ -351,7 +346,6 @@ int main(int argc, char* argv[]) {
     xllm::SpawnWorkerServer worker(local_rank,
                                    global_rank,
                                    device_idx,
-                                   worker_type,
                                    runner_options,
                                    communication_backend,
                                    rank_tablefile);

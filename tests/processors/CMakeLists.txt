@@ -13,6 +13,18 @@ cc_test(
 
 cc_test(
   NAME
+    video_processor_test
+  CPU_ONLY
+  SRCS
+    video_processor_test.cpp
+  DEPS
+    :processors
+    :multimodal
+    GTest::gtest_main
+)
+
+cc_test(
+  NAME
     vision_token_scanner_test
   CPU_ONLY
   SRCS

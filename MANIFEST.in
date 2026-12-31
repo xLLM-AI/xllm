@@ -13,7 +13,7 @@ prune xllm-omni/build
 prune xllm-omni/dist
 recursive-include xllm-kernel *.py *.toml *.md *.cpp *.h
 recursive-include xllm-kernel/csrc/ascendc CMakeLists.txt *.asc *.cmake *.txt *.hpp *.inc
-recursive-include xllm-kernel/csrc/npu CMakeLists.txt *.cmake
+recursive-include xllm-kernel/csrc/npu CMakeLists.txt *.cmake *.hpp
 prune xllm-kernel/third_party
 recursive-include xllm/auto_config *.json
 recursive-include examples *.py

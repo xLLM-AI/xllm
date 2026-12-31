@@ -650,12 +650,10 @@ void WorkerImpl::prepare_linear_state_cache(ModelParams& params) {
   bool reads_distinct_state = false;
 #if defined(USE_NPU)
   const ModelArgs& args = context_.get_model_args();
-  const bool is_python_model =
-      ModelConfig::is_python_model_impl(context_.get_model_impl());
   reads_distinct_state =
-      (is_python_model && is_glm5_next_target_model_type(args.model_type()) &&
-       params.meta.batch_forward_type.no_decode()) ||
-      (!is_python_model && is_qwen3_5_target_model_type(args.model_type()));
+      ModelConfig::is_python_model_impl(context_.get_model_impl()) &&
+      is_glm5_next_target_model_type(args.model_type()) &&
+      params.meta.batch_forward_type.no_decode();
 #endif
   restore_linear_state_slots(kv_caches_,
                              params.embedding.linear_state_ids,
@@ -1047,7 +1045,7 @@ bool WorkerImpl::virtual_memory_sleep(MasterStatus master_status) {
   if (uses_tensor_weight_storage_) {
     if (master_status == MasterStatus::LIGHT_SLEEP) {
       sleeping_model_loader_ =
-          ModelLoader::create(context_.get_model_path(), options_.backend());
+          ModelLoader::create(context_.get_model_path(), options_.multimodal());
       sleeping_model_loader_->get_state_dicts();
     } else {
       sleeping_model_loader_.reset();
@@ -1060,7 +1058,7 @@ bool WorkerImpl::virtual_memory_sleep(MasterStatus master_status) {
   if (master_status == MasterStatus::LIGHT_SLEEP) {
     // only load model weights to host memory.
     auto model_loader =
-        ModelLoader::create(context_.get_model_path(), options_.backend());
+        ModelLoader::create(context_.get_model_path(), options_.multimodal());
     model_->lazy_load_model(std::move(model_loader));
   } else if (master_status == MasterStatus::DEEP_SLEEP) {
     // only release model weights from host memory.
@@ -1176,8 +1174,8 @@ bool WorkerImpl::wakeup(const WakeupOptions& options) {
       if (!options.remote_addrs.empty()) {
         // Establish the model's post-load parameter layout before copying a
         // peer's packed weight region into it.
-        load_model(
-            ModelLoader::create(context_.get_model_path(), options_.backend()));
+        load_model(ModelLoader::create(context_.get_model_path(),
+                                       options_.multimodal()));
       }
     }
     if (!options.remote_addrs.empty()) {
@@ -1193,12 +1191,12 @@ bool WorkerImpl::wakeup(const WakeupOptions& options) {
       load_model(sleeping_model_loader_ != nullptr
                      ? std::move(sleeping_model_loader_)
                      : ModelLoader::create(context_.get_model_path(),
-                                           options_.backend()));
+                                           options_.multimodal()));
     } else if (options.master_status == MasterStatus::LIGHT_SLEEP) {
       model_->reload_model_weights();
     } else if (options.master_status == MasterStatus::DEEP_SLEEP) {
-      load_model(
-          ModelLoader::create(context_.get_model_path(), options_.backend()));
+      load_model(ModelLoader::create(context_.get_model_path(),
+                                     options_.multimodal()));
     }
     return true;
   });
@@ -1284,7 +1282,7 @@ bool WorkerImpl::init_model_impl(const std::string& model_weights_path,
         options_.speculative_algorithm(), options_.draft_model_path());
   }
   auto model_loader = ModelLoader::create(
-      model_weights_path, options_.backend(), std::move(adapt_args));
+      model_weights_path, options_.multimodal(), std::move(adapt_args));
   ModelArgs args = model_loader->model_args();
   options_.validate(args.model_type(), parallel_args_);
   validate_shared_kv_cache_config(args, options_, parallel_args_);
@@ -1328,7 +1326,6 @@ bool WorkerImpl::init_model_impl(const std::string& model_weights_path,
       options_.enable_chunked_prefill(),
       ModelBatchLimits{.max_tokens_per_batch = options_.max_tokens_per_batch(),
                        .max_seqs_per_batch = options_.max_seqs_per_batch()},
-      options_.enable_fia_decode(),
       is_draft,
       options_.speculative_algorithm());
   context.set_model_impl(options_.model_impl());

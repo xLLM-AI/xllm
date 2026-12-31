@@ -125,7 +125,6 @@ ModelContext make_bridge_model_context(const char* model_type,
       num_speculative_tokens,
       /*enable_chunked_prefill=*/true,
       ModelBatchLimits{},
-      /*enable_fia_decode=*/false,
       is_draft_engine,
       std::move(speculative_algorithm));
 }
@@ -341,7 +340,7 @@ TEST(PyCausalLMConfigBridgeTest, PreservesBlockDraftWindowEnablement) {
       ASSERT_TRUE(output.good());
     }
     ModelArgs args;
-    ASSERT_TRUE(load_hf_model_args(model_path, /*backend=*/"llm", &args));
+    ASSERT_TRUE(load_hf_model_args(model_path, /*multimodal=*/false, &args));
     const int32_t expected_window =
         test.enabled.value_or(/*default_value=*/true)
             ? test.window.value_or(/*default_value=*/0)
