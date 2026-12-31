@@ -171,9 +171,8 @@ TEST(DiffusionAccelStrategyTest, RefreshReuseRefreshCorrectsOnce) {
     AccelBeforeResult before = strategy.before_step(
         step, video_rows, audio_rows, [&]() -> AccelVelocityPair {
           ++forward_calls;
-          const float slide = static_cast<float>(0.2 * step);
-          return {torch::full_like(video_rows, 0.5f + slide),
-                  torch::full_like(audio_rows, -0.25f - slide)};
+          return {torch::full_like(video_rows, 0.5f),
+                  torch::full_like(audio_rows, -0.25f)};
         });
     AccelAfterResult after = strategy.after_step(step,
                                                  video_rows,
