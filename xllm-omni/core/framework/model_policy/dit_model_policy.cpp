@@ -70,16 +70,22 @@ std::string supported_pipelines(
   return absl::StrJoin(names, ", ");
 }
 
-void validate_pipeline_options(const DiTModelPolicy* policy, bool python_npu) {
+}  // namespace
+
+void DiTModelPolicy::validate_pipeline_options(const DiTModelPolicy* policy,
+                                               bool python_npu) {
   const auto& config = DiTConfig::get_instance();
   const DiTModelCapabilities capabilities =
       policy ? policy->capabilities() : DiTModelCapabilities{};
+  const auto supports = [policy](PipelineOption option) {
+    return policy != nullptr && policy->supports_option(option);
+  };
   const std::string& dtype = config.dit_vae_decode_dtype();
   if (dtype == "bf16") {
-    CHECK(capabilities.wan_vae)
+    CHECK(supports(PipelineOption::VAE_DECODE_BF16))
         << "dit_vae_decode_dtype=bf16 requires Python Wan I2V";
   } else if (dtype == "fp16") {
-    CHECK(python_npu && capabilities.minimax_h3)
+    CHECK(python_npu && supports(PipelineOption::VAE_DECODE_FP16))
         << "dit_vae_decode_dtype=fp16 requires Python MiniMax-H3 on Ascend NPU";
   }
   if (config.w8a8_dynamic_enabled()) {
@@ -89,7 +95,7 @@ void validate_pipeline_options(const DiTModelPolicy* policy, bool python_npu) {
         << supported_pipelines(&DiTModelCapabilities::online_quantization);
   }
   if (config.dit_minimax_h3_rainfusion_enabled()) {
-    CHECK(python_npu && capabilities.minimax_h3)
+    CHECK(python_npu && supports(PipelineOption::RAINFUSION))
         << "RainFusion requires Python MiniMax-H3 on Ascend NPU";
   }
   if (config.enable_cache_dit()) {
@@ -98,12 +104,10 @@ void validate_pipeline_options(const DiTModelPolicy* policy, bool python_npu) {
         << supported_pipelines(&DiTModelCapabilities::supports_cache_dit);
   }
   if (config.dit_minimax_h3_vae_decoder_partition()) {
-    CHECK(capabilities.minimax_h3)
+    CHECK(supports(PipelineOption::VAE_DECODER_PARTITION))
         << "dit_minimax_h3_vae_decoder_partition requires Python MiniMax-H3";
   }
 }
-
-}  // namespace
 
 // Every Python DiT pipeline runs one request at a time without graph capture.
 void DiTModelPolicy::require_eager_single_request(const char* pipeline) {
@@ -113,8 +117,7 @@ void DiTModelPolicy::require_eager_single_request(const char* pipeline) {
   CHECK_EQ(DiTConfig::get_instance().max_requests_per_batch(), 1);
 }
 
-const DiTModelCapabilities& DiTModelPolicy::resolve(
-    const DiTModelContext& context) {
+DiTPipelineOptions DiTModelPolicy::resolve(const DiTModelContext& context) {
   const bool python_impl =
       xllm::ModelConfig::is_python_model_impl(context.model_impl);
   const DiTModelPolicy* policy =
@@ -127,8 +130,10 @@ const DiTModelCapabilities& DiTModelPolicy::resolve(
       << "Unsupported DiT pipeline " << context.model_type
       << " for model_impl=" << context.model_impl << " on "
       << context.tensor_options.device();
-  policy->validate_model(context);
-  return policy->capabilities();
+  DiTPipelineOptions options;
+  options.capabilities = policy->capabilities();
+  policy->configure_pipeline(context, options);
+  return options;
 }
 
 std::string DiTModelPolicy::resolve_model_type(

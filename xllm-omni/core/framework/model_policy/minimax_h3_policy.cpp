@@ -43,11 +43,17 @@ class MiniMaxH3Policy final : public DiTModelPolicy {
   MiniMaxH3Policy()
       : DiTModelPolicy({.cache_dit = CacheDiTMode::ON_DEMAND,
                         .online_quantization = true,
-                        .sp_communication_overlap = true,
-                        .minimax_h3 = true}) {}
+                        .sp_communication_overlap = true}) {}
 
  private:
-  void validate_model(const DiTModelContext& context) const override {
+  bool supports_option(PipelineOption option) const override {
+    return option == PipelineOption::VAE_DECODE_FP16 ||
+           option == PipelineOption::RAINFUSION ||
+           option == PipelineOption::VAE_DECODER_PARTITION;
+  }
+
+  void configure_pipeline(const DiTModelContext& context,
+                          DiTPipelineOptions& options) const override {
     const DiTConfig& config = DiTConfig::get_instance();
     const DiTParallelArgs& parallel = context.parallel;
     const std::string& task_type = config.dit_h3_task_type();
@@ -84,6 +90,46 @@ class MiniMaxH3Policy final : public DiTModelPolicy {
           (parallel.sizes.sp == 1 || parallel.sp.get() != nullptr) &&
           parallel.vae.get() != nullptr)
         << "Python MiniMax-H3 requires the configured TP, SP and VAE groups";
+
+    options.kwargs["video_vae_fp16"] = config.dit_vae_decode_dtype() == "fp16";
+    options.kwargs["rainfusion_enabled"] =
+        config.dit_minimax_h3_rainfusion_enabled();
+    options.kwargs["rainfusion_wide"] = config.dit_minimax_h3_rainfusion_wide();
+    options.kwargs["task_type"] = task_type;
+    options.tp_broadcast = parallel.tp.get();
+    options.tp_collectives = parallel.tp.get();
+    if (config.dit_video_encoder_device() == "shared") {
+      configure_shared_encoder(config, parallel, options);
+    }
+    if (ref2va && config.dit_minimax_h3_vae_decoder_partition()) {
+      const int32_t tp_rank = parallel.tp ? parallel.tp->rank() : 0;
+      CHECK_EQ(tp_rank, parallel.vae->rank() % 2)
+          << "MiniMax-H3 video VAE decoder partition requires each TP2 pair to "
+             "own adjacent VAE ranks";
+      options.kwargs["vae_decoder_partition"] = true;
+      options.vae_barrier = parallel.vae.get();
+    }
+  }
+
+  static void configure_shared_encoder(const DiTConfig& config,
+                                       const DiTParallelArgs& parallel,
+                                       DiTPipelineOptions& options) {
+    options.kwargs["conditioning_cache_mib"] =
+        config.dit_video_conditioning_cache_mib();
+    options.kwargs["encoder_rank"] = parallel.rank;
+    options.kwargs["encoder_offload"] = config.dit_video_encoder_offload();
+    options.encoder_broadcast = parallel.world.get();
+    const int32_t size = config.encoder_group_size(
+        parallel.world_size, parallel.sizes.text_encoder_tp);
+    const std::string& mode = config.dit_video_encoder_parallel();
+    if ((mode == "tp" || mode == "auto") && parallel.rank >= size) {
+      return;
+    }
+    xllm::ProcessGroup* group = size == parallel.world_size
+                                    ? parallel.world.get()
+                                    : parallel.text_encoder_tp.get();
+    CHECK_EQ(group ? group->world_size() : 1, size);
+    options.encoder_tp = group;
   }
 
   DiTRequestPolicy make_request_policy(

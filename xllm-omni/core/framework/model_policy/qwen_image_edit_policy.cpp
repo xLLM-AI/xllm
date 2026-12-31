@@ -29,11 +29,9 @@ namespace {
 
 template <bool AllowMultipleImages>
 class QwenImageEditPolicy final : public DiTModelPolicy {
- public:
-  QwenImageEditPolicy() : DiTModelPolicy({.image_vae_options = true}) {}
-
  private:
-  void validate_model(const DiTModelContext& context) const override {
+  void configure_pipeline(const DiTModelContext& context,
+                          DiTPipelineOptions& options) const override {
     require_eager_single_request("Python Qwen Image Edit");
     const DiTConfig& config = DiTConfig::get_instance();
     const DiTParallelArgs& parallel = context.parallel;
@@ -49,6 +47,9 @@ class QwenImageEditPolicy final : public DiTModelPolicy {
     CHECK((parallel.sizes.tp == 1 || parallel.tp.get() != nullptr) &&
           (parallel.sizes.sp == 1 || parallel.sp.get() != nullptr))
         << "Python Qwen Image Edit requires the configured TP and SP groups";
+
+    options.kwargs["vae_image_size"] = config.dit_vae_image_size();
+    options.kwargs["vae_tiling"] = config.dit_enable_vae_tiling();
   }
 
   DiTRequestPolicy make_request_policy(

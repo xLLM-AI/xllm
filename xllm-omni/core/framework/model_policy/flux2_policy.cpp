@@ -32,7 +32,8 @@ constexpr int32_t kFluxMaxSequenceLength = 512;
 template <bool RequiresPromptEmbed>
 class Flux2Policy final : public DiTModelPolicy {
  private:
-  void validate_model(const DiTModelContext& context) const override {
+  void configure_pipeline(const DiTModelContext& context,
+                          DiTPipelineOptions& /*options*/) const override {
     require_eager_single_request("Python FLUX.2");
     const DiTConfig& config = DiTConfig::get_instance();
     const DiTParallelArgs& parallel = context.parallel;

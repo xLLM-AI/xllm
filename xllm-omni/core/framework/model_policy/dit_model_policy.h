@@ -17,14 +17,18 @@ limitations under the License.
 
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <string>
+#include <unordered_map>
+#include <variant>
 
 #include "xllm-omni/core/framework/model_policy/dit_request_policy.h"
 #include "xllm/core/common/types.h"
 
 namespace xllm {
 class Options;
-}
+class ProcessGroup;
+}  // namespace xllm
 
 namespace xllm_omni {
 
@@ -42,11 +46,21 @@ class DiTModelCapabilities final {
   bool online_quantization = false;
   bool sparse_attention = false;
   bool sp_communication_overlap = false;
-  bool dual_transformer = false;
-  bool minimax_h3 = false;
-  bool minimax_h3_image = false;
-  bool image_vae_options = false;
-  bool wan_vae = false;
+};
+
+// Per-worker arguments for the Python pipeline. Process groups are borrowed
+// from the worker. An engaged null group binds the single-rank implementation.
+struct DiTPipelineOptions {
+  using Value = std::variant<bool, int32_t, int64_t, uint64_t, std::string>;
+
+  DiTModelCapabilities capabilities;
+  std::unordered_map<std::string, Value> kwargs;
+  std::optional<xllm::ProcessGroup*> encoder_tp;
+  xllm::ProcessGroup* encoder_broadcast = nullptr;
+  std::optional<xllm::ProcessGroup*> tp_broadcast;
+  xllm::ProcessGroup* tp_comm_name = nullptr;
+  xllm::ProcessGroup* tp_collectives = nullptr;
+  xllm::ProcessGroup* vae_barrier = nullptr;
 };
 
 class DiTModelPolicy {
@@ -59,17 +73,30 @@ class DiTModelPolicy {
       const std::string& checkpoint_model_type,
       const std::string& model_id);
   static DiTRequestPolicy resolve_request(const xllm::Options& options);
-  static const DiTModelCapabilities& resolve(const DiTModelContext& context);
+  static DiTPipelineOptions resolve(const DiTModelContext& context);
 
   const DiTModelCapabilities& capabilities() const { return capabilities_; }
 
  protected:
+  enum class PipelineOption : int8_t {
+    VAE_DECODE_BF16,
+    VAE_DECODE_FP16,
+    RAINFUSION,
+    VAE_DECODER_PARTITION,
+  };
+
   explicit DiTModelPolicy(DiTModelCapabilities capabilities = {})
       : capabilities_(capabilities) {}
   static void require_eager_single_request(const char* pipeline);
 
  private:
-  virtual void validate_model(const DiTModelContext& context) const = 0;
+  static void validate_pipeline_options(const DiTModelPolicy* policy,
+                                        bool python_npu);
+  virtual bool supports_option(PipelineOption /*option*/) const {
+    return false;
+  }
+  virtual void configure_pipeline(const DiTModelContext& context,
+                                  DiTPipelineOptions& options) const = 0;
   virtual DiTRequestPolicy make_request_policy(
       const xllm::Options& options) const = 0;
 

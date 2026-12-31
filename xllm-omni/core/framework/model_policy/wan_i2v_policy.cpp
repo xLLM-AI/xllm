@@ -35,17 +35,21 @@ class WanI2VPolicy final : public DiTModelPolicy {
       : DiTModelPolicy({.cache_dit = CacheDiTMode::ON_DEMAND,
                         .online_quantization = true,
                         .sparse_attention = true,
-                        .sp_communication_overlap = true,
-                        .dual_transformer = true,
-                        .wan_vae = true}) {}
+                        .sp_communication_overlap = true}) {}
 
  private:
-  void validate_model(const DiTModelContext& context) const override {
+  bool supports_option(PipelineOption option) const override {
+    return option == PipelineOption::VAE_DECODE_BF16;
+  }
+
+  void configure_pipeline(const DiTModelContext& context,
+                          DiTPipelineOptions& options) const override {
     const DiTConfig& config = DiTConfig::get_instance();
     const DiTParallelArgs& parallel = context.parallel;
     require_eager_single_request("Python Wan I2V");
     // A second transformer component is what tells Wan2.2 from Wan2.1.
-    if (context.loader.has_component("transformer_2")) {
+    const bool dual_transformer = context.loader.has_component("transformer_2");
+    if (dual_transformer) {
       CHECK(!config.dit_sparse_attention_enabled())
           << "Python Wan2.2 I2V requires dense attention";
       CHECK(
@@ -65,6 +69,10 @@ class WanI2VPolicy final : public DiTModelPolicy {
         << "Python Wan I2V requires CFG1, DP1 and text encoder TP1";
     CHECK(parallel.sizes.vae == 1 || parallel.vae.get() != nullptr)
         << "Python Wan I2V requires a VAE group when vae_size > 1";
+
+    options.kwargs["vae_decode_dtype"] = config.dit_vae_decode_dtype();
+    options.kwargs["dual_transformer"] = dual_transformer;
+    options.tp_comm_name = parallel.tp.get();
   }
 
   DiTRequestPolicy make_request_policy(

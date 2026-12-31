@@ -21,7 +21,9 @@ limitations under the License.
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <string>
+#include <variant>
 #include <vector>
 
 #include "xllm-omni/core/framework/config/dit_config.h"
@@ -31,6 +33,7 @@ limitations under the License.
 #include "xllm-omni/proto/image_generation.pb.h"
 #include "xllm/core/common/options.h"
 #include "xllm/core/framework/config/execution_config.h"
+#include "xllm/core/framework/parallel_state/process_group.h"
 #include "xllm/core/platform/platform.h"
 #include "xllm/core/util/scope_guard.h"
 
@@ -58,6 +61,19 @@ class DiTModelLoaderTest : public ::testing::Test {
         .model_impl("python");
     return DiTModelPolicy::resolve_request(options);
   }
+
+#if defined(USE_NPU)
+  DiTPipelineOptions pipeline_options(const DiTModelLoader& loader,
+                                      const DiTParallelArgs& parallel) const {
+    const std::string impl = "python";
+    return DiTModelPolicy::resolve(
+        {parallel,
+         loader,
+         torch::TensorOptions().device(xllm::Platform::type_torch()),
+         loader.get_model_type(),
+         impl});
+  }
+#endif
 
   std::filesystem::path model_path_;
 };
@@ -99,6 +115,14 @@ TEST_F(DiTModelLoaderTest, MiniMaxH3ImageResolvesModularComponents) {
   DiTModelLoader loader(model_path_.string());
   EXPECT_EQ(loader.get_model_type(), "MiniMaxH3ImagePipeline");
   EXPECT_EQ(loader.get_torch_dtype(), "bfloat16");
+#if defined(USE_NPU)
+  const auto options = pipeline_options(loader, DiTParallelArgs{});
+  // The image encoder requires an explicit single-rank binding.
+  ASSERT_TRUE(options.encoder_tp.has_value());
+  EXPECT_EQ(*options.encoder_tp, nullptr);
+  EXPECT_FALSE(options.tp_broadcast.has_value());
+  EXPECT_EQ(options.kwargs.count("task_type"), 0);
+#endif
   EXPECT_FALSE(loader.has_component("sample_sigmas"));
   ASSERT_TRUE(loader.has_component("transformer"));
   ASSERT_TRUE(loader.has_component("vae"));
@@ -348,7 +372,7 @@ TEST_F(DiTModelLoaderTest, WorkerValidatesParallelismForSelectedPipeline) {
       torch::TensorOptions().device(xllm::Platform::type_torch()),
       loader.get_model_type(),
       impl};
-  EXPECT_TRUE(DiTModelPolicy::resolve(context).wan_vae);
+  EXPECT_EQ(DiTModelPolicy::resolve(context).tp_comm_name, nullptr);
 
   parallel.world_size = 2;
   parallel.sizes.tp = 2;
@@ -357,6 +381,84 @@ TEST_F(DiTModelLoaderTest, WorkerValidatesParallelismForSelectedPipeline) {
                "Wan I2V requires a VAE group");
   context.model_type = "FluxPipeline";
   EXPECT_DEATH(DiTModelPolicy::resolve(context), "FLUX.1 requires one rank");
+}
+
+TEST_F(DiTModelLoaderTest, WanSelectsExpertsFromCheckpointComponents) {
+  auto& config = DiTConfig::get_instance();
+  const std::string saved = config.dit_vae_decode_dtype();
+  xllm::ScopeGuard restore([&] { config.dit_vae_decode_dtype(saved); });
+  config.dit_vae_decode_dtype("bf16");
+  DiTParallelArgs parallel;
+  parallel.world_size = 2;
+  parallel.sizes.tp = 2;
+  parallel.tp = std::make_unique<xllm::ProcessGroup>(
+      /*rank=*/0, /*world_size=*/2, torch::kCPU);
+  for (const char* name : {"transformer", "transformer_2"}) {
+    const auto path = model_path_ / name;
+    std::filesystem::create_directory(path);
+    std::ofstream(path / "config.json") << "{}";
+    std::ofstream(path / "model.safetensors");
+  }
+  std::ofstream(model_path_ / "model_index.json") << R"json({
+    "_class_name": "WanImageToVideoPipeline",
+    "transformer": ["diffusers", "WanTransformer3DModel"]
+  })json";
+  const auto single =
+      pipeline_options(DiTModelLoader(model_path_.string()), parallel);
+  EXPECT_FALSE(std::get<bool>(single.kwargs.at("dual_transformer")));
+  EXPECT_EQ(std::get<std::string>(single.kwargs.at("vae_decode_dtype")),
+            "bf16");
+  EXPECT_EQ(single.tp_comm_name, parallel.tp.get());
+  EXPECT_EQ(single.tp_collectives, nullptr);
+
+  std::ofstream(model_path_ / "model_index.json") << R"json({
+    "_class_name": "WanImageToVideoPipeline",
+    "transformer": ["diffusers", "WanTransformer3DModel"],
+    "transformer_2": ["diffusers", "WanTransformer3DModel"]
+  })json";
+  const auto dual =
+      pipeline_options(DiTModelLoader(model_path_.string()), parallel);
+  EXPECT_TRUE(std::get<bool>(dual.kwargs.at("dual_transformer")));
+}
+
+TEST_F(DiTModelLoaderTest, SharedVideoEncoderBindsOnlyParticipatingRanks) {
+  std::ofstream(model_path_ / "model_index.json")
+      << R"({"_class_name":"MiniMaxH3ModularPipeline"})";
+  DiTModelLoader loader(model_path_.string());
+  auto& config = DiTConfig::get_instance();
+  const DiTConfig saved = config;
+  xllm::ScopeGuard restore([&] { config = saved; });
+  config.dit_h3_task_type("fl2va");
+  config.dit_video_encoder_device("shared");
+  config.dit_video_encoder_parallel("tp");
+  config.dit_vae_decode_dtype("fp16");
+  for (int32_t rank : {0, 2}) {
+    DiTParallelArgs parallel;
+    parallel.rank = rank;
+    parallel.world_size = 4;
+    parallel.sizes.tp = 4;
+    parallel.sizes.vae = 4;
+    parallel.sizes.text_encoder_tp = 2;
+    parallel.world = std::make_unique<xllm::ProcessGroup>(
+        rank, parallel.world_size, torch::kCPU);
+    parallel.tp = std::make_unique<xllm::ProcessGroup>(
+        rank, parallel.sizes.tp, torch::kCPU);
+    parallel.vae = std::make_unique<xllm::ProcessGroup>(
+        rank, parallel.sizes.vae, torch::kCPU);
+    const int32_t encoder_size = parallel.sizes.text_encoder_tp;
+    parallel.text_encoder_tp = std::make_unique<xllm::ProcessGroup>(
+        rank % encoder_size, encoder_size, torch::kCPU);
+    const auto options = pipeline_options(loader, parallel);
+    EXPECT_TRUE(std::get<bool>(options.kwargs.at("video_vae_fp16")));
+    EXPECT_EQ(options.encoder_broadcast, parallel.world.get());
+    EXPECT_EQ(options.tp_collectives, parallel.tp.get());
+    EXPECT_EQ(options.tp_broadcast, parallel.tp.get());
+    if (rank == 0) {
+      EXPECT_EQ(options.encoder_tp, parallel.text_encoder_tp.get());
+    } else {
+      EXPECT_FALSE(options.encoder_tp.has_value());
+    }
+  }
 }
 
 TEST_F(DiTModelLoaderTest, QwenImageEditLoadsTransformerDtype) {
@@ -368,7 +470,12 @@ TEST_F(DiTModelLoaderTest, QwenImageEditLoadsTransformerDtype) {
   std::filesystem::create_directory(transformer);
   std::ofstream(transformer / "model.safetensors");
   std::ofstream(transformer / "config.json") << "{}";
-  EXPECT_EQ(DiTModelLoader(model_path_.string()).get_torch_dtype(), "bfloat16");
+  DiTModelLoader loader(model_path_.string());
+  EXPECT_EQ(loader.get_torch_dtype(), "bfloat16");
+  const auto options = pipeline_options(loader, DiTParallelArgs{});
+  EXPECT_EQ(std::get<int64_t>(options.kwargs.at("vae_image_size")),
+            DiTConfig::get_instance().dit_vae_image_size());
+  EXPECT_EQ(options.kwargs.count("vae_decode_dtype"), 0);
 
   std::ofstream(transformer / "config.json") << R"({"dtype":"float16"})";
   EXPECT_EQ(DiTModelLoader(model_path_.string()).get_torch_dtype(), "float16");

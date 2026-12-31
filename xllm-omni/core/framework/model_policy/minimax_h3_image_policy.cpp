@@ -30,12 +30,11 @@ namespace {
 
 class MiniMaxH3ImagePolicy final : public DiTModelPolicy {
  public:
-  MiniMaxH3ImagePolicy()
-      : DiTModelPolicy(
-            {.sp_communication_overlap = true, .minimax_h3_image = true}) {}
+  MiniMaxH3ImagePolicy() : DiTModelPolicy({.sp_communication_overlap = true}) {}
 
  private:
-  void validate_model(const DiTModelContext& context) const override {
+  void configure_pipeline(const DiTModelContext& context,
+                          DiTPipelineOptions& options) const override {
     require_eager_single_request("MiniMax-H3-Image");
     const auto& parallel = context.parallel;
     CHECK_EQ(parallel.sizes.cfg, 1);
@@ -53,6 +52,9 @@ class MiniMaxH3ImagePolicy final : public DiTModelPolicy {
         << "MiniMax-H3-Image requires dense attention";
     CHECK(context.loader.get_quant_args("transformer").quant_method().empty())
         << "MiniMax-H3-Image requires floating point weights";
+
+    options.encoder_tp = parallel.world.get();
+    options.tp_collectives = parallel.tp.get();
   }
 
   DiTRequestPolicy make_request_policy(

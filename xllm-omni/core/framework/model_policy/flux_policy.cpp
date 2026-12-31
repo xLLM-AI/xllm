@@ -44,7 +44,8 @@ class FluxPolicy final : public DiTModelPolicy {
   FluxPolicy() : DiTModelPolicy({.cache_dit = CacheDiTMode::PRELOAD}) {}
 
  private:
-  void validate_model(const DiTModelContext& context) const override {
+  void configure_pipeline(const DiTModelContext& context,
+                          DiTPipelineOptions& /*options*/) const override {
     const DiTConfig& config = DiTConfig::get_instance();
     CHECK(!config.dit_laser_attention_enabled())
         << "Python FLUX.1 requires dit_laser_attention_enabled=false";
