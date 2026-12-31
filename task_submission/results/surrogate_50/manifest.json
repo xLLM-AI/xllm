@@ -3,13 +3,13 @@
   "task": "昇腾任务广场 Diffusion Acceleration 算法开发 (MiniMax-H3, xLLM v0.12.0)",
   "evidence_type": "SURROGATE_PROXY_ON_CPU_NOT_ASCEND_910C",
   "disclaimer": "本机无昇腾 910C / CANN / MiniMax-H3 权重。所有指标均来自 CPU 上的确定性代理 DiT 与代理解码器，只能证明策略逻辑、正确性不变量与相对趋势，不能替代 910C 正式验收。",
-  "created_at": "2026-12-31T14:05:01.405431+00:00",
-  "duration_seconds": 255.373,
+  "created_at": "2026-12-31T15:47:01.316925+00:00",
+  "duration_seconds": 111.411,
   "samples_file": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/任务书/diffusion_accel/Diffusion Acceleration 算法开发/vbench50_seed42.json",
   "samples_sha256": "c37c88539c665cfcd12737cf072121f7d84f4bb9af5ea1e2d697573b45b2b499",
   "samples_source_name": "VBench_full_info.json",
   "script": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/scripts/run_surrogate_vbench50.py",
-  "script_sha256": "d04fadd62ff1e262192ff3314fe22a6d98768736e1366225242a5fd76f691979",
+  "script_sha256": "ca19bdc5e0eccaf954530e59c9f68bd84396edbfb1f312512f64fdcf8d30ac5c",
   "python": "3.14.7",
   "torch": "2.10.0",
   "platform": "macOS-27.2-arm64-arm-64bit-Mach-O",
@@ -60,8 +60,8 @@
     "device": "cpu"
   },
   "xllm_repo": {
-    "commit": "a5576fca9227af24f145190bf9e5adc8568b2814",
-    "branch": "HEAD"
+    "commit": "358a65f12098e16413b166f39f2e9633634bdf81",
+    "branch": "feat/diffusion-accel-h3"
   },
   "outputs": {
     "per_sample_scores.csv": "per-sample metrics for every config",

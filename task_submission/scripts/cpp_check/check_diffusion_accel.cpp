@@ -102,8 +102,9 @@ int main() {
     const int64_t kWorld = 2;
     std::vector<int64_t> flags(kWorld, 0);
     auto consensus = [&](int64_t local_flag) {
-      // Single-process two-rank simulation: aggregate deterministically.
-      return local_flag + flags[0];
+      // Single-process two-rank simulation: SUM duplicates the local value
+      // (flags[0] is kept at zero for the refresh-flag bookkeeping below).
+      return local_flag * kWorld + flags[0];
     };
     DiffusionAccelerationStrategy strategy;
     Config cfg;
@@ -141,6 +142,76 @@ int main() {
       return 3;
     }
   }
+
+  // Config mismatch across a simulated group must be rejected at initialize.
+  {
+    const int64_t kWorld = 2;
+    auto bad_consensus = [&](int64_t local_flag) {
+      return local_flag * kWorld + 1;  // simulate another rank with a different config
+    };
+    DiffusionAccelerationStrategy strategy;
+    Config cfg;
+    cfg.enabled = true;
+    cfg.log_steps = false;
+    bool rejected = false;
+    try {
+      strategy.initialize("req-config-mismatch", cfg, tv_full, ta_full, {0, 0},
+                          {T, H, W}, {ConsensusGroup{kWorld, bad_consensus}},
+                          /*rank=*/0, kWorld);
+    } catch (const std::invalid_argument&) {
+      rejected = true;
+    }
+    if (!rejected) {
+      std::cerr << "config fingerprint mismatch was not rejected" << std::endl;
+      return 4;
+    }
+  }
+  // Final step must be forced to refresh even when the gate would reuse it.
+  {
+    const int64_t kShortSteps = 5;
+    FakeScheduler fv, fa;
+    fv.set_timesteps(kShortSteps);
+    fa.set_timesteps(kShortSteps);
+    auto ftv_full = 1.0 - fv.sigmas;
+    auto fta_full = 1.0 - fa.sigmas;
+    auto ftv = ftv_full.slice(0, 0, kShortSteps);
+    auto fta = fta_full.slice(0, 0, kShortSteps);
+    DiffusionAccelerationStrategy strategy;
+    Config cfg;
+    cfg.enabled = true;
+    cfg.log_steps = false;
+    cfg.threshold = 1e9;  // keep gate stable; only extrapolation guard and final force refresh
+    strategy.initialize("req-final-refresh", cfg, ftv_full, fta_full, {0, 0}, {T, H, W});
+    FakeScheduler ev, ea;
+    ev.set_timesteps(kShortSteps);
+    ea.set_timesteps(kShortSteps);
+    auto vr = torch::randn({1, rows, D}, opts);
+    auto ar = torch::randn({1, 64, 8}, opts);
+    std::string last_reason;
+    for (int64_t step = 0; step < kShortSteps; ++step) {
+      auto decision = strategy.before_step(step, vr, ar, nullptr, [&]() { return dit(vr, ar); });
+      last_reason = decision.reason;
+      auto after = strategy.after_step(step, decision);
+      auto next = strategy.scheduler_step(step, vr, ar, after.video_velocity, after.audio_velocity,
+                                          ftv[step], fta[step], ev, ea);
+      vr = next.first;
+      ar = next.second;
+      auto corrected = strategy.apply_correction(vr, ar);
+      vr = corrected.first;
+      ar = corrected.second;
+      strategy.verify_step(step, ev, ea);
+    }
+    if (last_reason != "final_refresh") {
+      std::cerr << "last step reason was " << last_reason << ", expected final_refresh" << std::endl;
+      return 5;
+    }
+    if (strategy.reuse_total() <= 0) {
+      std::cerr << "final_refresh test did not exercise any reuse" << std::endl;
+      return 6;
+    }
+    strategy.reset();
+  }
+
   std::cout << "CPP_SYNTAX_AND_BEHAVIOR_OK" << std::endl;
   return 0;
 }

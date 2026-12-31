@@ -27,6 +27,7 @@ class AccelerationConfig:
     power: float = 3.0
     # Internal safety defaults (not expected to be tuned during acceptance).
     raic_gain: float = 1.0
+    force_final_refresh: bool = True
     max_extrapolation_ratio: float = 4.0
     time_epsilon: float = 1e-6
     estimate_relative_bound: float = 8.0
@@ -55,6 +56,8 @@ class AccelerationConfig:
             raise ConfigError("time_epsilon and eps must be > 0")
         if self.estimate_relative_bound <= 1.0:
             raise ConfigError("estimate_relative_bound must be > 1")
+        if not isinstance(self.force_final_refresh, bool):
+            raise ConfigError("force_final_refresh must be a boolean")
         if not isinstance(self.log_steps, bool):
             raise ConfigError("log_steps must be a boolean")
         return self

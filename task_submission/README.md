@@ -4,16 +4,16 @@
 
 ## 当前状态（先看这段）
 
-**已完成**：Python 参考实现（45 条 pytest 全绿）、C++ header-only 策略（独立 libtorch 编译运行通过，`CPP_SYNTAX_AND_BEHAVIOR_OK`）与 xLLM pipeline/配置接入代码（已编写，未整编）、50 条 vbench50 CPU 代理实验（50/50 完成，0 异常）、OpenDev `gpt-6.3-astra` 六路评审与子智能体盲审、交付文档与提交材料包。
+**已完成**：Python 参考实现（48 条 pytest 全绿）、C++ header-only 策略（独立 libtorch 编译运行通过，`CPP_SYNTAX_AND_BEHAVIOR_OK`）与 xLLM pipeline/配置接入代码（已编写，未整编）、50 条 vbench50 CPU 代理实验（50/50 完成，0 异常）、OpenDev `gpt-6.3-astra` 六路评审与子智能体盲审、交付文档与提交材料包。
 
-**未完成、不能宣称**：本机是 macOS arm64，没有昇腾 910C、CANN/torch_npu、MiniMax-H3 FL2VA 权重，xLLM 缺 vcpkg 依赖未整编。**910C 上的编译、真实模型精度（PSNR/SSIM/LPIPS）、联合去噪加速比、显存、音频完整性全部未验证。** 本工程的 CPU 代理数据（默认配置 CPU 时间加速 4.52×、每条 49 步调用 7 次 DiT、latent 视频 PSNR 73.3 dB 等）只证明策略逻辑和离线流程可运行，**不是任务书第 3.2、3.3、3.4 节的验收结果**。正式验收还缺 50 条批跑、导出、配对评分与逐 rank 计时显存采集入口，验证计划与待实现项见 `docs/04_昇腾910C实测手册.md`。
+**未完成、不能宣称**：本机是 macOS arm64，没有昇腾 910C、CANN/torch_npu、MiniMax-H3 FL2VA 权重，xLLM 缺 vcpkg 依赖未整编。**910C 上的编译、真实模型精度（PSNR/SSIM/LPIPS）、联合去噪加速比、显存、音频完整性全部未验证。** 本工程的 CPU 代理数据（默认配置 CPU 时间加速 4.17×、每条 49 步调用 8 次 DiT、latent 视频 PSNR 68.2 dB 等）只证明策略逻辑和离线流程可运行，**不是任务书第 3.2、3.3、3.4 节的验收结果**。正式验收还缺 50 条批跑、导出、配对评分与逐 rank 计时显存采集入口，验证计划与待实现项见 `docs/04_昇腾910C实测手册.md`。
 
 ## 目录结构
 
 ```
 diffusion_accel/
   diffusion_accel/                 Python 参考实现包（策略、频谱探针、调度器、并行模拟、指标、代理模型、runner）
-  tests/                           45 条 pytest 单元测试
+  tests/                           48 条 pytest 单元测试
   requirements.txt                 本机复现所需 Python 依赖版本
   configs/surrogate_configs.json   代理实验三组配置与代理尺寸
   scripts/
@@ -21,7 +21,7 @@ diffusion_accel/
     opendev_review.py              OpenDev gpt-6.3-astra 并行评审脚本（6 个 lane）
     cpp_check/                     C++ 策略模块独立编译检查（含 stub、检查程序与 build_and_run.sh）
   results/surrogate_50/            代理实验原始数据：逐样本评分、逐步日志、计时、内存、汇总、manifest
-  xllm/                            xLLM 仓库副本，分支 feat/diffusion-accel-h3，算法提交 d238a2f + 修复 9f0581b + 修复 cb565d4 + 修复 70f76e8 + 材料 docs 提交
+  xllm/                            xLLM 仓库副本，分支 feat/diffusion-accel-h3，算法提交 d238a2f + 修复 9f0581b + 修复 cb565d4 + 修复 70f76e8 + 收尾修复 3458d2b + 材料 docs 提交
   docs/
     01_算法设计文档.md
     02_自验方案与用例清单.md
@@ -42,7 +42,7 @@ cd "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel"
 python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 
-# Python 单测，预期 45 passed
+# Python 单测，预期 48 passed
 .venv/bin/python -m pytest tests -q
 
 # C++ 策略模块独立编译检查（自动探测本地 venv 的 torch 路径）
@@ -56,11 +56,11 @@ bash scripts/cpp_check/build_and_run.sh
 ## 待验收代码（xLLM 侧）
 
 - 仓库：xLLM，基线 v0.12.0，commit `a5576fca9227af24f145190bf9e5adc8568b2814`
-- 分支：`feat/diffusion-accel-h3`；算法实现提交：`d238a2f0abc7b1f17b60062cae97e8d3e4e677ab`；共识多轮传播修复：`9f0581b0375d5cf08e672f9b62868f08c7eb75fe`；scheduler 步号真实校验与 `local_reason` 修复：`cb565d4`；RAIC 丢弃原因、DCT 基缓存、fp32 共识标量与共识组校验修复：`70f76e8`；其后一个 docs 提交把 `task_submission/` 材料入仓，最终 HEAD 以 `git rev-parse HEAD` 为准
+- 分支：`feat/diffusion-accel-h3`；算法实现提交：`d238a2f0abc7b1f17b60062cae97e8d3e4e677ab`；共识多轮传播修复：`9f0581b0375d5cf08e672f9b62868f08c7eb75fe`；scheduler 步号真实校验与 `local_reason` 修复：`cb565d4`；RAIC 丢弃原因、DCT 基缓存、fp32 共识标量与共识组校验修复：`70f76e8`；末步强制刷新、跨 rank 配置指纹校验与 pending 缓存重复计数修复：`3458d2b`；其后一个 docs 提交把 `task_submission/` 材料入仓，最终 HEAD 以 `git rev-parse HEAD` 为准
 - 算法目录：`xllm/core/framework/diffusion_accel/diffusion_accel.h`
 - 接入改动：`xllm/models/dit/pipelines/pipeline_minimax_h3.h`、`xllm/core/framework/config/dit_config.h/.cpp`、`xllm/core/common/global_flags.h`
 - 完整 patch：`task_submission/xllm_diffusion_accel.patch`
-- 说明：四个代码提交共含 6 个 xLLM 文件；自验材料先同步到工程根外的 `task_submission/`，再由 docs 提交复制到仓库 `task_submission/` 并注明路径，PR_BODY 和 docs/04 均同时列出算法提交与材料提交
+- 说明：五个代码提交共含 6 个 xLLM 文件；自验材料先同步到工程根外的 `task_submission/`，再由 docs 提交复制到仓库 `task_submission/` 并注明路径，PR_BODY 和 docs/04 均同时列出算法提交与材料提交
 
 配置开关（默认关闭，关闭时走原生循环、不分配算法缓存）：
 
@@ -80,10 +80,10 @@ bash scripts/cpp_check/build_and_run.sh
 
 | 指标 | native | accel | accel_no_raic | accel_all_refresh |
 | --- | ---: | ---: | ---: | ---: |
-| 每条平均 DiT 调用（49 步） | 49 | 7 | 7 | 49 |
-| CPU 时间加速比 | 1.00 | 4.52× | 4.83× | 1.01× |
-| 视频 latent PSNR（dB） | 参考 | 73.33 | 57.64 | 100.0 |
-| 音频 latent PSNR（dB） | 参考 | 67.02 | 55.32 | 100.0 |
+| 每条平均 DiT 调用（49 步） | 49 | 8 | 8 | 49 |
+| CPU 时间加速比 | 1.00 | 4.17× | 4.48× | 0.99× |
+| 视频 latent PSNR（dB） | 参考 | 68.20 | 63.20 | 100.0 |
+| 音频 latent PSNR（dB） | 参考 | 62.64 | 56.90 | 100.0 |
 | 与 native 逐位相同 | - | 0/50 | 0/50 | 50/50 |
 
 解读与限制（尤其解码 PSNR/SSIM/LPIPS 为何不能当画质证据、bootstrap 字段口径）见 `docs/03_自验数据与分析报告.md`。
@@ -91,7 +91,7 @@ bash scripts/cpp_check/build_and_run.sh
 ## 文档与评审索引
 
 - `docs/01_算法设计文档.md`：三部件公式、状态机、阶段顺序、并行同步、xLLM 接入、配置与回退。
-- `docs/02_自验方案与用例清单.md`：45 条 pytest 映射、C++ 独立检查、代理实验口径、910C 对应表。
+- `docs/02_自验方案与用例清单.md`：48 条 pytest 映射、C++ 独立检查、代理实验口径、910C 对应表。
 - `docs/03_自验数据与分析报告.md`：50 条代理实验完整数据、消融、分支原因、不能支持的结论。
 - `docs/04_昇腾910C实测手册.md`：真机编译前检查、启停、尚缺的正式评测入口、50 条评测步骤、汇总表模板、调参流程。
 - `docs/05_盲审记录.md`：astra 六路评审与子智能体盲审的发现、已修项、未修项与证据边界。

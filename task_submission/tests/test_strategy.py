@@ -8,7 +8,7 @@ import pytest
 import torch
 
 from conftest import Setup, execute_step, initialize, manual_run, run, run_native, smooth_dit
-from diffusion_accel.config import AccelerationConfig
+from diffusion_accel.config import AccelerationConfig, ConfigError
 from diffusion_accel.parallel import SimulatedProcessGroupHub
 from diffusion_accel.strategy import (
     DiffusionAccelerationStrategy,
@@ -102,17 +102,18 @@ def test_large_threshold_reuses_until_extrapolation_guard():
     initialize(s, enabled_cfg(threshold=1e9), setup)
     _, _, meta = run(setup, s, dit)
     # step 0 (cache_not_ready) + step 1 (sgve_no_history) + step 6 forced by
-    # the max_extrapolation_ratio guard (anchors stay at t0/t1 for 5 steps).
-    assert meta["dit_calls"] == 3
-    assert s.summary()["refresh_total"] == 3
-    assert s.summary()["reuse_total"] == 5
+    # the max_extrapolation_ratio guard (anchors stay at t0/t1 for 5 steps)
+    # + step 7 forced by force_final_refresh.
+    assert meta["dit_calls"] == 4
+    assert s.summary()["refresh_total"] == 4
+    assert s.summary()["reuse_total"] == 4
     assert s.logs[6]["branch"] == "refresh" and s.logs[6]["reason"] == "sgve_time_gap"
     assert s.summary()["raic_total"] == 1  # guard refresh closes the reuse segment
     for record in s.logs[2:6]:
         assert record["branch"] == "reuse"
         assert record["reason"] == "spectral_stable"
         assert record["gate_score"] is not None and record["gate_score"] < 1e9
-    assert s.logs[7]["branch"] == "reuse"
+    assert s.logs[7]["branch"] == "refresh" and s.logs[7]["reason"] == "final_refresh"
 
 
 def test_raic_correction_produced_when_refresh_closes_reuse_segment():
@@ -342,6 +343,9 @@ class _OverlapGroup:
     def allreduce(self, tensor: torch.Tensor) -> None:
         tensor.add_(self._peer)
 
+    def allgather_config(self, fingerprint: str):
+        return [fingerprint] * self.world_size
+
 
 def test_overlapping_consensus_groups_chain_refresh():
     # rank 1 sits in two groups: group A with rank 0 (which refreshes) and
@@ -497,7 +501,7 @@ def test_raic_gain_one_reduces_final_error_versus_gain_zero():
         s = DiffusionAccelerationStrategy()
         initialize(
             s,
-            enabled_cfg(threshold=10.0, raic_gain=gain),
+            enabled_cfg(threshold=10.0, raic_gain=gain, force_final_refresh=False),
             setup,
             request_id=f"raic-{gain}",
             consensus_groups=[],
@@ -617,4 +621,84 @@ def test_reset_during_pending_correction_releases_and_allows_reentry():
     v2, a2, vs2, as2 = setup.make_state()
     v2, a2, _d2, _a2 = execute_step(s, 0, v2, a2, vs2, as2, dit)
     assert s.cache_bytes() > 0
+    s.reset()
+
+
+def test_force_final_refresh_closes_tail_reuse_segment():
+    setup = Setup(num_steps=8, seed=11)
+    dit = smooth_dit(setup, rate=0.03)
+    s = DiffusionAccelerationStrategy()
+    initialize(s, enabled_cfg(threshold=10.0, force_final_refresh=False), setup)
+    _, _, meta = run(setup, s, dit)
+    assert s.logs[-1]["branch"] == "reuse"
+    assert s.logs[-1]["raic_applied"] is False
+    old_calls = meta["dit_calls"]
+    s.reset()
+
+    s2 = DiffusionAccelerationStrategy()
+    initialize(s2, enabled_cfg(threshold=10.0, force_final_refresh=True), setup)
+    _, _, meta2 = run(setup, s2, dit)
+    last = s2.logs[-1]
+    assert last["branch"] == "refresh" and last["reason"] == "final_refresh"
+    # The last step runs a true forward instead of a reuse step, so there is
+    # no uncorrected tail; no RAIC segment exists at that point.
+    assert last["raic_applied"] is False and last["raic_skip_reason"] == "no_reuse_segment"
+    assert meta2["dit_calls"] == old_calls + 1
+    assert s2.summary()["reuse_total"] == 4
+    assert s2.summary()["raic_total"] == 1
+    s2.reset()
+
+
+def test_config_fingerprint_mismatch_rejected_during_initialize():
+    hub = SimulatedProcessGroupHub(world_size=2)
+    grid = [1.0, 0.5, 0.0]
+    errors = []
+
+    def worker(rank: int, threshold: float) -> None:
+        try:
+            strategy = DiffusionAccelerationStrategy()
+            strategy.initialize(
+                f"cfg-{rank}",
+                enabled_cfg(threshold=threshold),
+                grid,
+                grid,
+                0,
+                (1, 1, 1),
+                consensus_groups=[hub.handle(rank)],
+                rank=rank,
+                world_size=2,
+            )
+        except ConfigError as exc:
+            errors.append((rank, str(exc)))
+
+    threads = [
+        threading.Thread(target=worker, args=(0, 0.3)),
+        threading.Thread(target=worker, args=(1, 0.31)),
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+    assert not any(thread.is_alive() for thread in threads)
+    assert len(errors) == 2
+    assert all("fingerprint mismatch" in message for _, message in errors)
+
+
+def test_cache_bytes_not_double_counted_between_after_and_apply():
+    setup = Setup(num_steps=4, seed=19)
+    dit = smooth_dit(setup, rate=0.03)
+    s = DiffusionAccelerationStrategy()
+    initialize(s, enabled_cfg(), setup)
+    v, a, vs, as_ = setup.make_state()
+    decision = s.before_step(0, v, a, None, lambda: dit(0, v, a))
+    after = s.after_step(0, decision)
+    bytes_after = s.cache_bytes()
+    v, a = s.scheduler_step(
+        0, v, a, after.video_velocity, after.audio_velocity,
+        vs.timesteps[0], as_.timesteps[0], vs, as_,
+    )
+    v, a = s.apply_correction(v, a)
+    bytes_apply = s.cache_bytes()
+    s.verify_step(0, video_scheduler=vs, audio_scheduler=as_)
+    assert bytes_after == bytes_apply and bytes_after > 0
     s.reset()

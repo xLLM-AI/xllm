@@ -299,6 +299,33 @@ class DiffusionAccelerationStrategy:
         self._rank = 0
 
     # --------------------------------------------------------------- lifecycle
+    def _verify_config_consensus(self, groups: Sequence[Any], fingerprint: str) -> None:
+        """Verify every rank in each consensus group runs the same config."""
+
+        for group in groups:
+            world = int(getattr(group, "world_size", 1))
+            if world <= 1:
+                continue
+            if hasattr(group, "allgather_config"):
+                seen = group.allgather_config(fingerprint)
+                if len(seen) != world or any(value != fingerprint for value in seen):
+                    raise ConfigError(
+                        "config fingerprint mismatch across ranks: "
+                        f"local={fingerprint} seen={list(seen)}"
+                    )
+                continue
+            value = int(fingerprint, 16)
+            device = getattr(group, "device", torch.device("cpu"))
+            for shift in (0, 16, 32, 48):
+                chunk = (value >> shift) & 0xFFFF
+                flag = torch.tensor([chunk], dtype=torch.int64, device=device)
+                group.allreduce(flag)
+                if int(flag.item()) != chunk * world:
+                    raise ConfigError(
+                        "config fingerprint mismatch across ranks "
+                        f"(chunk {shift // 16})"
+                    )
+
     def initialize(
         self,
         request_id: str,
@@ -350,11 +377,13 @@ class DiffusionAccelerationStrategy:
         if world_size < 1 or not (0 <= rank < world_size):
             raise ConfigError("rank/world_size are inconsistent")
 
-        self.cfg = cfg
         groups = list(consensus_groups or [])
         for g in groups:
             if not (hasattr(g, "allreduce") and hasattr(g, "world_size")):
                 raise ConfigError("consensus_groups entries must expose allreduce(tensor) and world_size")
+        if cfg.enabled:
+            self._verify_config_consensus(groups, cfg.fingerprint())
+        self.cfg = cfg
         self._consensus_groups = groups
         self._rank = int(rank)
         self._world_size = int(world_size)
@@ -678,6 +707,10 @@ class DiffusionAccelerationStrategy:
             local_refresh, reason, score, probe, estimate = True, "state_invalid", None, None, None
         else:
             local_refresh, reason, score, probe, estimate = self._decide(step, video_latent, audio_latent)
+        if cfg.force_final_refresh and step == st.num_steps - 1 and not local_refresh:
+            local_refresh = True
+            reason = "final_refresh"
+            estimate = None
 
         local_branch = "refresh" if local_refresh else "reuse"
         local_reason_value = reason
@@ -864,6 +897,10 @@ class DiffusionAccelerationStrategy:
                     _Anchor(time=st.t_audio[step], state=audio_anchor_state, velocity=gen_av.clone())
                 )
                 st.ref_spectrum = st.pending_probe
+                # The anchor and ref_spectrum now own these tensors; drop the
+                # duplicate pending references so cache_bytes() is not double-counted.
+                st.pending_probe = None
+                st.pending_anchor_state = None
             else:
                 # Invalid state must not enter the true history.
                 self._invalidate_cache()
