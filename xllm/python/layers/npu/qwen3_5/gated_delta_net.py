@@ -21,8 +21,8 @@ from collections.abc import Callable
 
 import torch
 import torch.nn as nn
+import xllm_kernel
 
-from xllm.python import kernels
 from xllm.python.layers.flash_comm1 import get_flash_comm1_context
 from xllm.python.layers.linear import ColumnParallelLinear
 from xllm.python.layers.npu.flash_comm1 import FlashComm1RowParallelLinear
@@ -170,7 +170,7 @@ class NpuQwen3_5GatedDeltaNet(nn.Module):
         if sources is None or sources[0] is not qkvz_weight or sources[1] is not ba_weight:
             self._prefill_projection_weights = [weight.t() for weight in self._input_projection_weight_views()]
             self._prefill_projection_sources = (qkvz_weight, ba_weight)
-        mixed_qkv, z, b, a = kernels.grouped_linear(hidden, self._prefill_projection_weights)
+        mixed_qkv, z, b, a = xllm_kernel.grouped_linear(hidden, self._prefill_projection_weights)
         return mixed_qkv, a, b, z.view(-1, self.num_v_heads, self.value_head_dim)
 
     def _project_verify_inputs(
@@ -194,7 +194,7 @@ class NpuQwen3_5GatedDeltaNet(nn.Module):
         conv_read, conv_write = metadata.conv_read_indices[group], metadata.conv_write_indices[group]
         ssm_read, ssm_write = metadata.ssm_read_indices[group], metadata.ssm_write_indices[group]
         mixed_qkv, a, b, z = self._project_prefill_inputs(hidden)
-        output: torch.Tensor = kernels.mega_gdn_prefill(
+        output: torch.Tensor = xllm_kernel.mega_gdn_prefill(
             mixed_qkv,
             b,
             a,
@@ -232,7 +232,7 @@ class NpuQwen3_5GatedDeltaNet(nn.Module):
         for start in range(0, batch_size, _MEGA_GDN_MAX_DECODE_BATCH_SIZE):
             end = min(start + _MEGA_GDN_MAX_DECODE_BATCH_SIZE, batch_size)
             chunk_outputs.append(
-                kernels.mega_gdn_decode(
+                xllm_kernel.mega_gdn_decode(
                     mixed_qkv[start:end].contiguous(),
                     z[start:end].contiguous(),
                     b[start:end].contiguous(),
@@ -265,15 +265,14 @@ class NpuQwen3_5GatedDeltaNet(nn.Module):
                 tensor = dense.index_copy_(0, metadata.packed_to_dense, tensor)
             return tensor.reshape(batch_size, width, *tensor.shape[1:])
 
-        # Match native project_split_inputs: project packed rows first, then
-        # pad each request independently to the checkpoint stride.
+        # Project packed rows first, then pad each request to the checkpoint stride.
         mixed_qkv, a, b, z = (_pad(tensor) for tensor in self._project_verify_inputs(hidden))
         chunk_outputs: list[torch.Tensor] = []
         for start in range(0, batch_size, _MEGA_GDN_MAX_DECODE_BATCH_SIZE):
             end = min(start + _MEGA_GDN_MAX_DECODE_BATCH_SIZE, batch_size)
             indices = state_indices[start:end]
             chunk_outputs.append(
-                kernels.mega_gdn_mtp_decode(
+                xllm_kernel.mega_gdn_mtp_decode(
                     mixed_qkv[start:end].contiguous(),
                     z[start:end].contiguous(),
                     b[start:end].contiguous(),

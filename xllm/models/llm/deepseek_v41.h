@@ -272,7 +272,6 @@ inline bool load_deepseek_v41_model_args(const JsonReader& json,
   return true;
 }
 
-REGISTER_MODEL_BACKEND(deepseek_v41, "llm");
 REGISTER_MULTIMODAL_PROCESSOR(deepseek_v41, DeepseekV41MultimodalProcessor);
 
 REGISTER_MODEL_ARGS_LOADER(deepseek_v41, &load_deepseek_v41_model_args);

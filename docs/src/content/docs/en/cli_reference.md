@@ -37,7 +37,8 @@ xLLM uses gflags to manage service startup parameters. `--model <PATH>` is the o
 |:----------|:-----|:--------|:------------|
 | `model_id` | `string` | `""` | Hugging Face model name, not a path. |
 | `model` | `string` | `""` | Hugging Face model name or model path. |
-| `backend` | `string` | `""` | Optional override for `llm` or `vlm`. Omit it to detect the model from the checkpoint. Diffusion models always use automatic detection. |
+| `model_impl` | `string` | `""` | The default selects the native model. On Ascend NPU, Qwen3, Qwen3-MoE and Qwen3-VL require `--model_impl=python` for both eager and graph execution. |
+| `language_model_only` | `bool` | `false` | Load only the language model from a multimodal checkpoint. By default, xLLM detects multimodal support from the checkpoint and model registry. |
 | `task` | `string` | `"generate"` | Model task, for example `generate`, `embed`, or `mm_embed`. |
 | `enable_engram_host_offload` | `bool` | `true` | Store DeepSeek-V4.1 Ascend INT8 Engram tables in host memory shared by local DP peers. Prefer huge pages and prefetch the TP-gathered embeddings on an auxiliary stream. |
 | `enable_return_embedding_modality_tags` | `bool` | `false` | Whether full sequence embeddings include per-token modality tags. |
@@ -78,7 +79,7 @@ xLLM uses gflags to manage service startup parameters. `--model <PATH>` is the o
 | `max_linear_state_cache_slots` | `int64` | `0` | Maximum number of active linear-attention state cache slots. `0` derives an automatic capacity from the available KV Cache budget. |
 | `xxh3_128bits_seed` | `uint32` | `1024` | Default XXH3 128-bit hash seed. |
 | `enable_vmm_kvcache` | `bool` | `false` | Enable VMM for KV Cache. Independent of `enable_vmm_weights`; `false` uses the original physical KV Cache implementation. NPU only. |
-| `enable_shared_kv_cache` | `bool` | `false` | Share one fixed physical arena between target Full KV, Linear state extents and compatible Full-only MTP draft KV. Target and draft use separate bank views with the same final page indices; Linear state can reuse space in draft banks. Draft Full row geometry must match the target, and draft layers must fill whole companion banks. Native NPU Torch Qwen hybrid execution remains limited to ordinary eager decoding. The Python path supports eager/chunked prefill, ACL decode/verify and ordinary Qwen3.5/3.8 MTP. |
+| `enable_shared_kv_cache` | `bool` | `false` | Share one fixed physical arena between target Full KV, Linear state extents and compatible Full-only MTP draft KV. Target and draft use separate bank views with the same final page indices; Linear state can reuse space in draft banks. Draft Full row geometry must match the target, and draft layers must fill whole companion banks. On NPU, use `--model_impl=python` for eager/chunked prefill, ACL decode/verify and ordinary Qwen3.5/3.8 MTP. |
 | `vmm_elastic` | `bool` | `true` | When either VMM flag is enabled, grow active logical slots and physical backing on demand, and release idle backing. `false` uses a fixed resident pool. |
 | `vmm_memory_reserve_bytes` | `int64` | `0` | Additional device memory to keep free when elastic virtual memory grows, in bytes. Supplements runtime execution headroom; must be nonnegative. |
 | `vmm_startup_timeout_ms` | `int32` | `120000` | Positive timeout in milliseconds applied separately to the master's node-registration wait and each non-master's physical-pool readiness wait during VMM startup. Independent of per-request RPC timeouts; each wait has its own timer. |

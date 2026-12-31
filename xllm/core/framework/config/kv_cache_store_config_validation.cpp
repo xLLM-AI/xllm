@@ -21,15 +21,15 @@ limitations under the License.
 #include "core/framework/config/kv_cache_store_config.h"
 #include "core/framework/config/model_config.h"
 #include "core/framework/model/model_args.h"
-#include "core/framework/model/model_type.h"
 #include "core/framework/model_loader/hf_model_args.h"
+#include "core/framework/model_loader/hf_model_config.h"
 #include "core/framework/parallel_state/parallel_args.h"
 #include "core/platform/platform.h"
 #include "core/runtime/options.h"
 
 namespace xllm {
 
-void validate_kv_cache_store_config(const std::string& model_type,
+void validate_kv_cache_store_config(const ResolvedModel& model,
                                     const ModelConfig& model_config,
                                     const KVCacheConfig& kv_cache_config,
                                     const KVCacheStoreConfig& store_config) {
@@ -46,18 +46,19 @@ void validate_kv_cache_store_config(const std::string& model_type,
   if (store_config.enable_fabric_host_kv()) {
     CHECK(Platform::is_npu()) << "Fabric Host KV requires an Ascend NPU.";
   }
-  if (!model_type.empty()) {
-    ModelArgs model_args;
-    CHECK(load_hf_model_args(
-        model_config.model(), model_config.backend(), &model_args))
-        << "Failed to load model args from " << model_config.model();
-    if (model_args.index_kpool_compress()) {
-      CHECK_LE(store_config.host_blocks_factor(), 1.0)
-          << (store_config.enable_kvcache_store()
-                  ? "Compressed KPool external storage is not supported yet."
-                  : "Compressed KPool host offload requires request-state "
-                    "scheduler support.");
-    }
+  // DiT uses a pipeline index and may have no language model config.json.
+  if (model.model_type.empty()) {
+    return;
+  }
+  ModelArgs model_args;
+  CHECK(load_hf_model_args(model_config.model(), model.multimodal, &model_args))
+      << "Failed to load model args from " << model_config.model();
+  if (model_args.index_kpool_compress()) {
+    CHECK_LE(store_config.host_blocks_factor(), 1.0)
+        << (store_config.enable_kvcache_store()
+                ? "Compressed KPool external storage is not supported yet."
+                : "Compressed KPool host offload requires request-state "
+                  "scheduler support.");
   }
 }
 
@@ -68,29 +69,14 @@ void validate_shared_kv_cache_config(const ModelArgs& args,
   if (!kv_cache_config.enable_shared_kv_cache()) {
     return;
   }
-  const std::string& model_type = args.model_type();
-  const std::string& model_impl = options.model_impl();
-  const bool python_model = ModelConfig::is_python_model_impl(model_impl);
-  CHECK(Platform::is_npu() &&
-        (options.backend() == "llm" || options.backend() == "vlm") &&
-        options.task_type() == "generate" &&
-        (python_model || model_impl.empty() || model_impl == "native") &&
+  CHECK(Platform::is_npu() && options.task_type() == "generate" &&
+        ModelConfig::is_python_model_impl(options.model_impl()) &&
         options.extension_impl().empty())
-      << "Shared KV cache requires a native or Python NPU Torch decoder.";
+      << "Shared KV cache requires a Python NPU Torch decoder.";
   CHECK(!options.enable_prefill_piecewise_graph())
       << "Shared KV cache does not support piecewise graphs.";
-  const CacheNamespace cache_namespace = options.cache_namespace();
-  if (python_model) {
-    CHECK_EQ(options.npu_kernel_backend(), "TORCH");
-    options.validate_shared_python_kv_cache(args);
-  } else {
-    CHECK(model_type == "qwen3_next" ||
-          is_qwen3_5_target_model_type(model_type))
-        << "Shared native KV cache requires a supported Qwen hybrid model.";
-    CHECK(options.num_speculative_tokens() == 0 &&
-          cache_namespace == CacheNamespace::MAIN && !options.enable_graph())
-        << "Shared native KV cache requires ordinary eager decoding.";
-  }
+  CHECK_EQ(options.npu_kernel_backend(), "TORCH");
+  options.validate_shared_python_kv_cache(args);
   CHECK(!kv_cache_config.enable_vmm_kvcache() && !options.enable_disagg_pd() &&
         options.instance_role() == InstanceRole::DEFAULT &&
         options.host_blocks_factor() == 0.0 && !options.enable_kvcache_store())

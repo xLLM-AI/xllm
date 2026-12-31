@@ -7,6 +7,22 @@ from xllm_kernel.ops.attention.dsa import SPARSE_FLASH_ATTENTION_LSE
 from xllm_kernel.ops.attention.dsv4 import compressor, sparse_attn_sharedkv, sparse_attn_sharedkv_metadata
 
 
+def test_optional_swa_api_is_importable_before_the_device_check() -> None:
+    from xllm_kernel import (
+        initialize,
+        sparse_flash_mla_swa,
+        sparse_flash_mla_swa_metadata,
+        supports_sparse_flash_mla_swa,
+    )
+    from xllm_kernel.ops.attention import dsv4
+
+    assert sparse_flash_mla_swa is dsv4.sparse_flash_mla_swa
+    assert sparse_flash_mla_swa_metadata is dsv4.sparse_flash_mla_swa_metadata
+    bindings = initialize(device="npu")
+    assert ("sparse_flash_mla_swa" in bindings) == supports_sparse_flash_mla_swa()
+    assert ("sparse_flash_mla_swa_metadata" in bindings) == supports_sparse_flash_mla_swa()
+
+
 @pytest.mark.parametrize("graph_mode", [False, True], ids=["eager", "graph"])
 @torch.inference_mode()
 def test_compressor_pools_kv_and_writes_tail_state(graph_mode: bool) -> None:

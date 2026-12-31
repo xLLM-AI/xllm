@@ -23,7 +23,6 @@ limitations under the License.
 #include "core/common/extension_registry.h"
 #include "runtime/base_executor_impl.h"
 #include "runtime/py_executor_impl.h"
-#include "runtime/vlm_executor_impl.h"
 #if defined(USE_NPU)
 #include "runtime/acl_graph_executor_impl.h"
 #elif defined(USE_MLU)

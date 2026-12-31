@@ -129,11 +129,7 @@ RemoteWorker::step_remote_async(
                         input = input.clone(),
                         encoding = std::move(encoding),
                         promise = std::move(promise)]() mutable {
-    if (input.uses_vlm_transport()) {
-      transport_->execute_vlm_model_async(input, promise, encoding.get());
-    } else {
-      transport_->execute_llm_model_async(input, promise, encoding.get());
-    }
+    transport_->execute_model_async(input, promise, encoding.get());
   });
   return future;
 }
@@ -275,21 +271,11 @@ const torch::Device& RemoteWorker::device() const {
 }
 
 folly::SemiFuture<std::optional<RawForwardOutput>>
-RemoteWorker::get_last_llm_step_result_async() {
+RemoteWorker::get_last_step_result_async() {
   folly::Promise<std::optional<RawForwardOutput>> promise;
   auto future = promise.getSemiFuture();
   threadpool_.schedule([this, promise = std::move(promise)]() mutable {
-    transport_->get_last_llm_step_result_async(promise);
-  });
-  return future;
-}
-
-folly::SemiFuture<std::optional<RawForwardOutput>>
-RemoteWorker::get_last_vlm_step_result_async() {
-  folly::Promise<std::optional<RawForwardOutput>> promise;
-  auto future = promise.getSemiFuture();
-  threadpool_.schedule([this, promise = std::move(promise)]() mutable {
-    transport_->get_last_vlm_step_result_async(promise);
+    transport_->get_last_step_result_async(promise);
   });
   return future;
 }

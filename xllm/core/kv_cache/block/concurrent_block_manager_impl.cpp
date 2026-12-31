@@ -119,9 +119,10 @@ ConcurrentBlockManagerImpl::reserve_history_blocks(size_t count,
 
 std::optional<CacheGrowthReservation>
 ConcurrentBlockManagerImpl::reserve_window_blocks(size_t count,
-                                                  const Slice<Block>& expired) {
+                                                  const Slice<Block>& expired,
+                                                  WindowAllocation allocation) {
   std::lock_guard<std::recursive_mutex> lock(mutex_);
-  auto reservation = inner_->reserve_window_blocks(count, expired);
+  auto reservation = inner_->reserve_window_blocks(count, expired, allocation);
   if (reservation) {
     reservation->set_block_manager(this);
   }

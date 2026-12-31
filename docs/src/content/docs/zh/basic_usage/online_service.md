@@ -5,6 +5,8 @@ sidebar:
 ---
 先按照[xllm启动文档](/zh/getting_started/launch_xllm/)启动xllm服务。下面给出LLM和VLM的客户端调用示例，需要根据实际情况修改其中的参数。
 
+`xllm serve` 根据模型目录自动识别扩散模型、语言模型和多模态模型。对于支持纯语言推理的多模态权重，可以传入 `--language_model_only` 或在服务配置中设置 `{"language_model_only": true}`，跳过视觉编码器。模型实现由 `--model_impl` 指定。
+
 SDK 配置、流式输出、工具调用和兼容性说明请参阅 [OpenAI 兼容接口](/zh/basic_usage/openai_api/)和 [Anthropic 兼容接口](/zh/basic_usage/anthropic_api/)。另有[视觉输入](/zh/basic_usage/openai_api_vision/)和 [Embedding](/zh/basic_usage/openai_api_embeddings/)专项指南。
 
 ## LLM 客户端调用
@@ -100,7 +102,7 @@ curl http://127.0.0.1:9977/v1/sample \
 
 `/v1/sample` 使用说明：
 
-- 仅支持 `--backend=llm`，当前不支持 VLM/DiT。
+- 采样接口仅接受文本提示词。
 - `selector.type` 当前固定为 `literal`，`selector.value` 按 prompt 文本顺序全文匹配。
 - `logprobs` 默认值为 `5`，允许范围为 `[1, 5]`。
 - `choices[i].index` 即该命中的 `sample_id`，与 prompt 中命中顺序一一对应。
@@ -110,7 +112,7 @@ curl http://127.0.0.1:9977/v1/sample \
 `/v1/sample` 常见错误语义：
 
 - 缺少 `model/prompt/selector/selector.value`、`selector.type != literal` 或 `logprobs` 越界时返回 `INVALID_ARGUMENT`。
-- 模型不存在或后端不是 `llm` 时返回 `UNKNOWN`。
+- 模型不存在或不支持采样时返回 `UNKNOWN`。
 - 并发达到上限时返回 `RESOURCE_EXHAUSTED`。
 - 模型处于 sleep 状态时返回 `UNAVAILABLE`。
 

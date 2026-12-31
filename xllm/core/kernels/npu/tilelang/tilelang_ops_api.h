@@ -17,8 +17,6 @@ limitations under the License.
 
 #include <torch/types.h>
 
-#include <tuple>
-#include <utility>
 #include <vector>
 
 #include "core/kernels/npu/paged_attention_tiling_layout.h"
@@ -66,98 +64,5 @@ bool can_apply_token_bitmask_inplace(const torch::Tensor& logits,
 // an ATen fallback is available.
 void apply_token_bitmask_inplace(torch::Tensor& logits,
                                  const torch::Tensor& bitmask);
-
-// Compute fused GDN gating outputs on NPU.
-// Invalid inputs trigger CHECK failures.
-std::pair<torch::Tensor, torch::Tensor> fused_gdn_gating(
-    const torch::Tensor& A_log,
-    const torch::Tensor& a,
-    const torch::Tensor& b,
-    const torch::Tensor& dt_bias,
-    float softplus_beta,
-    float softplus_threshold);
-
-// Build merged mRoPE gather offsets for split_qkv_rmsnorm_mrope.
-torch::Tensor build_split_qkv_rmsnorm_mrope_gather_pattern(
-    int64_t rope_dim,
-    const std::vector<int64_t>& mrope_section,
-    bool is_interleaved,
-    const torch::Device& device);
-
-// Split fused [Q|K|V|G], apply q/k RMSNorm + mRoPE, and return
-// (q, k, v, gate) on NPU.
-//
-// qkvg: [T, q_size + kv_size + kv_size + q_size] in Q | K | V | G layout.
-// cos_sin: [T, 3 * rope_dim] with row layout
-// [t_cos|t_sin|h_cos|h_sin|w_cos|w_sin].
-// gather_pattern: merged gather offsets built by
-// build_split_qkv_rmsnorm_mrope_gather_pattern(...).
-std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
-split_qkv_rmsnorm_mrope(const torch::Tensor& qkvg,
-                        const torch::Tensor& q_weight,
-                        const torch::Tensor& k_weight,
-                        const torch::Tensor& cos_sin,
-                        const torch::Tensor& gather_pattern,
-                        float eps,
-                        int64_t num_q_heads,
-                        int64_t num_kv_heads,
-                        int64_t head_size);
-
-bool has_split_qkv_rmsnorm_mrope_specialization(int64_t num_q_heads,
-                                                int64_t num_kv_heads,
-                                                int64_t head_size);
-
-// CausalConv1D decode kernel for batched single-token decode on NPU.
-//
-// Expects tensors in kernel-native layout:
-//   x:            [batch, dim]                     contiguous, float16
-//   conv_state:   [cache_lines, state_len, dim]    contiguous, float16
-//                (in/out: last state_len positions written back)
-//   weight:       [width, dim]                     contiguous, float16
-//   bias:         [dim]                            contiguous, float16
-//   init_indices: [batch]                          contiguous, int32
-//   current_indices: [batch]                       contiguous, int32
-//   initial_state_mode: [batch]                    contiguous, int32
-//
-// All batches must have seqlen=1 (one token per batch).
-// Returns y: [batch, dim] float16.
-torch::Tensor causal_conv1d_decode(torch::Tensor& conv_state,
-                                   const torch::Tensor& x,
-                                   const torch::Tensor& weight,
-                                   const torch::Tensor& bias,
-                                   const torch::Tensor& init_indices,
-                                   const torch::Tensor& current_indices,
-                                   const torch::Tensor& initial_state_mode,
-                                   bool has_silu);
-
-// Check whether a decode kernel specialization exists for the given
-// batch_size, dim, and has_silu. Returns false if no compiled variant matches,
-// in which case callers should fall back to the per-batch prefill kernel.
-bool has_causal_conv1d_decode_specialization(int64_t batch_size,
-                                             int64_t dim,
-                                             bool has_silu);
-
-// CausalConv1D general kernel for variable-length batches on NPU.
-//
-// Expects tensors in kernel-native layout:
-//   x:            [total_tokens, dim]               contiguous, fp16
-//   conv_state:   [cache_lines, state_len, dim]     contiguous, fp16
-//   weight:       [width, dim]                      contiguous, fp16
-//   bias:         [dim]                             contiguous, fp16
-//   cu_seqlens:   [batch+1]                         contiguous, int32
-//   init_indices: [batch]                           contiguous, int32
-//   current_indices: [batch]                        contiguous, int32
-//   initial_state_mode: [batch]                     contiguous, int32
-//
-// Returns y: [total_tokens, dim] fp16.
-torch::Tensor causal_conv1d(torch::Tensor& conv_state,
-                            const torch::Tensor& x,
-                            const torch::Tensor& weight,
-                            const torch::Tensor& bias,
-                            const torch::Tensor& cu_seqlens,
-                            const torch::Tensor& init_indices,
-                            const torch::Tensor& current_indices,
-                            const torch::Tensor& initial_state_mode,
-                            bool has_silu);
 
 }  // namespace xllm::kernel::npu::tilelang

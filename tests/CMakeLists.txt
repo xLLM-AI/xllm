@@ -25,6 +25,23 @@ if(USE_NPU)
       WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
       RUN_SERIAL TRUE
   )
+
+  add_test(
+    NAME python_layered_cache_execution_test
+    COMMAND
+      "${CMAKE_COMMAND}" -E env
+      "XLLM_TEST_SERVER_BINARY=$<TARGET_FILE:xllm>"
+      "${Python3_EXECUTABLE}" -m pytest -q -rs -o junit_family=xunit1
+      "${CMAKE_CURRENT_SOURCE_DIR}/npu/test_layered_cache_execution.py"
+      --junitxml=${CMAKE_CURRENT_BINARY_DIR}/layered_cache_execution.xml
+  )
+  set_tests_properties(
+    python_layered_cache_execution_test
+    PROPERTIES
+      WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
+      RUN_SERIAL TRUE
+      SKIP_REGULAR_EXPRESSION "5 skipped"
+  )
 endif()
 
 if(USE_MUSA)

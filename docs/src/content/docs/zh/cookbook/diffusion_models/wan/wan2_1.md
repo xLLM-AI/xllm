@@ -78,6 +78,24 @@ Laser 可与下文的 Cache-DiT 组合使用。保持 `--enable_graph=false` 和
 `--enable_rolling_load=false`。xLLM 会在 NPU 初始化前配置 MindIE-SD
 算子路径。自行初始化 NPU 的应用需要先执行 `import mindiesd`。
 
+### Ascend 910B2 上的融合预处理
+
+请使用未量化的 BF16 权重、MindIE-SD 3.3.4 和 `triton-ascend`。将
+`ASCEND_RT_VISIBLE_DEVICES` 设为所选设备的编号，并按下表替换[启动命令](#启动配置)中的对应参数。
+
+| 卡数 | 启动参数 |
+|---|---|
+| 4 | `--nnodes=4 --tp_size=1 --sp_size=4 --dit_laser_attention_enabled=true` |
+| 8 | `--nnodes=8 --tp_size=1 --sp_size=8 --dit_laser_attention_enabled=true` |
+
+在上述配置下，如果 MindIE-SD 插件未注册 `torch.ops.mindiesd.la`，服务会启动失败。
+该算子可用时，使用 MindIE-SD 3.3.1 或未安装 `triton-ascend` 的环境会采用常规预处理。
+
+启动日志中的 `wan_packing=True` 表示融合预处理可用。首次使用时 Triton 会编译内核。
+融合预处理适用于单条视频，有效长度为 4,096 至 219,600 个 token，每个 rank 有 5 或
+10 个注意力头，每头 128 维。服务端会检查 Q、K、V 是否形状一致且按 BSND 顺序连续存储为 BF16。
+未满足这些输入条件的 Laser 调用使用常规预处理。按[请求约定](#请求约定)提交提示词和一张完整图像即可。
+
 ## MindIE-SD RainFusion
 
 在 Ascend 910B2 上使用 Python Wan2.1 I2V 时，请安装提供

@@ -23,7 +23,7 @@ export TL_PLATFORM=A3 ASCEND_COMPUTE_UNIT=ascend910_93 HCCL_DETERMINISTIC=strict
 MASTER_IP=$(python -c 'import socket; print(socket.gethostbyname(socket.gethostname()))')
 
 xllm serve "$MODEL_PATH" \
-  --model_id=minimax-m3.1-flash --backend=llm --model_impl=python \
+  --model_id=minimax-m3.1-flash --language_model_only --model_impl=python \
   --host=127.0.0.1 --port=28200 --master_node_addr="$MASTER_IP:28299" \
   --nnodes=16 --communication_backend=hccl --dp_size=4 --cp_size=1 --ep_size=16 \
   --enable_graph=true --enable_mega_moe=false --num_speculative_tokens=0 \
@@ -60,7 +60,7 @@ The BF16 draft proposes seven tokens per round using xLLM's fixed-length DSpark 
 
 ## VLM
 
-For image and video requests, restart the service with `--backend=vlm` in place of `--backend=llm`.
+For image and video requests, restart the service without `--language_model_only`.
 Keep `--num_speculative_tokens=0` and the other settings from the text generation command.
 MiniMax-M3.1-Flash uses the MiniMax-M3 vision encoder and projector with the Flash checkpoint.
 

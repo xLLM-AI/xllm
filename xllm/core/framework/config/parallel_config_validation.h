@@ -19,7 +19,6 @@ limitations under the License.
 #include <string>
 
 #include "common/options.h"
-#include "common/types.h"
 
 namespace xllm {
 
@@ -27,7 +26,6 @@ namespace xllm {
 // registered model capabilities before distributed workers are initialized.
 std::optional<std::string> validate_context_parallel_config(
     const Options& options,
-    EngineType engine_type,
     const std::string& model_type);
 
 }  // namespace xllm

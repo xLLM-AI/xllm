@@ -21,17 +21,13 @@ limitations under the License.
 #include <memory>
 #include <vector>
 
-namespace xllm {
-class ProcessGroup;
-}  // namespace xllm
-
 namespace xllm::npu {
 class AclGraphTaskUpdateContext;
 }  // namespace xllm::npu
 
 namespace xllm::layer::detail {
 
-torch::Tensor run_fused_infer_attention_graph(
+void run_fused_infer_attention_graph(
     const std::shared_ptr<npu::AclGraphTaskUpdateContext>& graph_context,
     const torch::Tensor& query,
     const torch::Tensor& key,
@@ -40,7 +36,6 @@ torch::Tensor run_fused_infer_attention_graph(
     const std::vector<int64_t>& actual_seq_lengths,
     const std::vector<int64_t>& actual_seq_lengths_kv,
     double scale,
-    const ProcessGroup* dcp_group,
     torch::Tensor& output,
     torch::Tensor mask = {},
     int64_t sliding_window = 0);

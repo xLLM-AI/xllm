@@ -24,12 +24,12 @@ from itertools import pairwise
 from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 import torch
+import xllm_kernel
 from xllm_kernel.ops.attention import dsv41, mla
 from xllm_kernel.ops.attention.dsa.npu import quantize_indexer_query, quantize_indexer_query_torch
 from xllm_kernel.ops.attention.dsv41.indexer import CompressedAttentionMetadata, quant_lightning_indexer_v3
 
 from scripts.logger import logger
-from xllm.python import kernels
 from xllm.python.attention.csa_attention import (
     DsaAttentionBackend,
     _CompressedAttentionCacheMapping,
@@ -731,7 +731,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         ):
             # The A3 op skips -1 slots. Send the prepared indices directly.
             width = value.size(-1)
-            kernels.scatter_nd_update(cache.view(-1, width), slots.reshape(-1, 1), value.reshape(-1, width))
+            xllm_kernel.scatter_nd_update(cache.view(-1, width), slots.reshape(-1, 1), value.reshape(-1, width))
             return
         scatter_by_slot(cache, slots, value)
 
@@ -1225,7 +1225,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
                 index_scale = None
                 if self.uses_a3_cache_precision:
                     quant_input = index_k.bfloat16() if index_k.dtype == torch.float32 else index_k
-                    codes, scale = kernels.dynamic_quant(quant_input)
+                    codes, scale = xllm_kernel.dynamic_quant(quant_input)
                     if layer_cache.indexer_scale is None:
                         # Reference scoring uses the dequantized model-dtype key.
                         index_k = codes.float() * scale.half().float().unsqueeze(-1)

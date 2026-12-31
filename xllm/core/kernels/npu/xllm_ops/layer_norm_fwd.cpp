@@ -13,7 +13,9 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "core/kernels/npu/aclnn/pytorch_npu_helper.hpp"
+#include <optional>
+
+#include "csrc/npu/aclnn/pytorch_npu_helper.hpp"
 #include "xllm_ops_api.h"
 
 namespace xllm::kernel::npu {
@@ -72,12 +74,12 @@ torch::Tensor layer_norm_fwd_aclnn(const torch::Tensor& x,
   torch::Tensor x_2d = make_contiguous_2d(x);
   torch::Tensor weight_contiguous = weight.contiguous();
 
-  c10::optional<torch::Tensor> bias_contiguous = c10::nullopt;
+  std::optional<torch::Tensor> bias_contiguous = std::nullopt;
   if (bias.defined()) {
     bias_contiguous = bias.contiguous();
   }
 
-  c10::optional<torch::Tensor> z_2d = c10::nullopt;
+  std::optional<torch::Tensor> z_2d = std::nullopt;
   if (z.has_value() && z->defined()) {
     z_2d = make_contiguous_2d(*z);
   }

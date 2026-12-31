@@ -39,8 +39,8 @@ The top-level CMake project expects the `xllm-omni` directory on every platform.
 Omni registers its native targets and tests only for NPU builds.
 Building the `xllm` target alone skips the Omni library and its protobuf generation.
 
-Use `xllm serve` for all models. For diffusion models, omit `--backend`
-and pass `--model_impl=python`. Use `xllm serve <model-path> --help`
+`xllm serve` detects diffusion pipelines automatically. Pass `--model_impl=python`
+to use the Python implementation. Use `xllm serve <model-path> --help`
 to see the options for that checkpoint.
 
 Before starting any ranks, the [public launcher](https://github.com/xLLM-AI/xllm/blob/main/launch_server.py)

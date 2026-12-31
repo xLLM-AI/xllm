@@ -131,15 +131,10 @@ class LaunchServerArgumentsTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("--model=/models/chat", json.loads(result.stdout))
 
-    def test_explicit_language_backend_does_not_import_omni(self) -> None:
-        omni = self.root / "xllm_omni"
-        omni.mkdir()
-        (omni / "__init__.py").write_text("raise AssertionError('unexpected Omni import')\n", encoding="utf-8")
-        for backend in ("llm", "vlm"):
-            with self.subTest(backend=backend):
-                result = self._run_serve("/models/chat", f"--backend={backend}", "--dry-run")
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertIn(f"--backend={backend}", result.stderr)
+    def test_language_model_only_is_forwarded(self) -> None:
+        result = self._run_serve("/models/chat", "--language_model_only")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("--language_model_only", json.loads(result.stdout))
 
     def test_model_arguments_require_serve_before_model_selection(self) -> None:
         (self.root / "model_index.json").write_text("{", encoding="utf-8")
@@ -268,7 +263,7 @@ class ServerSelectionTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("-m xllm_omni.entrypoints.launch_server", result.stderr)
 
-    def test_model_id_and_backend_precedence_match_the_native_flags(self) -> None:
+    def test_model_id_selects_diffusion_independently_of_language_options(self) -> None:
         self.index.write_text('{"_class_name": "CustomPipeline"}', encoding="utf-8")
         config = self.root / "settings.json"
         config.write_text('{"model_id": "FluxPipeline"}', encoding="utf-8")
@@ -277,12 +272,8 @@ class ServerSelectionTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("-m xllm_omni.entrypoints.launch_server", result.stderr)
 
-        config.write_text('{"backend": "vlm"}', encoding="utf-8")
-        result = self._run(*args)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn(str(self.root / "xllm" / "xllm"), result.stderr)
-        self.assertNotIn("xllm_omni.entrypoints", result.stderr)
-        result = self._run(*args, "--backend=", "--model_id=FluxPipeline")
+        config.write_text('{"language_model_only": true}', encoding="utf-8")
+        result = self._run(*args, "--model_id=FluxPipeline")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("-m xllm_omni.entrypoints.launch_server", result.stderr)
 

@@ -118,8 +118,6 @@ GraphPersistentParam::GraphPersistentParam(const ModelArgs& args,
       custom_pa_op_for_plan_(nullptr),
       stream_for_plan_(nullptr),
       is_hybrid_linear_attention_(is_hybrid_linear_attention),
-      supports_fia_decode_(is_qwen3_5_target_model_type(args.model_type()) ||
-                           is_qwen3_5_mtp_model_type(args.model_type())),
       supports_mla_graph_kv_bucketing_(supports_mla_graph_kv_bucketing) {
   const int64_t max_tokens_per_batch = options.max_tokens_per_batch();
   const int64_t metadata_capacity =
@@ -997,7 +995,7 @@ bool GraphPersistentParam::uses_fia_decode(int32_t query_width) const {
   constexpr int64_t kMaxAtbGroupedPageElements = 128 * 128;
   constexpr int64_t kMaxAtbGroupedHeadDim = 256;
   const int64_t head_dim = args_.head_dim();
-  return supports_fia_decode_ &&
+  return is_hybrid_linear_attention_ &&
          (options_.enable_fia_decode() ||
           (query_width > 1 &&
            (head_dim > kMaxAtbGroupedHeadDim ||

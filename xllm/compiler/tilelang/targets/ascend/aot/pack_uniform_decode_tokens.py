@@ -13,14 +13,9 @@
 # limitations under the License.
 
 import tilelang
-
-from xllm.python.kernels_npu.tilelang import (
-    pack_uniform_decode_tokens as kernel_impl,
-)
-from xllm.python.kernels_npu.tilelang import (
-    utils as tilelang_utils,
-)
-from xllm.python.kernels_npu.tilelang.pack_uniform_decode_tokens import (
+from xllm_kernel import _tilelang_config as tilelang_utils
+from xllm_kernel.ops.speculative._tilelang import _pack_uniform_decode_tokens as kernel_impl
+from xllm_kernel.ops.speculative._tilelang._pack_uniform_decode_tokens import (
     build_pack_uniform_decode_tokens_kernel,
 )
 

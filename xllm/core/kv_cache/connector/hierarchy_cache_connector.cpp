@@ -41,10 +41,8 @@ HierarchyCacheConnector::HierarchyCacheConnector(
   host_->set_snapshot_callback([this](int32_t dp_rank,
                                       std::vector<Block> blocks,
                                       std::vector<BlockTransferInfo> mappings) {
-    auto plan = global_->build_transfer_plan(GlobalKVConnector::SnapshotOption(
-        dp_rank, std::move(blocks), std::move(mappings)));
-    CHECK(plan.hasValue());
-    const auto status = global_->submit(std::move(*plan));
+    const auto status = global_->write_snapshot(
+        dp_rank, std::move(blocks), std::move(mappings));
     CHECK(status.ok()) << status.message();
   });
 }
@@ -170,19 +168,20 @@ void HierarchyCacheConnector::prefetch(
     Sequence& sequence = *request_sequence;
     CHECK(!sequence.has_any_blocks())
         << "Store prefetch requires a request awaiting admission";
-    auto match =
-        std::make_shared<KVConnector::PrefixMatch>(host_->lookup_prefix(
-            sequence, sequence.kv_state().kv_cache_tokens_num()));
+    auto match = host_->lookup_prefix(
+        sequence, sequence.kv_state().kv_cache_tokens_num());
     auto probe = std::make_shared<HostKVConnector::StoreProbe>(
-        host_->store_prefix_keys(sequence, match->tokens()));
+        host_->store_prefix_keys(sequence, match.tokens()));
     if (probe->keys.units.empty()) {
-      scheduler_tasks_.post(
-          [stop_requested, seq = &sequence, match, finish_sequence] {
-            if (!stop_requested()) {
-              std::move(*match).mount(*seq);
-            }
-            finish_sequence();
-          });
+      scheduler_tasks_.post([stop_requested,
+                             seq = &sequence,
+                             match = std::move(match),
+                             finish_sequence]() mutable {
+        if (!stop_requested()) {
+          std::move(match).mount(*seq);
+        }
+        finish_sequence();
+      });
       continue;
     }
 
@@ -204,7 +203,7 @@ void HierarchyCacheConnector::prefetch(
         .thenTry([this,
                   stop_requested,
                   seq = &sequence,
-                  match,
+                  match = std::move(match),
                   probe,
                   executor,
                   finish_sequence](
@@ -213,21 +212,16 @@ void HierarchyCacheConnector::prefetch(
           auto lookup = std::move(result).value();
           const bool stopped = stop_requested();
           if (!stopped) {
-            std::move(*match).mount(*seq);
+            std::move(match).mount(*seq);
           }
           if (!lookup.hasValue()) {
             finish_sequence({StatusCode::UNAVAILABLE, lookup.error()});
             return;
           }
           std::unique_ptr<HostKVConnector::StoreReservation> reservation;
-          if (!stopped && !lookup->selected.units.empty()) {
-            HostKVConnector::StoreReadOption option(
-                *seq, *probe, lookup->selected);
-            auto dest = host_->allocate_cache(option);
-            if (dest.hasValue()) {
-              reservation.reset(static_cast<HostKVConnector::StoreReservation*>(
-                  dest->release()));
-            }
+          if (!stopped) {
+            reservation =
+                host_->reserve_store_read(*seq, *probe, lookup->selected);
           }
           if (!reservation && !lookup->lease) {
             finish_sequence();
@@ -248,15 +242,13 @@ void HierarchyCacheConnector::prefetch(
               finish_sequence();
             }
           };
-          auto plan = global_->build_transfer_plan(
-              GlobalKVConnector::ReadOption(seq->dp_rank(),
-                                            std::move(transfers),
-                                            stop_requested,
-                                            std::move(lookup->lease),
-                                            std::move(executor),
-                                            std::move(on_read)));
-          CHECK(plan.hasValue());
-          const auto status = global_->submit(std::move(*plan));
+          const auto status =
+              global_->submit_read(seq->dp_rank(),
+                                   {.transfers = std::move(transfers),
+                                    .stop_requested = stop_requested,
+                                    .lease = std::move(lookup->lease),
+                                    .executor = std::move(executor),
+                                    .on_read = std::move(on_read)});
           CHECK(status.ok()) << status.message();
         });
   }

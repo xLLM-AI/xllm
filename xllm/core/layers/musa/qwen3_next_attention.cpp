@@ -39,13 +39,11 @@ Qwen3NextAttentionImpl::Qwen3NextAttentionImpl(
     const ModelArgs& args,
     const QuantArgs& quant_args,
     const ParallelArgs& parallel_args,
-    const torch::TensorOptions& options,
-    int32_t layer_id) {
+    const torch::TensorOptions& options) {
   const int64_t tp_size = parallel_args.tp_group_->world_size();
   const int64_t total_num_heads = args.n_heads();
   const int64_t total_num_kv_heads = args.n_kv_heads().value_or(args.n_heads());
-  layer_id_ = layer_id;
-  rank_ = parallel_args.tp_group_->rank();
+  rms_norm_eps_ = args.rms_norm_eps();
   CHECK(total_num_heads % tp_size == 0);
   num_heads_ = total_num_heads / tp_size;
 
@@ -117,89 +115,15 @@ Qwen3NextAttentionImpl::Qwen3NextAttentionImpl(
                                     scaling_,
                                     num_kv_heads_,
                                     args.sliding_window()));
-
-  // 7. Fused split_qkv_rmsnorm_mrope kernel setup
-  rotary_dim_ = static_cast<int64_t>(head_dim_ * args.partial_rotary_factor());
-  rms_norm_eps_ = args.rms_norm_eps();
-  mrope_section_ = args.rope_scaling_mrope_section();
-  is_interleaved_ = args.rope_scaling_mrope_interleaved();
-  use_fused_qkv_ = false;
-  if (attn_output_gate_ && !mrope_section_.empty() &&
-      mrope_section_.size() == 3 && rotary_dim_ > 0 &&
-      xllm::kernel::has_split_qkv_rmsnorm_mrope_specialization(
-          num_heads_, num_kv_heads_, head_dim_)) {
-    mrope_gather_pattern_ =
-        xllm::kernel::build_split_qkv_rmsnorm_mrope_gather_pattern(
-            rotary_dim_, mrope_section_, is_interleaved_, options.device());
-    use_fused_qkv_ = true;
-    LOG(INFO) << "Qwen3NextAttention layer " << layer_id_
-              << ": using fused split_qkv_rmsnorm_mrope kernel";
-  }
-}
-
-torch::Tensor Qwen3NextAttentionImpl::build_mrope_cos_sin(
-    const torch::Tensor& positions) const {
-  // The MUSA build does not provide the fused mRoPE specialization. Returning
-  // an undefined tensor keeps the caller on the standalone rotary path.
-  if (!use_fused_qkv_) {
-    return {};
-  }
-  auto cos_sin_cache = rotary_emb_->get_cos_sin_cache();
-  if (positions.dim() == 1) {
-    return cos_sin_cache.index_select(0, positions).repeat({1, 3});
-  }
-  // positions is [3, T] for mRoPE (graph mode or VL)
-  // transpose from [3, T] to [T, 3]
-  auto positions_t = positions.permute({1, 0}).contiguous();
-  auto gathered = cos_sin_cache.index_select(0, positions_t.view({-1}));
-  // [T, 3, rope_dim]
-  return gathered.view({positions.size(1), -1});
 }
 
 torch::Tensor Qwen3NextAttentionImpl::forward(
     const torch::Tensor& positions,
     const torch::Tensor& hidden_states,
     const AttentionMetadata& attn_metadata,
-    KVCache& kv_cache,
-    const torch::Tensor& mrope_cos_sin) {
+    KVCache& kv_cache) {
   torch::Tensor qkv = qkv_proj_->forward(hidden_states);
-  if (use_fused_qkv_) {
-    torch::Tensor q_flat;
-    torch::Tensor k_flat;
-    torch::Tensor v_flat;
-    torch::Tensor gate;
-    const int64_t T = qkv.size(0);
-    {
-      xllm::kernel::SplitQkvRmsnormMropeParams params;
-      params.qkvg = qkv;
-      params.q_weight = q_norm_->weight();
-      params.k_weight = k_norm_->weight();
-      params.cos_sin = mrope_cos_sin;
-      params.gather_pattern = mrope_gather_pattern_;
-      params.eps = rms_norm_eps_;
-      params.num_q_heads = num_heads_;
-      params.num_kv_heads = num_kv_heads_;
-      params.head_size = head_dim_;
-
-      auto [q, k, v, g] = xllm::kernel::split_qkv_rmsnorm_mrope(params);
-      q_flat = q.view({T, q_size_});
-      k_flat = k.view({T, kv_size_});
-      v_flat = v.view({T, kv_size_});
-      gate = g;
-    }
-
-    torch::Tensor out;
-    {
-      out = std::get<0>(
-          attn_->forward(attn_metadata, q_flat, k_flat, v_flat, kv_cache));
-    }
-    {
-      out = out * torch::sigmoid(gate.view({T, q_size_}));
-      return o_proj_->forward(out);
-    }
-  }
-
-  // Fallback path: weight-reordered layout [Q | G | K | V]
+  // Weights are reordered to [Q | G | K | V] when gating is enabled.
   torch::Tensor q, k, v;
   torch::Tensor gate;
   {
@@ -292,20 +216,6 @@ void Qwen3NextAttentionImpl::load_state_dict(const StateDict& state_dict) {
   }
   if (auto w = state_dict.get_tensor("k_norm.weight"); w.defined()) {
     k_norm_->load_state_dict(StateDict({{"weight", w}}));
-  }
-
-  // Gemma RMSNorm uses (1 + w) as the scale factor, but the fused kernel
-  // uses standard RMSNorm (w only). Pre-add 1 so the fused kernel produces
-  // the same result as Qwen3NextRMSNorm (gemma_rms_norm).
-  if (use_fused_qkv_) {
-    if (q_norm_->is_weight_loaded() && !q_norm_weight_adjusted_) {
-      q_norm_->weight().add_(1.0);
-      q_norm_weight_adjusted_ = true;
-    }
-    if (k_norm_->is_weight_loaded() && !k_norm_weight_adjusted_) {
-      k_norm_->weight().add_(1.0);
-      k_norm_weight_adjusted_ = true;
-    }
   }
 }
 

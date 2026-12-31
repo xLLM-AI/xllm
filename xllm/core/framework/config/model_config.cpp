@@ -31,10 +31,9 @@ DEFINE_string(python_model_path,
               "the 'xllm.python' model executor subpackage. Falls back to the "
               "XLLM_PYTHON_MODEL_PATH env var when empty.");
 
-DEFINE_string(backend,
-              "",
-              "Optional model backend override ('llm' or 'vlm'). "
-              "By default, detect the model from its checkpoint.");
+DEFINE_bool(language_model_only,
+            false,
+            "Load only the language model from a multimodal checkpoint.");
 
 DEFINE_string(model_impl,
               "",
@@ -126,7 +125,7 @@ void ModelConfig::from_flags() {
   XLLM_CONFIG_ASSIGN_FROM_FLAG(model);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(model_impl);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(python_model_path);
-  XLLM_CONFIG_ASSIGN_FROM_FLAG(backend);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(language_model_only);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(task);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_engram_host_offload);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_return_embedding_modality_tags);
@@ -155,7 +154,7 @@ bool ModelConfig::is_python_model_impl(std::string_view model_impl) {
 void ModelConfig::from_json(const JsonReader& json) {
   XLLM_CONFIG_ASSIGN_FROM_JSON(model_id);
   XLLM_CONFIG_ASSIGN_FROM_JSON(model_impl);
-  XLLM_CONFIG_ASSIGN_FROM_JSON(backend);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(language_model_only);
   XLLM_CONFIG_ASSIGN_FROM_JSON(task);
   XLLM_CONFIG_ASSIGN_FROM_JSON(enable_engram_host_offload);
   XLLM_CONFIG_ASSIGN_FROM_JSON(enable_return_embedding_modality_tags);
@@ -181,7 +180,8 @@ void ModelConfig::append_config_json(
       config_json, default_config, model_id);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, model_impl);
-  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(config_json, default_config, backend);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, language_model_only);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(config_json, default_config, task);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, enable_engram_host_offload);

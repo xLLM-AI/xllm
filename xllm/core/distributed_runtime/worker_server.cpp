@@ -71,7 +71,6 @@ void WorkerServer::create_server(const runtime::Options& options,
                                  const torch::Device& d,
                                  ParallelArgs startup_parallel_args,
                                  int32_t local_rank,
-                                 WorkerType worker_type,
                                  WorkerEndpointFactory factory) {
   const auto& master_node_addr = options.master_node_addr().value();
   if (options.enable_offline_inference()) {
@@ -160,7 +159,6 @@ void WorkerServer::create_server(const runtime::Options& options,
   }
 
   worker_service->initialize(startup_parallel_args,
-                             worker_type,
                              std::move(input_shm_manager),
                              std::move(output_shm_manager));
   done.store(true);
@@ -194,8 +192,7 @@ void WorkerServer::create_spawn_server(int32_t local_rank,
                                        std::atomic<bool>& done,
                                        const ParallelArgs& parallel_args,
                                        const torch::Device& d,
-                                       const runtime::Options& options,
-                                       WorkerType& worker_type) {
+                                       const runtime::Options& options) {
   const auto& master_node_addr = options.master_node_addr().value();
   std::string local_rank_str = std::to_string(local_rank);
   const char* local_rank_ptr = local_rank_str.c_str();
@@ -289,7 +286,6 @@ void WorkerServer::create_spawn_server(int32_t local_rank,
       options.enable_chunked_prefill() ? "1" : "0";
   const char* dp_fair_token_budget_ptr =
       options.enable_dp_fair_token_budget() ? "1" : "0";
-  const char* worker_type_ptr = worker_type.to_string();
   std::string spawn_worker_bin_path =
       options.spawn_worker_path() + "/spawn_worker";
   LOG(INFO) << "Spawn worker path: " << spawn_worker_bin_path;
@@ -315,7 +311,7 @@ void WorkerServer::create_spawn_server(int32_t local_rank,
                         enable_shm_ptr,
                         is_local_ptr,
                         options.task_type().c_str(),
-                        worker_type_ptr,
+                        options.multimodal() ? "1" : "0",
                         num_speculative_tokens_ptr,
                         speculative_algorithm_ptr,
                         input_shm_size_ptr,
@@ -407,7 +403,6 @@ WorkerServer::WorkerServer(int32_t local_worker_idx,
                            const ParallelArgs& parallel_args,
                            const torch::Device& d,
                            const runtime::Options& options,
-                           WorkerType worker_type,
                            bool use_spawn_worker,
                            WorkerEndpointFactory factory)
     : server_name_("DistributeWorkerServer") {
@@ -427,8 +422,7 @@ WorkerServer::WorkerServer(int32_t local_worker_idx,
   if (use_spawn_worker) {
     CHECK(!factory)
         << "An external worker endpoint requires in-process workers";
-    create_spawn_server(
-        local_worker_idx, done, parallel_args, d, options, worker_type);
+    create_spawn_server(local_worker_idx, done, parallel_args, d, options);
     return;
   }
   // Workers created by fork_master must leave the HTTP server's shutdown
@@ -440,7 +434,6 @@ WorkerServer::WorkerServer(int32_t local_worker_idx,
                                                  d,
                                                  parallel_args,
                                                  local_worker_idx,
-                                                 worker_type,
                                                  std::move(factory));
 }
 

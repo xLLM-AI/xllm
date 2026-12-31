@@ -53,8 +53,8 @@ from typing import Any, cast
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import xllm_kernel
 
-from xllm.python import kernels
 from xllm.python.layers import (
     Attention,
     ColumnParallelLinear,
@@ -681,7 +681,7 @@ class DeepseekOCRAttention(nn.Module):
     def __init__(self, cfg: DeepseekOCRConfig, layer_id: int, device: torch.device) -> None:
         super().__init__()
         dtype = cfg.dtype
-        self._use_fused_rope = kernels.has_fused_qk_rotary(cfg.head_dim, dtype, device)
+        self._use_fused_rope = xllm_kernel.has_fused_qk_rotary(cfg.head_dim, dtype, device)
         num_heads, num_kv_heads = gqa_head_split(cfg.n_heads, cfg.n_kv_heads, cfg.tp_size)
         tp = cfg.tp_size
         self.num_heads = num_heads
@@ -729,7 +729,7 @@ class DeepseekOCRAttention(nn.Module):
         v = qkv[:, self.q_size + self.kv_size :]
 
         if self._use_fused_rope:
-            q, k = kernels.apply_qk_rotary(q, k, rope_cos, rope_sin)
+            q, k = xllm_kernel.apply_qk_rotary(q, k, rope_cos, rope_sin)
         else:
             q = apply_rotary_half(q, rope_cos, rope_sin)
             k = apply_rotary_half(k, rope_cos, rope_sin)
@@ -749,7 +749,7 @@ class DeepseekOCRAttention(nn.Module):
 class DeepseekMoE(nn.Module):
     """64-expert top-6 softmax-routed MoE + 2 shared experts (NPU bf16).
 
-    Weight layout matches ``kernels.grouped_moe_bf16``: ``w13`` is
+    Weight layout matches ``xllm_kernel.grouped_moe_bf16``: ``w13`` is
     ``(E, hidden, 2 * intermediate)`` and ``w2`` is ``(E, intermediate,
     hidden)``. Only single-rank configurations are supported (moe_tp=ep=dp=1);
     attention and lm_head tensor parallelism are unaffected.
@@ -794,8 +794,8 @@ class DeepseekMoE(nn.Module):
         )
 
     def forward(self, hidden: torch.Tensor) -> torch.Tensor:
-        topk_weights, topk_ids = kernels.moe_fused_topk(self.gate(hidden), self.top_k, False, "softmax")
-        routed = kernels.grouped_moe_bf16(
+        topk_weights, topk_ids = xllm_kernel.moe_fused_topk(self.gate(hidden), self.top_k, False, "softmax")
+        routed = xllm_kernel.grouped_moe_bf16(
             hidden,
             topk_weights,
             topk_ids,
@@ -874,7 +874,7 @@ class DeepseekOCRModel(nn.Module):
     def __init__(self, cfg: DeepseekOCRConfig, device: torch.device) -> None:
         super().__init__()
         dtype = cfg.dtype
-        self._use_fused_rope = kernels.has_fused_qk_rotary(cfg.head_dim, dtype, device)
+        self._use_fused_rope = xllm_kernel.has_fused_qk_rotary(cfg.head_dim, dtype, device)
         tp = cfg.tp_size
         if tp <= 0 or cfg.hidden_size % tp != 0:
             raise ValueError("hidden_size must be divisible by a positive tp_size")
@@ -918,8 +918,7 @@ class DeepseekOCRModel(nn.Module):
 
 
 class DeepseekOCRForCausalLM(PyModelBase):
-    """DeepSeek-OCR for the Python model executor (``--backend=vlm
-    --model_impl=python``)."""
+    """DeepSeek-OCR for the Python model executor (``--model_impl=python``)."""
 
     def __init__(self, config: dict[str, Any], parallel_config: dict[str, Any], device: torch.device) -> None:
         super().__init__()

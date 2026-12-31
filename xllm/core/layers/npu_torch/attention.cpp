@@ -25,7 +25,6 @@ limitations under the License.
 #include "kernels/npu/npu_ops_api.h"
 #include "kernels/ops_api.h"
 #include "layers/common/attention_metadata.h"
-#include "layers/npu_torch/dcp_attention.h"
 #include "layers/npu_torch/fused_infer_attention_graph.h"
 
 namespace xllm {
@@ -35,14 +34,12 @@ AttentionImpl::AttentionImpl(int64_t num_heads,
                              int64_t head_size,
                              float scale,
                              int64_t num_kv_heads,
-                             bool enable_fia_decode,
-                             ProcessGroup* dcp_group)
+                             bool enable_fia_decode)
     : num_heads_(num_heads),
       head_size_(head_size),
       scale_(scale),
       num_kv_heads_(num_kv_heads),
-      enable_fia_decode_(enable_fia_decode),
-      dcp_group_(dcp_group) {}
+      enable_fia_decode_(enable_fia_decode) {}
 
 std::tuple<torch::Tensor, std::optional<torch::Tensor>> AttentionImpl::forward(
     const AttentionMetadata& attn_metadata,
@@ -58,17 +55,6 @@ std::tuple<torch::Tensor, std::optional<torch::Tensor>> AttentionImpl::forward(
   const torch::Tensor k_cache = kv_cache.get_k_cache();
   const torch::Tensor v_cache = kv_cache.get_v_cache();
 
-  const torch::Tensor* physical_block_table = nullptr;
-  const torch::Tensor* physical_slot_mapping = nullptr;
-  if (kv_cache.is_static_shared()) {
-    CHECK(attn_metadata.kv_shard_batch_metadata == nullptr);
-    CHECK(attn_metadata.shared_full_block_table.defined());
-    CHECK(attn_metadata.shared_full_slot_mapping.defined());
-    physical_block_table = &attn_metadata.shared_full_block_table;
-    physical_slot_mapping = &attn_metadata.shared_full_slot_mapping;
-    CHECK(v_cache.defined());
-  }
-
   if (!attn_metadata.prefill_without_cache) {
     xllm::kernel::ReshapePagedCacheParams reshape_paged_cache_params;
     reshape_paged_cache_params.key = key.view({-1, num_kv_heads_, head_size_});
@@ -76,11 +62,7 @@ std::tuple<torch::Tensor, std::optional<torch::Tensor>> AttentionImpl::forward(
         value.view({-1, num_kv_heads_, head_size_});
     reshape_paged_cache_params.k_cache = k_cache;
     reshape_paged_cache_params.v_cache = v_cache;
-    const auto& shard_metadata = attn_metadata.kv_shard_batch_metadata;
-    reshape_paged_cache_params.slot_mapping =
-        physical_slot_mapping != nullptr ? *physical_slot_mapping
-        : shard_metadata != nullptr      ? shard_metadata->local_slot_mapping
-                                         : attn_metadata.slot_mapping;
+    reshape_paged_cache_params.slot_mapping = attn_metadata.slot_mapping;
     xllm::kernel::reshape_paged_cache(reshape_paged_cache_params);
   }
 
@@ -88,19 +70,11 @@ std::tuple<torch::Tensor, std::optional<torch::Tensor>> AttentionImpl::forward(
       attn_metadata.is_prefill() ||
       (attn_metadata.is_chunked_prefill() &&
        (util::max_query_len(attn_metadata.q_cu_seq_lens_host_) != 1 ||
-        dcp_group_ != nullptr || attn_metadata.sliding_window > 0));
+        attn_metadata.sliding_window > 0));
   if (use_prefill_kernel) {
-    prefill_forward(query,
-                    key,
-                    value,
-                    output,
-                    k_cache,
-                    v_cache,
-                    attn_metadata,
-                    physical_block_table);
+    prefill_forward(query, key, value, output, k_cache, v_cache, attn_metadata);
   } else {
-    decoder_forward(
-        query, output, k_cache, v_cache, attn_metadata, physical_block_table);
+    decoder_forward(query, output, k_cache, v_cache, attn_metadata);
   }
 
   output = output.view({-1, num_heads_ * head_size_});
@@ -113,25 +87,9 @@ void AttentionImpl::prefill_forward(torch::Tensor& query,
                                     torch::Tensor& output,
                                     const torch::Tensor& k_cache,
                                     const torch::Tensor& v_cache,
-                                    const AttentionMetadata& attn_metadata,
-                                    const torch::Tensor* physical_block_table) {
+                                    const AttentionMetadata& attn_metadata) {
   query = query.view({-1, num_heads_, head_size_});
   output = output.view({-1, num_heads_, head_size_});
-
-  if (attn_metadata.is_chunked_prefill() && dcp_group_ != nullptr) {
-    CHECK(v_cache.defined()) << "DCP chunked prefill requires a value cache";
-    const int64_t num_tokens = query.size(/*dim=*/0);
-    dcp_chunked_prefill(query,
-                        key.view({num_tokens, num_kv_heads_, head_size_}),
-                        value.view({num_tokens, num_kv_heads_, head_size_}),
-                        output,
-                        k_cache,
-                        v_cache,
-                        attn_metadata,
-                        scale_,
-                        *dcp_group_);
-    return;
-  }
 
   if (attn_metadata.is_prefill()) {
     key = key.view({-1, num_kv_heads_, head_size_});
@@ -164,9 +122,7 @@ void AttentionImpl::prefill_forward(torch::Tensor& query,
         attn_metadata.fia_attn_mask.defined()
             ? std::make_optional(attn_metadata.fia_attn_mask)
             : std::nullopt,
-        physical_block_table != nullptr
-            ? std::make_optional(*physical_block_table)
-        : attn_metadata.block_table.defined()
+        attn_metadata.block_table.defined()
             ? std::make_optional(attn_metadata.block_table)
             : std::nullopt,
         attn_metadata.q_cu_seq_lens_host_,
@@ -184,24 +140,12 @@ void AttentionImpl::decoder_forward(torch::Tensor& query,
                                     torch::Tensor& output,
                                     const torch::Tensor& k_cache,
                                     const torch::Tensor& v_cache,
-                                    const AttentionMetadata& attn_metadata,
-                                    const torch::Tensor* physical_block_table) {
+                                    const AttentionMetadata& attn_metadata) {
   const int64_t max_query_len =
       util::max_query_len(attn_metadata.q_cu_seq_lens_host_);
-  if (dcp_group_ != nullptr) {
-    CHECK(v_cache.defined()) << "DCP decode requires a value cache";
-    query = query.view({-1, num_heads_, head_size_});
-    output = output.view({-1, num_heads_, head_size_});
-    dcp_decode(
-        query, output, k_cache, v_cache, attn_metadata, scale_, *dcp_group_);
-    return;
-  }
-
   query = query.view({-1, num_heads_, head_size_});
   output = output.view({-1, num_heads_, head_size_});
-  const torch::Tensor& block_table = physical_block_table != nullptr
-                                         ? *physical_block_table
-                                         : attn_metadata.block_table;
+  const torch::Tensor& block_table = attn_metadata.block_table;
   const torch::Tensor& tiling_data = attn_metadata.paged_attention_tiling_data;
   const torch::Tensor& mask = attn_metadata.paged_attention_mask;
   const bool has_tiling = tiling_data.defined();
@@ -248,7 +192,6 @@ void AttentionImpl::decoder_forward(torch::Tensor& query,
         query_ends,
         kv_seq_lens_vec,
         scale_,
-        /*dcp_group=*/nullptr,
         output,
         query_width > 1 && attn_metadata.is_causal ? attn_metadata.fia_attn_mask
                                                    : torch::Tensor(),

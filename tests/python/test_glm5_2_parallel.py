@@ -23,9 +23,9 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+import xllm_kernel
 
 from tests.python.model_config_test_utils import split_parallel_config
-from xllm.python import kernels
 from xllm.python.device_stream import get_device_stream
 from xllm.python.model_executor.forward_context import AclGraphExecutionState, ForwardContext, forward_context
 from xllm.python.model_loader import StateDictLike, W8A8WeightLoader
@@ -156,7 +156,7 @@ def test_glm_mlapo_requires_config_device_and_runtime_support(
         )
     )
     supports = MagicMock(return_value=runtime_supported)
-    monkeypatch.setattr(kernels, "supports_mla_preprocess_v2", supports, raising=False)
+    monkeypatch.setattr(xllm_kernel, "supports_mla_preprocess_v2", supports, raising=False)
 
     attention = glm5_2.Glm52MLAAttention.__new__(glm5_2.Glm52MLAAttention)
     attention.__dict__.update(cfg=cfg, _use_fused_mla_decode=device_type in ("npu", "privateuseone"))
@@ -191,7 +191,7 @@ def test_glm_mlapo_rejects_unsupported_projection_geometry(dimension: str) -> No
 
     attention = glm5_2.Glm52MLAAttention.__new__(glm5_2.Glm52MLAAttention)
     attention.__dict__.update(cfg=cfg, _use_fused_mla_decode=True)
-    with patch.object(kernels, "supports_mla_preprocess_v2", supports):
+    with patch.object(xllm_kernel, "supports_mla_preprocess_v2", supports):
         actual = attention._mlapo_enabled()
 
     assert actual is False
@@ -332,7 +332,7 @@ def test_glm_dsa_projections_precede_indexer(monkeypatch: pytest.MonkeyPatch, mo
         [],
         cp_context=cp_context,
     )
-    monkeypatch.setattr(kernels, "interleaved_rotary_embedding", lambda tensor, _cos, _sin: tensor)
+    monkeypatch.setattr(xllm_kernel, "interleaved_rotary_embedding", lambda tensor, _cos, _sin: tensor)
     monkeypatch.setattr(
         deepseek_v32,
         "matmul_ein_sum",
@@ -447,11 +447,11 @@ def test_glm_indexer_projection_overlap_matches_serial(
         value[..., 1::2] = odd * c + even * s
         return x
 
-    monkeypatch.setattr(kernels, "npu_inplace_partial_rotary_mul", _rope, raising=False)
-    monkeypatch.setattr(kernels, "lightning_indexer", _select, raising=False)
-    monkeypatch.setattr(kernels, "quant_lightning_indexer", _select, raising=False)
+    monkeypatch.setattr(xllm_kernel, "npu_inplace_partial_rotary_mul", _rope, raising=False)
+    monkeypatch.setattr(xllm_kernel, "lightning_indexer", _select, raising=False)
+    monkeypatch.setattr(xllm_kernel, "quant_lightning_indexer", _select, raising=False)
     monkeypatch.setattr(
-        kernels,
+        xllm_kernel,
         "dynamic_quant",
         lambda x: (x.round().to(torch.int8), torch.ones(x.shape[:-1], device=device)),
         raising=False,
@@ -751,7 +751,7 @@ def test_dynamic_attention_prepares_one_fused_qkv_projection() -> None:
     attention.indexer = None
 
     with patch.object(
-        kernels,
+        xllm_kernel,
         "prepare_quant_weight",
         side_effect=lambda weight: weight.transpose(0, 1).contiguous(),
         create=True,
@@ -801,7 +801,7 @@ def test_glm_weight_loader_reads_only_local_ep_experts(
         formatted_shapes.append(tuple(weight.shape))
         return weight
 
-    monkeypatch.setattr(kernels, "format_cast_nz", _format_cast_nz, raising=False)
+    monkeypatch.setattr(xllm_kernel, "format_cast_nz", _format_cast_nz, raising=False)
     model.load_weights([])
     loader = _RecordingLoader.latest
     assert loader is not None
@@ -969,7 +969,7 @@ def test_attn_dp_absorbs_only_weight_heads_and_preserves_owner_uv(dynamic: bool,
         else:
             projection.quant_bias.fill_(7)
     with (
-        patch.object(kernels, "prepare_quant_weight", side_effect=lambda weight: weight, create=True),
+        patch.object(xllm_kernel, "prepare_quant_weight", side_effect=lambda weight: weight, create=True),
         patch.object(attention, "_prepare_indexer_weights"),
     ):
         attention.process_weights_after_loading(owner_weight.double() if dynamic else None)
@@ -1123,8 +1123,8 @@ def test_load_experts_encodes_scales_without_cloning_nz_weights(monkeypatch) -> 
     moe = _make_mega_moe_layer()
     loader = _RecordingLoader(moe, [], tp_size=1, tp_rank=0)
     encode = MagicMock(side_effect=lambda scale, offset: torch.zeros(scale.shape, dtype=torch.int64))
-    monkeypatch.setattr(deepseek_v32.kernels, "encode_mega_moe_scale", encode, raising=False)
-    monkeypatch.setattr(deepseek_v32.kernels, "format_cast_nz", lambda tensor: tensor, raising=False)
+    monkeypatch.setattr(xllm_kernel, "encode_mega_moe_scale", encode, raising=False)
+    monkeypatch.setattr(xllm_kernel, "format_cast_nz", lambda tensor: tensor, raising=False)
     moe.load_experts(loader, "model.layers.0.mlp.experts.")
     assert moe.mega_moe_w13_scale.dtype == torch.int64
     assert moe.mega_moe_w2_scale.dtype == torch.int64

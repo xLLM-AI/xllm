@@ -178,7 +178,7 @@ class AscendSFADCPImpl:
         )
         if softmax_lse is None:
             return sfa_output
-        from xllm.python.kernels_npu.triton.dcp_packed_a2a import (
+        from xllm_kernel.ops.attention.dcp import (
             fused_dcp_lse_combine,
             pack_dcp_output_lse,
         )

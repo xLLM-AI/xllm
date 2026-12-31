@@ -42,12 +42,7 @@ class Qwen3HybridDecoderLayerModule : public torch::nn::Module {
                                 torch::Tensor& positions,
                                 const AttentionMetadata& attn_metadata,
                                 KVCache& kv_cache,
-                                const ModelParams& input_params,
-                                const torch::Tensor& mrope_cos_sin = {}) = 0;
-  virtual torch::Tensor build_mrope_cos_sin(
-      const torch::Tensor& positions) const {
-    return {};
-  }
+                                const ModelParams& input_params) = 0;
 };
 
 using Qwen3HybridDecoderLayerModulePtr =
@@ -69,11 +64,7 @@ class Qwen3HybridDecoderLayerImplBase : public Qwen3HybridDecoderLayerModule {
                         torch::Tensor& positions,
                         const AttentionMetadata& attn_metadata,
                         KVCache& kv_cache,
-                        const ModelParams& input_params,
-                        const torch::Tensor& mrope_cos_sin = {}) override;
-
-  torch::Tensor build_mrope_cos_sin(
-      const torch::Tensor& positions) const override;
+                        const ModelParams& input_params) override;
 
  protected:
   Qwen3NextAttention attention_{nullptr};

@@ -20,10 +20,10 @@ limitations under the License.
 #include <tuple>
 #include <unordered_map>
 
-#include "core/kernels/npu/aclnn/pytorch_npu_helper.hpp"
 #include "core/kernels/npu/xllm_ops/mega_gdn_constants.h"
 #include "core/kernels/npu/xllm_ops/xllm_ops_api.h"
 #include "core/platform/platform.h"
+#include "csrc/npu/aclnn/pytorch_npu_helper.hpp"
 #include "torch_npu/csrc/core/npu/NPUGuard.h"
 
 // libruntime.so exports this ABI; its declaration is outside the public CANN

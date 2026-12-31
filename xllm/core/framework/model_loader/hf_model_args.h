@@ -30,7 +30,7 @@ using ModelArgsAdapter = std::function<void(ModelArgs&, const JsonReader&)>;
 bool load_quant_cfg(const JsonReader& reader, QuantArgs& quant_args);
 
 bool load_hf_model_args(const std::filesystem::path& model_weights_path,
-                        const std::string& backend,
+                        bool multimodal,
                         ModelArgs* args,
                         JsonReader* checkpoint_config = nullptr);
 

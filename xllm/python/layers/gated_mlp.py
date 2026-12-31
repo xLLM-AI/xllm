@@ -18,8 +18,8 @@ from __future__ import annotations
 
 import torch
 import torch.nn as nn
+import xllm_kernel
 
-from xllm.python import kernels
 from xllm.python.layers.linear import ColumnParallelLinear, RowParallelLinear
 from xllm.python.model_loader import (
     ParallelLoadContext,
@@ -84,4 +84,4 @@ class GatedMLP(nn.Module):
         self.down_proj.process_weights_after_loading()
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        return self.down_proj(kernels.silu_and_mul(self.gate_up_proj(hidden_states)))
+        return self.down_proj(xllm_kernel.silu_and_mul(self.gate_up_proj(hidden_states)))

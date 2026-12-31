@@ -21,7 +21,7 @@ limitations under the License.
 Python 执行器将模型语义与硬件执行分离，保持单向依赖：
 
 ```text
-models  ->  layers  ->  kernels
+models  ->  layers  ->  xllm_kernel
         model_executor 协调执行
         distributed 负责并行通信
 ```
@@ -34,84 +34,45 @@ models  ->  layers  ->  kernels
 
 ### `layers/`
 
-提供可复用的神经网络层，并管理参数。简单 layer 直接调用当前平台的 `kernels`。
+提供可复用的神经网络层，并管理参数。简单 layer 直接调用 `xllm_kernel` 提供的算子。
 当不同设备需要不同的算子边界、参数布局、持久工作区或计算图生命周期时，复杂模型可以
 分别实现 `layers/<device>/<model>/`。
 
 Qwen3.5 是这种组织方式的示例：共用模型入口，在构造时一次性选择 CUDA 或 NPU 的
 decoder layer 实现。后端选择不能进入前向计算的热路径，各平台的 layer 包也不能互相导入。
 
-### `kernels_<device>/`
+### 设备算子与运行时绑定
 
-每个平台拥有独立的硬件 kernel 包，与 C++ 的 `xllm/core/kernels/` 划分对应：
+模型和层使用 `import xllm_kernel`，运行时初始化后即可调用
+`xllm_kernel.rms_norm(hidden, weight, eps)` 等算子。worker 在启动时选择设备实现。
 
-```text
-kernels_cuda/
-kernels_npu/
-```
+| 设备 | 后端模块 | 源码位置 |
+| --- | --- | --- |
+| NPU | `xllm_kernel` | `xllm-kernel/python/xllm_kernel/ops/`、`xllm-kernel/csrc/npu/` |
+| CUDA | `xllm.python.kernels_cuda` | `xllm/python/kernels_cuda/` |
 
-各平台包的实现彼此独立，不互相导入。runtime 初始化会把当前平台包发布为
-`xllm.python.kernels`，不同入口的初始化流程见[导入与初始化](#导入与初始化)。
+各算子族用 `OPERATIONS` 声明算子契约。worker 启动时将公开接口导出到 `xllm_kernel`，
+并按设备、依赖和执行模式为每个可用算子选择一个实现。模型也可以从 `xllm_kernel.ops`
+下的算子族直接导入公开接口。`setup.py` 把 `xllm_kernel` 和 xLLM 一起打包。
 
-通用 layer 和平台专属 layer 都可以通过 `from xllm.python import kernels` 使用初始化时
-选定的平台包。平台专属 layer 在选定设备后导入，其 API 可以遵循该平台的原生算子融合边界。
-`setup.py` 只打包与 `--device` 对应的 kernel 包。xLLM 的构建平台多于 Python 执行器
-支持的平台；没有对应 kernel 包时，其余 `xllm.python` 内容仍会打包，但为该平台初始化
-Python runtime 时会报错。
+执行器持有前向上下文、图工作区、通信组和注意力缓存。算子只接收执行所需的参数。
+当 KV 长度保存在设备上时，执行器为每次前向创建一个
+`xllm_kernel.ops.attention.fia.paged.PagedFIA`，传入物理页表、长度、
+`causal`、`sliding_window` 和图执行资源。算子包负责滑窗选页、构造并跨层复用掩码，
+在任务捕获前将掩码传给 FIA。
 
-`model_executor/executor.py` 独立选择 attention 后端和计算图 runner。attention 后端
-持有跨执行步骤的状态，例如 wrapper、工作区和缓存计划，生命周期由 executor 管理；
-kernel 包则导出无状态函数，因此 attention 后端的选择由 executor 负责。
+### DSL 与 AOT 的依赖关系
 
-同级模块使用相对导入，跨包使用以 `xllm` 为根的绝对导入。
-
-平台包负责其硬件相关内容：
-
-- Triton、FlashInfer 和厂商库的调用入口，按框架放入 `triton/`、`flashinfer/` 等子目录；
-- Python 实现算子的 `torch.library.custom_op` 注册和张量修改声明；
-- kernel 所需的权重布局。
-
-TileLang、Triton、FlashInfer 等较重的调用实现保持在语义算子函数内部延迟导入，
-构建工具显式导入底层 DSL 模块的情况除外。
-
-NPU 包包含两个独立的底层实现库：
-
-```text
-kernels_npu/
-├── tilelang/
-└── triton/
-```
-
-它们只依赖各自的 DSL、框架和内部辅助模块，不导入 NPU 语义 API、
-`torch.ops.xllm_ops`、AOT 编译器或 xLLM 原生扩展。因此 C++ 构建工具可以在
-xLLM 二进制尚未生成时导入同一份 Python DSL 实现。
-
-### Python DSL 归属与 AOT 复用
-
-`kernels_npu/tilelang/` 和 `kernels_npu/triton/` 拥有 Python DSL 源码。
-底层模块包含程序构造器、JIT 调用入口、实现内部的校验，以及参考实现和调试辅助函数。
-运行时语义模块可以调用这些底层模块，底层模块不能反向依赖语义包。
-
-Ascend TileLang AOT 适配器位于 `xllm/compiler/tilelang/targets/ascend/aot/`，
-只负责构建元数据和编译转换，例如 kernel family 注册、分发 schema、特化、导出 ABI
-及源码生成。AOT 适配器从 `kernels_npu/tilelang/` 导入程序构造器，不应拥有或复制
-DSL kernel 主体。
-
-允许的依赖方向是：
-
-```text
-kernels_npu 语义 API  ->  kernels_npu/{tilelang,triton}
-Ascend TileLang 编译器  ->  kernels_npu/tilelang
-kernels_npu/{tilelang,triton}  ->  仅依赖 DSL/框架
-```
-
-构建工具直接导入具体的底层 DSL 模块，不导入 `kernels_npu` 语义 API，也不调用
-`initialize_runtime()`。构建期和运行期行为不通过环境变量切换。
+NPU 的 TileLang 与 Triton 源码位于各算子族中。例如，`pack_uniform_decode_tokens`
+的 AOT 适配器复用 `xllm_kernel.ops.speculative._tilelang` 下的程序构造器。
+`xllm/compiler/tilelang/targets/ascend/aot/` 中的描述文件负责特化、
+调度字段和导出 ABI。`xllm/core/kernels/npu/tilelang/` 中的 C++ 封装调用编译产物。
+构建工具直接导入 DSL，无需启动模型执行器或加载原生扩展。
 
 ### 各平台的 kernel API
 
-每个平台包独立定义公开 API，并在自己的 `__all__` 中声明。各平台不必导出相同名称：
-模型和 layer 复用稳定的 `xllm.python.kernels` 绑定，由当前平台提供其支持模型所需的算子。
+每个后端在 `__all__` 中声明自己支持的函数。算子包在准备完成后把当前后端的函数
+导出到 `xllm_kernel`。不同设备可以提供不同的函数集合。
 
 已有的未实现函数如果通过明确的 `NotImplementedError` 提供诊断，可以保留；新增算子
 不需要在其他平台添加对应的占位实现。`model_platform_support.py` 记录模型与平台的
@@ -150,26 +111,17 @@ server 启动时已经具备原生代码，随后才嵌入 Python；构建流程
 
 ### 公共 runtime 初始化
 
-`initialize_runtime()` 要求原生算子已经注册，不负责加载 `xllm_export`。
-它选择平台包，调用该包的 `_initialize_runtime()` 钩子，再同时设置
-`xllm.python.kernels` 属性和 `sys.modules` 中的对应条目。磁盘上没有 `kernels/`
-目录，这些导入方式指向同一个已选定的平台包。
+注册原生算子并初始化设备后，worker 调用 `initialize_runtime()`。
+在 NPU 上，`xllm_kernel.initialize()` 默认导出公开接口并准备全部可用算子，每个解释器只绑定一次。
+在 CUDA 上，worker 将仅随 CUDA wheel 分发的 `xllm.python.kernels_cuda`
+传给 `xllm_kernel.bind_model_ops()`。
+模型加载、权重准备和进程组初始化由各自的运行时组件完成。
 
-NPU 初始化按照 `_EXPORTS` 导入语义模块并发布函数。CUDA 在导入平台包时加载 Python 算子封装。
+### 构建阶段的 AOT 编译
 
-每个解释器在成功初始化后复用现有状态。模型创建、权重加载和进程组配置分别进行；
-各 worker 或 pytest 进程拥有各自的初始化状态。
-
-### 构建阶段：`setup.py` 与 AOT 编译
-
-NPU 的 `setup.py build` 在 C++ 构建前执行 TileLang AOT 编译。AOT 适配器导入
-`kernels_npu.tilelang.fused_gdn_gating` 等 DSL 模块，Python 会先执行父包，但这条路径不会初始化
-runtime。随后构建引擎、暂存 Python 包及平台资源，再构建 `export_module`。
-`bdist_wheel` 将暂存产物打包。
-
-NPU 包必须在这里延迟导入语义模块：`activation` 等模块会在导入时绑定
-`torch.ops.xllm_ops` 函数。如果立即导入它们，就会提前要求构建尚未产出的原生算子。
-当前通过 `_EXPORTS` 实现这种延迟绑定。AOT 编译不运行 pytest，也不会加载其 `conftest.py`。
+`setup.py` 在 C++ 构建前运行 TileLang AOT 编译。例如 `pack_uniform_decode_tokens` 描述文件直接导入
+`xllm_kernel.ops.speculative._tilelang._pack_uniform_decode_tokens`。导入父包不会触发设备初始化。
+随后构建算子扩展和引擎，打包 Python 模块与设备资源。
 
 ### xLLM server 使用 embedded Python
 
@@ -230,24 +182,21 @@ layer 的修改。修改 C++ 或编译为原生 AOT 产物的 Python DSL kernel 
 
 ## 新增算子
 
-1. 在对应平台包的框架子目录中添加实现。Python DSL 实现如果由 JIT runtime 和原生
-   AOT 构建共用，应保持独立。
-2. 原生构建使用 TileLang 实现时，在 `xllm/compiler/tilelang/targets/ascend/aot/`
-   添加薄适配器，不复制 DSL 程序主体。
-3. 在平台对应的算子模块及包导出中绑定名称：NPU 更新 `_EXPORTS`，CUDA 更新显式导入，
-   并更新 `__all__`。需要接入 PyTorch 算子分发时，使用 `torch.library.custom_op` 注册，
-   并在 schema 中声明对输入张量的修改。
-4. 添加该平台的底层数值测试和计算图捕获及回放测试。不为对齐导出列表而在其他平台添加占位实现。
-5. 算子改变模型支持范围时，更新 `model_platform_support.py`。
-6. 确认依赖仍然从 models 经 layers 指向 kernels，没有反向依赖。
+1. 在 `xllm-kernel/python/xllm_kernel/ops/` 对应算子族声明 NPU 契约并注册实现。
+   把算子加入该组的 `OPERATIONS` 元组，worker 自动导出组内同名公开函数。如果没有同名函数，
+   则直接导出选中的实现。
+2. Python 使用的 NPU 原生实现放在 `xllm-kernel/csrc/npu/`，其中 ACLNN 封装放在 `aclnn/` 子目录。
+   按使用方更新 CMake 和 `xllm-kernel/setup.py`。
+   仅供 LibTorch 组图的算子与 AOT 封装留在 `xllm/core/kernels/npu/`。
+   AOT 描述文件直接复用 DSL。Torch schema 要准确声明输入修改和输出别名。
+3. 在 `xllm-kernel/test/npu/` 验证数值、状态修改和图回放，在 `tests/python/` 验证模型接入。
+   设备支持范围变化时更新 `model_platform_support.py`。
 
 ## 新增平台
 
-1. 在现有平台包旁创建 `kernels_<device>/`，实现该平台首批模型所需的 API。
-2. 保持包独立：管理自己的导出，不导入其他平台包。
-3. 修改 `xllm-kernel/python/xllm_kernel/platform.py` 中的 `Platform`，扩展 `PlatformEnum` 和
-   `_torch_device_type()`，使其识别 `<device>`；在 `xllm.python.initialize_runtime()`
-   中增加对应分支。
-4. `python setup.py build --device <device>` 随后会暂存该包。
-   对应包尚不存在时，该设备的构建会记录已有平台包，并且不打包任何平台 kernel 包。
-5. 只有平台路径通过功能测试后，才在 `model_platform_support.py` 中标记模型支持该平台。
+1. 在 `xllm-kernel/python/xllm_kernel/platform.py` 中扩展 `PlatformEnum` 和
+   `_torch_device_type()`，让 `Platform` 能够识别目标设备。
+2. 在 `xllm_kernel.ops` 中注册目标设备的实现，按模型需要组织导出，保持平台依赖相互独立。
+3. 在 worker 启动时准备设备算子，将后端模块传给 `xllm_kernel.bind_model_ops()`。
+4. 用 `python setup.py build --device <device>` 检查安装包内容。功能测试通过后，
+   在 `model_platform_support.py` 中标记模型支持该平台。

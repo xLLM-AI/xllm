@@ -246,6 +246,30 @@ class TestVmmKVPageAllocator final : public VmmKVPageAllocator {
     }
   }
 
+  // Limit a single window to already backed IDs to exercise page pressure
+  // independently of the number of free logical blocks.
+  bool reserve_blocks(const std::string&,
+                      std::vector<VmmKVBlocks> ranks) override {
+    const auto& ids = ranks.at(0).at(0).block_ids;
+    if (std::ranges::any_of(
+            ids, [this](int32_t id) { return id > last_backed_id; })) {
+      return false;
+    }
+    mapped_window.insert(ids.begin(), ids.end());
+    return true;
+  }
+
+  bool release_blocks(const std::string&,
+                      std::vector<VmmKVBlocks> ranks) override {
+    for (const int32_t id : ranks.at(0).at(0).block_ids) {
+      mapped_window.erase(id);
+    }
+    return true;
+  }
+
+  int32_t last_backed_id = 0;
+  std::unordered_set<int32_t> mapped_window;
+
   void trim_kv_cache(const std::string& /*model_id*/,
                      int32_t /*dp_rank*/) override {}
 
@@ -1047,6 +1071,50 @@ TEST(CompositeBlockManagerTest, SlidingWindowPreservesSpeculativeHistory) {
   EXPECT_EQ(leaf.num_used_blocks(), 3u);
   EXPECT_EQ(sequence.kv_cache_tokens_num(), 13u);
   manager.deallocate_for_sequence(&sequence);
+}
+
+TEST(CompositeBlockManagerTest, VirtualWindowWaitsForRollbackAndLastReader) {
+  auto options = window_only_options(/*num_blocks=*/8);
+  options.enable_vmm_kvcache(true).num_speculative_tokens(2);
+  TestVmmKVPageAllocator allocator(/*dp_size=*/1);
+  allocator.last_backed_id = 4;
+  CompositeBlockManager manager(
+      build_composite_partitions(options, /*dp_rank=*/0, &allocator), options);
+  manager.reserve_virtual_memory_padding_blocks();
+  Sequence sequence = MakeTestSequence(0, std::vector<int32_t>(20, 7));
+  ASSERT_TRUE(manager.allocate_sequence(&sequence, 16));
+  auto& state = sequence.kv_state();
+  const int32_t first = state.blocks(BlockType::SWA).front().id();
+  const auto original = allocator.mapped_window;
+  ASSERT_EQ(original.size(), 5u);
+
+  // The first block is still needed if two speculative tokens are rejected.
+  state.set_kv_cache_tokens_num(12);
+  EXPECT_FALSE(manager.allocate_sequence(&sequence, 20));
+  EXPECT_EQ(allocator.mapped_window, original);
+  EXPECT_EQ(state.blocks(BlockType::SWA).front().id(), first);
+  EXPECT_EQ(state.num_blocks(BlockType::SWA), 4u);
+
+  {
+    BatchState batch;
+    batch.add(&sequence, 4);
+    batch.prepare_batch_input();
+    state.set_kv_cache_tokens_num(13);
+    // The rollback boundary moved, but the forward still owns the old ID.
+    EXPECT_FALSE(manager.allocate_sequence(&sequence, 20));
+    EXPECT_EQ(allocator.mapped_window, original);
+    EXPECT_EQ(state.blocks(BlockType::SWA).front().id(), first);
+  }
+
+  // Mapping a fresh ID still fails. Retry with the expired, backed block.
+  ASSERT_TRUE(manager.allocate_sequence(&sequence, 20));
+  const auto window = state.blocks(BlockType::SWA);
+  ASSERT_EQ(window.size(), 5u);
+  EXPECT_FALSE(window.front().is_valid());
+  EXPECT_EQ(window.back().id(), first);
+  EXPECT_EQ(allocator.mapped_window, original);
+  manager.deallocate_for_sequence(&sequence);
+  EXPECT_EQ(allocator.mapped_window, (std::unordered_set<int32_t>{0}));
 }
 
 TEST(CompositeBlockManagerTest, SlidingWindowShortagePreservesSharedHistory) {

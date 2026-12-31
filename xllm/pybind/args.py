@@ -33,6 +33,15 @@ class ArgumentParser:
         self.parser = argparse.ArgumentParser()
         self.parser.add_argument("--model", type=str, help='"Name or path of the huggingface model to use."')
         self.parser.add_argument(
+            "--language_model_only",
+            nargs="?",
+            const=True,
+            default=False,
+            type=_str_to_bool,
+            help="Load only the language model from a multimodal checkpoint.",
+        )
+        self.parser.add_argument("--model_impl", default="", help="Model executor implementation, e.g. python.")
+        self.parser.add_argument(
             "--extension_impl", type=str, default="", help="Named native extension family for this instance."
         )
         self.parser.add_argument(

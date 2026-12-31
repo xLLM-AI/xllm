@@ -2,7 +2,7 @@
 title: "Ascend NPU 上的 TileLang Kernel 开发"
 ---
 
-本文使用生产路径中的 `fused_gdn_gating` 介绍 Ascend TileLang AOT 开发方式。构建和测试命令应在 NPU 容器内、仓库根目录执行。
+本文使用生产路径中的 `pack_uniform_decode_tokens` 介绍 Ascend TileLang AOT 开发方式。构建和测试命令应在 NPU 容器内、仓库根目录执行。
 
 ## 1. 定位实现
 
@@ -10,12 +10,12 @@ title: "Ascend NPU 上的 TileLang Kernel 开发"
 
 | 层次 | 文件 |
 | --- | --- |
-| 共享 TileLang DSL | `xllm-kernel/python/xllm_kernel/ops/attention/gdn/_tilelang/_fused_gdn_gating.py` |
-| AOT 设置和 Python 精度验证 | `xllm/python/kernels_npu/tilelang/fused_gdn_gating.py` |
-| AOT 描述 | `xllm/compiler/tilelang/targets/ascend/aot/fused_gdn_gating.py` |
-| C++ runtime wrapper | `xllm/core/kernels/npu/tilelang/fused_gdn_gating_wrapper.cpp` |
+| TileLang DSL | `xllm-kernel/python/xllm_kernel/ops/speculative/_tilelang/_pack_uniform_decode_tokens.py` |
+| 支持的查询宽度和编译配置 | `xllm-kernel/python/xllm_kernel/_tilelang_config.py` |
+| AOT 描述 | `xllm/compiler/tilelang/targets/ascend/aot/pack_uniform_decode_tokens.py` |
+| C++ runtime wrapper | `xllm/core/kernels/npu/tilelang/pack_uniform_decode_tokens_wrapper.cpp` |
 
-`xllm_kernel.ops.attention.gdn.tilelang` 中的 Python runtime adapter 使用 JIT 编译，xLLM C++ runtime 使用 AOT 目标文件和生成的 registry。两条路径共享 DSL，但构建流程不同。
+`xllm/core/runtime/mtp_worker_impl.cpp` 中的 MTP worker 将起始 token 和草稿 token 写入解码缓冲区。C++ wrapper 从生成的注册表中选择已编译的算子。
 
 原有的 `rope`、`shared_linear_state_indices`、`fused_sigmoid_gating_delta_rule` 和 `chunk_gated_delta_rule_fwd_h` AOT 实现已移除。新增 kernel 或 specialization 时，应参考仍在使用的描述文件。
 
@@ -36,26 +36,21 @@ title: "Ascend NPU 上的 TileLang Kernel 开发"
 - `generate_source(...)`：将 DSL 降低为 Ascend-C 源码；
 - `DEPENDENCY_MODULES`：源码变化时需要使构建缓存失效的依赖模块。
 
-`fused_gdn_gating` 的 dispatch 字段是 `batch_size`、`num_heads` 和 `dtype`，variant 名称如 `bs2_nh32_bf16`。描述文件同时导入共享 DSL 和仓库内的 AOT 设置，两者都应列入 `DEPENDENCY_MODULES`。
+`pack_uniform_decode_tokens` 按 `query_width` 选择编译版本。宽度 4、5 和 6 分别对应 `token_w4`、`token_w5` 和 `token_w6`。将 DSL 和工具模块列入 `DEPENDENCY_MODULES`。
 
 当前 lowering 的核心调用如下：
 
 ```python
 tilelang.disable_cache()
-tilelang_kernel = build_fused_gdn_gating_kernel(
-    batch_size=batch_size,
-    compile_max_batch=DEFAULT_MAX_BATCH,
-    num_heads=num_heads,
-    vec_core_num=MAX_VEC_CORE_NUM,
-)
-with tilelang.tvm.transform.PassContext(opt_level=3, config=GDN_GATING_PASS_CONFIGS):
-    kernel = tilelang.engine.lower(tilelang_kernel)
-return kernel.kernel_source
+kernel = build_pack_uniform_decode_tokens_kernel(query_width)
+with tilelang.tvm.transform.PassContext(opt_level=3, config=tilelang_utils.DEFAULT_ASCEND_PASS_CONFIGS):
+    lowered = tilelang.engine.lower(kernel)
+return lowered.kernel_source
 ```
 
 扩展时沿用现有描述文件的导入和校验。Runtime ABI 必须与 lowering 对齐：每个 runtime 参数都应参与 kernel 计算，否则应从接口移除。
 
-编译期 dispatch 字段与 runtime 维度职责不同。这个 kernel 根据已编译的 batch-size specialization 选择 launch 配置，同时在 runtime 传入实际 batch 长度。修改这些值前，应同时检查描述文件和 wrapper。
+Wrapper 按查询宽度选择编译版本，在运行时传入批大小。例如，3 个草稿 token 加 1 个起始 token 对应 `token_w4`。
 
 ## 4. 生成并检查产物
 
@@ -68,7 +63,7 @@ python xllm/compiler/tilelang_launcher.py compile-kernels \
   --target ascend \
   --device a2 \
   --output-root .tmp/tilelang_debug \
-  --kernels fused_gdn_gating \
+  --kernels pack_uniform_decode_tokens \
   --force
 ```
 
@@ -76,9 +71,9 @@ python xllm/compiler/tilelang_launcher.py compile-kernels \
 
 重点检查：
 
-- `.tmp/tilelang_debug/targets/ascend/fused_gdn_gating/bs2_nh32_bf16/fused_gdn_gating_bs2_nh32_bf16_kernel.cpp`：生成的 Ascend-C 源码；
-- `.tmp/tilelang_debug/targets/ascend/fused_gdn_gating/registry.inc`：runtime dispatch 类型、条目及导出 ABI；
-- `.tmp/tilelang_debug/targets/ascend/fused_gdn_gating/manifest.json`：目标文件路径和完整 variant 记录。
+- `.tmp/tilelang_debug/targets/ascend/pack_uniform_decode_tokens/token_w4/pack_uniform_decode_tokens_token_w4_kernel.cpp`：生成的 Ascend-C 源码；
+- `.tmp/tilelang_debug/targets/ascend/pack_uniform_decode_tokens/registry.inc`：runtime dispatch 类型、条目及导出 ABI；
+- `.tmp/tilelang_debug/targets/ascend/pack_uniform_decode_tokens/manifest.json`：目标文件路径和完整 variant 记录。
 
 比较代码生成结果时，先保存修改前的源码，修改 DSL 后用 `--force` 重新生成，再比较两份源码。调试产物应与主构建目录分开。
 
@@ -87,23 +82,23 @@ python xllm/compiler/tilelang_launcher.py compile-kernels \
 在 `xllm/core/kernels/npu/tilelang/tilelang_ops_api.h` 声明公开接口。Wrapper 通过 CMake 定义的宏包含生成的 registry：
 
 ```cpp
-#ifndef XLLM_TL_FUSED_GDN_GATING_REGISTRY_INC
-#error "XLLM_TL_FUSED_GDN_GATING_REGISTRY_INC is not defined"
+#ifndef XLLM_TL_PACK_UNIFORM_DECODE_TOKENS_REGISTRY_INC
+#error "XLLM_TL_PACK_UNIFORM_DECODE_TOKENS_REGISTRY_INC is not defined"
 #endif
 
-#include XLLM_TL_FUSED_GDN_GATING_REGISTRY_INC
+#include XLLM_TL_PACK_UNIFORM_DECODE_TOKENS_REGISTRY_INC
 ```
 
-Specialization 类型、kernel 函数类型、构造函数、查找函数和可用 variant 名称由 registry 生成。使用 `make_fused_gdn_gating_specialization(...)` 和 `find_fused_gdn_gating_kernel_entry(...)`，不要手写重复定义。Dtype 转换使用共享的 `to_tilelang_dtype(...)`。
+Specialization 类型、kernel 函数类型、构造函数、查找函数和可用 variant 名称由 registry 生成。使用 `make_pack_uniform_decode_tokens_specialization(...)` 和 `find_pack_uniform_decode_tokens_kernel_entry(...)`，不要手写重复定义。Dtype 转换使用共享的 `to_tilelang_dtype(...)`。
 
-Wrapper 负责输入检查、选择支持的 specialization、分配输出、获取 NPU stream 和发起 launch。参数顺序必须与 DSL 生成的 ABI 一致。执行阶段的意外失败应遵循现有 runtime 的失败处理契约。
+Wrapper 校验输入张量，选择编译版本并在当前 NPU 流上启动算子。此算子直接写入调用方的持久缓冲区。参数顺序必须与 DSL 生成的 ABI 一致。
 
 在 `xllm/core/kernels/npu/tilelang/CMakeLists.txt` 注册 wrapper：
 
 ```cmake
 tilelang_register_runtime_kernel(
-  NAME fused_gdn_gating
-  WRAPPER_SRCS fused_gdn_gating_wrapper.cpp
+  NAME pack_uniform_decode_tokens
+  WRAPPER_SRCS pack_uniform_decode_tokens_wrapper.cpp
 )
 ```
 
@@ -115,26 +110,17 @@ CMake 读取 `manifest.json`、链接目标文件并定义 registry include 宏�
 
 ```bash
 python -m py_compile \
-  xllm/python/kernels_npu/tilelang/fused_gdn_gating.py \
-  xllm/compiler/tilelang/targets/ascend/aot/fused_gdn_gating.py
+  xllm-kernel/python/xllm_kernel/ops/speculative/_tilelang/_pack_uniform_decode_tokens.py \
+  xllm/compiler/tilelang/targets/ascend/aot/pack_uniform_decode_tokens.py
 ```
 
-直接导出源码并运行 Python 精度验证时，使用模块方式执行：
-
-```bash
-cd xllm
-PYTHONPATH="$PWD:$PWD/..:$PWD/../xllm-kernel/python" \
-  python -m compiler.tilelang.targets.ascend.aot.fused_gdn_gating \
-  --output ../.tmp/fused_gdn_gating.cpp --ref-num-heads-list 16 32 48 64 128
-```
-
-只生成源码而不执行 NPU 精度验证时，传入 `--skip-ref-check`。执行前确保输出目录存在。
+Wrapper 测试在 NPU 上验证支持的查询宽度和打包结果。
 
 回到仓库根目录构建安装，然后运行对应 wrapper 测试：
 
 ```bash
 python setup.py install --device npu
-python setup.py test --test-name fused_gdn_gating_wrapper_test --device npu
+python setup.py test --test-name pack_uniform_decode_tokens_wrapper_test --device npu
 ```
 
 执行设备测试前先确认所选 NPU 空闲。测试应通过生产入口覆盖支持的形状、精度和 runtime dispatch 行为。修改 C++ 文件后，使用仓库 `.clang-format` 和 clang-format 20.1.6 格式化。

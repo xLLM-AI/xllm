@@ -16,9 +16,10 @@ limitations under the License.
 #include <torch/torch.h>
 
 #include <algorithm>
+#include <optional>
 #include <tuple>
 
-#include "core/kernels/npu/aclnn/pytorch_npu_helper.hpp"
+#include "csrc/npu/aclnn/pytorch_npu_helper.hpp"
 #include "xllm_ops_api.h"
 
 namespace xllm::kernel::npu {
@@ -53,8 +54,8 @@ moe_init_routing_v3(const torch::Tensor& x,
   torch::Tensor expanded_scale =
       torch::empty({output_tokens}, x.options().dtype(torch::kFloat32));
 
-  const c10::optional<torch::Tensor> scale = c10::nullopt;
-  const c10::optional<torch::Tensor> offset = c10::nullopt;
+  const std::optional<torch::Tensor> scale = std::nullopt;
+  const std::optional<torch::Tensor> offset = std::nullopt;
   constexpr int64_t kDropPadMode = 0;
   constexpr int64_t kExpertCapacity = -1;
   constexpr int64_t kExpertTokensNumTypeKeyValue = 2;

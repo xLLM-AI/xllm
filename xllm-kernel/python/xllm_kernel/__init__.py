@@ -14,6 +14,9 @@
 
 """Python kernel contracts for xLLM; import does not load Torch or a device SDK."""
 
+from collections.abc import Mapping
+from types import ModuleType
+
 from xllm_kernel.ops.normalization import prepare_rms_norm
 from xllm_kernel.platform import CpuArchEnum, Platform, PlatformEnum, current_platform
 from xllm_kernel.registry import register_kernel
@@ -25,9 +28,20 @@ __all__ = [
     "CpuArchEnum",
     "Platform",
     "PlatformEnum",
+    "bind_model_ops",
     "current_platform",
     "initialize",
     "prepare_rms_norm",
     "register_kernel",
     "select_kernel",
 ]
+
+
+def bind_model_ops(backend: ModuleType) -> None:
+    """Expose the CUDA model API after device preparation."""
+    _publish({name: getattr(backend, name) for name in backend.__all__})
+
+
+def _publish(exports: Mapping[str, object]) -> None:
+    globals().update(exports)
+    __all__.extend(exports)

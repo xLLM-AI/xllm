@@ -25,13 +25,13 @@ limitations under the License.
 #include "llm/minimax_m3_dspark.h"      // IWYU pragma: keep
 #include "llm/qwen3.h"                  // IWYU pragma: keep
 #include "llm/qwen3_5.h"                // IWYU pragma: keep
-#include "llm/qwen3_5_mtp.h"            // IWYU pragma: keep
+#include "llm/qwen3_5_mtp_args.h"       // IWYU pragma: keep
 #include "llm/qwen3_moe.h"              // IWYU pragma: keep
-#include "llm/qwen3_next.h"             // IWYU pragma: keep
 #include "models/llm/glm_loop.h"        // IWYU pragma: keep
 #include "models/npu_model_metadata.h"  // IWYU pragma: keep
 #include "vlm/deepseek_ocr.h"           // IWYU pragma: keep
 #include "vlm/glm5_next_vlm.h"          // IWYU pragma: keep
+#include "vlm/qwen2_5_vl.h"             // IWYU pragma: keep
 #include "vlm/qwen3_5.h"                // IWYU pragma: keep
 #include "vlm/qwen3_vl.h"               // IWYU pragma: keep
 

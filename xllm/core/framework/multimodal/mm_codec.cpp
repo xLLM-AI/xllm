@@ -13,7 +13,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
-#include "mm_codec.h"
+#include "core/framework/multimodal/mm_codec.h"
 
 #include <algorithm>
 #include <cmath>
@@ -301,41 +301,68 @@ class MemoryVideoReader : public MemoryMediaReader {
     }
   }
 
-  bool init(VideoMetadata& metadata) {
+  bool read(torch::Tensor& tensor,
+            VideoMetadata& metadata,
+            const VideoFrameSampler* sampler) {
     if (!MemoryMediaReader::init(AVMEDIA_TYPE_VIDEO)) {
       return false;
     }
 
-    // init VideoMetadata
-    AVStream* st = fmt_ctx_->streams[stream_index_];
-    AVRational r =
+    const AVStream* st = fmt_ctx_->streams[stream_index_];
+    const AVRational rate =
         st->avg_frame_rate.num ? st->avg_frame_rate : st->r_frame_rate;
-    metadata.fps = (r.num && r.den) ? av_q2d(r) : 0.0;
-    metadata.total_num_frames = 0;
-    metadata.duration = 0.0;
-    return true;
-  }
+    metadata = {};
+    metadata.fps = (rate.num && rate.den) ? av_q2d(rate) : 0.0;
 
-  bool read(torch::Tensor& tensor, VideoMetadata& metadata) {
-    CHECK(frames_.empty()) << "frames is not cleared before read";
+    // Bound speculative allocations by the demuxer's index, not just a frame
+    // count from the header. Budgeted readers still charge every frame.
+    if (sampler && !reserve_ && metadata.fps > 0.0 && st->nb_frames > 0 &&
+        st->nb_frames <= avformat_index_get_entries_count(st)) {
+      metadata.total_num_frames = static_cast<int32_t>(st->nb_frames);
+      metadata.duration = metadata.total_num_frames / metadata.fps;
+      indices_ = sampler->sample_frames(metadata);
+      if (indices_.defined() && indices_.numel() == 0) {
+        indices_.reset();
+      }
+    }
 
-    if (!decode()) {
+    if (!decode() || frame_count_ == 0) {
       return false;
     }
-    if (frames_.empty()) {
-      return false;
-    }
 
-    tensor = torch::stack(frames_);  // [T,C,H,W]
-    metadata.total_num_frames = static_cast<int32_t>(frames_.size());
-    metadata.duration =
-        (metadata.fps > 0.0)
-            ? static_cast<double>(metadata.total_num_frames) / metadata.fps
-            : 0.0;
+    if (indices_.defined()) {
+      // Container frame counts are hints. Only a complete decode (including
+      // delayed frames) can confirm the indices used for sampling.
+      if (frame_count_ != metadata.total_num_frames) {
+        selected_.reset();
+        MemoryVideoReader full(mc_.mem_ptr, mc_.size, reserve_);
+        return full.read(tensor, metadata, /*sampler=*/nullptr);
+      }
+      if (next_sample_ != indices_.numel()) {
+        return false;
+      }
+      tensor = std::move(selected_);
+      metadata.frame_indices = std::move(indices_);
+    } else {
+      tensor = torch::stack(frames_);
+    }
+    metadata.total_num_frames = frame_count_;
+    metadata.duration = metadata.fps > 0.0 ? frame_count_ / metadata.fps : 0.0;
     return true;
   }
 
   bool handle_frame(AVFrame* f) override {
+    // Both output layouts require a fixed frame size.
+    if (rgb_frame_ &&
+        (rgb_frame_->width != f->width || rgb_frame_->height != f->height)) {
+      return false;
+    }
+    const int32_t index = frame_count_++;
+    if (indices_.defined() &&
+        (next_sample_ == indices_.numel() ||
+         indices_.data_ptr<int64_t>()[next_sample_] != index)) {
+      return true;
+    }
     if (reserve_ && !reserve_(static_cast<size_t>(f->width) * f->height * 3)) {
       return false;
     }
@@ -354,21 +381,12 @@ class MemoryVideoReader : public MemoryMediaReader {
       if (!sws_ctx_) {
         return false;
       }
-    }
 
-    // use an FFmpeg-allocated frame so sws_scale writes into a buffer with the
-    // correct padded linesize
-    if (!rgb_frame_) {
+      // sws_scale needs the padded linesize of an FFmpeg-allocated frame.
       rgb_frame_ = av_frame_alloc();
       if (!rgb_frame_) {
         return false;
       }
-    }
-
-    // (re)allocate the RGB buffer when input changes
-    if (rgb_frame_->width != f->width || rgb_frame_->height != f->height ||
-        rgb_frame_->format != AV_PIX_FMT_RGB24 || !rgb_frame_->data[0]) {
-      av_frame_unref(rgb_frame_);
       rgb_frame_->format = AV_PIX_FMT_RGB24;
       rgb_frame_->width = f->width;
       rgb_frame_->height = f->height;
@@ -396,17 +414,29 @@ class MemoryVideoReader : public MemoryMediaReader {
     const int64_t W = f->width;
     const int64_t src_ls = rgb_frame_->linesize[0];
 
-    auto rgb = torch::from_blob(rgb_frame_->data[0],
-                                {3, H, W},  // [C,H,W]
-                                {1, src_ls, 3},
-                                torch::TensorOptions().dtype(torch::kUInt8))
-                   .contiguous();
+    const auto rgb = torch::from_blob(
+        rgb_frame_->data[0], {3, H, W}, {1, src_ls, 3}, torch::kUInt8);
+    if (!indices_.defined()) {
+      frames_.emplace_back(rgb.clone(torch::MemoryFormat::Contiguous));
+      return true;
+    }
 
-    frames_.emplace_back(rgb.clone());
+    if (!selected_.defined()) {
+      selected_ = torch::empty({indices_.numel(), 3, H, W}, torch::kUInt8);
+    }
+    // Temporal padding can request the same source frame more than once.
+    do {
+      selected_[next_sample_++].copy_(rgb);
+    } while (next_sample_ < indices_.numel() &&
+             indices_.data_ptr<int64_t>()[next_sample_] == index);
     return true;
   }
 
  private:
+  int32_t frame_count_ = 0;
+  int64_t next_sample_ = 0;
+  torch::Tensor indices_;
+  torch::Tensor selected_;
   SwsContext* sws_ctx_ = nullptr;
   AVFrame* rgb_frame_ = nullptr;
   std::vector<torch::Tensor> frames_;
@@ -663,7 +693,7 @@ bool FFmpegVideoDecoder::decode(std::string_view raw_data,
                            raw_data.size(),
                            reserve);
 
-  if (!reader.init(metadata) || !reader.read(t, metadata)) {
+  if (!reader.read(t, metadata, sampler_)) {
     LOG(INFO) << "video decode failed";
     return false;
   }

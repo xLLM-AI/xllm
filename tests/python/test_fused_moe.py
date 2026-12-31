@@ -21,14 +21,15 @@ from unittest.mock import MagicMock
 
 import pytest
 import torch
+import xllm_kernel
 
-from xllm.python import distributed, kernels
+from xllm.python import distributed
 from xllm.python.layers.fused_moe import FusedMoE
 from xllm.python.model_executor.forward_context import ForwardContext, forward_context
 
 
 def _make_moe(dp_rank: int, monkeypatch: pytest.MonkeyPatch) -> FusedMoE:
-    monkeypatch.setattr(kernels, "supports_cutlass_moe", MagicMock(return_value=True), raising=False)
+    monkeypatch.setattr(xllm_kernel, "supports_cutlass_moe", MagicMock(return_value=True), raising=False)
     layer = FusedMoE(
         hidden_size=8,
         intermediate_size=4,
@@ -71,8 +72,8 @@ def test_dp_gather_reduces_then_slices_execution_rows(
     gather = MagicMock(return_value=(gathered, expected_start))
     monkeypatch.setattr(distributed, "gather_dp_execution_tokens", gather, raising=False)
     topk = MagicMock(return_value=(torch.ones(gathered_rows, 1), torch.zeros(gathered_rows, 1, dtype=torch.int32)))
-    monkeypatch.setattr(kernels, "moe_fused_topk", topk, raising=False)
-    monkeypatch.setattr(kernels, "cutlass_fused_moe", MagicMock(return_value=expert_output), raising=False)
+    monkeypatch.setattr(xllm_kernel, "moe_fused_topk", topk, raising=False)
+    monkeypatch.setattr(xllm_kernel, "cutlass_fused_moe", MagicMock(return_value=expert_output), raising=False)
 
     def _reduce(output: torch.Tensor) -> None:
         # Reduction must see all gathered rows, not an already-scattered slice.

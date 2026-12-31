@@ -34,7 +34,6 @@ limitations under the License.
 #include <vector>
 
 #include "core/kernels/npu/npu_ops_api.h"
-#include "core/kernels/npu/tilelang/tilelang_ops_api.h"
 #include "core/kernels/npu/xllm_ops/xllm_ops_api.h"
 #include "core/util/tensor_helper.h"
 
@@ -88,46 +87,6 @@ std::tuple<torch::Tensor, torch::Tensor> moe_gating_top_k_softmax_npu(
           static_cast<int>(topk),
           normalize);
   return std::make_tuple(topk_weights.contiguous(), topk_ids.contiguous());
-}
-
-std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
-split_qkv_rmsnorm_mrope_npu(const torch::Tensor& qkvg,
-                            const torch::Tensor& q_weight,
-                            const torch::Tensor& k_weight,
-                            const torch::Tensor& cos_sin,
-                            const torch::Tensor& gather_pattern,
-                            double eps,
-                            int64_t num_q_heads,
-                            int64_t num_kv_heads,
-                            int64_t head_size) {
-  return xllm::kernel::npu::tilelang::split_qkv_rmsnorm_mrope(
-      qkvg,
-      q_weight,
-      k_weight,
-      cos_sin,
-      gather_pattern,
-      static_cast<float>(eps),
-      num_q_heads,
-      num_kv_heads,
-      head_size);
-}
-
-bool has_split_qkv_rmsnorm_mrope_specialization_npu(int64_t num_q_heads,
-                                                    int64_t num_kv_heads,
-                                                    int64_t head_size) {
-  return xllm::kernel::npu::tilelang::
-      has_split_qkv_rmsnorm_mrope_specialization(
-          num_q_heads, num_kv_heads, head_size);
-}
-
-torch::Tensor build_split_qkv_rmsnorm_mrope_gather_pattern_npu(
-    int64_t rope_dim,
-    const std::vector<int64_t>& mrope_section,
-    bool is_interleaved,
-    torch::Device device) {
-  return xllm::kernel::npu::tilelang::
-      build_split_qkv_rmsnorm_mrope_gather_pattern(
-          rope_dim, mrope_section, is_interleaved, device);
 }
 
 torch::Tensor causal_conv1d_prefill_npu(torch::Tensor x,
@@ -538,16 +497,6 @@ TORCH_LIBRARY(xllm_ops, m) {
       "moe_gating_top_k_softmax(Tensor input, int topk, bool normalize) -> "
       "(Tensor, Tensor)");
   m.def(
-      "split_qkv_rmsnorm_mrope(Tensor qkvg, Tensor q_weight, Tensor k_weight, "
-      "Tensor cos_sin, Tensor gather_pattern, float eps, int num_q_heads, int "
-      "num_kv_heads, int head_size) -> (Tensor, Tensor, Tensor, Tensor)");
-  m.def(
-      "has_split_qkv_rmsnorm_mrope_specialization(int num_q_heads, int "
-      "num_kv_heads, int head_size) -> bool");
-  m.def(
-      "build_split_qkv_rmsnorm_mrope_gather_pattern(int rope_dim, int[] "
-      "mrope_section, bool is_interleaved, Device device) -> Tensor");
-  m.def(
       "chunk_gated_delta_rule(Tensor q, Tensor k, Tensor v, Tensor g, "
       "Tensor beta, Tensor initial_state, Tensor cu_seqlens) -> "
       "(Tensor, Tensor)");
@@ -748,18 +697,7 @@ TORCH_LIBRARY(xllm_ops, m) {
       "start_pos, int rope_head_dim, int cmp_ratio, int coff, float "
       "norm_eps, int rotary_mode, bool enable_grad) -> (Tensor, Tensor, "
       "Tensor, Tensor, Tensor)");
-  m.def(/*raw_schema=*/"supports_sparse_flash_mla_swa() -> bool");
-  m.def(
-      /*raw_schema=*/
-      "sparse_flash_mla_swa_metadata(Tensor cu_seqlens_q, Tensor "
-      "kv_seq_lens, Tensor ori_block_table, int max_kv_len, int num_heads, "
-      "int page_size, int max_swa_kv_len) -> "
-      "(Tensor, Tensor, Tensor)");
-  m.def(
-      /*raw_schema=*/
-      "sparse_flash_mla_swa(Tensor q, Tensor ori_kv, Tensor ori_block_table, "
-      "Tensor cu_seqlens_q, Tensor kv_seq_lens, Tensor ori_sparse_indices, "
-      "Tensor ori_topk_length, Tensor? sinks, Tensor metadata) -> Tensor");
+  xllm::kernel::npu::register_sparse_flash_mla_swa(m);
   // Two-stage sparse attention over original + compressed KV.
   m.def(
       "sparse_attn_sharedkv(Tensor q, Tensor? ori_kv, Tensor? cmp_kv, "
@@ -788,8 +726,6 @@ TORCH_LIBRARY_IMPL(xllm_ops, PrivateUse1, m) {
          TORCH_FN(xllm::fused_add_gemma_rms_norm_npu));
   m.impl("moe_gating_top_k_softmax",
          TORCH_FN(xllm::moe_gating_top_k_softmax_npu));
-  m.impl("split_qkv_rmsnorm_mrope",
-         TORCH_FN(xllm::split_qkv_rmsnorm_mrope_npu));
   m.impl("chunk_gated_delta_rule", TORCH_FN(xllm::chunk_gated_delta_rule_npu));
   m.impl("mega_gdn_prefill", TORCH_FN(xllm::mega_gdn_prefill_npu));
   m.impl("mega_gdn_decode", TORCH_FN(xllm::mega_gdn_decode_npu));
@@ -835,10 +771,6 @@ TORCH_LIBRARY_IMPL(xllm_ops, PrivateUse1, m) {
   m.impl("hc_pre", TORCH_FN(xllm::kernel::npu::hc_pre));
   m.impl("hc_post", TORCH_FN(xllm::kernel::npu::hc_post));
   m.impl("compressor", TORCH_FN(xllm::kernel::npu::compressor));
-  m.impl(/*name=*/"sparse_flash_mla_swa_metadata",
-         TORCH_FN(xllm::kernel::npu::sparse_flash_mla_swa_metadata));
-  m.impl(/*name=*/"sparse_flash_mla_swa",
-         TORCH_FN(xllm::kernel::npu::sparse_flash_mla_swa));
   m.impl("sparse_attn_sharedkv",
          TORCH_FN(xllm::kernel::npu::sparse_attn_sharedkv));
   m.impl("sparse_flash_attention_lse",
@@ -853,15 +785,9 @@ TORCH_LIBRARY_IMPL(xllm_ops, PrivateUse1, m) {
 // runs only on the eager prefill path, so it needs no fake/meta registration;
 // decode graph capture is phase-disjoint.
 TORCH_LIBRARY_IMPL(xllm_ops, CompositeExplicitAutograd, m) {
-  m.impl(/*name=*/"supports_sparse_flash_mla_swa",
-         TORCH_FN(xllm::kernel::npu::supports_sparse_flash_mla_swa));
   m.impl("has_mla_preprocess_v2",
          TORCH_FN(xllm::kernel::npu::has_mla_preprocess_v2));
   m.impl("build_cp_context", TORCH_FN(xllm::build_cp_context_npu));
-  m.impl("has_split_qkv_rmsnorm_mrope_specialization",
-         TORCH_FN(xllm::has_split_qkv_rmsnorm_mrope_specialization_npu));
-  m.impl("build_split_qkv_rmsnorm_mrope_gather_pattern",
-         TORCH_FN(xllm::build_split_qkv_rmsnorm_mrope_gather_pattern_npu));
   // These metadata factories allow every Tensor argument to be omitted, so
   // there may be no device key to dispatch on. Their implementations select
   // the output NPU device explicitly (or inherit it from an optional Tensor).

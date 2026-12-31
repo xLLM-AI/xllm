@@ -52,6 +52,25 @@ JsonReader parse_json_string(std::string_view config_json) {
 namespace xllm {
 namespace {
 
+TEST(ModelConfigTest, LanguageModelOnlyHonorsCommandLinePrecedence) {
+  google::FlagSaver flag_saver;
+  ModelConfig config;
+  config.from_flags();
+  EXPECT_FALSE(config.language_model_only());
+  const JsonReader json =
+      config::parse_json_string(R"({"language_model_only":true})");
+  config.from_json(json);
+  EXPECT_TRUE(config.language_model_only());
+  nlohmann::ordered_json serialized = nlohmann::ordered_json::object();
+  config.append_config_json(serialized);
+  EXPECT_EQ(serialized.at("language_model_only"), true);
+  EXPECT_FALSE(serialized.contains("backend"));
+  google::SetCommandLineOption("language_model_only", "false");
+  config.from_flags();
+  config.from_json(json);
+  EXPECT_FALSE(config.language_model_only());
+}
+
 TEST(ServiceConfigTest, CpuAffinityJsonAndCommandLineOverride) {
   google::FlagSaver flag_saver;
   ServiceConfig config;

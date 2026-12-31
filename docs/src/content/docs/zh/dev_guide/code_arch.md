@@ -90,7 +90,6 @@ title: "代码架构与请求流程"
 │   │   ├── model_loader/                  # 权重加载与切分
 │   │   ├── layers/                        # Python 神经网络层
 │   │   ├── kernels_cuda/                  # CUDA 算子
-│   │   ├── kernels_npu/                   # NPU 算子，含 TileLang/Triton 源码
 │   │   └── distributed/                   # 模型内部的集合通信
 │   ├── processors/                        # 多模态输入预处理
 │   ├── parser/                            # 推理过程输出解析器
@@ -104,6 +103,9 @@ title: "代码架构与请求流程"
 │   ├── server/                            # 图像和视频路由及服务生命周期
 │   ├── core/                              # 调度、执行和分布式运行时
 │   └── python/dit/                        # 扩散模型及 pipeline
+├── xllm-kernel/                           # 模型算子与独立测试
+│   ├── python/xllm_kernel/ops/            # 算子契约、TileLang、Triton 和设备绑定
+│   └── csrc/npu/                          # NPU 原生实现与共享代码
 ├── examples/                              # 离线推理示例
 ├── tests/                                 # C++、Python 测试及设备测试
 ├── scripts/                               # 构建、测试、启动与开发辅助脚本
@@ -244,7 +246,7 @@ KV 扩展 service，不解释其消息。schema 仍包含 KV 消息，因此当�
 权重加载并隐式启用 manual loader。两者默认为 `false`，可以独立启用：仅启用
 KV VMM 时继续使用配置的权重加载器，仅启用权重 VMM 时继续使用物理 KV Cache。
 任一开关启用后都会初始化共享 VMM 资源，并应用 VMM 配置；两者同时启用时共享
-物理页池和页预算。模型休眠、唤醒和 fork 需要 `enable_vmm_weights=true`。权重 VMM 支持 LLM 后端，以及 VLM 后端的 Python 模型。仅启用权重 VMM 时要求 `vmm_elastic=true`，避免固定权重页池占用物理 KV Cache 所需的显存。
+物理页池和页预算。模型休眠、唤醒和 fork 需要 `enable_vmm_weights=true`。文本解码器在两种加载模式下均支持权重 VMM。多模态模型使用权重 VMM 时需要 Python 实现。仅启用权重 VMM 时要求 `vmm_elastic=true`，避免固定权重页池占用物理 KV Cache 所需的显存。
 
 任一 VMM 开关启用且 `nnodes > 1` 时，rank 0 在 `worker_memory_master_node_addr`
 监听，收集各 worker 的内存 RPC 服务地址。各 worker 在此注册自己的服务地址，
@@ -318,10 +320,9 @@ heartbeat 消费方需要一起升级，不能混用重命名前后的 RPC 路�
 统一处理 `xllm serve` 和 `python -m xllm serve`，在创建各个 rank 前识别模型。
 wheel 将这个入口安装为 `xllm.launch_server`。两类服务共用参数解析和进程管理逻辑。
 聊天模型由 [`xllm/entrypoints/launch_server.py`](https://github.com/xLLM-AI/xllm/blob/main/xllm/entrypoints/launch_server.py)
-启动原生 `xllm` 程序。`server_main()` 初始化通用配置，`serve_language_model()`
-通过 [`create_master()`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/distributed_runtime/master_factory.cpp)
-创建 master。对于 `llm` 后端，`LLMMaster` 建立 engine、scheduler、tokenizer
-和 request factory。`master->run()` 启动循环，提供服务的 rank 通过
+启动原生 `xllm` 程序。`server_main()` 初始化通用配置，[`serve_language_model()`](https://github.com/xLLM-AI/xllm/blob/main/xllm/entrypoints/xllm.cpp)
+直接创建 `LLMMaster`。文本模型和多模态模型共用这个入口，由它建立 engine、scheduler、tokenizer
+和 request factory。`master.run()` 启动循环，提供服务的 rank 通过
 [`server/xllm_server_api.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm/server/xllm_server_api.cpp)
 启动 `APIService`。
 
@@ -395,14 +396,14 @@ POST /v1/chat/completions
 | 选择方式 | `model_impl` 为空，或 `--model_impl=native` | `--model_impl=python`，同时需要模型和平台支持 |
 | 模型入口 | [`models/model_registry.h`](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/model_registry.h)，可从 [`models/llm/qwen3.h`](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/llm/qwen3.h) 开始阅读 | [`models/llm/py_causal_lm.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/llm/py_causal_lm.cpp)、[`python/registry.py`](https://github.com/xLLM-AI/xllm/blob/main/xllm/python/registry.py) 与 [`python/models/qwen3.py`](https://github.com/xLLM-AI/xllm/blob/main/xllm/python/models/qwen3.py) |
 | 执行方式 | [`core/runtime/`](https://github.com/xLLM-AI/xllm/tree/main/xllm/core/runtime) 中的基础 executor 和设备专用 executor | [`py_executor_impl.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/runtime/py_executor_impl.cpp) 桥接到 [`ModelExecutor`](https://github.com/xLLM-AI/xllm/blob/main/xllm/python/model_executor/executor.py) 及其 runner |
-| 层与算子 | `core/layers/`、`core/kernels/`、`core/platform/` | `python/layers/`、`python/attention/`、`python/kernels_cuda/`、`python/kernels_npu/` |
+| 层与算子 | `core/layers/`、`core/kernels/`、`core/platform/`、`xllm-kernel/csrc/npu/` | `python/layers/`、`python/attention/`、`python/kernels_cuda/`、`xllm-kernel/python/xllm_kernel/ops/` |
 | 权重加载 | `core/framework/model_loader/`、`core/framework/state_dict/` 及模型/层的 loader | C++ 模型桥接、`python/model_loader/` 及模型自身的加载逻辑 |
 
 跟踪配置时，请区分三个选择：
 
-- **模型识别**由 `launch_server.py` 发起。扩散模型交给 Omni 的 C++ 服务。
-  其他模型由 `xllm/entrypoints/xllm.cpp` 查询 LLM/VLM 注册表。
-  `--backend` 仅支持手动指定 `llm` 或 `vlm`。
+- **模型识别**由 `launch_server.py` 发起。已注册的扩散模型交给 Omni 服务。
+  对其他模型，`resolve_checkpoint_model()` 根据模型配置和注册信息选择加载模式。
+  文本和多模态请求共用 `LLMMaster` 和 `LLMEngine`。`--language_model_only` 可跳过多模态组件的加载。
 - **模型实现**（`native` 或 `python`）决定模型执行路径，从
   `core/runtime/executor.cpp` 和
   [`model_config.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/framework/config/model_config.cpp)

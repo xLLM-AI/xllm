@@ -20,7 +20,6 @@ limitations under the License.
 #include <cstddef>
 #include <cstdint>
 #include <memory>
-#include <utility>
 #include <vector>
 
 #include "core/kv_cache/block/block.h"
@@ -31,49 +30,18 @@ limitations under the License.
 
 namespace xllm {
 
-class GlobalKVConnector final : public KVConnector {
+class GlobalKVConnector final : private KVConnector {
  public:
   GlobalKVConnector(SchedulerTaskQueue& scheduler_tasks,
                     std::shared_ptr<KVTransferCoordinatorBase> workers);
   ~GlobalKVConnector() override;
 
-  class ReadOption final : public TransferOption {
-   public:
-    using OnRead = folly::Function<void(const PrefetchSummary&, bool) const>;
-
-    ReadOption(int32_t rank,
-               std::shared_ptr<const StoragePrefetchRequest> transfers,
-               PrefetchResult::StopPredicate stop_requested,
-               std::unique_ptr<StoreReadLease> lease,
-               KVCacheLookupExecutor executor,
-               OnRead on_read)
-        : rank(rank),
-          transfers(std::move(transfers)),
-          stop_requested(std::move(stop_requested)),
-          lease(std::move(lease)),
-          executor(std::move(executor)),
-          on_read(std::move(on_read)) {}
-
-    int32_t rank;
+  struct StoreRead {
     std::shared_ptr<const StoragePrefetchRequest> transfers;
     PrefetchResult::StopPredicate stop_requested;
     std::unique_ptr<StoreReadLease> lease;
     KVCacheLookupExecutor executor;
-    OnRead on_read;
-  };
-
-  class SnapshotOption final : public TransferOption {
-   public:
-    SnapshotOption(int32_t rank,
-                   std::vector<Block> pages,
-                   std::vector<BlockTransferInfo> mappings)
-        : dp_rank(rank),
-          blocks(std::move(pages)),
-          mappings(std::move(mappings)) {}
-    ~SnapshotOption() override { Block::release(std::move(blocks)); }
-    int32_t dp_rank;
-    std::vector<Block> blocks;
-    std::vector<BlockTransferInfo> mappings;
+    folly::Function<void(const PrefetchSummary&, bool) const> on_read;
   };
 
   void configure_lookup(KVStoreLookupConfig config);
@@ -83,7 +51,10 @@ class GlobalKVConnector final : public KVConnector {
       size_t required_tail_units,
       StoreLookupContext::Clock::time_point start,
       PrefetchResult::StopPredicate stop_requested) const;
-  BuildResult build_transfer_plan(TransferOption&& option) override;
+  Status submit_read(uint32_t dp_rank, StoreRead read);
+  Status write_snapshot(uint32_t dp_rank,
+                        std::vector<Block> blocks,
+                        std::vector<BlockTransferInfo> mappings);
   void wait_for_io();
 
  private:

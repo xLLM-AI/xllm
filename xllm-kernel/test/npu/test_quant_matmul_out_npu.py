@@ -6,7 +6,7 @@ from collections.abc import Iterator
 import pytest
 import torch
 import torch_npu
-from xllm_kernel.ops.gemm import pack_fractal_nz, quant_matmul, quant_matmul_out
+from xllm_kernel.ops.gemm import pack_fractal_nz, prepare_row_parallel_weight, quant_matmul, quant_matmul_out
 
 
 @pytest.fixture
@@ -15,6 +15,18 @@ def _allow_nz() -> Iterator[None]:
     torch.npu.config.allow_internal_format = True
     yield
     torch.npu.config.allow_internal_format = previous in ("enable", b"enable")
+
+
+def test_row_parallel_weight_tracks_internal_format(_allow_nz: None) -> None:
+    weight = torch.arange(33 * 48, dtype=torch.float32).reshape(33, 48).bfloat16()
+    checkpoint = weight.npu()
+    packed, transposed = prepare_row_parallel_weight(checkpoint)
+    assert transposed and torch_npu.get_npu_format(packed) == torch_npu.Format.FRACTAL_NZ
+    torch.testing.assert_close(packed.cpu(), weight.t(), rtol=0, atol=0)
+
+    torch.npu.config.allow_internal_format = False
+    original, transposed = prepare_row_parallel_weight(checkpoint)
+    assert original is checkpoint and not transposed
 
 
 @pytest.mark.parametrize("m", [1, 16, 17])

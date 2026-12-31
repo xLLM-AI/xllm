@@ -15,6 +15,7 @@ limitations under the License.
 
 #pragma once
 
+#include <concepts>
 #include <vector>
 
 #include "core/runtime/forward_params.h"
@@ -23,22 +24,21 @@ limitations under the License.
 
 namespace xllm {
 
+template <typename Response>
+concept ForwardResponse = std::same_as<Response, proto::LLMForwardResponse> ||
+                          std::same_as<Response, proto::VLMForwardResponse>;
+
 // Encode only completed, contiguous CPU outputs. A failed conversion leaves
 // the destination unchanged.
-bool encode_llm_output(const ForwardOutput& output,
-                       const std::vector<SpeculativeTokenStats>& stats,
-                       proto::LLMForwardResponse* response,
-                       butil::IOBuf* attachment = nullptr);
-bool decode_llm_output(const proto::LLMForwardResponse& response,
-                       RawForwardOutput& output,
-                       const BinaryPayload* attachment = nullptr);
+template <ForwardResponse Response>
+bool encode_forward_output(const ForwardOutput& output,
+                           const std::vector<SpeculativeTokenStats>& stats,
+                           Response* response,
+                           butil::IOBuf* attachment = nullptr);
 
-bool encode_vlm_output(const ForwardOutput& output,
-                       const std::vector<SpeculativeTokenStats>& stats,
-                       proto::VLMForwardResponse* response,
-                       butil::IOBuf* attachment = nullptr);
-bool decode_vlm_output(const proto::VLMForwardResponse& response,
-                       RawForwardOutput& output,
-                       const BinaryPayload* attachment = nullptr);
+template <ForwardResponse Response>
+bool decode_forward_output(const Response& response,
+                           RawForwardOutput& output,
+                           const BinaryPayload* attachment = nullptr);
 
 }  // namespace xllm

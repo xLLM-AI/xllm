@@ -23,10 +23,10 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 import torch.nn as nn
+import xllm_kernel
 
 from tests.python.model_config_test_utils import split_parallel_config
 from tests.python.qwen3_5_test_utils import make_linear_config
-from xllm.python import kernels
 from xllm.python.attention.backend import LayerCache
 from xllm.python.layers.flash_comm1 import FlashComm1Context
 from xllm.python.layers.npu.qwen3_5.gated_delta_net import NpuQwen3_5GatedDeltaNet
@@ -285,7 +285,7 @@ def test_fixed_verify_routes_to_dense_kernel_without_host_lengths(monkeypatch: p
         ),
     )
     verify = MagicMock(return_value=torch.ones(2, width, 1, 128, dtype=torch.bfloat16))
-    monkeypatch.setattr(kernels, "mega_gdn_mtp_decode", verify, raising=False)
+    monkeypatch.setattr(xllm_kernel, "mega_gdn_mtp_decode", verify, raising=False)
     context = ForwardContext(None, torch.device("cpu"), None, [])
     context.layer_shared_cache[GdnMetadata] = metadata
     with forward_context(context):
@@ -307,7 +307,7 @@ def test_fixed_verify_routes_to_dense_kernel_without_host_lengths(monkeypatch: p
 def test_varlen_gdn_accepts_only_one_state_index_mapping(
     entrypoint: str, error_type: type[Exception], error_message: str
 ) -> None:
-    from xllm.python.kernels_npu.gated_delta_net import mega_gdn_mtp_decode_varlen
+    from xllm_kernel.ops.attention.gdn.mega import mega_gdn_mtp_decode_varlen
 
     operator = mega_gdn_mtp_decode_varlen if entrypoint == "python" else torch.ops.xllm_ops.mega_gdn_mtp_decode_varlen
     arguments = dict(
@@ -336,7 +336,7 @@ def test_npu_verify_rejection_matches_sequential_decode(key_heads: int, value_he
     pytest.importorskip("torch_npu")
     if not torch.npu.is_available():
         pytest.skip("requires an Ascend NPU")
-    from xllm.python.kernels_npu.gated_delta_net import mega_gdn_decode, mega_gdn_mtp_decode
+    from xllm_kernel.ops.attention.gdn.mega import mega_gdn_decode, mega_gdn_mtp_decode
 
     torch.manual_seed(23)
     device = torch.device("npu:0")

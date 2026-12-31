@@ -388,7 +388,7 @@ def test_decode_graph_replay_clears_stale_page_table_tail() -> None:
     static_table = entry.static_metadata.block_table
     table_ptr = static_table.data_ptr()
     with patch(
-        "xllm.python.model_executor.runners.decode_acl_graph.kernels.update_decode_graph_metadata",
+        "xllm_kernel.update_decode_graph_metadata",
         create=True,
     ):
         runner._fill_entry(entry, input_ids, input_ids, first)
@@ -415,7 +415,7 @@ def test_accepted_counts_refresh_in_stable_graph_buffer() -> None:
     counts = entry.static_metadata.num_accepted_tokens
     assert counts is not None
     with patch(
-        "xllm.python.model_executor.runners.decode_acl_graph.kernels.update_decode_graph_metadata",
+        "xllm_kernel.update_decode_graph_metadata",
         create=True,
     ) as update:
         metadata.num_accepted_tokens = torch.ones(3, dtype=torch.int32)
@@ -469,7 +469,7 @@ def test_capture_preserves_gdn_live_checkpoints(
         patch.object(torch.npu, "current_stream", return_value=Mock()),
         patch.object(torch.npu, "Stream", return_value=Mock()),
         patch(
-            "xllm.python.model_executor.runners.decode_acl_graph.kernels.update_decode_graph_metadata",
+            "xllm_kernel.update_decode_graph_metadata",
             create=True,
         ),
     ):
@@ -520,7 +520,7 @@ def test_shared_capture_only_writes_reserved_physical_scratch(capture_fails: boo
         patch.object(torch.npu, "current_stream", return_value=Mock()),
         patch.object(torch.npu, "Stream", return_value=Mock()),
         patch(
-            "xllm.python.model_executor.runners.decode_acl_graph.kernels.update_decode_graph_metadata",
+            "xllm_kernel.update_decode_graph_metadata",
             create=True,
         ),
     ):
@@ -636,7 +636,7 @@ def test_capture_preserves_live_state_until_first_replay(
             stack.enter_context(patch.object(torch.npu, "Stream", return_value=Mock()))
             stack.enter_context(
                 patch(
-                    "xllm.python.model_executor.runners.decode_acl_graph.kernels.update_decode_graph_metadata",
+                    "xllm_kernel.update_decode_graph_metadata",
                     create=True,
                 )
             )

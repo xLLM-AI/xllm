@@ -70,6 +70,14 @@ class CacheTierTestPeer final {
   static HierarchyCacheConnector& hierarchy(KVCacheManager& pool) {
     return *pool.hierarchy_connector_;
   }
+  static KVConnector::Plan build_restore(HostKVConnector& host, Batch& batch) {
+    return host.build_restore(batch, /*dp_rank=*/0);
+  }
+  static Status submit_restore(HostKVConnector& host,
+                               KVConnector::Plan plan,
+                               KVConnector::OnDone done) {
+    return host.submit(std::move(plan), std::move(done));
+  }
   static HostKVConnector& host_connector(KVCacheManager& pool) {
     return *pool.hierarchy_connector_->host_;
   }
@@ -1415,22 +1423,18 @@ TEST_F(CacheTierManagerTest, HostRestorePlanRetiresOnceAndCanOutliveItsBatch) {
   KVConnector::Plan abandoned;
   {
     auto batches = BatchFactory(1).create_batches({&sequence}, {1});
-    auto plan = connector.build_transfer_plan(
-        HostKVConnector::RestoreOption(0, batches[0]));
-    ASSERT_TRUE(plan.hasValue());
-    abandoned = std::move(*plan);
+    abandoned = CacheTierTestPeer::build_restore(connector, batches[0]);
+    ASSERT_NE(abandoned, nullptr);
   }
   size_t notifications = 0;
-  ASSERT_TRUE(connector
-                  .submit(abandoned,
-                          [&](const KVConnector::Result& result) {
-                            ++notifications;
-                            EXPECT_EQ(result.outcome,
-                                      KVConnector::Outcome::CANCELLED);
-                          })
-                  .ok());
+  auto on_done = [&](const KVConnector::Result& result) {
+    ++notifications;
+    EXPECT_EQ(result.outcome, KVConnector::Outcome::CANCELLED);
+  };
+  ASSERT_TRUE(
+      CacheTierTestPeer::submit_restore(connector, abandoned, on_done).ok());
   EXPECT_FALSE(
-      connector.submit(abandoned, [&](const auto&) { ++notifications; }).ok());
+      CacheTierTestPeer::submit_restore(connector, abandoned, on_done).ok());
   EXPECT_EQ(transfers->dispatch_count(), 0u);
   EXPECT_EQ(notifications, 0u);
   pool.scheduler_tasks()->run_ready();
@@ -3898,6 +3902,25 @@ TEST_F(CacheTierManagerTest, DeviceOnlyManagerAdmitsWithoutStoreOrHostWork) {
   pool.deallocate(sequence);
 }
 
+TEST_F(CacheTierManagerTest, RejectedStoreSnapshotReleasesCachedHostPages) {
+  KVCacheManager manager(make_flat_kv_options());
+  auto* host = CacheTierTestPeer::host_leaves(manager).at(BlockType::KV).leaf;
+  const std::vector<int32_t> tokens(256, 31);
+  seed_host_prefix(host, tokens);
+  const size_t used = host->num_used_blocks();
+  auto snapshot = host->allocate_shared(tokens);
+  ASSERT_FALSE(snapshot.empty());
+  EXPECT_GT(host->num_used_blocks(), used);
+
+  auto workers = std::make_shared<RecordingHostRestoreCoordinator>();
+  GlobalKVConnector store(*manager.scheduler_tasks(), std::move(workers));
+  const auto status = store.write_snapshot(
+      /*dp_rank=*/0, std::move(snapshot), /*mappings=*/{});
+  EXPECT_EQ(status.code(), StatusCode::INVALID_ARGUMENT);
+  EXPECT_EQ(host->num_used_blocks(), used);
+  EXPECT_EQ(host->num_blocks_in_prefix_cache(), 2u);
+}
+
 TEST_F(CacheTierManagerTest, HostHitIsAdmittedWhileGlobalSnapshotIsPending) {
   for (const bool layerwise : {false, true}) {
     SCOPED_TRACE(layerwise);
@@ -4874,8 +4897,8 @@ TEST_F(CacheTierManagerTest, StoreKeysFollowWorkerSlotsAcrossPartitionLayouts) {
   auto& connector = CacheTierTestPeer::host_connector(manager);
   Sequence replacement = make_test_sequence(1, tokens);
   replacement.set_dp_rank(0);
-  HostKVConnector::StoreReadOption stale(replacement, probe, probe.keys);
-  EXPECT_FALSE(connector.allocate_cache(stale).hasValue());
+  EXPECT_EQ(connector.reserve_store_read(replacement, probe, probe.keys),
+            nullptr);
   EXPECT_FALSE(replacement.host_kv_state().has_any_blocks());
 }
 

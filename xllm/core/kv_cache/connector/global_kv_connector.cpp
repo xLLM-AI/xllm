@@ -20,13 +20,14 @@ limitations under the License.
 
 #include <algorithm>
 #include <chrono>
+#include <utility>
 
 namespace xllm {
 
 class GlobalKVConnector::ReadPlan final : public TransferPlan {
  public:
-  ReadPlan(GlobalKVConnector& owner, ReadOption read)
-      : TransferPlan(owner, read.rank, std::nullopt),
+  ReadPlan(GlobalKVConnector& owner, uint32_t dp_rank, StoreRead read)
+      : TransferPlan(owner, dp_rank, std::nullopt),
         workers_(owner.workers_),
         read_(std::move(read)) {}
 
@@ -83,18 +84,21 @@ class GlobalKVConnector::ReadPlan final : public TransferPlan {
   }
 
   std::shared_ptr<KVTransferCoordinatorBase> workers_;
-  const ReadOption read_;
+  const StoreRead read_;
   mutable PrefetchSummary summary_;
   mutable bool quiescent_ = true;
 };
 
 class GlobalKVConnector::WritePlan final : public TransferPlan {
  public:
-  WritePlan(GlobalKVConnector& owner, SnapshotOption& snapshot)
-      : TransferPlan(owner, snapshot.dp_rank, std::nullopt),
+  WritePlan(GlobalKVConnector& owner,
+            uint32_t dp_rank,
+            std::vector<Block> blocks,
+            std::vector<BlockTransferInfo> mappings)
+      : TransferPlan(owner, dp_rank, std::nullopt),
         workers_(owner.workers_),
-        source_(std::move(snapshot.blocks)),
-        mappings_(std::move(snapshot.mappings)) {}
+        source_(std::move(blocks)),
+        mappings_(std::move(mappings)) {}
 
  private:
   void dispatch(Done done) const override {
@@ -129,19 +133,21 @@ GlobalKVConnector::GlobalKVConnector(
     : KVConnector(scheduler_tasks), workers_(std::move(workers)) {}
 GlobalKVConnector::~GlobalKVConnector() { wait_for_io(); }
 
-KVConnector::BuildResult GlobalKVConnector::build_transfer_plan(
-    TransferOption&& option) {
-  if (auto* read = dynamic_cast<ReadOption*>(&option)) {
-    return Plan(std::make_shared<ReadPlan>(*this, std::move(*read)));
+Status GlobalKVConnector::submit_read(uint32_t dp_rank, StoreRead read) {
+  return submit(std::make_shared<ReadPlan>(*this, dp_rank, std::move(read)));
+}
+
+Status GlobalKVConnector::write_snapshot(
+    uint32_t dp_rank,
+    std::vector<Block> blocks,
+    std::vector<BlockTransferInfo> mappings) {
+  if (blocks.empty() || blocks.size() != mappings.size()) {
+    Block::release(std::move(blocks));
+    return {StatusCode::INVALID_ARGUMENT,
+            "Expected one Store mapping per Host snapshot block"};
   }
-  auto* snapshot = dynamic_cast<SnapshotOption*>(&option);
-  if (!snapshot || snapshot->blocks.empty() ||
-      snapshot->blocks.size() != snapshot->mappings.size()) {
-    return folly::makeUnexpected(
-        Status{StatusCode::INVALID_ARGUMENT,
-               "Expected a published Host snapshot or a reserved Store read"});
-  }
-  return Plan(std::make_shared<WritePlan>(*this, *snapshot));
+  return submit(std::make_shared<WritePlan>(
+      *this, dp_rank, std::move(blocks), std::move(mappings)));
 }
 
 void GlobalKVConnector::configure_lookup(KVStoreLookupConfig config) {

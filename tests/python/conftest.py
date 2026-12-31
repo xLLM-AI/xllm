@@ -98,7 +98,7 @@ def _rms_norm_sigmoid_gated(
     weight: torch.Tensor,
     eps: float,
 ) -> torch.Tensor:
-    """CPU reference for kernels_npu rms_norm_sigmoid_gated.
+    """CPU reference for the NPU rms_norm_sigmoid_gated kernel.
 
     Matches the Triton kernel contract: RMSNorm over the last dim, scaled by
     ``weight`` and gated by ``sigmoid(gate)``. Used by pure-Python model
@@ -158,10 +158,10 @@ def _model_cpu_normalization(request: pytest.FixtureRequest, monkeypatch: pytest
         "test_deepseek_v41_model",
     }:
         return
-    from xllm.python import kernels
+    import xllm_kernel
 
-    native_rms_norm = kernels.rms_norm
-    native_gated_rms_norm = kernels.rms_norm_sigmoid_gated
+    native_rms_norm = xllm_kernel.rms_norm
+    native_gated_rms_norm = xllm_kernel.rms_norm_sigmoid_gated
 
     def rms_norm(value: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
         operation = _rms_norm if value.device.type == "cpu" else native_rms_norm
@@ -171,17 +171,17 @@ def _model_cpu_normalization(request: pytest.FixtureRequest, monkeypatch: pytest
         operation = _rms_norm_sigmoid_gated if value.device.type == "cpu" else native_gated_rms_norm
         return operation(value, gate, weight, eps)
 
-    monkeypatch.setattr(kernels, "rms_norm", rms_norm)
-    monkeypatch.setattr(kernels, "rms_norm_sigmoid_gated", gated_rms_norm)
+    monkeypatch.setattr(xllm_kernel, "rms_norm", rms_norm)
+    monkeypatch.setattr(xllm_kernel, "rms_norm_sigmoid_gated", gated_rms_norm)
 
 
 @pytest.fixture(autouse=True)
 def _v41_cpu_grouped_moe(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
     if request.module.__name__.rsplit(".", 1)[-1] != "test_deepseek_v41_model":
         return
-    from xllm.python import kernels
+    import xllm_kernel
 
-    native = getattr(kernels, "grouped_moe_bf16", None)
+    native = getattr(xllm_kernel, "grouped_moe_bf16", None)
 
     def grouped_moe_bf16(hidden_states: torch.Tensor, *args: object, **kwargs: object) -> torch.Tensor:
         if hidden_states.device.type == "cpu":
@@ -190,4 +190,4 @@ def _v41_cpu_grouped_moe(request: pytest.FixtureRequest, monkeypatch: pytest.Mon
             raise NotImplementedError("grouped_moe_bf16 is unavailable on this backend")
         return native(hidden_states, *args, **kwargs)
 
-    monkeypatch.setattr(kernels, "grouped_moe_bf16", grouped_moe_bf16, raising=False)
+    monkeypatch.setattr(xllm_kernel, "grouped_moe_bf16", grouped_moe_bf16, raising=False)

@@ -76,8 +76,9 @@ class ImageHandler : public MMHandlerBase {
 
 class VideoHandler : public MMHandlerBase {
  public:
-  using MMHandlerBase::MMHandlerBase;
-  ~VideoHandler() = default;
+  explicit VideoHandler(bool offline = false,
+                        const VideoFrameSampler* sampler = nullptr)
+      : MMHandlerBase(offline), sampler_(sampler) {}
 
   MMErrCode load(const MMContent& content,
                  MMInputItem& input,
@@ -85,6 +86,7 @@ class VideoHandler : public MMHandlerBase {
   MMErrCode decode(const MMContent& content, MMInputItem& input) override;
 
  private:
+  const VideoFrameSampler* sampler_;
   std::string dataurl_prefix_{"data:video"};
 };
 
@@ -104,7 +106,8 @@ class AudioHandler : public MMHandlerBase {
 
 class MMHandlerSet {
  public:
-  explicit MMHandlerSet(bool offline);
+  explicit MMHandlerSet(bool offline,
+                        const VideoFrameSampler* sampler = nullptr);
   ~MMHandlerSet();
 
   MMErrCode process(const std::string& type,

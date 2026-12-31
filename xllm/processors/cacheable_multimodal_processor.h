@@ -38,6 +38,10 @@ class CacheableMultimodalProcessor final : public MultimodalProcessorBase {
     return inner_->supports_multimodal();
   }
 
+  const VideoFrameSampler* video_frame_sampler() const override {
+    return inner_->video_frame_sampler();
+  }
+
   bool process_prompt(std::string& prompt,
                       MMData& mm_data,
                       std::vector<int32_t>& token_ids,

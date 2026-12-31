@@ -31,7 +31,7 @@ limitations under the License.
 #include "core/kv_cache/block/concurrent_block_manager_impl.h"
 #include "core/kv_cache/block/linear_state_block_manager.h"
 #include "core/kv_cache/block/sliding_window_block_manager.h"
-#include "core/kv_cache/block/vmm_history_block_manager.h"
+#include "core/kv_cache/block/vmm_partition_block_manager.h"
 #include "core/kv_cache/layout/cache_restore.h"
 #include "core/kv_cache/layout/cache_table_layout.h"
 #include "core/kv_cache/layout/history_growth_plan.h"
@@ -139,6 +139,7 @@ struct RecurrentCheckpoint {
 struct StagedGrowth {
   CacheGrowthReservation reservation;
   size_t skipped_blocks = 0;
+  Slice<Block> expired = {};
   std::optional<RecurrentCheckpoint> checkpoint = std::nullopt;
 };
 
@@ -378,6 +379,14 @@ CompositeBlockManager::PartitionMap build_composite_partitions(
     virtual_pool =
         std::make_shared<VmmKVBlockPool>(*page_allocator, model_id, dp_rank);
   }
+  const auto make_window =
+      [](const BlockManager::Options& opts) -> std::unique_ptr<BlockManager> {
+    if (opts.virtual_block_pool()) {
+      return std::make_unique<
+          VmmPartitionBlockManager<SlidingWindowBlockManager>>(opts);
+    }
+    return std::make_unique<SlidingWindowBlockManager>(opts);
+  };
   // A standalone partition set can contain several leaves in one pool.
   // Only unambiguous pool aliases can serve legacy callers.
   std::map<BlockType, size_t> binding_counts;
@@ -399,7 +408,8 @@ CompositeBlockManager::PartitionMap build_composite_partitions(
     const bool enable_prefix =
         partition.enable_prefix_cache() &&
         (prefill_only ? prefill_prefix_cache : prefix_cache_on);
-    opts.block_size(partition.token_stride())
+    opts.virtual_block_pool(virtual_pool)
+        .block_size(partition.token_stride())
         .block_type(key.value_or(BlockType::KV))
         .partition_id(partition.id())
         .enable_prefix_cache(enable_prefix);
@@ -407,8 +417,7 @@ CompositeBlockManager::PartitionMap build_composite_partitions(
     if (sliding) {
       CHECK_GT(options.swa_num_blocks(), 0u)
           << "swa_num_blocks must be provided by the KV cache estimator";
-      opts.enable_vmm_kvcache(false)
-          .num_blocks(options.swa_num_blocks())
+      opts.num_blocks(options.swa_num_blocks())
           .sliding_window_size(partition.sliding_window());
       if (const auto* decoder = decoder_window(options)) {
         auto decoder_opts = opts;
@@ -417,18 +426,17 @@ CompositeBlockManager::PartitionMap build_composite_partitions(
         CHECK(leaves
                   .emplace(decoder_id,
                            CompositeBlockManager::LeafEntry{
-                               std::make_unique<SlidingWindowBlockManager>(
-                                   decoder_opts),
+                               make_window(decoder_opts),
                                /*participates_in_admission=*/false,
                                /*legacy_type=*/std::nullopt})
                   .second);
       }
-      leaf = std::make_unique<SlidingWindowBlockManager>(opts);
+      leaf = make_window(opts);
     } else {
       opts.num_blocks(options.num_blocks() / partition.compression_ratio());
       if (virtual_pool) {
-        opts.virtual_block_pool(virtual_pool);
-        leaf = std::make_unique<VmmHistoryBlockManager>(opts);
+        leaf =
+            std::make_unique<VmmPartitionBlockManager<BlockManagerImpl>>(opts);
       } else {
         leaf = std::make_unique<BlockManagerImpl>(opts);
       }
@@ -658,12 +666,13 @@ bool CompositeBlockManager::allocate_sequence(Sequence* seq,
         return reserve_recurrent_growth(*leaf, *seq, kv_state, hint);
       }
       if (retention == CacheRetention::WINDOW) {
-        auto live = leaf->reserve_window_blocks(
-            count, kv_state.blocks(id).slice(0, window.expired_blocks));
+        const auto expired =
+            kv_state.blocks(id).slice(0, window.expired_blocks);
+        auto live = leaf->reserve_window_blocks(count, expired);
         if (!live) {
           return std::nullopt;
         }
-        return StagedGrowth{std::move(*live), window.skipped_blocks};
+        return StagedGrowth{std::move(*live), window.skipped_blocks, expired};
       }
       auto history = leaf->reserve_history_blocks(count, hint);
       if (!history) {
@@ -687,20 +696,19 @@ bool CompositeBlockManager::allocate_sequence(Sequence* seq,
     staged.emplace(id, std::move(*growth));
   }
 
-  // All logical handles (including the resident window) must be available
-  // before charging the workers for one atomic history mapping.
+  // Windows, their accumulators and compressed histories commit together.
+  // Restore gaps have no worker storage.
   if (virtual_block_pool_) {
-    std::vector<VmmKVBlockPool::Growth> histories;
+    std::vector<VmmKVBlockPool::Growth> mappings;
+    mappings.reserve(staged.size());
     for (auto& [id, growth] : staged) {
       auto& leaf = *partitions_.at(id).leaf;
-      if (leaf.options().virtual_block_pool()) {
-        if (histories.empty()) {
-          histories.reserve(staged.size());
-        }
-        histories.emplace_back(leaf, growth.reservation);
+      if (leaf.options().virtual_block_pool() && growth.reservation.size()) {
+        mappings.emplace_back(leaf, growth.reservation, growth.expired);
       }
     }
-    if (!histories.empty() && !virtual_block_pool_->reserve_growth(histories)) {
+    if (!mappings.empty() && !virtual_block_pool_->reserve_growth(
+                                 mappings, prefix_dependencies_.partitions())) {
       return false;
     }
   }

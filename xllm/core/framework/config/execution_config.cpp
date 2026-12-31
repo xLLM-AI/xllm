@@ -111,11 +111,9 @@ DEFINE_uint64(output_shm_size,
 
 DEFINE_int32(random_seed, -1, "Random seed for random number generator.");
 
-DEFINE_bool(
-    enable_fia_decode,
-    false,
-    "Enable FIA for Qwen3.5 decode attention. Applies to both target and MTP "
-    "draft models. Prefill attention is unaffected.");
+DEFINE_bool(enable_fia_decode,
+            false,
+            "Use longer decode sequences for FIA graph warmup on NPU.");
 
 DEFINE_bool(enable_dsa_multi_stream,
             false,

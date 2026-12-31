@@ -25,6 +25,7 @@ from unittest.mock import MagicMock
 
 import pytest
 import torch
+import xllm_kernel
 
 from tests.python.qwen3_5_test_utils import (
     ConstantModule as _ConstantModule,
@@ -44,7 +45,7 @@ from tests.python.qwen3_5_test_utils import (
 from tests.python.qwen3_5_test_utils import (
     make_moe_checkpoint as _moe_checkpoint,
 )
-from xllm.python import distributed, kernels
+from xllm.python import distributed
 from xllm.python.attention.backend import (
     LayerCache,
     SharedKVCacheLayout,
@@ -90,11 +91,11 @@ from xllm.python.models.qwen3_5 import Qwen3_5Config
 
 @pytest.fixture(autouse=True)
 def _isolate_kernel_and_distributed_stubs(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(kernels, "gemma_rms_norm", _gemma_rms_norm, raising=False)
-    monkeypatch.setattr(kernels, "moe_fused_topk", MagicMock(), raising=False)
-    monkeypatch.setattr(kernels, "grouped_moe_bf16", MagicMock(), raising=False)
+    monkeypatch.setattr(xllm_kernel, "gemma_rms_norm", _gemma_rms_norm, raising=False)
+    monkeypatch.setattr(xllm_kernel, "moe_fused_topk", MagicMock(), raising=False)
+    monkeypatch.setattr(xllm_kernel, "grouped_moe_bf16", MagicMock(), raising=False)
     monkeypatch.setattr(
-        kernels, "prepare_row_parallel_weight", MagicMock(side_effect=lambda weight: (weight, False)), raising=False
+        xllm_kernel, "prepare_row_parallel_weight", MagicMock(side_effect=lambda weight: (weight, False)), raising=False
     )
     for operation in (
         "all_gather_variable",
@@ -111,7 +112,7 @@ def _isolate_kernel_and_distributed_stubs(monkeypatch: pytest.MonkeyPatch) -> No
 @pytest.fixture
 def grouped_linear_reference(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
     grouped = MagicMock(side_effect=lambda hidden, weights: [hidden @ weight for weight in weights])
-    monkeypatch.setattr(kernels, "grouped_linear", grouped)
+    monkeypatch.setattr(xllm_kernel, "grouped_linear", grouped)
     return grouped
 
 
@@ -217,7 +218,7 @@ def test_npu_gemma_rms_norm_uses_fused_residual_operator(
     expected_residual = torch.ones(2, 4, dtype=torch.bfloat16)
     fused_norm = MagicMock(return_value=(expected_output, expected_residual))
     monkeypatch.setattr(
-        kernels,
+        xllm_kernel,
         "fused_add_gemma_rms_norm",
         fused_norm,
         raising=False,
@@ -627,9 +628,9 @@ def test_npu_decode_uses_mega_fusion_boundary(monkeypatch: pytest.MonkeyPatch) -
     rms = MagicMock(side_effect=lambda output, *_args: output)
     calls.attach_mock(mega, "mega")
     calls.attach_mock(rms, "rms")
-    monkeypatch.setattr(kernels, "mega_gdn_decode", mega, raising=False)
-    monkeypatch.setattr(kernels, "causal_conv1d_decode", MagicMock(), raising=False)
-    monkeypatch.setattr(kernels, "rms_norm_gated", rms, raising=False)
+    monkeypatch.setattr(xllm_kernel, "mega_gdn_decode", mega, raising=False)
+    monkeypatch.setattr(xllm_kernel, "causal_conv1d_decode", MagicMock(), raising=False)
+    monkeypatch.setattr(xllm_kernel, "rms_norm_gated", rms, raising=False)
 
     cfg = _linear_config(
         linear_num_key_heads=1,
@@ -705,7 +706,7 @@ def test_npu_decode_uses_mega_fusion_boundary(monkeypatch: pytest.MonkeyPatch) -
     torch.testing.assert_close(mega.call_args_list[1].args[10], state_indices[32:])
     qkvz_forward.assert_called_once()
     ba_forward.assert_called_once()
-    kernels.causal_conv1d_decode.assert_not_called()
+    xllm_kernel.causal_conv1d_decode.assert_not_called()
     rms.assert_not_called()
 
 
@@ -736,14 +737,14 @@ def test_npu_gdn_uses_npu_prefill_fusion_boundary(
     rms = MagicMock(side_effect=lambda output, *_args: output)
     for name, mock in (("mega", mega), ("rms", rms)):
         calls.attach_mock(mock, name)
-    monkeypatch.setattr(kernels, "mega_gdn_prefill", mega, raising=False)
-    monkeypatch.setattr(kernels, "rms_norm_gated", rms, raising=False)
+    monkeypatch.setattr(xllm_kernel, "mega_gdn_prefill", mega, raising=False)
+    monkeypatch.setattr(xllm_kernel, "rms_norm_gated", rms, raising=False)
     for old_kernel in (
         "causal_conv1d_qkv_prefill",
         "fused_gdn_gating",
         "chunk_gated_delta_rule",
     ):
-        monkeypatch.setattr(kernels, old_kernel, MagicMock(), raising=False)
+        monkeypatch.setattr(xllm_kernel, old_kernel, MagicMock(), raising=False)
 
     cfg = _linear_config(
         linear_num_key_heads=1,
@@ -794,9 +795,9 @@ def test_npu_gdn_uses_npu_prefill_fusion_boundary(
 
     assert output.shape == (num_tokens, 128)
     assert [call[0] for call in calls.mock_calls] == ["mega"]
-    kernels.causal_conv1d_qkv_prefill.assert_not_called()
-    kernels.fused_gdn_gating.assert_not_called()
-    kernels.chunk_gated_delta_rule.assert_not_called()
+    xllm_kernel.causal_conv1d_qkv_prefill.assert_not_called()
+    xllm_kernel.fused_gdn_gating.assert_not_called()
+    xllm_kernel.chunk_gated_delta_rule.assert_not_called()
     args = mega.call_args.args
     assert all(tensor.is_contiguous() for tensor in args[:4])
     torch.testing.assert_close(args[8], torch.tensor([1], dtype=torch.int32))
@@ -956,7 +957,7 @@ def test_npu_mtp_gdn_projects_dense_groups_and_chunks_sequences(monkeypatch: pyt
     )
     metadata = GdnVerifyMetadata({0: cache}, indices, accepted, width, None)
     operation = MagicMock(side_effect=lambda _qkv, z, *_args: torch.zeros_like(z))
-    monkeypatch.setattr(kernels, "mega_gdn_mtp_decode", operation, raising=False)
+    monkeypatch.setattr(xllm_kernel, "mega_gdn_mtp_decode", operation, raising=False)
     output = layer._verify(torch.zeros(batch_size * width, 8, dtype=torch.bfloat16), metadata)
     assert output.shape == (batch_size * width, 128)
     assert [call.args[0].shape for call in operation.call_args_list] == [(32, width, 384), (1, width, 384)]
@@ -1711,10 +1712,10 @@ def test_npu_moe_uses_parallel_collectives(
         torch.ones(3, cfg.num_experts_per_tok, dtype=dtype),
         torch.zeros(3, cfg.num_experts_per_tok, dtype=torch.int32),
     )
-    monkeypatch.setattr(kernels, "moe_fused_topk", MagicMock(return_value=topk))
+    monkeypatch.setattr(xllm_kernel, "moe_fused_topk", MagicMock(return_value=topk))
     grouped_output = torch.ones(3, cfg.hidden_size, dtype=dtype)
     grouped = MagicMock(return_value=grouped_output)
-    monkeypatch.setattr(kernels, "grouped_moe_bf16", grouped, raising=False)
+    monkeypatch.setattr(xllm_kernel, "grouped_moe_bf16", grouped, raising=False)
     distributed.moe_tp_all_reduce.reset_mock()
     distributed.moe_ep_all_reduce.reset_mock()
     assert block.experts(torch.zeros_like(grouped_output)) is grouped_output
@@ -1758,9 +1759,9 @@ def test_npu_moe_gathers_and_slices_execution_counts(
         torch.ones(rows, cfg.num_experts_per_tok),
         torch.zeros(rows, cfg.num_experts_per_tok, dtype=torch.int32),
     )
-    monkeypatch.setattr(kernels, "moe_fused_topk", MagicMock(return_value=topk))
+    monkeypatch.setattr(xllm_kernel, "moe_fused_topk", MagicMock(return_value=topk))
     grouped = MagicMock(return_value=grouped_output)
-    monkeypatch.setattr(kernels, "grouped_moe_bf16", grouped, raising=False)
+    monkeypatch.setattr(xllm_kernel, "grouped_moe_bf16", grouped, raising=False)
     # Restore the real branch owner; only its lower collectives are doubled.
     monkeypatch.setattr(distributed, "gather_dp_execution_tokens", collectives.gather_dp_execution_tokens)
     fixed, variable = MagicMock(return_value=gathered), MagicMock(return_value=gathered)
@@ -1820,7 +1821,7 @@ def test_npu_moe_token_owner_uses_shared_eager_bucket(
         dtype=torch.int32,
     )
     monkeypatch.setattr(
-        kernels,
+        xllm_kernel,
         "moe_fused_topk",
         MagicMock(return_value=(topk_weights, topk_ids)),
         raising=False,
@@ -1834,7 +1835,7 @@ def test_npu_moe_token_owner_uses_shared_eager_bucket(
         .to(torch.bfloat16)
     )
     mega_moe = MagicMock(return_value=owner_output)
-    monkeypatch.setattr(kernels, "mega_moe", mega_moe, raising=False)
+    monkeypatch.setattr(xllm_kernel, "mega_moe", mega_moe, raising=False)
     broadcast = MagicMock()
     monkeypatch.setattr(distributed, "broadcast_", broadcast, raising=False)
     distributed.gather_dp_execution_tokens.reset_mock()
@@ -1896,7 +1897,7 @@ def test_npu_moe_token_non_owner_uses_shared_eager_bucket(
     gate_forward = MagicMock(side_effect=AssertionError("non-owner ran the router"))
     block.experts.gate.forward = gate_forward
     mega_moe = MagicMock(return_value=torch.zeros(3, cfg.hidden_size, dtype=torch.bfloat16))
-    monkeypatch.setattr(kernels, "mega_moe", mega_moe, raising=False)
+    monkeypatch.setattr(xllm_kernel, "mega_moe", mega_moe, raising=False)
     expected = torch.full_like(hidden, 7)
 
     def _broadcast(output: torch.Tensor, src: int, group_name: str) -> None:
@@ -1991,7 +1992,7 @@ def test_npu_moe_token_owner_reuses_graph_mask_slice(
     distributed.gather_dp_execution_tokens.reset_mock()
     block.experts.gate.forward = MagicMock(return_value=torch.zeros(4, cfg.num_experts, dtype=torch.bfloat16))
     monkeypatch.setattr(
-        kernels,
+        xllm_kernel,
         "moe_fused_topk",
         MagicMock(
             return_value=(
@@ -2007,7 +2008,7 @@ def test_npu_moe_token_owner_reuses_graph_mask_slice(
     )
     owner_output = torch.full_like(hidden, 3)
     mega_moe = MagicMock(return_value=owner_output)
-    monkeypatch.setattr(kernels, "mega_moe", mega_moe, raising=False)
+    monkeypatch.setattr(xllm_kernel, "mega_moe", mega_moe, raising=False)
     broadcast = MagicMock()
     monkeypatch.setattr(distributed, "broadcast_", broadcast, raising=False)
     context = ForwardContext(
@@ -2051,7 +2052,7 @@ def test_npu_moe_token_non_owner_reuses_graph_dummy_inputs(
     hidden = torch.ones(4, cfg.hidden_size, dtype=torch.bfloat16)
     block.experts.gate.forward = MagicMock(side_effect=AssertionError("non-owner ran the router"))
     mega_moe = MagicMock(return_value=torch.zeros_like(hidden))
-    monkeypatch.setattr(kernels, "mega_moe", mega_moe, raising=False)
+    monkeypatch.setattr(xllm_kernel, "mega_moe", mega_moe, raising=False)
     monkeypatch.setattr(distributed, "broadcast_", MagicMock(), raising=False)
     mega_moe_metadata = _mega_moe_graph_metadata(
         cfg,
@@ -2102,7 +2103,7 @@ def test_npu_moe_falls_back_when_capacity_exceeds_limit(
     fallback = MagicMock(return_value=expected)
     monkeypatch.setattr(block.experts, "_forward_ep_level1", fallback)
     mega_moe = MagicMock()
-    monkeypatch.setattr(kernels, "mega_moe", mega_moe, raising=False)
+    monkeypatch.setattr(xllm_kernel, "mega_moe", mega_moe, raising=False)
     context = ForwardContext(
         attention_backend=None,
         device=torch.device("cpu"),

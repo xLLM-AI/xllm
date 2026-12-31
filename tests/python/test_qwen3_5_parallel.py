@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import pytest
 import torch
+import xllm_kernel
 
 from tests.python.qwen3_5_test_utils import (
     StateDict as _StateDict,
@@ -25,7 +26,6 @@ from tests.python.qwen3_5_test_utils import (
 from tests.python.qwen3_5_test_utils import (
     make_config as _config,
 )
-from xllm.python import kernels
 from xllm.python.layers.layernorm import GemmaRMSNorm
 from xllm.python.layers.qwen3_5.common import PartialRotaryEmbedding
 from xllm.python.layers.qwen3_5.decoder_layer import (
@@ -239,7 +239,7 @@ def test_gemma_rms_norm_delegates_to_backend_kernel(
         return value * torch.rsqrt(variance + eps) * (weight + 1.0)
 
     monkeypatch.setattr(
-        kernels,
+        xllm_kernel,
         "gemma_rms_norm",
         backend_gemma_rms_norm,
         raising=False,

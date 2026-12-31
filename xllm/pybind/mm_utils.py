@@ -43,7 +43,7 @@ def normalize_vllm_style_inputs(
         return _parse_vllm_style_requests(prompts)
 
     raise TypeError(
-        "VLM-style inputs must be dict/List[dict] with key 'prompt', e.g. "
+        "Multimodal inputs must be a dict or a list of dicts with key 'prompt', e.g. "
         "{'prompt': '...', 'multi_modal_data': {'image': image}}"
     )
 

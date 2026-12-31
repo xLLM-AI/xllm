@@ -72,14 +72,7 @@ class DisaggPDConnector final : public PDConnector, private KVConnector {
   void finish_transfers() override { wait_for_transfers(); }
 
  private:
-  struct PushOption final : TransferOption {
-    PushOption(uint32_t rank, Batch& batch, uint32_t split)
-        : dp_rank(rank), batch(batch), kv_split_size(split) {}
-    uint32_t dp_rank;
-    Batch& batch;
-    uint32_t kv_split_size;
-  };
-  BuildResult build_transfer_plan(TransferOption&& option) override;
+  void submit_push(Batch& batch, uint32_t dp_rank, uint32_t kv_split_size);
   class DecodeReservation;
   class PushPlan;
   class Waiting final {

@@ -279,8 +279,7 @@ PyCausalLM::PyCausalLM(const ModelContext& context,
   constructor_config["num_speculative_tokens"] =
       context.num_speculative_tokens();
   if (model_type == "deepseek_v41") {
-    constructor_config["enable_vision"] =
-        ModelConfig::get_instance().backend() == "vlm";
+    constructor_config["enable_vision"] = model_args.supports_multimodal();
   }
   constructor_config["enable_engram_host_offload"] =
       ModelConfig::get_instance().enable_engram_host_offload();

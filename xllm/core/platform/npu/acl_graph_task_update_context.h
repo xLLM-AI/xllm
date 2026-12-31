@@ -67,7 +67,6 @@ class FusedInferAttentionWorkspaceSignature {
   double scale;
   int64_t sliding_window_ = 0;
   bool masked_ = false;
-  bool softmax_lse_flag = false;
 
   bool operator==(const FusedInferAttentionWorkspaceSignature&) const = default;
 };
@@ -80,8 +79,6 @@ struct FusedInferAttentionGraphTask {
   torch::Tensor value;
   torch::Tensor block_table;
   torch::Tensor mask_;
-  int32_t dcp_size = 1;
-  int32_t dcp_rank = 0;
   uint64_t capture_order = 0;
   c10_npu::NPUTaskGroupHandle handle{};
   std::shared_ptr<c10_npu::NPUEvent> event;

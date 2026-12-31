@@ -16,11 +16,12 @@ from collections.abc import Iterator, Sequence
 from typing import NamedTuple
 
 import torch
+import xllm_kernel
 from diffusers import Flux2Transformer2DModel
 from torch import nn
 from torch.nn import functional as F
+from xllm_kernel.ops.attention.mha import fusion_attention
 
-from xllm.python import _load_kernel_package
 from xllm_omni.python.dit.parallel import ParallelLinear, StateDictShard, TensorParallel, load_component_weights
 
 
@@ -93,16 +94,7 @@ class _Step(NamedTuple):
 
 
 def _attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
-    return torch.ops.npu.npu_fusion_attention(
-        q,
-        k,
-        v,
-        head_num=q.size(2),
-        input_layout="BSND",
-        scale=q.size(3) ** -0.5,
-        pre_tockens=65535,
-        next_tockens=65535,
-    )[0].flatten(2)
+    return fusion_attention(q, k, v).flatten(2)
 
 
 def _update(
@@ -198,11 +190,10 @@ def load_transformer(
         model = Flux2Transformer.from_config(config)
     shard_transformer(model, tp)
     load_component_weights(model, shards, device, lambda _: torch.bfloat16)
-    kernels = _load_kernel_package()
     from xllm_kernel.ops.positional_encoding import WAN_ROTARY_MUL_OPERATION
 
     if WAN_ROTARY_MUL_OPERATION.prepared is None:
-        kernels.initialize(device="npu", execution_mode="eager", operations=("wan_rotary_mul",))
+        xllm_kernel.initialize(device="npu", execution_mode="eager", operations=("wan_rotary_mul", "fusion_attention"))
     model._rotary = WAN_ROTARY_MUL_OPERATION.get_prepared().function
     _prepare_attention(model)
     return model

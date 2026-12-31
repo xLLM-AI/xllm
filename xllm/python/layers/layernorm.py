@@ -13,14 +13,13 @@
 # limitations under the License.
 
 """RMSNorm layer (with optional fused residual-add), matching xLLM's
-``apply_norm``. Depends on :mod:`python.kernels`."""
+``apply_norm``. Depends on :mod:`xllm_kernel`."""
 
 from __future__ import annotations
 
 import torch
 import torch.nn as nn
-
-from xllm.python import kernels
+import xllm_kernel
 
 
 class RMSNorm(nn.Module):
@@ -45,8 +44,8 @@ class RMSNorm(nn.Module):
         self, x: torch.Tensor, residual: torch.Tensor | None = None
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         if residual is None:
-            return kernels.rms_norm(x, self.weight, self.eps)
-        return kernels.fused_add_rms_norm(x, residual, self.weight, self.eps)
+            return xllm_kernel.rms_norm(x, self.weight, self.eps)
+        return xllm_kernel.fused_add_rms_norm(x, residual, self.weight, self.eps)
 
 
 class GemmaRMSNorm(nn.Module):
@@ -78,7 +77,7 @@ class GemmaRMSNorm(nn.Module):
             normalized = normalized + residual.float()
             residual = normalized.to(original_dtype)
 
-        normalized = kernels.gemma_rms_norm(
+        normalized = xllm_kernel.gemma_rms_norm(
             normalized,
             self.weight,
             self.eps,

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from types import ModuleType
 from typing import TYPE_CHECKING
 
 from xllm_kernel.catalog import BackendModule, Operation
@@ -77,6 +78,12 @@ _SOFTMAX_GATE, _GROUPED_GATE, _ROUTING_V2, _UNPERMUTE, _FINALIZE, _DISPATCH_V2, 
 (_MEGA_MOE,) = ACLNN_OPERATIONS
 OPERATIONS = (*ASCENDC_OPERATIONS, *TORCH_OPERATIONS, *ACLNN_OPERATIONS)
 FUSED_MOE_GMM1_OPERATIONS = (MOE_INIT_ROUTING_V3.operation, MOE_GROUPED_MATMUL_SWIGLU_QUANT.operation)
+
+
+def public_modules() -> tuple[ModuleType, ...]:
+    from xllm_kernel.ops.moe import torch
+
+    return (torch,)
 
 
 def has_dispatch_ffn_combine() -> bool:

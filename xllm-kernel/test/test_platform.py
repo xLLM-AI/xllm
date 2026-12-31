@@ -96,6 +96,7 @@ def test_smi_numbers_are_not_read_as_a_chip_token(monkeypatch: pytest.MonkeyPatc
     # 310P3 is not a mapped generation, and the only ``950`` on the page sits in
     # an unrelated numeric column, so nothing may be reported from it.
     monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: SimpleNamespace(stdout=SMI_310P3_OUTPUT))
+    _fake_acl(monkeypatch, "Ascend310P3")
 
     assert Platform.get_npu_chip() == "unknown"
     assert Platform.get_ascend_soc_generation() is None

@@ -37,7 +37,7 @@ bool dom_leaves_completion_unchanged(const std::string& body) {
   return !json.contains("prompt") || !json["prompt"].is_array();
 }
 
-// Same, for LlmChatJsonParser::preprocess.
+// Same, for TextChatJsonParser::preprocess.
 bool dom_leaves_llm_chat_unchanged(const std::string& body) {
   const nlohmann::json json =
       nlohmann::json::parse(body, nullptr, /*allow_exceptions=*/false);

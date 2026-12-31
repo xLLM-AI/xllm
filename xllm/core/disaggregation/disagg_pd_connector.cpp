@@ -453,11 +453,12 @@ class DisaggPDConnector::PushPlan final : public TransferPlan {
   };
 
   PushPlan(DisaggPDConnector& owner,
-           PushOption& options,
+           Batch& batch,
+           uint32_t dp_rank,
            std::vector<Write> writes,
            std::vector<TransferKVInfo> mappings)
-      : TransferPlan(owner, options.dp_rank, options.batch.batch_id()),
-        binding_(options.batch.bind_kv_transfers()),
+      : TransferPlan(owner, dp_rank, batch.batch_id()),
+        binding_(batch.bind_kv_transfers()),
         writes_(std::move(writes)),
         mappings_(std::move(mappings)) {}
 
@@ -490,21 +491,17 @@ class DisaggPDConnector::PushPlan final : public TransferPlan {
   mutable std::promise<void> completed_;
 };
 
-KVConnector::BuildResult DisaggPDConnector::build_transfer_plan(
-    TransferOption&& option) {
-  auto* push = dynamic_cast<PushOption*>(&option);
-  if (!push) {
-    return folly::makeUnexpected(
-        Status{StatusCode::INVALID_ARGUMENT, "Expected a P/D PUSH option"});
-  }
+void DisaggPDConnector::submit_push(Batch& batch,
+                                    uint32_t dp_rank,
+                                    uint32_t kv_split_size) {
   std::vector<TransferKVInfo> mappings;
   std::vector<PushPlan::Write> writes;
-  const size_t batch_size = push->batch.size();
-  const auto& budgets = push->batch.get_allowed_max_tokens();
+  const size_t batch_size = batch.size();
+  const auto& budgets = batch.get_allowed_max_tokens();
   mappings.reserve(batch_size);
   writes.reserve(batch_size);
   for (size_t i = 0; i < batch_size; ++i) {
-    Sequence* sequence = push->batch[i];
+    Sequence* sequence = batch[i];
     auto& kv = sequence->kv_state();
     const auto& transfer = kv.pd_transfer();
     if (!sequence->is_prefill_stage() || !transfer) {
@@ -512,8 +509,7 @@ KVConnector::BuildResult DisaggPDConnector::build_transfer_plan(
     }
     const size_t end =
         std::min(sequence->num_tokens(), kv.kv_cache_tokens_num() + budgets[i]);
-    auto chunk =
-        kv.prepare_pd_push(static_cast<uint32_t>(end), push->kv_split_size);
+    auto chunk = kv.prepare_pd_push(static_cast<uint32_t>(end), kv_split_size);
     const bool has_write = std::ranges::any_of(
         chunk.info.mappings, [](const KVTransferMapping& mapping) {
           return !mapping.local_ids.empty();
@@ -526,22 +522,17 @@ KVConnector::BuildResult DisaggPDConnector::build_transfer_plan(
     }
   }
   if (writes.empty()) {
-    return Plan{};
+    return;
   }
-  return Plan(std::make_shared<PushPlan>(
-      *this, *push, std::move(writes), std::move(mappings)));
+  const auto status = submit(std::make_shared<PushPlan>(
+      *this, batch, dp_rank, std::move(writes), std::move(mappings)));
+  CHECK(status.ok()) << status.message();
 }
 
 void DisaggPDConnector::bind_batch(BatchGroup& batches,
                                    uint32_t kv_split_size) {
   for (size_t rank = 0; rank < batches.size(); ++rank) {
-    auto built =
-        build_transfer_plan(PushOption(rank, batches[rank], kv_split_size));
-    CHECK(built.hasValue());
-    if (*built) {
-      const auto status = submit(std::move(*built));
-      CHECK(status.ok()) << status.message();
-    }
+    submit_push(batches[rank], static_cast<uint32_t>(rank), kv_split_size);
   }
 }
 

@@ -36,8 +36,7 @@ Qwen3HybridDecoderLayerImplBase::Qwen3HybridDecoderLayerImplBase(
   if (use_full_attention) {
     attention_ = register_module(
         "self_attn",
-        Qwen3NextAttention(
-            model_args, quant_args, parallel_args, options, layer_id));
+        Qwen3NextAttention(model_args, quant_args, parallel_args, options));
   } else {
     linear_attention_ =
         register_module("linear_attn", std::move(linear_attention_module));
@@ -120,8 +119,7 @@ torch::Tensor Qwen3HybridDecoderLayerImplBase::forward(
     torch::Tensor& positions,
     const AttentionMetadata& attn_metadata,
     KVCache& kv_cache,
-    const ModelParams& input_params,
-    const torch::Tensor& mrope_cos_sin) {
+    const ModelParams& input_params) {
   // Pre-attention norm
   if (!residual.has_value()) {
     residual = x;
@@ -132,8 +130,7 @@ torch::Tensor Qwen3HybridDecoderLayerImplBase::forward(
 
   // Attention
   if (attention_) {
-    x = attention_->forward(
-        positions, x, attn_metadata, kv_cache, mrope_cos_sin);
+    x = attention_->forward(positions, x, attn_metadata, kv_cache);
   } else {
     x = linear_attention_->forward(x, attn_metadata, kv_cache, input_params);
   }
@@ -149,14 +146,6 @@ torch::Tensor Qwen3HybridDecoderLayerImplBase::forward(
   }
 
   return x;
-}
-
-torch::Tensor Qwen3HybridDecoderLayerImplBase::build_mrope_cos_sin(
-    const torch::Tensor& positions) const {
-  if (attention_) {
-    return attention_->build_mrope_cos_sin(positions);
-  }
-  return {};
 }
 
 }  // namespace layer

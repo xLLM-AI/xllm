@@ -25,7 +25,7 @@ limitations under the License.
 
 #include "core/layers/common/linear.h"
 #include "core/layers/qwen3_5_decoder_layer.h"
-#include "models/llm/qwen3_next_hybrid_base.h"
+#include "models/llm/qwen3_hybrid_base.h"
 #include "models/model_registry.h"
 
 namespace xllm {
@@ -55,27 +55,6 @@ inline StateDict get_embed_tokens_dict(const StateDict& state_dict) {
       "model.embed_tokens.",
       "embed_tokens."};
   return state_dict.get_dict_with_prefix(kEmbeddingPrefixes);
-}
-
-inline bool load_model_args(const JsonReader& json,
-                            ModelArgs* args,
-                            const std::string& base_type,
-                            const std::string& mtp_type) {
-  ModelArgsLoader base_loader = ModelRegistry::get_model_args_loader(base_type);
-  if (base_loader == nullptr || base_loader(json, args) == false) {
-    return false;
-  }
-
-  int32_t mtp_num_layers = args->num_nextn_predict_layers();
-  if (mtp_num_layers <= 0) {
-    mtp_num_layers = 1;
-  }
-  args->model_type(mtp_type);
-  args->num_nextn_predict_layers(mtp_num_layers);
-  args->n_layers(mtp_num_layers);
-  args->layer_types(std::vector<std::string>(
-      static_cast<size_t>(mtp_num_layers), "full_attention"));
-  return true;
 }
 
 }  // namespace qwen3_5_mtp
@@ -121,20 +100,12 @@ class Qwen3_5MtpModelImplBase : public Qwen3HybridModelImplBase {
       positions = torch::tensor({0}).to(torch::kInt32).to(device_);
     }
 
-    layer::AttentionMetadataBuildOptions metadata_build_options;
-#if defined(USE_NPU)
-    // Native NPU GDN consumes the canonical host mask directly. Avoid
-    // materializing the unused device bool tensor inside ACL graph capture.
-    metadata_build_options.materialize_linear_state_validity =
-        !input_params.enable_graph;
-#endif
     layer::AttentionMetadata attn_metadata =
         layer::AttentionMetadataBuilder::build(
             input_params,
             model_args_.enable_mla(),
             build_attention_mask(input_params),
-            /*device=*/device_,
-            metadata_build_options);
+            /*device=*/device_);
     prepare_mrope(positions, attn_metadata);
 
     torch::Tensor embedding = embed_tokens_(tokens);
@@ -148,14 +119,6 @@ class Qwen3_5MtpModelImplBase : public Qwen3HybridModelImplBase {
     torch::Tensor mtp_hidden = fc_(torch::cat({embedding, hidden}, -1));
 
     CHECK_EQ(kv_caches.size(), layers_.size());
-    torch::Tensor mrope_cos_sin;
-    for (const layer::Qwen3HybridDecoderLayerModulePtr& layer : layers_) {
-      mrope_cos_sin = layer->build_mrope_cos_sin(positions);
-      if (mrope_cos_sin.defined()) {
-        break;
-      }
-    }
-
     std::optional<torch::Tensor> residual = std::nullopt;
     if (!input_params.parallel.synchronize_layer(/*layer_idx=*/0)) {
       return ModelOutput();
@@ -166,15 +129,7 @@ class Qwen3_5MtpModelImplBase : public Qwen3HybridModelImplBase {
                                        positions,
                                        attn_metadata,
                                        kv_caches[i],
-                                       input_params,
-                                       mrope_cos_sin);
-#if defined(USE_NPU)
-      if (input_params.parallel.layer_synchronizer != nullptr &&
-          !input_params.parallel.layer_synchronizer->record_event(
-              static_cast<int64_t>(i), device_.index())) {
-        return ModelOutput();
-      }
-#endif
+                                       input_params);
     }
     auto [new_mtp_hidden, new_res] = norm_->forward(mtp_hidden, residual);
     mtp_hidden = new_mtp_hidden;

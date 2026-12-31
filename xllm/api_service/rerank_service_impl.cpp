@@ -20,9 +20,9 @@ limitations under the License.
 #include <string>
 #include <utility>
 
-#include "api_service/generation_master.h"
 #include "common/instance_name.h"
 #include "core/common/types.h"
+#include "core/distributed_runtime/llm_master.h"
 #include "distributed_runtime/master_manager.h"
 #include "framework/request/request_params.h"
 #include "util/utils.h"
@@ -88,15 +88,10 @@ RerankServiceImpl::RerankServiceImpl(
   CHECK(master_manager_ != nullptr);
 }
 
-std::optional<GenerationMaster> RerankServiceImpl::get_model_master(
-    const std::string& model) const {
-  return GenerationMaster::from(master_manager_->find_master(model));
-}
-
 void RerankServiceImpl::process_async_impl(std::shared_ptr<RerankCall> call) {
   const auto& rpc_request = call->request();
   const auto& model = rpc_request.model();
-  auto master = get_model_master(model);
+  auto master = master_manager_->find_llm_master(model);
   if (!master) {
     call->finish_with_error(StatusCode::UNKNOWN, "Model not supported");
     return;

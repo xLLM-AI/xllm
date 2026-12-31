@@ -300,13 +300,18 @@ std::vector<Block> BlockManagerImpl::reserve_growth_blocks(
     size_t count,
     SlabPlacement* placement,
     const Slice<Block>& recyclable,
-    std::vector<size_t>* recycled_positions) {
-  std::vector<Block> blocks = allocate(count, placement);
-  if (blocks.size() == count) {
-    return blocks;
+    std::vector<size_t>* recycled_positions,
+    WindowAllocation allocation) {
+  // A virtual partition reserves logical IDs here. The composite maps all
+  // partitions together only after their local reservations succeed.
+  if (allocation == WindowAllocation::PREFER_FREE) {
+    auto fresh = BlockManagerImpl::allocate(count, placement);
+    if (fresh.size() == count) {
+      return fresh;
+    }
+    Block::release(std::move(fresh));
   }
-  Block::release(std::move(blocks));
-  blocks.clear();
+  std::vector<Block> blocks;
   blocks.reserve(count);
   recycled_positions->reserve(std::min(count, recyclable.size()));
   for (size_t index = 0; index < recyclable.size(); ++index) {
@@ -324,7 +329,8 @@ std::vector<Block> BlockManagerImpl::reserve_growth_blocks(
     }
   }
   const size_t remaining = count - blocks.size();
-  std::vector<Block> allocated = allocate(remaining, placement);
+  std::vector<Block> allocated =
+      BlockManagerImpl::allocate(remaining, placement);
   if (allocated.size() != remaining) {
     Block::release(std::move(allocated));
     Block::release(std::move(blocks));

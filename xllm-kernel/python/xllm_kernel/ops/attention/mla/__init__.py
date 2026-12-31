@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from functools import cache
 from itertools import pairwise
+from types import ModuleType
 from typing import TYPE_CHECKING, Optional
 
 from xllm_kernel.catalog import BackendModule, Operation
@@ -41,7 +42,7 @@ CANN_OPERATIONS = tuple(
         OpContract(name, 1, mutates, False, name),
         (
             BackendModule(
-                module="xllm_kernel.ops.attention.mla.cann",
+                module="xllm_kernel.ops.attention.mla.ops_transformer",
                 platform=PlatformEnum.NPU,
                 requires=("torch_npu", "cann_ops_transformer"),
                 implementations=(f"npu.ops_transformer.{name}",),
@@ -53,6 +54,18 @@ CANN_OPERATIONS = tuple(
 _CANN_OPERATIONS = {operation.contract.operation: operation for operation in CANN_OPERATIONS}
 
 OPERATIONS = (MLA_PREPROCESS_V2_OPERATION, *CANN_OPERATIONS)
+
+__all__ = [
+    *(op.contract.operation for op in OPERATIONS),
+    "has_mla_preprocess_v2",
+]
+
+
+def public_modules() -> tuple[ModuleType, ...]:
+    from xllm_kernel.ops.attention.mla import torch
+    from xllm_kernel.ops.attention.mla.npu import weights
+
+    return (torch, weights)
 
 
 def has_prepared_sparse_flash_mla() -> bool:

@@ -287,7 +287,7 @@ TEST(KVCacheEstimationTest, RuntimeBudgetCapsBeforeVlmEncoderReservation) {
   context.worker_memory = {
       {8 * 1024 * 1024, 10 * 1024 * 1024},
   };
-  runtime_options.backend(/*value=*/"vlm");
+  runtime_options.multimodal(/*value=*/true);
   const KVCacheCapacity text =
       KVCacheEstimator(model_args).estimate(runtime_options, context);
   EXPECT_EQ(text.cache_size_in_bytes(), 5 * 1024 * 1024);
@@ -886,7 +886,7 @@ TEST_F(SharedStaticRuntimeEstimationTest, VlmTp4UsesOnlyDecoderCacheGeometry) {
       .mm_hidden_size(1152)
       .mm_projection_dim(4096);
   runtime::Options options;
-  options.backend("vlm")
+  options.multimodal(/*value=*/true)
       .block_size(128)
       .num_speculative_tokens(4)
       .max_seqs_per_batch(4)
@@ -900,7 +900,7 @@ TEST_F(SharedStaticRuntimeEstimationTest, VlmTp4UsesOnlyDecoderCacheGeometry) {
   const KVCacheShape vlm_shape(vlm, args, /*world_size=*/4);
 
   args.model_type("qwen3_5_text").mm_num_hidden_layers(0).mm_hidden_size(0);
-  options.backend("llm");
+  options.multimodal(/*value=*/false);
   args.supports_multimodal(/*value=*/false);
   const KVCacheCapacity text =
       KVCacheEstimator(args).estimate(options, context);

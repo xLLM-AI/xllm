@@ -67,9 +67,7 @@ def runner(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> D
         entry.static_output = torch.ones((entry.batch_size, 2))
 
     monkeypatch.setattr(runner, "_capture", Mock(side_effect=capture))
-    monkeypatch.setattr(
-        "xllm.python.model_executor.runners.decode_acl_graph.kernels.update_decode_graph_metadata", Mock()
-    )
+    monkeypatch.setattr("xllm_kernel.update_decode_graph_metadata", Mock())
     return runner
 
 

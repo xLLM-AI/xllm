@@ -19,9 +19,9 @@ from typing import cast
 
 import pytest
 import torch
+import xllm_kernel
 
 from tests.python.model_config_test_utils import split_parallel_config
-from xllm.python import kernels
 from xllm.python.attention.backend import LayerCache
 from xllm.python.model_executor.forward_context import ForwardContext, forward_context
 from xllm.python.model_loader import ParallelLoadContext, ScopedWeightLoader
@@ -65,8 +65,8 @@ def model(monkeypatch: pytest.MonkeyPatch) -> Glm5DSparkForCausalLM:
     def rms_norm(value: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
         return value * torch.rsqrt(value.square().mean(-1, keepdim=True) + eps) * weight
 
-    monkeypatch.setattr(kernels, "rms_norm", rms_norm)
-    monkeypatch.setattr(kernels, "prepare_row_parallel_weight", lambda weight: (weight, False))
+    monkeypatch.setattr(xllm_kernel, "rms_norm", rms_norm)
+    monkeypatch.setattr(xllm_kernel, "prepare_row_parallel_weight", lambda weight: (weight, False))
     result = Glm5DSparkForCausalLM(*split_parallel_config(_config()), torch.device("cpu"))
     torch.manual_seed(17)
     with torch.no_grad():

@@ -70,3 +70,9 @@ def prepare_mla_preprocess_v2_q_b(
         return reordered.reshape(shape).contiguous()
 
     return _pack_nz(_prepare(weight)), _prepare(descale), _prepare(bias)
+
+
+__all__ = [
+    "prepare_mla_preprocess_v2_q_b",
+    "prepare_mla_preprocess_v2_qkv",
+]

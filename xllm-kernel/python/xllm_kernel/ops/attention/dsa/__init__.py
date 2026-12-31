@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from types import ModuleType
 from typing import TYPE_CHECKING
 
 from xllm_kernel.catalog import BackendModule, Operation
@@ -44,6 +45,12 @@ SFA_DCP_REMAP_OUT_OPERATION = Operation(
 )
 
 OPERATIONS = (*ASCENDC_OPERATIONS, SFA_DCP_REMAP_OUT_OPERATION)
+
+
+def public_modules() -> tuple[ModuleType, ...]:
+    from xllm_kernel.ops.attention.dsa import npu
+
+    return (npu,)
 
 
 def has_sfa_dcp_remap_out() -> bool:
