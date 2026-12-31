@@ -33,7 +33,6 @@ class QuantArgs;
 
 namespace xllm_omni {
 
-class DiTModelConfig;
 struct DiTModelContext;
 
 enum class CacheDiTMode : int8_t { DISABLED, ON_DEMAND, PRELOAD };
@@ -66,8 +65,8 @@ class DiTModelPolicy {
  public:
   virtual ~DiTModelPolicy() = default;
 
-  static xllm::Status initialize_config(const std::filesystem::path& root,
-                                        const std::string& model_id);
+  static xllm::Status validate_checkpoint(const std::filesystem::path& root,
+                                          const std::string& model_id);
   static std::string resolve_model_type(
       const std::string& checkpoint_model_type,
       const std::string& model_id);
@@ -89,7 +88,6 @@ class DiTModelPolicy {
  private:
   static void validate_pipeline_options(const DiTModelPolicy* policy,
                                         bool python_npu);
-  virtual DiTModelConfig* model_config() const { return nullptr; }
   virtual CacheDiTMode cache_dit_mode() const { return CacheDiTMode::DISABLED; }
   virtual bool supports_option(PipelineOption /*option*/) const {
     return false;

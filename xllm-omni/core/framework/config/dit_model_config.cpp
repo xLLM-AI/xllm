@@ -35,6 +35,24 @@ DEFINE_string(dit_online_quantization,
 
 namespace xllm_omni {
 
+DiTModelConfig& DiTModelConfig::get_instance() {
+  static DiTModelConfig config;
+  return config;
+}
+
+std::span<const xllm::OptionCategory> DiTModelConfig::option_categories() {
+  static const xllm::OptionCategory kCategories[] = {
+      option_category(),
+      DiTParallelConfig::option_category(),
+      DiTVideoConfig::option_category(),
+      DiTKernelConfig::option_category(),
+      DiTVaeConfig::option_category(),
+      MiniMaxH3Config::option_category(),
+      CacheDiTOptions::option_category(),
+  };
+  return kCategories;
+}
+
 void DiTModelConfig::from_flags() {
   XLLM_CONFIG_ASSIGN_FROM_FLAG(max_requests_per_batch);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_generation_image_area_max);
@@ -43,8 +61,8 @@ void DiTModelConfig::from_flags() {
   video.from_flags();
   kernel.from_flags();
   vae.from_flags();
+  minimax_h3_config.from_flags();
   cache.from_flags();
-  load_model_flags();
 }
 
 void DiTModelConfig::from_json(const xllm::JsonReader& json) {
@@ -55,8 +73,8 @@ void DiTModelConfig::from_json(const xllm::JsonReader& json) {
   video.from_json(json);
   kernel.from_json(json);
   vae.from_json(json);
+  minimax_h3_config.from_json(json);
   cache.from_json(json);
-  load_model_json(json);
 }
 
 void DiTModelConfig::append_config_json(
@@ -72,8 +90,8 @@ void DiTModelConfig::append_config_json(
   video.append_config_json(config_json);
   kernel.append_config_json(config_json);
   vae.append_config_json(config_json);
+  minimax_h3_config.append_config_json(config_json);
   cache.append_config_json(config_json);
-  append_model_json(config_json);
 }
 
 bool DiTModelConfig::w8a8_dynamic_enabled() const {
@@ -90,7 +108,11 @@ void DiTModelConfig::initialize() {
       << "Invalid dit_online_quantization: " << dit_online_quantization()
       << ". Expected none or w8a8_dynamic.";
   vae.validate();
-  validate_model_options();
+  CHECK(vae.dit_vae_decode_dtype() != "fp16" ||
+        !minimax_h3_config.vae_decoder_partition())
+      << "dit_vae_decode_dtype=fp16 is incompatible with "
+         "dit_minimax_h3_vae_decoder_partition";
+  minimax_h3_config.validate();
   cache.load_params();
 }
 

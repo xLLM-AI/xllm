@@ -22,7 +22,7 @@ limitations under the License.
 #include <functional>
 #include <vector>
 
-#include "xllm-omni/core/framework/config/dit_config.h"
+#include "xllm-omni/core/framework/config/dit_model_config.h"
 #include "xllm-omni/core/framework/model_context/dit_model_context.h"
 #include "xllm-omni/core/framework/model_loader/dit_model_loader.h"
 #include "xllm-omni/core/framework/model_policy/registry.h"
@@ -89,11 +89,11 @@ DiTPipelineOptions::ComponentQuantization component_quantization(
 
 void DiTModelPolicy::validate_pipeline_options(const DiTModelPolicy* policy,
                                                bool python_npu) {
-  const auto& config = DiTModelConfig::get_instance();
+  const auto& model_config = DiTModelConfig::get_instance();
   const auto supports = [policy](PipelineOption option) {
     return policy != nullptr && policy->supports_option(option);
   };
-  const std::string& dtype = config.vae.dit_vae_decode_dtype();
+  const std::string& dtype = model_config.vae.dit_vae_decode_dtype();
   if (dtype == "bf16") {
     CHECK(supports(PipelineOption::VAE_DECODE_BF16))
         << "dit_vae_decode_dtype=bf16 requires Python Wan I2V";
@@ -101,7 +101,7 @@ void DiTModelPolicy::validate_pipeline_options(const DiTModelPolicy* policy,
     CHECK(python_npu && supports(PipelineOption::VAE_DECODE_FP16))
         << "dit_vae_decode_dtype=fp16 requires Python MiniMax-H3 on Ascend NPU";
   }
-  if (config.w8a8_dynamic_enabled()) {
+  if (model_config.w8a8_dynamic_enabled()) {
     const auto supports_w8a8 = [](const DiTModelPolicy& candidate) {
       return candidate.supports_option(PipelineOption::W8A8_DYNAMIC);
     };
@@ -110,12 +110,11 @@ void DiTModelPolicy::validate_pipeline_options(const DiTModelPolicy* policy,
            "that implements it on Ascend NPU: "
         << supported_pipelines(supports_w8a8);
   }
-  const auto& h3 = MiniMaxH3Config::get_instance();
-  if (h3.dit_minimax_h3_rainfusion_enabled()) {
+  if (model_config.minimax_h3_config.enable_rainfusion()) {
     CHECK(python_npu && supports(PipelineOption::RAINFUSION))
         << "RainFusion requires Python MiniMax-H3 on Ascend NPU";
   }
-  if (config.cache.enable_cache_dit()) {
+  if (model_config.cache.enable_cache_dit()) {
     const auto supports_cache_dit = [](const DiTModelPolicy& candidate) {
       return candidate.cache_dit_mode() != CacheDiTMode::DISABLED;
     };
@@ -123,7 +122,7 @@ void DiTModelPolicy::validate_pipeline_options(const DiTModelPolicy* policy,
         << "Cache-DiT requires a Python pipeline that implements it: "
         << supported_pipelines(supports_cache_dit);
   }
-  if (h3.dit_minimax_h3_vae_decoder_partition()) {
+  if (model_config.minimax_h3_config.vae_decoder_partition()) {
     CHECK(supports(PipelineOption::VAE_DECODER_PARTITION))
         << "dit_minimax_h3_vae_decoder_partition requires Python MiniMax-H3";
   }
@@ -179,16 +178,14 @@ std::string DiTModelPolicy::resolve_model_type(
                                                        : model_id;
 }
 
-xllm::Status DiTModelPolicy::initialize_config(
+xllm::Status DiTModelPolicy::validate_checkpoint(
     const std::filesystem::path& root,
     const std::string& model_id) {
   const auto index = read_dit_model_index(root);
   if (!index.hasValue()) {
     return index.error();
   }
-  if (const auto* policy =
-          find_policy(resolve_model_type(index->model_type, model_id))) {
-    DiTModelConfig::initialize_instance(policy->model_config());
+  if (find_policy(resolve_model_type(index->model_type, model_id))) {
     return {};
   }
   return {xllm::StatusCode::INVALID_ARGUMENT,

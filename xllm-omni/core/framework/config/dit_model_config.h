@@ -21,6 +21,7 @@ limitations under the License.
 #include <string>
 
 #include "xllm-omni/core/framework/config/cache_dit_options.h"
+#include "xllm-omni/core/framework/config/dit_config.h"
 #include "xllm-omni/core/framework/config/dit_kernel_config.h"
 #include "xllm-omni/core/framework/config/dit_parallel_config.h"
 #include "xllm-omni/core/framework/config/dit_vae_config.h"
@@ -34,12 +35,9 @@ class JsonReader;
 
 namespace xllm_omni {
 
-class DiTModelConfig {
+class DiTModelConfig final {
  public:
-  virtual ~DiTModelConfig() = default;
-
   static DiTModelConfig& get_instance();
-  static void initialize_instance(DiTModelConfig* model_config);
   [[nodiscard]] static std::span<const xllm::OptionCategory>
   option_categories();
   void initialize();
@@ -64,14 +62,8 @@ class DiTModelConfig {
   DiTVideoConfig video;
   DiTKernelConfig kernel;
   DiTVaeConfig vae;
+  MiniMaxH3Config minimax_h3_config;
   CacheDiTOptions cache;
-
- private:
-  virtual void load_model_flags() {}
-  virtual void load_model_json(const xllm::JsonReader& /*json*/) {}
-  virtual void append_model_json(
-      nlohmann::ordered_json& /*config_json*/) const {}
-  virtual void validate_model_options() const {}
 };
 
 }  // namespace xllm_omni

@@ -24,7 +24,7 @@ limitations under the License.
 #include <string>
 #include <vector>
 
-#include "xllm-omni/core/framework/config/dit_config.h"
+#include "xllm-omni/core/framework/config/dit_model_config.h"
 #include "xllm-omni/core/framework/model_context/dit_model_context.h"
 #include "xllm-omni/core/framework/model_policy/dit_model_policy.h"
 #include "xllm-omni/core/framework/model_policy/registry.h"
@@ -40,10 +40,6 @@ namespace {
 
 class MiniMaxH3Policy final : public DiTModelPolicy {
  private:
-  MiniMaxH3Config* model_config() const override {
-    return &MiniMaxH3Config::get_instance();
-  }
-
   CacheDiTMode cache_dit_mode() const override {
     return CacheDiTMode::ON_DEMAND;
   }
@@ -57,14 +53,15 @@ class MiniMaxH3Policy final : public DiTModelPolicy {
 
   void configure_pipeline(const DiTModelContext& context,
                           DiTPipelineOptions& options) const override {
-    const MiniMaxH3Config& config = MiniMaxH3Config::get_instance();
+    const auto& model_config = DiTModelConfig::get_instance();
+    const auto& h3 = model_config.minimax_h3_config;
     const DiTParallelArgs& parallel = context.parallel;
-    const std::string& task_type = config.dit_h3_task_type();
-    const bool ref2va = config.is_ref2va();
-    CHECK(!ref2va || !config.kernel.dit_laser_attention_enabled())
+    const std::string& task_type = h3.task_type();
+    const bool ref2va = h3.is_ref2va();
+    CHECK(!ref2va || !model_config.kernel.dit_laser_attention_enabled())
         << "Python MiniMax-H3 Ref2VA requires "
            "dit_laser_attention_enabled=false";
-    CHECK(!config.kernel.dit_sparse_attention_enabled())
+    CHECK(!model_config.kernel.dit_sparse_attention_enabled())
         << "Python MiniMax-H3 requires dense attention";
     require_eager_single_request("Python MiniMax-H3");
     MiniMaxH3Ref2VATarget ref2va_target = MiniMaxH3Ref2VATarget::DISABLED;
@@ -78,7 +75,7 @@ class MiniMaxH3Policy final : public DiTModelPolicy {
       }
     }
     if (const char* error = minimax_h3_ref2va_topology_reject_reason(
-            ref2va_target, parallel, config)) {
+            ref2va_target, parallel, h3)) {
       LOG(FATAL) << error;
     }
     if (!ref2va) {
@@ -96,17 +93,16 @@ class MiniMaxH3Policy final : public DiTModelPolicy {
 
     options.sp_exchange_async = async_exchange_group(parallel.sp.get());
     options.kwargs["video_vae_fp16"] =
-        config.vae.dit_vae_decode_dtype() == "fp16";
-    options.kwargs["rainfusion_enabled"] =
-        config.dit_minimax_h3_rainfusion_enabled();
-    options.kwargs["rainfusion_wide"] = config.dit_minimax_h3_rainfusion_wide();
+        model_config.vae.dit_vae_decode_dtype() == "fp16";
+    options.kwargs["rainfusion_enabled"] = h3.enable_rainfusion();
+    options.kwargs["rainfusion_wide"] = h3.rainfusion_wide();
     options.kwargs["task_type"] = task_type;
     options.tp_broadcast = parallel.tp.get();
     options.tp_collectives = parallel.tp.get();
-    if (config.video.uses_shared_encoder()) {
-      configure_shared_encoder(config.video, parallel, options);
+    if (model_config.video.uses_shared_encoder()) {
+      configure_shared_encoder(model_config.video, parallel, options);
     }
-    if (ref2va && config.dit_minimax_h3_vae_decoder_partition()) {
+    if (ref2va && h3.vae_decoder_partition()) {
       const int32_t tp_rank = parallel.tp ? parallel.tp->rank() : 0;
       CHECK_EQ(tp_rank, parallel.vae->rank() % 2)
           << "MiniMax-H3 video VAE decoder partition requires each TP2 pair to "
@@ -140,23 +136,22 @@ class MiniMaxH3Policy final : public DiTModelPolicy {
   DiTRequestPolicy make_request_policy(
       const xllm::Options& options) const override {
     DiTRequestPolicy request(validate_request);
-    const auto& config = MiniMaxH3Config::get_instance();
-    const std::string& task = config.dit_h3_task_type();
+    const auto& h3 = DiTModelConfig::get_instance().minimax_h3_config;
     request.encoder_tp = encoder_tp(options);
     request.video_request_policy = VideoRequestPolicy{
         .module = "xllm_omni.python.dit.video_request",
-        .task = task,
+        .task = h3.task_type(),
         .fps = 24,
         .validate = minimax_h3_generation_reject_reason,
         .validate_references =
-            config.is_ref2va() ? minimax_h3_reference_reject_reason : nullptr};
+            h3.is_ref2va() ? minimax_h3_reference_reject_reason : nullptr};
     return request;
   }
 
   static std::optional<int32_t> encoder_tp(const xllm::Options& options) {
-    const auto& config = MiniMaxH3Config::get_instance();
-    if (!config.video.uses_shared_encoder() ||
-        config.video.dit_video_encoder_parallel() != "auto") {
+    const auto& video = DiTModelConfig::get_instance().video;
+    if (!video.uses_shared_encoder() ||
+        video.dit_video_encoder_parallel() != "auto") {
       return std::nullopt;
     }
     xllm::JsonReader reader;
@@ -172,7 +167,8 @@ class MiniMaxH3Policy final : public DiTModelPolicy {
   }
 
   static const char* validate_request(const DiTRequestParams& params) {
-    const bool ref2va = MiniMaxH3Config::get_instance().is_ref2va();
+    const bool ref2va =
+        DiTModelConfig::get_instance().minimax_h3_config.is_ref2va();
     if (params.request_kind != DiTRequestKind::kVideo) {
       return ref2va ? "Python MiniMax-H3 supports Ref2VA with one video per "
                       "request"

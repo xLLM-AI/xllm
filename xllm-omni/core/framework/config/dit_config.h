@@ -15,17 +15,26 @@ limitations under the License.
 
 #pragma once
 
-#include "xllm-omni/core/framework/config/dit_model_config.h"
+#include <nlohmann/json_fwd.hpp>
+#include <string>
+
+#include "xllm/core/common/macros.h"
+#include "xllm/core/framework/config/option_category.h"
+
+namespace xllm {
+class JsonReader;
+}  // namespace xllm
 
 namespace xllm_omni {
 
-class MiniMaxH3Config final : public DiTModelConfig {
+class MiniMaxH3Config final {
  public:
-  static MiniMaxH3Config& get_instance();
+  void validate() const;
+  [[nodiscard]] bool is_ref2va() const { return task_type() == "ref2va"; }
 
-  [[nodiscard]] bool is_ref2va() const {
-    return dit_h3_task_type() == "ref2va";
-  }
+  void from_flags();
+  void from_json(const xllm::JsonReader& json);
+  void append_config_json(nlohmann::ordered_json& config_json) const;
 
   [[nodiscard]] static xllm::OptionCategory option_category() {
     return {"DiT MINIMAX-H3 OPTIONS",
@@ -35,16 +44,10 @@ class MiniMaxH3Config final : public DiTModelConfig {
              "dit_minimax_h3_vae_decoder_partition"}};
   }
 
-  PROPERTY(std::string, dit_h3_task_type) = "fl2va";
-  PROPERTY(bool, dit_minimax_h3_rainfusion_enabled) = false;
-  PROPERTY(bool, dit_minimax_h3_rainfusion_wide) = false;
-  PROPERTY(bool, dit_minimax_h3_vae_decoder_partition) = false;
-
- private:
-  void load_model_flags() override;
-  void load_model_json(const xllm::JsonReader& json) override;
-  void append_model_json(nlohmann::ordered_json& config_json) const override;
-  void validate_model_options() const override;
+  PROPERTY(std::string, task_type) = "fl2va";
+  PROPERTY(bool, enable_rainfusion) = false;
+  PROPERTY(bool, rainfusion_wide) = false;
+  PROPERTY(bool, vae_decoder_partition) = false;
 };
 
 }  // namespace xllm_omni

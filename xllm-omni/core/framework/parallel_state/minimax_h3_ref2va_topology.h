@@ -36,15 +36,14 @@ inline const char* minimax_h3_ref2va_topology_reject_reason(
   const int32_t ranks = parallel.world_size;
   const bool a3 = target == MiniMaxH3Ref2VATarget::ASCEND_A3;
   const bool b2 = target == MiniMaxH3Ref2VATarget::ASCEND_910B2;
-  if (config.dit_minimax_h3_vae_decoder_partition() && (!a3 || ranks != 16)) {
+  if (config.vae_decoder_partition() && (!a3 || ranks != 16)) {
     return "dit_minimax_h3_vae_decoder_partition requires Python MiniMax-H3 "
            "Ref2VA on 16 Ascend A3 ranks with TP2, SP8 and VAE16";
   }
   if (target == MiniMaxH3Ref2VATarget::DISABLED) {
     return nullptr;
   }
-  if (config.dit_minimax_h3_rainfusion_enabled() && !b2 &&
-      (!a3 || ranks != 16)) {
+  if (config.enable_rainfusion() && !b2 && (!a3 || ranks != 16)) {
     return "RainFusion requires Python MiniMax-H3 Ref2VA on 4 or 8 Ascend "
            "910B2 ranks or 16 Ascend A3 ranks";
   }

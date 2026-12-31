@@ -55,12 +55,13 @@ bool configure_attention(const DiTKernelConfig& config) {
 int32_t serve_diffusion_model() {
   const auto& model = xllm::ModelConfig::get_instance();
   const auto status =
-      DiTModelPolicy::initialize_config(model.model(), model.model_id());
+      DiTModelPolicy::validate_checkpoint(model.model(), model.model_id());
   if (!status.ok()) {
     LOG(ERROR) << status.message();
     return 1;
   }
-  const auto& config = DiTModelConfig::get_instance();
+  auto& config = DiTModelConfig::get_instance();
+  config.initialize();
   if (xllm::ModelConfig::is_python_model_impl(model.model_impl()) &&
       !configure_attention(config.kernel)) {
     return 1;

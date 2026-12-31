@@ -49,13 +49,16 @@ void dump_startup_config(AppendConfig append = nullptr);
   APPEND_JSON_VALUE_IF_NOT_DEFAULT(              \
       config_json, #property, property(), (default_config).property())
 
-#define XLLM_CONFIG_ASSIGN_FROM_FLAG(property) \
-  do {                                         \
-    property(FLAGS_##property);                \
+#define XLLM_CONFIG_ASSIGN_FROM_FLAG_AS(flag, property) \
+  do {                                                  \
+    property(FLAGS_##flag);                             \
   } while (false)
 
+#define XLLM_CONFIG_ASSIGN_FROM_FLAG(property) \
+  XLLM_CONFIG_ASSIGN_FROM_FLAG_AS(property, property)
+
 // Assign a config property from JSON, then write the resolved value back to
-// the corresponding FLAGS_ global so that code reading FLAGS_##property
+// the corresponding FLAGS_ global so that code reading FLAGS_##flag
 // directly observes the JSON-provided value instead of the gflags default.
 //
 // Precedence is CLI > Config(JSON) > Defaults: a JSON value is applied only
@@ -65,11 +68,14 @@ void dump_startup_config(AppendConfig append = nullptr);
 // This legacy adapter queries gflags' mutable is_default bit. A later gflags
 // query can classify direct FLAGS_ writes as modified input. Migrated domains
 // must capture FlagInputSnapshot and typed inputs before any JSON writeback.
-#define XLLM_CONFIG_ASSIGN_FROM_JSON(property)                                 \
+#define XLLM_CONFIG_ASSIGN_FROM_JSON_AS(flag, property)                        \
   do {                                                                         \
-    if (!::xllm::config::is_flag_specified(#property)) {                       \
-      property(json.value_or<std::decay_t<decltype(property())>>(#property,    \
+    if (!::xllm::config::is_flag_specified(#flag)) {                           \
+      property(json.value_or<std::decay_t<decltype(property())>>(#flag,        \
                                                                  property())); \
-      FLAGS_##property = property();                                           \
+      FLAGS_##flag = property();                                               \
     }                                                                          \
   } while (false)
+
+#define XLLM_CONFIG_ASSIGN_FROM_JSON(property) \
+  XLLM_CONFIG_ASSIGN_FROM_JSON_AS(property, property)

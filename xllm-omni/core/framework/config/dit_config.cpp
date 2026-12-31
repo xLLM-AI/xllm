@@ -48,85 +48,48 @@ DEFINE_bool(dit_minimax_h3_vae_decoder_partition,
 
 namespace xllm_omni {
 
-namespace {
-
-DiTModelConfig* active_config = nullptr;
-
-}  // namespace
-
-DiTModelConfig& DiTModelConfig::get_instance() {
-  static DiTModelConfig defaults;
-  return active_config ? *active_config : defaults;
+void MiniMaxH3Config::from_flags() {
+  XLLM_CONFIG_ASSIGN_FROM_FLAG_AS(dit_h3_task_type, task_type);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG_AS(dit_minimax_h3_rainfusion_enabled,
+                                  enable_rainfusion);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG_AS(dit_minimax_h3_rainfusion_wide,
+                                  rainfusion_wide);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG_AS(dit_minimax_h3_vae_decoder_partition,
+                                  vae_decoder_partition);
 }
 
-void DiTModelConfig::initialize_instance(DiTModelConfig* model_config) {
-  active_config = model_config;
-  auto& config = get_instance();
-  config.initialize();
-
-  // A different pipeline must still reject unsupported MiniMax-H3 flags.
-  DiTModelConfig& h3 = MiniMaxH3Config::get_instance();
-  if (&config != &h3) {
-    h3.load_model_flags();
-    if (const auto& json = xllm::config::get_parsed_json_config()) {
-      h3.load_model_json(*json);
-    }
-    h3.validate_model_options();
-  }
+void MiniMaxH3Config::from_json(const xllm::JsonReader& json) {
+  XLLM_CONFIG_ASSIGN_FROM_JSON_AS(dit_h3_task_type, task_type);
+  XLLM_CONFIG_ASSIGN_FROM_JSON_AS(dit_minimax_h3_rainfusion_enabled,
+                                  enable_rainfusion);
+  XLLM_CONFIG_ASSIGN_FROM_JSON_AS(dit_minimax_h3_rainfusion_wide,
+                                  rainfusion_wide);
+  XLLM_CONFIG_ASSIGN_FROM_JSON_AS(dit_minimax_h3_vae_decoder_partition,
+                                  vae_decoder_partition);
 }
 
-std::span<const xllm::OptionCategory> DiTModelConfig::option_categories() {
-  static const xllm::OptionCategory kCategories[] = {
-      option_category(),
-      DiTParallelConfig::option_category(),
-      DiTVideoConfig::option_category(),
-      DiTKernelConfig::option_category(),
-      DiTVaeConfig::option_category(),
-      MiniMaxH3Config::option_category(),
-      CacheDiTOptions::option_category(),
-  };
-  return kCategories;
-}
-
-MiniMaxH3Config& MiniMaxH3Config::get_instance() {
-  static MiniMaxH3Config config;
-  return config;
-}
-
-void MiniMaxH3Config::load_model_flags() {
-  XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_h3_task_type);
-  XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_minimax_h3_rainfusion_enabled);
-  XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_minimax_h3_rainfusion_wide);
-  XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_minimax_h3_vae_decoder_partition);
-}
-
-void MiniMaxH3Config::load_model_json(const xllm::JsonReader& json) {
-  XLLM_CONFIG_ASSIGN_FROM_JSON(dit_h3_task_type);
-  XLLM_CONFIG_ASSIGN_FROM_JSON(dit_minimax_h3_rainfusion_enabled);
-  XLLM_CONFIG_ASSIGN_FROM_JSON(dit_minimax_h3_rainfusion_wide);
-  XLLM_CONFIG_ASSIGN_FROM_JSON(dit_minimax_h3_vae_decoder_partition);
-}
-
-void MiniMaxH3Config::append_model_json(
+void MiniMaxH3Config::append_config_json(
     nlohmann::ordered_json& config_json) const {
   const MiniMaxH3Config default_config;
-  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
-      config_json, default_config, dit_h3_task_type);
-  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
-      config_json, default_config, dit_minimax_h3_rainfusion_enabled);
-  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
-      config_json, default_config, dit_minimax_h3_rainfusion_wide);
-  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
-      config_json, default_config, dit_minimax_h3_vae_decoder_partition);
+  APPEND_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, "dit_h3_task_type", task_type(), default_config.task_type());
+  APPEND_JSON_VALUE_IF_NOT_DEFAULT(config_json,
+                                   "dit_minimax_h3_rainfusion_enabled",
+                                   enable_rainfusion(),
+                                   default_config.enable_rainfusion());
+  APPEND_JSON_VALUE_IF_NOT_DEFAULT(config_json,
+                                   "dit_minimax_h3_rainfusion_wide",
+                                   rainfusion_wide(),
+                                   default_config.rainfusion_wide());
+  APPEND_JSON_VALUE_IF_NOT_DEFAULT(config_json,
+                                   "dit_minimax_h3_vae_decoder_partition",
+                                   vae_decoder_partition(),
+                                   default_config.vae_decoder_partition());
 }
 
-void MiniMaxH3Config::validate_model_options() const {
-  CHECK(vae.dit_vae_decode_dtype() != "fp16" ||
-        !dit_minimax_h3_vae_decoder_partition())
-      << "dit_vae_decode_dtype=fp16 is incompatible with "
-         "dit_minimax_h3_vae_decoder_partition";
-  if (dit_minimax_h3_rainfusion_wide()) {
-    CHECK(dit_minimax_h3_rainfusion_enabled() && dit_h3_task_type() == "fl2va")
+void MiniMaxH3Config::validate() const {
+  if (rainfusion_wide()) {
+    CHECK(enable_rainfusion() && task_type() == "fl2va")
         << "dit_minimax_h3_rainfusion_wide requires enabled T2VA RainFusion";
   }
 }

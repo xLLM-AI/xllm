@@ -19,7 +19,7 @@ limitations under the License.
 #include <cmath>
 #include <optional>
 
-#include "xllm-omni/core/framework/config/dit_config.h"
+#include "xllm-omni/core/framework/config/dit_model_config.h"
 #include "xllm-omni/core/framework/request/dit_source_decoder.h"
 #include "xllm/core/common/instance_name.h"
 #include "xllm/core/common/types.h"
@@ -316,7 +316,8 @@ const char* minimax_h3_video_reject_reason(
     return reason;
   }
   return minimax_h3_media_reject_reason(
-      input_params.media_sources, MiniMaxH3Config::get_instance().is_ref2va());
+      input_params.media_sources,
+      DiTModelConfig::get_instance().minimax_h3_config.is_ref2va());
 }
 
 const char* minimax_h3_media_reject_reason(const DiTMediaSources& media_sources,
