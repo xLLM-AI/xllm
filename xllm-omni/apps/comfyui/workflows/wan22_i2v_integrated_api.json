@@ -1,0 +1,57 @@
+{
+  "1": {
+    "_meta": {"title": "Wan2.2 high noise", "copyright": "Copyright 2026 The xLLM Authors. Apache-2.0"},
+    "class_type": "XLLMWan22Loader",
+    "inputs": {"transformer_dir": "/models/Wan2.2-I2V-A14B-Diffusers/transformer", "laser_attention": false}
+  },
+  "2": {
+    "class_type": "CLIPLoader",
+    "inputs": {"clip_name": "umt5_xxl_bf16.safetensors", "type": "wan", "device": "cpu"}
+  },
+  "3": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {"clip": ["2", 0], "text": "The camera moves slowly toward the subject."}
+  },
+  "4": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {"clip": ["2", 0], "text": "blurry, distorted, flickering"}
+  },
+  "5": {"class_type": "LoadImage", "inputs": {"image": "input.jpg"}},
+  "6": {"class_type": "VAELoader", "inputs": {"vae_name": "wan_2.1_vae.safetensors"}},
+  "7": {
+    "_meta": {"title": "Wan2.2 low noise"},
+    "class_type": "XLLMWan22Loader",
+    "inputs": {"transformer_dir": "/models/Wan2.2-I2V-A14B-Diffusers/transformer_2", "laser_attention": false}
+  },
+  "8": {"class_type": "ModelSamplingSD3", "inputs": {"model": ["7", 0], "shift": 3.0}},
+  "9": {
+    "class_type": "WanImageToVideo",
+    "inputs": {
+      "positive": ["3", 0], "negative": ["4", 0], "vae": ["6", 0], "start_image": ["5", 0],
+      "width": 832, "height": 480, "length": 81, "batch_size": 1
+    }
+  },
+  "10": {"class_type": "ModelSamplingSD3", "inputs": {"model": ["1", 0], "shift": 3.0}},
+  "11": {
+    "class_type": "KSamplerAdvanced",
+    "inputs": {
+      "model": ["10", 0], "positive": ["9", 0], "negative": ["9", 1], "latent_image": ["9", 2],
+      "noise_seed": 42, "steps": 50, "cfg": 3.5, "sampler_name": "euler", "scheduler": "simple",
+      "add_noise": "enable", "start_at_step": 0, "end_at_step": 13, "return_with_leftover_noise": "enable"
+    }
+  },
+  "12": {
+    "class_type": "KSamplerAdvanced",
+    "inputs": {
+      "model": ["8", 0], "positive": ["9", 0], "negative": ["9", 1], "latent_image": ["11", 0],
+      "noise_seed": 42, "steps": 50, "cfg": 3.5, "sampler_name": "euler", "scheduler": "simple",
+      "add_noise": "disable", "start_at_step": 13, "end_at_step": 50, "return_with_leftover_noise": "disable"
+    }
+  },
+  "13": {"class_type": "VAEDecode", "inputs": {"samples": ["12", 0], "vae": ["6", 0]}},
+  "14": {"class_type": "CreateVideo", "inputs": {"images": ["13", 0], "fps": 16.0}},
+  "15": {
+    "class_type": "SaveVideo",
+    "inputs": {"video": ["14", 0], "filename_prefix": "video/xllm_wan22_integrated", "format": "mp4", "format.codec": "auto"}
+  }
+}

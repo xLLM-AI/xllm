@@ -13,7 +13,7 @@ class Checkpoint:
     def __init__(self, directory: Path, *, index_name: str = "diffusion_pytorch_model.safetensors.index.json") -> None:
         self.directory = directory
         index = directory / index_name
-        self._keys: set[str] | None = None
+        self._keys_by_shard: dict[str, set[str]] = {}
         if index.is_file():
             mapping = json.loads(index.read_text(encoding="utf-8")).get("weight_map")
             if (
@@ -25,10 +25,13 @@ class Checkpoint:
                 )
             ):
                 raise ValueError(f"Invalid checkpoint shard index: {index}")
-            self._keys = set(mapping)
-            self._paths = tuple(directory / name for name in sorted(set(mapping.values())))
+            for key, name in mapping.items():
+                self._keys_by_shard.setdefault(name, set()).add(key)
+            self._paths = tuple(directory / name for name in sorted(self._keys_by_shard))
+            self.files = (index, *self._paths)
         else:
             self._paths = (directory / "diffusion_pytorch_model.safetensors",)
+            self.files = self._paths
         self.size = sum(path.stat().st_size for path in self._paths)
 
     @contextmanager
@@ -38,7 +41,8 @@ class Checkpoint:
             for path in self._paths:
                 if check_interrupt is not None:
                     check_interrupt()
-                shards.append(stack.enter_context(safe_open(path, framework="pt", device="cpu")))
-            if self._keys is not None and {key for shard in shards for key in shard.keys()} != self._keys:
-                raise ValueError(f"Incomplete checkpoint: {self.directory}")
+                shard = stack.enter_context(safe_open(path, framework="pt", device="cpu"))
+                if self._keys_by_shard and set(shard.keys()) != self._keys_by_shard[path.name]:
+                    raise ValueError(f"Incomplete checkpoint or mismatched shard index: {path}")
+                shards.append(shard)
             yield shards
