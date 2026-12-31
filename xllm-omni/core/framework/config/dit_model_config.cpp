@@ -33,7 +33,7 @@ DEFINE_string(dit_online_quantization,
               "w8a8_dynamic loads a floating-point checkpoint for Python "
               "MiniMax-H3 or Wan2.1 I2V on Ascend NPU.");
 
-DEFINE_string(dit_h3_task_type,
+DEFINE_string(dit_minimax_h3_task_type,
               "fl2va",
               "MiniMax-H3 task type: fl2va or ref2va.");
 
@@ -71,7 +71,7 @@ void DiTModelConfig::from_flags() {
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_generation_image_area_max);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_online_quantization);
 
-  XLLM_CONFIG_ASSIGN_FROM_FLAG_AS(dit_h3_task_type,
+  XLLM_CONFIG_ASSIGN_FROM_FLAG_AS(dit_minimax_h3_task_type,
                                   minimax_h3_config.task_type);
   XLLM_CONFIG_ASSIGN_FROM_FLAG_AS(dit_minimax_h3_rainfusion_enabled,
                                   minimax_h3_config.enable_rainfusion);
@@ -86,7 +86,7 @@ void DiTModelConfig::from_json(const xllm::JsonReader& json) {
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_generation_image_area_max);
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_online_quantization);
 
-  XLLM_CONFIG_ASSIGN_FROM_JSON_AS(dit_h3_task_type,
+  XLLM_CONFIG_ASSIGN_FROM_JSON_AS(dit_minimax_h3_task_type,
                                   minimax_h3_config.task_type);
   XLLM_CONFIG_ASSIGN_FROM_JSON_AS(dit_minimax_h3_rainfusion_enabled,
                                   minimax_h3_config.enable_rainfusion);
@@ -108,7 +108,7 @@ void DiTModelConfig::append_config_json(
 
   const auto& default_minimax_h3_config = default_config.minimax_h3_config;
   APPEND_JSON_VALUE_IF_NOT_DEFAULT(config_json,
-                                   "dit_h3_task_type",
+                                   "dit_minimax_h3_task_type",
                                    minimax_h3_config.task_type(),
                                    default_minimax_h3_config.task_type());
   APPEND_JSON_VALUE_IF_NOT_DEFAULT(

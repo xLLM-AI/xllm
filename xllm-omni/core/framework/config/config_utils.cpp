@@ -45,7 +45,7 @@ std::span<const xllm::OptionCategory> option_categories() {
       DiTVideoConfig::option_category(),
       DiTKernelConfig::option_category(),
       DiTVaeConfig::option_category(),
-      DiTModelConfig::minimax_h3_option_category(),
+      MiniMaxH3Config::minimax_h3_option_category(),
       CacheDiTOptions::option_category(),
   };
   return kCategories;

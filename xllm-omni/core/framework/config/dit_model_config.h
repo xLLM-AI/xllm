@@ -28,16 +28,24 @@ class JsonReader;
 
 namespace xllm_omni {
 
+class MiniMaxH3Config final {
+ public:
+  [[nodiscard]] static xllm::OptionCategory minimax_h3_option_category() {
+    return {"DiT MINIMAX-H3 OPTIONS",
+            {"dit_minimax_h3_task_type",
+             "dit_minimax_h3_rainfusion_enabled",
+             "dit_minimax_h3_rainfusion_wide",
+             "dit_minimax_h3_vae_decoder_partition"}};
+  }
+
+  PROPERTY(std::string, task_type) = "fl2va";
+  PROPERTY(bool, enable_rainfusion) = false;
+  PROPERTY(bool, rainfusion_wide) = false;
+  PROPERTY(bool, vae_decoder_partition) = false;
+};
+
 class DiTModelConfig final {
  public:
-  class MiniMaxH3Config final {
-   public:
-    PROPERTY(std::string, task_type) = "fl2va";
-    PROPERTY(bool, enable_rainfusion) = false;
-    PROPERTY(bool, rainfusion_wide) = false;
-    PROPERTY(bool, vae_decoder_partition) = false;
-  };
-
   static DiTModelConfig& get_instance();
   void validate() const;
   [[nodiscard]] bool w8a8_dynamic_enabled() const;
@@ -54,14 +62,6 @@ class DiTModelConfig final {
             {"max_requests_per_batch",
              "dit_generation_image_area_max",
              "dit_online_quantization"}};
-  }
-
-  [[nodiscard]] static xllm::OptionCategory minimax_h3_option_category() {
-    return {"DiT MINIMAX-H3 OPTIONS",
-            {"dit_h3_task_type",
-             "dit_minimax_h3_rainfusion_enabled",
-             "dit_minimax_h3_rainfusion_wide",
-             "dit_minimax_h3_vae_decoder_partition"}};
   }
 
   PROPERTY(int32_t, max_requests_per_batch) = 1;

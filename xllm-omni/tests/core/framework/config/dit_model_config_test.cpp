@@ -54,7 +54,7 @@ TEST(DiTStartupConfigTest, RoundTripsFlatJsonAcrossOptionGroups) {
                                 {"dit_video_encoder_parallel", "fold"},
                                 {"dit_laser_attention_enabled", true},
                                 {"dit_vae_decode_dtype", "fp16"},
-                                {"dit_h3_task_type", "ref2va"},
+                                {"dit_minimax_h3_task_type", "ref2va"},
                                 {"dit_minimax_h3_rainfusion_enabled", true},
                                 {"enable_cache_dit", true}};
   config::initialize(parse_json_string(input.dump()));
@@ -136,7 +136,7 @@ TEST(DiTVaeConfigTest, RejectsInvalidVideoDecodeJsonTypes) {
 
 TEST(DiTModelConfigTest, RejectsWideRainFusionForRef2VA) {
   google::FlagSaver flag_saver;
-  google::SetCommandLineOption("dit_h3_task_type", "ref2va");
+  google::SetCommandLineOption("dit_minimax_h3_task_type", "ref2va");
   google::SetCommandLineOption("dit_minimax_h3_rainfusion_enabled", "true");
   google::SetCommandLineOption("dit_minimax_h3_rainfusion_wide", "true");
   DiTModelConfig config;
