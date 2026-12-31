@@ -59,8 +59,7 @@ class KVCapacityPlanner final {
 
   KVCachePlan plan(const KVCapacityPlanner* draft_planner = nullptr) const;
 
-  // The pool reserves resident state bytes and returns the available page
-  // count.
+  // The pool returns the shared page budget for all virtual partitions.
   static std::optional<VmmKVLayout> prepare_virtual_memory(
       const runtime::Options& options,
       KVCacheCapacity& target,

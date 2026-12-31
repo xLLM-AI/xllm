@@ -115,8 +115,12 @@ RecurrentStateGrowthPlan plan_recurrent_growth(const BlockManager& leaf,
   CHECK(slots.empty() || slots.back().is_valid());
   RecurrentLiveSlot live_slot = RecurrentLiveSlot::ABSENT;
   if (!slots.empty()) {
-    live_slot = slots.back().is_shared() ? RecurrentLiveSlot::SHARED
-                                         : RecurrentLiveSlot::PRIVATE;
+    // A forward lease pins virtual storage without making its output a
+    // checkpoint. Only a mounted restore source needs a separate write ID.
+    const bool shared = leaf.options().virtual_block_pool()
+                            ? state.shared_blocks_num(id) == slots.size()
+                            : slots.back().is_shared();
+    live_slot = shared ? RecurrentLiveSlot::SHARED : RecurrentLiveSlot::PRIVATE;
   }
   return RecurrentStateGrowthPlan(
       leaf.block_size(),
@@ -141,6 +145,7 @@ struct StagedGrowth {
   size_t skipped_blocks = 0;
   Slice<Block> expired = {};
   std::optional<RecurrentCheckpoint> checkpoint = std::nullopt;
+  bool optional_output = false;
 };
 
 std::optional<StagedGrowth> reserve_recurrent_growth(BlockManager& leaf,
@@ -177,7 +182,8 @@ std::optional<StagedGrowth> reserve_recurrent_growth(BlockManager& leaf,
     return StagedGrowth{.reservation = CacheGrowthReservation()};
   }
   return StagedGrowth{.reservation = std::move(*output),
-                      .checkpoint = checkpoint};
+                      .checkpoint = checkpoint,
+                      .optional_output = plan.can_advance_with(0)};
 }
 
 void commit_recurrent_growth(
@@ -307,6 +313,14 @@ CompositeBlockManager::PartitionMap build_composite_partitions(
         });
   }
 
+  std::shared_ptr<VmmKVBlockPool> virtual_pool;
+  if (options.enable_vmm_kvcache() &&
+      (options.enable_linear_state() || !partitions.empty())) {
+    CHECK(page_allocator);
+    virtual_pool = std::make_shared<VmmKVBlockPool>(
+        *page_allocator, model_id, dp_rank, options.draft_partitions());
+    cache_options.virtual_block_pool(virtual_pool);
+  }
   const bool prefill_prefix_cache = prefix_cache_on && !is_decode;
 
   // LINEAR holds recurrent state in addition to KV and must not determine
@@ -332,12 +346,18 @@ CompositeBlockManager::PartitionMap build_composite_partitions(
         .partition_id(options.linear_partition_id().value_or(
             CachePartitionId{model_id, 1}));
     const CachePartitionId linear_id = *linear_opts.partition_id();
+    std::unique_ptr<BlockManager> leaf;
+    if (virtual_pool) {
+      leaf =
+          std::make_unique<VmmPartitionBlockManager<LinearStateBlockManager>>(
+              linear_opts);
+    } else {
+      leaf = std::make_unique<LinearStateBlockManager>(std::move(linear_opts));
+    }
     CHECK(leaves
               .emplace(linear_id,
                        CompositeBlockManager::LeafEntry{
-                           maybe_concurrent(
-                               std::make_unique<LinearStateBlockManager>(
-                                   std::move(linear_opts))),
+                           maybe_concurrent(std::move(leaf)),
                            /*participates_in_admission=*/false,
                            BlockType::LINEAR})
               .second)
@@ -353,7 +373,10 @@ CompositeBlockManager::PartitionMap build_composite_partitions(
     kv_opts.enable_prefix_cache(prefix_cache_on);
 
     std::unique_ptr<BlockManager> leaf;
-    if (kv_opts.enable_vmm_kvcache()) {
+    if (virtual_pool) {
+      leaf =
+          std::make_unique<VmmPartitionBlockManager<BlockManagerImpl>>(kv_opts);
+    } else if (kv_opts.enable_vmm_kvcache()) {
       CHECK(page_allocator != nullptr)
           << "Virtual memory KV cache requires a page allocator";
       leaf = std::make_unique<VmmKVBlockManager>(
@@ -373,12 +396,6 @@ CompositeBlockManager::PartitionMap build_composite_partitions(
   }
 
   const auto& tables = options.cache_tables();
-  std::shared_ptr<VmmKVBlockPool> virtual_pool;
-  if (options.enable_vmm_kvcache()) {
-    CHECK(page_allocator);
-    virtual_pool =
-        std::make_shared<VmmKVBlockPool>(*page_allocator, model_id, dp_rank);
-  }
   const auto make_window =
       [](const BlockManager::Options& opts) -> std::unique_ptr<BlockManager> {
     if (opts.virtual_block_pool()) {
@@ -696,15 +713,30 @@ bool CompositeBlockManager::allocate_sequence(Sequence* seq,
     staged.emplace(id, std::move(*growth));
   }
 
-  // Windows, their accumulators and compressed histories commit together.
-  // Restore gaps have no worker storage.
+  // Map all required partitions before publishing any sequence changes.
   if (virtual_block_pool_) {
     std::vector<VmmKVBlockPool::Growth> mappings;
     mappings.reserve(staged.size());
+    StagedGrowth* optional_output = nullptr;
     for (auto& [id, growth] : staged) {
       auto& leaf = *partitions_.at(id).leaf;
-      if (leaf.options().virtual_block_pool() && growth.reservation.size()) {
+      if (growth.optional_output) {
+        optional_output = &growth;
+      } else if (growth.reservation.size()) {
         mappings.emplace_back(leaf, growth.reservation, growth.expired);
+      }
+    }
+    if (optional_output) {
+      // Try the checkpoint before evicting any prefix. Under page pressure
+      // the live state stays writable and no checkpoint can be published.
+      mappings.emplace_back(*leaf_of(BlockType::LINEAR),
+                            optional_output->reservation);
+      if (virtual_block_pool_->map_growth(mappings)) {
+        mappings.clear();
+      } else {
+        mappings.pop_back();
+        optional_output->reservation = CacheGrowthReservation();
+        optional_output->checkpoint.reset();
       }
     }
     if (!mappings.empty() && !virtual_block_pool_->reserve_growth(

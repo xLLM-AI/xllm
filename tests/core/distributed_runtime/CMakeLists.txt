@@ -173,7 +173,9 @@ if(USE_NPU)
   )
   set_tests_properties(
     VmmCacheExecutionTest.Glm53SharesIndexAndMapsMtpTogether
-    VmmCacheExecutionTest.Qwen38KeepsRecurrentStateResident
+    VmmCacheExecutionTest.Qwen38MapsRecurrentSlotsIndependently
+    VmmCacheExecutionTest.GlmNextRestoresPrivateKdaSlots
+    VmmCacheExecutionTest.DecodesWithoutOptionalCheckpointPages
     VmmCacheExecutionTest.DeepSeekV4ProRestoresCompressedHistory
     VmmCacheExecutionTest.DeepSeekV4PinsWindowAndCompressor
     VmmCacheExecutionTest.DeepSeekV41RestoresSourceCheckpoints

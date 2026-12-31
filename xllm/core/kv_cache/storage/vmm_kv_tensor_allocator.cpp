@@ -24,7 +24,6 @@ limitations under the License.
 
 #include "core/kv_cache/layout/kv_cache_allocation.h"
 #include "core/kv_cache/layout/model_cache_layout.h"
-#include "core/kv_cache/layout/vmm_kv_layout.h"
 #include "core/kv_cache/storage/vmm_kv_registry.h"
 
 namespace xllm {
@@ -40,21 +39,27 @@ class VmmKVTensorAllocator final : public KVTensorAllocator {
                 const CacheAllocationRow& row,
                 std::span<const int32_t> layers,
                 int64_t num_blocks) {
-    if (layers.empty() ||
-        VmmKVLayout::placement(row.role()) == CachePlacement::RESIDENT) {
+    if (layers.empty()) {
       return;
     }
     std::vector<bool> owned(num_layers_, false);
     for (int32_t layer : layers) {
       owned.at(layer) = true;
     }
-    auto tensors = registry.create_tensors(model_id,
-                                           partition,
-                                           row.role(),
-                                           row.bind(num_blocks),
-                                           row.dtype(),
-                                           num_layers_,
-                                           owned);
+    // One slot owns every SSM checkpoint row. Keep the slot as the leading
+    // mapping dimension, then expose the flat row indices used by kernels.
+    auto dims = row.bind(num_blocks);
+    if (row.rows_per_unit() > 1) {
+      dims.front() = num_blocks;
+      dims.insert(dims.begin() + 1, row.rows_per_unit());
+    }
+    auto tensors = registry.create_tensors(
+        model_id, partition, row.role(), dims, row.dtype(), num_layers_, owned);
+    if (row.rows_per_unit() > 1) {
+      for (int32_t layer : layers) {
+        tensors[layer] = tensors[layer].flatten(0, 1);
+      }
+    }
     // Views share their physical row and never reserve a second region.
     for (const auto& view : row.views()) {
       std::vector<torch::Tensor> aliases(num_layers_);
@@ -121,12 +126,22 @@ std::shared_ptr<KVTensorAllocator> create_vmm_kv_tensor_allocator(
     const KVCacheAllocation& allocation) {
   const auto& layout = *allocation.layout;
   const auto& counts = allocation.shape.key_cache_shape();
-  if (!layout.is_grouped()) {
-    return create_vmm_kv_tensor_allocator(
-        registry, model_id, cache_namespace, layout, counts.at(0));
-  }
-
   auto allocator = std::make_shared<VmmKVTensorAllocator>(layout.num_layers());
+  if (!layout.is_grouped()) {
+    const auto& history = layout.paged_partition();
+    const uint32_t history_ordinal = history ? history->id().ordinal : 0;
+    for (const auto& row : layout.allocation_rows()) {
+      VmmKVPartition partition{cache_namespace, history_ordinal};
+      int64_t blocks = counts.front();
+      if (row.pool() == BlockType::LINEAR && !row.layers().empty()) {
+        partition.ordinal = layout.recurrent_partition()->id().ordinal;
+        blocks = allocation.shape.conv_cache_shape().front();
+      }
+      allocator->bind_row(
+          registry, model_id, partition, row, row.layers(), blocks);
+    }
+    return allocator;
+  }
   for (const auto& slot : layout.cache_tables().slots()) {
     // The wire shape keeps both counts even if the first history is absent.
     const bool first_pool =

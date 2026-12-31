@@ -205,20 +205,24 @@ void expect_virtual_hybrid_cache(const torch::Device& device) {
   allocate_kv_caches(caches, shape, options);
 
   ASSERT_EQ(caches.size(), 4U);
-  // Only full-attention K/V tensors belong to the paged allocator.
-  ASSERT_EQ(allocator->requests.size(), 4U);
+  ASSERT_EQ(allocator->requests.size(), 8U);
   EXPECT_EQ(allocator->requests[0].role, KVCacheTensorRole::KEY);
   EXPECT_EQ(allocator->requests[1].role, KVCacheTensorRole::VALUE);
-  EXPECT_EQ(allocator->requests[2].role, KVCacheTensorRole::KEY);
-  EXPECT_EQ(allocator->requests[3].role, KVCacheTensorRole::VALUE);
+  EXPECT_EQ(allocator->requests[6].role, KVCacheTensorRole::KEY);
+  EXPECT_EQ(allocator->requests[7].role, KVCacheTensorRole::VALUE);
   EXPECT_EQ(caches[0].get_k_cache().data_ptr(),
             allocator->tensors[0].data_ptr());
   EXPECT_EQ(caches[3].get_k_cache().data_ptr(),
-            allocator->tensors[2].data_ptr());
+            allocator->tensors[6].data_ptr());
   for (int64_t layer_id : {1, 2}) {
     SCOPED_TRACE(layer_id);
     const torch::Tensor conv = caches[layer_id].get_conv_cache();
     const torch::Tensor ssm = caches[layer_id].get_ssm_cache();
+    EXPECT_EQ(allocator->requests[2 * layer_id].role, KVCacheTensorRole::CONV);
+    EXPECT_EQ(allocator->requests[2 * layer_id + 1].role,
+              KVCacheTensorRole::SSM);
+    EXPECT_EQ(conv.data_ptr(), allocator->tensors[2 * layer_id].data_ptr());
+    EXPECT_EQ(ssm.data_ptr(), allocator->tensors[2 * layer_id + 1].data_ptr());
     EXPECT_EQ(conv.sizes().vec(), shape.conv_cache_shape());
     EXPECT_EQ(ssm.sizes().vec(), shape.ssm_cache_shape());
     EXPECT_EQ(ssm.scalar_type(), torch::kFloat32);
@@ -449,7 +453,7 @@ TEST_F(GenericIndexerAllocationTest, VirtualIndexerUsesAllocatorWithoutWrites) {
       torch::equal(index_cache, torch::full_like(allocator_->tensors[2], 7.0)));
 }
 
-TEST(KVCacheTest, VirtualHybridKeepsLinearStateResident) {
+TEST(KVCacheTest, VirtualHybridBindsLinearStateToAllocator) {
   expect_virtual_hybrid_cache(torch::Device(torch::kCPU));
 }
 
@@ -517,7 +521,7 @@ class NpuKVCacheTest : public ::testing::Test {
   const torch::Device device_{"npu:0"};
 };
 
-TEST_F(NpuKVCacheTest, VirtualHybridKeepsLinearStateResident) {
+TEST_F(NpuKVCacheTest, VirtualHybridBindsLinearStateToAllocator) {
   expect_virtual_hybrid_cache(device_);
 }
 

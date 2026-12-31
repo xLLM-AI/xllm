@@ -108,6 +108,7 @@ class VmmKVRegions final {
                       Operation operation,
                       bool require_change);
   void commit_blocks(const BlockChanges& changes, Operation operation);
+  void initialize_recurrent_padding() const;
   void collect_block_pages(TensorRegions& storage,
                            BlockChanges& changes,
                            Operation operation) const;
@@ -128,6 +129,8 @@ class VmmKVRegions final {
   TensorRegions indices_;
   TensorRegions index_scales_;
   TensorRegions window_;
+  TensorRegions conv_;
+  TensorRegions ssm_;
   // C4 and C128 use the same state roles with different widths and owners.
   std::vector<TensorRegions> compressor_states_;
   MappingUnit mapping_unit_ = MappingUnit::NONE;

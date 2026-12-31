@@ -27,16 +27,18 @@ limitations under the License.
 
 namespace xllm {
 
-// All window and history partitions on a rank grow in one transaction. A block
+// All cache partitions on a rank grow in one transaction. A block
 // is identified by both its partition and its ID within that partition.
 class VmmKVBlockPool final {
  public:
   VmmKVBlockPool(VmmKVPageAllocator& allocator,
                  std::string model_id,
-                 int32_t dp_rank)
+                 int32_t dp_rank,
+                 std::vector<uint32_t> draft_partitions)
       : allocator_(allocator),
         model_id_(std::move(model_id)),
-        dp_rank_(dp_rank) {}
+        dp_rank_(dp_rank),
+        draft_partitions_(std::move(draft_partitions)) {}
   ~VmmKVBlockPool();
   VmmKVBlockPool(const VmmKVBlockPool&) = delete;
   VmmKVBlockPool& operator=(const VmmKVBlockPool&) = delete;
@@ -48,21 +50,24 @@ class VmmKVBlockPool final {
   };
 
   void reserve_padding(VmmKVBlocks padding);
+  // Attempt one atomic mapping without evicting cached prefixes.
+  bool map_growth(std::span<const Growth> growth);
   bool reserve_growth(std::span<const Growth> growth,
                       std::span<BlockManager* const> prefix_partitions = {});
   void release(VmmKVBlocks blocks);
 
  private:
+  void append_draft_blocks(VmmKVBlocks& blocks) const;
   bool reserve(VmmKVBlocks blocks);
-  bool map_growth(std::span<const Growth> growth);
 
   VmmKVPageAllocator& allocator_;
   const std::string model_id_;
   const int32_t dp_rank_;
+  const std::vector<uint32_t> draft_partitions_;
   VmmKVBlocks padding_;
 };
 
-// The underlying manager retains its history or window recycling rules.
+// The underlying manager retains its own recycling rules.
 // The final alias retires the worker mapping before the ID can be reused.
 template <typename Base>
 class VmmPartitionBlockManager final : public Base {

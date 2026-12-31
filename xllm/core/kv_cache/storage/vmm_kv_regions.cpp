@@ -24,8 +24,10 @@ limitations under the License.
 #include <numeric>
 #include <utility>
 
+#include "core/common/constants.h"
 #include "core/framework/allocator/torch/mapped_virtual_memory_tensor_view.h"
 #include "core/kv_cache/layout/vmm_kv_page_layout.h"
+#include "core/platform/device.h"
 
 namespace xllm {
 namespace {
@@ -89,6 +91,10 @@ VmmKVRegions::TensorRegions& VmmKVRegions::tensor_regions(
       return index_scales_;
     case KVCacheTensorRole::WINDOW:
       return window_;
+    case KVCacheTensorRole::CONV:
+      return conv_;
+    case KVCacheTensorRole::SSM:
+      return ssm_;
     case KVCacheTensorRole::KV_STATE:
     case KVCacheTensorRole::SCORE_STATE:
     case KVCacheTensorRole::INDEX_KV_STATE:
@@ -230,7 +236,8 @@ bool VmmKVRegions::prepare_blocks(BlockChanges& changes,
                                   Operation operation,
                                   bool require_change) {
   if (mapping_unit_ == MappingUnit::PAGE ||
-      (keys_.owners == 0 && window_.owners == 0)) {
+      (keys_.owners == 0 && window_.owners == 0 &&
+       (conv_.owners == 0 || ssm_.owners == 0))) {
     return false;
   }
   auto& block_ids = changes.block_ids;
@@ -255,7 +262,8 @@ bool VmmKVRegions::prepare_blocks(BlockChanges& changes,
     return true;
   }
 
-  const auto tensors = {&keys_, &values_, &indices_, &index_scales_, &window_};
+  const auto tensors = {
+      &keys_, &values_, &indices_, &index_scales_, &window_, &conv_, &ssm_};
   changes.pages.reserve(block_ids.size());
   changes.ranges.reserve(tensors.size() + compressor_states_.size());
   for (auto* storage : tensors) {
@@ -278,6 +286,9 @@ void VmmKVRegions::commit_blocks(const BlockChanges& changes,
     return;
   }
   if (operation == Operation::MAP) {
+    if (conv_.owners && block_ids.front() == kPaddingLinearStateId) {
+      initialize_recurrent_padding();
+    }
     mapping_unit_ = MappingUnit::BLOCK;
     mapped_blocks_.insert(block_ids.begin(), block_ids.end());
   } else {
@@ -292,6 +303,26 @@ void VmmKVRegions::commit_blocks(const BlockChanges& changes,
       storage->page_refs.insert_or_assign(page, references);
     }
   }
+}
+
+void VmmKVRegions::initialize_recurrent_padding() const {
+  // Graph padding can be read before any request writes it. Adjacent live
+  // state can already share the page, so clear just the padding slot.
+  for (const auto* storage : {&conv_, &ssm_}) {
+    for (const auto& layer : storage->layers) {
+      if (layer) {
+        create_mapped_virtual_memory_tensor_view(
+            *layer,
+            torch::kUInt8,
+            /*offset=*/0,
+            {static_cast<int64_t>(storage->block_bytes)})
+            .zero_();
+      }
+    }
+  }
+  const auto& owner = *std::ranges::find_if(
+      conv_.layers, [](const auto& layer) { return layer != nullptr; });
+  CHECK_EQ(Device(owner->device()).current_stream()->synchronize(), 0);
 }
 
 void VmmKVRegions::collect_block_pages(TensorRegions& storage,

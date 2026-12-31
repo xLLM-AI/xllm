@@ -493,6 +493,119 @@ TEST_F(VmmIndexedKVCacheRegistryTest, IsolatesNamespacesAndPartitions) {
   EXPECT_EQ(PhysicalPagePool::get_instance().num_available(), pool_pages());
 }
 
+TEST_F(VmmMLAKVCacheRegistryTest, RecurrentSlotsMapAllCheckpointRows) {
+  ASSERT_EQ(page_size_, 2u * 1024 * 1024);
+  ModelArgs args;
+  args.model_type("qwen3_5")
+      .n_layers(2)
+      .n_heads(16)
+      .n_kv_heads(2)
+      .head_dim(128)
+      .full_attention_interval(2)
+      .linear_num_key_heads(16)
+      .linear_num_value_heads(16)
+      .linear_key_head_dim(128)
+      .linear_value_head_dim(128)
+      .linear_conv_kernel_dim(4)
+      .mamba_ssm_dtype("float32")
+      .layer_types({"linear_attention", "full_attention"});
+  CacheLayoutOptions options;
+  options.block_size = kBlockSize;
+  options.linear_ssm_checkpoint_stride = 3;
+  auto layout = std::make_shared<ModelCacheLayout>(args, options);
+  KVCacheCapacity capacity;
+  capacity.n_blocks(8).num_linear_state_blocks(3);
+  const KVCacheAllocation allocation{KVCacheShape(capacity, *layout), layout};
+  KVCacheCreateOptions storage(*layout);
+  storage.device(device_)
+      .model_id("target")
+      .enable_vmm_kvcache(true)
+      .tensor_allocator(create_vmm_kv_tensor_allocator(
+          registry_, "target", CacheNamespace::MAIN, allocation));
+  std::vector<KVCache> caches;
+  allocate_kv_caches(caches, allocation.shape, storage);
+  const auto conv = caches.front().get_conv_cache();
+  const auto ssm = caches.front().get_ssm_cache();
+  ASSERT_EQ(conv.size(0), 3);
+  ASSERT_EQ(ssm.size(0), 9);
+  const VmmKVPartition state{CacheNamespace::MAIN,
+                             layout->recurrent_partition()->id().ordinal};
+  const VmmKVPartition history{CacheNamespace::MAIN,
+                               layout->paged_partition()->id().ordinal};
+  const auto& pool = PhysicalPagePool::get_instance();
+  EXPECT_EQ(pool.num_available(), pool_pages());
+  EXPECT_FALSE(registry_.map_blocks("target", state, {3}));
+  // Each snapshot uses half a page. Slot 1 spans SSM pages 1 and 2.
+  ASSERT_TRUE(registry_.map_blocks("target", state, {1}));
+  EXPECT_EQ(pool.num_available(), pool_pages() - 3);
+  fill_block_pattern(conv, 1, 21);
+  fill_block_pattern(ssm, 3, 31);
+  fill_block_pattern(ssm, 5, 51);
+  EXPECT_FALSE(registry_.get_global_offsets_for_block("target", 1, 1, history));
+  // Padding shares one SSM page and one Conv page with the live state.
+  ASSERT_TRUE(registry_.map_blocks("target", state, {0}));
+  EXPECT_EQ(pool.num_available(), pool_pages() - 4);
+  fill_block_pattern(conv, 0, 91);
+  fill_block_pattern(ssm, 2, 92);
+  ASSERT_TRUE(registry_.unmap_blocks("target", state, {0}));
+  ASSERT_TRUE(registry_.map_blocks("target", state, {0}));
+  expect_block_pattern(conv, 0, 0);
+  expect_block_pattern(ssm, 2, 0);
+  ASSERT_TRUE(registry_.map_blocks("target", history, {1, 7}));
+  fill_block_pattern(caches.back().get_k_cache(), 1, 61);
+  ASSERT_TRUE(registry_.unmap_blocks("target", history, {1, 7}));
+  expect_block_pattern(conv, 1, 21);
+  expect_block_pattern(ssm, 3, 31);
+  expect_block_pattern(ssm, 5, 51);
+  ASSERT_TRUE(registry_.unmap_blocks("target", state, {1}));
+  EXPECT_EQ(pool.num_available(), pool_pages() - 3);
+  ASSERT_TRUE(registry_.unmap_blocks("target", state, {0}));
+  EXPECT_EQ(pool.num_available(), pool_pages());
+}
+
+TEST_F(VmmMLAKVCacheRegistryTest, HybridGroupMapsDraftHistoryByNamespace) {
+  const VmmKVPartition history{CacheNamespace::MAIN, 0};
+  const VmmKVPartition state{CacheNamespace::MAIN, 1};
+  const VmmKVPartition draft{CacheNamespace::SPEC_DRAFT, 0};
+  const auto tensor =
+      [&](const std::string& model, VmmKVPartition partition, Role role) {
+        return registry_
+            .create_tensors(model,
+                            partition,
+                            role,
+                            {2, static_cast<int64_t>(page_size_)},
+                            torch::kUInt8,
+                            /*num_layers=*/1,
+                            /*layer_owned=*/{})
+            .front();
+      };
+  const auto target_key = tensor("target", history, Role::KEY);
+  tensor("target", history, Role::VALUE);
+  const auto conv = tensor("target", state, Role::CONV);
+  tensor("target", state, Role::SSM);
+  const auto draft_key = tensor("draft", draft, Role::KEY);
+  tensor("draft", draft, Role::VALUE);
+  ASSERT_TRUE(registry_.bind_mapping_group("target", {"target", "draft"}));
+  EXPECT_FALSE(registry_.map("draft", {0}));
+  EXPECT_FALSE(registry_.map_blocks("target", history, {1}));
+  EXPECT_FALSE(registry_.map_blocks("draft", draft, {1}));
+  const VmmKVBlocks batch{{history, {1}}, {draft, {1}}, {state, {1}}};
+  EXPECT_EQ(registry_.count_missing_pages("target", batch), 6u);
+  EXPECT_FALSE(registry_.map_block_batch("target", batch, 5));
+  ASSERT_TRUE(registry_.map_block_batch("target", batch, 6));
+  fill_block_pattern(target_key, 1, 10);
+  fill_block_pattern(draft_key, 1, 20);
+  fill_block_pattern(conv, 1, 30);
+  expect_block_pattern(target_key, 1, 10);
+  expect_block_pattern(draft_key, 1, 20);
+  EXPECT_EQ(
+      registry_.unmap_block_batch("target", {{history, {1}}, {draft, {1}}}),
+      4u);
+  expect_block_pattern(conv, 1, 30);
+  registry_.erase("draft");
+  EXPECT_EQ(PhysicalPagePool::get_instance().num_available(), pool_pages());
+}
+
 TEST_F(VmmKVRegistryTest, TensorViewsReuseTheirPhysicalRow) {
   const int64_t blocks = page_size_ / (2 * sizeof(uint16_t));
   const std::vector<CacheAllocationRow> rows{

@@ -39,10 +39,9 @@ CachePlacement VmmKVLayout::placement(KVCacheTensorRole role) {
     case KVCacheTensorRole::INDEX_SCORE_STATE:
     case KVCacheTensorRole::COMPRESS_STATE:
     case KVCacheTensorRole::COMPRESS_INDEX_STATE:
-      return CachePlacement::VMM;
     case KVCacheTensorRole::CONV:
     case KVCacheTensorRole::SSM:
-      return CachePlacement::RESIDENT;
+      return CachePlacement::VMM;
     default:
       LOG(FATAL) << "Unsupported virtual cache tensor: " << role.to_string();
       return CachePlacement::RESIDENT;
@@ -89,6 +88,9 @@ VmmKVLayout::VmmKVLayout(const KVCacheCapacity& capacity) {
         << "Virtual memory requires separate key and value tensors";
     CHECK(!model_layout.enable_indexer_cache_quant())
         << "Virtual memory does not support quantized indexer cache";
+    if (model_layout.paged_partition()) {
+      history_ordinal_ = model_layout.paged_partition()->id().ordinal;
+    }
     tensor_block_bytes_.reserve(rows.size());
     tensor_counts_.reserve(rows.size());
   }
@@ -104,11 +106,7 @@ VmmKVLayout::VmmKVLayout(const KVCacheCapacity& capacity) {
     if (row.layers().empty()) {
       continue;
     }
-    if (placement(row.role()) == CachePlacement::RESIDENT) {
-      resident_bytes_ += row.bytes_per_unit_across_layers() *
-                         capacity.num_linear_state_blocks();
-      continue;
-    }
+    placement(row.role());
     const int64_t bytes = row.bytes_per_unit();
     CHECK_GT(bytes, 0) << "Virtual cache block must have positive size for "
                        << row.role().to_string();
@@ -131,13 +129,43 @@ VmmKVLayout::VmmKVLayout(const KVCacheCapacity& capacity) {
       }
       continue;
     }
+    if (row.pool() == BlockType::LINEAR) {
+      CHECK(model_layout.recurrent_partition())
+          << "Virtual state requires a recurrent cache partition";
+      recurrent_.push_back({model_layout.recurrent_partition()->id().ordinal,
+                            static_cast<size_t>(bytes),
+                            row.layers().size()});
+      continue;
+    }
+    if (model_layout.recurrent_partition()) {
+      history_.push_back(
+          {history_ordinal_, static_cast<size_t>(bytes), row.layers().size()});
+      continue;
+    }
     tensor_block_bytes_.emplace_back(static_cast<size_t>(bytes));
     tensor_counts_.emplace_back(row.layers().size());
   }
 }
 
 void VmmKVLayout::append(VmmKVLayout layout) {
-  resident_bytes_ += layout.resident_bytes_;
+  if (has_recurrent_state()) {
+    draft_partitions_.push_back(layout.history_ordinal_);
+    history_.insert(
+        history_.end(), layout.history_.begin(), layout.history_.end());
+    for (size_t i = 0; i < layout.tensor_block_bytes_.size(); ++i) {
+      history_.push_back({layout.history_ordinal_,
+                          layout.tensor_block_bytes_[i],
+                          layout.tensor_counts_[i]});
+    }
+    if (layout.has_recurrent_state()) {
+      draft_partitions_.push_back(layout.recurrent_.front().ordinal);
+      recurrent_.insert(
+          recurrent_.end(), layout.recurrent_.begin(), layout.recurrent_.end());
+    }
+    return;
+  }
+  CHECK(!layout.has_recurrent_state())
+      << "A recurrent draft requires target state slots";
   tensor_block_bytes_.reserve(tensor_block_bytes_.size() +
                               layout.tensor_block_bytes_.size());
   tensor_counts_.reserve(tensor_counts_.size() + layout.tensor_counts_.size());
@@ -151,7 +179,7 @@ void VmmKVLayout::append(VmmKVLayout layout) {
 
 VmmKVPageLayout VmmKVLayout::page_layout(size_t page_size) const {
   CHECK(history_.empty())
-      << "Compressed histories require per-tensor block mappings";
+      << "Partitioned caches require per-tensor block mappings";
   return VmmKVPageLayout(tensor_block_bytes_, page_size);
 }
 
@@ -161,7 +189,16 @@ size_t VmmKVLayout::physical_pages(size_t page_size) const {
 
 size_t VmmKVLayout::block_capacity(size_t physical_page_budget,
                                    size_t page_size) const {
-  if (history_.empty()) {
+  if (has_recurrent_state()) {
+    // A runnable request needs padding and one live state. Additional slots
+    // compete with history at admission and are backed only when acquired.
+    const size_t state_pages =
+        partition_pages(recurrent_.front().ordinal, 1, page_size);
+    if (state_pages >= physical_page_budget) {
+      return 0;
+    }
+    physical_page_budget -= state_pages;
+  } else if (history_.empty()) {
     return page_layout(page_size).block_capacity(physical_page_budget,
                                                  tensor_counts_);
   }
@@ -211,7 +248,7 @@ size_t VmmKVLayout::partition_pages(uint32_t ordinal,
                                     size_t live_blocks,
                                     size_t page_size) const {
   size_t pages = 0;
-  for (const auto* tensors : {&windows_, &history_}) {
+  for (const auto* tensors : {&windows_, &history_, &recurrent_}) {
     for (const auto& tensor : *tensors) {
       if (tensor.ordinal == ordinal) {
         pages += tensor.pages(live_blocks + 1, page_size);

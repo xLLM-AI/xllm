@@ -26,7 +26,7 @@ namespace xllm {
 
 // Live recurrent slots and cached checkpoints share the same physical pool.
 // The composite supplies checkpoint hashes and chooses when to publish them.
-class LinearStateBlockManager final : public BlockManagerImpl {
+class LinearStateBlockManager : public BlockManagerImpl {
  public:
   explicit LinearStateBlockManager(BlockManager::Options options);
   ~LinearStateBlockManager() override = default;
