@@ -195,7 +195,11 @@ class QwenImageEditPipeline:
             scheduler = FlowMatchEulerDiscreteScheduler.from_config(config, shift_terminal=None)
         scheduler.set_timesteps(sigmas=np.linspace(1.0, 1.0 / steps, steps), device=self._device, mu=mu)
         scheduler.set_begin_index(0)
-        for step in scheduler.timesteps:
+        progress = batch.get("progress_callback")
+        total = len(scheduler.timesteps)
+        for index, step in enumerate(scheduler.timesteps):
+            if progress and progress(index, total):
+                return [], []
             states = torch.cat((latents, references), dim=1)
             timestep = step.expand(count).to(latents.dtype) / 1000
             noise = transformer(states, timestep, positive)[:, : latents.size(1)]
@@ -205,6 +209,8 @@ class QwenImageEditPipeline:
                 noise = guided * (noise.norm(dim=-1, keepdim=True) / guided.norm(dim=-1, keepdim=True))
             latents = scheduler.step(noise, step, latents, return_dict=False)[0]
 
+        if progress and progress(total, total):
+            return [], []
         if not self._is_driver:
             return [], []
         latents = pipe._unpack_latents(latents, height, width, pipe.vae_scale_factor)

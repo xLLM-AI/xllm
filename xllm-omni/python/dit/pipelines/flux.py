@@ -243,12 +243,18 @@ class FluxT2IPipeline:
         condition = pipeline.transformer.prepare_condition(prompt_embed, text_ids, latent_ids)
         guidance = torch.full([1], generation["guidance_scale"], device=self._device, dtype=transformer_dtype)
         conditions = pipeline.transformer.step_conditions(scheduler.timesteps, pooled_embed, guidance)
-        with self._cache_request(generation, len(scheduler.timesteps)) as cache_stack:
-            for timestep, step in zip(scheduler.timesteps, conditions, strict=True):
+        progress = batch.get("progress_callback")
+        total = len(scheduler.timesteps)
+        with self._cache_request(generation, total) as cache_stack:
+            for index, (timestep, step) in enumerate(zip(scheduler.timesteps, conditions, strict=True)):
+                if progress and progress(index, total):
+                    return [], []
                 model_input = latents if extra is None else torch.cat((latents, extra), dim=-1)
                 noise = pipeline.transformer(model_input, condition, step, cache_stack)
                 latents = scheduler.step(noise, timestep, latents, return_dict=False)[0]
 
+        if progress and progress(total, total):
+            return [], []
         if not self._is_driver:
             return [], []
         latents = _unpack_latents(latents, height, width, pipeline.vae_scale_factor)
