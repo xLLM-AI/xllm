@@ -31,8 +31,9 @@ Adds a per-request, toggleable Diffusion Acceleration strategy to the MiniMax-H3
 
 ## Verification status (honest)
 
-- **Local offline**: `python -m pytest -v task_submission/tests` → 7 passed. C++ unit tests added under `tests/core/framework/diffusion_accel/` but not compiled locally (authoring host has no LibTorch/CANN/NPU).
-- **Not yet performed**: Ascend 910C build, C++ GTest run, 50-sample VBench-50 paired evaluation, audio/memory acceptance. No acceptance metrics are claimed.
+- **Local offline**: `python -m pytest -v task_submission/tests` → 9 passed; synthetic 49-step reference self-check passed (`task_submission/eval/selfcheck_report.json` and logs under `task_submission/eval/logs/`).
+- **Cloud pre-validation (HiDevLab A3, CANN 9.2.0 / Python 3.12.15 / torch_npu 2.14.0, 1 card / 2 dies, not the task 8-die baseline)**: compiled `diffusion_accel_strategy.cpp` and the C++ tests with real LibTorch 2.14 headers (minimal glog/gtest/ProcessGroup stubs), 4/4 C++ tests passed; verified `torch.fft` rfftn/irfftn spectral-gate path on NPU (max CPU diff ~5.36e-7; realistic 37x17x30x96 gate ~18.49 ms, ~14 MB allocated); confirmed FL2VA weights exist in `/workspace/shared_assets`. See `task_submission/docs/cloud_validation_2026-12-31.md`.
+- **Not yet performed**: task-baseline Ascend 910C 8-die build (`CANN 9.1.0 / Python 3.11.15 / torch_npu 2.10.0`), full xLLM CMake build, prompt embeddings, 50-sample VBench-50 paired evaluation, audio/memory acceptance. No acceptance metrics are claimed.
 - **Self-test materials**: `task_submission/README.md`, `docs/design.md`, `docs/deepseek_inspiration.md`, `python/diffusion_accel_ref.py`, `tests/`, `configs/example_options.json`, `测试附录/vbench50_seed42.json`.
 
 Before merging for task acceptance, the PR needs an Ascend 910C 8-die run producing the required PSNR/LPIPS/SSIM/speedup/audio/memory evidence and tuning the default options on that hardware.

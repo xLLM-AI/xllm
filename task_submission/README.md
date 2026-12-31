@@ -6,12 +6,13 @@
 > - 本仓库代码与文档为独立编写，未复制其他参与者的实现、测试数据或 910C 评测报告。
 > - 开发机为 Windows + GTX 1650，**没有 Ascend 910C、CANN、torch_npu 与 MiniMax-H3 权重**。
 > - 目前**没有**在 910C 上编译/运行，也**没有**任何 VBench-50 的 PSNR/LPIPS/SSIM/加速比/显存实测结果；**不能把本包当作“已通过验收”的材料提交**。
-> - 本地验证仅覆盖 NumPy 参考实现的 9 项离线单测与一个 49 步合成自检报告；C++ 单测代码已编写但未经 LibTorch 环境编译。
+> - 本地验证覆盖 NumPy 参考实现的 9 项离线单测与一个 49 步合成自检报告；另在 HiDevLab A3 云环境（CANN 9.2.0 / Python 3.12 / torch_npu 2.14，1 卡 2 die，非任务书 8 die 基线）用真实 LibTorch 2.14 头文件完成核心策略编译并通过 4/4 C++ 单测（glog/gtest/ProcessGroup 使用最小 stub），并实测频谱门控 `torch.fft` 在 NPU 可运行；详见 `docs/cloud_validation_2026-12-31.md`。
 
 ## 目录说明
 
 - `docs/design.md`：算法、公式、接口顺序、并行一致性、回退、内存生命周期
 - `docs/deepseek_inspiration.md`：DeepSeek 开源资料调研与可迁移改进（残差反馈刷新预算）
+- `docs/cloud_validation_2026-12-31.md`：HiDevLab A3 云环境补充验证记录（C++ 编译/4 项单测、NPU 频谱门控实测、权重与版本限制）
 - `docs/pr_notes.md`：上游 PR 描述草稿
 - `python/diffusion_accel_ref.py`：与 C++ 策略对应的 NumPy 参考实现
 - `tests/test_diffusion_accel_ref.py`：本地离线单测（7 项）
