@@ -417,14 +417,14 @@ class DiffusionAccelerationStrategy {
       decision.gate_score = score;
       decision.threshold = cfg_.threshold;
       decision.local_branch = local_branch;
-      decision.local_reason = local_branch == "refresh" ? reason : "rank_fallback";
+      decision.local_reason = local_reason;
       decision.reused_before = accum_video_.count;
       pending_estimate_.reset();
       if (state_valid) {
         if (probe.has_value()) pending_probe_ = probe;
         pending_anchor_state_ = std::make_pair(
-            slice_generated(video_latent, cond_video_).to(torch::kFloat32).clone(),
-            slice_generated(audio_latent, cond_audio_).to(torch::kFloat32).clone());
+            slice_generated(video_latent, cond_video_).detach().to(torch::kFloat32).clone(),
+            slice_generated(audio_latent, cond_audio_).detach().to(torch::kFloat32).clone());
       }
       pending_state_valid_ = state_valid;
       pending_decision_ = decision;
@@ -607,6 +607,7 @@ class DiffusionAccelerationStrategy {
         step_rows(video_latent, video_velocity, cond_video_, video_scheduler, video_timestep);
     torch::Tensor next_audio =
         step_rows(audio_latent, audio_velocity, cond_audio_, audio_scheduler, audio_timestep);
+    verify_scheduler_cursors(step, video_scheduler, audio_scheduler);
     scheduler_steps_video_ = step + 1;
     scheduler_steps_audio_ = step + 1;
     cursor_video_ = step + 1;
@@ -648,9 +649,22 @@ class DiffusionAccelerationStrategy {
   }
 
   // --------------------------------------------------------------- verify_step
-  StepVerification verify_step(int64_t step) {
+  template <typename VideoScheduler, typename AudioScheduler>
+  StepVerification verify_step(int64_t step,
+                               const VideoScheduler& video_scheduler,
+                               const AudioScheduler& audio_scheduler) {
     ensure_ready();
     std::vector<std::string> errors;
+    if (video_scheduler.step_index() != step + 1) {
+      errors.push_back("video scheduler step_index " +
+                       std::to_string(video_scheduler.step_index()) + " != " +
+                       std::to_string(step + 1));
+    }
+    if (audio_scheduler.step_index() != step + 1) {
+      errors.push_back("audio scheduler step_index " +
+                       std::to_string(audio_scheduler.step_index()) + " != " +
+                       std::to_string(step + 1));
+    }
     if (step != next_step_) {
       errors.push_back("step " + std::to_string(step) + " != expected " + std::to_string(next_step_));
     }
@@ -701,6 +715,7 @@ class DiffusionAccelerationStrategy {
           << ",\"branch\":\"" << decision.branch << "\""
           << ",\"reason\":\"" << decision.reason << "\""
           << ",\"local_branch\":\"" << decision.local_branch << "\""
+          << ",\"local_reason\":\"" << json_escape(decision.local_reason) << "\""
           << ",\"gate_score\":" << json_number(decision.gate_score)
           << ",\"threshold\":" << json_number(decision.threshold)
           << ",\"raic_applied\":" << (last_raic_applied_ ? "true" : "false")
@@ -733,6 +748,31 @@ class DiffusionAccelerationStrategy {
     pending_estimate_.reset();
     pending_anchor_state_.reset();
     return verification;
+  }
+
+  template <typename VideoScheduler, typename AudioScheduler>
+  void verify_scheduler_cursors(int64_t step,
+                                const VideoScheduler& video_scheduler,
+                                const AudioScheduler& audio_scheduler) {
+    std::vector<std::string> errors;
+    if (video_scheduler.step_index() != step + 1) {
+      errors.push_back("video scheduler step_index " +
+                       std::to_string(video_scheduler.step_index()) + " != " +
+                       std::to_string(step + 1));
+    }
+    if (audio_scheduler.step_index() != step + 1) {
+      errors.push_back("audio scheduler step_index " +
+                       std::to_string(audio_scheduler.step_index()) + " != " +
+                       std::to_string(step + 1));
+    }
+    if (!errors.empty()) {
+      std::string joined;
+      for (const auto& error : errors) {
+        if (!joined.empty()) joined += "; ";
+        joined += error;
+      }
+      throw StepVerificationError("diffusion_accel scheduler_step: " + joined);
+    }
   }
 
   void log_summary() const {

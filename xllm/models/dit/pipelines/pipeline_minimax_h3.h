@@ -1493,7 +1493,7 @@ class MiniMaxH3PipelineImpl final : public torch::nn::Module {
           strategy.apply_correction(video_rows, audio_rows);
       video_rows = std::move(corrected.first);
       audio_rows = std::move(corrected.second);
-      strategy.verify_step(step);
+      strategy.verify_step(step, scheduler_, audio_scheduler_);
     }
     } catch (...) {
       strategy.reset();
