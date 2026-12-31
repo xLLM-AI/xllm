@@ -141,6 +141,16 @@ Laser 可与下文的 Cache-DiT 组合使用。保持 `--enable_graph=false` 和
 输出沿用原有 MP4 编码和 Base64/binary 返回协议；此模型不生成音频。
 
 
+## ComfyUI Server Mode
+
+按上文启动服务，在 ComfyUI 所在机器上[安装 xLLM 节点](https://github.com/xLLM-AI/xllm/tree/main/xllm-omni/apps/comfyui#install)。
+将 **Load Image** 和 **xLLM Server**（`http://127.0.0.1:8000`，`wan21-i2v`）
+接入 **xLLM Wan2.1 Image to Video**，填写提示词，将 `VIDEO` 接到 **Save Video**。
+服务端完成文本、首帧编码和视频生成，客户端无需加载权重。
+
+使用 [720P API 工作流](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/apps/comfyui/workflows/wan21_i2v_api.json)
+时，将首帧保存为 `ComfyUI/input/input.jpg`。480P 权重请将宽高改为 832×480，`flow_shift` 改为 3.0。
+
 ## 静态交叉注意力 KV 复用
 
 Wan2.1 I2V 默认在同一请求的去噪步骤间复用文本和图像 KV（`XLLM_WAN21_REUSE_CONDITION_KV` 未设置或为 `1`）。
