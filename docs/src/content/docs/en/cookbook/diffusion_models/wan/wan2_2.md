@@ -56,6 +56,7 @@ response = requests.post(
         "model": "wan22-i2v",
         "input": {
             "prompt": "The camera moves slowly toward the subject.",
+            "negative_prompt": "blurry, distorted, flickering",
             "media_sources": [{"type": "base64", "name": "image", "modality": "image", "base64": image}],
         },
         "parameters": {
@@ -82,3 +83,15 @@ of 3.0. The xLLM request default is 1.0.
 Optional [Cache-DiT](/en/cookbook/diffusion_models/wan/wan2_1/#cache-dit)
 keeps separate histories for each expert and guidance branch. The static
 mask covers the full request. Each expert always computes its first step.
+
+## ComfyUI Server Mode
+
+Start the server above and [install the xLLM nodes](https://github.com/xLLM-AI/xllm/tree/main/xllm-omni/apps/comfyui#install)
+on the ComfyUI host. Connect **Load Image** and **xLLM Server** (`http://127.0.0.1:8000`,
+`wan22-i2v`) to **xLLM Wan2.2 Image to Video**. Enter a prompt and connect `VIDEO`
+to **Save Video**. One request carries the first frame, prompts and both guidance
+scales. The server switches experts according to `boundary_ratio`.
+
+Place the first frame at `ComfyUI/input/input.jpg` for the
+[API workflow](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/apps/comfyui/workflows/wan22_i2v_api.json).
+It uses the generation settings from the HTTP example above.

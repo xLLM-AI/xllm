@@ -17,9 +17,11 @@ limitations under the License.
 
 ## Server Mode
 
-Generate video with audio on an xLLM Ascend server and return a native ComfyUI
-`VIDEO`. The nodes send MiniMax-H3 text conditioning to the server, which runs
-the diffusion model and decoders. ComfyUI needs no local xLLM installation.
+Generate video on an xLLM Ascend server and return a native ComfyUI `VIDEO`
+and JSON metadata. [Wan2.1](../../../docs/src/content/docs/en/cookbook/diffusion_models/wan/wan2_1.md#comfyui-server-mode)
+and [Wan2.2](../../../docs/src/content/docs/en/cookbook/diffusion_models/wan/wan2_2.md#comfyui-server-mode)
+animate an input image. MiniMax-H3 generates video with audio from text
+conditioning. ComfyUI needs no local xLLM installation.
 
 ## Install
 
@@ -34,17 +36,20 @@ ComfyUI loads custom nodes dynamically and may not add `custom_nodes` to the
 Python module search path. Use relative imports within `xllm_nodes` so the
 plugin works without changing `PYTHONPATH`.
 
-Use a ComfyUI version with the V3 API (`comfy_api.latest`), native `VIDEO`
-and MiniMax-H3 text encoding. ComfyUI already includes `torch` and `aiohttp`.
+Use a ComfyUI version with the V3 API (`comfy_api.latest`) and native `VIDEO`.
+ComfyUI already includes `torch` and `aiohttp`.
+Set **xLLM Server** to the server's `--model_id` and base URL, for example
+`http://127.0.0.1:8000` without `/v1`.
+
+## MiniMax-H3
 
 Follow the [MiniMax-H3 cookbook](../../../docs/src/content/docs/en/cookbook/diffusion_models/minimax/minimax_h3.md#comfyui-server-mode)
 to start `xllm serve`, prepare the text encoder and submit an example workflow.
 Use `--model_impl=python` and `--dit_h3_task_type=fl2va` without keyframes.
 Both workflows send precomputed conditioning, so the server can run without
-a text encoder. Set **xLLM Server** to the server's `--model_id` and base URL,
-for example `http://127.0.0.1:8000` without `/v1`.
+a text encoder.
 
-## Generate from text
+### Generate from text
 
 1. Use ComfyUI's **Load CLIP** with `type=minimax` and the matching **MiniMax-H3
    video text-encoder** weights. These are the H3 Qwen3-VL-32B encoder weights
@@ -60,7 +65,7 @@ for example `http://127.0.0.1:8000` without `/v1`.
 The text node forwards the H3 encoder's `minimax_token_tags` with the embeddings.
 It accepts one unscheduled, text-only conditioning.
 
-## Generate from existing conditioning
+### Generate from existing conditioning
 
 Put a trusted `conditioning.pt` in `ComfyUI/input/` and use **xLLM MiniMax-H3
 Conditioning Loader**. Save these fields in a PyTorch dictionary.
@@ -73,7 +78,7 @@ Loading uses `torch.load(..., weights_only=True)` on CPU. Changing file contents
 invalidates the loader's cache. This route is useful for comparing a known
 conditioning against a direct HTTP request.
 
-## Parameters and results
+### Parameters and results
 
 The initial settings are 1344×768, 124 frames, 24 FPS, 50 steps and seed 42.
 Each request produces one video with 32 kHz audio. xLLM aligns the dimensions and
@@ -83,6 +88,8 @@ a multiple of 17, and the resulting duration must be at most 15 seconds.
 
 The nodes support text-to-video with audio. Reference media, custom samplers,
 negative prompts and CFG controls are outside this workflow.
+
+## Execution and caching
 
 The HTTP client uses `/v1/video/generation` and base64 MP4 output. It preserves
 server errors and never retries a generation automatically. Cancel stops the
@@ -97,11 +104,12 @@ nodes and cached `VIDEO` objects. Use Save Video for durable output.
 
 ## Example API workflows
 
-The [conditioning](workflows/minimax_h3_conditioning_api.json) and
-[text-to-video](workflows/minimax_h3_text_to_video_api.json) examples are
+The [Wan2.1](workflows/wan21_i2v_api.json), [Wan2.2](workflows/wan22_i2v_api.json),
+MiniMax-H3 [conditioning](workflows/minimax_h3_conditioning_api.json)
+and [text-to-video](workflows/minimax_h3_text_to_video_api.json) examples are
 ComfyUI **API prompt dictionaries**, for submission in the `prompt` field to
 ComfyUI's `/api/prompt` endpoint. They are not UI-exported canvas layouts. Set the
-server URL/model ID and, for text input, replace the example `clip_name` with the
+server URL/model ID and, for MiniMax-H3 text input, replace the example `clip_name` with the
 actual filename offered by Load CLIP. Build the same node chain in the UI for
 interactive use.
 
@@ -116,5 +124,5 @@ works without xLLM. For server nodes use the shared `SERVER`
 input and pass the model's `inputs` and `parameters` to
 [`execution.generate_video`](xllm_nodes/execution.py). It handles interruption
 and returns a native `VIDEO` and metadata for a single Base64 MP4 response.
-The `wan/` and `flux/` directories reserve the model layout only. Neither
-registers nodes or introduces a backend dependency.
+See [`wan/request.py`](xllm_nodes/wan/request.py) for first-frame encoding and
+parameter validation. The `flux/` directory reserves the layout for future nodes.

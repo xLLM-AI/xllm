@@ -193,12 +193,13 @@ def test_registered_workflow_nodes(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setitem(sys.modules, "xllm_omni", None)
     monkeypatch.setitem(sys.modules, "xllm_nodes.minimax_h3.dit", None)
     monkeypatch.setitem(sys.modules, "xllm_nodes.minimax_h3.vae", None)
+    monkeypatch.setitem(sys.modules, "xllm_nodes.wan.dit", None)
     extension = asyncio.run(comfy_entrypoint())
     nodes = asyncio.run(extension.get_node_list())
     workflows = Path(__file__).resolve().parents[2] / "apps/comfyui/workflows"
     expected = set()
-    for mode in ("conditioning", "text_to_video", "integrated"):
-        graph = json.loads((workflows / f"minimax_h3_{mode}_api.json").read_text())
+    for workflow in workflows.glob("*_api.json"):
+        graph = json.loads(workflow.read_text())
         for node in graph.values():
             if node["class_type"].startswith("XLLM"):
                 expected.add(node["class_type"])

@@ -1,0 +1,40 @@
+{
+  "1": {
+    "class_type": "XLLMServer",
+    "inputs": {
+      "base_url": "http://127.0.0.1:8000",
+      "model": "wan21-i2v",
+      "timeout_seconds": 3600
+    }
+  },
+  "2": {
+    "class_type": "LoadImage",
+    "inputs": {"image": "input.jpg"}
+  },
+  "3": {
+    "class_type": "XLLMWan21I2V",
+    "inputs": {
+      "server": ["1", 0],
+      "image": ["2", 0],
+      "prompt": "The camera moves slowly toward the subject.",
+      "negative_prompt": "blurry, distorted, flickering",
+      "width": 1280,
+      "height": 720,
+      "num_frames": 81,
+      "fps": 16.0,
+      "steps": 50,
+      "seed": 42,
+      "flow_shift": 5.0,
+      "guidance_scale": 5.0
+    }
+  },
+  "4": {
+    "class_type": "SaveVideo",
+    "inputs": {
+      "video": ["3", 0],
+      "filename_prefix": "video/xllm_wan21",
+      "format": "mp4",
+      "format.codec": "auto"
+    }
+  }
+}
