@@ -104,6 +104,7 @@ NNODES=1
 xllm serve \
   --model="$MODEL_PATH" \
   --model_id=Qwen3-8B \
+  --model_impl=python \
   --port="$PORT" \
   --nnodes="$NNODES" \
   --master_node_addr="$MASTER_NODE_ADDR" \

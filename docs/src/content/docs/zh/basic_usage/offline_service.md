@@ -17,7 +17,7 @@ model = LLM(model="/path/to/checkpoint")
 [生成示例](https://github.com/xLLM-AI/xllm/blob/main/examples/generate.py)支持纯文本、单图和多图输入。对于 Qwen 视觉模型，示例按 `multi_modal_data` 中的图片顺序为每张图插入一个占位符。
 
 ```bash
-python examples/generate.py --model /path/to/Qwen3
+python examples/generate.py --model /path/to/Qwen3 --model_impl python
 python examples/generate.py --model /path/to/Qwen3-VL --model_impl python --image a.jpg
 python examples/generate.py --model /path/to/Qwen3-VL --model_impl python --image a.jpg b.jpg
 ```

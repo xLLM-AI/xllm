@@ -1,4 +1,4 @@
-# python examples/generate.py --model /path/to/Qwen3
+# python examples/generate.py --model /path/to/Qwen3 --model_impl python
 # python examples/generate.py --model /path/to/Qwen3-VL --model_impl python --image a.jpg b.jpg
 
 from pathlib import Path

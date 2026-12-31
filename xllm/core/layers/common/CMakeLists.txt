@@ -5,7 +5,7 @@ cc_library(
     common_layers
   HDRS
     qwen2_attention.h
-    qwen3_attention.h
+    $<$<NOT:$<BOOL:${USE_NPU}>>:qwen3_attention.h>
     qwen2_vision_attention.h
     $<$<NOT:$<BOOL:${USE_NPU}>>:qwen3_next_rms_norm.h>
     deepseek_v4_rotary_embedding.h
@@ -32,7 +32,7 @@ cc_library(
     moe_fused_topk.h
   SRCS
     qwen2_attention.cpp
-    qwen3_attention.cpp
+    $<$<NOT:$<BOOL:${USE_NPU}>>:qwen3_attention.cpp>
     qwen2_vision_attention.cpp
     $<$<NOT:$<BOOL:${USE_NPU}>>:qwen3_next_rms_norm.cpp>
     deepseek_v4_rotary_embedding.cpp

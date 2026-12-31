@@ -1,5 +1,5 @@
-# ASCEND_RT_VISIBLE_DEVICES=0 python examples/generate_embedding.py --model='/path/models/Qwen3-8B' --runner pooling
-# ASCEND_RT_VISIBLE_DEVICES=0,1 python generate_embedding.py --model='/path/models/Qwen3-8B'
+# ASCEND_RT_VISIBLE_DEVICES=0 python examples/generate_embedding.py --model /path/to/Qwen3-8B --model_impl python --runner pooling
+# ASCEND_RT_VISIBLE_DEVICES=0,1 python examples/generate_embedding.py --model /path/to/Qwen3-8B --model_impl python --runner pooling
 
 from xllm import LLM, ArgumentParser, PoolingParams
 
