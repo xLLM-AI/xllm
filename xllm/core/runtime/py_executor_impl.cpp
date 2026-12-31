@@ -298,9 +298,7 @@ std::shared_ptr<layer::AttentionMetadata> PyExecutorImpl::resolve_attn_metadata(
   if (!metadata) {
     const layer::AttentionMetadataBuildOptions build_options{
         .materialize_fia_attn_mask_ = false,
-        // NPU decode uses per-request KV lengths directly.
-        .skip_cu_seq_lens =
-            Platform::is_npu() && params.meta.batch_forward_type.is_decode()};
+        .skip_cu_seq_lens = Platform::is_npu()};
     metadata = std::make_shared<layer::AttentionMetadata>(
         layer::AttentionMetadataBuilder::build(params,
                                                enable_mla_,
@@ -492,19 +490,20 @@ ModelOutput PyExecutorImpl::run(const torch::Tensor& tokens,
   py::object eplb_decode_token_mask =
       optional_tensor(params.expert.eplb_decode_token_mask);
 
-  py::kwargs graph_kwargs;
+  py::kwargs execution_kwargs;
   if (!deepstack_input_embeds.is_none()) {
-    graph_kwargs["deepstack_input_embeds"] = deepstack_input_embeds;
+    execution_kwargs["deepstack_input_embeds"] = deepstack_input_embeds;
   }
   if (layerwise_kv_load) {
-    graph_kwargs["kv_load_synchronizer"] = py::cast(kv_load_synchronizer);
-    graph_kwargs["kv_load_layers_per_event"] = params.parallel.layers_per_event;
+    execution_kwargs["kv_load_synchronizer"] = py::cast(kv_load_synchronizer);
+    execution_kwargs["kv_load_layers_per_event"] =
+        params.parallel.layers_per_event;
   }
   if (context_parallel_ && !decode) {
-    graph_kwargs["use_cp"] = true;
+    execution_kwargs["execution_mode"] = "context_parallel";
   } else if (params.parallel.dp_global_token_nums.size() > 1 &&
              !layer::all_dp_ranks_are_decode(params)) {
-    graph_kwargs["mixed_dp"] = true;
+    execution_kwargs["execution_mode"] = "no_graph";
   }
   py::object hidden_obj =
       py_executor_.attr("execute")(execution_tokens,
@@ -516,7 +515,7 @@ ModelOutput PyExecutorImpl::run(const torch::Tensor& tokens,
                                    expert_load_data,
                                    eplb_decode_token_mask,
                                    params.meta.is_graph_warmup,
-                                   **graph_kwargs);
+                                   **execution_kwargs);
   if (py::isinstance<py::tuple>(hidden_obj)) {
     py::tuple output = hidden_obj.cast<py::tuple>();
     CHECK(output.size() == 2 || output.size() == 3)
@@ -546,11 +545,7 @@ void PyExecutorImpl::write_context_kv(const torch::Tensor& target_hidden,
   PyCausalLM::set_active_instance(py_causal_lm_);
   bind_kv_caches(kv_caches);
   const auto result = py_executor_.attr(/*key=*/"write_context_kv")(
-      target_hidden,
-      positions,
-      slots,
-      py_layer_synchronizer(params),
-      params.meta.batch_forward_type.is_decode());
+      target_hidden, positions, slots, py_layer_synchronizer(params));
   if (!result.cast<bool>()) {
     PyErr_SetString(PyExc_RuntimeError,
                     /*string=*/"Failed to record draft context KV completion");

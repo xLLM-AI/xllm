@@ -14,7 +14,8 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, cast
+from operator import attrgetter
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import torch
 import torch.nn as nn
@@ -44,7 +45,6 @@ from xllm.python.platform import PlatformEnum, current_platform
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
-    from xllm.python.attention.backend import LayerCache
     from xllm.python.model_executor.runners.decode_acl_graph import DecodeAclGraphRunner
     from xllm.python.models.deepseek_v41 import DeepseekV41Attention
 
@@ -113,7 +113,7 @@ def _create_attention_backend(
         dcp_group = distributed.dcp_group(device)
         if (
             dcp_group is not None
-            and dcp_group.size() > 1
+            and (dcp_size := dcp_group.size()) > 1
             and (int(parallel_config.get("cp_size", 1)) == 1 or model_type in ("glm_moe_dsa", "glm_moe_dsa_mtp"))
         ):
             if model_type in ("qwen3_5", "qwen3_5_text", "qwen3_5_moe", "qwen3_5_moe_text"):
@@ -126,7 +126,6 @@ def _create_attention_backend(
                         "Qwen3.5 Python DCP is not supported on Ascend950 because "
                         "its TND attention fallback does not return softmax LSE"
                     )
-                dcp_size = dcp_group.size()
                 tp_size = int(parallel_config.get("tp_size", 1))
                 if dcp_size > tp_size or tp_size % dcp_size:
                     raise ValueError(f"Qwen3.5 DCP size must divide TP size: dcp_size={dcp_size}, tp_size={tp_size}")
@@ -223,8 +222,7 @@ class ModelExecutor:
         configure_runtime = getattr(model, "configure_runtime", None)
         if configure_runtime is not None:
             configure_runtime(config)
-        execution_model = self.execution_model = cast("nn.Module", model.model)
-        self._layer_caches: list[LayerCache] = []
+        execution_model = cast("nn.Module", model.model)
         self.supports_layerwise_kv_load = bool(getattr(execution_model, "supports_layerwise_kv_load", False))
         cp_size = int(parallel_config.get("cp_size", 1))
         cp_rank = int(parallel_config.get("cp_rank", 0))
@@ -240,10 +238,10 @@ class ModelExecutor:
         first_attention = next((layer for layer in attention_layers if layer.uses_kpool), None)
         if first_attention is None:
             first_attention = attention_layers[0]
-            expected_config = self._attention_config(first_attention)
-            for layer in attention_layers[1:]:
-                if self._attention_config(layer) != expected_config:
-                    raise ValueError("Attention backend requires identical attention configuration across all layers")
+            config_key = attrgetter("num_heads", "num_kv_heads", "head_dim", "scale", "sliding_window", "causal")
+            expected = config_key(first_attention)
+            if any(config_key(layer) != expected for layer in attention_layers[1:]):
+                raise ValueError("Attention backend requires identical attention configuration across all layers")
 
         max_seqs_per_batch = int(config["max_seqs_per_batch"])
         first_parameter = next(model.parameters())
@@ -311,32 +309,18 @@ class ModelExecutor:
                 fixed_dp_graph_layout=dp_size > 1 and model_type == "deepseek_v41" and num_decode_tokens_per_req > 1,
             )
 
-    @staticmethod
-    def _attention_config(
-        layer: Attention,
-    ) -> tuple[int, int, int, float, int, bool]:
-        return (
-            layer.num_heads,
-            layer.num_kv_heads,
-            layer.head_dim,
-            layer.scale,
-            layer.sliding_window,
-            layer.causal,
-        )
-
     def bind_kv_caches(self, kv_caches: Sequence[LayerCacheInput]) -> None:
-        if self._layer_caches:
+        if self.eager_runner.layer_caches:
             return
-        layer_caches = normalize_layer_caches(kv_caches)
-        required_layers = max(layer.layer_id for layer in self.model.modules() if isinstance(layer, Attention)) + 1
-        if len(layer_caches) < required_layers:
+        cache_count = len(kv_caches)
+        if any(layer.layer_id >= cache_count for layer in self.model.modules() if isinstance(layer, Attention)):
             raise ValueError("cache layer count does not match the model layer layout")
+        layer_caches = normalize_layer_caches(kv_caches)
         if self._requires_kpool_tail_cache:
             indexed_caches = [cache for cache in layer_caches if cache.index is not None]
             if not indexed_caches or any(cache.kpool_tail is None for cache in indexed_caches):
                 raise ValueError("model requires a framework-managed kPool tail for every indexer layer")
         self.attention_backend.bind_kv_caches(layer_caches)
-        self.eager_runner.bind_layer_caches(layer_caches)
         if self.decode_graph_runner is not None:
             self.decode_graph_runner.bind_layer_caches(layer_caches)
             if isinstance(self.decode_graph_runner, DecodeCudaGraphRunner):
@@ -345,7 +329,7 @@ class ModelExecutor:
                 self.decode_graph_runner.warmup()
         if self.inductor_runner is not None:
             self.inductor_runner.bind_layer_caches(layer_caches)
-        self._layer_caches = layer_caches
+        self.eager_runner.bind_layer_caches(layer_caches)
 
     def write_context_kv(
         self,
@@ -353,22 +337,18 @@ class ModelExecutor:
         positions: torch.Tensor,
         slots: torch.Tensor,
         layer_synchronizer: LayerSynchronizer | None,
-        is_decode: bool,
     ) -> bool:
         runner = self.decode_graph_runner
         if (
-            is_decode
-            and layer_synchronizer is None
+            layer_synchronizer is None
             and runner is not None
             and not isinstance(runner, DecodeCudaGraphRunner)
             and runner.replay_context_kv(target_hidden, positions, slots)
         ):
             return True
-        eager_writer = self.execution_model.write_context_kv
-        if is_decode:
-            eager_writer = getattr(self.execution_model, "write_decode_context_kv", eager_writer)
-        write_context_kv = cast("Callable[..., torch.Tensor | None]", eager_writer)
-        return write_context_kv(target_hidden, positions, slots, self._layer_caches, layer_synchronizer) is not None
+        eager = self.eager_runner
+        write = cast("Callable[..., torch.Tensor | None]", eager.model.write_context_kv)
+        return write(target_hidden, positions, slots, eager.layer_caches, layer_synchronizer) is not None
 
     @property
     def prepares_graph_input(self) -> bool:
@@ -397,13 +377,12 @@ class ModelExecutor:
         eplb_decode_token_mask: torch.Tensor | None = None,
         is_graph_warmup: bool = False,
         *,
-        use_cp: bool = False,
-        mixed_dp: bool = False,
+        execution_mode: Literal["auto", "no_graph", "context_parallel"] = "auto",
         kv_load_synchronizer: KVLoadSynchronizer | None = None,
         kv_load_layers_per_event: int = 1,
         deepstack_input_embeds: tuple[torch.Tensor, ...] | None = None,
     ) -> ModelExecutionOutput:
-        if not self._layer_caches:
+        if not self.eager_runner.layer_caches:
             raise RuntimeError("KV caches are not bound")
         if kv_load_synchronizer is not None and not self.supports_layerwise_kv_load:
             raise ValueError("Layerwise Host KV load requires a supported eager model")
@@ -416,14 +395,9 @@ class ModelExecutor:
         # Transfer completion events belong to this step. Graph replay cannot
         # record them through Python, and compilation must not retain a prior
         # step's synchronizer. Decode steps without a transfer can use graphs.
-        can_compile = (
-            not use_cp
-            and layer_synchronizer is None
-            and kv_load_synchronizer is None
-            and deepstack_input_embeds is None
-        )
+        can_compile = layer_synchronizer is None and kv_load_synchronizer is None and deepstack_input_embeds is None
         graph_runner = self.decode_graph_runner
-        if can_compile and graph_runner is not None and not mixed_dp:
+        if can_compile and graph_runner is not None and execution_mode == "auto":
             if isinstance(graph_runner, DecodeCudaGraphRunner):
                 if input_embedding is None and eplb is None and mtp_topk_indices is None:
                     output = graph_runner.execute(input_ids, positions, metadata)
@@ -450,7 +424,8 @@ class ModelExecutor:
                         )
                         self._serving_acl_graph_logged = True
                     return output
-        if can_compile and mtp_topk_indices is None and self.inductor_runner is not None:
+        use_cp = execution_mode == "context_parallel"
+        if can_compile and self.inductor_runner is not None and not use_cp and mtp_topk_indices is None:
             return self.inductor_runner.execute(
                 input_ids,
                 positions,
@@ -461,7 +436,7 @@ class ModelExecutor:
             )
         kv_load = None
         if kv_load_synchronizer is not None:
-            layers = cast("nn.ModuleList", self.execution_model.layers)
+            layers = cast("nn.ModuleList", self.eager_runner.model.layers)
             kv_load = KVLoadContext(kv_load_synchronizer, kv_load_layers_per_event, len(layers))
         return self.eager_runner.execute(
             input_ids,

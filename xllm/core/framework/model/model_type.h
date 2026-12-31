@@ -24,12 +24,8 @@ inline bool is_deepseek_v3_family(std::string_view model_type) {
   return model_type == "deepseek_v3" || model_type == "deepseek_v3_mtp";
 }
 
-inline constexpr std::string_view kDeepseekV41DSparkModelType =
-    "deepseek_v41_dspark";
-
 inline bool is_deepseek_v41_family(std::string_view model_type) {
-  return model_type == "deepseek_v41" ||
-         model_type == kDeepseekV41DSparkModelType;
+  return model_type == "deepseek_v41" || model_type == "deepseek_v41_dspark";
 }
 
 // V4.1 uses source-layer C1/C2 tables instead of the V4 C4/C128 layout.
