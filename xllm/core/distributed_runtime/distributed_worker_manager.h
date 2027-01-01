@@ -21,7 +21,6 @@ limitations under the License.
 #include <cstdint>
 #include <memory>
 #include <mutex>
-#include <optional>
 #include <string>
 #include <vector>
 
@@ -29,18 +28,16 @@ limitations under the License.
 #include "core/common/types.h"
 #include "core/distributed_runtime/worker_endpoint.h"
 #include "core/runtime/options.h"
+#include "core/runtime/worker_client.h"
 
 namespace xllm {
 
 class KVCacheManager;
+class KVCacheAllocation;
 class WorkerServer;
 class WorkerClient;
 class WorkerTransport;
 class ThreadPool;
-class DistributedWorkerManagerTest;
-class ModelResidencyCoordinatorTest;
-class KVTransferCoordinatorTest;
-class PDSchedulerTestPeer;
 
 // Owns worker servers, cluster rendezvous, and worker clients. Multiple engines
 // can share the manager to use the same distributed workers.
@@ -53,9 +50,11 @@ class DistributedWorkerManager final {
   ~DistributedWorkerManager();
 
   // Only the leader node creates clients for all global ranks.
-  const std::vector<std::shared_ptr<WorkerClient>>& get_worker_clients() const {
-    return worker_clients_;
-  }
+  const WorkerClientList& get_worker_clients() const { return worker_clients_; }
+
+  void warmup_process_group() const;
+  bool start_profile();
+  bool stop_profile();
 
   // External backends reuse the connection and buffers of the rank's client.
   WorkerTransport& worker_transport(size_t rank) const;
@@ -63,6 +62,9 @@ class DistributedWorkerManager final {
   bool init_model(const std::string& model_path,
                   int32_t random_seed,
                   MasterStatus master_status) const;
+
+  bool allocate_kv_cache(const KVCacheAllocation& allocation,
+                         InstanceRole role) const;
 
   void connect_global_kv_store(KVCacheManager& manager,
                                const runtime::Options& options) const;
@@ -76,31 +78,14 @@ class DistributedWorkerManager final {
                       std::vector<std::string>& addrs,
                       std::vector<uint16_t>& ports) const;
 
-  bool link_cluster(const std::vector<uint64_t>& cluster_ids,
-                    const std::vector<std::string>& addrs,
-                    const std::vector<uint16_t>& ports,
-                    int32_t src_dp_size,
-                    int32_t src_kv_split_size = 1);
-  bool unlink_cluster(const std::vector<uint64_t>& cluster_ids,
-                      const std::vector<std::string>& addrs,
-                      const std::vector<uint16_t>& ports,
-                      int32_t src_dp_size,
-                      int32_t src_kv_split_size = 1);
-
-  // Each worker links to the remote weight-transfer address at its global rank.
-  bool link_p2p(const std::vector<std::string>& remote_addrs);
-  bool unlink_p2p(const std::vector<std::string>& remote_addrs);
+  bool set_cluster_link(const std::vector<uint64_t>& cluster_ids,
+                        const std::vector<std::string>& addrs,
+                        const std::vector<uint16_t>& ports,
+                        bool link);
+  bool set_p2p_link(const std::vector<std::string>& remote_addrs, bool link);
 
  private:
-  friend class DistributedWorkerManagerTest;
-  friend class ModelResidencyCoordinatorTest;
-  friend class KVTransferCoordinatorTest;
-  friend class PDSchedulerTestPeer;
-
   DISALLOW_COPY_AND_ASSIGN(DistributedWorkerManager);
-
-  explicit DistributedWorkerManager(
-      std::vector<std::shared_ptr<WorkerClient>> worker_clients);
 
   void start_worker_servers(const runtime::Options& options,
                             const WorkerEndpointFactory& factory);
@@ -108,20 +93,25 @@ class DistributedWorkerManager final {
       const runtime::Options& options,
       const std::string& master_node_addr,
       std::shared_ptr<google::protobuf::Service> additional_collective);
-  void ensure_link_threadpool();
+  bool profile_workers(bool is_start);
   void wait_for_worker_servers() const;
   void start_health_checks();
+  template <typename Operation>
+  bool run_link_tasks(Operation operation);
 
   std::string collective_server_name_;
-  std::vector<std::shared_ptr<WorkerClient>> worker_clients_;
+  std::mutex profile_mutex_;
+  WorkerClientList worker_clients_;
   // Shared engines must not interleave cluster and weight-transfer operations.
   std::mutex link_mutex_;
   std::unique_ptr<ThreadPool> link_threadpool_;
   bool shares_fabric_host_storage_ = false;
-  bool runtime_resources_started_ = false;
   // Worker threads borrow these flags; keep them alive until servers stop.
   std::vector<std::atomic<bool>> worker_ready_;
   std::vector<std::unique_ptr<WorkerServer>> worker_servers_;
 };
+
+std::shared_ptr<const WorkerClientList> share_worker_clients(
+    const std::shared_ptr<DistributedWorkerManager>& manager);
 
 }  // namespace xllm

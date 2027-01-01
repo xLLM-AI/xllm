@@ -153,7 +153,8 @@ struct RawToken {
 };
 
 // Weight segment info for P2P transfer (supports non-contiguous allocation)
-struct WeightSegment {
+class WeightSegment {
+ public:
 #ifndef __cpp_aggregate_paren_init
   WeightSegment() = default;
   constexpr WeightSegment(uint64_t offset, uint64_t size)
@@ -162,6 +163,10 @@ struct WeightSegment {
 
   uint64_t offset;  // Offset from GlobalVirtualMemoryRegion base address
   uint64_t size;    // Segment size in bytes
+
+  bool operator==(const WeightSegment& other) const {
+    return offset == other.offset && size == other.size;
+  }
 };
 
 struct InstanceInfo {
@@ -342,6 +347,10 @@ class MasterStatus {
   bool operator==(Value rhs) const { return value_ == rhs; }
   bool operator!=(Value rhs) const { return value_ != rhs; }
 
+  bool is_sleep() const {
+    return value_ == LIGHT_SLEEP || value_ == DEEP_SLEEP;
+  }
+
   xllm::proto::MasterStatus to_proto() const {
     switch (value_) {
       case WAKEUP:
@@ -362,7 +371,8 @@ class MasterStatus {
 };
 
 // Options for remote weight wakeup
-struct WakeupOptions {
+class WakeupOptions {
+ public:
   MasterStatus master_status = MasterStatus::WAKEUP;
   std::vector<std::string> remote_addrs;
   // Each remote_addr has a list of weight segments to pull
@@ -370,6 +380,12 @@ struct WakeupOptions {
   std::vector<std::vector<WeightSegment>> src_weight_segments;
   // Model-local sleep generation, assigned by the residency coordinator.
   uint64_t transition_id = 0;
+
+  bool same_request(const WakeupOptions& other) const {
+    return master_status == other.master_status &&
+           remote_addrs == other.remote_addrs &&
+           src_weight_segments == other.src_weight_segments;
+  }
 };
 
 }  // namespace xllm

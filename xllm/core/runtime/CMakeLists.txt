@@ -89,10 +89,10 @@ cc_library(
     worker.cpp
     worker_cache_layout_creator.cpp
     worker_impl.cpp
+    worker_residency_state.cpp
     worker_rendezvous.cpp
     llm_worker_impl.cpp
     embed_llm_worker_impl.cpp
-    worker_client.cpp
     draft_model_spec_worker_impl.cpp
     speculative_model_worker_impl.cpp
     speculative_worker_impl.cpp

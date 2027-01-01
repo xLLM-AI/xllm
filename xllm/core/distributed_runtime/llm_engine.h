@@ -19,7 +19,6 @@ limitations under the License.
 #include <cstdint>
 #include <functional>
 #include <memory>
-#include <mutex>
 #include <vector>
 
 #include "core/distributed_runtime/distributed_worker_manager.h"
@@ -74,7 +73,6 @@ class LLMEngine final : public Engine {
       std::shared_ptr<KVTransferCoordinatorBase> transfer_coordinator);
   void attach_embedding_output_metadata(const std::vector<Sequence*>& sequences,
                                         RawForwardOutput& output) const;
-  bool profile_workers(bool is_start);
 
   runtime::Options options_;
   torch::ScalarType dtype_;
@@ -87,7 +85,6 @@ class LLMEngine final : public Engine {
   uint32_t dp_local_tp_size_;
   std::unique_ptr<EplbController> eplb_controller_;
   std::unique_ptr<ForwardInputFactory> forward_input_factory_;
-  std::mutex profile_mutex_;
 };
 
 }  // namespace xllm

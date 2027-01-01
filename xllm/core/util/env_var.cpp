@@ -17,9 +17,7 @@ limitations under the License.
 
 #include <glog/logging.h>
 
-#include <climits>
 #include <cstdlib>
-#include <cstring>
 
 namespace xllm {
 namespace util {
@@ -39,19 +37,9 @@ int64_t get_int_env(const std::string& key, int64_t defaultValue) {
   if (val == nullptr) {
     return defaultValue;
   }
-  // Use strtol for proper error handling
-  char* endptr;
-  int64_t result = std::strtol(val, &endptr, 10);
-  // Check if conversion was successful (endptr points to end of string or valid
-  // terminator)
-  if (endptr == val || *endptr != '\0') {
-    return defaultValue;
-  }
-  // Check for overflow/underflow
-  if (result < INT64_MIN || result > INT64_MAX) {
-    return defaultValue;
-  }
-  return result;
+  char* end = nullptr;
+  const auto result = std::strtol(val, &end, /*base=*/10);
+  return end == val || *end != '\0' ? defaultValue : result;
 }
 
 std::string get_string_env(const std::string& name) {
@@ -68,33 +56,6 @@ std::optional<std::string> get_optional_string_env(const std::string& name) {
     return std::nullopt;
   }
   return std::string(val);
-}
-
-double get_double_env(const std::string& key, double defaultValue = -1) {
-  const char* val = std::getenv(key.c_str());
-  if (val == nullptr) {
-    return defaultValue;
-  }
-  char* endptr = nullptr;
-  double result = std::strtod(val, &endptr);
-  // Check if conversion was successful (endptr points to end of string or valid
-  // terminator)
-  if (endptr == val || *endptr != '\0') {
-    LOG(WARNING) << "Invalid value for " << key << ": " << val
-                 << ". Must be a valid double. Using default " << defaultValue;
-    return defaultValue;
-  }
-  return result;
-}
-
-int64_t get_process_group_test_timeout_seconds() {
-  // Default timeout is 4 seconds, but can be overridden via environment
-  // variable to accommodate multi-node multi-device communication scenarios
-  // where network latency may require a longer timeout period.
-  constexpr int64_t kDefaultTimeoutSeconds = 4;
-  constexpr const char* kTimeoutEnvVar =
-      "XLLM_PROCESS_GROUP_ASYNC_TIMEOUT_SECONDS";
-  return get_int_env(kTimeoutEnvVar, kDefaultTimeoutSeconds);
 }
 
 }  // namespace util

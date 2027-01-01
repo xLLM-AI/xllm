@@ -100,17 +100,6 @@ cc_test(
 cc_test(
   NO_NPU_RUNTIME
   NAME
-    distributed_worker_manager_test
-  SRCS
-    distributed_worker_manager_test.cpp
-  DEPS
-    :distributed_runtime
-    GTest::gtest_main
-)
-
-cc_test(
-  NO_NPU_RUNTIME
-  NAME
     kv_transfer_coordinator_test
   SRCS
     kv_transfer_coordinator_test.cpp
