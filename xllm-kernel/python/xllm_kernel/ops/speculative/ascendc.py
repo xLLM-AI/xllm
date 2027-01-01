@@ -17,23 +17,20 @@
 from importlib.resources import files
 
 import torch
+import torch_npu  # noqa: F401
 
-from xllm_kernel.platform import PlatformEnum, current_platform
+from xllm_kernel.ops.speculative import GREEDY_PREFIX_VERIFY
+from xllm_kernel.platform import PlatformEnum
 from xllm_kernel.registry import register_kernel
 
-if current_platform.is_npu():
-    import torch_npu  # noqa: F401
-
-    from xllm_kernel.ops.speculative import GREEDY_PREFIX_VERIFY
-
-    _LIBRARY = files("xllm_kernel") / "ascendc_opp/xllm_kernel/lib/libgreedy_prefix_verify.so"
-    torch.ops.load_library(str(_LIBRARY))
-    register_kernel(
-        name="npu.ascendc.greedy_prefix_verify",
-        platform=PlatformEnum.NPU,
-        execution_modes=("eager", "aclgraph"),
-        input_domain="Strided int32/int64 token tensors on one NPU.",
-        solution="ascendc",
-        binding="cpp",
-        contract=GREEDY_PREFIX_VERIFY.contract,
-    )(torch.ops.xllm_kernel.greedy_prefix_verify.default)
+_LIBRARY = files("xllm_kernel") / "ascendc_opp/xllm_kernel/lib/libgreedy_prefix_verify.so"
+torch.ops.load_library(str(_LIBRARY))
+register_kernel(
+    name="npu.ascendc.greedy_prefix_verify",
+    platform=PlatformEnum.NPU,
+    execution_modes=("eager", "aclgraph"),
+    input_domain="Strided int32/int64 token tensors on one NPU.",
+    solution="ascendc",
+    binding="cpp",
+    contract=GREEDY_PREFIX_VERIFY.contract,
+)(torch.ops.xllm_kernel.greedy_prefix_verify.default)

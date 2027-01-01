@@ -376,6 +376,7 @@ def test_backend_modules_do_not_import_or_register_npu_on_other_platforms(
         "xllm_kernel.ops.gemm.aclnn",
         "xllm_kernel.ops.gemm.ascendc",
         "xllm_kernel.ops.moe.ops_transformer",
+        "xllm_kernel.ops.speculative.ascendc",
     }
 
     class _BlockNpuImports(importlib.abc.MetaPathFinder):
@@ -420,14 +421,20 @@ def test_backend_modules_do_not_import_or_register_npu_on_other_platforms(
         "xllm_kernel.ops.positional_encoding.torch",
         "xllm_kernel.ops.quantization.torch",
         "xllm_kernel.ops.sampling.npu",
-        "xllm_kernel.ops.speculative.ascendc",
     )
     for name in modules:
         monkeypatch.delitem(sys.modules, name, raising=False)
     try:
         for name in modules:
             importlib.import_module(name)
-        for name in ("quant_matmul", "matmul_ein_sum", "pool_key_indexer", "mla_prolog_v3", "transformer_mega_moe"):
+        for name in (
+            "quant_matmul",
+            "matmul_ein_sum",
+            "pool_key_indexer",
+            "mla_prolog_v3",
+            "transformer_mega_moe",
+            "greedy_prefix_verify",
+        ):
             with pytest.raises(ValueError, match="does not provide"):
                 xllm_kernel.initialize(device=platform.value, operations=(name,))
         compile_kernel.assert_not_called()
