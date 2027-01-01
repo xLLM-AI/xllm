@@ -19,12 +19,10 @@ limitations under the License.
 #include <filesystem>
 #include <utility>
 
-#include "api_service/stream_output_parser.h"
 #include "core/common/options.h"
 #include "core/distributed_runtime/master.h"
 #include "core/distributed_runtime/master_manager.h"
 #include "core/framework/model/model_path.h"
-#include "core/framework/model_loader/hf_model_config.h"
 
 namespace xllm {
 
@@ -43,26 +41,10 @@ Status ControlServiceImpl::fork_master(const proto::MasterInfos& request) {
   }
   const auto id_path =
       std::filesystem::path(request.model_path()).lexically_normal();
-  std::error_code error;
-  if (id_path == id_path.root_path() ||
-      !std::filesystem::exists(request.model_path(), error)) {
-    return {StatusCode::INVALID_ARGUMENT,
-            "Failed to parse fork master request"};
-  }
-
-  const auto model =
-      resolve_checkpoint_model(request.model_path(), !primary.multimodal());
-  if (model.model_type.empty()) {
-    return {StatusCode::INVALID_ARGUMENT, "Missing fork model configuration"};
-  }
-  if (model.multimodal && !primary.uses_python_model()) {
-    return {StatusCode::UNKNOWN, "Cannot fork native multimodal weights"};
+  if (id_path == id_path.root_path()) {
+    return {StatusCode::INVALID_ARGUMENT, "Failed to parse fork master request"};
   }
   Options options = primary;
-  options.multimodal(model.multimodal);
-  if (!resolve_model_parsers(model.model_type, options)) {
-    return {StatusCode::INVALID_ARGUMENT, "Unsupported fork model parser"};
-  }
   options.model_id(util::get_model_name(id_path)).nnodes(nnodes).dp_size(dp);
   options.master_node_addr() = request.master_node_addr();
   options.model_path() = request.model_path();

@@ -18,12 +18,15 @@ limitations under the License.
 #include <glog/logging.h>
 
 #include <atomic>
+#include <exception>
 #include <mutex>
 #include <utility>
 
+#include "api_service/stream_output_parser.h"
 #include "core/distributed_runtime/llm_master.h"
 #include "core/distributed_runtime/master.h"
 #include "core/framework/config/load_config.h"
+#include "core/framework/model_loader/hf_model_config.h"
 
 namespace xllm {
 namespace {
@@ -82,6 +85,22 @@ Status MasterManager::fork_master(Options options) {
     return {StatusCode::UNKNOWN,
             "fork master requires --enable_vmm_weights=true"};
   }
+  ResolvedModel model;
+  try {
+    model = resolve_checkpoint_model(options.model_path(), !options.multimodal());
+  } catch (const std::exception&) {
+    return {StatusCode::INVALID_ARGUMENT, "Invalid fork model configuration"};
+  }
+  if (model.model_type.empty()) {
+    return {StatusCode::INVALID_ARGUMENT, "Missing fork model configuration"};
+  }
+  if (model.multimodal && !options.uses_python_model()) {
+    return {StatusCode::UNKNOWN, "Cannot fork native multimodal weights"};
+  }
+  if (!resolve_model_parsers(model.model_type, options)) {
+    return {StatusCode::INVALID_ARGUMENT, "Unsupported fork model parser"};
+  }
+  options.multimodal(model.multimodal);
   static std::atomic<int64_t> server_idx{1};
   options.server_idx() = server_idx.fetch_add(1, std::memory_order_relaxed);
   auto master = std::make_unique<LLMMaster>(options);
