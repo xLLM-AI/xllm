@@ -21,7 +21,6 @@ limitations under the License.
 #include <string>
 #include <utility>
 
-#include "api_service/stream_output_parser.h"
 #include "core/distributed_runtime/llm_master.h"
 #include "core/framework/config/config_utils.h"
 #include "core/framework/config/load_config.h"
@@ -42,7 +41,7 @@ int32_t serve_language_model() {
       << "Missing config.json or model_type in " << model_path;
 
   auto options = prepare_server_options(model);
-  if (!options || !resolve_model_parsers(model.model_type, *options)) {
+  if (!options) {
     return 1;
   }
   if (options->node_rank() == 0) {

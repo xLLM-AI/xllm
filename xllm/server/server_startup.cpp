@@ -32,6 +32,7 @@ namespace py = pybind11;
 #include <span>
 #include <string>
 
+#include "api_service/stream_output_parser.h"
 #include "core/common/instance_name.h"
 #include "core/common/native_library.h"
 #include "core/common/prefill_policy.h"
@@ -385,15 +386,6 @@ std::optional<Options> prepare_server_options(const ResolvedModel& model) {
   // validate config before creating master
   validate_config(model);
 
-#if defined(USE_NPU)
-  {
-    py::gil_scoped_acquire gil;
-    if (!initialize_npu_startup()) {
-      return std::nullopt;
-    }
-  }
-#endif
-
   if (distributed_config.node_rank() == 0 &&
       execution_config.random_seed() < 0) {
     execution_config.random_seed(std::random_device{}() % (1 << 30));
@@ -403,6 +395,20 @@ std::optional<Options> prepare_server_options(const ResolvedModel& model) {
       service_config.host() + ":" + std::to_string(service_config.port()),
       is_local);
   options.multimodal(model.multimodal);
+
+  if (!model.model_type.empty() &&
+      !resolve_model_parsers(model.model_type, options)) {
+    return std::nullopt;
+  }
+
+#if defined(USE_NPU)
+  {
+    py::gil_scoped_acquire gil;
+    if (!initialize_npu_startup()) {
+      return std::nullopt;
+    }
+  }
+#endif
 
   InstanceName::name()->set_name(options.instance_name().value_or(""));
 
