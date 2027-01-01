@@ -142,6 +142,7 @@ TEST_F(KVCapacityPlannerTest, BudgetsDeepSeekV4ProWindowAndHistoryPages) {
   // 96 C4 blocks need 6 KEY, 1 INDEX and 1 scale page on each of
   // 30 layers. Three C128 blocks need 1 KEY page on each of 31 layers.
   constexpr size_t kPages = kWindowPages + 30 * 8 + 31;
+  LoadConfig::get_instance().enable_vmm_weights(true);
   const auto layout = KVCapacityPlanner::prepare_virtual_memory(
       options_, target, nullptr, [&](int64_t reserved) -> size_t {
         EXPECT_EQ(reserved, 0);
@@ -235,9 +236,6 @@ TEST_F(KVCapacityPlannerTest, RejectsUnsupportedCompressedHistoryBeforePool) {
   options_.enable_disagg_pd(false).host_blocks_factor(2.0);
   expect_rejection(target, "local device-only");
   options_.host_blocks_factor(0.0);
-  LoadConfig::get_instance().enable_vmm_weights(true);
-  expect_rejection(target, "grouped");
-  LoadConfig::get_instance().enable_vmm_weights(false);
   options_.enable_prefix_cache(true);
   args_.compress_ratios({1, 4, 4});
   expect_rejection(capacity(), "requires both C4 and C128");
@@ -312,8 +310,12 @@ TEST_F(KVCapacityPlannerTest, ChargesHybridStateInsideThePageBudget) {
   const int64_t state = target.linear_cache_size_in_bytes();
   ASSERT_GT(state, 0);
   LoadConfig::get_instance().enable_vmm_weights(true);
-  expect_rejection(target, "hybrid linear-state");
-  LoadConfig::get_instance().enable_vmm_weights(false);
+  expect_rejection(target, "without virtual weights", &target);
+  options_.host_blocks_factor(2.0);
+  expect_rejection(target, "device-only main cache");
+  options_.host_blocks_factor(0.0).enable_kvcache_store(true);
+  expect_rejection(target, "device-only main cache");
+  options_.enable_kvcache_store(false);
   config_.vmm_elastic(false);
   options_.enable_disagg_pd(true);
   expect_rejection(target, "only K/V/INDEX");

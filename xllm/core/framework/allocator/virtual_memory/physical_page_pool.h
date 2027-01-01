@@ -130,8 +130,17 @@ class PhysicalPagePool final {
   // Number of logical slots currently activated for allocation.
   size_t num_active() const;
   size_t num_committed() const;
-  // Snapshot of idle backing plus growth allowed by current device memory.
-  size_t num_allocatable() const;
+  struct Capacity {
+    size_t total;
+    size_t active;
+    size_t committed;
+    size_t allocated;
+    size_t allocatable;
+  };
+  // Sample ownership and available growth together so a reservation that
+  // acquires backing during a query cannot appear in both counts.
+  Capacity capacity() const;
+  size_t num_allocatable() const { return capacity().allocatable; }
 
   // Leave this many currently free device bytes outside new pool allocations.
   // Existing resident pages are not counted again against the free snapshot.
@@ -174,6 +183,7 @@ class PhysicalPagePool final {
       const std::vector<page_id_t>& page_ids,
       PhysicalPagePoolFailureReason* failure_reason = nullptr);
   void activate_pages_locked(const std::vector<page_id_t>& page_ids);
+  size_t num_allocatable_locked() const;
   size_t allocation_headroom_locked(
       size_t free_bytes,
       std::optional<AllocatorMemoryStats> allocator_stats) const;

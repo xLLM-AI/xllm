@@ -844,6 +844,18 @@ size_t DistributedVmmCoordinator::get_num_total_phy_pages() const {
   return page_budget_.total_pages();
 }
 
+size_t DistributedVmmCoordinator::kv_cache_page_capacity(
+    const std::string& model_id) const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  // A sleeping model still needs its own weights on resume. Other models
+  // compete for backing at admission, without shrinking these tensor views.
+  const size_t total = page_budget_.total_pages();
+  const auto weight = weight_page_counts_.find(model_id);
+  return weight == weight_page_counts_.end()
+             ? total
+             : total - std::min(total, weight->second);
+}
+
 VmmKVPageAllocatorImpl& DistributedVmmCoordinator::vmm_kv_page_allocator() {
   return *kv_cache_pages_;
 }
@@ -972,13 +984,18 @@ void DistributedVmmCoordinator::refresh_worker_capacity_snapshot() {
       workers = clients_;
     }
   }
-  std::vector<std::optional<size_t>> capacities;
+  struct PageSnapshot {
+    size_t allocatable;
+    std::optional<size_t> allocated;
+  };
+  std::vector<std::optional<PageSnapshot>> capacities;
   capacities.reserve(distributed ? workers.size() : 1);
   if (!distributed) {
     const WorkerMemoryCapacity capacity =
         WorkerMemoryResources::get_instance().memory_capacity_snapshot();
-    capacities.emplace_back(
-        capacity.pool_initialized ? capacity.pool_allocatable_pages : 0);
+    capacities.emplace_back(PageSnapshot{
+        capacity.pool_initialized ? capacity.pool_allocatable_pages : 0,
+        capacity.pool_allocated_pages});
   } else {
     if (workers.size() != static_cast<size_t>(expected_worker_count)) {
       return;
@@ -997,7 +1014,8 @@ void DistributedVmmCoordinator::refresh_worker_capacity_snapshot() {
       }
       const auto& info = result.value();
       capacities.emplace_back(
-          info.pool_initialized ? info.pool_allocatable_pages : 0);
+          PageSnapshot{info.pool_initialized ? info.pool_allocatable_pages : 0,
+                       info.pool_allocated_pages});
     }
   }
 
@@ -1016,7 +1034,16 @@ void DistributedVmmCoordinator::refresh_worker_capacity_snapshot() {
       // Preserve the current balance, including reservations made in flight.
       continue;
     }
-    worker_allocatable_pages_[worker] = capacities[worker].value();
+    // Workers already leave execution headroom out of allocatable pages.
+    // A resume reserves all ranks before mapping KV and then weights. A
+    // sample between those steps must not spend the unmapped portion again.
+    const auto& snapshot = *capacities[worker];
+    const size_t reserved =
+        budget_initialized_ ? page_budget_.used_pages()[worker] : 0;
+    const size_t allocated = snapshot.allocated.value_or(reserved);
+    const size_t pending = reserved - std::min(reserved, allocated);
+    worker_allocatable_pages_[worker] =
+        snapshot.allocatable - std::min(snapshot.allocatable, pending);
   }
 }
 
@@ -1076,17 +1103,20 @@ bool DistributedVmmCoordinator::unmap_pages(
 bool DistributedVmmCoordinator::reserve_weight_pages(
     const std::string& model_id,
     size_t num_pages) {
+  if (KVCacheConfig::get_instance().vmm_elastic()) {
+    refresh_worker_capacity_snapshot();
+  }
   {
     std::lock_guard<std::mutex> lock(mutex_);
     CHECK(budget_initialized_);
-    // Preserve existing model accounting if a duplicate initialization arrives.
-    if (weight_page_counts_.find(model_id) != weight_page_counts_.end() ||
-        !page_budget_.try_reserve(
-            0, model_worker_count_locked(model_id), num_pages)) {
+    if (!weight_page_counts_.try_emplace(model_id, num_pages).second) {
       return false;
     }
-    weight_page_counts_[model_id] = num_pages;
-    update_memory_usage_locked();
+    if (!reserve_worker_pages_locked(
+            model_memory_demand_locked(model_id, {}))) {
+      weight_page_counts_.erase(model_id);
+      return false;
+    }
   }
   if (num_pages == 0 || broadcast_alloc_weight_pages(model_id, num_pages)) {
     return true;
@@ -1135,17 +1165,15 @@ bool DistributedVmmCoordinator::restore_weight_pages(
 bool DistributedVmmCoordinator::try_reserve_model_memory(
     const std::string& model_id,
     const KVCacheMappingPlan& plan) {
+  // Another model may have just slept. Observe returned backing and the
+  // latest execution peak before admitting the entire resume transaction.
+  if (KVCacheConfig::get_instance().vmm_elastic()) {
+    refresh_worker_capacity_snapshot();
+  }
   std::lock_guard<std::mutex> lock(mutex_);
   CHECK(budget_initialized_);
-  const auto demand = model_memory_demand_locked(model_id, plan);
-  // Legacy logical-page wakeup uses the stable arena capacity. A partition
-  // plan must also fit the current worker growth limits, including weights.
-  if (!plan.dp_group_blocks.empty()) {
-    return reserve_worker_pages_locked(demand);
-  }
-  const bool reserved = page_budget_.try_reserve(demand);
-  update_memory_usage_locked();
-  return reserved;
+  return reserve_worker_pages_locked(
+      model_memory_demand_locked(model_id, plan));
 }
 
 void DistributedVmmCoordinator::release_model_memory_budget(
