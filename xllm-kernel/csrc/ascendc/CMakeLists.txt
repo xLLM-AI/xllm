@@ -10,7 +10,7 @@ set(CMAKE_SKIP_RPATH ON)
 set(ENABLE_SOURCE_PACKAGE OFF)
 npu_op_package(${vendor} TYPE RUN CONFIG INSTALL_PATH "${CMAKE_BINARY_DIR}")
 
-add_subdirectory(greedy_prefix_verify)
+add_subdirectory(greedy_rejection_sample)
 
 set(gamma_host "${CMAKE_CURRENT_SOURCE_DIR}/gamma_add_rms_norm/op_host")
 set(layer_norm_host "${CMAKE_CURRENT_SOURCE_DIR}/layer_norm_fwd/op_host")

@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "csrc/ascendc/greedy_prefix_verify/verify_inputs.h"
+#include "csrc/ascendc/greedy_rejection_sample/greedy_rejection_sample.h"
 
 #include <acl/acl.h>
 #include <c10/util/Logging.h>
@@ -24,7 +24,7 @@ limitations under the License.
 #include <cstdint>
 #include <limits>
 
-#include "csrc/ascendc/greedy_prefix_verify/greedy_prefix_verify_launch.h"
+#include "csrc/ascendc/greedy_rejection_sample/launch.h"
 
 namespace xllm::kernel::npu {
 namespace {
@@ -143,7 +143,7 @@ torch::Tensor run_greedy_rejection_sample(
     return static_cast<uint32_t>(input.stride(dim) *
                                  (input.element_size() / sizeof(int32_t)));
   };
-  GreedyPrefixVerifyParams params;
+  GreedyRejectionSampleParams params;
   params.batch = static_cast<uint32_t>(batch);
   params.width = static_cast<uint32_t>(width);
   params.draft_row_stride = word_stride(draft, /*dim=*/0);
@@ -151,7 +151,7 @@ torch::Tensor run_greedy_rejection_sample(
   params.target_row_stride = word_stride(target, /*dim=*/0);
   params.target_col_stride = word_stride(target, /*dim=*/1);
   params.bonus_row_stride = word_stride(bonus, /*dim=*/0);
-  launch_greedy_prefix_verify(
+  launch_greedy_rejection_sample(
       static_cast<int32_t*>(draft.data_ptr()),
       static_cast<int32_t*>(target.data_ptr()),
       static_cast<const int32_t*>(bonus.data_ptr()),

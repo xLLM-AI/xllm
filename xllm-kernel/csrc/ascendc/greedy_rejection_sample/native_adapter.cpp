@@ -13,14 +13,14 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include <torch/library.h>
+#include <glog/logging.h>
 
 #include <string>
 
-#include "csrc/ascendc/greedy_prefix_verify/verify_inputs.h"
+#include "csrc/ascendc/greedy_rejection_sample/greedy_rejection_sample.h"
+#include "csrc/npu/sampling.h"
 
 namespace xllm::kernel::npu {
-namespace {
 
 torch::Tensor greedy_rejection_sample(const torch::Tensor& draft_token_ids,
                                       const torch::Tensor& target_token_ids,
@@ -28,18 +28,8 @@ torch::Tensor greedy_rejection_sample(const torch::Tensor& draft_token_ids,
   const GreedyRejectionSampleInputs inputs{
       draft_token_ids, target_token_ids, bonus_token_ids};
   const std::string error = validate_greedy_rejection_inputs(inputs);
-  if (!error.empty()) {
-    C10_THROW_ERROR(ValueError, error);
-  }
+  CHECK(error.empty()) << error;
   return run_greedy_rejection_sample(inputs);
 }
 
-TORCH_LIBRARY_FRAGMENT(xllm_kernel, m) {
-  m.def(
-      "greedy_prefix_verify(Tensor draft, Tensor target, Tensor bonus) -> "
-      "Tensor",
-      &greedy_rejection_sample);
-}
-
-}  // namespace
 }  // namespace xllm::kernel::npu

@@ -5,8 +5,8 @@ add_subdirectory("${PROJECT_SOURCE_DIR}/xllm-kernel/csrc/npu/atb_adapter"
 add_subdirectory("${PROJECT_SOURCE_DIR}/xllm-kernel/csrc/npu/triton_adapter"
   "${CMAKE_BINARY_DIR}/xllm-kernel/triton_adapter")
 
-add_subdirectory("${PROJECT_SOURCE_DIR}/xllm-kernel/csrc/ascendc/greedy_prefix_verify"
-  "${CMAKE_BINARY_DIR}/xllm-kernel/greedy_prefix_verify")
+add_subdirectory("${PROJECT_SOURCE_DIR}/xllm-kernel/csrc/ascendc/greedy_rejection_sample"
+  "${CMAKE_BINARY_DIR}/xllm-kernel/greedy_rejection_sample")
 
 add_subdirectory(tilelang)
 

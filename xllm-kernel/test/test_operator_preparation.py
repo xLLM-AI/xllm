@@ -136,7 +136,7 @@ for name, mutates, aliases in (
     ("quant_lightning_indexer", (), False),
     ("quant_lightning_indexer_metadata", (), False),
     ("scatter_nd_update", ("value",), False),
-    ("greedy_prefix_verify", (), False),
+    ("greedy_rejection_sample", (), False),
 ):
     operation = catalog[name]
     assert operation.implementations == ("npu.ascendc." + name,)
@@ -433,7 +433,7 @@ def test_backend_modules_do_not_import_or_register_npu_on_other_platforms(
             "pool_key_indexer",
             "mla_prolog_v3",
             "transformer_mega_moe",
-            "greedy_prefix_verify",
+            "greedy_rejection_sample",
         ):
             with pytest.raises(ValueError, match="does not provide"):
                 xllm_kernel.initialize(device=platform.value, operations=(name,))

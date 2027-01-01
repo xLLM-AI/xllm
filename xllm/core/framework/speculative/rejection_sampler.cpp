@@ -152,7 +152,7 @@ torch::Tensor greedy_rejection_sample(const torch::Tensor& draft_token_ids,
   if (target_prefix.device().type() == torch::kPrivateUse1) {
     const auto bonus =
         target_token_ids.narrow(/*dim=*/1, /*start=*/draft_width, /*length=*/1);
-    return kernel::npu::greedy_prefix_verify(
+    return kernel::npu::greedy_rejection_sample(
         draft_token_ids, target_prefix, bonus);
   }
 #endif

@@ -19,7 +19,7 @@ limitations under the License.
 
 namespace xllm::kernel::npu {
 
-struct GreedyPrefixVerifyParams {
+struct GreedyRejectionSampleParams {
   uint32_t batch;
   uint32_t width;
   uint32_t draft_row_stride;
@@ -29,12 +29,12 @@ struct GreedyPrefixVerifyParams {
   uint32_t bonus_row_stride;
 };
 
-void launch_greedy_prefix_verify(int32_t* draft,
-                                 int32_t* target,
-                                 const int32_t* bonus,
-                                 int32_t* output,
-                                 GreedyPrefixVerifyParams params,
-                                 uint32_t blocks,
-                                 void* stream);
+void launch_greedy_rejection_sample(int32_t* draft_token_ids,
+                                    int32_t* target_token_ids,
+                                    const int32_t* bonus_token_ids,
+                                    int32_t* output,
+                                    GreedyRejectionSampleParams params,
+                                    uint32_t blocks,
+                                    void* stream);
 
 }  // namespace xllm::kernel::npu

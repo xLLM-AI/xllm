@@ -12,25 +12,25 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Bind the same AscendC verification kernel as the native sampler."""
+"""Bind the same AscendC greedy rejection sampling kernel as the native sampler."""
 
 from importlib.resources import files
 
 import torch
 import torch_npu  # noqa: F401
 
-from xllm_kernel.ops.speculative import GREEDY_PREFIX_VERIFY
+from xllm_kernel.ops.speculative import GREEDY_REJECTION_SAMPLE
 from xllm_kernel.platform import PlatformEnum
 from xllm_kernel.registry import register_kernel
 
-_LIBRARY = files("xllm_kernel") / "ascendc_opp/xllm_kernel/lib/libgreedy_prefix_verify.so"
+_LIBRARY = files("xllm_kernel") / "ascendc_opp/xllm_kernel/lib/libgreedy_rejection_sample.so"
 torch.ops.load_library(str(_LIBRARY))
 register_kernel(
-    name="npu.ascendc.greedy_prefix_verify",
+    name="npu.ascendc.greedy_rejection_sample",
     platform=PlatformEnum.NPU,
     execution_modes=("eager", "aclgraph"),
     input_domain="Strided int32/int64 token tensors on one NPU.",
     solution="ascendc",
     binding="cpp",
-    contract=GREEDY_PREFIX_VERIFY.contract,
-)(torch.ops.xllm_kernel.greedy_prefix_verify.default)
+    contract=GREEDY_REJECTION_SAMPLE.contract,
+)(torch.ops.xllm_kernel.greedy_rejection_sample.default)
