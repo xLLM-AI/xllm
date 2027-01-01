@@ -115,7 +115,7 @@ class _SfaPageLayout:
 @dataclass(frozen=True, slots=True)
 class _KvShardLayout:
     cp_size: int
-    gather_indices: torch.Tensor
+    gather_indices: torch.Tensor | None
     local_blocks: torch.Tensor
     block_table: torch.Tensor
     sfa_layout: _SfaPageLayout | None
@@ -668,42 +668,53 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
         if cp_size % split_size:
             raise RuntimeError("KV split must be a positive divisor of the active CP group")
 
-        if self._is_mla:
-            local_owner = torch.tensor([metadata.kv_split_rank], dtype=torch.int64, device=self.device)
-            owner_by_cp_rank = distributed.all_gather(local_owner, 0, cp_size, "cp")
-            owners = torch.arange(split_size, device=self.device)
-            matches = (owners[:, None] == owner_by_cp_rank).long()
-            if (matches.sum(1) != cp_size // split_size).any().item():
-                msg = "KV owner distribution does not match the active CP/KV topology"
-                raise RuntimeError(msg)
-            representatives = matches.argmax(1)
-        else:
-            max_tokens = max(self._kv_seq_lens, default=0)
-            if not max_tokens:
-                return
-            tokens_per_block = self.page_size * split_size
-            block_table = block_table[:, : (max_tokens + tokens_per_block - 1) // tokens_per_block]
-            # CP ranks are ordered by KV owner, then by replica.
-            representatives = torch.arange(0, cp_size, cp_size // split_size, device=self.device)
+        if not self._is_mla:
+            self._prepare_dense_cp_pages(block_table, cp_size, split_size)
+            return
 
+        local_owner = torch.tensor([metadata.kv_split_rank], dtype=torch.int64, device=self.device)
+        owner_by_cp_rank = distributed.all_gather(local_owner, 0, cp_size, "cp")
+        owners = torch.arange(split_size, device=self.device)
+        matches = (owners[:, None] == owner_by_cp_rank).long()
+        if (matches.sum(1) != cp_size // split_size).any().item():
+            msg = "KV owner distribution does not match the active CP/KV topology"
+            raise RuntimeError(msg)
+        representatives = matches.argmax(1)
         count = block_table.numel()
         local = torch.arange(count, device=self.device)
         indices = (local[:, None] + representatives * count).flatten()
         pages = torch.arange(indices.numel(), dtype=block_table.dtype, device=self.device)
         expanded = pages.view(*block_table.shape, split_size)
         table = expanded.masked_fill_(block_table.unsqueeze(-1) < 0, -1).flatten(1)
-        sfa_layout = None
-        if self._is_mla:
-            # SFA is sensitive to KV1's physical [1, 0] order for the first two pages.
-            sfa_table = table.clone()
-            sfa_table[:, :2] = table[:, :2].flip(1)
-            valid = table >= 0
-            sources = indices.masked_select(valid.flatten())
-            sfa_layout = _SfaPageLayout(sources, sfa_table.masked_select(valid).long(), sfa_table)
-        else:
-            self._block_table_i32 = table
+        # SFA is sensitive to KV1's physical [1, 0] order for the first two pages.
+        sfa_table = table.clone()
+        sfa_table[:, :2] = table[:, :2].flip(1)
+        valid = table >= 0
+        sources = indices.masked_select(valid.flatten())
+        sfa_layout = _SfaPageLayout(sources, sfa_table.masked_select(valid).long(), sfa_table)
         local_blocks = block_table.flatten().clamp_min(0).long()
         self._kv_shard = _KvShardLayout(cp_size, indices, local_blocks, table, sfa_layout)
+
+    def _prepare_dense_cp_pages(self, blocks: torch.Tensor, cp_size: int, split_size: int) -> None:
+        if not any(self._kv_seq_lens):
+            return
+        width = self.page_size * split_size
+        counts = [(length + width - 1) // width for length in self._kv_seq_lens]
+        blocks = blocks[:, : max(counts)]
+        valid = torch.arange(blocks.size(1), device=self.device) < blocks.new_tensor(counts)[:, None]
+        valid &= blocks >= 0
+        unique, inverse = torch.unique(blocks[valid], return_inverse=True)
+        # Replicas of the same KV owner send disjoint, equally sized chunks.
+        replicas = cp_size // split_size
+        chunk = (unique.numel() + replicas - 1) // replicas
+        stride = chunk * replicas
+        rank = distributed.cp_rank(self.device) % replicas
+        local = torch.nn.functional.pad(unique, (0, stride - unique.numel())).view(replicas, chunk)[rank]
+        offsets = torch.arange(split_size, dtype=blocks.dtype, device=self.device) * stride
+        table = blocks.new_full((*blocks.shape, split_size), -1)
+        table[valid] = inverse.int()[:, None] + offsets
+        self._block_table_i32 = table.flatten(1)
+        self._kv_shard = _KvShardLayout(cp_size, None, local.long(), self._block_table_i32, None)
 
     def execute(
         self,
@@ -1032,6 +1043,8 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
             return cache, self._block_table_i32
         local = cache.index_select(0, shard.local_blocks)
         gathered = distributed.all_gather(local, 0, shard.cp_size, "cp")
+        if shard.gather_indices is None:
+            return gathered, shard.block_table
         if not sfa:
             return gathered.index_select(0, shard.gather_indices), shard.block_table
         layout = shard.sfa_layout
