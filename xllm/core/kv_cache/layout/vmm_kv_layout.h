@@ -37,6 +37,8 @@ class VmmKVLayout final {
 
   void append(VmmKVLayout layout);
 
+  // Packed, grouped and recurrent caches map each physical row by block ID.
+  bool uses_block_mapping() const { return !history_.empty(); }
   bool has_recurrent_state() const { return !recurrent_.empty(); }
   const std::vector<uint32_t>& draft_partitions() const {
     return draft_partitions_;

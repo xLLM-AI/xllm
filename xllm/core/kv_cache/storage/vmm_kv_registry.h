@@ -27,6 +27,7 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "core/kv_cache/layout/cache_allocation_row.h"
 #include "core/kv_cache/layout/kv_cache_tensor_role.h"
 #include "core/kv_cache/storage/kv_cache_mapping_plan.h"
 #include "core/kv_cache/storage/vmm_kv_regions.h"
@@ -46,7 +47,8 @@ class VmmKVRegistry final {
       const std::vector<int64_t>& dims,
       torch::ScalarType dtype,
       int64_t num_layers,
-      const std::vector<bool>& layer_owned);
+      const std::vector<bool>& layer_owned,
+      CachePacking packing = CachePacking::PLAIN);
 
   std::vector<torch::Tensor> create_k_tensors(
       const std::string& model_id,

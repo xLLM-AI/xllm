@@ -196,7 +196,7 @@ KVCacheManagerFactoryResult KVCacheManagerFactory::create(
     }
     const VmmKVLayout& tensors =
         shared_vmm_layout == nullptr ? *component_layout : *shared_vmm_layout;
-    if (model_layout.is_grouped() || tensors.has_recurrent_state()) {
+    if (tensors.uses_block_mapping()) {
       CHECK(page_allocator->register_partitioned_model(model_id,
                                                        model_args.n_layers()));
       options.num_blocks(static_cast<uint32_t>(kv_cache_capacity.n_blocks()))

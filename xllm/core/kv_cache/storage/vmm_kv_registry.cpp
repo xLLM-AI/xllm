@@ -54,7 +54,8 @@ std::vector<torch::Tensor> VmmKVRegistry::create_tensors(
     const std::vector<int64_t>& dims,
     torch::ScalarType dtype,
     int64_t num_layers,
-    const std::vector<bool>& layer_owned) {
+    const std::vector<bool>& layer_owned,
+    CachePacking packing) {
   std::lock_guard<std::mutex> lock(mutex_);
   CHECK(initialized_) << "KV cache registry is not initialized";
   CHECK(!model_id.empty());
@@ -71,6 +72,9 @@ std::vector<torch::Tensor> VmmKVRegistry::create_tensors(
           ? partitions.emplace_back(partition, std::make_unique<VmmKVRegions>())
                 .regions
           : it->regions;
+  if (role == KVCacheTensorRole::KEY) {
+    regions->packed_mla_ = packing == CachePacking::MLA_C8;
+  }
   return regions->create_tensors(
       role, dims, dtype, num_layers, device_, page_size_, layer_owned);
 }
@@ -162,7 +166,7 @@ bool VmmKVRegistry::bind_mapping_group(const std::string& group_id,
   const bool partitioned =
       target != regions_.end() &&
       std::ranges::any_of(target->second, [](const auto& entry) {
-        return entry.regions->conv_.owners != 0;
+        return entry.regions->conv_.owners != 0 || entry.regions->packed_mla_;
       });
   for (const std::string& member_id : member_ids) {
     const auto member = regions_.find(member_id);

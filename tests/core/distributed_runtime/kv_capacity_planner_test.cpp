@@ -55,6 +55,21 @@ class KVCapacityPlannerTest : public ::testing::Test {
     LoadConfig::get_instance().enable_vmm_weights(saved_weights_);
   }
 
+  void configure_packed_mla() {
+    args_.model_type("glm_moe_dsa")
+        .enable_mla(true)
+        .head_dim(192)
+        .kv_lora_rank(512)
+        .qk_rope_head_dim(64)
+        .index_n_heads(1)
+        .index_head_dim(128)
+        .index_topk(2048)
+        .index_topk_pattern("FS");
+    estimate_.kv_cache_dtype = "int8";
+    estimate_.indexer_cache_dtype = "int8";
+    options_.model_impl("python");
+  }
+
   KVCacheCapacity capacity() const {
     return KVCacheEstimator(args_).estimate(estimate_);
   }
@@ -101,6 +116,77 @@ TEST_F(KVCapacityPlannerTest, RejectsUnsupportedDeviceBeforePool) {
 }
 
 #if defined(USE_NPU)
+TEST_F(KVCapacityPlannerTest,
+       ChargesPackedMlaOncePerOwnerAcrossPageBoundaries) {
+  configure_packed_mla();
+  auto target = capacity();
+  const auto layout = KVCapacityPlanner::prepare_virtual_memory(
+      options_, target, nullptr, [](int64_t reserved) -> size_t {
+        EXPECT_EQ(reserved, 0);
+        return 6;
+      });
+  ASSERT_TRUE(layout);
+  // 24 blocks of 128 packed 656-byte rows fit each 2 MiB KEY page.
+  // The shared layer has no index or scale and VALUE aliases KEY.
+  EXPECT_EQ(layout->block_capacity(3, kPageSize), 0u);
+  EXPECT_EQ(layout->block_capacity(4, kPageSize), 24u);
+  EXPECT_EQ(layout->block_capacity(5, kPageSize), 24u);
+  EXPECT_EQ(target.n_blocks(), 49);
+  EXPECT_EQ(layout->partition_pages(0, 23, kPageSize), 4u);
+  EXPECT_EQ(layout->partition_pages(0, 24, kPageSize), 6u);
+  // The 129th block starts a new INT8 index page. FP16 scales still fit.
+  EXPECT_EQ(layout->partition_pages(0, 127, kPageSize), 14u);
+  EXPECT_EQ(layout->partition_pages(0, 128, kPageSize), 15u);
+  estimate_.indexer_cache_dtype = "auto";
+  const VmmKVLayout bf16(capacity());
+  EXPECT_EQ(bf16.partition_pages(0, 23, kPageSize), 3u);
+  EXPECT_EQ(bf16.partition_pages(0, 64, kPageSize), 8u);
+}
+
+TEST_F(KVCapacityPlannerTest, PackedMlaDraftSharesIdsButOwnsItsPages) {
+  configure_packed_mla();
+  auto target = capacity();
+  args_.model_type("glm_moe_dsa_mtp").n_layers(1).index_topk_pattern("F");
+  estimate_.cache_namespace = CacheNamespace::SPEC_DRAFT;
+  const auto draft = capacity();
+  options_.speculative_algorithm("mtp");
+  const auto layout = KVCapacityPlanner::prepare_virtual_memory(
+      options_, target, &draft, [](int64_t) -> size_t { return 7; });
+  ASSERT_TRUE(layout);
+  EXPECT_EQ(layout->draft_partitions(), (std::vector<uint32_t>{0}));
+  EXPECT_EQ(target.n_blocks(), 24);
+  EXPECT_EQ(layout->partition_pages(0, 23, kPageSize), 7u);
+  EXPECT_EQ(layout->partition_pages(0, 24, kPageSize), 10u);
+}
+
+TEST_F(KVCapacityPlannerTest, RejectsUnsupportedPackedMlaExecutionBeforePool) {
+  configure_packed_mla();
+  const auto target = capacity();
+  options_.model_impl("cpp");
+  expect_rejection(target, "Python NPU executor");
+  options_.model_impl("py").enable_disagg_pd(true);
+  expect_rejection(target, "device-only");
+  options_.enable_disagg_pd(false).host_blocks_factor(2.0);
+  expect_rejection(target, "device-only");
+  options_.host_blocks_factor(0.0).enable_kvcache_store(true);
+  expect_rejection(target, "device-only");
+  options_.enable_kvcache_store(false).cp_size(2);
+  expect_rejection(target, "without CP");
+  options_.cp_size(1);
+  estimate_.kv_split_size = 2;
+  expect_rejection(capacity(), "sharded indexer");
+  estimate_.kv_split_size = 1;
+  estimate_.dtype = torch::kFloat16;
+  expect_rejection(capacity(), "BF16 RoPE");
+  estimate_.dtype = torch::kBFloat16;
+  args_.indexer_enabled_layers({true, false});
+  expect_rejection(capacity(), "sparse attention");
+  args_.model_type("deepseek_v32");
+  expect_rejection(capacity(), "quantized KV cache");
+  estimate_.kv_cache_dtype = "auto";
+  expect_rejection(capacity(), "quantized indexer cache");
+}
+
 TEST_F(KVCapacityPlannerTest, RejectsKPoolAndGroupedDraftBeforePool) {
   const auto target = capacity();
   args_.model_type("glm5_next")

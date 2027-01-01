@@ -108,7 +108,7 @@ class VmmKVRegions final {
                       Operation operation,
                       bool require_change);
   void commit_blocks(const BlockChanges& changes, Operation operation);
-  void initialize_recurrent_padding() const;
+  void initialize_mapped_storage(const BlockChanges& changes) const;
   void collect_block_pages(TensorRegions& storage,
                            BlockChanges& changes,
                            Operation operation) const;
@@ -124,6 +124,7 @@ class VmmKVRegions final {
                             std::vector<PageTarget>& targets) const;
   size_t mapping_block_bytes() const;
 
+  bool packed_mla_ = false;
   TensorRegions keys_;
   TensorRegions values_;
   TensorRegions indices_;

@@ -58,8 +58,8 @@ VmmKVLayout::VmmKVLayout(const KVCacheCapacity& capacity) {
       << "Virtual memory cannot use static shared KV cache slabs";
   CHECK(model_layout.full_kv_dtype() != CacheScalarType::FLOAT8_E4M3FN)
       << "Virtual memory does not support FP8 KV cache";
-  CHECK(!model_layout.enable_kv_cache_quant() &&
-        !model_layout.enable_mla_kv_cache_quant())
+  const bool packed_mla = model_layout.enable_mla_kv_cache_quant();
+  CHECK(!model_layout.enable_kv_cache_quant() || packed_mla)
       << "Virtual memory does not support quantized KV cache";
   CHECK(!model_layout.full_layers().empty())
       << "Virtual memory requires at least one full-attention layer";
@@ -67,6 +67,8 @@ VmmKVLayout::VmmKVLayout(const KVCacheCapacity& capacity) {
 
   const auto& rows = model_layout.allocation_rows();
   const bool grouped = model_layout.is_grouped();
+  const bool map_history_by_block =
+      packed_mla || model_layout.recurrent_partition();
   const auto history = model_layout.cache_tables().history();
   if (grouped) {
     CHECK_EQ(model_layout.dtype(), torch::kBFloat16)
@@ -84,20 +86,32 @@ VmmKVLayout::VmmKVLayout(const KVCacheCapacity& capacity) {
     windows_.reserve(rows.size());
     history_.reserve(rows.size());
   } else {
-    CHECK(model_layout.find_standard_row(KVCacheTensorRole::VALUE))
-        << "Virtual memory requires separate key and value tensors";
-    CHECK(!model_layout.enable_indexer_cache_quant())
-        << "Virtual memory does not support quantized indexer cache";
+    if (packed_mla) {
+      CHECK_EQ(model_layout.dtype(), torch::kBFloat16)
+          << "Packed MLA requires BF16 RoPE";
+      CHECK(std::ranges::all_of(model_layout.full_layers(), [&](int32_t id) {
+        return model_layout.layer(id).topk_source.has_value();
+      })) << "Packed MLA requires sparse attention on every layer";
+    } else {
+      CHECK(model_layout.find_standard_row(KVCacheTensorRole::VALUE))
+          << "Virtual memory requires separate key and value tensors";
+      CHECK(!model_layout.enable_indexer_cache_quant())
+          << "Virtual memory does not support quantized indexer cache";
+    }
     if (model_layout.paged_partition()) {
       history_ordinal_ = model_layout.paged_partition()->id().ordinal;
     }
-    tensor_block_bytes_.reserve(rows.size());
-    tensor_counts_.reserve(rows.size());
+    if (map_history_by_block) {
+      history_.reserve(rows.size());
+    } else {
+      tensor_block_bytes_.reserve(rows.size());
+      tensor_counts_.reserve(rows.size());
+    }
   }
 
   for (const auto& row : rows) {
     if (!grouped && row.role() == KVCacheTensorRole::INDEX) {
-      CHECK_EQ(row.dtype(), torch::kBFloat16)
+      CHECK(packed_mla || row.dtype() == torch::kBFloat16)
           << "Virtual memory indexer cache requires BF16";
       CHECK_EQ(row.rows_per_unit(), 1)
           << "Virtual memory does not support sharded indexer cache";
@@ -137,7 +151,8 @@ VmmKVLayout::VmmKVLayout(const KVCacheCapacity& capacity) {
                             row.layers().size()});
       continue;
     }
-    if (model_layout.recurrent_partition()) {
+    // The packed KEY row already includes VALUE, RoPE and tile scales.
+    if (map_history_by_block) {
       history_.push_back(
           {history_ordinal_, static_cast<size_t>(bytes), row.layers().size()});
       continue;
@@ -148,7 +163,9 @@ VmmKVLayout::VmmKVLayout(const KVCacheCapacity& capacity) {
 }
 
 void VmmKVLayout::append(VmmKVLayout layout) {
-  if (has_recurrent_state()) {
+  CHECK(!layout.has_recurrent_state() || has_recurrent_state())
+      << "A recurrent draft requires target state slots";
+  if (uses_block_mapping()) {
     draft_partitions_.push_back(layout.history_ordinal_);
     history_.insert(
         history_.end(), layout.history_.begin(), layout.history_.end());
@@ -164,8 +181,8 @@ void VmmKVLayout::append(VmmKVLayout layout) {
     }
     return;
   }
-  CHECK(!layout.has_recurrent_state())
-      << "A recurrent draft requires target state slots";
+  CHECK(!layout.uses_block_mapping())
+      << "A block-mapped draft requires a block-mapped target";
   tensor_block_bytes_.reserve(tensor_block_bytes_.size() +
                               layout.tensor_block_bytes_.size());
   tensor_counts_.reserve(tensor_counts_.size() + layout.tensor_counts_.size());
@@ -178,7 +195,7 @@ void VmmKVLayout::append(VmmKVLayout layout) {
 }
 
 VmmKVPageLayout VmmKVLayout::page_layout(size_t page_size) const {
-  CHECK(history_.empty())
+  CHECK(!uses_block_mapping())
       << "Partitioned caches require per-tensor block mappings";
   return VmmKVPageLayout(tensor_block_bytes_, page_size);
 }
@@ -198,7 +215,7 @@ size_t VmmKVLayout::block_capacity(size_t physical_page_budget,
       return 0;
     }
     physical_page_budget -= state_pages;
-  } else if (history_.empty()) {
+  } else if (!uses_block_mapping()) {
     return page_layout(page_size).block_capacity(physical_page_budget,
                                                  tensor_counts_);
   }

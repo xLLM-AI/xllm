@@ -286,9 +286,7 @@ void VmmKVRegions::commit_blocks(const BlockChanges& changes,
     return;
   }
   if (operation == Operation::MAP) {
-    if (conv_.owners && block_ids.front() == kPaddingLinearStateId) {
-      initialize_recurrent_padding();
-    }
+    initialize_mapped_storage(changes);
     mapping_unit_ = MappingUnit::BLOCK;
     mapped_blocks_.insert(block_ids.begin(), block_ids.end());
   } else {
@@ -305,24 +303,38 @@ void VmmKVRegions::commit_blocks(const BlockChanges& changes,
   }
 }
 
-void VmmKVRegions::initialize_recurrent_padding() const {
-  // Graph padding can be read before any request writes it. Adjacent live
-  // state can already share the page, so clear just the padding slot.
-  for (const auto* storage : {&conv_, &ssm_}) {
-    for (const auto& layer : storage->layers) {
-      if (layer) {
-        create_mapped_virtual_memory_tensor_view(
-            *layer,
-            torch::kUInt8,
-            /*offset=*/0,
-            {static_cast<int64_t>(storage->block_bytes)})
-            .zero_();
+void VmmKVRegions::initialize_mapped_storage(
+    const BlockChanges& changes) const {
+  const MappedVirtualMemoryRegion* owner = nullptr;
+  const auto clear =
+      [&](const TensorRegions& storage, size_t offset, size_t bytes) {
+        for (const auto& layer : storage.layers) {
+          if (layer) {
+            create_mapped_virtual_memory_tensor_view(
+                *layer, torch::kUInt8, offset, {static_cast<int64_t>(bytes)})
+                .zero_();
+            owner = layer.get();
+          }
+        }
+      };
+  if (conv_.owners && changes.block_ids.front() == kPaddingLinearStateId) {
+    // Graph padding may be read before the first write. Adjacent slots can
+    // already be live on the same page, so clear only the padding slot.
+    clear(conv_, 0, conv_.block_bytes);
+    clear(ssm_, 0, ssm_.block_bytes);
+  }
+  if (packed_mla_ && index_scales_.owners) {
+    // Match resident scale initialization without touching unmapped addresses
+    // or erasing scales of live blocks sharing an existing page.
+    for (const auto& [storage, begin, end] : changes.ranges) {
+      if (storage == &index_scales_) {
+        clear(*storage, begin * page_size_, (end - begin) * page_size_);
       }
     }
   }
-  const auto& owner = *std::ranges::find_if(
-      conv_.layers, [](const auto& layer) { return layer != nullptr; });
-  CHECK_EQ(Device(owner->device()).current_stream()->synchronize(), 0);
+  if (owner) {
+    CHECK_EQ(Device(owner->device()).current_stream()->synchronize(), 0);
+  }
 }
 
 void VmmKVRegions::collect_block_pages(TensorRegions& storage,

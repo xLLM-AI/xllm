@@ -426,8 +426,10 @@ class VmmCacheExecutionTest : public ::testing::Test {
     const bool elastic = config_.vmm_elastic();
     if (use_vmm) {
       runtime::Options runtime_options;
-      runtime_options.devices({device_}).model_id(kTarget).enable_prefix_cache(
-          estimate_.enable_prefix_cache);
+      runtime_options.devices({device_})
+          .model_impl("python")
+          .model_id(kTarget)
+          .enable_prefix_cache(estimate_.enable_prefix_cache);
       if (plan.draft_capacity) {
         runtime_options.speculative_algorithm("mtp");
       }
@@ -485,6 +487,81 @@ class VmmCacheExecutionTest : public ::testing::Test {
         /*host_validation_options=*/std::nullopt,
         use_vmm ? &plan.vmm_layout.value() : nullptr,
         use_vmm ? &allocator : nullptr);
+  }
+
+  void run_packed_mla(const ModelArgs& args, Placement placement) {
+    SCOPED_TRACE(static_cast<int32_t>(placement));
+    const bool use_vmm = placement != Placement::STATIC;
+    const bool elastic = placement == Placement::ELASTIC;
+    config_.enable_vmm_kvcache(use_vmm).vmm_elastic(elastic);
+    auto coordinator = DistributedVmmCoordinatorTestPeer::create();
+    KVCachePlan plan;
+    plan.capacity = KVCacheEstimator(args).estimate(estimate_);
+    // Two packed K/V owners share one index and one index scale.
+    constexpr size_t kPaddingPages = 4;
+    constexpr size_t kTotalPages = kPaddingPages + 2;
+    auto [manager, shape] =
+        create_manager(args, plan, *coordinator, kPaddingPages, kTotalPages);
+    auto caches = allocate_tensors(
+        plan.bind(std::move(shape)), kTarget, CacheNamespace::MAIN);
+    manager->reserve_virtual_memory_padding_blocks();
+    ASSERT_EQ(caches.size(), 2u);
+    for (const auto& cache : caches) {
+      const auto key = cache.get_k_cache();
+      const auto value = cache.get_v_cache();
+      EXPECT_EQ(key.scalar_type(), torch::kChar);
+      EXPECT_EQ(key.size(-1), 656);
+      EXPECT_EQ(key.stride(0), kBlockSize * 656);
+      EXPECT_EQ(key.stride(1), 656);
+      ASSERT_EQ(key.data_ptr(), value.data_ptr());
+      EXPECT_EQ(key.strides(), value.strides());
+    }
+    const auto index = caches[0].get_index_cache();
+    const auto scale = caches[0].get_indexer_cache_scale();
+    ASSERT_TRUE(scale.has_value());
+    EXPECT_EQ(index.scalar_type(), torch::kChar);
+    EXPECT_EQ(index.stride(0), kBlockSize * 128);
+    EXPECT_EQ(scale->scalar_type(), torch::kFloat16);
+    EXPECT_EQ(scale->stride(0), kBlockSize);
+    EXPECT_FALSE(caches[1].get_index_cache().defined());
+    EXPECT_FALSE(caches[1].get_indexer_cache_scale().has_value());
+
+    // Block 0 is padding. Block 24 crosses the 2 MiB boundary inside a
+    // 656-byte token row, so each layer needs exactly one additional page.
+    const std::vector<int32_t> prompt(24 * kBlockSize, 17);
+    Sequence seq = make_sequence(prompt);
+    ASSERT_TRUE(manager->allocate(&seq, 23 * kBlockSize));
+    if (use_vmm) {
+      EXPECT_EQ(pool_.num_active() - pool_.num_available(), kPaddingPages);
+      EXPECT_EQ(coordinator->get_free_pages_for_model(kTarget), 2u);
+    }
+    ASSERT_TRUE(manager->allocate(&seq, prompt.size()));
+    const int32_t last = seq.kv_state().blocks(BlockType::KV).back().id();
+    ASSERT_EQ(last, 24);
+    if (use_vmm) {
+      EXPECT_EQ(pool_.num_active() - pool_.num_available(), kTotalPages);
+      EXPECT_EQ(coordinator->get_free_pages_for_model(kTarget), 0u);
+    }
+    const auto key = caches[0].get_k_cache()[last];
+    const auto bytes = torch::arange(key.numel(), torch::kInt32)
+                           .remainder(127)
+                           .to(torch::kChar)
+                           .reshape_as(key);
+    caches[0].get_v_cache()[last].copy_(bytes);
+    const Tensors rows{caches[1].get_k_cache(), index, *scale};
+    fill_rows(rows, last, 11);
+    EXPECT_TRUE(torch::equal(key.cpu(), bytes));
+    compare_rows(rows, last, growth_reference_);
+    manager->deallocate_without_cache(&seq);
+    if (use_vmm) {
+      EXPECT_EQ(pool_.num_active() - pool_.num_available(), kPaddingPages);
+      manager.reset();
+      ASSERT_TRUE(
+          coordinator->vmm_kv_page_allocator().unregister_model(kTarget));
+      pool_.trim_idle();
+      EXPECT_EQ(pool_.num_available(), pool_.num_active());
+      EXPECT_EQ(pool_.num_committed(), elastic ? 0u : kTotalPages);
+    }
   }
 
   void run_without_checkpoint_pages(const ModelArgs& args) {
@@ -1171,7 +1248,7 @@ TEST_F(VmmCacheExecutionTest, DeepSeekV41FlashKeepsSourceHistoryAcrossChunks) {
   }
 }
 
-TEST_F(VmmCacheExecutionTest, Glm53SharesIndexAndMapsMtpTogether) {
+ModelArgs glm_dsa_args() {
   ModelArgs args;
   args.model_type("glm_moe_dsa")
       .n_layers(2)
@@ -1185,6 +1262,23 @@ TEST_F(VmmCacheExecutionTest, Glm53SharesIndexAndMapsMtpTogether) {
       .index_head_dim(128)
       .index_topk(2048)
       .index_topk_pattern("FS");
+  return args;
+}
+
+TEST_F(VmmCacheExecutionTest, GlmDsaMapsPackedMlaRowsOnce) {
+  ASSERT_EQ(page_size_, 2u * 1024 * 1024);
+  const auto args = glm_dsa_args();
+  estimate_.kv_cache_dtype = "int8";
+  estimate_.indexer_cache_dtype = "int8";
+  estimate_.enable_prefix_cache = false;
+  for (const Placement mode :
+       {Placement::STATIC, Placement::FIXED, Placement::ELASTIC}) {
+    ASSERT_NO_FATAL_FAILURE(run_packed_mla(args, mode));
+  }
+}
+
+TEST_F(VmmCacheExecutionTest, Glm53SharesIndexAndMapsMtpTogether) {
+  const auto args = glm_dsa_args();
   KVCachePlan plan;
   plan.capacity = KVCacheEstimator(args).estimate(estimate_);
   auto draft_args = args;
