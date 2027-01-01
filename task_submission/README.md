@@ -4,7 +4,7 @@
 
 ## 当前状态（先看这段）
 
-**已完成**：Python 参考实现（48 条 pytest 全绿）、C++ header-only 策略（独立 libtorch 编译运行通过，`CPP_SYNTAX_AND_BEHAVIOR_OK`）与 xLLM pipeline/配置接入代码（已编写，未整编）、50 条 vbench50 CPU 代理实验（50/50 完成，0 异常）、OpenDev `gpt-6.3-astra` 六路评审与子智能体盲审、交付文档与提交材料包。
+**已完成**：Python 参考实现（52 条 pytest 全绿）、C++ header-only 策略（独立 libtorch 编译运行通过，`CPP_SYNTAX_AND_BEHAVIOR_OK`）与 xLLM pipeline/配置接入代码（已编写，未整编）、50 条 vbench50 CPU 代理实验（50/50 完成，0 异常）、OpenDev `gpt-6.3-astra` 六路评审与子智能体盲审、交付文档与提交材料包。
 
 **未完成、不能宣称**：本机是 macOS arm64，没有昇腾 910C、CANN/torch_npu、MiniMax-H3 FL2VA 权重，xLLM 缺 vcpkg 依赖未整编。**910C 上的编译、真实模型精度（PSNR/SSIM/LPIPS）、联合去噪加速比、显存、音频完整性全部未验证。** 本工程的 CPU 代理数据（默认配置 CPU 时间加速 4.17×、每条 49 步调用 8 次 DiT、latent 视频 PSNR 68.2 dB 等）只证明策略逻辑和离线流程可运行，**不是任务书第 3.2、3.3、3.4 节的验收结果**。正式验收还缺 50 条批跑、导出、配对评分与逐 rank 计时显存采集入口，验证计划与待实现项见 `docs/04_昇腾910C实测手册.md`。
 
@@ -13,7 +13,7 @@
 ```
 diffusion_accel/
   diffusion_accel/                 Python 参考实现包（策略、频谱探针、调度器、并行模拟、指标、代理模型、runner）
-  tests/                           48 条 pytest 单元测试
+  tests/                           52 条 pytest 单元测试
   requirements.txt                 本机复现所需 Python 依赖版本
   configs/surrogate_configs.json   代理实验三组配置与代理尺寸
   scripts/
@@ -42,7 +42,7 @@ cd "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel"
 python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 
-# Python 单测，预期 48 passed
+# Python 单测，预期 52 passed
 .venv/bin/python -m pytest tests -q
 
 # C++ 策略模块独立编译检查（自动探测本地 venv 的 torch 路径）
@@ -91,7 +91,7 @@ bash scripts/cpp_check/build_and_run.sh
 ## 文档与评审索引
 
 - `docs/01_算法设计文档.md`：三部件公式、状态机、阶段顺序、并行同步、xLLM 接入、配置与回退。
-- `docs/02_自验方案与用例清单.md`：48 条 pytest 映射、C++ 独立检查、代理实验口径、910C 对应表。
+- `docs/02_自验方案与用例清单.md`：52 条 pytest 映射、C++ 独立检查、代理实验口径、910C 对应表。
 - `docs/03_自验数据与分析报告.md`：50 条代理实验完整数据、消融、分支原因、不能支持的结论。
 - `docs/04_昇腾910C实测手册.md`：真机编译前检查、启停、尚缺的正式评测入口、50 条评测步骤、汇总表模板、调参流程。
 - `docs/05_盲审记录.md`：astra 六路评审与子智能体盲审的发现、已修项、未修项与证据边界。

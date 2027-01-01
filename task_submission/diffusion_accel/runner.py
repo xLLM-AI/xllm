@@ -25,6 +25,12 @@ def synchronize_device() -> None:
             torch.cuda.synchronize()
     except Exception:
         pass
+    try:
+        npu = getattr(torch, "npu", None)
+        if npu is not None and npu.is_available():
+            npu.synchronize()
+    except Exception:
+        pass
 
 
 def _step_rows(rows: torch.Tensor, velocity: torch.Tensor, cond: int, scheduler: Any, timestep: torch.Tensor) -> torch.Tensor:

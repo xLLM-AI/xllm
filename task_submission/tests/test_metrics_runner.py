@@ -159,3 +159,20 @@ def test_surrogate_smoke_native_and_accelerated():
     assert frames.shape == (cfg.frames, cfg.decoded_height, cfg.decoded_width, 3)
     assert frames.min() >= 0.0 and frames.max() <= 1.0
     strategy.reset()
+
+
+def test_synchronize_device_calls_npu_when_available(monkeypatch):
+    import diffusion_accel.runner as runner
+
+    calls = []
+
+    class FakeNpu:
+        def is_available(self):
+            return True
+
+        def synchronize(self):
+            calls.append("npu")
+
+    monkeypatch.setattr(runner.torch, "npu", FakeNpu(), raising=False)
+    runner.synchronize_device()
+    assert calls == ["npu"]

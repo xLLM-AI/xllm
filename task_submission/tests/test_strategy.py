@@ -8,8 +8,10 @@ import pytest
 import torch
 
 from conftest import Setup, execute_step, initialize, manual_run, run, run_native, smooth_dit
+from diffusion_accel import runner
 from diffusion_accel.config import AccelerationConfig, ConfigError
 from diffusion_accel.parallel import SimulatedProcessGroupHub
+from diffusion_accel.schedulers import MiniMaxH3FlowScheduler
 from diffusion_accel.strategy import (
     DiffusionAccelerationStrategy,
     InvalidVelocityError,
@@ -701,4 +703,100 @@ def test_cache_bytes_not_double_counted_between_after_and_apply():
     bytes_apply = s.cache_bytes()
     s.verify_step(0, video_scheduler=vs, audio_scheduler=as_)
     assert bytes_after == bytes_apply and bytes_after > 0
+    s.reset()
+
+
+@pytest.mark.parametrize(
+    "dtype,video_shift,audio_shift",
+    [(torch.bfloat16, 12.0, 3.0), (torch.float16, 3.0, 12.0)],
+)
+def test_nonlinear_h3_shift_half_precision_full_run(dtype, video_shift, audio_shift):
+    num_steps = 49
+    setup = Setup(num_steps=num_steps, shape=(1, 2, 2), cond=(1, 1), seed=23)
+    vs = MiniMaxH3FlowScheduler(shift=video_shift)
+    as_ = MiniMaxH3FlowScheduler(shift=audio_shift)
+    vs.set_timesteps(num_steps)
+    as_.set_timesteps(num_steps)
+    video_grid = torch.cat([vs.timesteps, torch.ones(1)]).tolist()
+    audio_grid = torch.cat([as_.timesteps, torch.ones(1)]).tolist()
+    gen = torch.Generator().manual_seed(1234)
+    target_v = torch.randn(setup.v_init.shape, generator=gen)
+    target_a = torch.randn(setup.a_init.shape, generator=gen)
+
+    def dit(_step, v, a):
+        return (
+            (0.04 * (target_v - v.float())).to(dtype),
+            (0.04 * (target_a - a.float())).to(dtype),
+        )
+
+    s = DiffusionAccelerationStrategy()
+    s.initialize(
+        "h3-half-precision",
+        enabled_cfg(),
+        video_grid,
+        audio_grid,
+        setup.cond,
+        (setup.T, setup.H, setup.W),
+    )
+    v0 = setup.v_init.to(dtype)
+    a0 = setup.a_init.to(dtype)
+    v, a, meta = runner.run_strategy_joint_denoise(
+        s, v0.clone(), a0.clone(), vs, as_, vs.timesteps, as_.timesteps, dit
+    )
+    assert v.dtype == dtype and a.dtype == dtype
+    assert torch.isfinite(v).all() and torch.isfinite(a).all()
+    assert meta["dit_calls"] < num_steps
+    assert len(s.logs) == num_steps
+    assert all(torch.isfinite(torch.tensor(r["gate_score"])).item() for r in s.logs if r["gate_score"] is not None)
+    assert all(r["video_time"] == r["video_time"] and r["audio_time"] == r["audio_time"] for r in s.logs)
+    assert s.summary()["refresh_total"] + s.summary()["reuse_total"] == num_steps
+    assert s.summary()["raic_total"] > 0
+    assert s.logs[-1]["branch"] == "refresh"
+    assert s.logs[-1]["reason"] in ("final_refresh", "sgve_time_gap")
+    native_v = MiniMaxH3FlowScheduler(shift=video_shift)
+    native_a = MiniMaxH3FlowScheduler(shift=audio_shift)
+    native_v.set_timesteps(num_steps)
+    native_a.set_timesteps(num_steps)
+    vn, an, _ = runner.run_native_joint_denoise(
+        v0.clone(), a0.clone(), setup.cond[0], setup.cond[1],
+        native_v, native_a, native_v.timesteps, native_a.timesteps, dit,
+    )
+    assert (v.float() - vn.float()).abs().mean() < 2e-3
+    assert (a.float() - an.float()).abs().mean() < 2e-3
+    s.reset()
+    assert s.cache_bytes() == 0
+
+
+def test_exception_then_reset_reentry_with_escaped_request_id(tmp_path):
+    setup = Setup(num_steps=8, seed=29)
+    dit = smooth_dit(setup, rate=0.03)
+    s = DiffusionAccelerationStrategy()
+    initialize(s, enabled_cfg(threshold=1e-12), setup)
+    v, a, vs, as_ = setup.make_state()
+    for step in range(3):
+        v, a, _, _ = execute_step(s, step, v, a, vs, as_, dit)
+    assert s.cache_bytes() > 0
+
+    def exploding():
+        raise RuntimeError("simulated dit failure")
+
+    with pytest.raises(RuntimeError, match="simulated dit failure"):
+        s.before_step(3, v, a, None, exploding)
+    s.reset()
+    assert s.cache_bytes() == 0
+
+    raw_id = 'req-"quoted"\\slash\nnewline'
+    initialize(s, enabled_cfg(), setup, request_id=raw_id)
+    v2, a2, meta2 = run(setup, s, dit)
+    fresh = DiffusionAccelerationStrategy()
+    initialize(fresh, enabled_cfg(), setup, request_id=raw_id)
+    v3, a3, meta3 = run(setup, fresh, dit)
+    assert torch.equal(v2, v3) and torch.equal(a2, a3)
+    assert meta2["dit_calls"] == meta3["dit_calls"] < setup.num_steps
+    assert [r["branch"] for r in s.logs] == [r["branch"] for r in fresh.logs]
+    out = tmp_path / "escaped.jsonl"
+    s.export_jsonl(str(out))
+    records = [json.loads(line) for line in out.read_text(encoding="utf-8").splitlines()]
+    assert len(records) == setup.num_steps
+    assert all(r["request_id"] == raw_id for r in records)
     s.reset()

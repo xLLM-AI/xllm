@@ -1,4 +1,6 @@
-# feat(dit): add training-free diffusion acceleration for MiniMax-H3 FL2VA
+# [WIP/Draft] feat(dit): add training-free diffusion acceleration for MiniMax-H3 FL2VA
+
+> Draft：本分支尚未在昇腾 910C 上编译、运行或计时，未用真实 MiniMax-H3 权重验证；下文 CPU 代理数字只证明策略在合成模型上可运行，不代表任务书达标。
 
 ## 概述
 
@@ -41,7 +43,7 @@
 
 ### 已做
 
-- Python 参考实现：48 条 pytest 全绿（配置与频谱探针、策略阶段状态机与三部件、2/3/4 rank 模拟通信组刷新传播（含反序反例）、指标与 runner）。
+- Python 参考实现：52 条 pytest 全绿（配置与频谱探针、策略阶段状态机与三部件、2/3/4 rank 模拟通信组刷新传播（含反序反例）、指标与 runner；新增真实 H3 非线性 shift=12/3 的半精度 49 步全流程，以及 DiT 抛异常后 reset 重入与含引号反斜杠换行的 request_id 日志转义回读）。
 - C++ 策略头：libtorch 独立编译运行通过；enabled 路径 49 步 `dit_calls=7 refresh=7 reuse=42 raic=5 cache_bytes=41984`，disabled 与手写原生循环逐位一致，reset 后 `cache_bytes=0`。
 - 50 条 `vbench50_seed42.json` **CPU 代理实验**（macOS arm64，代理 DiT，非真实 H3，非 910C）：50/50 完成、0 异常；默认配置每条 49 步调用 8 次 DiT（5 个已闭合复用段共 2050 步 reuse，末步由 `final_refresh` 强制真实前向，无未闭合尾段），CPU 时间加速比 4.17×（总和比），视频/音频 latent PSNR 68.20 / 62.64 dB，最大绝对误差 0.01172 / 0.01237；`raic_gain=0` 消融 4.48× / 63.20 / 56.90 dB；阈值 1e-12 时 50 条合计 2450 步全部 refresh（每条首步 `cache_not_ready`，其余 2400 步 `spectral_change`），与代理 native 50/50 逐位一致。
 - OpenDev `gpt-6.3-astra` 六路评审与独立子智能体盲审，记录见自验材料 `docs/05_盲审记录.md`。评审最终结论为「算法原型与 xLLM 接入代码开发完成、CPU 代理自验完成，可作为 Draft PR；工程集成与正式验收未完成，不主张满足正式性能、精度及资源验收标准」。
@@ -70,7 +72,7 @@
 
 ## 测试计划（已执行/待在 910C 执行）
 
-- [x] `pytest tests -q`（48 passed）
+- [x] `pytest tests -q`（52 passed）
 - [x] C++ 独立编译与行为检查 `CPP_SYNTAX_AND_BEHAVIOR_OK`
 - [x] 50 条代理实验（仅作为代理证据）
 - [ ] 910C 完整编译 xLLM v0.12.0 + 本 PR
