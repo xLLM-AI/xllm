@@ -90,6 +90,27 @@ def test_chip_comes_from_the_smi_name_column(monkeypatch: pytest.MonkeyPatch) ->
 
     assert Platform.get_npu_chip() == "910b2"
     assert Platform.get_ascend_soc_generation() == "a2"
+    assert Platform.get_ascendc_arch() == "dav-2201"
+
+
+@pytest.mark.parametrize(
+    ("soc_name", "expected_arch"),
+    [("Ascend910_93", "dav-2201"), ("Ascend950", "dav-3510")],
+)
+def test_ascendc_arch_follows_local_soc(monkeypatch: pytest.MonkeyPatch, soc_name: str, expected_arch: str) -> None:
+    _fake_no_npu_smi(monkeypatch)
+    _fake_acl(monkeypatch, soc_name)
+
+    assert Platform.get_ascendc_arch() == expected_arch
+
+
+def test_ascendc_cross_compilation_uses_build_targets(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: pytest.fail("probed build host"))
+
+    assert Platform.get_ascendc_arch("ascend950") == "dav-3510"
+    assert Platform.get_ascendc_arch("ascend910b", "ascend910_93") == "dav-2201"
+    with pytest.raises(ValueError, match="single AscendC architecture"):
+        Platform.get_ascendc_arch("ascend910b", "ascend950")
 
 
 def test_smi_numbers_are_not_read_as_a_chip_token(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -100,6 +121,8 @@ def test_smi_numbers_are_not_read_as_a_chip_token(monkeypatch: pytest.MonkeyPatc
 
     assert Platform.get_npu_chip() == "unknown"
     assert Platform.get_ascend_soc_generation() is None
+    with pytest.raises(ValueError, match="single AscendC architecture"):
+        Platform.get_ascendc_arch()
 
 
 @pytest.mark.parametrize(
