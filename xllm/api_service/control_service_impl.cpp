@@ -28,8 +28,10 @@ namespace xllm {
 
 Status ControlServiceImpl::fork_master(const proto::MasterInfos& request) {
   const auto& primary = master_manager_.primary_master().options();
-  const int32_t nnodes = std::max(1, request.nnodes());
-  const int32_t dp = std::max(1, request.dp_size());
+  const int32_t nnodes =
+      request.nnodes() > 0 ? request.nnodes() : primary.nnodes();
+  const int32_t dp =
+      request.dp_size() > 0 ? request.dp_size() : primary.dp_size();
   const int64_t parallel_group_size =
       std::max(primary.cp_size(), primary.layerwise_split_size());
   if (nnodes > primary.nnodes() || dp > primary.dp_size() ||
@@ -61,6 +63,9 @@ Status ControlServiceImpl::sleep(const proto::MasterInfos& request) {
 }
 
 Status ControlServiceImpl::wakeup(const proto::MasterInfos& request) {
+  if (request.remote_addrs().empty()) {
+    return master_manager_.wakeup(request.model_id(), WakeupOptions{});
+  }
   WakeupOptions options;
   options.remote_addrs.assign(request.remote_addrs().begin(),
                               request.remote_addrs().end());

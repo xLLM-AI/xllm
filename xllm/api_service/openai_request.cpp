@@ -451,8 +451,17 @@ Status normalize_chat(nlohmann::json& json,
 
 }  // namespace
 
-std::pair<Status, std::string> normalize_openai_request(
-    std::string body,
+std::pair<Status, nlohmann::json> parse_openai_request(std::string_view body) {
+  try {
+    return {Status(), nlohmann::json::parse(body)};
+  } catch (const nlohmann::json::exception& error) {
+    return {invalid("Invalid request JSON: " + std::string(error.what())),
+            nullptr};
+  }
+}
+
+std::pair<Status, std::string> normalize_openai_json(
+    nlohmann::json json,
     OpenAIEndpoint endpoint,
     const std::string& default_model,
     std::string* error_param,
@@ -466,7 +475,6 @@ std::pair<Status, std::string> normalize_openai_request(
     error_param->clear();
   }
   try {
-    auto json = nlohmann::json::parse(body);
     if (!json.is_object()) {
       return {invalid("Request body must be a JSON object."), ""};
     }
@@ -517,6 +525,31 @@ std::pair<Status, std::string> normalize_openai_request(
     is_schema_error = true;
     return {invalid("Invalid request JSON: " + std::string(error.what())), ""};
   }
+}
+
+std::pair<Status, std::string> normalize_openai_request(
+    std::string body,
+    OpenAIEndpoint endpoint,
+    const std::string& default_model,
+    std::string* error_param,
+    bool* schema_error,
+    std::string* model) {
+  auto [status, json] = parse_openai_request(body);
+  if (!status.ok()) {
+    if (error_param != nullptr) {
+      error_param->clear();
+    }
+    if (schema_error != nullptr) {
+      *schema_error = true;
+    }
+    return {std::move(status), ""};
+  }
+  return normalize_openai_json(std::move(json),
+                               endpoint,
+                               default_model,
+                               error_param,
+                               schema_error,
+                               model);
 }
 
 }  // namespace xllm::api_service

@@ -15,7 +15,9 @@ limitations under the License.
 
 #pragma once
 
+#include <nlohmann/json_fwd.hpp>
 #include <string>
+#include <string_view>
 #include <utility>
 
 #include "core/common/types.h"
@@ -23,6 +25,16 @@ limitations under the License.
 namespace xllm::api_service {
 
 enum class OpenAIEndpoint { CHAT, COMPLETION, EMBEDDING, MM_EMBEDDING };
+
+std::pair<Status, nlohmann::json> parse_openai_request(std::string_view body);
+
+std::pair<Status, std::string> normalize_openai_json(
+    nlohmann::json json,
+    OpenAIEndpoint endpoint,
+    const std::string& default_model,
+    std::string* error_param,
+    bool* schema_error,
+    std::string* model = nullptr);
 
 // Normalize the public HTTP schema before decoding the internal protobuf.
 // When provided, error_param is cleared and set for attributed validation
