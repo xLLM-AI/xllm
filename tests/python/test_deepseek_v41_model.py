@@ -2738,6 +2738,40 @@ def test_engram_encoder_replay_uses_prompt_history_without_swa_pages() -> None:
     torch.testing.assert_close(actual, expected)
 
 
+@pytest.mark.parametrize("encoder_replay", [False, True])
+def test_engram_host_restore_survives_one_token_prefill(encoder_replay: bool) -> None:
+    ids = torch.arange(1, 21).view(2, 10)
+    ids[0, 6] = ENGRAM_IMAGE_SENTINEL_BASE_ID
+    dead = ids == ENGRAM_IMAGE_SENTINEL_BASE_ID
+    state = _tiny_engram_hash_state()
+    expected = state(
+        ids.flatten(), torch.arange(10).repeat(2), torch.tensor([0, 10, 20]), dead.flatten(), None, None, 0
+    ).unflatten(0, (2, 10))
+    state._cache = torch.full((32,), 63, dtype=torch.int32)
+    table = torch.tensor([[3, 0], [1, 2]], dtype=torch.int32)
+    history = ids[:, 6:8].clone()
+    if not encoder_replay:
+        # The second row already has its history on device.
+        state(ids[1, :8], torch.arange(8), torch.tensor([0, 8]), dead[1, :8], torch.arange(8, 16), table[1:], 8)
+        history[1].fill_(-1)
+    untouched = state._cache[8:16].clone()
+    prefill = state(
+        ids[:, 8],
+        torch.tensor([8, 8]),
+        torch.tensor([0, 1, 2]),
+        dead[:, 8],
+        torch.tensor([0, 16]),
+        table,
+        8,
+        replay_history=history,
+        replay_requests=(0, 10) if encoder_replay else (),
+    )
+    torch.testing.assert_close(prefill, expected[:, 8])
+    torch.testing.assert_close(state._cache[8:16], untouched)
+    decode = state(ids[0, 9:], torch.tensor([9]), torch.tensor([0, 1]), dead[0, 9:], torch.tensor([1]), table[:1], 8)
+    torch.testing.assert_close(decode, expected[0, 9:])
+
+
 def test_engram_cache_reuses_resolved_token_ids() -> None:
     state = _tiny_engram_hash_state()
     reference = _tiny_engram_hash_state()

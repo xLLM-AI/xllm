@@ -66,11 +66,12 @@ size_t PrefillRestoreSources::shared_units(const Sequence& seq,
   const auto& dependencies = layout.prefix_dependencies();
   const size_t unit = dependencies.history_stride();
   size_t shared_end = target / unit;
-  for (const auto& [id, entry] : layout.partition_entries()) {
-    if (!shares_restore_pages(*entry.leaf)) {
+  for (const auto* leaf : dependencies.partitions()) {
+    if (!shares_restore_pages(*leaf)) {
       continue;
     }
-    const auto [begin, end] = restore_range(seq, *entry.leaf, target);
+    const auto& id = leaf->partition_id();
+    const auto [begin, end] = restore_range(seq, *leaf, target);
     const auto slots = seq.host_kv_state().blocks(id);
     size_t i = begin;
     while (i < end && i >= seq.kv_state().num_blocks(id) &&
@@ -82,7 +83,7 @@ size_t PrefillRestoreSources::shared_units(const Sequence& seq,
                      seq)) {
       ++i;
     }
-    shared_end = std::min(shared_end, i * entry.leaf->block_size() / unit);
+    shared_end = std::min(shared_end, i * leaf->block_size() / unit);
   }
   return shared_end -
          std::min(shared_end, dependencies.published_units(seq.kv_state()));
@@ -101,11 +102,12 @@ void PrefillRestoreEstimate::offer(const Sequence& seq,
                                    size_t target) {
   const size_t position = order_.size();
   CHECK(order_.emplace(&seq, position).second);
-  for (const auto& [id, entry] : device.partition_entries()) {
-    if (!shares_restore_pages(*entry.leaf)) {
+  for (const auto* leaf : device.prefix_dependencies().partitions()) {
+    if (!shares_restore_pages(*leaf)) {
       continue;
     }
-    const auto [begin, end] = restore_range(seq, *entry.leaf, target);
+    const auto& id = leaf->partition_id();
+    const auto [begin, end] = restore_range(seq, *leaf, target);
     const auto slots = seq.host_kv_state().blocks(id);
     for (size_t i = begin; i < end; ++i) {
       if (slots[i].is_valid()) {
@@ -167,15 +169,17 @@ bool PrefillRestoreBatch::allocate(Sequence& seq,
   auto& state = seq.kv_state();
   const size_t restored = seq.kv_cache_tokens_num();
   std::vector<std::pair<CachePartitionId, size_t>> attached;
-  attached.reserve(device.partition_entries().size());
-  for (const auto& [id, entry] : device.partition_entries()) {
-    const size_t count = shared_pages(seq, *entry.leaf, restored);
+  const auto partitions = device.prefix_dependencies().partitions();
+  attached.reserve(partitions.size());
+  for (const auto* leaf : partitions) {
+    const size_t count = shared_pages(seq, *leaf, restored);
     if (!count) {
       continue;
     }
+    const auto& id = leaf->partition_id();
     const size_t held = state.num_blocks(id);
     const size_t first =
-        std::max(held, restore_range(seq, *entry.leaf, restored).begin);
+        std::max(held, restore_range(seq, *leaf, restored).begin);
     const auto slots = seq.host_kv_state().blocks(id);
     // Preserve logical positions of expired SWA blocks.
     std::vector<Block> aliases(first - held);

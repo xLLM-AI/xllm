@@ -248,13 +248,12 @@ void HostKVConnector::trim(Sequence* sequence,
   CHECK_LE(restore_tokens, matched_tokens);
 
   const auto& composite = device_managers_.at(dp_rank);
-  for (const auto& [id, entry] : composite.partition_entries()) {
-    const auto retention = entry.leaf->cache_retention();
-    if (retention == CacheRetention::SEQUENCE ||
-        retention == CacheRetention::RECURRENT) {
+  for (const auto* leaf : composite.prefix_dependencies().partitions()) {
+    if (leaf->cache_retention() == CacheRetention::RECURRENT) {
       continue;
     }
-    const size_t keep = restore_tokens / entry.leaf->block_size();
+    const auto& id = leaf->partition_id();
+    const size_t keep = restore_tokens / leaf->block_size();
     host_state.set_num_cached_blocks(
         id, std::min(host_state.num_cached_blocks(id), keep));
     if (hbm_state.num_blocks(id) > keep) {

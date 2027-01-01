@@ -134,15 +134,17 @@ class HierarchyKVTransfer final {
     GroupedCaches device_caches_by_type;
     std::map<BlockType, std::vector<int64_t>> layer_ids_by_type;
     HostGroupedCaches host_caches_by_type;
-    std::unique_ptr<HostKVLayout> host_layout;
+    // Several tensor groups can share the same logical block IDs when
+    // their roles have different layer owners.
+    std::map<BlockType, std::vector<int32_t>> host_group_ids;
     std::string store_key_component;
   };
 
-  static int32_t domain_group_id(CacheHandle handle, BlockType block_type);
   GroupedCaches build_device_groups(CacheDomain* domain) const;
   void create_host_cache(CacheDomain* domain,
                          const HostKVTransferConfig& config);
-  HostKVLayout create_host_kv_layout(const CacheDomain& domain) const;
+  void append_host_groups(CacheDomain& domain,
+                          std::vector<HostKVGroupLayout>& groups) const;
   HostKVRequest make_request(
       const std::vector<BlockTransferInfo>& block_transfer_info) const;
 

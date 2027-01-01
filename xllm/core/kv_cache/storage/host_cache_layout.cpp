@@ -18,11 +18,14 @@ limitations under the License.
 #include <glog/logging.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
 #include <sstream>
 
 #include "core/kv_cache/layout/kv_cache_capacity.h"
+#include "core/kv_cache/layout/model_cache_layout.h"
+#include "core/util/utils.h"
 
 namespace xllm {
 
@@ -42,12 +45,39 @@ int64_t scale_host_block_count(int64_t block_count, double host_blocks_factor) {
                            static_cast<int64_t>(scaled_block_count));
 }
 
+int64_t host_window_blocks_per_checkpoint(const ModelCacheLayout& layout) {
+  const auto histories = layout.cache_tables().history();
+  if (histories.empty() || layout.grouped_partitions().empty()) {
+    return 1;
+  }
+  // Overlapping snapshots share their immutable window pages. Only the
+  // pages added since the preceding history boundary need new Host slots.
+  const auto& window = layout.grouped_partitions().front();
+  const int64_t window_blocks =
+      util::ceil_div<int64_t>(window.sliding_window(), layout.block_size());
+  return std::min<int64_t>(window_blocks, histories.back().compression_ratio);
+}
+
+uint32_t host_window_block_count(std::span<const int64_t> pool_counts,
+                                 int64_t blocks_per_checkpoint,
+                                 double host_blocks_factor) {
+  // The coarsest active history sets the common boundary. A standalone
+  // window without history retains its own capacity.
+  const auto source = std::find_if(pool_counts.rbegin(),
+                                   pool_counts.rend(),
+                                   [](int64_t count) { return count > 0; });
+  CHECK(source != pool_counts.rend());
+  const int64_t checkpoints =
+      scale_host_block_count(*source, host_blocks_factor);
+  CHECK_LE(checkpoints,
+           std::numeric_limits<uint32_t>::max() / blocks_per_checkpoint);
+  return static_cast<uint32_t>(checkpoints * blocks_per_checkpoint);
+}
+
 std::map<BlockType, uint32_t> build_host_cache_block_counts(
     const KVCacheCapacity& capacity,
     double host_blocks_factor) {
   std::map<BlockType, uint32_t> counts;
-  const bool grouped = capacity.c128_count() > 0 || capacity.swa_count() > 0 ||
-                       capacity.c4_count() > 0;
   auto add_capacity = [&](BlockType type, int64_t blocks) {
     if (blocks > 0) {
       const int64_t host_blocks =
@@ -56,17 +86,26 @@ std::map<BlockType, uint32_t> build_host_cache_block_counts(
       counts.emplace(type, static_cast<uint32_t>(host_blocks));
     }
   };
-  if (!grouped) {
-    add_capacity(BlockType::KV, capacity.n_blocks());
-  }
   add_capacity(BlockType::LINEAR, capacity.num_linear_state_blocks());
+  add_capacity(BlockType::C1, capacity.c1_count());
+  add_capacity(BlockType::C2, capacity.c2_count());
+  add_capacity(BlockType::C4, capacity.c4_count());
   add_capacity(BlockType::C128, capacity.c128_count());
   if (capacity.swa_count() > 0) {
-    // Host SWA snapshots are paired with C128 checkpoints, not device pages.
-    CHECK_GT(capacity.c128_count(), 0);
-    counts.emplace(BlockType::SWA, counts.at(BlockType::C128));
+    const auto& layout = capacity.model_layout();
+    const std::array pools{capacity.swa_count(),
+                           capacity.c1_count(),
+                           capacity.c2_count(),
+                           capacity.c4_count(),
+                           capacity.c128_count()};
+    counts.emplace(BlockType::SWA,
+                   host_window_block_count(
+                       pools,
+                       layout ? host_window_blocks_per_checkpoint(*layout) : 1,
+                       host_blocks_factor));
+  } else {
+    add_capacity(BlockType::KV, capacity.n_blocks());
   }
-  add_capacity(BlockType::C4, capacity.c4_count());
   return counts;
 }
 

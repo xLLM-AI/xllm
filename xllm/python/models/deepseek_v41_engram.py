@@ -383,7 +383,24 @@ class EngramHashState(nn.Module):
             replay_valid = (replay_history >= 0) & ~history_sentinels
             mapped_history = self.token_map[replay_history.clamp(0, self.token_map.numel() - 1).to(torch.int64)]
             mapped_history = torch.where(replay_valid, mapped_history, ENGRAM_DEAD_ID)
-            request_floors = positions.new_tensor(replay_requests)
+            if replay_requests:
+                request_floors = positions.new_tensor(replay_requests)
+            if cache is not None and block_table is not None and (not replay_requests or 0 in replay_requests):
+                # A Host checkpoint restores SWA tensors but not the token ring.
+                # Seed the ring too, since a one-token suffix still needs these
+                # IDs on the next decode. Encoder replay has no prior SWA pages.
+                restore = replay_history >= 0
+                if request_floors is not None:
+                    restore &= request_floors[:, None] == 0
+                count, width = replay_history.shape
+                starts = pos[q_cu_seq_lens[:count].long()]
+                prior = starts[:, None] - torch.arange(width, 0, -1, device=device)
+                columns = prior.clamp_min(0) // swa_block_size % block_table.size(1)
+                blocks = block_table[:count].gather(1, columns)
+                slots = blocks.long() * swa_block_size + prior % swa_block_size
+                self._write_hash_cache(cache, mapped_history, slots.masked_fill(~restore, -1))
+            if not replay_requests:
+                mapped_history = None
         if on_npu:
             from xllm_kernel.ops.engram import hash_rows
 
@@ -416,14 +433,14 @@ class EngramHashState(nn.Module):
         blocked = torch.zeros(num_tokens, dtype=torch.bool, device=device)
         if mapped_history is not None:
             replay_rows = request_floors[req] > 0
-            history_width = replay_history.size(1)
+            history_width = mapped_history.size(1)
         for shift in range(max_ngram):
             lookback = pos - shift
             in_batch = lookback >= chunk_start
             source = self._chunk_source(comp, rows, shift, in_batch, num_tokens)
             if cache is not None and block_table is not None:
                 source = self._cache_source(cache, source, req, lookback, in_batch, block_table, swa_block_size)
-            if replay_history is not None:
+            if mapped_history is not None:
                 column = (lookback - chunk_start + history_width).clamp(0, history_width - 1)
                 source = torch.where(replay_rows & ~in_batch, mapped_history[req, column], source)
             blocked = blocked | (lookback < 0) | (source == ENGRAM_DEAD_ID)
