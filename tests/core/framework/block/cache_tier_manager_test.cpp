@@ -44,6 +44,8 @@ limitations under the License.
 #include "core/kv_cache/connector/hierarchy_cache_connector.h"
 #include "core/kv_cache/connector/host_kv_connector.h"
 #include "core/kv_cache/connector/prefill_restore_batch.h"
+#include "core/kv_cache/layout/cache_partition_builder.h"
+#include "core/kv_cache/layout/model_cache_layout.h"
 #include "core/kv_cache/manager/kv_cache_manager.h"
 #include "core/kv_cache/prefix/prefix_cache_producer.h"
 #include "core/kv_cache/storage/vmm_kv_page_allocator.h"
@@ -57,6 +59,7 @@ limitations under the License.
 #include "framework/request/stopping_checker.h"
 #include "framework/sampling/sampling_params.h"
 #include "kv_cache.pb.h"
+#include "tests/core/kv_cache/deepseek_v41_flash_args.h"
 #include "tests/core/kv_cache/prefix_copy_recorder.h"
 #include "tests/core/kv_cache/store_metadata_test_peer.h"
 
@@ -569,6 +572,27 @@ KVCacheManager::Options make_typed_cache_options() {
       .host_num_blocks_by_type(
           {{BlockType::SWA, 512}, {BlockType::C4, 128}, {BlockType::C128, 16}});
   return opts;
+}
+
+KVCacheManager::Options make_v41_cache_options() {
+  CacheLayoutOptions config;
+  config.block_size = 128;
+  const ModelCacheLayout layout(test::deepseek_v41_flash_args(), config);
+  KVCacheManager::Options options;
+  options.model_id("v41")
+      .num_blocks(32)
+      .block_size(config.block_size)
+      .enable_prefix_cache(true)
+      .enable_host_offload(true)
+      .swa_blocks_per_seq(1)
+      .swa_num_blocks(16)
+      .grouped_partitions(build_grouped_cache_partitions(
+          options.model_id(), layout, config.block_size))
+      .host_num_blocks_by_type(
+          {{BlockType::SWA, 32}, {BlockType::C1, 64}, {BlockType::C2, 32}});
+  options.cache_tables(layout.cache_tables().bind(
+      options.model_id(), options.grouped_partitions()));
+  return options;
 }
 
 class CacheTierManagerTest : public ::testing::Test {
@@ -2017,6 +2041,92 @@ TEST_F(CacheTierManagerTest, AllocateSharedAdvertisesC128AlignedCopyUnits) {
   EXPECT_EQ(sequence.host_kv_state().num_cached_blocks(BlockType::C4), 96u);
   EXPECT_EQ(sequence.host_kv_state().num_cached_blocks(BlockType::C128), 3u);
 
+  pool.deallocate(&sequence);
+}
+
+TEST_F(CacheTierManagerTest,
+       V41RestoresOffloadedSourceCheckpointAndCancelsLoad) {
+  const auto options = make_v41_cache_options();
+  auto transfers = std::make_shared<DeferredOffloadCoordinator>();
+  KVCacheManager pool(
+      options, 1, nullptr, std::nullopt, std::nullopt, transfers);
+  const std::vector<int32_t> tokens(769, 19);
+  Sequence producer = make_test_sequence(0, tokens);
+  ASSERT_TRUE(pool.allocate(&producer, 512));
+  producer.kv_state().set_kv_cache_tokens_num(512);
+  pool.deallocate(&producer);
+  // Two checkpoints, each with two C1 pages, one C2 page and one window.
+  ASSERT_EQ(CacheTierTestPeer::pending_offload_pair_count(pool), 8u);
+  pool.transfer_blocks();
+  transfers->finish_worker(0, true);
+  pool.scheduler_tasks()->run_ready();
+  ASSERT_TRUE(pool.evict_device_prefix_cache());
+
+  Sequence first = make_test_sequence(1, tokens);
+  Sequence second = make_test_sequence(2, tokens);
+  pool.allocate_shared(&first);
+  pool.allocate_shared(&second);
+  ASSERT_EQ(first.host_kv_state().kv_cache_tokens_num(), 512u);
+  EXPECT_FALSE(first.host_kv_state().swa_replay_start());
+  PrefillRestoreEstimate estimate;
+  EXPECT_EQ(pool.estimate_host_cache_restore(&first, estimate).copy_units, 2u);
+  EXPECT_EQ(pool.estimate_host_cache_restore(&second, estimate).copy_units, 0u);
+  pool.deallocate(&second);
+
+  ASSERT_TRUE(pool.allocate(&first, 640));
+  const auto& decoder = options.cache_tables()->decoder_window()->partition_id;
+  EXPECT_EQ(first.host_kv_state().num_blocks(decoder), 0u);
+  EXPECT_EQ(first.kv_state().view(decoder).resident_blocks, 1u);
+  EXPECT_EQ(first.kv_state().kv_cache_tokens_num(), 512u);
+  const auto copies = CacheTierTestPeer::pending_load_infos(pool);
+  EXPECT_EQ(
+      std::ranges::count(copies, BlockType::C1, &BlockTransferInfo::block_type),
+      4);
+  EXPECT_EQ(
+      std::ranges::count(copies, BlockType::C2, &BlockTransferInfo::block_type),
+      2);
+  EXPECT_EQ(std::ranges::count(
+                copies, BlockType::SWA, &BlockTransferInfo::block_type),
+            1);
+  pool.deallocate(&first);
+  EXPECT_TRUE(CacheTierTestPeer::pending_load_infos(pool).empty());
+  EXPECT_FALSE(pool.has_pending_async_block_release());
+  Sequence retry = make_test_sequence(3, tokens);
+  pool.allocate_shared(&retry);
+  EXPECT_EQ(retry.kv_state().kv_cache_tokens_num(), 0u);
+  EXPECT_EQ(retry.host_kv_state().kv_cache_tokens_num(), 512u);
+  pool.deallocate(&retry);
+}
+
+TEST_F(CacheTierManagerTest, V41RequiresBothHistoriesAndTheSelectedWindow) {
+  const auto options = make_v41_cache_options();
+  KVCacheManager pool(options);
+  const std::vector<int32_t> tokens(1409, 13);
+  const auto& host = CacheTierTestPeer::host_leaves(pool);
+  seed_host_prefix(host.at(BlockType::C1).leaf, tokens);
+  seed_host_prefix(host.at(BlockType::C2).leaf, std::vector<int32_t>(1024, 13));
+  // At 1280 the C2 history is incomplete. Both 1024 and the copy-budget
+  // boundary at 512 lack a window, so each selection must step back.
+  auto* window = host.at(BlockType::SWA).leaf;
+  auto blocks = window->allocate(3);
+  ASSERT_EQ(blocks.size(), 3u);
+  std::vector<Block> sparse(10);
+  sparse[1] = std::move(blocks[0]);
+  sparse[5] = std::move(blocks[1]);
+  sparse[9] = std::move(blocks[2]);
+  window->cache(tokens, sparse);
+  window->deallocate(sparse);
+
+  Sequence sequence = make_test_sequence(0, tokens);
+  pool.allocate_shared(&sequence);
+  ASSERT_EQ(sequence.kv_cache_tokens_num(), 768u);
+  const auto selected = pool.select_host_cache_restore(&sequence, 2);
+  EXPECT_EQ(selected.restore_target_tokens, 256u);
+  EXPECT_EQ(selected.copy_units, 1u);
+  pool.trim_host_cache(&sequence, selected);
+  ASSERT_TRUE(pool.allocate(&sequence, 384));
+  EXPECT_EQ(sequence.kv_state().kv_cache_tokens_num(), 256u);
+  EXPECT_EQ(CacheTierTestPeer::pending_load_infos(pool).size(), 4u);
   pool.deallocate(&sequence);
 }
 

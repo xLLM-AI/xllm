@@ -311,7 +311,6 @@ void ForwardInputBuilder::process_sequences_multithreaded() {
       auto& replay = state_.swa_replay;
       append(replay.encoder_starts, state.swa_replay.encoder_starts);
       append(replay.encoder_ends, state.swa_replay.encoder_ends);
-      append(replay.engram_history, state.swa_replay.engram_history);
       append(replay.decoder_starts, state.swa_replay.decoder_starts);
     }
     append(state_.new_token_slot_ids, state.new_token_slot_ids);
@@ -387,15 +386,6 @@ void ForwardInputBuilder::process_single_sequence(int32_t seq_index,
     input.encoder_starts.push_back(replay ? static_cast<int32_t>(*start) : -1);
     input.encoder_ends.push_back(
         replay ? static_cast<int32_t>(kv_state.shared_tokens_num()) : 0);
-    if (!args_->engram_layer_ids().empty()) {
-      const auto token_ids = sequence->tokens();
-      const int32_t width = args_->engram_max_ngram_size() - 1;
-      for (int32_t shift = width; shift > 0; --shift) {
-        const int64_t pos = static_cast<int64_t>(n_kv_cache_tokens) - shift;
-        input.engram_history.push_back(replay && pos >= 0 ? token_ids[pos]
-                                                          : -1);
-      }
-    }
   }
   MMData& mm_data = sequence->mutable_mm_data();
   if (sequence->stage() != SequenceStage::DECODE && mm_data.valid()) {
@@ -735,15 +725,38 @@ ForwardInput ForwardInputBuilder::build_forward_input() {
         return sequence->is_graph_warmup();
       });
   if (options_.build_execution_batch) {
-    input_params.meta.is_prefilling_.emplace(std::move(state_.is_prefilling));
     auto& replay = state_.swa_replay;
     if (std::none_of(replay.encoder_starts.begin(),
                      replay.encoder_starts.end(),
                      [](int32_t start) { return start >= 0; })) {
       replay.encoder_starts.clear();
       replay.encoder_ends.clear();
-      replay.engram_history.clear();
     }
+    if (args_ && !args_->engram_layer_ids().empty() &&
+        !state_.batch_forward_type.is_decode()) {
+      // Engram token IDs live outside the SWA tensors. Seed only the first
+      // query at a Host checkpoint, independently of bounded SWA replay.
+      const size_t width = args_->engram_max_ngram_size() - 1;
+      for (size_t i = 0; i < sequences_.size(); ++i) {
+        const auto& sequence = *sequences_[i];
+        const size_t start = state_.kv_cache_tokens_nums[i];
+        const bool host_hit =
+            state_.is_prefilling[i] && start > 0 &&
+            sequence.host_kv_state().kv_cache_tokens_num() == start;
+        if (!host_hit &&
+            (replay.encoder_starts.empty() || replay.encoder_starts[i] < 0)) {
+          continue;
+        }
+        if (replay.engram_history.empty()) {
+          replay.engram_history.resize(sequences_.size() * width, -1);
+        }
+        const size_t count = std::min(start, width);
+        std::copy_n(sequence.tokens().data() + start - count,
+                    count,
+                    replay.engram_history.data() + (i + 1) * width - count);
+      }
+    }
+    input_params.meta.is_prefilling_.emplace(std::move(state_.is_prefilling));
     input_params.meta.swa_replay = std::move(replay);
   }
   input_params.attention.device.kv_seq_lens = make_cpu_tensor(state_.seq_lens);

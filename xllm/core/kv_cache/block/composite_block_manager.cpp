@@ -59,6 +59,13 @@ const CacheTableSlot* decoder_window(const BlockManager::Options& options) {
   return tables ? tables->decoder_window() : nullptr;
 }
 
+// Replaying only the encoder can reconstruct a missing resident window.
+// Host and virtual histories need the original snapshot at the same boundary.
+bool can_replay_encoder(const BlockManager::Options& options) {
+  return decoder_window(options) && !options.enable_vmm_kvcache() &&
+         !options.enable_host_offload();
+}
+
 SlidingWindowRetention window_retention(const BlockManager& leaf) {
   return SlidingWindowRetention(leaf.block_size(),
                                 leaf.options().sliding_window_size(),
@@ -491,11 +498,14 @@ CompositeBlockManager::CompositeBlockManager(PartitionMap partitions,
     }
     const bool supports_prefix_cache =
         entry.leaf->options().enable_prefix_cache();
-    CHECK(entry.legacy_type.has_value() ||
-          (!options_.enable_disagg_pd() && !options_.enable_kvcache_store() &&
-           !options_.enable_host_offload()))
-        << "Unbound partitions require partition-aware transfer protocols";
     if (!entry.legacy_type.has_value()) {
+      // The decoder window is rebuilt from the prompt suffix. It has no
+      // Host transfer slot, even though it addresses the same SWA tensors.
+      const auto* decoder = decoder_window(options_);
+      CHECK(!options_.enable_disagg_pd() && !options_.enable_kvcache_store() &&
+            (!options_.enable_host_offload() ||
+             (decoder && id == decoder->partition_id)))
+          << "Unbound partitions require partition-aware transfer protocols";
       continue;
     }
     CHECK(leaves_
@@ -590,9 +600,7 @@ void CompositeBlockManager::publish_prefix_up_to(
       continue;
     }
     if (leaf.cache_retention() == CacheRetention::WINDOW) {
-      // Virtual histories need the original encoder window at the checkpoint.
-      // Publish it before a later chunk can retire its SWA and Engram slots.
-      if (decoder_window(options_) && !options_.enable_vmm_kvcache() &&
+      if (can_replay_encoder(options_) &&
           kv.kv_cache_tokens_num() < seq->num_prompt_tokens()) {
         continue;
       }
@@ -903,17 +911,13 @@ void CompositeBlockManager::allocate_shared_for_sequence(Sequence* seq) {
     }
   }
   const size_t history = limit / stride * stride;
-  // Decoder rows are private in both modes. Only a resident history can
-  // replay a missing encoder window. Virtual sources must agree on a complete
-  // checkpoint, including the SWA slots carrying C2 state and Engram history.
-  const bool can_replay_encoder =
-      bounded_replay && !options_.enable_vmm_kvcache();
-  const size_t floor = can_replay_encoder && history > 0 ? history - stride : 0;
+  const bool allow_replay = can_replay_encoder(options_);
+  const size_t floor = allow_replay && history > 0 ? history - stride : 0;
   const size_t selected =
       prefix_dependencies_.select_tokens(history, floor, [&](size_t slot) {
         return Slice<Block>(probes[slot].blocks);
       });
-  const bool replay_window = can_replay_encoder && selected < history;
+  const bool replay_window = allow_replay && selected < history;
   const size_t restored = replay_window ? history : selected;
   if (restored <= previous_tokens) {
     release_probes(probes);

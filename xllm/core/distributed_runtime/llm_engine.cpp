@@ -261,8 +261,7 @@ bool LLMEngine::allocate_kv_cache(
       .enable_kvcache_store = options_.enable_kvcache_store(),
       .instance_role = instance_role,
       .supports_grouped_cache_offload =
-          is_deepseek_v4_family(args_.model_type()) &&
-          args_.model_type() != "deepseek_v41",
+          is_deepseek_v4_family(args_.model_type()),
       .kv_cache_dtype = options_.kv_cache_dtype(),
       .indexer_cache_dtype = options_.indexer_cache_dtype(),
       .model_type = args_.model_type(),

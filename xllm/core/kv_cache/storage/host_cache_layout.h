@@ -18,6 +18,7 @@ limitations under the License.
 #include <cstdint>
 #include <map>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -27,6 +28,15 @@ limitations under the License.
 namespace xllm {
 
 class KVCacheCapacity;
+class ModelCacheLayout;
+
+int64_t host_window_blocks_per_checkpoint(const ModelCacheLayout& layout);
+
+// Pool counts start with the window, followed by source histories in
+// increasing stride order. Zero entries denote unused history pools.
+uint32_t host_window_block_count(std::span<const int64_t> pool_counts,
+                                 int64_t blocks_per_checkpoint,
+                                 double host_blocks_factor);
 
 std::map<BlockType, uint32_t> build_host_cache_block_counts(
     const KVCacheCapacity& capacity,

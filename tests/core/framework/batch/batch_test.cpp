@@ -647,6 +647,53 @@ TEST(BatchTest, DeepseekV4ExportsTablesInCacheOrder) {
   }
 }
 
+TEST(BatchTest, HostRestoreSeedsEngramWithoutRequestingEncoderReplay) {
+  BlockManager::Options options;
+  options.num_blocks(16).block_size(4).enable_prefix_cache(false);
+  BlockManagerImpl manager(options);
+  for (bool bounded : {false, true}) {
+    SCOPED_TRACE(bounded);
+    ModelArgs args;
+    args.model_type("deepseek_v41")
+        .sliding_window(/*value=*/4)
+        .engram_layer_ids({1})
+        .engram_max_ngram_size(/*value=*/4)
+        .enable_swa_bounded_replay(bounded);
+    Sequence cold = make_basic_sequence({1, 2, 3, 4, 5});
+    Sequence restored = make_basic_sequence({10, 11, 12, 13, 14});
+    Sequence decode = make_basic_sequence({20, 21, 22, 23});
+    for (auto* sequence : {&cold, &restored, &decode}) {
+      sequence->add_blocks(BlockType::SWA, manager.allocate(/*num_blocks=*/2));
+      sequence->add_blocks(BlockType::C1, manager.allocate(/*num_blocks=*/2));
+    }
+    restored.kv_state().set_kv_cache_tokens_num(/*num=*/4);
+    restored.host_kv_state().set_kv_cache_tokens_num(/*num=*/4);
+    decode.kv_state().set_kv_cache_tokens_num(/*num=*/4);
+    decode.host_kv_state().set_kv_cache_tokens_num(/*num=*/4);
+    decode.append_token(Token(/*id=*/24));
+    Batch batch(&restored);
+    if (bounded) {
+      batch.add(&cold);
+      batch.add(&decode);
+    }
+    const auto input = batch.prepare_forward_input(
+        args, nullptr, {.build_execution_batch = true});
+    const auto& replay = input.input_params.meta.swa_replay;
+    if (bounded) {
+      EXPECT_EQ(replay.engram_history,
+                (std::vector<int32_t>{11, 12, 13, -1, -1, -1, -1, -1, -1}));
+    } else {
+      EXPECT_EQ(input.token_ids.numel(), 1);
+      EXPECT_TRUE(
+          input.input_params.meta.batch_forward_type.is_chunked_prefill());
+      EXPECT_EQ(replay.engram_history, (std::vector<int32_t>{11, 12, 13}));
+    }
+    EXPECT_TRUE(replay.encoder_starts.empty());
+    EXPECT_TRUE(replay.encoder_ends.empty());
+    EXPECT_EQ(replay.decoder_starts.empty(), !bounded);
+  }
+}
+
 TEST(BatchTest, BoundCacheTablesKeepEmptyRowsAndSlotsAcrossThreads) {
   constexpr uint32_t kQueryTokens = 32768;
   constexpr int32_t kBlockSize = kQueryTokens / 2;

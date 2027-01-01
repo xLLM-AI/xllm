@@ -1807,6 +1807,82 @@ TEST(HostCacheCapacityTest, GroupedSwaSnapshotsFollowC128Checkpoints) {
   EXPECT_EQ(counts.at(BlockType::LINEAR), 4u);
 }
 
+TEST(HostCacheCapacityTest, MultiPageWindowFollowsTheOnlyHistory) {
+  ModelArgs args;
+  args.model_type("deepseek_v4")
+      .n_layers(2)
+      .head_dim(16)
+      .index_head_dim(8)
+      .sliding_window(129)
+      .compress_ratios({1, 4});
+  CacheLayoutOptions options;
+  options.block_size = 128;
+  auto layout = std::make_shared<ModelCacheLayout>(args, options);
+  KVCacheCapacity capacity;
+  capacity.model_layout(layout).block_size(128).swa_count(17).c4_count(5);
+  const auto counts = build_host_cache_block_counts(capacity, 1.5);
+  EXPECT_EQ(counts.at(BlockType::C4), 7u);
+  EXPECT_EQ(counts.at(BlockType::SWA), 14u);
+  KVCacheCreateOptions create(*layout);
+  create.host_blocks_factor(1.5).tensor_allocator(
+      std::make_shared<RecordingKVTensorAllocator>());
+  KVCache window(KVCacheShape(capacity, *layout), create, BlockType::SWA, 2);
+  EXPECT_EQ(window.get_swa_cache().size(0), counts.at(BlockType::SWA));
+}
+
+TEST(HostCacheCapacityTest, SourceCheckpointsShareWindowAndAccumulatorSlots) {
+  ModelArgs args;
+  args.model_type("deepseek_v41")
+      .n_layers(5)
+      .head_dim(16)
+      .index_head_dim(8)
+      .sliding_window(128)
+      .compress_ratios({0, 2, 2, 1, 1})
+      .kv_source_layer_ids({1, 3})
+      .index_source_layer_ids({1, 2, 3})
+      .enable_swa_bounded_replay(true);
+  CacheLayoutOptions options;
+  options.block_size = 128;
+  options.indexer_cache_dtype = "int8";
+  auto layout = std::make_shared<ModelCacheLayout>(args, options);
+  KVCacheCapacity capacity;
+  capacity.model_layout(layout)
+      .block_size(128)
+      .swa_count(7)
+      .c1_count(10)
+      .c2_count(5);
+  const auto counts = build_host_cache_block_counts(capacity, 1.5);
+  ASSERT_EQ(counts.size(), 3u);
+  EXPECT_EQ(counts.at(BlockType::C1), 15u);
+  EXPECT_EQ(counts.at(BlockType::C2), 7u);
+  EXPECT_EQ(counts.at(BlockType::SWA), 7u);
+
+  const KVCacheShape shape(capacity, *layout);
+  KVCacheCreateOptions create(*layout);
+  create.host_blocks_factor(1.5).tensor_allocator(
+      std::make_shared<RecordingKVTensorAllocator>());
+  for (const auto type : {BlockType::C1, BlockType::C2}) {
+    KVCache cache(shape, create, type, 1);
+    const auto tensors = cache.get_block_type_tensors(type);
+    EXPECT_EQ(tensors.at(KVCacheTensorRole::KEY).size(0), counts.at(type));
+    EXPECT_EQ(tensors.at(KVCacheTensorRole::INDEX).scalar_type(), torch::kChar);
+    EXPECT_EQ(tensors.at(KVCacheTensorRole::INDEX_SCALE).scalar_type(),
+              torch::kFloat16);
+    EXPECT_TRUE(cache.get_block_type_tensors(BlockType::C4).empty());
+  }
+  KVCache window(
+      shape, create, BlockType::SWA, *create.decoder_swa_start_layer());
+  const auto tensors = window.get_block_type_tensors(BlockType::SWA);
+  EXPECT_EQ(tensors.at(KVCacheTensorRole::SWA).size(1), 3);
+  for (const auto role :
+       {KVCacheTensorRole::KV_STATE, KVCacheTensorRole::SCORE_STATE}) {
+    // The reindexing layer reuses the source. It owns no accumulator.
+    EXPECT_EQ(tensors.at(role).size(0), counts.at(BlockType::SWA));
+    EXPECT_EQ(tensors.at(role).size(1), 1);
+    EXPECT_EQ(tensors.at(role).scalar_type(), torch::kFloat32);
+  }
+}
+
 TEST_F(HostKVCacheTest, HostKVCacheNormalLayoutAddsLayerDim) {
   constexpr int64_t kNumBlocks = 16;
   constexpr int64_t kBlockSize = 128;

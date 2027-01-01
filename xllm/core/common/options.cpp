@@ -188,9 +188,8 @@ void Options::validate(std::string_view model_type) const {
     return;
   }
   if (model_type == "deepseek_v41") {
-    CHECK(!enable_kvcache_store() && host_blocks_factor() <= 1.0)
-        << "DeepSeek-V4.1 does not support KV cache Store or host offload: "
-           "restore for the grouped KV (C1/C2) is not implemented.";
+    CHECK(!enable_kvcache_store())
+        << "DeepSeek-V4.1 does not support KV cache Store.";
     if (KVCacheConfig::get_instance().enable_swa_bounded_replay()) {
       CHECK(is_python)
           << "DeepSeek-V4.1 SWA bounded replay requires the Python model.";
@@ -205,6 +204,8 @@ void Options::validate(std::string_view model_type) const {
       CHECK(SpeculativeConfig::is_dspark_algorithm(algorithm))
           << "DeepSeek-V4.1 supports --speculative_algorithm=dspark with "
              "--model_impl=python.";
+      CHECK_LE(host_blocks_factor(), 1.0)
+          << "DeepSeek-V4.1 DSpark does not support host KV offload.";
     }
     if (is_python && (model_type == "qwen3_5" ||
                       model_type.starts_with(/*prefix=*/"qwen3_5_"))) {
