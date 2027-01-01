@@ -655,19 +655,16 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
             return
         context = get_forward_context_or_none()
         cp_context = context.cp_context if context is not None else None
-        if self._is_mla:
-            if cp_context is None:
-                return
-            cp_size = cp_context.cp_size
-        else:
-            # Dense CP prefill attends to gathered K/V directly. Decode has
-            # global queries but only the local cache pages on each CP rank.
-            if cp_context is not None or self._block_table_i32 is None:
-                return
-            cp_size = distributed.cp_world_size(self.device)
+        # MLA needs global pages for CP prefill, dense attention only for decode.
+        if self._is_mla != (cp_context is not None):
+            return
         block_table = self._block_table_i32
         if block_table is None:
-            raise RuntimeError("sharded MLA prefill requires a block table")
+            if self._is_mla:
+                msg = "sharded MLA prefill requires a block table"
+                raise RuntimeError(msg)
+            return
+        cp_size = cp_context.cp_size if cp_context is not None else distributed.cp_world_size(self.device)
         if cp_size % split_size:
             raise RuntimeError("KV split must be a positive divisor of the active CP group")
 

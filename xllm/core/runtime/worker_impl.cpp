@@ -447,11 +447,7 @@ bool WorkerImpl::allocate_kv_cache_with_transfer(
                                            device_,
                                            options_.model_id(),
                                            std::move(memory_provider));
-  if (kv_transfer_ == nullptr) {
-    LOG(ERROR) << "Failed to create KV cache transfer backend.";
-    return false;
-  }
-  if (!kv_transfer_->initialize()) {
+  if (!kv_transfer_ || !kv_transfer_->initialize()) {
     LOG(ERROR) << "Failed to initialize KV cache transfer backend.";
     kv_transfer_.reset();
     return false;

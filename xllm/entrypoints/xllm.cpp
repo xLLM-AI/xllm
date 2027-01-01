@@ -21,7 +21,7 @@ limitations under the License.
 #include <string>
 #include <utility>
 
-#include "api_service/model_parsers.h"
+#include "api_service/stream_output_parser.h"
 #include "core/distributed_runtime/llm_master.h"
 #include "core/framework/config/config_utils.h"
 #include "core/framework/config/load_config.h"

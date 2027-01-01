@@ -220,28 +220,6 @@ TEST(XServiceClientTest, ShutdownInterruptsRegistrationBackoff) {
   EXPECT_EQ(server.service().registration_calls.load(), 1);
 }
 
-TEST(XServiceClientTest, MismatchedResponseCountOnlyFailsAffectedService) {
-  GenerationTestServer failing(ResponseMode::MISMATCHED_STATUS_COUNT);
-  GenerationTestServer healthy;
-  ASSERT_EQ(failing.start(), 0);
-  ASSERT_EQ(healthy.start(), 0);
-  std::vector<RequestOutput> outputs;
-  outputs.reserve(/*capacity=*/2);
-  outputs.emplace_back(
-      make_output(/*request_id=*/"mismatch", failing.address()));
-  outputs.emplace_back(
-      make_output(/*request_id=*/"healthy", healthy.address()));
-
-  auto* client = XServiceClient::get_instance();
-  EXPECT_FALSE(client->generation(outputs.front()));
-  EXPECT_EQ(failing.service().calls(), 1);
-  const auto results = client->generations(outputs);
-  ASSERT_EQ(results.size(), outputs.size());
-  EXPECT_FALSE(results.front());
-  EXPECT_TRUE(results.back());
-  EXPECT_EQ(failing.service().calls(), 2);
-}
-
 TEST(XServiceClientTest, SingleGenerationPreservesPayload) {
   GenerationTestServer server;
   ASSERT_EQ(server.start(), 0);
@@ -358,8 +336,8 @@ TEST(XServiceClientTest, SingleGenerationReturnsRejectedStatus) {
   EXPECT_FALSE(XServiceClient::get_instance()->generation(output));
 }
 
-TEST(XServiceClientTest, TransportFailureOnlyFailsAffectedService) {
-  GenerationTestServer failing(ResponseMode::TRANSPORT_FAILURE);
+void check_generation_failure(ResponseMode mode) {
+  GenerationTestServer failing(mode);
   GenerationTestServer healthy;
   ASSERT_EQ(failing.start(), 0);
   ASSERT_EQ(healthy.start(), 0);
@@ -372,6 +350,15 @@ TEST(XServiceClientTest, TransportFailureOnlyFailsAffectedService) {
   EXPECT_EQ(XServiceClient::get_instance()->generations(outputs),
             (std::vector<bool>{false, true, false}));
   EXPECT_FALSE(XServiceClient::get_instance()->generation(outputs.front()));
+  EXPECT_EQ(failing.service().calls(), 2);
+}
+
+TEST(XServiceClientTest, TransportFailureOnlyFailsAffectedService) {
+  check_generation_failure(/*mode=*/ResponseMode::TRANSPORT_FAILURE);
+}
+
+TEST(XServiceClientTest, MismatchedResponseCountOnlyFailsAffectedService) {
+  check_generation_failure(/*mode=*/ResponseMode::MISMATCHED_STATUS_COUNT);
 }
 
 TEST(XServiceClientTest, EmptyBatchAndMissingTargetDoNotRequireInitialization) {

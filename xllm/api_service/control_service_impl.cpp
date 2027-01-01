@@ -19,7 +19,7 @@ limitations under the License.
 #include <filesystem>
 #include <utility>
 
-#include "api_service/model_parsers.h"
+#include "api_service/stream_output_parser.h"
 #include "core/common/options.h"
 #include "core/distributed_runtime/master.h"
 #include "core/distributed_runtime/master_manager.h"

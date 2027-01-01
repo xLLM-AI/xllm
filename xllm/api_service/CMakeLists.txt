@@ -62,7 +62,6 @@ cc_library(
     non_stream_call.h
     multipart_form_data.h
     stream_call.h
-    model_parsers.h
     models_service_impl.h
     mm_service_utils.h
     speech_to_text_service_impl.h

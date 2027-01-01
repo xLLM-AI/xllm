@@ -21,6 +21,10 @@ limitations under the License.
 
 namespace xllm {
 
+class Options;
+
+bool resolve_model_parsers(const std::string& model_type, Options& options);
+
 struct SequenceParser {
   std::unique_ptr<function_call::FunctionCallParser> tool_call_parser;
   bool has_tool_call = false;
