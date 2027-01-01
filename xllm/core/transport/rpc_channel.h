@@ -43,7 +43,7 @@ class RpcChannel final : public CommChannel {
 
   google::protobuf::RpcChannel& rpc_channel() override { return channel_; }
 
-  bool hello() override;
+  HelloResult hello() override;
 
   bool allocate_kv_cache(const KVCacheAllocation& allocation) override;
 

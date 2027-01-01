@@ -34,6 +34,8 @@ class ForwardInput;
 class ForwardInputEncoding;
 class SharedMemoryTransport;
 
+enum class HelloResult { kReady, kRetry, kIncompatible };
+
 class CommChannel {
  public:
   virtual ~CommChannel() = default;
@@ -45,7 +47,7 @@ class CommChannel {
     return nullptr;
   }
 
-  virtual bool hello() = 0;
+  virtual HelloResult hello() = 0;
 
   virtual bool allocate_kv_cache(const KVCacheAllocation& allocation) = 0;
 

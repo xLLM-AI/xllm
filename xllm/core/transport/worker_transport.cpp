@@ -59,7 +59,7 @@ SharedMemoryTransport* WorkerTransport::output_shared_memory() const {
   return channel_->output_shared_memory();
 }
 
-bool WorkerTransport::hello() { return channel_->hello(); }
+HelloResult WorkerTransport::hello() { return channel_->hello(); }
 
 bool WorkerTransport::allocate_kv_cache(const KVCacheAllocation& allocation) {
   return channel_->allocate_kv_cache(allocation);

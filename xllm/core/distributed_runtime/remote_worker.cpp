@@ -26,6 +26,7 @@ limitations under the License.
 #include <utility>
 
 #include "core/framework/config/service_config.h"
+#include "core/transport/comm_channel.h"
 #include "runtime/forward_params.h"
 
 namespace xllm {
@@ -41,30 +42,22 @@ RemoteWorker::RemoteWorker(int32_t global_rank,
 }
 
 bool RemoteWorker::wait_for_server_ready(const std::string& server_address) {
-  // Retry until server initialize ready
-  int try_count = 0;
-  const int sleep_time_second = 3;
-  while (try_count <
-         ::xllm::ServiceConfig::get_instance().max_reconnect_count()) {
-    if (transport_->hello()) {
+  const auto attempts = ServiceConfig::get_instance().max_reconnect_count();
+  for (int i = 0; i < attempts; ++i) {
+    const auto result = transport_->hello();
+    if (result == HelloResult::kReady) {
       LOG(INFO) << "RemoteWorker Hello connected, server_address: "
                 << server_address << ", global_rank_: " << global_rank_;
-      break;
-    } else {
-      std::this_thread::sleep_for(std::chrono::seconds(sleep_time_second));
+      return true;
     }
-
-    try_count++;
+    if (result == HelloResult::kIncompatible) {
+      return false;
+    }
+    if (i + 1 < attempts) {
+      std::this_thread::sleep_for(std::chrono::seconds(3));
+    }
   }
-
-  if (try_count >=
-      ::xllm::ServiceConfig::get_instance().max_reconnect_count()) {
-    LOG(ERROR) << "RemoteWorker Hello method failed, global_rank_ is "
-               << global_rank_;
-    return false;
-  }
-
-  return true;
+  return false;
 }
 
 void RemoteWorker::get_store_key_layout(proto::StoreKeyLayout* layout) {

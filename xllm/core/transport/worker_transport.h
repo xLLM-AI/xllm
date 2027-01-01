@@ -31,6 +31,7 @@ limitations under the License.
 
 namespace xllm {
 class CommChannel;
+enum class HelloResult;
 class SharedMemoryTransport;
 class ForwardInput;
 class ForwardInputEncoding;
@@ -50,7 +51,7 @@ class WorkerTransport final {
   SharedMemoryTransport* input_shared_memory() const;
   SharedMemoryTransport* output_shared_memory() const;
 
-  bool hello();
+  HelloResult hello();
 
   bool allocate_kv_cache(const KVCacheAllocation& allocation);
 

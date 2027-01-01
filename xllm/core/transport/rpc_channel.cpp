@@ -47,21 +47,32 @@ bool RpcChannel::init_brpc(const std::string& server_address) {
   return true;
 }
 
-bool RpcChannel::hello() {
+HelloResult RpcChannel::hello() {
   cache_allocation_version_.reset();
   proto::Status req;
   req.set_cache_allocation_version(KVCacheAllocationCodec::kVersion);
   proto::Status resp;
   brpc::Controller cntl;
   stub_->Hello(&cntl, &req, &resp, nullptr);
+  if (cntl.Failed()) {
+    LOG(WARNING) << "Hello request failed: " << cntl.ErrorText();
+    return HelloResult::kRetry;
+  }
   const auto version = resp.cache_allocation_version();
-  if (cntl.Failed() || !resp.ok() || !resp.has_cache_allocation_version() ||
+  if (!resp.has_cache_allocation_version() ||
       (version != 0 && version != KVCacheAllocationCodec::kVersion)) {
-    LOG(ERROR) << "Hello request failed: " << cntl.ErrorText();
-    return false;
+    LOG(ERROR) << "Incompatible cache allocation protocol at "
+               << cntl.remote_side()
+               << ": local=" << KVCacheAllocationCodec::kVersion << ", remote="
+               << (resp.has_cache_allocation_version() ? std::to_string(version)
+                                                       : "missing");
+    return HelloResult::kIncompatible;
+  }
+  if (!resp.ok()) {
+    return HelloResult::kRetry;
   }
   cache_allocation_version_ = version;
-  return true;
+  return HelloResult::kReady;
 }
 
 bool RpcChannel::check_health() {

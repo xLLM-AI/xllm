@@ -256,11 +256,11 @@ KVCacheAllocation make_cache_allocation(CacheNamespace cache_namespace) {
 
 TEST_F(RpcChannelTest, NegotiatesCacheAllocationBeforeSendingMetadata) {
   const auto allocation = make_cache_allocation(CacheNamespace::MAIN);
-  ASSERT_TRUE(channel_.hello());
+  ASSERT_EQ(channel_.hello(), HelloResult::kReady);
   EXPECT_TRUE(channel_.allocate_kv_cache(allocation));
   EXPECT_TRUE(channel_.allocate_kv_cache_with_transfer(allocation));
   service_.advertised_version_ = 1;
-  EXPECT_FALSE(channel_.hello());
+  EXPECT_EQ(channel_.hello(), HelloResult::kIncompatible);
   EXPECT_FALSE(channel_.check_health());
   EXPECT_FALSE(channel_.allocate_kv_cache(allocation));
   EXPECT_FALSE(channel_.allocate_kv_cache_with_transfer(allocation));
