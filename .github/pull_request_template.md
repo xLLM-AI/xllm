@@ -1,52 +1,45 @@
-## Description
+<!--
+Use "<type>: <description>." for the PR title and each commit subject.
+Start the English description with a verb and use at least four words.
+For example, `bugfix: release KV cache blocks after request cancellation.`
+-->
 
-<!-- What does this PR do? Briefly describe the changes and why they are needed. -->
+## Motivation
 
-## Related Issues
+<!--
+What problem does this solve? For a bug, explain the root cause.
+Link related issues or PRs. Use "Fixes #123" if this PR closes the issue.
+-->
 
-<!-- Link related issues here. Use "Fixes #123" when this PR closes an issue. -->
+## Changes
 
-## Change Type
+<!--
+Summarize the approach and the components or backends it affects.
+Call out any breaking changes, migration steps, or areas that need careful review.
+-->
 
-- [ ] Bug fix
-- [ ] New feature
-- [ ] Performance improvement
-- [ ] Refactor
-- [ ] Documentation
-- [ ] Test
-- [ ] Build or CI
+## Testing and Results
 
-## Pull Request Checklist
+<!--
+Give the commands or reproduction steps and the observed results.
+For a bug fix, show how the same steps behaved before and after the fix.
+For code changes, run `python setup.py build test` on the affected backends.
+Report results by device and explain any skipped checks.
 
-Thank you for contributing to xLLM. Before requesting review, please make sure the following items are complete.
+Include the model and configuration when reporting inference results.
+- If outputs may change, compare accuracy against a baseline on the same dataset.
+- If performance may change, compare latency or throughput before and after on the same workload.
+-->
 
-### PR Title and Commit Messages
+<details>
+<summary>PR Checklist</summary>
 
-- [ ] The PR title and each commit message follow the xLLM commit format: `<type>: <subject>`.
+<!-- To set up the hooks, run `pip install pre-commit` and `pre-commit install`. -->
 
-> Allowed types: feat, bugfix, docs, test, refactor, chore, style, revert, perf, model, build, release.
-> The subject should use clear English, start with a verb, include at least 4 words, and end with `.`.
+- [ ] The PR title and commit subjects follow the [xLLM commit format](https://github.com/xLLM-AI/xllm/blob/main/scripts/lint/check-commit-msg.sh).
+- [ ] I reviewed the diff, including AI-assisted changes, against the [xLLM style guide](https://github.com/xLLM-AI/xllm/blob/main/.agents/skills/code-review/references/custom-code-style.md).
+- [ ] I rebased onto the latest target branch (usually `main`).
+- [ ] `pre-commit run --all-files` passed.
+- [ ] I added or updated tests where needed and documented any user-facing changes.
 
-### Pre-commit Checks
-
-- [ ] I have installed `pre-commit` by running `pip install pre-commit` or an equivalent command.
-- [ ] I have installed the hooks with `pre-commit install`.
-- [ ] I have run `pre-commit run --all-files` and fixed any reported issues.
-
-> If you are unsure how to set up `pre-commit`, see [the pre-commit documentation](https://pre-commit.com/).
-
-### Self Review
-
-- [ ] I have self-reviewed the code according to `.agents/skills/code-review/references/custom-code-style.md`, especially code written or assisted by AI.
-- [ ] I have rebased this PR onto the latest `main` branch.
-
-### Build and Test Coverage
-
-- [ ] Tests have been added or updated as needed.
-- [ ] CUDA: `python setup.py build test` has passed on a CUDA machine.
-- [ ] NPU: `python setup.py build test` has passed on an NPU machine.
-- [ ] MLU: `python setup.py build test` has passed on an MLU machine.
-
-## Reviewer Notes
-
-<!-- Optional: anything reviewers should focus on, known risks, follow-ups, or validation gaps. -->
+</details>
