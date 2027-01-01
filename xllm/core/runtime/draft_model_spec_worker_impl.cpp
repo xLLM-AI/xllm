@@ -274,17 +274,6 @@ void DraftModelSpecWorkerImpl::allocate_draft_kv_cache(
   draft_impl_->allocate_kv_cache(allocation, layout, transfer);
 }
 
-void DraftModelSpecWorkerImpl::prepare_shared_pd_kv_transfer() {
-#if defined(USE_NPU) || defined(USE_MLU)
-  if (!kv_transfer_) {
-    auto transfer =
-        KVTransferFactory::create(options_.transfer_listen_port(), device_);
-    transfer->initialize();
-    kv_transfer_ = std::move(transfer);
-  }
-#endif
-}
-
 void DraftModelSpecWorkerImpl::finish_kv_cache_allocation(int64_t blocks) {
   if (KVCacheConfig::get_instance().enable_vmm_kvcache()) {
     const auto& target_model_id = impl_->context_.get_model_id();
@@ -324,9 +313,17 @@ bool DraftModelSpecWorkerImpl::allocate_pools(
         << "Target KV cache must be registered on the draft transfer.";
   }
   prepare_hierarchy_kv_transfers();
-  if (with_transfer) {
-    prepare_shared_pd_kv_transfer();
+#if defined(USE_NPU) || defined(USE_MLU)
+  if (with_transfer && !kv_transfer_) {
+    auto transfer =
+        KVTransferFactory::create(options_.transfer_listen_port(), device_);
+    if (!transfer || !transfer->initialize()) {
+      LOG(ERROR) << "Failed to initialize shared KV cache transfer backend.";
+      return false;
+    }
+    kv_transfer_ = std::move(transfer);
   }
+#endif
 
   if (target_status == Status::LOADED &&
       !(with_transfer

@@ -157,8 +157,9 @@ MooncakeKVTransferBase::MooncakeKVTransferBase(
   incarnation_id_ = uuid.random();
 }
 
-void MooncakeKVTransferBase::initialize() {
+bool MooncakeKVTransferBase::initialize() {
   addr_ = mooncake_te_->initialize();
+  return !addr_.empty();
 }
 
 void MooncakeKVTransferBase::configure_cache_layout(

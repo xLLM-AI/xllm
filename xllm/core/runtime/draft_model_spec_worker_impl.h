@@ -119,7 +119,6 @@ class DraftModelSpecWorkerImpl : public SpeculativeWorkerImpl {
  private:
   void allocate_draft_kv_cache(const KVCacheAllocation& allocation,
                                const std::shared_ptr<KVTransfer>& transfer);
-  void prepare_shared_pd_kv_transfer();
   void finish_kv_cache_allocation(int64_t blocks);
   bool allocate_pools(const KVCacheAllocation& allocation, bool with_transfer);
   bool use_orthogonal_cp_consensus() const;

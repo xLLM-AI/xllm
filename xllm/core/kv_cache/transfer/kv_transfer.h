@@ -106,7 +106,7 @@ class KVTransfer {
   // Shared transport shutdown and remote access quiescence remain external.
   void drain();
 
-  virtual void initialize() {}
+  virtual bool initialize() { return true; }
 
   virtual void configure_cache_layout(const ParallelArgs& parallel_args,
                                       const ModelCacheLayout& model_layout,

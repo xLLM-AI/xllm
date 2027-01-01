@@ -32,7 +32,7 @@ class MooncakeKVTransferBase : public KVTransfer {
       std::unique_ptr<MooncakeKVTransferEngine> engine);
   ~MooncakeKVTransferBase() override = default;
 
-  void initialize() override;
+  bool initialize() override;
 
   void configure_cache_layout(const ParallelArgs& parallel_args,
                               const ModelCacheLayout& model_layout,

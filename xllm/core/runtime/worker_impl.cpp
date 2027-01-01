@@ -451,7 +451,11 @@ bool WorkerImpl::allocate_kv_cache_with_transfer(
     LOG(ERROR) << "Failed to create KV cache transfer backend.";
     return false;
   }
-  kv_transfer_->initialize();
+  if (!kv_transfer_->initialize()) {
+    LOG(ERROR) << "Failed to initialize KV cache transfer backend.";
+    kv_transfer_.reset();
+    return false;
+  }
 
 #if defined(USE_MLU)
   constexpr bool use_huge_page_allocator = false;
