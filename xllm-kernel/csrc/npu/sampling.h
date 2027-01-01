@@ -18,8 +18,8 @@ void replace_token(torch::Tensor& dst,
 // Strided int32 and int64 inputs on one NPU must contain int32-range IDs.
 // The int32 output keeps the first replacement and pads the rest with -1,
 // or appends the bonus when the whole draft matches.
-torch::Tensor greedy_prefix_verify(const torch::Tensor& draft,
-                                   const torch::Tensor& target,
-                                   const torch::Tensor& bonus);
+torch::Tensor greedy_prefix_verify(const torch::Tensor& draft_token_ids,
+                                   const torch::Tensor& target_token_ids,
+                                   const torch::Tensor& bonus_token_ids);
 
 }  // namespace xllm::kernel::npu

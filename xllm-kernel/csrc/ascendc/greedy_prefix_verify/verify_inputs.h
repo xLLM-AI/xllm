@@ -24,14 +24,15 @@ namespace xllm::kernel::npu {
 // The native sampler and the standalone Torch binding report invalid inputs
 // differently. Both validate the same layout before launching on the current
 // stream.
-struct GreedyPrefixVerifyInputs {
-  const torch::Tensor& draft;
-  const torch::Tensor& target;
-  const torch::Tensor& bonus;
+struct GreedyRejectionSampleInputs {
+  const torch::Tensor& draft_token_ids;
+  const torch::Tensor& target_token_ids;
+  const torch::Tensor& bonus_token_ids;
 };
 
-std::string validate_greedy_prefix_inputs(
-    const GreedyPrefixVerifyInputs& inputs);
-torch::Tensor run_greedy_prefix_verify(const GreedyPrefixVerifyInputs& inputs);
+std::string validate_greedy_rejection_inputs(
+    const GreedyRejectionSampleInputs& inputs);
+torch::Tensor run_greedy_rejection_sample(
+    const GreedyRejectionSampleInputs& inputs);
 
 }  // namespace xllm::kernel::npu

@@ -80,8 +80,8 @@ const char* metadata_error(const torch::Tensor& input) {
 
 }  // namespace
 
-std::string validate_greedy_prefix_inputs(
-    const GreedyPrefixVerifyInputs& inputs) {
+std::string validate_greedy_rejection_inputs(
+    const GreedyRejectionSampleInputs& inputs) {
   const auto& [draft, target, bonus] = inputs;
   if (const char* error = metadata_error(draft)) {
     return std::string("draft") + error;
@@ -111,7 +111,8 @@ std::string validate_greedy_prefix_inputs(
   return {};
 }
 
-torch::Tensor run_greedy_prefix_verify(const GreedyPrefixVerifyInputs& inputs) {
+torch::Tensor run_greedy_rejection_sample(
+    const GreedyRejectionSampleInputs& inputs) {
   const auto& [draft, target, bonus] = inputs;
   const int64_t batch = target.size(0);
   const int64_t width = target.size(1);

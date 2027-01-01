@@ -22,13 +22,14 @@ limitations under the License.
 
 namespace xllm::kernel::npu {
 
-torch::Tensor greedy_prefix_verify(const torch::Tensor& draft,
-                                   const torch::Tensor& target,
-                                   const torch::Tensor& bonus) {
-  const GreedyPrefixVerifyInputs inputs{draft, target, bonus};
-  const std::string error = validate_greedy_prefix_inputs(inputs);
+torch::Tensor greedy_prefix_verify(const torch::Tensor& draft_token_ids,
+                                   const torch::Tensor& target_token_ids,
+                                   const torch::Tensor& bonus_token_ids) {
+  const GreedyRejectionSampleInputs inputs{
+      draft_token_ids, target_token_ids, bonus_token_ids};
+  const std::string error = validate_greedy_rejection_inputs(inputs);
   CHECK(error.empty()) << error;
-  return run_greedy_prefix_verify(inputs);
+  return run_greedy_rejection_sample(inputs);
 }
 
 }  // namespace xllm::kernel::npu
