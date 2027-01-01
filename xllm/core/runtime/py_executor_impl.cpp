@@ -208,7 +208,7 @@ PyExecutorImpl::PyExecutorImpl(CausalLM* model,
   const int32_t kv_split_size =
       parallel_config["kv_split_size"].cast<int32_t>();
   context_parallel_ = parallel_config["cp_size"].cast<int32_t>() > 1;
-  if (!enable_mla_ && kv_split_size > 1 && !context_parallel_) {
+  if (!enable_mla_ && kv_split_size > 1) {
     kv_shard_layout_.emplace(options.block_size(),
                              kv_split_size,
                              parallel_config["kv_split_rank"].cast<int32_t>());
