@@ -55,7 +55,7 @@ std::string ReasoningParser::get_parser_auto(const std::string& parser,
     if (registry.has_detector(parser)) {
       return parser;
     }
-    LOG(FATAL) << "Unsupported reasoning parser: " << parser
+    LOG(ERROR) << "Unsupported reasoning parser: " << parser
                << ". Supported parsers are: "
                << registry.get_supported_parsers();
     return "";

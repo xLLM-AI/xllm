@@ -117,7 +117,7 @@ std::string FunctionCallParser::get_parser_auto(const std::string& parser,
     if (detector_factories.find(parser) != detector_factories.end()) {
       return parser;
     }
-    LOG(FATAL) << "Unsupported tool call parser: " << parser
+    LOG(ERROR) << "Unsupported tool call parser: " << parser
                << ". Supported parsers are: "
                << get_supported_detector_factories();
     return "";
