@@ -27,6 +27,7 @@ limitations under the License.
 #include "core/framework/allocator/vmm_arena_capacity.h"
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/load_config.h"
+#include "core/framework/config/model_config.h"
 #include "core/framework/config/speculative_config.h"
 #include "core/framework/model/model_type.h"
 #include "core/kv_cache/layout/model_cache_layout.h"
@@ -111,10 +112,13 @@ KVCacheEstimateContext KVCapacityPlanner::observe_memory() const {
     if (config.enable_vmm_kvcache()) {
       const int64_t encoder_bytes =
           options_.encoder_cache_size_bytes(model_args_);
-      // Window and recurrent partitions map only padding at startup.
+      // Block mappings only reserve padding at startup.
       const bool partitioned =
           is_deepseek_v4_family(model_args_.model_type()) ||
-          has_linear_attention_layers(model_args_);
+          has_linear_attention_layers(model_args_) ||
+          (model_args_.enable_mla() &&
+           util::enable_mla_packed_c8(options_.kv_cache_dtype() == "int8",
+                                      model_args_.model_type()));
       int64_t budget = std::numeric_limits<int64_t>::max();
       for (const KVCacheMemorySnapshot& memory : context.worker_memory) {
         const VmmArenaCapacity arena = calculate_vmm_arena_capacity(
@@ -161,6 +165,17 @@ std::optional<VmmKVLayout> KVCapacityPlanner::prepare_virtual_memory(
   const bool grouped = target.model_layout()->is_grouped();
   const bool pd = options.enable_disagg_pd() ||
                   options.instance_role() != InstanceRole::DEFAULT;
+  const bool packed_mla =
+      target.model_layout()->enable_mla_kv_cache_quant() ||
+      (draft && draft->model_layout()->enable_mla_kv_cache_quant());
+  if (packed_mla) {
+    CHECK(ModelConfig::is_python_model_impl(options.model_impl()))
+        << "Virtual packed MLA requires the Python NPU executor";
+    CHECK(!pd && options.cp_size() == 1 &&
+          options.host_blocks_factor() <= 1.0 &&
+          !options.enable_kvcache_store() && config.kv_events_config().empty())
+        << "Virtual packed MLA requires device-only inference without CP";
+  }
   if (grouped) {
     CHECK(!pd && options.nnodes() == 1 && options.devices().size() == 1 &&
           options.dp_size() == 1 && options.host_blocks_factor() <= 1.0 &&
@@ -187,7 +202,6 @@ std::optional<VmmKVLayout> KVCapacityPlanner::prepare_virtual_memory(
         << "Virtual KV cache requires co-located MTP without virtual weights";
     layout.append(VmmKVLayout(*draft));
   }
-  const bool partitioned = grouped || layout.has_recurrent_state();
   if (virtual_weights && layout.has_recurrent_state()) {
     CHECK(options.cache_namespace() == CacheNamespace::MAIN &&
           options.host_blocks_factor() <= 1.0 &&
@@ -208,12 +222,16 @@ std::optional<VmmKVLayout> KVCapacityPlanner::prepare_virtual_memory(
   }
 
   // Only flat caches require a common logical page boundary.
-  if (!partitioned) {
+  if (!layout.uses_block_mapping()) {
     layout.page_layout(page_size);
   }
   const size_t total_pages = prepare_pool(/*resident_bytes=*/0);
   const int64_t blocks =
       static_cast<int64_t>(layout.block_capacity(total_pages, page_size));
+  if (packed_mla) {
+    CHECK_GT(blocks, 0)
+        << "Page budget cannot cover packed MLA history and padding";
+  }
   if (layout.has_recurrent_state()) {
     CHECK_GT(blocks, 0)
         << "Page budget cannot cover recurrent state, history and padding";
@@ -250,7 +268,14 @@ KVCacheCapacity KVCapacityPlanner::estimate(
     int64_t shared_kpool_tail_len) const {
   auto context = observe_memory();
   context.shared_kpool_tail_len = shared_kpool_tail_len;
-  return KVCacheEstimator(model_args_).estimate(options_, context);
+  auto capacity = KVCacheEstimator(model_args_).estimate(options_, context);
+  if (context.virtual_memory_cache_size &&
+      capacity.enable_mla_kv_cache_quant()) {
+    CHECK(has_dsa_indexer(model_args_) && model_args_.kv_lora_rank() > 0 &&
+          model_args_.qk_rope_head_dim() > 0)
+        << "Virtual packed MLA requires a sparse indexer, latent KV and RoPE";
+  }
+  return capacity;
 }
 
 KVCachePlan KVCapacityPlanner::plan(

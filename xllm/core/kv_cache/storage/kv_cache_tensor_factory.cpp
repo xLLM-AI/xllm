@@ -285,7 +285,11 @@ IndexedKVCacheTensors create_indexed_kv_cache_tensors(
                            create_options.index_scale_dtype(),
                            create_options);
 #if defined(USE_NPU)
-    tensors.index_cache_scale->zero_();
+    // Virtual scale pages are initialized only once they have backing.
+    if (create_options.placement(KVCacheTensorRole::INDEX_SCALE) !=
+        CachePlacement::VMM) {
+      tensors.index_cache_scale->zero_();
+    }
 #endif
   }
   return tensors;

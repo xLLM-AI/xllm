@@ -53,8 +53,14 @@ class VmmKVTensorAllocator final : public KVTensorAllocator {
       dims.front() = num_blocks;
       dims.insert(dims.begin() + 1, row.rows_per_unit());
     }
-    auto tensors = registry.create_tensors(
-        model_id, partition, row.role(), dims, row.dtype(), num_layers_, owned);
+    auto tensors = registry.create_tensors(model_id,
+                                           partition,
+                                           row.role(),
+                                           dims,
+                                           row.dtype(),
+                                           num_layers_,
+                                           owned,
+                                           row.packing());
     if (row.rows_per_unit() > 1) {
       for (int32_t layer : layers) {
         tensors[layer] = tensors[layer].flatten(0, 1);

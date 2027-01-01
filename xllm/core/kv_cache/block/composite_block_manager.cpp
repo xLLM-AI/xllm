@@ -314,8 +314,9 @@ CompositeBlockManager::PartitionMap build_composite_partitions(
   }
 
   std::shared_ptr<VmmKVBlockPool> virtual_pool;
-  if (options.enable_vmm_kvcache() &&
-      (options.enable_linear_state() || !partitions.empty())) {
+  // Only flat K/V pages have a common block width. A single packed
+  // history partition also needs per-tensor byte ranges.
+  if (options.enable_vmm_kvcache() && options.virtual_block_bytes() == 0) {
     CHECK(page_allocator);
     virtual_pool = std::make_shared<VmmKVBlockPool>(
         *page_allocator, model_id, dp_rank, options.draft_partitions());

@@ -606,6 +606,61 @@ TEST_F(VmmMLAKVCacheRegistryTest, HybridGroupMapsDraftHistoryByNamespace) {
   EXPECT_EQ(PhysicalPagePool::get_instance().num_available(), pool_pages());
 }
 
+TEST_F(VmmMLAKVCacheRegistryTest, PackedMlaGroupSharesPagesAcrossBlocks) {
+  const VmmKVPartition main{CacheNamespace::MAIN, 0};
+  const VmmKVPartition draft{CacheNamespace::SPEC_DRAFT, 0};
+  const auto create_scale = [&](const std::string& model,
+                                CacheNamespace cache_namespace) {
+    ModelArgs args;
+    args.model_type(cache_namespace == CacheNamespace::MAIN ? "glm_moe_dsa"
+                                                            : "glm_moe_dsa_mtp")
+        .enable_mla(true)
+        .n_layers(1)
+        .n_heads(8)
+        .n_kv_heads(2)
+        .head_dim(192)
+        .kv_lora_rank(kLatentSize)
+        .qk_rope_head_dim(kRopeSize)
+        .index_n_heads(1)
+        .index_head_dim(kIndexSize)
+        .index_topk(4);
+    CacheLayoutOptions options;
+    options.block_size = kBlockSize;
+    options.cache_namespace = cache_namespace;
+    options.kv_cache_dtype = "int8";
+    options.indexer_cache_dtype = "int8";
+    const ModelCacheLayout layout(args, options);
+    auto allocator = create_vmm_kv_tensor_allocator(
+        registry_, model, cache_namespace, layout, /*num_blocks=*/3);
+    allocator->begin_layer(0);
+    return allocator->allocate(
+        Role::INDEX_SCALE, {3, kBlockSize, 1}, torch::kFloat16, device_);
+  };
+  const auto target_scale = create_scale("target", main.cache_namespace);
+  const auto draft_scale = create_scale("draft", draft.cache_namespace);
+  ASSERT_TRUE(registry_.bind_mapping_group("target", {"target", "draft"}));
+
+  // Each model owns one packed K/V page, one index and one scale page.
+  const auto& pool = PhysicalPagePool::get_instance();
+  const VmmKVBlocks first{{main, {1}}, {draft, {1}}};
+  EXPECT_EQ(registry_.count_missing_pages("target", first), 6u);
+  ASSERT_TRUE(registry_.map_block_batch("target", first, 6));
+  EXPECT_EQ(pool.num_available(), pool_pages() - 6);
+  expect_block_pattern(target_scale, 1, 0);
+  expect_block_pattern(draft_scale, 1, 0);
+  fill_block_pattern(target_scale, 1, 11);
+  fill_block_pattern(draft_scale, 1, 22);
+
+  const VmmKVBlocks second{{main, {2}}, {draft, {2}}};
+  EXPECT_EQ(registry_.count_missing_pages("target", second), 0u);
+  ASSERT_TRUE(registry_.map_block_batch("target", second, 0));
+  expect_block_pattern(target_scale, 1, 11);
+  expect_block_pattern(draft_scale, 1, 22);
+  EXPECT_EQ(registry_.unmap_block_batch("target", first), 0u);
+  EXPECT_EQ(registry_.unmap_block_batch("target", second), 6u);
+  EXPECT_EQ(pool.num_available(), pool_pages());
+}
+
 TEST_F(VmmKVRegistryTest, TensorViewsReuseTheirPhysicalRow) {
   const int64_t blocks = page_size_ / (2 * sizeof(uint16_t));
   const std::vector<CacheAllocationRow> rows{
