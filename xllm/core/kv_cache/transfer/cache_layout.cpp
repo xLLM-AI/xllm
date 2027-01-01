@@ -19,6 +19,8 @@ limitations under the License.
 
 #include <algorithm>
 #include <limits>
+#include <map>
+#include <optional>
 #include <set>
 #include <string>
 #include <tuple>
@@ -26,9 +28,18 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "core/kv_cache/layout/kv_cache_tensor_role.h"
+
 namespace xllm {
 
 namespace {
+
+using TensorKey = std::tuple<CacheNamespace, int64_t, int32_t, int32_t>;
+
+TensorKey tensor_key(const CacheTensorManifest& tensor) {
+  return {
+      tensor.cache_namespace, tensor.layer_id, tensor.group_id, tensor.role};
+}
 
 Status invalid(const std::string& message) {
   return Status(StatusCode::INVALID_ARGUMENT, message);
@@ -181,6 +192,106 @@ Status validate_contiguous_shape(const CacheTensorManifest& tensor) {
   return Status();
 }
 
+bool has_unknown_fields(const google::protobuf::Message& message) {
+  return !message.GetReflection()->GetUnknownFields(message).empty();
+}
+
+Status validate_partition(const CachePartitionManifest& partition) {
+  if (partition.layerwise_split_size <= 0 || partition.layers.empty() ||
+      partition.sliding_window < 0 || partition.prefix_checkpoint_ratio < 0 ||
+      partition.kv_lora_rank < 0 || partition.qk_rope_head_dim < 0) {
+    return invalid("invalid cache partition geometry");
+  }
+  for (size_t id = 0; id < partition.layers.size(); ++id) {
+    const auto& layer = partition.layers[id];
+    const auto out_of_range = [id](std::optional<int32_t> source) {
+      return source && (*source < 0 || static_cast<size_t>(*source) > id);
+    };
+    if (out_of_range(layer.kv_source) || out_of_range(layer.topk_source) ||
+        (layer.owner_rank &&
+         (*layer.owner_rank < 0 ||
+          *layer.owner_rank >= partition.layerwise_split_size)) ||
+        layer.history_ratio < 0) {
+      return invalid("invalid cache layer source or partition owner");
+    }
+  }
+  return {};
+}
+
+void partition_to_proto(const CachePartitionManifest& partition,
+                        proto::CachePartitionManifest* wire) {
+  wire->set_checkpoint_id(partition.checkpoint_id);
+  wire->set_layerwise_split_size(partition.layerwise_split_size);
+  wire->set_sliding_window(partition.sliding_window);
+  wire->set_prefix_checkpoint_ratio(partition.prefix_checkpoint_ratio);
+  wire->set_kv_lora_rank(partition.kv_lora_rank);
+  wire->set_qk_rope_head_dim(partition.qk_rope_head_dim);
+  wire->set_mla(partition.mla);
+  wire->mutable_layers()->Reserve(
+      static_cast<int32_t>(partition.layers.size()));
+  for (const auto& layer : partition.layers) {
+    auto* binding = wire->add_layers();
+    if (layer.kv_source) {
+      binding->set_kv_source(*layer.kv_source);
+    }
+    if (layer.topk_source) {
+      binding->set_topk_source(*layer.topk_source);
+    }
+    if (layer.owner_rank) {
+      binding->set_owner_rank(*layer.owner_rank);
+    }
+    binding->set_owns_index(layer.owns_index);
+    binding->set_reindex(layer.reindex);
+    binding->set_history_ratio(layer.history_ratio);
+  }
+}
+
+Status partition_from_proto(const proto::CachePartitionManifest& wire,
+                            WorkerCacheLayoutManifest* manifest) {
+  if (has_unknown_fields(wire) || !wire.has_cache_namespace() ||
+      !proto::CacheNamespace_IsValid(wire.cache_namespace()) ||
+      !wire.has_checkpoint_id() || !wire.has_layerwise_split_size() ||
+      !wire.has_sliding_window() || !wire.has_prefix_checkpoint_ratio() ||
+      !wire.has_kv_lora_rank() || !wire.has_qk_rope_head_dim() ||
+      !wire.has_mla()) {
+    return invalid("unknown or incomplete cache partition manifest");
+  }
+  auto [it, inserted] = manifest->partitions.try_emplace(
+      static_cast<CacheNamespace>(wire.cache_namespace()));
+  if (!inserted) {
+    return invalid("duplicate cache partition namespace");
+  }
+  auto& partition = it->second;
+  partition.checkpoint_id = wire.checkpoint_id();
+  partition.layerwise_split_size = wire.layerwise_split_size();
+  partition.sliding_window = wire.sliding_window();
+  partition.prefix_checkpoint_ratio = wire.prefix_checkpoint_ratio();
+  partition.kv_lora_rank = wire.kv_lora_rank();
+  partition.qk_rope_head_dim = wire.qk_rope_head_dim();
+  partition.mla = wire.mla();
+  partition.layers.reserve(wire.layers_size());
+  for (const auto& binding : wire.layers()) {
+    if (has_unknown_fields(binding) || !binding.has_owns_index() ||
+        !binding.has_reindex() || !binding.has_history_ratio()) {
+      return invalid("unknown or incomplete cache layer binding");
+    }
+    auto& layer = partition.layers.emplace_back();
+    if (binding.has_kv_source()) {
+      layer.kv_source = binding.kv_source();
+    }
+    if (binding.has_topk_source()) {
+      layer.topk_source = binding.topk_source();
+    }
+    if (binding.has_owner_rank()) {
+      layer.owner_rank = binding.owner_rank();
+    }
+    layer.owns_index = binding.owns_index();
+    layer.reindex = binding.reindex();
+    layer.history_ratio = binding.history_ratio();
+  }
+  return {};
+}
+
 void descriptor_to_proto(const LogicalShardDescriptor& descriptor,
                          proto::LogicalShardDescriptor* proto_descriptor) {
   proto_descriptor->set_kind(
@@ -208,9 +319,10 @@ Status descriptor_from_proto(
   if (descriptor == nullptr) {
     return invalid("logical shard output must not be null");
   }
-  if (!proto::LogicalShardKind_IsValid(proto_descriptor.kind()) ||
+  if (has_unknown_fields(proto_descriptor) ||
+      !proto::LogicalShardKind_IsValid(proto_descriptor.kind()) ||
       !proto::CacheResourceScope_IsValid(proto_descriptor.resource_scope())) {
-    return invalid("logical shard contains an unknown enum value");
+    return invalid("logical shard contains unknown fields or enum values");
   }
 
   descriptor->kind = static_cast<LogicalShardKind>(proto_descriptor.kind());
@@ -219,6 +331,9 @@ Status descriptor_from_proto(
   descriptor->spans.clear();
   descriptor->spans.reserve(static_cast<size_t>(proto_descriptor.spans_size()));
   for (const proto::LogicalSpan& proto_span : proto_descriptor.spans()) {
+    if (has_unknown_fields(proto_span)) {
+      return invalid("unknown logical span fields");
+    }
     LogicalSpan span;
     span.logical_tensor = proto_span.logical_tensor();
     span.logical_offset_bytes = proto_span.logical_offset_bytes();
@@ -235,8 +350,103 @@ Status descriptor_from_proto(
 
 }  // namespace
 
+bool WorkerCacheLayoutManifest::supports_version(uint32_t version) const {
+  if (version == schema_version) {
+    return version == kCacheLayoutSchemaVersion ||
+           version == kLegacyCacheLayoutSchemaVersion;
+  }
+  // v1 can infer only self-owned, unpacked history from the tensor list.
+  if (version != kLegacyCacheLayoutSchemaVersion ||
+      schema_version != kCacheLayoutSchemaVersion || partitions.size() != 1 ||
+      !partitions.contains(CacheNamespace::MAIN)) {
+    return false;
+  }
+  const auto& partition = partitions.begin()->second;
+  if (!partition.checkpoint_id.empty() || partition.mla ||
+      partition.layerwise_split_size != 1 || partition.sliding_window != 0 ||
+      partition.prefix_checkpoint_ratio != 0 || partition.kv_lora_rank != 0 ||
+      partition.qk_rope_head_dim != 0) {
+    return false;
+  }
+  for (size_t id = 0; id < partition.layers.size(); ++id) {
+    const auto& layer = partition.layers[id];
+    if (layer.kv_source != static_cast<int32_t>(id) || layer.topk_source ||
+        layer.owner_rank || layer.owns_index || layer.reindex ||
+        layer.history_ratio != 0) {
+      return false;
+    }
+  }
+  return std::ranges::all_of(tensors, [](const CacheTensorManifest& tensor) {
+    return tensor.cache_namespace == CacheNamespace::MAIN &&
+           tensor.group_id == proto::KV &&
+           (tensor.role == KVCacheTensorRole::KEY ||
+            tensor.role == KVCacheTensorRole::VALUE) &&
+           tensor.shard.resource_scope == CacheResourceScope::BLOCK &&
+           tensor.packing == CachePacking::PLAIN &&
+           tensor.physical_rows_per_resource == 1;
+  });
+}
+
+bool WorkerCacheLayoutManifest::select_version(uint32_t version) {
+  if (!supports_version(version)) {
+    return false;
+  }
+  if (version == kLegacyCacheLayoutSchemaVersion) {
+    partitions.clear();
+  }
+  schema_version = version;
+  return true;
+}
+
+Status WorkerCacheLayoutManifest::validate_peer(
+    const WorkerCacheLayoutManifest& peer) const {
+  if (fingerprint != peer.fingerprint || backend != peer.backend ||
+      layout_family != peer.layout_family) {
+    return invalid("source and destination cache layouts are incompatible");
+  }
+  if (schema_version == kLegacyCacheLayoutSchemaVersion &&
+      peer.schema_version == kLegacyCacheLayoutSchemaVersion) {
+    return {};
+  }
+  if (schema_version == peer.schema_version) {
+    if (partitions != peer.partitions) {
+      return invalid("cache partition checkpoints or layer bindings differ");
+    }
+  } else if (!supports_version(kLegacyCacheLayoutSchemaVersion) ||
+             !peer.supports_version(kLegacyCacheLayoutSchemaVersion)) {
+    return invalid("cache partitions cannot be represented by a legacy peer");
+  }
+  // A replica may never write a region. Compare its logical formats too,
+  // without requiring identical TP shards, pool sizes or scratch rows.
+  if (peer.tensors.size() != tensors.size()) {
+    return invalid("cache partition tensor counts differ");
+  }
+  std::map<TensorKey, const CacheTensorManifest*> formats;
+  for (const auto& tensor : tensors) {
+    formats.emplace(tensor_key(tensor), &tensor);
+  }
+  for (const auto& tensor : peer.tensors) {
+    const auto it = formats.find(tensor_key(tensor));
+    if (it == formats.end()) {
+      return invalid("cache partition tensor bindings differ");
+    }
+    const auto& local = *it->second;
+    if (local.packing != tensor.packing ||
+        local.scalar_type != tensor.scalar_type ||
+        local.element_bytes != tensor.element_bytes ||
+        local.block_token_capacity != tensor.block_token_capacity ||
+        local.shard.resource_scope != tensor.shard.resource_scope ||
+        local.explicit_resource_offsets != tensor.explicit_resource_offsets) {
+      return invalid("cache partition tensor formats differ");
+    }
+  }
+  return {};
+}
+
 Status validate_worker_cache_layout(const WorkerCacheLayoutManifest& manifest) {
-  if (manifest.schema_version != kCacheLayoutSchemaVersion) {
+  const bool legacy =
+      manifest.schema_version == kLegacyCacheLayoutSchemaVersion;
+  if (!legacy && manifest.schema_version != kCacheLayoutSchemaVersion) {
     return invalid("unsupported cache layout schema version");
   }
   if (manifest.incarnation_id.empty() || manifest.layout_generation == 0 ||
@@ -253,9 +463,20 @@ Status validate_worker_cache_layout(const WorkerCacheLayoutManifest& manifest) {
     return invalid("cache layout must contain at least one tensor");
   }
 
+  if (legacy ? !manifest.partitions.empty()
+             : !manifest.partitions.contains(CacheNamespace::MAIN)) {
+    return invalid("cache partition metadata does not match schema version");
+  }
+  for (const auto& [ns, partition] : manifest.partitions) {
+    const auto status = validate_partition(partition);
+    if (!status.ok()) {
+      return status;
+    }
+  }
+  std::set<CacheNamespace> namespaces;
   std::unordered_map<int64_t, uint64_t> buffer_sizes;
   buffer_sizes.reserve(manifest.tensors.size());
-  std::set<std::tuple<int32_t, int64_t, int32_t, int32_t>> tensor_keys;
+  std::set<TensorKey> tensor_keys;
   for (const CacheTensorManifest& tensor : manifest.tensors) {
     if (tensor.cache_namespace < CacheNamespace::MAIN ||
         tensor.cache_namespace > CacheNamespace::SPEC_DRAFT ||
@@ -267,12 +488,22 @@ Status validate_worker_cache_layout(const WorkerCacheLayoutManifest& manifest) {
         tensor.shard.spans.empty()) {
       return invalid("cache tensor manifest is incomplete");
     }
-    if (!tensor_keys
-             .emplace(static_cast<int32_t>(tensor.cache_namespace),
-                      tensor.layer_id,
-                      tensor.role,
-                      tensor.group_id)
-             .second) {
+    if (!legacy) {
+      const auto it = manifest.partitions.find(tensor.cache_namespace);
+      if (it == manifest.partitions.end() ||
+          static_cast<size_t>(tensor.layer_id) >= it->second.layers.size() ||
+          !proto::BlockType_IsValid(tensor.group_id) ||
+          tensor.role < KVCacheTensorRole::KEY ||
+          tensor.role > KVCacheTensorRole::KPOOL_TAIL ||
+          tensor.packing < CachePacking::PLAIN ||
+          tensor.packing > CachePacking::MERGED_STATE) {
+        return invalid("unknown cache partition tensor binding");
+      }
+      namespaces.insert(tensor.cache_namespace);
+    } else if (tensor.packing != CachePacking::PLAIN) {
+      return invalid("legacy tensor cannot declare packing");
+    }
+    if (!tensor_keys.emplace(tensor_key(tensor)).second) {
       return invalid("cache tensor manifest contains a duplicate tensor key");
     }
     if (std::any_of(tensor.shape.begin(),
@@ -321,6 +552,9 @@ Status validate_worker_cache_layout(const WorkerCacheLayoutManifest& manifest) {
       return coverage_status;
     }
   }
+  if (namespaces.size() != manifest.partitions.size()) {
+    return invalid("cache partition namespace has no registered tensors");
+  }
   return Status();
 }
 
@@ -349,12 +583,25 @@ void cache_layout_to_proto(const WorkerCacheLayoutManifest& manifest,
   coordinates->set_kv_split_rank(manifest.coordinates.kv_split_rank);
   coordinates->set_kv_split_size(manifest.coordinates.kv_split_size);
 
+  for (const auto& [ns, partition] : manifest.partitions) {
+    auto* wire = proto_manifest->add_partitions();
+    wire->set_cache_namespace(static_cast<proto::CacheNamespace>(ns));
+    partition_to_proto(partition, wire);
+  }
   proto_manifest->mutable_tensors()->Reserve(
       static_cast<int32_t>(manifest.tensors.size()));
   for (const CacheTensorManifest& tensor : manifest.tensors) {
     proto::CacheTensorManifest* proto_tensor = proto_manifest->add_tensors();
-    proto_tensor->set_cache_namespace(
-        static_cast<proto::CacheNamespace>(tensor.cache_namespace));
+    if (manifest.schema_version == kCacheLayoutSchemaVersion) {
+      proto_tensor->set_packing(
+          static_cast<proto::KVCacheAllocation::Storage::Packing>(
+              tensor.packing));
+    }
+    if (manifest.schema_version == kCacheLayoutSchemaVersion ||
+        tensor.cache_namespace != CacheNamespace::MAIN) {
+      proto_tensor->set_cache_namespace(
+          static_cast<proto::CacheNamespace>(tensor.cache_namespace));
+    }
     proto_tensor->set_layer_id(tensor.layer_id);
     proto_tensor->set_role(tensor.role);
     proto_tensor->set_group_id(tensor.group_id);
@@ -387,7 +634,20 @@ Status cache_layout_from_proto(
   if (manifest == nullptr) {
     return invalid("cache layout output must not be null");
   }
+  if (has_unknown_fields(proto_manifest) ||
+      has_unknown_fields(proto_manifest.coordinates())) {
+    return invalid("unknown cache layout or parallel coordinate fields");
+  }
   manifest->schema_version = proto_manifest.schema_version();
+  const bool legacy =
+      manifest->schema_version == kLegacyCacheLayoutSchemaVersion;
+  manifest->partitions.clear();
+  for (const auto& partition : proto_manifest.partitions()) {
+    const Status status = partition_from_proto(partition, manifest);
+    if (!status.ok()) {
+      return status;
+    }
+  }
   manifest->incarnation_id = proto_manifest.incarnation_id();
   manifest->layout_generation = proto_manifest.layout_generation();
   manifest->fingerprint = proto_manifest.fingerprint();
@@ -419,7 +679,16 @@ Status cache_layout_from_proto(
     if (!proto::CacheNamespace_IsValid(proto_tensor.cache_namespace())) {
       return invalid("cache tensor contains an unknown namespace");
     }
+    if (has_unknown_fields(proto_tensor) ||
+        (legacy && proto_tensor.has_packing()) ||
+        (!legacy &&
+         (!proto_tensor.has_cache_namespace() || !proto_tensor.has_packing() ||
+          !proto::KVCacheAllocation::Storage::Packing_IsValid(
+              proto_tensor.packing())))) {
+      return invalid("unknown or incomplete cache tensor format");
+    }
     CacheTensorManifest tensor;
+    tensor.packing = static_cast<CachePacking>(proto_tensor.packing());
     tensor.cache_namespace =
         static_cast<CacheNamespace>(proto_tensor.cache_namespace());
     tensor.layer_id = proto_tensor.layer_id();
@@ -436,7 +705,9 @@ Status cache_layout_from_proto(
     tensor.contiguous = proto_tensor.contiguous();
     tensor.resource_count = proto_tensor.resource_count();
     tensor.physical_rows_per_resource =
-        std::max<uint64_t>(proto_tensor.physical_rows_per_resource(), 1);
+        legacy
+            ? std::max<uint64_t>(proto_tensor.physical_rows_per_resource(), 1)
+            : proto_tensor.physical_rows_per_resource();
     tensor.resource_stride_bytes = proto_tensor.resource_stride_bytes();
     tensor.buffer_bytes = proto_tensor.buffer_bytes();
     tensor.block_token_capacity = proto_tensor.block_token_capacity();

@@ -23,19 +23,10 @@ limitations under the License.
 #include <vector>
 
 #include "core/kv_cache/block/block.h"
+#include "core/kv_cache/layout/cache_layout_types.h"
 #include "core/kv_cache/layout/kv_cache_tensor_role.h"
 
 namespace xllm {
-
-// Pinned to KVCacheAllocation.Storage.Packing on the worker wire.
-enum class CachePacking : int8_t {
-  PLAIN = 0,
-  NZ = 1,
-  MLA_C8 = 2,
-  MLA_CONCAT = 3,
-  KPOOL = 4,
-  MERGED_STATE = 5,
-};
 
 // A view narrows the last dimension in elements and retains the parent strides.
 struct CacheTensorView {

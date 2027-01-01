@@ -79,19 +79,6 @@ struct CacheLayoutOptions {
   std::optional<int64_t> kpool_tail_len;
 };
 
-// Layer IDs are local to the adapted model. A top-k producer need not own
-// index storage: V4.1 reindex layers read the preceding KV producer's keys.
-struct LayerCacheLayout {
-  std::optional<int32_t> kv_source;
-  std::optional<int32_t> topk_source;
-  bool owns_index = false;
-  bool reindex = false;
-  // Only a grouped history owner has a nonzero ratio here.
-  int32_t history_ratio = 0;
-  // Recurrent states are replicated across layerwise split ranks.
-  std::optional<int32_t> owner_rank;
-};
-
 // Validated model cache contents and physical costs per logical unit. Capacity
 // selection consumes these costs; neither layer ownership nor packing depends
 // on a previously allocated tensor shape or pool count.

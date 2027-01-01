@@ -314,6 +314,10 @@ ModelCacheLayout::ModelCacheLayout(const ModelArgs& args,
   tensor_layout_context_.linear_key_head_dim = linear_key_head_dim_;
   tensor_layout_context_.linear_value_head_dim = linear_value_head_dim_;
   tensor_layout_context_.enable_mla = enable_mla_;
+  if (enable_mla_) {
+    tensor_layout_context_.kv_lora_rank = args.kv_lora_rank();
+    tensor_layout_context_.qk_rope_head_dim = args.qk_rope_head_dim();
+  }
 #if defined(USE_MLU) || defined(USE_ILU)
   tensor_layout_context_.head_major_layout = true;
 #endif

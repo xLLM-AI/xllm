@@ -20,6 +20,7 @@ option cc_enable_arenas = true;
 option cc_generic_services = true;
 
 import "common.proto";
+import "kv_cache.proto";
 
 message SessionInfo {
   string addr = 1;
@@ -82,8 +83,36 @@ message ParallelCoordinates {
   int32 kv_split_size = 8;
 }
 
+// An empty request is the original Empty RPC and only advertises v1.
+message CacheLayoutRequest {
+  repeated uint32 supported_versions = 1;
+}
+
+// One logical layer table per namespace, independent of rank-local memory.
+// Tensor group IDs bind the table to the existing PD block mappings.
+message CachePartitionManifest {
+  message Layer {
+    optional int32 kv_source = 1;
+    optional int32 topk_source = 2;
+    optional int32 owner_rank = 3;
+    optional bool owns_index = 4;
+    optional bool reindex = 5;
+    optional int32 history_ratio = 6;
+  }
+  optional CacheNamespace cache_namespace = 1;
+  optional string checkpoint_id = 2;
+  optional int32 layerwise_split_size = 3;
+  optional int32 sliding_window = 4;
+  optional int32 prefix_checkpoint_ratio = 5;
+  optional bool mla = 6;
+  // Packed and padded rows can have equal byte widths but different slices.
+  optional int64 kv_lora_rank = 7;
+  optional int64 qk_rope_head_dim = 8;
+  repeated Layer layers = 9;  // Indexed by model-local layer ID.
+}
+
 message CacheTensorManifest {
-  CacheNamespace cache_namespace = 1;
+  optional CacheNamespace cache_namespace = 1;
   int64 layer_id = 2;
   int32 role = 3;
   int32 group_id = 4;
@@ -101,6 +130,7 @@ message CacheTensorManifest {
   bool contiguous = 16;
   bool explicit_resource_offsets = 17;
   uint64 physical_rows_per_resource = 18;
+  optional KVCacheAllocation.Storage.Packing packing = 19;
 }
 
 message WorkerCacheLayoutManifest {
@@ -115,6 +145,7 @@ message WorkerCacheLayoutManifest {
   uint32 listen_port = 9;
   ParallelCoordinates coordinates = 10;
   repeated CacheTensorManifest tensors = 11;
+  repeated CachePartitionManifest partitions = 12;  // Required since v2.
 }
 
 message VirtualKVCacheOffsetsRequest {
@@ -145,7 +176,8 @@ service MooncakeTransferEngineService {
   rpc OpenSession(SessionInfo) returns (Status) {}
   rpc CloseSession(SessionInfo) returns (Status) {}
   rpc SetCachePeer(CachePeerRequest) returns (Status) {}
-  rpc GetCacheLayoutManifest(Empty) returns (WorkerCacheLayoutManifest) {}
+  rpc GetCacheLayoutManifest(CacheLayoutRequest)
+      returns (WorkerCacheLayoutManifest) {}
   rpc GetVirtualKVCacheOffsets(VirtualKVCacheOffsetsRequest)
       returns (VirtualKVCacheOffsetsResponse) {}
 }

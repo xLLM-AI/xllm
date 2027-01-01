@@ -16,7 +16,9 @@ limitations under the License.
 #pragma once
 
 #include <cstdint>
+#include <map>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "common/types.h"
@@ -25,7 +27,8 @@ limitations under the License.
 
 namespace xllm {
 
-inline constexpr uint32_t kCacheLayoutSchemaVersion = 1;
+inline constexpr uint32_t kLegacyCacheLayoutSchemaVersion = 1;
+inline constexpr uint32_t kCacheLayoutSchemaVersion = 2;
 
 struct ParallelCoordinates {
   int32_t dp_rank = 0;
@@ -62,10 +65,29 @@ struct CacheTensorManifest {
   // stride.
   bool explicit_resource_offsets = false;
   LogicalShardDescriptor shard;
+  CachePacking packing = CachePacking::PLAIN;
 };
 
-struct WorkerCacheLayoutManifest {
-  uint32_t schema_version = kCacheLayoutSchemaVersion;
+// The producer schedule includes consumers without physical tensors. Local
+// partition ordinals and speculative scratch rows are not part of this
+// contract.
+struct CachePartitionManifest {
+  std::string checkpoint_id;
+  int32_t layerwise_split_size = 1;
+  int32_t sliding_window = 0;
+  int32_t prefix_checkpoint_ratio = 0;
+  int64_t kv_lora_rank = 0;
+  int64_t qk_rope_head_dim = 0;
+  bool mla = false;
+  std::vector<LayerCacheLayout> layers;
+
+  friend bool operator==(const CachePartitionManifest&,
+                         const CachePartitionManifest&) = default;
+};
+
+class WorkerCacheLayoutManifest final {
+ public:
+  uint32_t schema_version = kLegacyCacheLayoutSchemaVersion;
   std::string incarnation_id;
   uint64_t layout_generation = 0;
   std::string fingerprint;
@@ -76,11 +98,19 @@ struct WorkerCacheLayoutManifest {
   uint16_t listen_port = 0;
   ParallelCoordinates coordinates;
   std::vector<CacheTensorManifest> tensors;
+  std::map<CacheNamespace, CachePartitionManifest> partitions;
+
+  bool supports_version(uint32_t version) const;
+  Status validate_peer(const WorkerCacheLayoutManifest& peer) const;
+  // Only project a private handshake snapshot, never the registered layout.
+  bool select_version(uint32_t version);
 };
 
 struct CacheRegistrationContext {
   ParallelCoordinates coordinates;
   CacheTensorLayoutContext tensor_layout;
+  CachePartitionManifest partition;
+  std::map<std::pair<int32_t, int32_t>, CachePacking> packing;
   std::string fingerprint;
   std::string backend;
   std::string layout_family;

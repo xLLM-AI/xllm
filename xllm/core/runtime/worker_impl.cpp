@@ -34,6 +34,7 @@ limitations under the License.
 #include <c10/cuda/CUDACachingAllocator.h>
 #endif
 
+#include <filesystem>
 #include <future>
 #include <memory>
 #include <numeric>
@@ -56,6 +57,7 @@ limitations under the License.
 #include "core/framework/config/speculative_config.h"
 #include "core/framework/eplb/eplb_utils.h"
 #include "core/framework/model/model_args.h"
+#include "core/framework/model/model_path.h"
 #include "core/framework/model/seq_lens.h"
 #include "core/framework/speculative/draft_config.h"
 #include "core/kv_cache/layout/kv_cache_estimation.h"
@@ -160,6 +162,30 @@ bool is_dp_driver(const ParallelArgs& parallel_args) {
                           (parallel_args.dp_size() * parallel_args.cp_size());
   return parallel_args.dp_size() > 1 &&
          parallel_args.rank() % (tp_size * parallel_args.cp_size()) == 0;
+}
+
+std::string cache_checkpoint_id(const ModelContext& context) {
+  // Use the same repository and version as the model API. Mount points may
+  // differ between workers, and an explicit model alias may span versions.
+  const auto path =
+      std::filesystem::path(context.get_model_path()).lexically_normal();
+  const auto& model_id = context.get_model_id();
+  const bool has_alias =
+      !model_id.empty() && !std::filesystem::path(model_id).is_absolute();
+  if (!has_alias && !path.has_relative_path()) {
+    return {};
+  }
+  std::string id;
+  auto append = [&id](const std::string& field) {
+    id.append(std::to_string(field.size())).push_back(':');
+    id.append(field);
+  };
+  append(has_alias ? model_id : "");
+  if (path.has_relative_path()) {
+    append(util::get_model_repository_name(path));
+    append(util::get_model_name(path));
+  }
+  return id;
 }
 
 }  // namespace
@@ -390,12 +416,17 @@ void WorkerImpl::allocate_kv_cache(const KVCacheAllocation& allocation,
                                    std::shared_ptr<KVTransfer> transfer) {
   kv_transfer_ = std::move(transfer);
   allocate_kv_cache_storage(allocation, kv_transfer_ != nullptr, &layout);
+  if (kv_transfer_) {
+    register_kv_transfer(allocation.shape);
+  }
   status_ = Status::READY;
 }
 
 void WorkerImpl::register_kv_transfer(const KVCacheShape& kv_cache_shape) {
-  kv_transfer_->configure_cache_layout(parallel_args_, *cache_layout_);
-  kv_transfer_->register_kv_cache(kv_caches_, kv_cache_shape, dtype_);
+  kv_transfer_->configure_cache_layout(
+      parallel_args_, *cache_layout_, cache_checkpoint_id(context_));
+  kv_transfer_->register_kv_cache(
+      kv_caches_, kv_cache_shape, dtype_, options_.cache_namespace());
 }
 
 bool WorkerImpl::allocate_kv_cache_with_transfer(

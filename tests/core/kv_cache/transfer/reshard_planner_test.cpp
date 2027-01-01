@@ -1970,6 +1970,126 @@ TEST(RequestRegionBinderTest, RejectsExplicitOffsetOutsideManifestBuffer) {
   EXPECT_TRUE(regions.empty());
 }
 
+TEST(CacheLayoutTest, LegacyDefaultsCannotMaskMissingPartitionMetadata) {
+  auto layout = make_head_manifest(0, 1, 1, 3, "source");
+  layout.tensors.front().group_id = cache_group_id(BlockType::KV);
+  proto::WorkerCacheLayoutManifest wire;
+  cache_layout_to_proto(layout, &wire);
+  wire.mutable_tensors(0)->clear_cache_namespace();
+  wire.mutable_tensors(0)->clear_physical_rows_per_resource();
+  WorkerCacheLayoutManifest decoded;
+  ASSERT_TRUE(cache_layout_from_proto(wire, &decoded).ok());
+  EXPECT_EQ(decoded.tensors.front().cache_namespace, CacheNamespace::MAIN);
+  EXPECT_EQ(decoded.tensors.front().physical_rows_per_resource, 1U);
+
+  layout.schema_version = kCacheLayoutSchemaVersion;
+  layout.partitions[CacheNamespace::MAIN].layers.emplace_back().kv_source = 0;
+  EXPECT_TRUE(layout.validate_peer(decoded).ok());
+  layout.tensors.front().packing = CachePacking::NZ;
+  EXPECT_FALSE(layout.select_version(kLegacyCacheLayoutSchemaVersion));
+  EXPECT_FALSE(decoded.validate_peer(layout).ok());
+  cache_layout_to_proto(layout, &wire);
+  ASSERT_TRUE(cache_layout_from_proto(wire, &decoded).ok());
+  EXPECT_EQ(decoded.tensors.front().packing, CachePacking::NZ);
+  EXPECT_EQ(decoded.partitions, layout.partitions);
+
+  auto incomplete = wire;
+  incomplete.mutable_tensors(0)->clear_cache_namespace();
+  EXPECT_FALSE(cache_layout_from_proto(incomplete, &decoded).ok());
+  incomplete = wire;
+  incomplete.mutable_tensors(0)->clear_physical_rows_per_resource();
+  EXPECT_FALSE(cache_layout_from_proto(incomplete, &decoded).ok());
+  incomplete = wire;
+  incomplete.mutable_tensors(0)->clear_packing();
+  EXPECT_FALSE(cache_layout_from_proto(incomplete, &decoded).ok());
+  incomplete = wire;
+  incomplete.set_schema_version(kLegacyCacheLayoutSchemaVersion);
+  EXPECT_FALSE(cache_layout_from_proto(incomplete, &decoded).ok());
+  incomplete = wire;
+  incomplete.set_schema_version(99);
+  EXPECT_FALSE(cache_layout_from_proto(incomplete, &decoded).ok());
+  incomplete = wire;
+  *incomplete.add_partitions() = wire.partitions(0);
+  EXPECT_FALSE(cache_layout_from_proto(incomplete, &decoded).ok());
+  auto* layer = wire.mutable_partitions(0)->mutable_layers(0);
+  layer->GetReflection()->MutableUnknownFields(layer)->AddVarint(100, 1);
+  EXPECT_FALSE(cache_layout_from_proto(wire, &decoded).ok());
+}
+
+TEST(ReshardPlannerTest,
+     RejectsDifferentProducersWithIdenticalPhysicalStorage) {
+  auto source = make_native_pull_mla_manifest(0, "source", 3);
+  source.schema_version = kCacheLayoutSchemaVersion;
+  auto& partition = source.partitions[CacheNamespace::MAIN];
+  partition.checkpoint_id = "checkpoint-a";
+  partition.mla = true;
+  partition.kv_lora_rank = 512;
+  partition.qk_rope_head_dim = 64;
+  partition.layers.resize(3);
+  for (int32_t id = 0; id < 3; ++id) {
+    auto& layer = partition.layers[id];
+    layer.kv_source = id;
+    layer.owns_index = id != 1;
+    layer.topk_source = id == 1 ? 0 : id;
+  }
+  for (auto& tensor : source.tensors) {
+    tensor.group_id = cache_group_id(BlockType::KV);
+  }
+  proto::WorkerCacheLayoutManifest wire;
+  cache_layout_to_proto(source, &wire);
+  WorkerCacheLayoutManifest destination;
+  ASSERT_TRUE(cache_layout_from_proto(wire, &destination).ok());
+  ASSERT_EQ(destination.partitions, source.partitions);
+  destination.addr = "destination";
+  ReshardPlanner planner;
+  ReshardPlanTemplate plan;
+  ASSERT_TRUE(planner.build_native_pull_plan(destination, source, &plan).ok());
+  ASSERT_FALSE(plan.regions.empty());
+
+  auto& peer = destination.partitions.at(CacheNamespace::MAIN);
+  peer.layers[1].topk_source.reset();
+  EXPECT_FALSE(planner.build_native_pull_plan(destination, source, &plan).ok());
+  EXPECT_TRUE(plan.regions.empty());
+  peer = partition;
+  ASSERT_TRUE(planner.build_outgoing_plan(source, destination, &plan).ok());
+  ASSERT_FALSE(plan.regions.empty());
+  peer.layers[1].kv_source = 0;
+  EXPECT_FALSE(planner.build_outgoing_plan(source, destination, &plan).ok());
+  EXPECT_TRUE(plan.regions.empty());
+  peer = partition;
+  peer.checkpoint_id = "checkpoint-b";
+  EXPECT_FALSE(planner.build_outgoing_plan(source, destination, &plan).ok());
+  peer = partition;
+  peer.kv_lora_rank = 448;
+  peer.qk_rope_head_dim = 128;
+  EXPECT_FALSE(planner.build_outgoing_plan(source, destination, &plan).ok());
+  peer = partition;
+  destination.tensors.front().packing = CachePacking::NZ;
+  EXPECT_FALSE(planner.build_outgoing_plan(source, destination, &plan).ok());
+}
+
+TEST(ReshardPlannerTest, NegotiatesCompactStateAcrossTpAndScratchRows) {
+  auto source =
+      make_ssm_manifest(0, 1, 4, 3, "source", /*checkpoint_stride=*/1);
+  auto destination =
+      make_ssm_manifest(0, 2, 4, 5, "destination", /*checkpoint_stride=*/3);
+  for (auto* layout : {&source, &destination}) {
+    layout->schema_version = kCacheLayoutSchemaVersion;
+    layout->tensors.front().group_id = cache_group_id(BlockType::LINEAR);
+    auto& partition = layout->partitions[CacheNamespace::MAIN];
+    partition.layers.resize(1);
+    partition.checkpoint_id = "checkpoint-a";
+  }
+  ReshardPlanner planner;
+  std::vector<size_t> selected;
+  ASSERT_TRUE(planner.select_sources({source}, destination, &selected).ok());
+  ASSERT_EQ(selected.size(), 1U);
+  destination.partitions.at(CacheNamespace::MAIN).checkpoint_id =
+      "checkpoint-b";
+  EXPECT_FALSE(planner.select_sources({source}, destination, &selected).ok());
+  EXPECT_TRUE(selected.empty());
+}
+
 TEST(CacheLayoutTest, ManifestProtoRoundTripPreservesLayoutIdentityAndSpans) {
   WorkerCacheLayoutManifest original = make_head_manifest(0, 1, 1, 3, "source");
   original.incarnation_id = "restart-safe-incarnation";
