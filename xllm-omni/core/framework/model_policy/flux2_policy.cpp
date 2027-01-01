@@ -18,7 +18,7 @@ limitations under the License.
 #include <cmath>
 #include <cstdint>
 
-#include "xllm-omni/core/framework/config/dit_config.h"
+#include "xllm-omni/core/framework/config/dit_kernel_config.h"
 #include "xllm-omni/core/framework/model_context/dit_model_context.h"
 #include "xllm-omni/core/framework/model_policy/dit_model_policy.h"
 #include "xllm-omni/core/framework/model_policy/registry.h"
@@ -35,10 +35,10 @@ class Flux2Policy final : public DiTModelPolicy {
   void configure_pipeline(const DiTModelContext& context,
                           DiTPipelineOptions& /*options*/) const override {
     require_eager_single_request("Python FLUX.2");
-    const DiTConfig& config = DiTConfig::get_instance();
+    const auto& kernel_config = DiTKernelConfig::get_instance();
     const DiTParallelArgs& parallel = context.parallel;
-    CHECK(!config.dit_laser_attention_enabled() &&
-          !config.dit_sparse_attention_enabled())
+    CHECK(!kernel_config.dit_laser_attention_enabled() &&
+          !kernel_config.dit_sparse_attention_enabled())
         << "Python FLUX.2 requires dense attention";
     CHECK(parallel.world_size == parallel.sizes.tp && parallel.sizes.vae == 1 &&
           parallel.sizes.text_encoder_tp == 1 &&

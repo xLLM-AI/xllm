@@ -45,7 +45,7 @@ Set **xLLM Server** to the server's `--model_id` and base URL, for example
 
 Follow the [MiniMax-H3 cookbook](../../../docs/src/content/docs/en/cookbook/diffusion_models/minimax/minimax_h3.md#comfyui-server-mode)
 to start `xllm serve`, prepare the text encoder and submit an example workflow.
-Use `--model_impl=python` and `--dit_h3_task_type=fl2va` without keyframes.
+Use `--model_impl=python` and `--dit_minimax_h3_task_type=fl2va` without keyframes.
 Both workflows send precomputed conditioning, so the server can run without
 a text encoder.
 

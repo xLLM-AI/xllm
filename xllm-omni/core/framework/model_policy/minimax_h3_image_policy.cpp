@@ -18,7 +18,7 @@ limitations under the License.
 #include <algorithm>
 #include <cstdint>
 
-#include "xllm-omni/core/framework/config/dit_config.h"
+#include "xllm-omni/core/framework/config/dit_kernel_config.h"
 #include "xllm-omni/core/framework/model_context/dit_model_context.h"
 #include "xllm-omni/core/framework/model_policy/dit_model_policy.h"
 #include "xllm-omni/core/framework/model_policy/registry.h"
@@ -45,7 +45,7 @@ class MiniMaxH3ImagePolicy final : public DiTModelPolicy {
           (parallel.world_size == 1 ||
            (parallel.vae != nullptr && parallel.world != nullptr)))
         << "MiniMax-H3-Image requires the configured TP, SP and VAE groups";
-    CHECK(!DiTConfig::get_instance().dit_sparse_attention_enabled())
+    CHECK(!DiTKernelConfig::get_instance().dit_sparse_attention_enabled())
         << "MiniMax-H3-Image requires dense attention";
     CHECK(context.loader.get_quant_args("transformer").quant_method().empty())
         << "MiniMax-H3-Image requires floating point weights";

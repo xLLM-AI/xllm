@@ -37,7 +37,7 @@ export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 
 xllm serve \
   --nnodes="$N" --model="$MODEL_PATH" --model_id=minimax-h3 \
-  --model_impl=python --dit_h3_task_type=fl2va \
+  --model_impl=python --dit_minimax_h3_task_type=fl2va \
   --tp_size="$TP" --sp_size="$SP" --cfg_size=1 \
   --vae_size="$N" --text_encoder_tp_size="$N" \
   --max_seqs_per_batch=1 --enable_rolling_load=false --enable_graph=false \
@@ -124,7 +124,7 @@ curl http://127.0.0.1:8000/v1/videos -H 'Content-Type: application/json' \
 `GET /v1/videos/{id}/content?index=0&wait=true` 等待并下载结果。
 `DELETE /v1/videos/{id}` 请求取消或删除已结束的任务。运行中的任务在去噪第 0、1、3 步、每隔 4 至 8 步（取决于总步数和卡数）以及解码前检查取消状态。
 结果最多保留一小时，达到 64 个任务或 1 GiB MP4
-上限时提前淘汰。任务需匹配部署的 `--dit_h3_task_type`。原始提示词接口默认每帧最多
+上限时提前淘汰。任务需匹配部署的 `--dit_minimax_h3_task_type`。原始提示词接口默认每帧最多
 1,032,192 像素（`--dit_generation_image_area_max`）。生成 1344x768 的 15 秒视频时，
 为每个 worker 设置 `--output_shm_size=1100` MiB 或关闭共享内存。
 
@@ -240,7 +240,7 @@ Python 组图开启 Cache-DiT 时保持 `--enable_graph=false --enable_rolling_l
 ## Ref2VA RainFusion
 
 保留 `transformer_ref` 权重，安装 TileLang，确保 `bisheng` 在 `PATH` 中。
-910B2 使用 4 卡 TP2/SP2 或上述任一 8 卡配置。设置 `--dit_h3_task_type=ref2va`、
+910B2 使用 4 卡 TP2/SP2 或上述任一 8 卡配置。设置 `--dit_minimax_h3_task_type=ref2va`、
 `--dit_minimax_h3_rainfusion_enabled=true`，关闭 Laser、通用稀疏注意力、FP16 视频 VAE 和 VAE 解码器分区。
 
 使用配套的 Ref2VA 编码器处理提示词和参考素材，按相同顺序在 `input.media_sources` 中发送，
