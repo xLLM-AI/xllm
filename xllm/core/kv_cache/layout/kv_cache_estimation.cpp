@@ -349,8 +349,8 @@ KVCacheCapacity KVCacheEstimator::estimate(
   const int32_t cp_size = single_rank ? 1 : options.cp_size();
   estimate_options.kv_split_size =
       options.kv_split_size() > 0 ? options.kv_split_size() : cp_size;
-  if (cp_size > 1 && estimate_options.kv_split_size > 1 &&
-      Platform::is_npu() && !model_args_.enable_mla() &&
+  if (cp_size > 1 && estimate_options.kv_split_size > 1 && Platform::is_npu() &&
+      !model_args_.enable_mla() &&
       ModelConfig::is_python_model_impl(options.model_impl())) {
     // Dense CP decode holds one layer of gathered KV plus its local input.
     int64_t layers = 0;
@@ -359,7 +359,8 @@ KVCacheCapacity KVCacheEstimator::estimate(
     }
     if (layers > 0) {
       estimate_options.cache_size_in_bytes =
-          estimate_options.cache_size_in_bytes / (layers + cp_size + 1) * layers;
+          estimate_options.cache_size_in_bytes / (layers + cp_size + 1) *
+          layers;
     }
   }
   estimate_options.world_size = single_rank ? 1 : context.world_size;

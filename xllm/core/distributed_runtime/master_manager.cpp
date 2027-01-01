@@ -87,7 +87,8 @@ Status MasterManager::fork_master(Options options) {
   }
   ResolvedModel model;
   try {
-    model = resolve_checkpoint_model(options.model_path(), !options.multimodal());
+    model =
+        resolve_checkpoint_model(options.model_path(), !options.multimodal());
   } catch (const std::exception&) {
     return {StatusCode::INVALID_ARGUMENT, "Invalid fork model configuration"};
   }

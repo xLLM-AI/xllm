@@ -698,12 +698,12 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
     def _prepare_dense_cp_pages(self, blocks: torch.Tensor, cp_size: int, split_size: int) -> None:
         if not any(self._kv_seq_lens):
             return
-        width = self.page_size * split_size
-        counts = [(length + width - 1) // width for length in self._kv_seq_lens]
+        tokens_per_block = self.page_size * split_size
+        counts = [(length + tokens_per_block - 1) // tokens_per_block for length in self._kv_seq_lens]
         blocks = blocks[:, : max(counts)]
         valid = torch.arange(blocks.size(1), device=self.device) < blocks.new_tensor(counts)[:, None]
         valid &= blocks >= 0
-        unique, inverse = torch.unique(blocks[valid], return_inverse=True)
+        unique, inverse = cast("tuple[torch.Tensor, torch.Tensor]", blocks[valid].unique(return_inverse=True))
         # Replicas of the same KV owner send disjoint, equally sized chunks.
         replicas = cp_size // split_size
         chunk = (unique.numel() + replicas - 1) // replicas

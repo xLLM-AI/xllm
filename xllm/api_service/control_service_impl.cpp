@@ -42,7 +42,8 @@ Status ControlServiceImpl::fork_master(const proto::MasterInfos& request) {
   const auto id_path =
       std::filesystem::path(request.model_path()).lexically_normal();
   if (id_path == id_path.root_path()) {
-    return {StatusCode::INVALID_ARGUMENT, "Failed to parse fork master request"};
+    return {StatusCode::INVALID_ARGUMENT,
+            "Failed to parse fork master request"};
   }
   Options options = primary;
   options.model_id(util::get_model_name(id_path)).nnodes(nnodes).dp_size(dp);
