@@ -15,6 +15,7 @@ limitations under the License.
 
 #include <gtest/gtest.h>
 #include <torch/torch.h>
+#include <torch_npu/csrc/core/npu/NPUFunctions.h>
 #include <torch_npu/csrc/core/npu/NPUGuard.h>
 #include <torch_npu/csrc/core/npu/NPUStream.h>
 
@@ -328,6 +329,31 @@ TEST_F(GreedyPrefixVerifyTest, UsesTheInputDevicesCurrentStream) {
   const torch::Tensor bonus = torch::tensor({{44}}, i32_);
   expect_matches(draft, target, bonus);
   EXPECT_EQ(aclrtSynchronizeStream(stream.stream()), ACL_SUCCESS);
+}
+
+TEST_F(GreedyPrefixVerifyTest, RestoresCallerDeviceAndBothStreams) {
+  if (c10_npu::device_count() < 2) {
+    GTEST_SKIP() << "Cross-device launch requires two NPUs";
+  }
+  const auto input_stream =
+      c10_npu::getStreamFromPool(/*isHighPriority=*/false, device_.index());
+  const c10_npu::NPUStreamGuard input_guard(input_stream);
+  const auto draft = torch::tensor({{2, 3, 6}}, i32_);
+  const auto target = torch::tensor({{2, 4, 6}}, i32_);
+  const auto bonus = torch::tensor({{9}}, i32_);
+
+  const torch::Device caller{"npu:1"};
+  const c10_npu::NPUGuard caller_guard(caller);
+  const auto caller_stream = c10_npu::getCurrentNPUStream();
+  const auto result = greedy_prefix_verify(draft, target, bonus);
+
+  EXPECT_EQ(c10_npu::current_device(), caller.index());
+  EXPECT_EQ(c10_npu::getCurrentNPUStream().id(), caller_stream.id());
+  EXPECT_EQ(c10_npu::getCurrentNPUStream(device_.index()).id(),
+            input_stream.id());
+  EXPECT_EQ(result.device(), device_);
+  EXPECT_TRUE(torch::equal(result.cpu(),
+                           torch::tensor({{2, 4, -1, -1}}, torch::kInt32)));
 }
 
 TEST_F(GreedyPrefixVerifyTest, RejectsMetadataOutsideInt32BeforeAllocation) {
