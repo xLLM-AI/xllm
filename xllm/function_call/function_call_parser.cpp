@@ -102,7 +102,7 @@ std::string FunctionCallParser::get_parser_auto(const std::string& parser,
         return key;
       }
     }
-    LOG(FATAL) << "Unsupported model type for auto tool call parser: "
+    LOG(ERROR) << "Unsupported model type for auto tool call parser: "
                << model_type << ". Supported model types are: "
                << get_auto_paser_map_supported();
     return "";

@@ -24,7 +24,6 @@ limitations under the License.
 #include "core/distributed_runtime/llm_master.h"
 #include "core/distributed_runtime/master.h"
 #include "core/framework/config/load_config.h"
-#include "core/framework/model_loader/hf_model_config.h"
 
 namespace xllm {
 namespace {
@@ -82,13 +81,6 @@ Status MasterManager::fork_master(Options options) {
   if (!LoadConfig::get_instance().enable_vmm_weights()) {
     return {StatusCode::UNKNOWN,
             "fork master requires --enable_vmm_weights=true"};
-  }
-  if (options.multimodal()) {
-    const auto model = resolve_checkpoint_model(options.model_path(), false);
-    if (model.multimodal && !options.uses_python_model()) {
-      return {StatusCode::UNKNOWN, "Cannot fork native multimodal weights"};
-    }
-    options.multimodal(model.multimodal);
   }
   static std::atomic<int64_t> server_idx{1};
   options.server_idx() = server_idx.fetch_add(1, std::memory_order_relaxed);

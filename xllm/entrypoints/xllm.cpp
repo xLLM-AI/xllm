@@ -21,13 +21,12 @@ limitations under the License.
 #include <string>
 #include <utility>
 
+#include "api_service/model_parsers.h"
 #include "core/distributed_runtime/llm_master.h"
 #include "core/framework/config/config_utils.h"
 #include "core/framework/config/load_config.h"
 #include "core/framework/config/model_config.h"
 #include "core/framework/model_loader/hf_model_config.h"
-#include "function_call/function_call_parser.h"
-#include "parser/reasoning_parser.h"
 #include "server/server_startup.h"
 #include "server/xllm_server.h"
 
@@ -41,14 +40,9 @@ int32_t serve_language_model() {
       resolve_checkpoint_model(model_path, model_config.language_model_only());
   CHECK(!model.model_type.empty())
       << "Missing config.json or model_type in " << model_path;
-  model_config.tool_call_parser(
-      function_call::FunctionCallParser::get_parser_auto(
-          model_config.tool_call_parser(), model.model_type));
-  model_config.reasoning_parser(ReasoningParser::get_parser_auto(
-      model_config.reasoning_parser(), model.model_type));
 
   auto options = prepare_server_options(model);
-  if (!options) {
+  if (!options || !resolve_model_parsers(model.model_type, *options)) {
     return 1;
   }
   if (options->node_rank() == 0) {
