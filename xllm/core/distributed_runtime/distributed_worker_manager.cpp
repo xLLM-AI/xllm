@@ -185,7 +185,8 @@ DistributedWorkerManager::~DistributedWorkerManager() {
   if (collective_server_name_.empty()) {
     return;
   }
-  HealthCheckManager::instance().stop_health_check_thread();
+  HealthCheckManager::instance().unregister_health_checks(
+      collective_server_name_);
 
   XllmServer* collective_server =
       ServerRegistry::get_instance().get_server(collective_server_name_);
@@ -421,6 +422,8 @@ void DistributedWorkerManager::connect_worker_clients(
   shares_fabric_host_storage_ =
       world_size > 1 && collective_service->workers_share_ipc_namespace();
   worker_clients_.reserve(world_size);
+  HealthCheckManager::HealthChecks health_checks;
+  health_checks.reserve(world_size);
   for (int32_t rank = 0; rank < world_size; ++rank) {
     const auto it = worker_addrs_map.find(rank);
     CHECK(it != worker_addrs_map.end())
@@ -433,13 +436,19 @@ void DistributedWorkerManager::connect_worker_clients(
                                        it->second,
                                        devices[rank % each_node_ranks],
                                        std::move(transport));
-    HealthCheckManager::instance().register_health_check(
-        rank, [remote = worker.get()]() { return remote->check_health(); });
+    health_checks.emplace_back(
+        [remote = std::weak_ptr<RemoteWorker>(worker)]() {
+          const auto active_worker = remote.lock();
+          return !active_worker || active_worker->check_health();
+        });
     worker_clients_.push_back(std::move(worker));
   }
-  HealthCheckManager::instance().start_health_check_thread(
+  HealthCheckManager::instance().register_health_checks(
+      collective_server_name_,
+      std::move(health_checks),
       ServiceConfig::get_instance().health_check_interval_ms());
-  LOG(INFO) << "Started cluster health check thread";
+  LOG(INFO) << "Registered worker health checks for "
+            << collective_server_name_;
 }
 
 }  // namespace xllm

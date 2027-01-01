@@ -18,10 +18,12 @@ limitations under the License.
 #include <atomic>
 #include <chrono>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "macros.h"
@@ -33,7 +35,7 @@ namespace xllm {
 // it will set the cluster health status to unhealthy.
 class HealthCheckManager {
  public:
-  using HealthCheckFunc = std::function<bool()>;
+  using HealthChecks = std::vector<std::function<bool()>>;
 
   static HealthCheckManager& instance() {
     static HealthCheckManager manager;
@@ -69,14 +71,14 @@ class HealthCheckManager {
     return unhealthy_reason_;
   }
 
-  // Register a health check function for a worker
-  void register_health_check(int worker_rank, HealthCheckFunc func) {
-    health_checks_[worker_rank] = std::move(func);
-  }
-
-  // Start background health check thread
-  void start_health_check_thread(int interval_ms = 3000) {
-    if (health_check_running_.load()) {
+  // Checks are ordered by worker rank within a collective server.
+  void register_health_checks(const std::string& server_name,
+                              HealthChecks checks,
+                              int interval_ms) {
+    std::lock_guard<std::mutex> lock(checks_mutex_);
+    health_checks_.insert_or_assign(
+        server_name, std::make_shared<const HealthChecks>(std::move(checks)));
+    if (health_check_thread_.joinable()) {
       return;
     }
 
@@ -89,30 +91,43 @@ class HealthCheckManager {
     });
   }
 
-  // Stop background health check thread
-  void stop_health_check_thread() {
+  void unregister_health_checks(const std::string& server_name) {
+    std::lock_guard<std::mutex> lock(checks_mutex_);
+    health_checks_.erase(server_name);
+  }
+
+ private:
+  HealthCheckManager() : is_healthy_(true), health_check_running_(false) {}
+  ~HealthCheckManager() {
     health_check_running_.store(false);
     if (health_check_thread_.joinable()) {
       health_check_thread_.join();
     }
   }
 
- private:
-  HealthCheckManager() : is_healthy_(true), health_check_running_(false) {}
-  ~HealthCheckManager() { stop_health_check_thread(); }
-
   DISALLOW_COPY_AND_ASSIGN(HealthCheckManager);
 
   void check_all_workers() {
-    for (const auto& [rank, check_func] : health_checks_) {
-      if (!check_func()) {
-        {
-          std::lock_guard<std::mutex> lock(reason_mutex_);
-          unhealthy_reason_ =
-              "Worker " + std::to_string(rank) + " disconnected";
+    // Probes may block on RPC. Keep the callbacks alive without locking
+    // registration or teardown while a probe runs.
+    decltype(health_checks_) registered_checks;
+    {
+      std::lock_guard<std::mutex> lock(checks_mutex_);
+      registered_checks = health_checks_;
+    }
+    for (const auto& [server_name, checks] : registered_checks) {
+      for (size_t rank = 0; rank < checks->size(); ++rank) {
+        if ((*checks)[rank]()) {
+          continue;
         }
-        is_healthy_.store(false, std::memory_order_release);
-        return;
+        std::lock_guard<std::mutex> lock(checks_mutex_);
+        const auto current = health_checks_.find(server_name);
+        if (current != health_checks_.end() && current->second == checks) {
+          set_unhealthy("Worker " + std::to_string(rank) + " disconnected");
+          return;
+        }
+        // The server was unregistered or replaced while the RPC was running.
+        break;
       }
     }
   }
@@ -121,7 +136,9 @@ class HealthCheckManager {
   std::atomic<bool> health_check_running_;
   mutable std::mutex reason_mutex_;
   std::string unhealthy_reason_;
-  std::unordered_map<int, HealthCheckFunc> health_checks_;
+  std::mutex checks_mutex_;
+  std::unordered_map<std::string, std::shared_ptr<const HealthChecks>>
+      health_checks_;
   std::thread health_check_thread_;
 };
 
