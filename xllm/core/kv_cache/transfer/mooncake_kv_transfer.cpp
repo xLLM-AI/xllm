@@ -163,7 +163,8 @@ void MooncakeKVTransferBase::initialize() {
 
 void MooncakeKVTransferBase::configure_cache_layout(
     const ParallelArgs& parallel_args,
-    const ModelCacheLayout& model_layout) {
+    const ModelCacheLayout& model_layout,
+    std::string checkpoint_id) {
   CHECK_GT(parallel_args.dp_size(), 0);
   CHECK_GT(parallel_args.cp_size(), 0);
   CHECK_GT(parallel_args.world_size(), 0);
@@ -200,6 +201,31 @@ void MooncakeKVTransferBase::configure_cache_layout(
   context.backend = "cpu";
 #endif
   context.fingerprint = model_layout.fingerprint();
+  auto& partition = context.partition;
+  partition.checkpoint_id = std::move(checkpoint_id);
+  partition.layerwise_split_size = model_layout.layerwise_split_size();
+  partition.mla = model_layout.enable_mla();
+  partition.prefix_checkpoint_ratio = model_layout.prefix_checkpoint_ratio();
+  partition.kv_lora_rank = context.tensor_layout.kv_lora_rank;
+  partition.qk_rope_head_dim = context.tensor_layout.qk_rope_head_dim;
+  if (!model_layout.grouped_partitions().empty()) {
+    partition.sliding_window =
+        model_layout.grouped_partitions().front().sliding_window();
+  }
+  partition.layers.reserve(model_layout.num_layers());
+  for (int32_t id = 0; id < model_layout.num_layers(); ++id) {
+    partition.layers.emplace_back(model_layout.layer(id));
+  }
+  for (const auto& row : model_layout.allocation_rows()) {
+    if (row.packing() != CachePacking::PLAIN) {
+      context.packing.emplace(
+          std::make_pair(
+              cache_group_id(row.pool()),
+              static_cast<int32_t>(
+                  static_cast<KVCacheTensorRole::Value>(row.role()))),
+          row.packing());
+    }
+  }
   pending_registration_context_ = std::move(context);
 }
 
@@ -401,8 +427,17 @@ void MooncakeKVTransferDefault::register_kv_cache(
 void MooncakeKVTransferBase::publish_cache_layout(
     std::vector<CacheTensorManifest> tensor_manifests) {
   CHECK(!tensor_manifests.empty());
-  const auto& registration_context = pending_registration_context_.value();
-  if (tensor_manifests.front().cache_namespace == CacheNamespace::MAIN) {
+  auto& registration_context = pending_registration_context_.value();
+  const auto ns = tensor_manifests.front().cache_namespace;
+  for (auto& tensor : tensor_manifests) {
+    const auto it =
+        registration_context.packing.find({tensor.group_id, tensor.role});
+    if (it != registration_context.packing.end()) {
+      tensor.packing = it->second;
+    }
+  }
+  if (ns == CacheNamespace::MAIN) {
+    local_cache_layout_.partitions.clear();
     local_cache_layout_.tensors = std::move(tensor_manifests);
     local_cache_layout_.schema_version = kCacheLayoutSchemaVersion;
     local_cache_layout_.incarnation_id = incarnation_id_;
@@ -421,6 +456,8 @@ void MooncakeKVTransferBase::publish_cache_layout(
         std::make_move_iterator(tensor_manifests.begin()),
         std::make_move_iterator(tensor_manifests.end()));
   }
+  local_cache_layout_.partitions.emplace(
+      ns, std::move(registration_context.partition));
   pending_registration_context_.reset();
   local_cache_layout_.layout_generation = ++layout_generation_;
   const Status status =

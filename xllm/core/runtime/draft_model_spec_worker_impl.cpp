@@ -396,14 +396,6 @@ void DraftModelSpecWorkerImpl::allocate_draft_kv_cache(
                 shared.tensor_allocator())));
   }
   draft_impl_->allocate_kv_cache(allocation, layout, transfer);
-  if (transfer) {
-    transfer->configure_cache_layout(draft_impl_->context_.get_parallel_args(),
-                                     draft_impl_->cache_layout());
-    transfer->register_kv_cache(draft_impl_->kv_caches(),
-                                shape,
-                                draft_impl_->dtype(),
-                                /*cache_namespace=*/CacheNamespace::SPEC_DRAFT);
-  }
 }
 
 void DraftModelSpecWorkerImpl::prepare_shared_pd_kv_transfer() {

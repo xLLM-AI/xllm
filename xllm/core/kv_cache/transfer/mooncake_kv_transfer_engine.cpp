@@ -392,6 +392,16 @@ Status MooncakeKVTransferState::set_cache_peer(
       cache_peer_links_.erase(existing);
       return Status();
     }
+    if (!local_cache_layout_) {
+      return Status(StatusCode::UNAVAILABLE,
+                    "local cache layout is not registered");
+    }
+    if (identity_matches || mode == CachePeerMode::PLAN_ONLY) {
+      const Status status = local_cache_layout_->validate_peer(peer_manifest);
+      if (!status.ok()) {
+        return status;
+      }
+    }
     if (identity_matches) {
       if (existing->second.mode == mode) {
         return Status();
@@ -409,11 +419,6 @@ Status MooncakeKVTransferState::set_cache_peer(
     }
     local_manifest = local_cache_layout_;
   }
-  if (!local_manifest.has_value()) {
-    return Status(StatusCode::UNAVAILABLE,
-                  "local cache layout is not registered");
-  }
-
   std::optional<ReshardPlanTemplate> plan;
   if (mode == CachePeerMode::ACTIVE) {
     ReshardPlanTemplate active_plan;
@@ -551,6 +556,7 @@ std::string MooncakeKVTransferEngine::initialize() {
 }
 
 bool MooncakeKVTransferEngine::fetch_cache_layout(
+    const proto::CacheLayoutRequest& request,
     uint64_t cluster_id,
     const std::string& remote_addr,
     WorkerCacheLayoutManifest* manifest) {
@@ -562,7 +568,6 @@ bool MooncakeKVTransferEngine::fetch_cache_layout(
                << cluster_id;
     return false;
   }
-  proto::Empty request;
   proto::WorkerCacheLayoutManifest response;
   brpc::Controller controller;
   proto::MooncakeTransferEngineService_Stub stub(channel.get());
@@ -849,19 +854,27 @@ bool MooncakeKVTransferEngine::link_sessions(
     }
   }
 
-  const std::optional<WorkerCacheLayoutManifest> local_manifest =
+  std::optional<WorkerCacheLayoutManifest> local_manifest =
       cache_state_.local_cache_layout();
   if (!local_manifest.has_value()) {
     LOG(ERROR) << "Local cache layout must be registered before linking.";
     return false;
   }
 
+  proto::CacheLayoutRequest request;
+  request.add_supported_versions(local_manifest->schema_version);
+  if (local_manifest->schema_version != kLegacyCacheLayoutSchemaVersion &&
+      local_manifest->supports_version(kLegacyCacheLayoutSchemaVersion)) {
+    request.add_supported_versions(kLegacyCacheLayoutSchemaVersion);
+  }
   std::vector<WorkerCacheLayoutManifest> remote_manifests;
   remote_manifests.reserve(cluster_ids.size());
   for (size_t index = 0; index < cluster_ids.size(); ++index) {
     WorkerCacheLayoutManifest remote_manifest;
-    if (!fetch_cache_layout(
-            cluster_ids[index], remote_addrs[index], &remote_manifest)) {
+    if (!fetch_cache_layout(request,
+                            cluster_ids[index],
+                            remote_addrs[index],
+                            &remote_manifest)) {
       return false;
     }
     remote_manifests.emplace_back(std::move(remote_manifest));
@@ -877,6 +890,13 @@ bool MooncakeKVTransferEngine::link_sessions(
     return false;
   }
 
+  // Selection verified a single source version across every rank. Keep this
+  // negotiated snapshot for SetCachePeer, including rollback and unlink.
+  if (!local_manifest->select_version(
+          remote_manifests.front().schema_version)) {
+    LOG(ERROR) << "No common cache manifest version";
+    return false;
+  }
   const std::unordered_set<size_t> selected_set(selected_indices.begin(),
                                                 selected_indices.end());
   std::vector<size_t> new_indices;
@@ -911,6 +931,8 @@ bool MooncakeKVTransferEngine::link_sessions(
               remote_manifests[index].incarnation_id ||
           peer->second.source_layout_generation !=
               remote_manifests[index].layout_generation ||
+          peer->second.source_manifest.schema_version !=
+              remote_manifests[index].schema_version ||
           peer->second.source_manifest.cluster_id !=
               remote_manifests[index].cluster_id ||
           peer->second.destination_manifest.incarnation_id !=
@@ -1234,7 +1256,7 @@ void MooncakeKVTransferService::SetCachePeer(
 
 void MooncakeKVTransferService::GetCacheLayoutManifest(
     ::google::protobuf::RpcController* controller,
-    const proto::Empty* request,
+    const proto::CacheLayoutRequest* request,
     proto::WorkerCacheLayoutManifest* response,
     ::google::protobuf::Closure* done) {
   brpc::ClosureGuard done_guard(done);
@@ -1242,10 +1264,26 @@ void MooncakeKVTransferService::GetCacheLayoutManifest(
     LOG(ERROR) << "brpc request | response | controller is null";
     return;
   }
-  const std::optional<WorkerCacheLayoutManifest> manifest =
+  std::optional<WorkerCacheLayoutManifest> manifest =
       state_->local_cache_layout();
   if (!manifest.has_value()) {
     LOG(ERROR) << "GetCacheLayoutManifest called before cache registration.";
+    response->Clear();
+    return;
+  }
+  // Unknown request fields must not be mistaken for a legacy Empty request.
+  if (!request->GetReflection()->GetUnknownFields(*request).empty()) {
+    response->Clear();
+    return;
+  }
+  const auto& versions = request->supported_versions();
+  uint32_t selected = versions.empty() ? kLegacyCacheLayoutSchemaVersion : 0;
+  for (const uint32_t version : versions) {
+    if (version > selected && manifest->supports_version(version)) {
+      selected = version;
+    }
+  }
+  if (!manifest->select_version(selected)) {
     response->Clear();
     return;
   }

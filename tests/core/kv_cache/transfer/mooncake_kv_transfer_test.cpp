@@ -149,6 +149,12 @@ WorkerCacheLayoutManifest make_peer_manifest(const std::string& addr,
   return manifest;
 }
 
+void add_main_partition(WorkerCacheLayoutManifest* manifest) {
+  manifest->schema_version = kCacheLayoutSchemaVersion;
+  auto& partition = manifest->partitions[CacheNamespace::MAIN];
+  partition.layers.emplace_back().kv_source = 0;
+}
+
 WorkerCacheLayoutManifest make_pcp_manifest(int32_t tp_rank,
                                             int32_t tp_size,
                                             int32_t cp_rank,
@@ -179,6 +185,8 @@ class RecordingMooncakeTransferEngine final : public MooncakeKVTransferEngine {
   struct PeerCall {
     std::string remote_addr;
     CachePeerMode mode;
+    uint32_t schema_version;
+    bool has_partitions;
   };
 
   struct RegionMoveCall {
@@ -237,9 +245,11 @@ class RecordingMooncakeTransferEngine final : public MooncakeKVTransferEngine {
     return move_memory_regions(remote_addr, regions, opcode);
   }
 
-  bool fetch_cache_layout(uint64_t cluster_id,
+  bool fetch_cache_layout(const proto::CacheLayoutRequest& request,
+                          uint64_t cluster_id,
                           const std::string& remote_addr,
                           WorkerCacheLayoutManifest* manifest) override {
+    EXPECT_FALSE(request.supported_versions().empty());
     ++fetch_cache_layout_calls;
     const auto it = remote_layouts.find(remote_addr);
     if (it == remote_layouts.end() || it->second.cluster_id != cluster_id) {
@@ -286,9 +296,12 @@ class RecordingMooncakeTransferEngine final : public MooncakeKVTransferEngine {
 
   bool set_remote_peer(uint64_t /*cluster_id*/,
                        const std::string& remote_addr,
-                       const WorkerCacheLayoutManifest& /*manifest*/,
+                       const WorkerCacheLayoutManifest& manifest,
                        CachePeerMode mode) override {
-    peer_calls.emplace_back(PeerCall{remote_addr, mode});
+    peer_calls.emplace_back(PeerCall{remote_addr,
+                                     mode,
+                                     manifest.schema_version,
+                                     !manifest.partitions.empty()});
     if (mode == CachePeerMode::ABSENT && remote_addr == failed_absent_peer) {
       return false;
     }
@@ -1788,6 +1801,7 @@ TEST(MooncakeKVTransferEngineTest, LinksAllPcpSourcesWithOneActiveOwner) {
       /*cp_size=*/1,
       "destination",
       /*cluster_id=*/1);
+  add_main_partition(&destination);
   ASSERT_TRUE(core.set_local_cache_layout(destination).ok());
 
   RecordingMooncakeTransferEngine transfer(/*listen_port=*/0,
@@ -1799,20 +1813,31 @@ TEST(MooncakeKVTransferEngineTest, LinksAllPcpSourcesWithOneActiveOwner) {
       const int32_t rank = cp_rank * 2 + tp_rank;
       const std::string addr = "source_" + std::to_string(rank);
       const uint64_t cluster_id = static_cast<uint64_t>(rank + 10);
-      transfer.remote_layouts.emplace(addr,
-                                      make_pcp_manifest(tp_rank,
-                                                        /*tp_size=*/2,
-                                                        cp_rank,
-                                                        /*cp_size=*/4,
-                                                        addr,
-                                                        cluster_id));
+      auto source = make_pcp_manifest(tp_rank,
+                                      /*tp_size=*/2,
+                                      cp_rank,
+                                      /*cp_size=*/4,
+                                      addr,
+                                      cluster_id);
+      add_main_partition(&source);
+      transfer.remote_layouts.emplace(addr, std::move(source));
       cluster_ids.emplace_back(cluster_id);
       remote_addrs.emplace_back(addr);
     }
   }
 
+  auto& replica = transfer.remote_layouts.at(remote_addrs.back())
+                      .partitions.at(CacheNamespace::MAIN);
+  replica.checkpoint_id = "other-checkpoint";
+  EXPECT_FALSE(transfer.link_sessions(cluster_ids, remote_addrs));
+  EXPECT_TRUE(transfer.peer_calls.empty());
+  EXPECT_TRUE(transfer.opened_sessions.empty());
+
+  replica.checkpoint_id.clear();
   ASSERT_TRUE(transfer.link_sessions(cluster_ids, remote_addrs));
   ASSERT_EQ(transfer.peer_calls.size(), 8U);
+  EXPECT_EQ(transfer.peer_calls[0].schema_version, kCacheLayoutSchemaVersion);
+  EXPECT_TRUE(transfer.peer_calls[0].has_partitions);
   EXPECT_EQ(transfer.peer_calls[0].mode, CachePeerMode::ACTIVE);
   for (size_t index = 1; index < transfer.peer_calls.size(); ++index) {
     EXPECT_EQ(transfer.peer_calls[index].mode, CachePeerMode::PLAN_ONLY);
@@ -1911,6 +1936,7 @@ TEST(MooncakeKVTransferEngineTest, LinkFailureRollsBackAttemptedPcpSources) {
       /*cp_size=*/1,
       "rollback-destination",
       /*cluster_id=*/2);
+  add_main_partition(&destination);
   ASSERT_TRUE(core.set_local_cache_layout(destination).ok());
 
   RecordingMooncakeTransferEngine transfer(/*listen_port=*/0,
@@ -1966,6 +1992,10 @@ TEST(MooncakeKVTransferEngineTest, LinkFailureRollsBackAttemptedPcpSources) {
   for (size_t index = 0; index < remote_addrs.size(); ++index) {
     EXPECT_TRUE(
         transfer.close_session(cluster_ids[index], remote_addrs[index]));
+  }
+  for (const auto& call : transfer.peer_calls) {
+    EXPECT_EQ(call.schema_version, kLegacyCacheLayoutSchemaVersion);
+    EXPECT_FALSE(call.has_partitions);
   }
 }
 
@@ -2352,6 +2382,47 @@ std::vector<KVCache> make_mixed_transfer_caches(const torch::Device& device) {
 
 }  // namespace
 
+TEST(MooncakeKVTransferServiceTest, ReturnsNewestCommonManifestVersion) {
+  auto local =
+      make_peer_manifest("source", "manifest-source", /*generation=*/1);
+  add_main_partition(&local);
+  auto& core = MooncakeKVTransferState::get_instance();
+  ASSERT_TRUE(core.set_local_cache_layout(local).ok());
+
+  MooncakeKVTransferService service;
+  brpc::Controller controller;
+  proto::CacheLayoutRequest request;
+  proto::WorkerCacheLayoutManifest response;
+  WorkerCacheLayoutManifest decoded;
+  service.GetCacheLayoutManifest(&controller, &request, &response, nullptr);
+  ASSERT_TRUE(cache_layout_from_proto(response, &decoded).ok());
+  EXPECT_EQ(decoded.schema_version, 1U);
+  EXPECT_TRUE(decoded.partitions.empty());
+
+  request.GetReflection()->MutableUnknownFields(&request)->AddVarint(100, 1);
+  service.GetCacheLayoutManifest(&controller, &request, &response, nullptr);
+  EXPECT_EQ(response.ByteSizeLong(), 0U);
+  request.Clear();
+  request.add_supported_versions(1);
+  request.add_supported_versions(2);
+  service.GetCacheLayoutManifest(&controller, &request, &response, nullptr);
+  ASSERT_TRUE(cache_layout_from_proto(response, &decoded).ok());
+  EXPECT_EQ(decoded.schema_version, 2U);
+  EXPECT_TRUE(decoded.partitions.contains(CacheNamespace::MAIN));
+
+  request.clear_supported_versions();
+  request.add_supported_versions(99);
+  service.GetCacheLayoutManifest(&controller, &request, &response, nullptr);
+  EXPECT_EQ(response.ByteSizeLong(), 0U);
+
+  ++local.layout_generation;
+  local.partitions.at(CacheNamespace::MAIN).checkpoint_id = "checkpoint-a";
+  ASSERT_TRUE(core.set_local_cache_layout(local).ok());
+  request.clear_supported_versions();
+  service.GetCacheLayoutManifest(&controller, &request, &response, nullptr);
+  EXPECT_EQ(response.ByteSizeLong(), 0U);
+}
+
 TEST(MooncakeKVTransferServiceTest, SetCachePeerRejectsUnspecifiedMode) {
   MooncakeKVTransferService service;
   proto::CachePeerRequest request;
@@ -2409,17 +2480,22 @@ TEST(MooncakeKVTransferServiceTest, PlanOnlyBindsAsSuccessfulNoOp) {
 
 TEST(MooncakeKVTransferServiceTest, CachePeerTransitionsAreIdempotent) {
   MooncakeKVTransferState& core = MooncakeKVTransferState::get_instance();
-  const WorkerCacheLayoutManifest local =
+  WorkerCacheLayoutManifest local =
       make_peer_manifest("source", "transition-source", 1);
+  add_main_partition(&local);
   ASSERT_TRUE(core.set_local_cache_layout(local).ok());
-  const WorkerCacheLayoutManifest destination =
+  WorkerCacheLayoutManifest destination =
       make_peer_manifest("transition-peer", "transition-destination", 1);
+  add_main_partition(&destination);
 
   ASSERT_TRUE(core.set_cache_peer(destination, CachePeerMode::PLAN_ONLY).ok());
   EXPECT_TRUE(core.set_cache_peer(destination, CachePeerMode::PLAN_ONLY).ok());
   EXPECT_FALSE(core.set_cache_peer(destination, CachePeerMode::ACTIVE).ok());
 
   WorkerCacheLayoutManifest mismatched = destination;
+  mismatched.partitions.at(CacheNamespace::MAIN).checkpoint_id = "other";
+  EXPECT_FALSE(core.set_cache_peer(mismatched, CachePeerMode::PLAN_ONLY).ok());
+  mismatched.partitions.at(CacheNamespace::MAIN).checkpoint_id.clear();
   mismatched.incarnation_id = "new-destination";
   EXPECT_TRUE(core.set_cache_peer(mismatched, CachePeerMode::ABSENT).ok());
 
@@ -2660,7 +2736,8 @@ TEST(MooncakeKVTransferDefaultTest, RegistersTp1SpecDraftBesideTp2MainCache) {
       make_args(/*rank=*/0,
                 /*world_size=*/2,
                 /*dp_size=*/1),
-      transfer_model_layout(model_args, /*block_token_capacity=*/3));
+      transfer_model_layout(model_args, /*block_token_capacity=*/3),
+      /*checkpoint_id=*/"target");
   const KVCacheShape main_shape(cache_capacity, model_args, /*world_size=*/2);
   std::vector<KVCache> main_caches;
   main_caches.emplace_back(
@@ -2672,7 +2749,8 @@ TEST(MooncakeKVTransferDefaultTest, RegistersTp1SpecDraftBesideTp2MainCache) {
       make_args(/*rank=*/0,
                 /*world_size=*/1,
                 /*dp_size=*/1),
-      transfer_model_layout(model_args, /*block_token_capacity=*/3));
+      transfer_model_layout(model_args, /*block_token_capacity=*/3),
+      /*checkpoint_id=*/"draft");
   const KVCacheShape draft_shape(cache_capacity, model_args, /*world_size=*/1);
   std::vector<KVCache> draft_caches;
   draft_caches.emplace_back(
@@ -2684,6 +2762,15 @@ TEST(MooncakeKVTransferDefaultTest, RegistersTp1SpecDraftBesideTp2MainCache) {
                              /*cache_namespace=*/CacheNamespace::SPEC_DRAFT);
 
   EXPECT_EQ(transfer.local_cache_layout_.coordinates.tp_size, 2);
+  proto::WorkerCacheLayoutManifest wire;
+  cache_layout_to_proto(transfer.local_cache_layout_, &wire);
+  WorkerCacheLayoutManifest peer;
+  ASSERT_TRUE(cache_layout_from_proto(wire, &peer).ok());
+  EXPECT_EQ(peer.partitions.at(CacheNamespace::MAIN).checkpoint_id, "target");
+  auto& draft = peer.partitions.at(CacheNamespace::SPEC_DRAFT);
+  EXPECT_EQ(draft.checkpoint_id, "draft");
+  draft.checkpoint_id = "other-draft";
+  EXPECT_FALSE(transfer.local_cache_layout_.validate_peer(peer).ok());
   ASSERT_EQ(transfer.local_cache_layout_.tensors.size(), 4U);
   const CacheTensorManifest& spec_key = transfer.local_cache_layout_.tensors[2];
   EXPECT_EQ(spec_key.cache_namespace, CacheNamespace::SPEC_DRAFT);

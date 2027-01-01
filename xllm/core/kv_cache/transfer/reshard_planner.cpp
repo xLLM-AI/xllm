@@ -137,11 +137,9 @@ Status validate_compatibility(const WorkerCacheLayoutManifest& source,
     return invalid("invalid destination layout: " +
                    destination_status.message());
   }
-  if (source.schema_version != destination.schema_version ||
-      source.fingerprint != destination.fingerprint ||
-      source.backend != destination.backend ||
-      source.layout_family != destination.layout_family) {
-    return invalid("source and destination cache layouts are incompatible");
+  const Status peer_status = source.validate_peer(destination);
+  if (!peer_status.ok()) {
+    return peer_status;
   }
   if (!supports_partition_pair(source.coordinates, destination.coordinates)) {
     return invalid(
@@ -446,12 +444,6 @@ Status validate_source_instance(
   if (!reference_status.ok()) {
     return invalid("invalid source layout: " + reference_status.message());
   }
-  if (reference.schema_version != destination.schema_version ||
-      reference.fingerprint != destination.fingerprint ||
-      reference.backend != destination.backend ||
-      reference.layout_family != destination.layout_family) {
-    return invalid("source and destination instance layouts are incompatible");
-  }
   if (!supports_partition_layout(reference.coordinates,
                                  destination.coordinates)) {
     return invalid(
@@ -486,12 +478,13 @@ Status validate_source_instance(
     if (!source_status.ok()) {
       return invalid("invalid source layout: " + source_status.message());
     }
+    const Status peer_status = source.validate_peer(destination);
+    if (!peer_status.ok()) {
+      return peer_status;
+    }
     const ParallelCoordinates& coordinates = source.coordinates;
     if (source.schema_version != reference.schema_version ||
         source.layout_generation != reference.layout_generation ||
-        source.fingerprint != reference.fingerprint ||
-        source.backend != reference.backend ||
-        source.layout_family != reference.layout_family ||
         coordinates.dp_size != expected.dp_size ||
         coordinates.tp_size != expected.tp_size ||
         coordinates.cp_size != expected.cp_size ||
@@ -961,9 +954,8 @@ Status ReshardPlanner::select_sources(
   std::map<CoverageKey, std::vector<AtomicLogicalRegion>> writer_regions;
   for (size_t index : writers) {
     const WorkerCacheLayoutManifest& source = sources[index];
-    const Status compatibility = validate_compatibility(source, destination);
-    if (!compatibility.ok()) {
-      return compatibility;
+    if (!supports_partition_pair(source.coordinates, destination.coordinates)) {
+      return invalid("selected writer cannot cover destination partition");
     }
     const int32_t kv_partition =
         collapse_partitions ? source.coordinates.kv_split_rank : 0;
@@ -998,6 +990,7 @@ Status ReshardPlanner::build_outgoing_plan(
   if (plan == nullptr) {
     return invalid("reshard plan output must not be null");
   }
+  plan->regions.clear();
   const Status compatibility = validate_compatibility(source, destination);
   if (!compatibility.ok()) {
     return compatibility;
@@ -1010,7 +1003,6 @@ Status ReshardPlanner::build_outgoing_plan(
   plan->source_coordinates = source.coordinates;
   plan->destination_coordinates = destination.coordinates;
   plan->destination_addr = destination.addr;
-  plan->regions.clear();
 
   std::vector<AtomicLogicalRegion> source_regions;
   std::vector<AtomicLogicalRegion> destination_regions;
@@ -1093,6 +1085,7 @@ Status ReshardPlanner::build_native_pull_plan(
   if (plan == nullptr) {
     return invalid("native PULL plan output must not be null");
   }
+  plan->regions.clear();
   const Status compatibility =
       validate_compatibility(remote_source, local_destination);
   if (!compatibility.ok()) {

@@ -109,7 +109,8 @@ class KVTransfer {
   virtual void initialize() {}
 
   virtual void configure_cache_layout(const ParallelArgs& parallel_args,
-                                      const ModelCacheLayout& model_layout) {}
+                                      const ModelCacheLayout& model_layout,
+                                      std::string checkpoint_id = {}) {}
 
   virtual void register_kv_cache(
       const std::vector<KVCache>& kv_caches,

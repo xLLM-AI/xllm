@@ -16,6 +16,7 @@ limitations under the License.
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -24,6 +25,32 @@ namespace xllm {
 enum class CacheNamespace : int8_t {
   MAIN = 0,
   SPEC_DRAFT = 1,
+};
+
+// Pinned to KVCacheAllocation.Storage.Packing on the worker wire.
+enum class CachePacking : int8_t {
+  PLAIN = 0,
+  NZ = 1,
+  MLA_C8 = 2,
+  MLA_CONCAT = 3,
+  KPOOL = 4,
+  MERGED_STATE = 5,
+};
+
+// Layer IDs are local to the adapted model. A top-k producer need not own
+// index storage: V4.1 reindex layers read the preceding KV producer's keys.
+struct LayerCacheLayout {
+  std::optional<int32_t> kv_source;
+  std::optional<int32_t> topk_source;
+  bool owns_index = false;
+  bool reindex = false;
+  // Only a grouped history owner has a nonzero ratio here.
+  int32_t history_ratio = 0;
+  // Recurrent states are replicated across layerwise split ranks.
+  std::optional<int32_t> owner_rank;
+
+  friend bool operator==(const LayerCacheLayout&,
+                         const LayerCacheLayout&) = default;
 };
 
 // Physical backing of a tensor, independent of how its partition retains data.
@@ -81,6 +108,8 @@ struct CacheTensorLayoutContext {
   int64_t linear_key_head_dim = 0;
   int64_t linear_value_head_dim = 0;
   int64_t linear_ssm_checkpoint_stride = 1;
+  int64_t kv_lora_rank = 0;
+  int64_t qk_rope_head_dim = 0;
   bool enable_mla = false;
   bool head_major_layout = false;
 };

@@ -141,7 +141,8 @@ class MooncakeKVTransferEngine : public MooncakeTransferEngine {
       MoveOpcode move_opcode);
 
  protected:
-  virtual bool fetch_cache_layout(uint64_t cluster_id,
+  virtual bool fetch_cache_layout(const proto::CacheLayoutRequest& request,
+                                  uint64_t cluster_id,
                                   const std::string& remote_addr,
                                   WorkerCacheLayoutManifest* manifest);
   virtual bool set_remote_peer(uint64_t cluster_id,
@@ -194,7 +195,7 @@ class MooncakeKVTransferService final
                     google::protobuf::Closure* done) override;
 
   void GetCacheLayoutManifest(google::protobuf::RpcController* controller,
-                              const proto::Empty* request,
+                              const proto::CacheLayoutRequest* request,
                               proto::WorkerCacheLayoutManifest* response,
                               google::protobuf::Closure* done) override;
   void GetVirtualKVCacheOffsets(

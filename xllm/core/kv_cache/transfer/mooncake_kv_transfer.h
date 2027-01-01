@@ -16,6 +16,7 @@ limitations under the License.
 #pragma once
 
 #include <optional>
+#include <string>
 
 #include "core/kv_cache/transfer/cache_layout.h"
 #include "core/kv_cache/transfer/kv_transfer.h"
@@ -34,7 +35,8 @@ class MooncakeKVTransferBase : public KVTransfer {
   void initialize() override;
 
   void configure_cache_layout(const ParallelArgs& parallel_args,
-                              const ModelCacheLayout& model_layout) override;
+                              const ModelCacheLayout& model_layout,
+                              std::string checkpoint_id = {}) override;
 
   void get_cache_info(uint64_t& cluster_id, std::string& addr) override;
 
