@@ -13,20 +13,22 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#pragma once
+#include <glog/logging.h>
 
-#include <torch/types.h>
+#include <string>
+
+#include "csrc/ascendc/greedy_prefix_verify/verify_inputs.h"
+#include "csrc/npu/sampling.h"
 
 namespace xllm::kernel::npu {
 
-// Verify greedy token IDs without changing input layouts. Each input is int32
-// or int64 with values representable as int32. The output is int32.
-// Inputs are on the same NPU:
-// draft/target [batch, width], bonus [batch, 1].
-// The first rejected position holds the target token as its replacement;
-// every later position (including the bonus slot) is -1.
 torch::Tensor greedy_prefix_verify(const torch::Tensor& draft,
                                    const torch::Tensor& target,
-                                   const torch::Tensor& bonus);
+                                   const torch::Tensor& bonus) {
+  const GreedyPrefixVerifyInputs inputs{draft, target, bonus};
+  const std::string error = validate_greedy_prefix_inputs(inputs);
+  CHECK(error.empty()) << error;
+  return run_greedy_prefix_verify(inputs);
+}
 
 }  // namespace xllm::kernel::npu

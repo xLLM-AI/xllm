@@ -26,7 +26,7 @@ limitations under the License.
 #include "core/framework/sampling/logits_processor.h"
 #include "core/framework/sampling/sampler.h"
 #if defined(USE_NPU)
-#include "core/kernels/npu/ascendc/greedy_prefix_verify.h"
+#include "csrc/npu/sampling.h"
 #endif
 
 #include "core/util/tensor_helper.h"

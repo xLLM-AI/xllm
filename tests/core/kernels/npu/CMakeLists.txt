@@ -87,7 +87,7 @@ cc_test(
   SRCS
     greedy_prefix_verify_test.cpp
   DEPS
-    :ascendc_kernels
+    :greedy_prefix_verify
     torch
     GTest::gtest_main
     glog::glog

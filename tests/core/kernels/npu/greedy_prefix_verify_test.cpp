@@ -13,8 +13,6 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "core/kernels/npu/ascendc/greedy_prefix_verify.h"
-
 #include <gtest/gtest.h>
 #include <torch/torch.h>
 #include <torch_npu/csrc/core/npu/NPUGuard.h>
@@ -25,6 +23,7 @@ limitations under the License.
 #include <limits>
 
 #include "acl/acl.h"
+#include "csrc/npu/sampling.h"
 
 namespace xllm::kernel::npu {
 namespace {

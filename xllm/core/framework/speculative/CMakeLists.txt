@@ -25,7 +25,7 @@ cc_library(
     :util
     :platform
     :sampler
-    $<$<BOOL:${USE_NPU}>:ascendc_kernels>
+    $<$<BOOL:${USE_NPU}>:greedy_prefix_verify>
     :json_object_grammar
     glog::glog
     nlohmann_json::nlohmann_json
