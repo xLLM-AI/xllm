@@ -361,10 +361,9 @@ std::optional<Options> prepare_server_options(const ResolvedModel& model) {
   ServiceConfig& service_config = ServiceConfig::get_instance();
   ExecutionConfig& execution_config = ExecutionConfig::get_instance();
 
-  const std::string local_ip = net::get_local_ip_addr();
   if (service_config.host().empty()) {
     // set the host to the local IP when the host is empty
-    service_config.host(local_ip);
+    service_config.host(net::get_local_ip_addr());
   }
 
   const std::string master_ip =

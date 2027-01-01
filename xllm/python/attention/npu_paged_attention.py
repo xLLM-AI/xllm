@@ -703,7 +703,7 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
         blocks = blocks[:, : max(counts)]
         valid = torch.arange(blocks.size(1), device=self.device) < blocks.new_tensor(counts)[:, None]
         valid &= blocks >= 0
-        unique, inverse, _ = torch._unique2(blocks[valid], return_inverse=True)
+        unique, inverse = cast("tuple[torch.Tensor, torch.Tensor]", torch.unique(blocks[valid], return_inverse=True))
         # Replicas of the same KV owner send disjoint, equally sized chunks.
         replicas = cp_size // split_size
         chunk = (unique.numel() + replicas - 1) // replicas
