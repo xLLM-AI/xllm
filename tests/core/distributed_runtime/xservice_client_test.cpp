@@ -226,7 +226,7 @@ TEST(XServiceClientTest, MismatchedResponseCountOnlyFailsAffectedService) {
   ASSERT_EQ(failing.start(), 0);
   ASSERT_EQ(healthy.start(), 0);
   std::vector<RequestOutput> outputs;
-  outputs.reserve(2);
+  outputs.reserve(/*capacity=*/2);
   outputs.emplace_back(
       make_output(/*request_id=*/"mismatch", failing.address()));
   outputs.emplace_back(
