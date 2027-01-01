@@ -283,7 +283,9 @@ class MiniMaxM3Attention(nn.Module):
         self.attn = _MiniMaxM3PagedAttention(tp_size, layer_id)
         self.q_size = self.attn.num_heads * self.attn.head_dim
         self.kv_size = self.attn.num_kv_heads * self.attn.head_dim
-        self.qkv_proj = W8A8DynamicLinear(cfg.hidden_size, self.q_size + 2 * self.kv_size, device)
+        self.qkv_proj: W8A8DynamicLinear | nn.Linear = W8A8DynamicLinear(
+            cfg.hidden_size, self.q_size + 2 * self.kv_size, device
+        )
         self.o_proj = W8A8DynamicLinear(self.q_size, cfg.hidden_size, device)
         # The shared GQA loader reads both projections' optional bias.
         self.qkv_proj.register_parameter("bias", None)
@@ -402,17 +404,40 @@ class MiniMaxM3Attention(nn.Module):
         # Validate each source before fusion can hide mismatched Q/K/V widths
         # or copy a floating-point checkpoint into an INT8 destination.
         shards = gqa_qkv_shards("", _NUM_KV_HEADS, context.tp_rank, context.tp_size)
-        scales = []
+        # Some ModelSlim checkpoints keep complete QKV groups in BF16.
+        floating = weights.get_tensor("q_proj.weight").is_floating_point()
+        hidden_size = self.cfg.hidden_size
+        scales: list[torch.Tensor] = []
         for (name, rank, size), width in zip(shards, (self.q_size, self.kv_size, self.kv_size), strict=True):
-            weight, scale = read_symmetric_w8a8_projection(weights, name)
-            if weight.shape != (width * size, self.cfg.hidden_size):
+            if floating:
+                weight = weights.get_tensor(f"{name}.weight")
+                if not weight.is_floating_point() or any(
+                    weights.has(f"{name}.{suffix}") for suffix in ("weight_scale", "weight_offset", "deq_scale")
+                ):
+                    message = f"MiniMax-M3 expected an unquantized {name} to match q_proj"
+                    raise ValueError(message)
+            else:
+                weight, scale = read_symmetric_w8a8_projection(weights, name)
+                scales.append(weights.shard_value(scale, f"{name}.weight_scale", 0, rank, size))
+            if weight.shape != (width * size, hidden_size):
                 raise ValueError(f"MiniMax-M3 {name} has unexpected shape {tuple(weight.shape)}")
-            scales.append(weights.shard_value(scale, f"{name}.weight_scale", 0, rank, size))
         _, output_scale = read_symmetric_w8a8_projection(weights, "o_proj")
+        if floating:
+            self.qkv_proj = nn.Linear(
+                hidden_size,
+                self.q_size + 2 * self.kv_size,
+                bias=False,
+                dtype=self.cfg.dtype,
+                device=self.o_proj.weight.device,
+            )
         load_gqa_fused_attention(self, weights, context, _NUM_KV_HEADS)
-        weights.copy(self.qkv_proj.weight_scale, torch.cat(scales).unsqueeze(-1), "qkv_proj.weight_scale")
+        if isinstance(self.qkv_proj, W8A8DynamicLinear):
+            weights.copy(
+                self.qkv_proj.get_buffer("weight_scale"), torch.cat(scales).unsqueeze(-1), "qkv_proj.weight_scale"
+            )
+            self.qkv_proj.get_buffer("weight_offset").zero_()
+            self.qkv_proj.process_weights_after_loading()
         weights.copy(self.o_proj.weight_scale, output_scale.unsqueeze(-1), "o_proj.weight_scale")
-        self.qkv_proj.weight_offset.zero_()
         self.o_proj.weight_offset.zero_()
         if self.sparse_attention is not None:
             # The index query selects pages for the same KV head on every replica.
@@ -422,12 +447,11 @@ class MiniMaxM3Attention(nn.Module):
                 weight = weights.get_tensor(name)
                 if not weight.is_floating_point():
                     raise TypeError(f"MiniMax-M3 {name} must be floating-point")
-                if weight.shape != (width * size, self.cfg.hidden_size):
+                if weight.shape != (width * size, hidden_size):
                     raise ValueError(f"MiniMax-M3 {name} has unexpected shape {tuple(weight.shape)}")
             weights.load_fused(self.indexer_proj.weight, index_shards, "indexer_proj.weight")
             weights.load_tensor(self.index_q_norm.weight, "index_q_norm.weight")
             weights.load_tensor(self.index_k_norm.weight, "index_k_norm.weight")
-        self.qkv_proj.process_weights_after_loading()
         self.o_proj.process_weights_after_loading()
 
 
