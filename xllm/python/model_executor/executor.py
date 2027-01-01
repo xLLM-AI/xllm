@@ -281,6 +281,10 @@ class ModelExecutor:
                 num_decode_tokens_per_req=num_decode_tokens_per_req,
             )
         elif enable_graph and platform == PlatformEnum.NPU:
+            if cp_size > 1 and int(parallel_config.get("kv_split_size", 1)) > 1 and not config.get("enable_mla"):
+                # Dense CP rebuilds local slots and page indices for each batch.
+                logger.info("Using eager decode for dense CP with sharded KV")
+                return
             from xllm.python.model_executor.runners.decode_acl_graph import (
                 DecodeAclGraphRunner,
             )

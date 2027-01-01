@@ -41,17 +41,17 @@ Status ControlServiceImpl::fork_master(const proto::MasterInfos& request) {
     return {StatusCode::INVALID_ARGUMENT,
             "Invalid fork parallel configuration"};
   }
-  const std::filesystem::path model_path =
+  const auto id_path =
       std::filesystem::path(request.model_path()).lexically_normal();
   std::error_code error;
-  if (model_path == model_path.root_path() ||
+  if (id_path == id_path.root_path() ||
       !std::filesystem::exists(request.model_path(), error)) {
     return {StatusCode::INVALID_ARGUMENT,
             "Failed to parse fork master request"};
   }
 
   const auto model =
-      resolve_checkpoint_model(model_path, !primary.multimodal());
+      resolve_checkpoint_model(request.model_path(), !primary.multimodal());
   if (model.model_type.empty()) {
     return {StatusCode::INVALID_ARGUMENT, "Missing fork model configuration"};
   }
@@ -63,7 +63,7 @@ Status ControlServiceImpl::fork_master(const proto::MasterInfos& request) {
   if (!resolve_model_parsers(model.model_type, options)) {
     return {StatusCode::INVALID_ARGUMENT, "Unsupported fork model parser"};
   }
-  options.model_id(util::get_model_name(model_path)).nnodes(nnodes).dp_size(dp);
+  options.model_id(util::get_model_name(id_path)).nnodes(nnodes).dp_size(dp);
   options.master_node_addr() = request.master_node_addr();
   options.model_path() = request.model_path();
   options.master_status() = MasterStatus(request.master_status());

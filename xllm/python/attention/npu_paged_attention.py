@@ -678,6 +678,9 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
                 raise RuntimeError(msg)
             representatives = matches.argmax(1)
         else:
+            tokens_per_block = self.page_size * split_size
+            max_tokens = max(self._kv_seq_lens, default=0)
+            block_table = block_table[:, : (max_tokens + tokens_per_block - 1) // tokens_per_block]
             # CP ranks are ordered by KV owner, then by replica.
             representatives = torch.arange(0, cp_size, cp_size // split_size, device=self.device)
 
