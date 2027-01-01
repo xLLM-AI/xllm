@@ -25,7 +25,7 @@ cc_library(
     :util
     :platform
     :sampler
-    $<$<BOOL:${USE_NPU}>:tilelang_kernels>
+    $<$<BOOL:${USE_NPU}>:ascendc_kernels>
     :json_object_grammar
     glog::glog
     nlohmann_json::nlohmann_json

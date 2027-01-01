@@ -5,6 +5,25 @@ add_subdirectory("${PROJECT_SOURCE_DIR}/xllm-kernel/csrc/npu/atb_adapter"
 add_subdirectory("${PROJECT_SOURCE_DIR}/xllm-kernel/csrc/npu/triton_adapter"
   "${CMAKE_BINARY_DIR}/xllm-kernel/triton_adapter")
 
+# Direct Ascend C launches and TileLang-generated objects use the same CANN runtime.
+add_library(ascendc_runtime_deps INTERFACE)
+target_link_libraries(ascendc_runtime_deps
+  INTERFACE
+    "$ENV{NPU_HOME_PATH}/lib64/libascendc_runtime.a"
+    "$ENV{NPU_HOME_PATH}/lib64/libtiling_api.a"
+    "$ENV{NPU_HOME_PATH}/lib64/libascendcl.so"
+    "$ENV{NPU_HOME_PATH}/lib64/libruntime.so"
+    "$ENV{NPU_HOME_PATH}/lib64/libplatform.so"
+    "$ENV{NPU_HOME_PATH}/lib64/libc_sec.so"
+    "$ENV{NPU_HOME_PATH}/lib64/libascend_dump.so"
+    "$ENV{NPU_HOME_PATH}/lib64/libprofapi.so"
+    "$ENV{NPU_HOME_PATH}/lib64/libmmpa.so"
+    unified_dlog
+    m
+    dl
+)
+
+add_subdirectory(ascendc)
 add_subdirectory(tilelang)
 
 add_subdirectory(xllm_ops)

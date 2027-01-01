@@ -352,8 +352,9 @@ class ExtBuild(build_ext):
             cmake_args += ["-DUSE_CCACHE=ON"]
 
         if self.device == "npu":
-            cmake_args += ["-DUSE_NPU=ON"]
             set_npu_envs()
+            ascend_arch = "dav-3510" if get_ascend_platform() == "a5" else "dav-2201"
+            cmake_args += ["-DUSE_NPU=ON", f"-DCMAKE_ASC_ARCHITECTURES={ascend_arch}"]
             _maybe_compile_tilelang_kernels(self.device, self.tilelang_jobs)
         elif self.device == "mlu":
             cmake_args += ["-DUSE_MLU=ON"]

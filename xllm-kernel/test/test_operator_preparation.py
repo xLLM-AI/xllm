@@ -136,6 +136,7 @@ for name, mutates, aliases in (
     ("quant_lightning_indexer", (), False),
     ("quant_lightning_indexer_metadata", (), False),
     ("scatter_nd_update", ("value",), False),
+    ("greedy_prefix_verify", (), False),
 ):
     operation = catalog[name]
     assert operation.implementations == ("npu.ascendc." + name,)
@@ -419,7 +420,7 @@ def test_backend_modules_do_not_import_or_register_npu_on_other_platforms(
         "xllm_kernel.ops.positional_encoding.torch",
         "xllm_kernel.ops.quantization.torch",
         "xllm_kernel.ops.sampling.npu",
-        "xllm_kernel.ops.speculative.tilelang",
+        "xllm_kernel.ops.speculative.ascendc",
     )
     for name in modules:
         monkeypatch.delitem(sys.modules, name, raising=False)

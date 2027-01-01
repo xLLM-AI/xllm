@@ -125,11 +125,6 @@ tilelang_register_runtime_kernel(
 )
 
 tilelang_register_runtime_kernel(
-  NAME greedy_prefix_verify
-  WRAPPER_SRCS greedy_prefix_verify_wrapper.cpp
-)
-
-tilelang_register_runtime_kernel(
   NAME decode_paged_attention_tiling_update
   WRAPPER_SRCS decode_paged_attention_tiling_update_wrapper.cpp
 )
@@ -156,24 +151,9 @@ cc_library(
   DEPS
     torch
     torch_npu
+    ascendc_runtime_deps
 )
 
 target_compile_definitions(tilelang_kernels PRIVATE
   ${TILELANG_KERNEL_PRIVATE_DEFINITIONS}
-)
-
-target_link_libraries(tilelang_kernels
-  PUBLIC
-    "$ENV{NPU_HOME_PATH}/lib64/libascendc_runtime.a"
-    "$ENV{NPU_HOME_PATH}/lib64/libtiling_api.a"
-    "$ENV{NPU_HOME_PATH}/lib64/libascendcl.so"
-    "$ENV{NPU_HOME_PATH}/lib64/libruntime.so"
-    "$ENV{NPU_HOME_PATH}/lib64/libplatform.so"
-    "$ENV{NPU_HOME_PATH}/lib64/libc_sec.so"
-    "$ENV{NPU_HOME_PATH}/lib64/libascend_dump.so"
-    "$ENV{NPU_HOME_PATH}/lib64/libprofapi.so"
-    "$ENV{NPU_HOME_PATH}/lib64/libmmpa.so"
-    unified_dlog
-    m
-    dl
 )

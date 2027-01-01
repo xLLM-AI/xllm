@@ -16,10 +16,10 @@ GREEDY_PREFIX_VERIFY = Operation(
     OpContract("greedy_prefix_verify", 1, (), False, "greedy_prefix_verify"),
     (
         BackendModule(
-            module="xllm_kernel.ops.speculative.tilelang",
+            module="xllm_kernel.ops.speculative.ascendc",
             platform=PlatformEnum.NPU,
-            requires=("torch_npu", "tilelang", "triton"),
-            implementations=("npu.tilelang.greedy_prefix_verify",),
+            requires=("torch_npu",),
+            implementations=("npu.ascendc.greedy_prefix_verify",),
         ),
     ),
 )

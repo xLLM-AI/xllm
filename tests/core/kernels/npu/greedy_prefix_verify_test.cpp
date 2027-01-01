@@ -13,6 +13,8 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
+#include "core/kernels/npu/ascendc/greedy_prefix_verify.h"
+
 #include <gtest/gtest.h>
 #include <torch/torch.h>
 #include <torch_npu/csrc/core/npu/NPUGuard.h>
@@ -23,9 +25,8 @@ limitations under the License.
 #include <limits>
 
 #include "acl/acl.h"
-#include "core/kernels/npu/tilelang/tilelang_ops_api.h"
 
-namespace xllm::kernel::npu::tilelang {
+namespace xllm::kernel::npu {
 namespace {
 
 // Independent torch reference: append bonus, then retain the first rejected
@@ -90,7 +91,8 @@ TEST_F(GreedyPrefixVerifyTest, VerifiesFiveDraftStepsAcrossBatchMatrix) {
   // the draft, so that row is fully accepted); pattern 5: reject at
   // row % kOutputWidth.
   const std::array<int64_t, 5> reject_positions = {0, 2, 4, 5, 2};
-  for (const int64_t batch : {1, 2, 4, 8, 16, 24, 32}) {
+  // A large, uneven batch exercises multiple packed writes per core.
+  for (const int64_t batch : {1, 2, 4, 8, 16, 24, 32, 49, 8193}) {
     for (int64_t pattern = 0; pattern < 6; ++pattern) {
       torch::Tensor storage_cpu = torch::full(
           {kStorageOffset + batch * kOutputWidth + 4}, -777, torch::kInt64);
@@ -278,7 +280,7 @@ TEST_F(GreedyPrefixVerifyTest, PreservesExtremeBitsAcrossDtypesAndTiles) {
   for (const torch::ScalarType dtype : {torch::kInt32, torch::kInt64}) {
     SCOPED_TRACE(::testing::Message() << "dtype=" << dtype);
     for (const int64_t batch : {0, 7}) {
-      for (const int64_t width : {0, 1, 3, 65, 129}) {
+      for (const int64_t width : {0, 1, 3, 8, 9, 65, 129, 512, 1025}) {
         const int64_t count = batch * (width + 1);
         const torch::Tensor full_cpu = values.repeat({(count + 7) / 8})
                                            .narrow(0, 0, count)
@@ -297,6 +299,25 @@ TEST_F(GreedyPrefixVerifyTest, PreservesExtremeBitsAcrossDtypesAndTiles) {
       }
     }
   }
+}
+
+TEST_F(GreedyPrefixVerifyTest, KeepsFirstReplacementAtMaskAndTileBoundaries) {
+  constexpr int64_t kWidth = 1025;
+  constexpr std::array<int64_t, 9> kRejectAt = {
+      0, 63, 64, 65, 511, 512, 513, 1023, 1024};
+  constexpr int64_t kBatch = kRejectAt.size() + 1;
+  const auto full = torch::arange(kBatch * (kWidth + 1), torch::kInt64)
+                        .view({kBatch, kWidth + 1});
+  auto draft = full.slice(/*dim=*/1, /*start=*/0, kWidth).to(torch::kInt32);
+  auto ids = draft.accessor<int32_t, 2>();
+  for (size_t row = 0; row < kRejectAt.size(); ++row) {
+    ids[row][kRejectAt[row]] ^= 1;
+  }
+  // The last row must accept the bonus after two full comparison tiles.
+  const auto target = full.to(device_);
+  expect_matches(draft.to(device_),
+                 target.slice(/*dim=*/1, /*start=*/0, kWidth),
+                 target.slice(/*dim=*/1, kWidth, kWidth + 1));
 }
 
 TEST_F(GreedyPrefixVerifyTest, UsesTheInputDevicesCurrentStream) {
@@ -349,7 +370,7 @@ TEST_F(GreedyPrefixVerifyTest, RejectsInvalidMetadataBeforeLaunch) {
       "must be rank two");
   EXPECT_DEATH_IF_SUPPORTED(
       static_cast<void>(greedy_prefix_verify(target, target, invalid_bonus)),
-      "bonus.size\\(1\\) == 1");
+      "bonus must have shape");
   EXPECT_DEATH_IF_SUPPORTED(
       static_cast<void>(greedy_prefix_verify(wrong_dtype, target, bonus)),
       "must contain int32 or int64 token IDs");
@@ -365,4 +386,4 @@ TEST_F(GreedyPrefixVerifyTest, RejectsInvalidMetadataBeforeLaunch) {
 }
 
 }  // namespace
-}  // namespace xllm::kernel::npu::tilelang
+}  // namespace xllm::kernel::npu

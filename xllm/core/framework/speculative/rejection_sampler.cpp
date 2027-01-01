@@ -26,7 +26,7 @@ limitations under the License.
 #include "core/framework/sampling/logits_processor.h"
 #include "core/framework/sampling/sampler.h"
 #if defined(USE_NPU)
-#include "core/kernels/npu/tilelang/tilelang_ops_api.h"
+#include "core/kernels/npu/ascendc/greedy_prefix_verify.h"
 #endif
 
 #include "core/util/tensor_helper.h"
@@ -152,7 +152,7 @@ torch::Tensor greedy_rejection_sample(const torch::Tensor& draft_token_ids,
   if (target_prefix.device().type() == torch::kPrivateUse1) {
     const auto bonus =
         target_token_ids.narrow(/*dim=*/1, /*start=*/draft_width, /*length=*/1);
-    return kernel::npu::tilelang::greedy_prefix_verify(
+    return kernel::npu::greedy_prefix_verify(
         draft_token_ids, target_prefix, bonus);
   }
 #endif

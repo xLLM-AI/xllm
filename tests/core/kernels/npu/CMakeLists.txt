@@ -81,4 +81,17 @@ if(EXISTS "$ENV{PYTORCH_INSTALL_PATH}/../torch.libs")
     "-Wl,-rpath-link,$ENV{PYTORCH_INSTALL_PATH}/../torch.libs")
 endif()
 
+cc_test(
+  NAME
+    greedy_prefix_verify_test
+  SRCS
+    greedy_prefix_verify_test.cpp
+  DEPS
+    :ascendc_kernels
+    torch
+    GTest::gtest_main
+    glog::glog
+    unified_dlog
+)
+
 add_subdirectory(tilelang)
