@@ -74,6 +74,8 @@ class DistributedVmmCoordinator final : public KVCachePageBudget,
                         bool enable_prealloc = true);
   bool is_initialized() const;
   size_t get_num_total_phy_pages() const;
+  // Stable KV address capacity when this model is resident on its own.
+  size_t kv_cache_page_capacity(const std::string& model_id) const;
   VmmKVPageAllocatorImpl& vmm_kv_page_allocator();
 
   bool reserve_weight_pages(const std::string& model_id, size_t num_pages);

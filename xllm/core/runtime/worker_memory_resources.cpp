@@ -166,10 +166,12 @@ WorkerMemoryCapacity WorkerMemoryResources::memory_capacity_snapshot() const {
   const auto& pool = PhysicalPagePool::get_instance();
   snapshot.pool_initialized = pool.is_initialized();
   if (snapshot.pool_initialized) {
-    snapshot.pool_capacity_pages = pool.num_total();
-    snapshot.pool_committed_pages = pool.num_committed();
-    snapshot.pool_allocatable_pages = pool.num_allocatable();
-    snapshot.pool_active_pages = pool.num_active();
+    const auto pages = pool.capacity();
+    snapshot.pool_capacity_pages = pages.total;
+    snapshot.pool_committed_pages = pages.committed;
+    snapshot.pool_allocatable_pages = pages.allocatable;
+    snapshot.pool_active_pages = pages.active;
+    snapshot.pool_allocated_pages = pages.allocated;
   }
   return snapshot;
 }

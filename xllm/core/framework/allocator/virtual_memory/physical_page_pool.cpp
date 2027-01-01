@@ -691,8 +691,16 @@ size_t PhysicalPagePool::num_active() const {
   return num_active_pages_;
 }
 
-size_t PhysicalPagePool::num_allocatable() const {
+PhysicalPagePool::Capacity PhysicalPagePool::capacity() const {
   std::lock_guard<std::mutex> lock(mtx_);
+  return {.total = num_total_pages_,
+          .active = num_active_pages_,
+          .committed = num_committed_pages_,
+          .allocated = num_allocated_pages_,
+          .allocatable = num_allocatable_locked()};
+}
+
+size_t PhysicalPagePool::num_allocatable_locked() const {
   if (!initialized_) {
     return 0;
   }

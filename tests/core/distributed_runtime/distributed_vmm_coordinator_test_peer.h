@@ -15,21 +15,54 @@ limitations under the License.
 
 #pragma once
 
+#include <folly/ScopeGuard.h>
+
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "core/distributed_runtime/distributed_vmm_coordinator.h"
 #include "core/distributed_runtime/worker_memory_client.h"
+#include "core/kv_cache/storage/vmm_kv_page_allocator_impl.h"
 
 namespace xllm {
 
 class DistributedVmmCoordinatorTestPeer final {
  public:
+  static std::unique_ptr<VmmKVPageAllocatorImpl> swap_allocator(
+      DistributedVmmCoordinator& coordinator,
+      std::unique_ptr<VmmKVPageAllocatorImpl> replacement) {
+    coordinator.kv_cache_pages_.swap(replacement);
+    return replacement;
+  }
+
+  static auto connect_weight_workers(DistributedVmmCoordinator& coordinator,
+                                     const std::string& address) {
+    auto previous = std::move(coordinator.clients_);
+    auto restore = folly::makeGuard(
+        [&coordinator, clients = std::move(previous)]() mutable {
+          coordinator.clients_ = std::move(clients);
+        });
+    coordinator.clients_.reserve(coordinator.world_size_);
+    for (int32_t rank = 0; rank < coordinator.world_size_; ++rank) {
+      coordinator.clients_.emplace_back(std::make_shared<WorkerMemoryClient>(
+          rank, address, torch::Device(torch::kCPU)));
+    }
+    return restore;
+  }
+
+  static int32_t set_world_size(DistributedVmmCoordinator& coordinator,
+                                int32_t world_size) {
+    const int32_t previous = coordinator.world_size_;
+    coordinator.world_size_ = world_size;
+    return previous;
+  }
+
   static void connect(DistributedVmmCoordinator& coordinator,
                       const std::vector<std::string>& addresses) {
     const int32_t count = static_cast<int32_t>(addresses.size());

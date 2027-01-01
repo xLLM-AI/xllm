@@ -127,7 +127,10 @@ folly::SemiFuture<WorkerMemoryInfo> WorkerMemoryClient::get_memory_info_async(
             static_cast<size_t>(resp.pool_allocatable_pages()),
             static_cast<size_t>(resp.execution_memory_reserve_bytes()),
             static_cast<size_t>(resp.pool_active_pages()),
-            static_cast<size_t>(resp.growth_memory_reserve_bytes())});
+            static_cast<size_t>(resp.growth_memory_reserve_bytes()),
+            resp.has_pool_allocated_pages()
+                ? std::optional<size_t>(resp.pool_allocated_pages())
+                : std::nullopt});
       });
   return future;
 }

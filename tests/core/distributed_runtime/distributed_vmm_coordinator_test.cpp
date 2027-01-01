@@ -25,6 +25,7 @@ limitations under the License.
 #include <future>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <utility>
@@ -207,6 +208,9 @@ class TransactionTestService final : public proto::ModelMemoryDist {
       response->set_total_memory(total_memory_);
       response->set_pool_initialized(true);
       response->set_pool_allocatable_pages(allocatable_pages_);
+      if (allocated_pages_.has_value()) {
+        response->set_pool_allocated_pages(*allocated_pages_);
+      }
       ++memory_info_calls_;
       if (memory_info_failure_after_ >= 0 &&
           memory_info_calls_ > memory_info_failure_after_) {
@@ -230,9 +234,11 @@ class TransactionTestService final : public proto::ModelMemoryDist {
     memory_info_failure_after_ = calls;
   }
 
-  void set_allocatable_pages(size_t pages) {
+  void set_allocatable_pages(size_t pages,
+                             std::optional<size_t> allocated = std::nullopt) {
     std::lock_guard<std::mutex> lock(mutex_);
     allocatable_pages_ = pages;
+    allocated_pages_ = allocated;
   }
 
   void InitPhysicalPagePool(google::protobuf::RpcController* /*controller*/,
@@ -399,6 +405,7 @@ class TransactionTestService final : public proto::ModelMemoryDist {
  private:
   const MappingFailure failure_;
   size_t allocatable_pages_;
+  std::optional<size_t> allocated_pages_;
   const int64_t available_memory_;
   const int64_t total_memory_;
   mutable std::mutex mutex_;
@@ -720,9 +727,13 @@ TEST(DistributedVmmCoordinatorTest,
   EXPECT_EQ(coordinator->get_weight_page_count("model"), 3);
 }
 
-TEST(DistributedVmmCoordinatorTest,
-     FailedResumeReleasesWholeReservationAndPreservesWeightDemand) {
+TEST_F(ElasticPoolInitializationTest,
+       FailedResumeReleasesWholeReservationAndPreservesWeightDemand) {
+  TransactionTestServer worker;
+  ASSERT_EQ(worker.start(), 0);
   auto coordinator = DistributedVmmCoordinatorTestPeer::create();
+  DistributedVmmCoordinatorTestPeer::connect(
+      *coordinator, std::vector<std::string>(4, worker.address()));
   coordinator->init_page_budget(/*total_pages=*/10,
                                 /*dp_size=*/2,
                                 /*worker_count=*/4,
@@ -869,6 +880,65 @@ TEST(DistributedVmmCoordinatorTest, LastDpFailureRollsBackPartitionGrowth) {
   EXPECT_FALSE(second.service().has_mappings());
   EXPECT_EQ(coordinator->get_worker_free_page_counts(), before);
   EXPECT_TRUE(allocator.unregister_model("model"));
+}
+
+TEST_F(ElasticPoolInitializationTest,
+       WeightLoadRespectsWorkerExecutionHeadroom) {
+  TransactionTestServer first;
+  TransactionTestServer second;
+  ASSERT_EQ(first.start(), 0);
+  ASSERT_EQ(second.start(), 0);
+  auto coordinator = create_block_coordinator(first, second, /*dp_size=*/1);
+  // The second worker needs the rest of its device memory for execution.
+  second.service().set_allocatable_pages(2, 0);
+  EXPECT_FALSE(coordinator->reserve_weight_pages("active", 3));
+  EXPECT_FALSE(first.service().has_mappings());
+  EXPECT_FALSE(second.service().has_mappings());
+  EXPECT_EQ(coordinator->get_weight_page_count("active"), 0u);
+  EXPECT_EQ(coordinator->get_worker_free_page_counts(),
+            std::vector<size_t>({8, 8}));
+
+  second.service().set_allocatable_pages(5, 0);
+  ASSERT_TRUE(coordinator->reserve_weight_pages("active", 3));
+  EXPECT_EQ(coordinator->available_pages("active", 0), 2u);
+  EXPECT_FALSE(coordinator->try_reserve_pages("active", 0, 3));
+  // The sleeping model can use the whole arena minus its own weights.
+  coordinator->set_weight_page_count("sleeping", 2);
+  EXPECT_EQ(coordinator->kv_cache_page_capacity("sleeping"), 6u);
+  EXPECT_EQ(coordinator->kv_cache_page_capacity("active"), 5u);
+  EXPECT_EQ(coordinator->kv_cache_page_capacity("kv_only"), 8u);
+  coordinator->set_weight_page_count("oversized", 9);
+  EXPECT_EQ(coordinator->kv_cache_page_capacity("oversized"), 0u);
+}
+
+TEST_F(ElasticPoolInitializationTest, RefreshKeepsPendingWeightPagesReserved) {
+  TransactionTestServer first;
+  TransactionTestServer second;
+  ASSERT_EQ(first.start(), 0);
+  ASSERT_EQ(second.start(), 0);
+  auto coordinator = create_block_coordinator(first, second, /*dp_size=*/1);
+  coordinator->set_weight_page_count("model", 3);
+  const KVCacheMappingPlan plan{.physical_pages_per_virtual_page = 2,
+                                .dp_group_page_ids = {{0}}};
+  second.service().set_allocatable_pages(4, 0);
+  EXPECT_FALSE(coordinator->try_reserve_model_memory("model", plan));
+  EXPECT_EQ(coordinator->get_worker_free_page_counts(),
+            std::vector<size_t>({8, 8}));
+
+  second.service().set_allocatable_pages(6, 0);
+  ASSERT_TRUE(coordinator->try_reserve_model_memory("model", plan));
+  // KV is mapped but weights are still pending on the second worker.
+  first.service().set_allocatable_pages(3, 5);
+  second.service().set_allocatable_pages(4, 2);
+  DistributedVmmCoordinatorTestPeer::refresh_worker_capacity_snapshot(
+      *coordinator);
+  EXPECT_EQ(coordinator->available_pages("model", 0), 1u);
+  EXPECT_FALSE(coordinator->try_reserve_pages("other", 0, 2));
+  // Once mapped, weights are already excluded from the worker's free pages.
+  second.service().set_allocatable_pages(1, 5);
+  DistributedVmmCoordinatorTestPeer::refresh_worker_capacity_snapshot(
+      *coordinator);
+  EXPECT_EQ(coordinator->available_pages("model", 0), 1u);
 }
 
 TEST_F(ElasticPoolInitializationTest,

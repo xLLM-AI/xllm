@@ -105,6 +105,7 @@ void WorkerMemoryService::GetMemoryInfo(
     response->set_pool_capacity_pages(capacity.pool_capacity_pages);
     response->set_pool_committed_pages(capacity.pool_committed_pages);
     response->set_pool_allocatable_pages(capacity.pool_allocatable_pages);
+    response->set_pool_allocated_pages(capacity.pool_allocated_pages);
     response->set_execution_memory_reserve_bytes(
         capacity.execution_memory_reserve_bytes);
     response->set_pool_active_pages(capacity.pool_active_pages);

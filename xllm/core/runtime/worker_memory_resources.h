@@ -43,6 +43,7 @@ struct WorkerMemoryCapacity {
   size_t pool_capacity_pages = 0;
   size_t pool_committed_pages = 0;
   size_t pool_allocatable_pages = 0;
+  size_t pool_allocated_pages = 0;
   size_t execution_memory_reserve_bytes = 0;
   size_t pool_active_pages = 0;
   size_t growth_memory_reserve_bytes = 0;

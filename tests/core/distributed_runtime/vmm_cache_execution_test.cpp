@@ -143,16 +143,19 @@ class VmmCacheExecutionTest : public ::testing::Test {
                         KVCachePlan plan,
                         size_t padding_pages,
                         size_t total_pages,
-                        Placement placement) {
+                        Placement placement,
+                        size_t weight_pages = 0) {
     SCOPED_TRACE(static_cast<int32_t>(placement));
+    SCOPED_TRACE(weight_pages);
+    LoadConfig::get_instance().enable_vmm_weights(weight_pages != 0);
     const bool use_vmm = placement != Placement::STATIC;
     const bool elastic = placement == Placement::ELASTIC;
     config_.enable_vmm_kvcache(use_vmm).vmm_elastic(elastic);
     auto coordinator = DistributedVmmCoordinatorTestPeer::create();
     auto& capacity = plan.capacity;
     const size_t tokens = capacity.n_blocks() / 2 * kBlockSize;
-    auto [manager, shape] =
-        create_manager(args, plan, *coordinator, padding_pages, total_pages);
+    auto [manager, shape] = create_manager(
+        args, plan, *coordinator, padding_pages, total_pages, weight_pages);
     if (use_vmm && plan.draft_capacity) {
       EXPECT_EQ(plan.vmm_layout->physical_pages(page_size_), padding_pages);
       ASSERT_EQ(manager->num_blocks(), 2 * tokens / kBlockSize);
@@ -204,18 +207,48 @@ class VmmCacheExecutionTest : public ::testing::Test {
       EXPECT_EQ(tensor.scalar_type(), torch::kBFloat16);
     }
     manager->reserve_virtual_memory_padding_blocks();
+    const size_t resident_pages = padding_pages + weight_pages;
     if (use_vmm) {
-      EXPECT_EQ(pool_.num_active() - pool_.num_available(), padding_pages);
-      EXPECT_EQ(pool_.num_committed(), elastic ? padding_pages : total_pages);
+      EXPECT_EQ(pool_.num_active() - pool_.num_available(), resident_pages);
+      EXPECT_EQ(pool_.num_committed(),
+                elastic ? resident_pages : pool_.num_total());
     }
-    exercise_prefix_reuse(args,
-                          *manager,
-                          *coordinator,
-                          caches,
-                          history,
-                          state,
-                          tokens,
-                          padding_pages);
+    const auto exercise = [&] {
+      exercise_prefix_reuse(args,
+                            *manager,
+                            *coordinator,
+                            caches,
+                            history,
+                            state,
+                            tokens,
+                            resident_pages);
+    };
+    ASSERT_NO_FATAL_FAILURE(exercise());
+    if (weight_pages != 0) {
+      auto& allocator = coordinator->vmm_kv_page_allocator();
+      const auto suspend = allocator.begin_suspend(kTarget);
+      ASSERT_TRUE(suspend);
+      coordinator->release_weight_pages(kTarget);
+      allocator.unmap_pages(kTarget, *suspend);
+      coordinator->release_kv_mapping_budget(kTarget, *suspend);
+      allocator.finish_suspend(kTarget);
+      pool_.trim_idle();
+      EXPECT_EQ(pool_.num_available(), pool_.num_active());
+      EXPECT_EQ(coordinator->get_free_pages_for_model(kTarget),
+                pool_.num_total());
+
+      const auto resume = allocator.begin_resume(kTarget);
+      ASSERT_TRUE(resume);
+      const bool resumed =
+          coordinator->try_reserve_model_memory(kTarget, *resume) &&
+          allocator.map_pages(kTarget, *resume) &&
+          coordinator->restore_weight_pages(kTarget);
+      allocator.finish_resume(kTarget, resumed);
+      ASSERT_TRUE(resumed);
+      EXPECT_EQ(pool_.num_active() - pool_.num_available(), resident_pages);
+      ASSERT_NO_FATAL_FAILURE(exercise());
+      coordinator->release_weight_pages(kTarget);
+    }
     manager.reset();
     if (use_vmm) {
       // The manager has released its padding block, so every page can return.
@@ -236,14 +269,13 @@ class VmmCacheExecutionTest : public ::testing::Test {
                              const Tensors& history,
                              const Tensors& state,
                              size_t tokens,
-                             size_t padding_pages) {
+                             size_t resident_pages) {
     auto& allocator = coordinator.vmm_kv_page_allocator();
     const bool use_vmm = config_.enable_vmm_kvcache();
     const bool elastic = config_.vmm_elastic();
     // Each 1.5 MiB SSM slot crosses a page boundary after padding.
     // All Conv rows still share their first page.
-    const size_t prefix_pages = padding_pages + state.size() / 2;
-    Tensors private_state;
+    const size_t prefix_pages = resident_pages + state.size() / 2;
     const auto prepare_input = [&](Sequence& seq, uint32_t token_budget) {
       Batch batch;
       batch.add(&seq, token_budget);
@@ -252,6 +284,9 @@ class VmmCacheExecutionTest : public ::testing::Test {
     // Block zero is padding, so the last token needs a new history page.
     const std::vector<int32_t> prompt(tokens + 1, 17);
     Sequence source = make_sequence(prompt);
+    manager.allocate_shared(&source);
+    ASSERT_EQ(source.kv_cache_tokens_num(), 0u);
+    ASSERT_FALSE(source.kv_state().has_any_blocks());
     ASSERT_TRUE(manager.allocate(&source, kBlockSize));
     ASSERT_EQ(source.kv_state().num_blocks(BlockType::KV), 1u);
     const int32_t prefix = source.kv_state().blocks(BlockType::KV).front().id();
@@ -351,7 +386,7 @@ class VmmCacheExecutionTest : public ::testing::Test {
         EXPECT_EQ(validity.front(), 1);
         compare_rows(state, live, state_reference_);
         fill_rows(state, live, 31);
-        compare_rows(state, live, private_state);
+        compare_rows(state, live, private_state_reference_);
         compare_rows(state, checkpoint, state_reference_);
       }
       manager.deallocate_without_cache(&seq);
@@ -365,7 +400,7 @@ class VmmCacheExecutionTest : public ::testing::Test {
         if (!state.empty()) {
           compare_rows(state,
                        input.input_params.embedding.linear_state_ids.front(),
-                       private_state);
+                       private_state_reference_);
         }
         input.runtime.cache_lease.reset();
         allocator.trim_kv_cache(kTarget, /*dp_rank=*/0);
@@ -377,7 +412,7 @@ class VmmCacheExecutionTest : public ::testing::Test {
             coordinator);
       }
     }
-    EXPECT_TRUE(manager.evict_device_prefix_cache());
+    ASSERT_TRUE(manager.evict_device_prefix_cache());
   }
 
   KVCacheManagerFactoryResult create_manager(
@@ -385,7 +420,8 @@ class VmmCacheExecutionTest : public ::testing::Test {
       KVCachePlan& plan,
       DistributedVmmCoordinator& coordinator,
       size_t padding_pages,
-      size_t total_pages) {
+      size_t total_pages,
+      size_t weight_pages = 0) {
     const bool use_vmm = config_.enable_vmm_kvcache();
     const bool elastic = config_.vmm_elastic();
     if (use_vmm) {
@@ -402,19 +438,24 @@ class VmmCacheExecutionTest : public ::testing::Test {
           [&](int64_t resident_bytes) {
             EXPECT_EQ(resident_bytes, 0);
             resources_.init(device_);
+            const size_t pool_pages = total_pages + weight_pages;
             resources_.init_physical_page_pool(
-                total_pages,
-                elastic ? padding_pages : total_pages,
+                pool_pages,
+                elastic ? padding_pages : pool_pages,
                 elastic,
                 /*growth_memory_reserve_bytes=*/0);
-            return pool_.num_total();
+            coordinator.init_page_budget(pool_pages,
+                                         /*dp_size=*/1,
+                                         /*worker_count=*/1,
+                                         page_size_,
+                                         /*enable_prealloc=*/false);
+            if (weight_pages != 0) {
+              EXPECT_TRUE(
+                  coordinator.reserve_weight_pages(kTarget, weight_pages));
+            }
+            return coordinator.kv_cache_page_capacity(kTarget);
           });
       EXPECT_TRUE(plan.vmm_layout);
-      coordinator.init_page_budget(total_pages,
-                                   /*dp_size=*/1,
-                                   /*worker_count=*/1,
-                                   page_size_,
-                                   /*enable_prealloc=*/false);
     }
 
     KVCacheManager::Options options;
@@ -1069,6 +1110,7 @@ class VmmCacheExecutionTest : public ::testing::Test {
   Tensors prefix_reference_;
   Tensors growth_reference_;
   Tensors state_reference_;
+  Tensors private_state_reference_;
 };
 
 TEST_F(VmmCacheExecutionTest, DeepSeekV4ProRestoresCompressedHistory) {
@@ -1192,6 +1234,16 @@ TEST_F(VmmCacheExecutionTest, Qwen38MapsRecurrentSlotsIndependently) {
        {Placement::STATIC, Placement::FIXED, Placement::ELASTIC}) {
     ASSERT_NO_FATAL_FAILURE(run_prefix_reuse(
         args, plan, /*padding_pages=*/8, /*total_pages=*/16, mode));
+  }
+  // Rebuild a cold prefix after wakeup and compare the restored checkpoint
+  // and private output against the same static execution.
+  for (const Placement mode : {Placement::FIXED, Placement::ELASTIC}) {
+    ASSERT_NO_FATAL_FAILURE(run_prefix_reuse(args,
+                                             plan,
+                                             /*padding_pages=*/8,
+                                             /*total_pages=*/16,
+                                             mode,
+                                             /*weight_pages=*/2));
   }
 }
 

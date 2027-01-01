@@ -24,7 +24,6 @@ limitations under the License.
 
 #include "core/common/metrics.h"
 #include "core/distributed_runtime/distributed_vmm_coordinator.h"
-#include "core/framework/allocator/virtual_memory/physical_page_pool.h"
 #include "core/framework/allocator/vmm_arena_capacity.h"
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/load_config.h"
@@ -86,10 +85,12 @@ KVCacheEstimateContext KVCapacityPlanner::observe_memory() const {
   context.linear_state_cache_block_limit =
       get_npu_linear_state_cache_block_limit(model_args_.model_type());
   const KVCacheConfig& config = KVCacheConfig::get_instance();
-  const auto& phy_pool = PhysicalPagePool::get_instance();
-  if (config.enable_vmm_kvcache() && phy_pool.is_initialized()) {
+  if (config.enable_vmm_kvcache() &&
+      DistributedVmmCoordinator::get_instance().is_initialized()) {
+    const auto& coordinator = DistributedVmmCoordinator::get_instance();
     context.virtual_memory_cache_size =
-        static_cast<int64_t>(phy_pool.num_total()) *
+        static_cast<int64_t>(
+            coordinator.kv_cache_page_capacity(options_.model_id())) *
         config.phy_page_granularity_size();
   } else {
     CHECK(!worker_clients_.empty()) << "KV cache estimation requires workers";
@@ -187,9 +188,13 @@ std::optional<VmmKVLayout> KVCapacityPlanner::prepare_virtual_memory(
     layout.append(VmmKVLayout(*draft));
   }
   const bool partitioned = grouped || layout.has_recurrent_state();
-  CHECK(!virtual_weights || !partitioned)
-      << "Virtual weight memory does not support grouped or hybrid "
-         "linear-state caches.";
+  if (virtual_weights && layout.has_recurrent_state()) {
+    CHECK(options.cache_namespace() == CacheNamespace::MAIN &&
+          options.host_blocks_factor() <= 1.0 &&
+          !options.enable_kvcache_store() && config.kv_events_config().empty())
+        << "Virtual weights with recurrent state require a device-only main "
+           "cache";
+  }
 
   const size_t page_size = config.phy_page_granularity_size();
   if (pd) {
@@ -268,7 +273,7 @@ KVCachePlan KVCapacityPlanner::plan(
             worker_clients_.size(),
             resident_bytes,
             options_.encoder_cache_size_bytes(model_args_));
-        return coordinator.get_num_total_phy_pages();
+        return coordinator.kv_cache_page_capacity(options_.model_id());
       });
   GAUGE_SET(total_kv_cache_size_in_kilobytes,
             plan.capacity.cache_size_in_bytes() / 1024);

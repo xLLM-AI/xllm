@@ -51,6 +51,8 @@ message MemoryInfoResponse {
   uint64 execution_memory_reserve_bytes = 7;
   uint64 pool_active_pages = 8;
   uint64 growth_memory_reserve_bytes = 9;
+  // Pages owned by weights and KV. Committed pages also include idle backing.
+  optional uint64 pool_allocated_pages = 10;
 }
 
 // Request for initializing PhysicalPagePool

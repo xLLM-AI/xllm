@@ -15,6 +15,8 @@ limitations under the License.
 
 #include "core/distributed_runtime/model_residency_coordinator.h"
 
+#include <brpc/closure_guard.h>
+#include <brpc/server.h>
 #include <folly/futures/Future.h>
 #include <gtest/gtest.h>
 
@@ -22,6 +24,7 @@ limitations under the License.
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -31,6 +34,7 @@ limitations under the License.
 #include "core/common/scheduler_task_queue.h"
 #include "core/distributed_runtime/distributed_vmm_coordinator.h"
 #include "core/distributed_runtime/distributed_worker_manager.h"
+#include "core/distributed_runtime/worker_memory_client.h"
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/load_config.h"
 #include "core/framework/model_loader/model_loader.h"
@@ -38,24 +42,9 @@ limitations under the License.
 #include "core/kv_cache/manager/kv_cache_manager.h"
 #include "core/kv_cache/storage/vmm_kv_page_allocator_impl.h"
 #include "core/runtime/worker_client.h"
+#include "tests/core/distributed_runtime/distributed_vmm_coordinator_test_peer.h"
 
 namespace xllm {
-
-class DistributedVmmCoordinatorTestPeer final {
- public:
-  static std::unique_ptr<VmmKVPageAllocatorImpl> swap_allocator(
-      DistributedVmmCoordinator& coordinator,
-      std::unique_ptr<VmmKVPageAllocatorImpl> replacement) {
-    coordinator.kv_cache_pages_.swap(replacement);
-    return replacement;
-  }
-  static int32_t set_world_size(DistributedVmmCoordinator& coordinator,
-                                int32_t world_size) {
-    const int32_t previous = coordinator.world_size_;
-    coordinator.world_size_ = world_size;
-    return previous;
-  }
-};
 
 namespace {
 
@@ -70,6 +59,47 @@ WakeupOptions make_wakeup_options(MasterStatus status) {
   options.master_status = status;
   return options;
 }
+
+// Keep the coordinator's weight transactions on the real RPC path without
+// requiring physical device allocations.
+class WeightPageService final : public proto::ModelMemoryDist {
+ public:
+  void Hello(google::protobuf::RpcController* /*controller*/,
+             const proto::Status* /*request*/,
+             proto::Status* response,
+             google::protobuf::Closure* done) override {
+    brpc::ClosureGuard guard(done);
+    response->set_ok(true);
+  }
+  void PrepareWeightPages(google::protobuf::RpcController* /*controller*/,
+                          const proto::PrepareWeightPagesRequest* request,
+                          proto::Status* response,
+                          google::protobuf::Closure* done) override {
+    brpc::ClosureGuard guard(done);
+    response->set_ok(request->num_pages() == 2);
+  }
+  void CommitWeightPages(google::protobuf::RpcController* /*controller*/,
+                         const proto::KvMappingTransactionRequest* /*request*/,
+                         proto::Status* response,
+                         google::protobuf::Closure* done) override {
+    brpc::ClosureGuard guard(done);
+    response->set_ok(true);
+  }
+  void AbortWeightPages(google::protobuf::RpcController* /*controller*/,
+                        const proto::KvMappingTransactionRequest* /*request*/,
+                        proto::Status* response,
+                        google::protobuf::Closure* done) override {
+    brpc::ClosureGuard guard(done);
+    response->set_ok(true);
+  }
+  void FreeWeightPages(google::protobuf::RpcController* /*controller*/,
+                       const proto::FreeWeightPagesRequest* /*request*/,
+                       proto::Status* response,
+                       google::protobuf::Closure* done) override {
+    brpc::ClosureGuard guard(done);
+    response->set_ok(true);
+  }
+};
 
 class ResumePageMapper final : public KVCachePageMapper {
  public:
@@ -88,6 +118,41 @@ class ResumePageMapper final : public KVCachePageMapper {
     return true;
   }
 
+  // Both partitions fit on their padding pages. The second worker has an
+  // additional state tensor, so only that rank runs out during a second wake.
+  std::optional<std::vector<size_t>> count_missing_pages(
+      const std::string& /*model_id*/,
+      int32_t /*dp_rank*/,
+      const VmmKVBlocks& blocks) override {
+    return blocks.front().block_ids.front() == 0 ? std::vector<size_t>{2, 3}
+                                                 : std::vector<size_t>{0, 0};
+  }
+
+  bool map_blocks(const std::string& model_id,
+                  int32_t /*dp_rank*/,
+                  const VmmKVBlockMapping& mapping) override {
+    if (mapping.pages_per_worker.front() != 0) {
+      EXPECT_TRUE(padding_owner_.empty());
+      EXPECT_EQ(mapping.blocks.size(), 2u);
+      padding_owner_ = model_id;
+      ++map_calls_;
+    }
+    return true;
+  }
+
+  std::optional<std::vector<size_t>> unmap_blocks(
+      const std::string& model_id,
+      int32_t dp_rank,
+      const VmmKVBlocks& blocks) override {
+    EXPECT_EQ(padding_owner_, model_id);
+    if (blocks.front().block_ids.front() == 0) {
+      padding_owner_.clear();
+      ++unmap_calls_;
+    }
+    return count_missing_pages(model_id, dp_rank, blocks);
+  }
+
+  std::string padding_owner_;
   // A single physical page reused across model mappings in the prefix test.
   std::array<int32_t, 4> block_values_{};
   bool map_result_ = true;
@@ -454,6 +519,110 @@ TEST_F(ModelResidencyCoordinatorTest, SleepDropsDevicePrefixesBeforePageReuse) {
       mapper.block_values_.at(next.kv_state().blocks(BlockType::KV)[0].id()),
       42);
   cache.deallocate(&next);
+}
+
+TEST_F(ModelResidencyCoordinatorTest,
+       HybridModelsAlternateWithinPerWorkerBudgetsAndDiscardOldPrefixes) {
+  ResumePageMapper mapper;
+  ScopedResumePageAllocator injected_pages(mapper);
+  auto& memory = DistributedVmmCoordinator::get_instance();
+  auto& pages = memory.vmm_kv_page_allocator();
+  WeightPageService service;
+  brpc::Server server;
+  ASSERT_EQ(server.AddService(&service, brpc::SERVER_DOESNT_OWN_SERVICE), 0);
+  ASSERT_EQ(server.Start("127.0.0.1:0", nullptr), 0);
+  const auto workers =
+      DistributedVmmCoordinatorTestPeer::connect_weight_workers(
+          memory, "127.0.0.1:" + std::to_string(server.listen_address().port));
+
+  const std::array<std::string, 2> models{model_id_, model_id_ + "_other"};
+  std::array<std::unique_ptr<KVCacheManager>, 2> caches;
+  std::array<std::unique_ptr<ModelResidencyCoordinator>, 2> residents;
+  const auto initial = memory.get_worker_free_page_counts();
+  for (size_t i = 0; i < models.size(); ++i) {
+    const auto& id = models[i];
+    ASSERT_TRUE(pages.register_partitioned_model(id, /*num_layers=*/2));
+    auto options = make_cache_options();
+    options.model_id(id)
+        .enable_vmm_kvcache(true)
+        .enable_linear_state(true)
+        .linear_state_num_slots(8)
+        .linear_state_chunk_stride(4);
+    caches[i] =
+        std::make_unique<KVCacheManager>(options, /*dp_size=*/1, &pages);
+    caches[i]->reserve_virtual_memory_padding_blocks();
+    caches[i]->scheduler_tasks()->set_wakeup(
+        [&cache = *caches[i]] { cache.scheduler_tasks()->run_ready(); });
+    residents[i] = std::make_unique<ModelResidencyCoordinator>(
+        ModelResidencyCoordinator::Options{.enabled = true, .model_id = id},
+        make_manager({std::make_shared<RecordingWorkerClient>(id),
+                      std::make_shared<RecordingWorkerClient>(id)}));
+    memory.set_weight_page_count(id, /*num_pages=*/2);
+    ASSERT_TRUE(residents[i]->finish_initialization(MasterStatus::DEEP_SLEEP));
+    EXPECT_EQ(memory.get_worker_free_page_counts(), initial);
+  }
+
+  const auto wake = make_wakeup_options(MasterStatus::DEEP_SLEEP);
+  for (size_t turn = 0; turn < 6; ++turn) {
+    SCOPED_TRACE(turn);
+    const size_t i = turn % models.size();
+    auto& cache = *caches[i];
+    ASSERT_TRUE(residents[i]->wakeup(wake));
+    EXPECT_EQ(memory.get_worker_free_page_counts(),
+              std::vector<size_t>({4, 3}));
+    const int32_t maps = mapper.map_calls_;
+    EXPECT_FALSE(residents[1 - i]->wakeup(wake));
+    EXPECT_EQ(mapper.map_calls_, maps);
+    EXPECT_EQ(mapper.padding_owner_, models[i]);
+    EXPECT_EQ(memory.get_worker_free_page_counts(),
+              std::vector<size_t>({4, 3}));
+
+    auto seed = make_prompt();
+    cache.allocate_shared(&seed);
+    ASSERT_EQ(seed.kv_cache_tokens_num(), 0u);
+    ASSERT_TRUE(cache.allocate(&seed, /*num_tokens=*/4));
+    seed.kv_state().set_kv_cache_tokens_num(4);
+    ASSERT_TRUE(cache.allocate(&seed, /*num_tokens=*/5));
+    cache.deallocate(&seed);
+    auto reader = make_prompt();
+    cache.allocate_shared(&reader);
+    ASSERT_EQ(reader.kv_cache_tokens_num(), 4u);
+    cache.deallocate(&reader);
+    ASSERT_TRUE(residents[i]->sleep(MasterStatus::DEEP_SLEEP, cache));
+    EXPECT_EQ(cache.num_blocks_in_prefix_cache(), std::vector<size_t>{0});
+    EXPECT_TRUE(mapper.padding_owner_.empty());
+    EXPECT_EQ(memory.get_worker_free_page_counts(), initial);
+  }
+}
+
+TEST_F(ModelResidencyCoordinatorTest,
+       WeightFailureRollsBackEveryPartitionBeforeRetry) {
+  ResumePageMapper mapper;
+  ScopedResumePageAllocator injected_pages(mapper);
+  auto& memory = DistributedVmmCoordinator::get_instance();
+  auto& pages = memory.vmm_kv_page_allocator();
+  const auto initial = memory.get_worker_free_page_counts();
+  ASSERT_TRUE(pages.register_partitioned_model(model_id_, /*num_layers=*/2));
+  const VmmKVBlocks padding{{{CacheNamespace::MAIN, 0}, {0}},
+                            {{CacheNamespace::MAIN, 1}, {0}}};
+  ASSERT_TRUE(pages.reserve_blocks(model_id_, {padding}));
+  auto worker = std::make_shared<RecordingWorkerClient>(model_id_);
+  auto coordinator = make_coordinator(/*enabled=*/true, make_manager({worker}));
+  memory.set_weight_page_count(model_id_, /*num_pages=*/2);
+  ASSERT_TRUE(coordinator.finish_initialization(MasterStatus::DEEP_SLEEP));
+
+  // With no memory RPC clients, weight allocation fails after remapping KV.
+  for (int32_t attempt = 0; attempt < 2; ++attempt) {
+    const int32_t maps = mapper.map_calls_;
+    EXPECT_FALSE(
+        coordinator.wakeup(make_wakeup_options(MasterStatus::DEEP_SLEEP)));
+    EXPECT_TRUE(coordinator.is_suspended());
+    EXPECT_EQ(mapper.map_calls_, maps + 1);
+    EXPECT_EQ(mapper.unmap_calls_, mapper.map_calls_);
+    EXPECT_TRUE(mapper.padding_owner_.empty());
+    EXPECT_EQ(worker->wakeup_calls_, 0);
+    EXPECT_EQ(memory.get_worker_free_page_counts(), initial);
+  }
 }
 
 TEST_F(ModelResidencyCoordinatorTest,

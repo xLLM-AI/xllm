@@ -47,6 +47,7 @@ struct WorkerMemoryInfo {
   size_t execution_memory_reserve_bytes = 0;
   size_t pool_active_pages = 0;
   size_t growth_memory_reserve_bytes = 0;
+  std::optional<size_t> pool_allocated_pages;
 };
 
 // Sends memory resource commands to a worker via brpc.
