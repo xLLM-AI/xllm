@@ -116,7 +116,7 @@ def _create_attention_backend(
             and (dcp_size := dcp_group.size()) > 1
             and (int(parallel_config.get("cp_size", 1)) == 1 or model_type in ("glm_moe_dsa", "glm_moe_dsa_mtp"))
         ):
-            if model_type in ("qwen3_5", "qwen3_5_text", "qwen3_5_moe", "qwen3_5_moe_text"):
+            if model_type in ("qwen3_5", "qwen3_5_text", "qwen3_5_mtp", "qwen3_5_moe", "qwen3_5_moe_text"):
                 if first_attention.sliding_window:
                     raise NotImplementedError("Dense DCP attention does not support sliding-window attention")
                 if not first_attention.causal:
