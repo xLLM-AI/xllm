@@ -226,13 +226,19 @@ TEST(XServiceClientTest, MismatchedResponseCountOnlyFailsAffectedService) {
   ASSERT_EQ(failing.start(), 0);
   ASSERT_EQ(healthy.start(), 0);
   std::vector<RequestOutput> outputs;
-  outputs.emplace_back(make_output("mismatch", failing.address()));
-  outputs.emplace_back(make_output("healthy", healthy.address()));
+  outputs.reserve(2);
+  outputs.emplace_back(
+      make_output(/*request_id=*/"mismatch", failing.address()));
+  outputs.emplace_back(
+      make_output(/*request_id=*/"healthy", healthy.address()));
 
   auto* client = XServiceClient::get_instance();
   EXPECT_FALSE(client->generation(outputs.front()));
   EXPECT_EQ(failing.service().calls(), 1);
-  EXPECT_EQ(client->generations(outputs), (std::vector<bool>{false, true}));
+  const auto results = client->generations(outputs);
+  ASSERT_EQ(results.size(), outputs.size());
+  EXPECT_FALSE(results.front());
+  EXPECT_TRUE(results.back());
   EXPECT_EQ(failing.service().calls(), 2);
 }
 

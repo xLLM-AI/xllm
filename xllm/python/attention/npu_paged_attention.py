@@ -112,13 +112,13 @@ class _SfaPageLayout:
     block_table: torch.Tensor
 
 
-@dataclass(slots=True)
+@dataclass(frozen=True, slots=True)
 class _KvShardLayout:
     cp_size: int
     gather_indices: torch.Tensor
     local_blocks: torch.Tensor
     block_table: torch.Tensor
-    layout: _SfaPageLayout | None = None
+    sfa_layout: _SfaPageLayout | None
 
 
 def _is_compact_kpool_cache_compatible(cache: LayerCache) -> bool:
@@ -677,7 +677,8 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
             owners = torch.arange(split_size, device=self.device)
             matches = (owners[:, None] == owner_by_cp_rank).long()
             if (matches.sum(1) != cp_size // split_size).any().item():
-                raise RuntimeError("KV owner distribution does not match the active CP/KV topology")
+                msg = "KV owner distribution does not match the active CP/KV topology"
+                raise RuntimeError(msg)
             representatives = matches.argmax(1)
         else:
             # CP ranks are ordered by KV owner, then by replica.
@@ -689,16 +690,18 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
         pages = torch.arange(indices.numel(), dtype=block_table.dtype, device=self.device)
         expanded = pages.view(*block_table.shape, split_size)
         table = expanded.masked_fill_(block_table.unsqueeze(-1) < 0, -1).flatten(1)
-        self._kv_shard = _KvShardLayout(cp_size, indices, block_table.flatten().clamp_min(0).long(), table)
-        if not self._is_mla:
+        sfa_layout = None
+        if self._is_mla:
+            # SFA is sensitive to KV1's physical [1, 0] order for the first two pages.
+            sfa_table = table.clone()
+            sfa_table[:, :2] = table[:, :2].flip(1)
+            valid = table >= 0
+            sources = indices.masked_select(valid.flatten())
+            sfa_layout = _SfaPageLayout(sources, sfa_table.masked_select(valid).long(), sfa_table)
+        else:
             self._block_table_i32 = table
-            return
-        # SFA is sensitive to KV1's physical [1, 0] order for the first two pages.
-        sfa_table = table.clone()
-        sfa_table[:, :2] = table[:, :2].flip(1)
-        valid = table >= 0
-        sources = indices.masked_select(valid.flatten())
-        self._kv_shard.layout = _SfaPageLayout(sources, sfa_table.masked_select(valid).long(), sfa_table)
+        local_blocks = block_table.flatten().clamp_min(0).long()
+        self._kv_shard = _KvShardLayout(cp_size, indices, local_blocks, table, sfa_layout)
 
     def execute(
         self,
@@ -1029,8 +1032,10 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
         gathered = distributed.all_gather(local, 0, shard.cp_size, "cp")
         if not sfa:
             return gathered.index_select(0, shard.gather_indices), shard.block_table
-        layout = shard.layout
-        assert layout is not None
+        layout = shard.sfa_layout
+        if layout is None:
+            msg = "SFA cache materialization requires an MLA page layout"
+            raise RuntimeError(msg)
         pages = gathered.index_select(0, layout.source_page_ids)
         target = cache.new_zeros((layout.block_table.numel(), *cache.shape[1:]))
         return target.index_copy_(0, layout.target_page_ids, pages), layout.block_table

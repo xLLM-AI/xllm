@@ -30,8 +30,9 @@ namespace xllm {
 
 Status ControlServiceImpl::fork_master(const proto::MasterInfos& request) {
   const auto& primary = master_manager_.primary_master().options();
-  const int32_t nnodes = std::max(1, request.nnodes());
-  const int32_t dp = std::max(1, request.dp_size());
+  constexpr int32_t kDefaultGroupSize = 1;
+  const int32_t nnodes = std::max(kDefaultGroupSize, request.nnodes());
+  const int32_t dp = std::max(kDefaultGroupSize, request.dp_size());
   const int64_t parallel_group_size =
       std::max(primary.cp_size(), primary.layerwise_split_size());
   if (nnodes > primary.nnodes() || dp > primary.dp_size() ||

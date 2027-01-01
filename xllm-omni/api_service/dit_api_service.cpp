@@ -68,16 +68,18 @@ void media_generation_http_impl(GenerationService& service,
   xllm::api_service::ensure_http_x_request_id(ctrl);
   const size_t json_content_length = get_json_content_length(ctrl);
   if (json_content_length == static_cast<size_t>(-1L)) {
-    ctrl->SetFailed(brpc::EREQUEST,
-                    "JSON content length header is missing or invalid.");
+    ctrl->SetFailed(
+        brpc::EREQUEST,
+        /*reason_fmt=*/"JSON content length header is missing or invalid.");
     return;
   }
   const butil::IOBuf& attachment = ctrl->request_attachment();
   if (json_content_length > attachment.size() ||
       json_content_length >
           static_cast<size_t>(std::numeric_limits<int64_t>::max())) {
-    ctrl->SetFailed(brpc::EREQUEST,
-                    "JSON content length exceeds request attachment.");
+    ctrl->SetFailed(
+        brpc::EREQUEST,
+        /*reason_fmt=*/"JSON content length exceeds request attachment.");
     return;
   }
 
@@ -107,7 +109,7 @@ void media_generation_http_impl(GenerationService& service,
     parsed = json2pb::JsonToProtoMessage(&json_stream, req_pb, options, &error);
   }
   if (!parsed) {
-    ctrl->SetFailed(brpc::EREQUEST, "%s", error.c_str());
+    ctrl->SetFailed(brpc::EREQUEST, /*reason_fmt=*/"%s", error.c_str());
     LOG(ERROR) << "parse json to proto failed: " << error;
     return;
   }

@@ -42,6 +42,7 @@ RemoteWorker::RemoteWorker(int32_t global_rank,
 }
 
 bool RemoteWorker::wait_for_server_ready(const std::string& server_address) {
+  constexpr std::chrono::seconds kRetryDelay{3};
   const auto attempts = ServiceConfig::get_instance().max_reconnect_count();
   for (int i = 0; i < attempts; ++i) {
     const auto result = transport_->hello();
@@ -54,7 +55,7 @@ bool RemoteWorker::wait_for_server_ready(const std::string& server_address) {
       return false;
     }
     if (i + 1 < attempts) {
-      std::this_thread::sleep_for(std::chrono::seconds(3));
+      std::this_thread::sleep_for(kRetryDelay);
     }
   }
   return false;

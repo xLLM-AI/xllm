@@ -28,12 +28,16 @@ namespace xllm {
 inline bool resolve_model_parsers(const std::string& model_type,
                                   Options& options) {
   const auto& config = ModelConfig::get_instance();
-  auto tool = function_call::FunctionCallParser::get_parser_auto(
-      config.tool_call_parser(), model_type);
+  const auto& tool_parser = config.tool_call_parser();
+  auto tool = function_call::FunctionCallParser::get_parser_auto(tool_parser,
+                                                                 model_type);
+  if (tool.empty() && !tool_parser.empty()) {
+    return false;
+  }
+  const auto& reasoning_parser = config.reasoning_parser();
   auto reasoning =
-      ReasoningParser::get_parser_auto(config.reasoning_parser(), model_type);
-  if ((!config.tool_call_parser().empty() && tool.empty()) ||
-      (!config.reasoning_parser().empty() && reasoning.empty())) {
+      ReasoningParser::get_parser_auto(reasoning_parser, model_type);
+  if (reasoning.empty() && !reasoning_parser.empty()) {
     return false;
   }
   options.tool_call_parser(std::move(tool))
