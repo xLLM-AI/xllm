@@ -220,16 +220,20 @@ TEST(XServiceClientTest, ShutdownInterruptsRegistrationBackoff) {
   EXPECT_EQ(server.service().registration_calls.load(), 1);
 }
 
-TEST(XServiceClientDeathTest, MismatchedResponseCountIsFatal) {
-  GTEST_FLAG_SET(death_test_style, "threadsafe");
-  EXPECT_DEATH(
-      {
-        GenerationTestServer server(ResponseMode::MISMATCHED_STATUS_COUNT);
-        CHECK_EQ(server.start(), 0);
-        const RequestOutput output = make_output("mismatch", server.address());
-        XServiceClient::get_instance()->generation(output);
-      },
-      "The size of status set is not equal to the size of outputs");
+TEST(XServiceClientTest, MismatchedResponseCountOnlyFailsAffectedService) {
+  GenerationTestServer failing(ResponseMode::MISMATCHED_STATUS_COUNT);
+  GenerationTestServer healthy;
+  ASSERT_EQ(failing.start(), 0);
+  ASSERT_EQ(healthy.start(), 0);
+  std::vector<RequestOutput> outputs;
+  outputs.emplace_back(make_output("mismatch", failing.address()));
+  outputs.emplace_back(make_output("healthy", healthy.address()));
+
+  auto* client = XServiceClient::get_instance();
+  EXPECT_FALSE(client->generation(outputs.front()));
+  EXPECT_EQ(failing.service().calls(), 1);
+  EXPECT_EQ(client->generations(outputs), (std::vector<bool>{false, true}));
+  EXPECT_EQ(failing.service().calls(), 2);
 }
 
 TEST(XServiceClientTest, SingleGenerationPreservesPayload) {
