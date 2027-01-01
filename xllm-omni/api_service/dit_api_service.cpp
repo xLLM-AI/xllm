@@ -18,6 +18,7 @@ limitations under the License.
 #include <brpc/callback.h>
 #include <brpc/closure_guard.h>
 #include <brpc/controller.h>
+#include <brpc/errno.pb.h>
 #include <butil/iobuf.h>
 #include <google/protobuf/io/zero_copy_stream_impl_lite.h>
 #include <google/protobuf/util/json_util.h>
@@ -67,14 +68,16 @@ void media_generation_http_impl(GenerationService& service,
   xllm::api_service::ensure_http_x_request_id(ctrl);
   const size_t json_content_length = get_json_content_length(ctrl);
   if (json_content_length == static_cast<size_t>(-1L)) {
-    ctrl->SetFailed("JSON content length header is missing or invalid.");
+    ctrl->SetFailed(brpc::EREQUEST,
+                    "JSON content length header is missing or invalid.");
     return;
   }
   const butil::IOBuf& attachment = ctrl->request_attachment();
   if (json_content_length > attachment.size() ||
       json_content_length >
           static_cast<size_t>(std::numeric_limits<int64_t>::max())) {
-    ctrl->SetFailed("JSON content length exceeds request attachment.");
+    ctrl->SetFailed(brpc::EREQUEST,
+                    "JSON content length exceeds request attachment.");
     return;
   }
 
@@ -104,7 +107,7 @@ void media_generation_http_impl(GenerationService& service,
     parsed = json2pb::JsonToProtoMessage(&json_stream, req_pb, options, &error);
   }
   if (!parsed) {
-    ctrl->SetFailed(error);
+    ctrl->SetFailed(brpc::EREQUEST, "%s", error.c_str());
     LOG(ERROR) << "parse json to proto failed: " << error;
     return;
   }
