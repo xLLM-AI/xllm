@@ -27,6 +27,7 @@ limitations under the License.
 
 #include <algorithm>
 #include <boost/algorithm/string.hpp>
+#include <boost/endian/conversion.hpp>
 #include <charconv>
 #include <filesystem>
 #include <fstream>
@@ -196,34 +197,39 @@ std::vector<std::unique_ptr<StateDict>>& HFModelLoader::get_state_dicts() {
 }
 
 int64_t HFModelLoader::get_total_weight_size() const {
-  // find the index json file
-  std::string index_json_path;
+  int64_t result = 0;
   for (const auto& entry :
        std::filesystem::directory_iterator(model_weights_path_)) {
-    if (absl::EndsWith(entry.path().string(), ".index.json")) {
-      index_json_path = entry.path().string();
-      break;
+    if (!absl::EndsWith(entry.path().string(), ".index.json")) {
+      continue;
     }
+    JsonReader reader;
+    if (!reader.parse(entry.path().string())) {
+      return -1;
+    }
+    result = reader.value<int64_t>("metadata.total_size").value_or(0);
+    if (result <= 0) {
+      LOG(ERROR) << "Invalid metadata.total_size in " << entry.path();
+      return -1;
+    }
+    break;
   }
 
-  if (index_json_path.empty()) {
-    LOG(ERROR) << "Failed to find .index.json file in " << model_weights_path_;
-    return -1;
+  if (result == 0) {
+    // A single safetensors file needs no shard index. Exclude its JSON header.
+    ScopedMmap file;
+    if (model_weights_files_.size() != 1 ||
+        !file.map_read_only(model_weights_files_.front()) ||
+        file.size() <= sizeof(uint64_t)) {
+      return -1;
+    }
+    const auto header = boost::endian::load_little_u64(file.data());
+    const auto remaining = file.size() - sizeof(uint64_t);
+    if (header == 0 || header >= remaining) {
+      return -1;
+    }
+    result = remaining - header;
   }
-
-  JsonReader reader;
-  if (!reader.parse(index_json_path)) {
-    LOG(ERROR) << "Failed to parse json file " << index_json_path;
-    return -1;
-  }
-
-  auto total_size = reader.value<int64_t>("metadata.total_size");
-  if (!total_size.has_value()) {
-    LOG(ERROR) << "Failed to find metadata.total_size in " << index_json_path;
-    return -1;
-  }
-
-  int64_t result = total_size.value();
 
   // When tie_word_embeddings is true, lm_head shares weight with word_embedding
   // in the checkpoint, but we need to allocate memory for both during

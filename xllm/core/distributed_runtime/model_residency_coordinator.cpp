@@ -44,9 +44,7 @@ int64_t get_effective_weight_size(const ModelLoader& model_loader) {
   constexpr int64_t kInvalidWeightSize = -1;
   const int64_t all_size = model_loader.get_total_weight_size();
   if (all_size <= 0) {
-    LOG(ERROR)
-        << "Invalid total model weight size: " << all_size
-        << ". Ensure model .index.json exists and has metadata.total_size";
+    LOG(ERROR) << "Invalid total model weight size: " << all_size;
     return kInvalidWeightSize;
   }
 
