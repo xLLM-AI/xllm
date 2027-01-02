@@ -382,7 +382,7 @@ void SampleServiceImpl::process_async(std::shared_ptr<SampleCall> call) {
   RequestParams request_params;
   if (!sample_service_internal::build_request_params(
           request, master->tokenizer(), &request_params)) {
-    call->finish_with_error(StatusCode::UNKNOWN,
+    call->finish_with_error(StatusCode::INVALID_ARGUMENT,
                             "Failed to build sample selector runtime mapping");
     return;
   }

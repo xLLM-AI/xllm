@@ -36,6 +36,7 @@ limitations under the License.
 #include <vector>
 
 #include "api_service/multipart_form_data.h"
+#include "api_service/openai_http.h"
 #include "api_service/request_id.h"
 #include "api_service/rpc_request_metrics.h"
 #include "core/common/instance_name.h"
@@ -240,8 +241,10 @@ void SpeechToTextServiceImpl::process_http_request(
   auto* ctrl = guard.controller();
   api_service::ensure_http_x_request_id(ctrl);
   if (service == nullptr) {
-    ctrl->SetFailed(std::string(service_name) +
-                    " service is not available on this server");
+    api_service::write_openai_error(
+        ctrl,
+        StatusCode::INVALID_ARGUMENT,
+        std::string(service_name) + " service is not available on this server");
     return;
   }
 

@@ -123,12 +123,9 @@ class NonStreamCall : public Call {
                          const std::string& param = "") {
     XLLM_VERBOSE_TRACE() << "event=request_error x-request-id=" << x_request_id_
                          << " message=" << error_message;
-    if constexpr (std::is_same_v<Response, proto::EmbeddingResponse>) {
-      if (is_http_request_) {
-        api_service::write_openai_error(
-            controller_, code, error_message, param);
-        return false;
-      }
+    if (is_http_request_) {
+      api_service::write_openai_error(controller_, code, error_message, param);
+      return false;
     }
     controller_->SetFailed(error_message);
     return true;
