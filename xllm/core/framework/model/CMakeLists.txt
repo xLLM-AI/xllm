@@ -6,6 +6,7 @@ cc_library(
   HDRS
     model_type.h
     model_path.h
+    serving_flops.h
     vocab_validation.h
     seq_lens.h
     causal_lm.h

@@ -274,6 +274,20 @@ and creates a `performance_summary.txt` for the multiple-concurrency run. Preser
 the per-run request database (`benchmark_data.db`) to inspect payloads, failures,
 lengths, and timing when a result is unexpected.
 
+### Estimated serving FLOPs
+
+Set `GLOG_vmodule=llm_engine=1` when starting the server to log
+`estimated_serving_flops` for dense Qwen2, Qwen3 and Llama text generation
+with full causal attention. Each record identifies the batch, data-parallel
+rank and forward type. Sum records across DP ranks once. Each estimate
+already covers the full model across tensor and context parallel workers.
+
+The estimate counts two FLOPs per multiply-add in attention, the gated MLP
+and the output head for selected tokens. A cached prefix contributes keys
+and values but no new projections. The estimate excludes padding, elementwise
+operations and communication. It measures logical work per batch, not device
+throughput. Warmup and speculative decoding are excluded.
+
 ### xLLM parameter compatibility
 
 The current xLLM API rejects non-null request fields `seed` and `min_tokens`.

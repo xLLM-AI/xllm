@@ -21,6 +21,7 @@ limitations under the License.
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <iomanip>
 #include <memory>
 #include <string>
 #include <utility>
@@ -37,6 +38,7 @@ limitations under the License.
 #include "core/framework/config/model_config.h"
 #include "core/framework/config/speculative_config.h"
 #include "core/framework/model/model_type.h"
+#include "core/framework/model/serving_flops.h"
 #include "core/framework/model_loader/model_loader.h"
 #include "core/framework/speculative/draft_config.h"
 #include "core/kv_cache/layout/kv_cache_allocation.h"
@@ -439,6 +441,29 @@ ForwardOutput LLMEngine::step(BatchGroup& batch) {
                           : BatchOutputAction::IMMEDIATE);
 
   COUNTER_ADD(engine_latency_seconds, timer.elapsed_seconds());
+
+  // Count each scheduled input once, not once per TP/CP worker. Speculative
+  // workers run additional forwards that are not visible to this engine.
+  if (!is_graph_warmup && !options_.disable_log_stats() &&
+      !options_.is_draft_engine() && options_.num_speculative_tokens() == 0 &&
+      VLOG_IS_ON(1)) {
+    for (size_t rank = 0; rank < forward_inputs.size(); ++rank) {
+      const auto& input = forward_inputs[rank];
+      const auto& host = input.input_params.attention.host;
+      const auto flops =
+          estimate_serving_flops(args_,
+                                 host.kv_seq_lens,
+                                 host.kv_cache_tokens_nums,
+                                 input.sampling_params.num_sample_seqs());
+      if (flops.has_value()) {
+        const auto& meta = input.input_params.meta;
+        LOG(INFO) << "batch_id=" << meta.batch_id << ", dp_rank=" << rank
+                  << ", forward_type=" << meta.batch_forward_type.to_string()
+                  << ", estimated_serving_flops=" << std::fixed
+                  << std::setprecision(0) << *flops;
+      }
+    }
+  }
   return {};
 }
 
