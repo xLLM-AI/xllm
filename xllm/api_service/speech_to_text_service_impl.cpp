@@ -250,7 +250,9 @@ void SpeechToTextServiceImpl::process_http_request(
 
   const std::string& content_type = ctrl->http_request().content_type();
   if (content_type.rfind("multipart/form-data", 0) != 0) {
-    ctrl->SetFailed(
+    api_service::write_openai_error(
+        ctrl,
+        StatusCode::INVALID_ARGUMENT,
         "Content-Type must be multipart/form-data for speech-to-text "
         "requests.");
     return;
@@ -263,7 +265,8 @@ void SpeechToTextServiceImpl::process_http_request(
                                              service->max_audio_upload_bytes_,
                                              form);
   if (!parse_status.ok()) {
-    ctrl->SetFailed(parse_status.message());
+    api_service::write_openai_error(
+        ctrl, parse_status.code(), parse_status.message());
     LOG(ERROR) << "parse multipart form data failed: "
                << parse_status.message();
     return;
@@ -274,7 +277,10 @@ void SpeechToTextServiceImpl::process_http_request(
         return !part.filename.empty() && part.name == "file";
       });
   if (file_iter == form.parts.end()) {
-    ctrl->SetFailed("Expected `file` to be a file-like object.");
+    api_service::write_openai_error(
+        ctrl,
+        StatusCode::INVALID_ARGUMENT,
+        "Expected `file` to be a file-like object.");
     return;
   }
   api_service::MultipartPart& file_part = *file_iter;
@@ -334,7 +340,7 @@ void SpeechToTextServiceImpl::process_http_request(
       !set_typed_field(
           "max_completion_tokens",
           &proto::SpeechToTextRequest::set_max_completion_tokens)) {
-    ctrl->SetFailed(error);
+    api_service::write_openai_error(ctrl, StatusCode::INVALID_ARGUMENT, error);
     LOG(ERROR) << "invalid speech-to-text form fields: " << error;
     return;
   }
