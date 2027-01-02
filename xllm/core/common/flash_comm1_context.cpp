@@ -43,7 +43,7 @@ void synchronize_quantized_mmrs_launches() {
     return;
   }
 #if defined(USE_NPU)
-  torch::npu::synchronize();
+  c10_npu::device_synchronize();
 #endif
   quantized_mmrs_launch_tensors.clear();
   quantized_mmrs_retained_bytes = 0;

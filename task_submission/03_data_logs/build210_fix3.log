@@ -1,0 +1,1384 @@
+[build210] start 2027-01-02T11:05:45+08:00
+[build210] PYTORCH_INSTALL_PATH=/work/env210/lib/python3.11/site-packages/torch
+[build210] PYTORCH_NPU_INSTALL_PATH=/work/env210/lib/python3.11/site-packages/torch_npu
+[build210] PYTHONPATH=/work/env210/lib/python3.11/site-packages:/usr/local/Ascend/cann-9.1.0/python/site-packages:/usr/local/Ascend/cann-9.1.0/opp/built-in/op_impl/ai_core/tbe:/usr/local/Ascend/ascend-toolkit/latest/python/site-packages:/usr/local/Ascend/ascend-toolkit/latest/opp/built-in/op_impl/ai_core/tbe
+[W102 11:05:47.837910080 FunctionLoader.cpp:48] Warning: LD_PRELOAD detected, FunctionLoader prefers RTLD_DEFAULT for symbol resolution. (function operator())
+[build210] torch 2.10.0+cpu
+[build210] torch_npu 2.10.0.post4
+[build210] torch file /work/env210/lib/python3.11/site-packages/torch/__init__.py
+[build210] torch_npu file /work/env210/lib/python3.11/site-packages/torch_npu/__init__.py
+I20270102 11:05:52.860239 1263435 setup.py:1075] 🚀 Build xllm with CPU arch: arm, target device: npu
+I20270102 11:05:53.604727 1263435 utils.py:533] ✅ Export CMAKE_PREFIX_PATH to environment: /usr/local/Ascend/cann-9.1.0/toolkit/tools/tikicpulib/lib/cmake:/usr/local/Ascend/cann-9.1.0/lib64/cmake:/usr/local/Ascend/cann-9.0.0/toolkit/tools/tikicpulib/lib/cmake:/usr/local/Ascend/cann-9.0.0/lib64/cmake:/usr/local
+[W102 11:05:55.709785540 FunctionLoader.cpp:48] Warning: LD_PRELOAD detected, FunctionLoader prefers RTLD_DEFAULT for symbol resolution. (function operator())
+I20270102 11:05:59.858968 1263435 utils.py:708] ✅ xllm_ops is already installed in /usr/local/Ascend/ascend-toolkit/latest/opp/vendors/custom_xllm_math with a matching git HEAD.
+/usr/local/python3.11.15/lib/python3.11/site-packages/setuptools/config/_apply_pyprojecttoml.py:82: SetuptoolsDeprecationWarning: `project.license` as a TOML table is deprecated
+!!
+
+        ********************************************************************************
+        Please use a simple string containing a SPDX expression for `project.license`. You can also use `project.license-files`. (Both options available on setuptools>=77.0.0).
+
+        By 2027-Feb-18, you need to update your project and remove deprecated calls
+        or your builds will no longer be supported.
+
+        See https://packaging.python.org/en/latest/guides/writing-pyproject-toml/#license for details.
+        ********************************************************************************
+
+!!
+  corresp(dist, value, root_dir)
+get env TZ = Asia/Shanghai
+get env LC_ALL = C.UTF-8
+/usr/local/python3.11.15/lib/python3.11/site-packages/setuptools/config/_apply_pyprojecttoml.py:61: SetuptoolsDeprecationWarning: License classifiers are deprecated.
+!!
+
+        ********************************************************************************
+        Please consider removing the following classifiers in favor of a SPDX license expression:
+
+        License :: OSI Approved :: Apache Software License
+
+        See https://packaging.python.org/en/latest/guides/writing-pyproject-toml/#license for details.
+        ********************************************************************************
+
+!!
+  dist._finalize_license_expression()
+/usr/local/python3.11.15/lib/python3.11/site-packages/setuptools/dist.py:765: SetuptoolsDeprecationWarning: License classifiers are deprecated.
+!!
+
+        ********************************************************************************
+        Please consider removing the following classifiers in favor of a SPDX license expression:
+
+        License :: OSI Approved :: Apache Software License
+
+        See https://packaging.python.org/en/latest/guides/writing-pyproject-toml/#license for details.
+        ********************************************************************************
+
+!!
+  self._finalize_license_expression()
+running build
+running build_py
+running egg_info
+writing xllm.egg-info/PKG-INFO
+writing dependency_links to xllm.egg-info/dependency_links.txt
+writing entry points to xllm.egg-info/entry_points.txt
+writing top-level names to xllm.egg-info/top_level.txt
+reading manifest file 'xllm.egg-info/SOURCES.txt'
+reading manifest template 'MANIFEST.in'
+warning: no files found matching '*.*' under directory 'src'
+warning: no files found matching '*.*' under directory 'proto'
+warning: no previously-included files matching '*.swp' found anywhere in distribution
+adding license file 'LICENSE'
+writing manifest file 'xllm.egg-info/SOURCES.txt'
+running build_ext
+get env PYTORCH_NPU_INSTALL_PATH = /work/env210/lib/python3.11/site-packages/torch_npu
+get env NPU_TOOLKIT_HOME = /usr/local/Ascend/ascend-toolkit/latest
+get env ATB_PATH = /usr/local/Ascend/nnal/atb
+I20270102 11:06:44.318100 1263435 setup.py:91] compiling TileLang kernels via source-tree launcher
+[W102 11:06:45.477660400 FunctionLoader.cpp:48] Warning: LD_PRELOAD detected, FunctionLoader prefers RTLD_DEFAULT for symbol resolution. (function operator())
+I20270102 11:06:59.344517 1263621 compile_kernels.py:83] built ascend:apply_token_bitmask
+I20270102 11:06:59.344726 1263621 compile_kernels.py:84] manifest: /work/repo/xllm/build/cmake.linux-aarch64-cpython-311/xllm/compiler/tilelang/targets/ascend/apply_token_bitmask/manifest.json
+I20270102 11:06:59.344767 1263621 compile_kernels.py:83] built ascend:causal_conv1d
+I20270102 11:06:59.344814 1263621 compile_kernels.py:84] manifest: /work/repo/xllm/build/cmake.linux-aarch64-cpython-311/xllm/compiler/tilelang/targets/ascend/causal_conv1d/manifest.json
+I20270102 11:06:59.344847 1263621 compile_kernels.py:83] built ascend:causal_conv1d_decode
+I20270102 11:06:59.344891 1263621 compile_kernels.py:84] manifest: /work/repo/xllm/build/cmake.linux-aarch64-cpython-311/xllm/compiler/tilelang/targets/ascend/causal_conv1d_decode/manifest.json
+I20270102 11:06:59.344920 1263621 compile_kernels.py:83] built ascend:chunk_gated_delta_rule_fwd_h
+I20270102 11:06:59.344969 1263621 compile_kernels.py:84] manifest: /work/repo/xllm/build/cmake.linux-aarch64-cpython-311/xllm/compiler/tilelang/targets/ascend/chunk_gated_delta_rule_fwd_h/manifest.json
+I20270102 11:06:59.345007 1263621 compile_kernels.py:83] built ascend:dspark_allocate_verify_prefixes
+I20270102 11:06:59.345046 1263621 compile_kernels.py:84] manifest: /work/repo/xllm/build/cmake.linux-aarch64-cpython-311/xllm/compiler/tilelang/targets/ascend/dspark_allocate_verify_prefixes/manifest.json
+I20270102 11:06:59.345072 1263621 compile_kernels.py:83] built ascend:dspark_greedy_verify_commit
+I20270102 11:06:59.345109 1263621 compile_kernels.py:84] manifest: /work/repo/xllm/build/cmake.linux-aarch64-cpython-311/xllm/compiler/tilelang/targets/ascend/dspark_greedy_verify_commit/manifest.json
+I20270102 11:06:59.345134 1263621 compile_kernels.py:83] built ascend:dspark_pack_verify_inputs
+I20270102 11:06:59.345170 1263621 compile_kernels.py:84] manifest: /work/repo/xllm/build/cmake.linux-aarch64-cpython-311/xllm/compiler/tilelang/targets/ascend/dspark_pack_verify_inputs/manifest.json
+I20270102 11:06:59.345196 1263621 compile_kernels.py:83] built ascend:fused_gdn_gating
+I20270102 11:06:59.345232 1263621 compile_kernels.py:84] manifest: /work/repo/xllm/build/cmake.linux-aarch64-cpython-311/xllm/compiler/tilelang/targets/ascend/fused_gdn_gating/manifest.json
+I20270102 11:06:59.345256 1263621 compile_kernels.py:83] built ascend:fused_sigmoid_gating_delta_rule
+I20270102 11:06:59.345290 1263621 compile_kernels.py:84] manifest: /work/repo/xllm/build/cmake.linux-aarch64-cpython-311/xllm/compiler/tilelang/targets/ascend/fused_sigmoid_gating_delta_rule/manifest.json
+I20270102 11:06:59.345314 1263621 compile_kernels.py:83] built ascend:greedy_prefix_verify
+I20270102 11:06:59.345351 1263621 compile_kernels.py:84] manifest: /work/repo/xllm/build/cmake.linux-aarch64-cpython-311/xllm/compiler/tilelang/targets/ascend/greedy_prefix_verify/manifest.json
+I20270102 11:06:59.345374 1263621 compile_kernels.py:83] built ascend:mtp_greedy_commit
+I20270102 11:06:59.345408 1263621 compile_kernels.py:84] manifest: /work/repo/xllm/build/cmake.linux-aarch64-cpython-311/xllm/compiler/tilelang/targets/ascend/mtp_greedy_commit/manifest.json
+I20270102 11:06:59.345431 1263621 compile_kernels.py:83] built ascend:mtp_prepare_next_draft
+I20270102 11:06:59.345474 1263621 compile_kernels.py:84] manifest: /work/repo/xllm/build/cmake.linux-aarch64-cpython-311/xllm/compiler/tilelang/targets/ascend/mtp_prepare_next_draft/manifest.json
+I20270102 11:06:59.345498 1263621 compile_kernels.py:83] built ascend:mtp_sparse_metadata_update
+I20270102 11:06:59.345531 1263621 compile_kernels.py:84] manifest: /work/repo/xllm/build/cmake.linux-aarch64-cpython-311/xllm/compiler/tilelang/targets/ascend/mtp_sparse_metadata_update/manifest.json
+I20270102 11:06:59.345555 1263621 compile_kernels.py:83] built ascend:rope
+I20270102 11:06:59.345588 1263621 compile_kernels.py:84] manifest: /work/repo/xllm/build/cmake.linux-aarch64-cpython-311/xllm/compiler/tilelang/targets/ascend/rope/manifest.json
+I20270102 11:06:59.345612 1263621 compile_kernels.py:83] built ascend:sfa_dcp_remap
+I20270102 11:06:59.345645 1263621 compile_kernels.py:84] manifest: /work/repo/xllm/build/cmake.linux-aarch64-cpython-311/xllm/compiler/tilelang/targets/ascend/sfa_dcp_remap/manifest.json
+I20270102 11:06:59.345668 1263621 compile_kernels.py:83] built ascend:spec_verify_attention_tiling_update
+I20270102 11:06:59.345704 1263621 compile_kernels.py:84] manifest: /work/repo/xllm/build/cmake.linux-aarch64-cpython-311/xllm/compiler/tilelang/targets/ascend/spec_verify_attention_tiling_update/manifest.json
+I20270102 11:06:59.345727 1263621 compile_kernels.py:83] built ascend:spec_verify_token_update
+I20270102 11:06:59.345761 1263621 compile_kernels.py:84] manifest: /work/repo/xllm/build/cmake.linux-aarch64-cpython-311/xllm/compiler/tilelang/targets/ascend/spec_verify_token_update/manifest.json
+I20270102 11:06:59.345785 1263621 compile_kernels.py:83] built ascend:split_qkv_rmsnorm_mrope
+I20270102 11:06:59.345818 1263621 compile_kernels.py:84] manifest: /work/repo/xllm/build/cmake.linux-aarch64-cpython-311/xllm/compiler/tilelang/targets/ascend/split_qkv_rmsnorm_mrope/manifest.json
+I20270102 11:07:01.443108 1263435 utils.py:216] ccache: /usr/bin/ccache
+I20270102 11:07:01.443218 1263435 utils.py:217] ccache: cache dir /work/ccache210, max size 50G
+I20270102 11:07:01.443254 1263435 utils.py:218] ccache: this directory must be persisted between CI runs, or mounted into the build container, to have any effect there.
+I20270102 11:07:01.443308 1263435 setup.py:537] CMake Args: ['-G', 'Ninja', '-DCMAKE_MAKE_PROGRAM=/usr/local/python3.11.15/bin/ninja', '-DCMAKE_LIBRARY_OUTPUT_DIRECTORY=/work/repo/xllm/build/lib.linux-aarch64-cpython-311/xllm', '-DCMAKE_RUNTIME_OUTPUT_DIRECTORY=/work/repo/xllm/build/lib.linux-aarch64-cpython-311/xllm', '-DUSE_CCACHE=ON', '-DPython_EXECUTABLE:FILEPATH=/usr/local/python3.11.15/bin/python3', '-DCMAKE_BUILD_TYPE=Release', '-DBUILD_SHARED_LIBS=OFF', '-DDEVICE_TYPE=USE_NPU', '-DDEVICE_ARCH=ARM', '-DXLLM_ATB_LAYERS_SOURCE_DIR=/work/repo/xllm/third_party/xllm_atb_layers', '-DCMAKE_JOB_POOLS=archive=8', '-DUSE_CCACHE=ON', '-DUSE_NPU=ON', '-DGENERATE_SO=OFF', '-DUSE_CXX11_ABI=ON', '-D_GLIBCXX_USE_CXX11_ABI=1']
+I20270102 11:07:01.443395 1263435 setup.py:538] Env: {'NPU_HOME_PATH': '/usr/local/Ascend/ascend-toolkit/latest', 'GLIBCXX_FORCE_NEW': '1', 'no_proxy': '.jd.com,.jd.local,.loca,127.0.0.1,localhost', 'ASCEND_TOOLKIT_LATEST_HOME': '/usr/local/Ascend/ascend-toolkit/latest', 'HOSTNAME': 'hostname-jkf37.foreman.pxe', 'ATB_OPSRUNNER_KERNEL_CACHE_LOCAL_COUNT': '1', 'PYTHON_VERSION': '3.11.15', 'ATB_STREAM_SYNC_EVERY_RUNNER_ENABLE': '0', 'VCPKG_FORCE_SYSTEM_BINARIES': '1', 'LIBTORCH_ROOT': '/work/env210/lib/python3.11/site-packages/torch', 'ATB_LOG_TO_FILE': '0', 'ATB_OPSRUNNER_KERNEL_CACHE_GLOBAL_COUNT': '16', 'PYTHON_INCLUDE_PATH': '/usr/local/python3.11.15/include/python3.11', 'PWD': '/work/repo/xllm', 'ATB_WORKSPACE_MEM_ALLOC_GLOBAL': '0', 'VCPKG_ROOT': '/vcpkg-src', 'CCACHE_DIR': '/work/ccache210', 'GLIBCPP_FORCE_NEW': '1', 'ATB_STREAM_SYNC_EVERY_KERNEL_ENABLE': '0', 'TZ': 'Asia/Shanghai', 'ATB_OPSRUNNER_KERNEL_CACHE_GLOABL_COUNT': '5', 'HCCL_CONNECT_TIMEOUT': '7200', 'RUSTUP_UPDATE_ROOT': '', 'LD_PRELOAD': '/usr/lib64/libtcmalloc.so.4.5.16', 'PIP_PROGRESS_BAR': 'off', 'HOME': '/root', 'PYTORCH_NPU_ALLOC_CONF': 'expandable_segments:True', 'LANG': 'C.UTF-8', 'CARGO_HOME': '/root/.cargo', 'ATB_HOME_PATH': '/usr/local/Ascend/nnal/atb/latest/atb/cxx_abi_1', 'VCPKG_TARGET_TRIPLET': 'arm64-linux', 'VCPKG_DEFAULT_TRIPLET': 'arm64-linux', 'ASCEND_SLOG_PRINT_TO_STDOUT': '0', 'CMAKE_PREFIX_PATH': '/usr/local/Ascend/cann-9.1.0/toolkit/tools/tikicpulib/lib/cmake:/usr/local/Ascend/cann-9.1.0/lib64/cmake:/usr/local/Ascend/cann-9.0.0/toolkit/tools/tikicpulib/lib/cmake:/usr/local/Ascend/cann-9.0.0/lib64/cmake:/usr/local', 'PYTHON_MAJOR_VERSION': '3.11', 'ASCEND_GLOBAL_EVENT_ENABLE': '0', 'https_proxy': '', 'PYTHON_SHORT_VERSION': '311', 'HCCL_EXEC_TIMEOUT': '0', 'TOOLCHAIN_HOME': '/usr/local/Ascend/ascend-toolkit/latest/toolkit', 'ASCEND_TOOLKIT_HOME': '/usr/local/Ascend/cann-9.1.0', 'PYTHONPATH': '/usr/local/Ascend/ascend-toolkit/latest/python/site-packages:/usr/local/Ascend/ascend-toolkit/latest/opp/built-in/op_impl/ai_core/tbe:/usr/local/Ascend/ascend-toolkit/latest/python/site-packages:/usr/local/Ascend/ascend-toolkit/latest/opp/built-in/op_impl/ai_core/tbe:/usr/local/Ascend/ascend-toolkit/latest/python/site-packages:/usr/local/Ascend/ascend-toolkit/latest/opp/built-in/op_impl/ai_core/tbe:/work/env210/lib/python3.11/site-packages:/usr/local/Ascend/cann-9.1.0/python/site-packages:/usr/local/Ascend/cann-9.1.0/opp/built-in/op_impl/ai_core/tbe:/usr/local/Ascend/ascend-toolkit/latest/python/site-packages:/usr/local/Ascend/ascend-toolkit/latest/opp/built-in/op_impl/ai_core/tbe', 'LCCL_DETERMINISTIC': '0', 'PYTHONIOENCODING': 'utf-8', 'SHLVL': '2', 'PYTORCH_INSTALL_PATH': '/work/env210/lib/python3.11/site-packages/torch', 'PYTORCH_NPU_INSTALL_PATH': '/work/env210/lib/python3.11/site-packages/torch_npu', 'CMAKE_BUILD_PARALLEL_LEVEL': '64', 'http_proxy': '', 'ATB_COMPARE_TILING_EVERY_KERNEL': '0', 'ASCEND_OPP_PATH': '/usr/local/Ascend/ascend-toolkit/latest/opp', 'LD_LIBRARY_PATH': '/usr/local/Ascend/nnal/atb/latest/atb/cxx_abi_1/lib:/usr/local/Ascend/nnal/atb/latest/atb/cxx_abi_1/examples:/usr/local/Ascend/nnal/atb/latest/atb/cxx_abi_1/tests/atbopstest:/usr/local/Ascend/ascend-toolkit/latest/lib64:/usr/local/Ascend/ascend-toolkit/latest/lib64/plugin/opskernel:/usr/local/Ascend/ascend-toolkit/latest/lib64/plugin/nnengine:/usr/local/Ascend/ascend-toolkit/latest/opp/built-in/op_impl/ai_core/tbe/op_tiling/lib/linux/aarch64:/usr/local/Ascend/ascend-toolkit/latest/opp/vendors/xllm/op_api/lib:/usr/local/Ascend/ascend-toolkit/latest/tools/aml/lib64:/usr/local/Ascend/ascend-toolkit/latest/tools/aml/lib64/plugin:/work/env210/lib/python3.11/site-packages/torch/lib:/work/env210/lib/python3.11/site-packages/torch:/usr/local/Ascend/nnal/atb/latest/atb/cxx_abi_1/lib:/usr/local/Ascend/nnal/atb/latest/atb/cxx_abi_1/examples:/usr/local/Ascend/nnal/atb/latest/atb/cxx_abi_1/tests/atbopstest:/usr/local/Ascend/ascend-toolkit/latest/lib64:/usr/local/Ascend/ascend-toolkit/latest/lib64/plugin/opskernel:/usr/local/Ascend/ascend-toolkit/latest/lib64/plugin/nnengine:/usr/local/Ascend/ascend-toolkit/latest/opp/built-in/op_impl/ai_core/tbe/op_tiling/lib/linux/aarch64:/usr/local/Ascend/ascend-toolkit/latest/opp/vendors/xllm/op_api/lib:/usr/local/Ascend/ascend-toolkit/latest/tools/aml/lib64:/usr/local/Ascend/ascend-toolkit/latest/tools/aml/lib64/plugin:/usr/local/Ascend/nnal/atb/latest/atb/cxx_abi_1/lib:/usr/local/Ascend/nnal/atb/latest/atb/cxx_abi_1/examples:/usr/local/Ascend/nnal/atb/latest/atb/cxx_abi_1/tests/atbopstest:/usr/local/Ascend/ascend-toolkit/latest/lib64:/usr/local/Ascend/ascend-toolkit/latest/lib64/plugin/opskernel:/usr/local/Ascend/ascend-toolkit/latest/lib64/plugin/nnengine:/usr/local/Ascend/ascend-toolkit/latest/opp/built-in/op_impl/ai_core/tbe/op_tiling/lib/linux/aarch64:/usr/local/Ascend/ascend-toolkit/latest/opp/vendors/xllm/op_api/lib:/usr/local/Ascend/ascend-toolkit/latest/tools/aml/lib64:/usr/local/Ascend/ascend-toolkit/latest/tools/aml/lib64/plugin:/work/repo/xllm/build/lib.linux-aarch64-cpython-311/xllm:/work/repo/xllm/build/lib.linux-aarch64-cpython-311:/work/env210/lib/python3.11/site-packages/torch_npu/lib:/usr/local/Ascend/nnal/atb/latest/atb/cxx_abi_1/lib:/usr/local/Ascend/nnal/atb/latest/atb/cxx_abi_1/examples:/usr/local/Ascend/nnal/atb/latest/atb/cxx_abi_1/tests/atbopstest:/usr/local/Ascend/cann-9.1.0/lib64:/usr/local/Ascend/cann-9.1.0/lib64/plugin/opskernel:/usr/local/Ascend/cann-9.1.0/lib64/plugin/nnengine:/usr/local/Ascend/cann-9.1.0/opp/built-in/op_impl/ai_core/tbe/op_tiling/lib/linux/aarch64:/usr/local/Ascend/driver/lib64:/usr/local/Ascend/driver/lib64/common:/usr/local/Ascend/driver/lib64/driver:/usr/local/Ascend/driver/lib64:/usr/local/Ascend/driver/lib64/common:/usr/local/Ascend/driver/lib64/driver:/usr/local/dcmi', 'LCCL_PARALLEL': '0', 'ASCEND_AICPU_PATH': '/usr/local/Ascend/ascend-toolkit/latest', 'VCPKG_OVERLAY_TRIPLETS': '/vcpkg-src/triplets/community', 'OMP_NUM_THREADS': '12', 'LC_ALL': 'C.UTF-8', 'NPU_MEMORY_FRACTION': '0.98', 'PYTHON_LIB_PATH': '/work/env210/lib/python3.11/site-packages/torch', 'ATB_STREAM_SYNC_EVERY_OPERATION_ENABLE': '0', 'PATH': '/usr/local/Ascend/nnal/atb/latest/atb/cxx_abi_1/bin:/usr/local/Ascend/ascend-toolkit/latest/bin:/usr/local/Ascend/ascend-toolkit/latest/compiler/ccec_compiler/bin:/usr/local/Ascend/ascend-toolkit/latest/tools/ccec_compiler/bin:/usr/local/Ascend/nnal/atb/latest/atb/cxx_abi_1/bin:/usr/local/Ascend/ascend-toolkit/latest/bin:/usr/local/Ascend/ascend-toolkit/latest/compiler/ccec_compiler/bin:/usr/local/Ascend/ascend-toolkit/latest/tools/ccec_compiler/bin:/usr/local/Ascend/nnal/atb/latest/atb/cxx_abi_1/bin:/usr/local/Ascend/ascend-toolkit/latest/bin:/usr/local/Ascend/ascend-toolkit/latest/compiler/ccec_compiler/bin:/usr/local/Ascend/ascend-toolkit/latest/tools/ccec_compiler/bin:/usr/local/Ascend/nnal/atb/latest/atb/cxx_abi_1/bin:/usr/local/Ascend/cann-9.1.0/bin:/usr/local/Ascend/cann-9.1.0/tools/ccec_compiler/bin:/usr/local/Ascend/cann-9.1.0/tools/profiler/bin:/usr/local/Ascend/cann-9.1.0/tools/ascend_system_advisor/asys:/usr/local/Ascend/cann-9.1.0/tools/show_kernel_debug_data:/usr/local/Ascend/cann-9.1.0/tools/msobjdump:/root/.cargo/bin:/usr/local/Ascend/nnal/atb/latest/atb/cxx_abi_1/bin:/usr/local/Ascend/ascend-toolkit/latest/bin:/usr/local/Ascend/ascend-toolkit/latest/compiler/ccec_compiler/bin:/usr/local/Ascend/ascend-toolkit/latest/tools/ccec_compiler/bin:/usr/local/python3.11.15/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin', 'ASCEND_HOME_PATH': '/usr/local/Ascend/cann-9.1.0', 'RUSTUP_DIST_SERVER': '', 'ATB_LOG_LEVEL': 'ERROR', 'ATB_MATMUL_SHUFFLE_K_ENABLE': '1', 'ATB_WORKSPACE_MEM_ALLOC_ALG_TYPE': '1', 'OLDPWD': '/export/home', 'ATB_SHARE_MEMORY_NAME_SUFFIX': '', '_': '/usr/local/python3.11.15/bin/python3', 'GIT_CONFIG_KEY_0': 'safe.directory', 'GIT_CONFIG_VALUE_0': '/work/repo/xllm/third_party/Mooncake', 'GIT_CONFIG_COUNT': '1', 'TORCH_DEVICE_BACKEND_AUTOLOAD': '1', 'TORCHINDUCTOR_CACHE_DIR': '/tmp/torchinductor_root', 'NPU_TOOLKIT_HOME': '/usr/local/Ascend/ascend-toolkit/latest', 'ATB_PATH': '/usr/local/Ascend/nnal/atb', 'ATB_OPSRUNNER_SETUP_CACHE_ENABLE': '1', 'ATB_OPSRUNNER_KERNEL_CACHE_TYPE': '3', 'ATB_OPSRUNNER_KERNEL_CACHE_TILING_SIZE': '10240', 'ATB_HOST_TILING_BUFFER_BLOCK_NUM': '128', 'ATB_DEVICE_TILING_BUFFER_BLOCK_NUM': '32', 'ATB_LAUNCH_KERNEL_WITH_TILING': '1', 'ATB_RUNNER_POOL_SIZE': '64', 'ASDOPS_HOME_PATH': '/usr/local/Ascend/nnal/atb/latest/atb/cxx_abi_1', 'ASDOPS_MATMUL_PP_FLAG': '1', 'ASDOPS_LOG_LEVEL': 'ERROR', 'ASDOPS_LOG_TO_STDOUT': '0', 'ASDOPS_LOG_TO_FILE': '1', 'ASDOPS_LOG_TO_FILE_FLUSH': '0', 'ASDOPS_LOG_TO_BOOST_TYPE': 'atb', 'ASDOPS_LOG_PATH': '~', 'ASDOPS_TILING_PARSE_CACHE_DISABLE': '0', 'XLLM_OPS_GIT_HEAD_CACHED': '1f8583ca85721eacd3eb73dd4188de0cae2d97db', 'PLAT': 'linux-aarch64', 'VCPKG_MAX_CONCURRENCY': '638', 'OPS_CPU_NUMBER': '638', 'CCACHE_MAXSIZE': '50G', 'CCACHE_BASEDIR': '/work/repo/xllm'}
+-- xllm_ops git HEAD unchanged; skipping precompile
+-- Using the C++-11 ABI.
+-- Using ccache: /usr/bin/ccache
+-- Using CCACHE_DIR: /work/ccache210
+-- VCPKG_ROOT found, using vcpkg at /vcpkg-src
+-- Running vcpkg install
+Detecting compiler hash for triplet arm64-linux...
+All requested packages are currently installed.
+Total install time: 840 ns
+abseil provides CMake targets:
+
+  # this is heuristically generated, and may not be correct
+  find_package(absl CONFIG REQUIRED)
+  # note: 173 additional targets are not displayed.
+  target_link_libraries(main PRIVATE absl::any absl::log absl::base absl::bits)
+
+abseil provides pkg-config modules:
+
+    # Abseil absl_check library
+    absl_absl_check
+
+    # Abseil absl_log library
+    absl_absl_log
+
+    # Abseil algorithm library
+    absl_algorithm
+
+    # Abseil algorithm_container library
+    absl_algorithm_container
+
+    # Abseil any library
+    absl_any
+
+    # Abseil any_invocable library
+    absl_any_invocable
+
+    # Abseil atomic_hook library
+    absl_atomic_hook
+
+    # Abseil bad_any_cast library
+    absl_bad_any_cast
+
+    # Abseil bad_any_cast_impl library
+    absl_bad_any_cast_impl
+
+    # Abseil bad_optional_access library
+    absl_bad_optional_access
+
+    # Abseil bad_variant_access library
+    absl_bad_variant_access
+
+    # Abseil base library
+    absl_base
+
+    # Abseil base_internal library
+    absl_base_internal
+
+    # Abseil bind_front library
+    absl_bind_front
+
+    # Abseil bits library
+    absl_bits
+
+    # Abseil btree library
+    absl_btree
+
+    # Abseil check library
+    absl_check
+
+    # Abseil city library
+    absl_city
+
+    # Abseil civil_time library
+    absl_civil_time
+
+    # Abseil cleanup library
+    absl_cleanup
+
+    # Abseil cleanup_internal library
+    absl_cleanup_internal
+
+    # Abseil common_policy_traits library
+    absl_common_policy_traits
+
+    # Abseil compare library
+    absl_compare
+
+    # Abseil compressed_tuple library
+    absl_compressed_tuple
+
+    # Abseil config library
+    absl_config
+
+    # Abseil container_common library
+    absl_container_common
+
+    # Abseil container_memory library
+    absl_container_memory
+
+    # Abseil cord library
+    absl_cord
+
+    # Abseil cord_internal library
+    absl_cord_internal
+
+    # Abseil cordz_functions library
+    absl_cordz_functions
+
+    # Abseil cordz_handle library
+    absl_cordz_handle
+
+    # Abseil cordz_info library
+    absl_cordz_info
+
+    # Abseil cordz_sample_token library
+    absl_cordz_sample_token
+
+    # Abseil cordz_statistics library
+    absl_cordz_statistics
+
+    # Abseil cordz_update_scope library
+    absl_cordz_update_scope
+
+    # Abseil cordz_update_tracker library
+    absl_cordz_update_tracker
+
+    # Abseil core_headers library
+    absl_core_headers
+
+    # Abseil counting_allocator library
+    absl_counting_allocator
+
+    # Abseil crc32c library
+    absl_crc32c
+
+    # Abseil crc_cord_state library
+    absl_crc_cord_state
+
+    # Abseil crc_cpu_detect library
+    absl_crc_cpu_detect
+
+    # Abseil crc_internal library
+    absl_crc_internal
+
+    # Abseil debugging library
+    absl_debugging
+
+    # Abseil debugging_internal library
+    absl_debugging_internal
+
+    # Abseil demangle_internal library
+    absl_demangle_internal
+
+    # Abseil die_if_null library
+    absl_die_if_null
+
+    # Abseil dynamic_annotations library
+    absl_dynamic_annotations
+
+    # Abseil endian library
+    absl_endian
+
+    # Abseil errno_saver library
+    absl_errno_saver
+
+    # Abseil examine_stack library
+    absl_examine_stack
+
+    # Abseil exponential_biased library
+    absl_exponential_biased
+
+    # Abseil failure_signal_handler library
+    absl_failure_signal_handler
+
+    # Abseil fast_type_id library
+    absl_fast_type_id
+
+    # Abseil fixed_array library
+    absl_fixed_array
+
+    # Abseil flags library
+    absl_flags
+
+    # Abseil flags_commandlineflag library
+    absl_flags_commandlineflag
+
+    # Abseil flags_commandlineflag_internal library
+    absl_flags_commandlineflag_internal
+
+    # Abseil flags_config library
+    absl_flags_config
+
+    # Abseil flags_internal library
+    absl_flags_internal
+
+    # Abseil flags_marshalling library
+    absl_flags_marshalling
+
+    # Abseil flags_parse library
+    absl_flags_parse
+
+    # Abseil flags_path_util library
+    absl_flags_path_util
+
+    # Abseil flags_private_handle_accessor library
+    absl_flags_private_handle_accessor
+
+    # Abseil flags_program_name library
+    absl_flags_program_name
+
+    # Abseil flags_reflection library
+    absl_flags_reflection
+
+    # Abseil flags_usage library
+    absl_flags_usage
+
+    # Abseil flags_usage_internal library
+    absl_flags_usage_internal
+
+    # Abseil flat_hash_map library
+    absl_flat_hash_map
+
+    # Abseil flat_hash_set library
+    absl_flat_hash_set
+
+    # Abseil function_ref library
+    absl_function_ref
+
+    # Abseil graphcycles_internal library
+    absl_graphcycles_internal
+
+    # Abseil hash library
+    absl_hash
+
+    # Abseil hash_function_defaults library
+    absl_hash_function_defaults
+
+    # Abseil hash_policy_traits library
+    absl_hash_policy_traits
+
+    # Abseil hashtable_debug library
+    absl_hashtable_debug
+
+    # Abseil hashtable_debug_hooks library
+    absl_hashtable_debug_hooks
+
+    # Abseil hashtablez_sampler library
+    absl_hashtablez_sampler
+
+    # Abseil if_constexpr library
+    absl_if_constexpr
+
+    # Abseil inlined_vector library
+    absl_inlined_vector
+
+    # Abseil inlined_vector_internal library
+    absl_inlined_vector_internal
+
+    # Abseil int128 library
+    absl_int128
+
+    # Abseil kernel_timeout_internal library
+    absl_kernel_timeout_internal
+
+    # Abseil layout library
+    absl_layout
+
+    # Abseil leak_check library
+    absl_leak_check
+
+    # Abseil log library
+    absl_log
+
+    # Abseil log_entry library
+    absl_log_entry
+
+    # Abseil log_flags library
+    absl_log_flags
+
+    # Abseil log_globals library
+    absl_log_globals
+
+    # Abseil log_initialize library
+    absl_log_initialize
+
+    # Abseil log_internal_append_truncated library
+    absl_log_internal_append_truncated
+
+    # Abseil log_internal_check_impl library
+    absl_log_internal_check_impl
+
+    # Abseil log_internal_check_op library
+    absl_log_internal_check_op
+
+    # Abseil log_internal_conditions library
+    absl_log_internal_conditions
+
+    # Abseil log_internal_config library
+    absl_log_internal_config
+
+    # Abseil log_internal_flags library
+    absl_log_internal_flags
+
+    # Abseil log_internal_format library
+    absl_log_internal_format
+
+    # Abseil log_internal_globals library
+    absl_log_internal_globals
+
+    # Abseil log_internal_log_impl library
+    absl_log_internal_log_impl
+
+    # Abseil log_internal_log_sink_set library
+    absl_log_internal_log_sink_set
+
+    # Abseil log_internal_message library
+    absl_log_internal_message
+
+    # Abseil log_internal_nullguard library
+    absl_log_internal_nullguard
+
+    # Abseil log_internal_nullstream library
+    absl_log_internal_nullstream
+
+    # Abseil log_internal_proto library
+    absl_log_internal_proto
+
+    # Abseil log_internal_strip library
+    absl_log_internal_strip
+
+    # Abseil log_internal_structured library
+    absl_log_internal_structured
+
+    # Abseil log_internal_voidify library
+    absl_log_internal_voidify
+
+    # Abseil log_severity library
+    absl_log_severity
+
+    # Abseil log_sink library
+    absl_log_sink
+
+    # Abseil log_sink_registry library
+    absl_log_sink_registry
+
+    # Abseil log_streamer library
+    absl_log_streamer
+
+    # Abseil log_structured library
+    absl_log_structured
+
+    # Abseil low_level_hash library
+    absl_low_level_hash
+
+    # Abseil malloc_internal library
+    absl_malloc_internal
+
+    # Abseil memory library
+    absl_memory
+
+    # Abseil meta library
+    absl_meta
+
+    # Abseil node_hash_map library
+    absl_node_hash_map
+
+    # Abseil node_hash_set library
+    absl_node_hash_set
+
+    # Abseil node_slot_policy library
+    absl_node_slot_policy
+
+    # Abseil non_temporal_arm_intrinsics library
+    absl_non_temporal_arm_intrinsics
+
+    # Abseil non_temporal_memcpy library
+    absl_non_temporal_memcpy
+
+    # Abseil nullability library
+    absl_nullability
+
+    # Abseil numeric library
+    absl_numeric
+
+    # Abseil numeric_representation library
+    absl_numeric_representation
+
+    # Abseil optional library
+    absl_optional
+
+    # Abseil periodic_sampler library
+    absl_periodic_sampler
+
+    # Abseil prefetch library
+    absl_prefetch
+
+    # Abseil pretty_function library
+    absl_pretty_function
+
+    # Abseil random_bit_gen_ref library
+    absl_random_bit_gen_ref
+
+    # Abseil random_distributions library
+    absl_random_distributions
+
+    # Abseil random_internal_distribution_caller library
+    absl_random_internal_distribution_caller
+
+    # Abseil random_internal_distribution_test_util library
+    absl_random_internal_distribution_test_util
+
+    # Abseil random_internal_fast_uniform_bits library
+    absl_random_internal_fast_uniform_bits
+
+    # Abseil random_internal_fastmath library
+    absl_random_internal_fastmath
+
+    # Abseil random_internal_generate_real library
+    absl_random_internal_generate_real
+
+    # Abseil random_internal_iostream_state_saver library
+    absl_random_internal_iostream_state_saver
+
+    # Abseil random_internal_mock_helpers library
+    absl_random_internal_mock_helpers
+
+    # Abseil random_internal_nonsecure_base library
+    absl_random_internal_nonsecure_base
+
+    # Abseil random_internal_pcg_engine library
+    absl_random_internal_pcg_engine
+
+    # Abseil random_internal_platform library
+    absl_random_internal_platform
+
+    # Abseil random_internal_pool_urbg library
+    absl_random_internal_pool_urbg
+
+    # Abseil random_internal_randen library
+    absl_random_internal_randen
+
+    # Abseil random_internal_randen_engine library
+    absl_random_internal_randen_engine
+
+    # Abseil random_internal_randen_hwaes library
+    absl_random_internal_randen_hwaes
+
+    # Abseil random_internal_randen_hwaes_impl library
+    absl_random_internal_randen_hwaes_impl
+
+    # Abseil random_internal_randen_slow library
+    absl_random_internal_randen_slow
+
+    # Abseil random_internal_salted_seed_seq library
+    absl_random_internal_salted_seed_seq
+
+    # Abseil random_internal_seed_material library
+    absl_random_internal_seed_material
+
+    # Abseil random_internal_traits library
+    absl_random_internal_traits
+
+    # Abseil random_internal_uniform_helper library
+    absl_random_internal_uniform_helper
+
+    # Abseil random_internal_wide_multiply library
+    absl_random_internal_wide_multiply
+
+    # Abseil random_random library
+    absl_random_random
+
+    # Abseil random_seed_gen_exception library
+    absl_random_seed_gen_exception
+
+    # Abseil random_seed_sequences library
+    absl_random_seed_sequences
+
+    # Abseil raw_hash_map library
+    absl_raw_hash_map
+
+    # Abseil raw_hash_set library
+    absl_raw_hash_set
+
+    # Abseil raw_logging_internal library
+    absl_raw_logging_internal
+
+    # Abseil sample_recorder library
+    absl_sample_recorder
+
+    # Abseil scoped_set_env library
+    absl_scoped_set_env
+
+    # Abseil span library
+    absl_span
+
+    # Abseil spinlock_wait library
+    absl_spinlock_wait
+
+    # Abseil stacktrace library
+    absl_stacktrace
+
+    # Abseil status library
+    absl_status
+
+    # Abseil statusor library
+    absl_statusor
+
+    # Abseil str_format library
+    absl_str_format
+
+    # Abseil str_format_internal library
+    absl_str_format_internal
+
+    # Abseil strerror library
+    absl_strerror
+
+    # Abseil string_view library
+    absl_string_view
+
+    # Abseil strings library
+    absl_strings
+
+    # Abseil strings_internal library
+    absl_strings_internal
+
+    # Abseil symbolize library
+    absl_symbolize
+
+    # Abseil synchronization library
+    absl_synchronization
+
+    # Abseil throw_delegate library
+    absl_throw_delegate
+
+    # Abseil time library
+    absl_time
+
+    # Abseil time_zone library
+    absl_time_zone
+
+    # Abseil type_traits library
+    absl_type_traits
+
+    # Abseil utility library
+    absl_utility
+
+    # Abseil variant library
+    absl_variant
+
+benchmark provides CMake targets:
+
+  # this is heuristically generated, and may not be correct
+  find_package(benchmark CONFIG REQUIRED)
+  target_link_libraries(main PRIVATE benchmark::benchmark benchmark::benchmark_main)
+
+benchmark provides pkg-config modules:
+
+    # Google microbenchmark framework
+    benchmark
+
+The package boost is compatible with built-in CMake targets:
+
+    find_package(Boost REQUIRED [COMPONENTS <libs>...])
+    target_link_libraries(main PRIVATE Boost::boost Boost::<lib1> Boost::<lib2> ...)
+
+curl is compatible with built-in CMake targets:
+
+    find_package(CURL REQUIRED)
+    target_link_libraries(main PRIVATE CURL::libcurl)
+
+eigen3 provides CMake targets:
+
+  # this is heuristically generated, and may not be correct
+  find_package(Eigen3 CONFIG REQUIRED)
+  target_link_libraries(main PRIVATE Eigen3::Eigen)
+
+eigen3 provides pkg-config modules:
+
+    # A C++ template library for linear algebra: vectors, matrices, and related algorithms
+    eigen3
+
+To use ffmpeg add the following to your CMake project:
+
+    find_package(FFMPEG REQUIRED)
+    target_include_directories(main PRIVATE ${FFMPEG_INCLUDE_DIRS})
+    target_link_directories(main PRIVATE ${FFMPEG_LIBRARY_DIRS})
+    target_link_libraries(main PRIVATE ${FFMPEG_LIBRARIES})
+
+The package openssl is compatible with built-in CMake targets:
+
+    find_package(OpenSSL REQUIRED)
+    target_link_libraries(main PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+
+gflags provides CMake targets:
+
+    set(GFLAGS_USE_TARGET_NAMESPACE ON)
+    find_package(gflags CONFIG REQUIRED)
+    target_link_libraries(main PRIVATE gflags::gflags)
+
+glog provides CMake targets:
+
+  # this is heuristically generated, and may not be correct
+  find_package(glog CONFIG REQUIRED)
+  target_link_libraries(main PRIVATE glog::glog)
+
+glog provides pkg-config modules:
+
+    # Google Log (glog) C++ logging framework
+    libglog
+
+folly provides CMake targets:
+
+  # this is heuristically generated, and may not be correct
+  find_package(folly CONFIG REQUIRED)
+  target_link_libraries(main PRIVATE Folly::folly Folly::folly_deps Folly::follybenchmark Folly::folly_test_util)
+
+folly provides pkg-config modules:
+
+    # Facebook (Folly) C++ library
+    libfolly
+
+protobuf provides CMake targets:
+
+  # this is heuristically generated, and may not be correct
+  find_package(protobuf CONFIG REQUIRED)
+  target_link_libraries(main PRIVATE protobuf::libprotoc protobuf::libprotobuf protobuf::libprotobuf-lite)
+
+protobuf provides pkg-config modules:
+
+    # Google's Data Interchange Format
+    protobuf-lite
+
+    # Google's Data Interchange Format
+    protobuf
+
+grpc provides CMake targets:
+
+  # this is heuristically generated, and may not be correct
+  find_package(gRPC CONFIG REQUIRED)
+  # note: 7 additional targets are not displayed.
+  target_link_libraries(main PRIVATE gRPC::gpr gRPC::grpc gRPC::grpc++ gRPC::grpc++_alts)
+
+grpc provides pkg-config modules:
+
+    # gRPC platform support library
+    gpr
+
+    # C++ wrapper for gRPC
+    grpc++
+
+    # C++ wrapper for gRPC without SSL
+    grpc++_unsecure
+
+    # high performance general RPC framework
+    grpc
+
+    # high performance general RPC framework without SSL
+    grpc_unsecure
+
+The package gtest is compatible with built-in CMake targets:
+
+    enable_testing()
+    
+    find_package(GTest CONFIG REQUIRED)
+    target_link_libraries(main PRIVATE GTest::gtest GTest::gtest_main GTest::gmock GTest::gmock_main)
+    
+    add_test(AllTestsInMain main)
+
+jsoncpp provides CMake targets:
+
+  # this is heuristically generated, and may not be correct
+  find_package(jsoncpp CONFIG REQUIRED)
+  target_link_libraries(main PRIVATE JsonCpp::JsonCpp)
+
+jsoncpp provides pkg-config modules:
+
+    # A C++ library for interacting with JSON
+    jsoncpp
+
+leveldb provides CMake targets:
+
+  # this is heuristically generated, and may not be correct
+  find_package(leveldb CONFIG REQUIRED)
+  target_link_libraries(main PRIVATE leveldb::leveldb)
+
+The package nlohmann-json provides CMake targets:
+
+    find_package(nlohmann_json CONFIG REQUIRED)
+    target_link_libraries(main PRIVATE nlohmann_json::nlohmann_json)
+
+The package nlohmann-json can be configured to not provide implicit conversions via a custom triplet file:
+
+    set(nlohmann-json_IMPLICIT_CONVERSIONS OFF)
+
+For more information, see the docs here:
+    
+    https://json.nlohmann.me/api/macros/json_use_implicit_conversions/
+
+If you do not install the meta-port *opencv*, the package opencv4 is compatible with CMake
+if you set the OpenCV_DIR *before* the find_package call
+
+    set(OpenCV_DIR "${VCPKG_INSTALLED_DIR}/arm64-linux/share/opencv4")
+    find_package(OpenCV REQUIRED)
+
+pybind11 provides CMake targets. There are two modes provided; classic, which is built on the old Python
+discovery packages in CMake, or the new FindPython mode, which uses FindPython
+from 3.12+ forward (3.15+ _highly_ recommended).
+
+New FindPython mode:
+
+    find_package(Python COMPONENTS Interpreter Development)
+    find_package(pybind11 CONFIG)
+
+    # pybind11 method:
+    pybind11_add_module(MyModule1 src1.cpp)
+
+    # Python method:
+    Python_add_library(MyModule2 src2.cpp)
+    target_link_libraries(MyModule2 pybind11::headers)
+    set_target_properties(MyModule2 PROPERTIES
+        INTERPROCEDURAL_OPTIMIZATION ON
+        CXX_VISIBILITY_PRESET ON
+        VISIBILITY_INLINES_HIDDEN ON
+    )
+
+For more information see here:
+    https://pybind11.readthedocs.io/en/latest/compiling.html#building-with-cmake
+snappy provides CMake targets:
+
+    find_package(Snappy CONFIG REQUIRED)
+    target_link_libraries(main PRIVATE Snappy::snappy)
+
+Optimizations based on hardware support are disabled by default.
+You can enable them by adding corresponding flags to VCPKG_CMAKE_CONFIGURE_OPTIONS inside a custom triplet file, for example:
+
+    if("${PORT}" STREQUAL "snappy")
+        list(APPEND VCPKG_CMAKE_CONFIGURE_OPTIONS -DSNAPPY_HAVE_SSSE3=ON -DSNAPPY_HAVE_BMI2=ON)
+    endif()
+
+For a full list of possible options, see project's root CMakeLists.txt.
+
+yaml-cpp provides CMake targets:
+
+  # this is heuristically generated, and may not be correct
+  find_package(yaml-cpp CONFIG REQUIRED)
+  target_link_libraries(main PRIVATE yaml-cpp::yaml-cpp)
+
+yaml-cpp provides pkg-config modules:
+
+    # A YAML parser and emitter for C++
+    yaml-cpp
+
+zeromq provides CMake targets:
+
+  # this is heuristically generated, and may not be correct
+  find_package(ZeroMQ CONFIG REQUIRED)
+  target_link_libraries(main PRIVATE libzmq libzmq-static)
+
+zeromq provides pkg-config modules:
+
+    # 0MQ c++ library
+    libzmq
+
+-- Running vcpkg install - done
+-- ARM: using -march=armv8.2-a+dotprod+crypto for optimal ISA
+-- Found Boost: /work/repo/xllm/build/cmake.linux-aarch64-cpython-311/vcpkg_installed/arm64-linux/include (found version "1.84.0")  
+CMake Warning at /usr/share/cmake/Modules/FindBoost.cmake:1398 (message):
+  New Boost version may have incorrect or missing dependencies and imported
+  targets
+Call Stack (most recent call first):
+  /usr/share/cmake/Modules/FindBoost.cmake:1523 (_Boost_COMPONENT_DEPENDENCIES)
+  /usr/share/cmake/Modules/FindBoost.cmake:2134 (_Boost_MISSING_DEPENDENCIES)
+  build/cmake.linux-aarch64-cpython-311/vcpkg_installed/arm64-linux/share/boost/vcpkg-cmake-wrapper.cmake:11 (_find_package)
+  /vcpkg-src/scripts/buildsystems/vcpkg.cmake:836 (include)
+  CMakeLists.txt:386 (find_package)
+
+
+-- Found Boost: /work/repo/xllm/build/cmake.linux-aarch64-cpython-311/vcpkg_installed/arm64-linux/include (found version "1.84.0") found components: serialization 
+-- Found libevent include directory: /work/repo/xllm/build/cmake.linux-aarch64-cpython-311/vcpkg_installed/arm64-linux/include
+-- Found libevent component: /work/repo/xllm/build/cmake.linux-aarch64-cpython-311/vcpkg_installed/arm64-linux/debug/lib/libevent_cored.a
+-- Found libevent component: /work/repo/xllm/build/cmake.linux-aarch64-cpython-311/vcpkg_installed/arm64-linux/lib/libevent_core.a
+-- Found libevent component: /work/repo/xllm/build/cmake.linux-aarch64-cpython-311/vcpkg_installed/arm64-linux/debug/lib/libevent_extrad.a
+-- Found libevent component: /work/repo/xllm/build/cmake.linux-aarch64-cpython-311/vcpkg_installed/arm64-linux/lib/libevent_extra.a
+-- Found libevent component: /work/repo/xllm/build/cmake.linux-aarch64-cpython-311/vcpkg_installed/arm64-linux/debug/lib/libevent_pthreadsd.a
+-- Found libevent component: /work/repo/xllm/build/cmake.linux-aarch64-cpython-311/vcpkg_installed/arm64-linux/lib/libevent_pthreads.a
+-- Found libevent 2.2.0 in /work/repo/xllm/build/cmake.linux-aarch64-cpython-311/vcpkg_installed/arm64-linux
+CMake Warning at /usr/share/cmake/Modules/FindBoost.cmake:1398 (message):
+  New Boost version may have incorrect or missing dependencies and imported
+  targets
+Call Stack (most recent call first):
+  /usr/share/cmake/Modules/FindBoost.cmake:1523 (_Boost_COMPONENT_DEPENDENCIES)
+  /usr/share/cmake/Modules/FindBoost.cmake:2134 (_Boost_MISSING_DEPENDENCIES)
+  build/cmake.linux-aarch64-cpython-311/vcpkg_installed/arm64-linux/share/boost/vcpkg-cmake-wrapper.cmake:11 (_find_package)
+  /vcpkg-src/scripts/buildsystems/vcpkg.cmake:836 (include)
+  /usr/share/cmake/Modules/CMakeFindDependencyMacro.cmake:76 (find_package)
+  build/cmake.linux-aarch64-cpython-311/vcpkg_installed/arm64-linux/share/folly/folly-config.cmake:84 (find_dependency)
+  build/cmake.linux-aarch64-cpython-311/vcpkg_installed/arm64-linux/share/folly/vcpkg-cmake-wrapper.cmake:4 (_find_package)
+  /vcpkg-src/scripts/buildsystems/vcpkg.cmake:836 (include)
+  CMakeLists.txt:392 (find_package)
+
+
+CMake Warning at /usr/share/cmake/Modules/FindBoost.cmake:1398 (message):
+  New Boost version may have incorrect or missing dependencies and imported
+  targets
+Call Stack (most recent call first):
+  /usr/share/cmake/Modules/FindBoost.cmake:1523 (_Boost_COMPONENT_DEPENDENCIES)
+  /usr/share/cmake/Modules/FindBoost.cmake:2134 (_Boost_MISSING_DEPENDENCIES)
+  build/cmake.linux-aarch64-cpython-311/vcpkg_installed/arm64-linux/share/boost/vcpkg-cmake-wrapper.cmake:11 (_find_package)
+  /vcpkg-src/scripts/buildsystems/vcpkg.cmake:836 (include)
+  /usr/share/cmake/Modules/CMakeFindDependencyMacro.cmake:76 (find_package)
+  build/cmake.linux-aarch64-cpython-311/vcpkg_installed/arm64-linux/share/folly/folly-config.cmake:84 (find_dependency)
+  build/cmake.linux-aarch64-cpython-311/vcpkg_installed/arm64-linux/share/folly/vcpkg-cmake-wrapper.cmake:4 (_find_package)
+  /vcpkg-src/scripts/buildsystems/vcpkg.cmake:836 (include)
+  CMakeLists.txt:392 (find_package)
+
+
+CMake Warning at /usr/share/cmake/Modules/FindBoost.cmake:1398 (message):
+  New Boost version may have incorrect or missing dependencies and imported
+  targets
+Call Stack (most recent call first):
+  /usr/share/cmake/Modules/FindBoost.cmake:1523 (_Boost_COMPONENT_DEPENDENCIES)
+  /usr/share/cmake/Modules/FindBoost.cmake:2134 (_Boost_MISSING_DEPENDENCIES)
+  build/cmake.linux-aarch64-cpython-311/vcpkg_installed/arm64-linux/share/boost/vcpkg-cmake-wrapper.cmake:11 (_find_package)
+  /vcpkg-src/scripts/buildsystems/vcpkg.cmake:836 (include)
+  /usr/share/cmake/Modules/CMakeFindDependencyMacro.cmake:76 (find_package)
+  build/cmake.linux-aarch64-cpython-311/vcpkg_installed/arm64-linux/share/folly/folly-config.cmake:84 (find_dependency)
+  build/cmake.linux-aarch64-cpython-311/vcpkg_installed/arm64-linux/share/folly/vcpkg-cmake-wrapper.cmake:4 (_find_package)
+  /vcpkg-src/scripts/buildsystems/vcpkg.cmake:836 (include)
+  CMakeLists.txt:392 (find_package)
+
+
+CMake Warning at /usr/share/cmake/Modules/FindBoost.cmake:1398 (message):
+  New Boost version may have incorrect or missing dependencies and imported
+  targets
+Call Stack (most recent call first):
+  /usr/share/cmake/Modules/FindBoost.cmake:1523 (_Boost_COMPONENT_DEPENDENCIES)
+  /usr/share/cmake/Modules/FindBoost.cmake:2134 (_Boost_MISSING_DEPENDENCIES)
+  build/cmake.linux-aarch64-cpython-311/vcpkg_installed/arm64-linux/share/boost/vcpkg-cmake-wrapper.cmake:11 (_find_package)
+  /vcpkg-src/scripts/buildsystems/vcpkg.cmake:836 (include)
+  /usr/share/cmake/Modules/CMakeFindDependencyMacro.cmake:76 (find_package)
+  build/cmake.linux-aarch64-cpython-311/vcpkg_installed/arm64-linux/share/folly/folly-config.cmake:84 (find_dependency)
+  build/cmake.linux-aarch64-cpython-311/vcpkg_installed/arm64-linux/share/folly/vcpkg-cmake-wrapper.cmake:4 (_find_package)
+  /vcpkg-src/scripts/buildsystems/vcpkg.cmake:836 (include)
+  CMakeLists.txt:392 (find_package)
+
+
+CMake Warning at /usr/share/cmake/Modules/FindBoost.cmake:1398 (message):
+  New Boost version may have incorrect or missing dependencies and imported
+  targets
+Call Stack (most recent call first):
+  /usr/share/cmake/Modules/FindBoost.cmake:1523 (_Boost_COMPONENT_DEPENDENCIES)
+  /usr/share/cmake/Modules/FindBoost.cmake:2134 (_Boost_MISSING_DEPENDENCIES)
+  build/cmake.linux-aarch64-cpython-311/vcpkg_installed/arm64-linux/share/boost/vcpkg-cmake-wrapper.cmake:11 (_find_package)
+  /vcpkg-src/scripts/buildsystems/vcpkg.cmake:836 (include)
+  /usr/share/cmake/Modules/CMakeFindDependencyMacro.cmake:76 (find_package)
+  build/cmake.linux-aarch64-cpython-311/vcpkg_installed/arm64-linux/share/folly/folly-config.cmake:84 (find_dependency)
+  build/cmake.linux-aarch64-cpython-311/vcpkg_installed/arm64-linux/share/folly/vcpkg-cmake-wrapper.cmake:4 (_find_package)
+  /vcpkg-src/scripts/buildsystems/vcpkg.cmake:836 (include)
+  CMakeLists.txt:392 (find_package)
+
+
+CMake Warning at /usr/share/cmake/Modules/FindBoost.cmake:1398 (message):
+  New Boost version may have incorrect or missing dependencies and imported
+  targets
+Call Stack (most recent call first):
+  /usr/share/cmake/Modules/FindBoost.cmake:1523 (_Boost_COMPONENT_DEPENDENCIES)
+  /usr/share/cmake/Modules/FindBoost.cmake:2134 (_Boost_MISSING_DEPENDENCIES)
+  build/cmake.linux-aarch64-cpython-311/vcpkg_installed/arm64-linux/share/boost/vcpkg-cmake-wrapper.cmake:11 (_find_package)
+  /vcpkg-src/scripts/buildsystems/vcpkg.cmake:836 (include)
+  /usr/share/cmake/Modules/CMakeFindDependencyMacro.cmake:76 (find_package)
+  build/cmake.linux-aarch64-cpython-311/vcpkg_installed/arm64-linux/share/folly/folly-config.cmake:84 (find_dependency)
+  build/cmake.linux-aarch64-cpython-311/vcpkg_installed/arm64-linux/share/folly/vcpkg-cmake-wrapper.cmake:4 (_find_package)
+  /vcpkg-src/scripts/buildsystems/vcpkg.cmake:836 (include)
+  CMakeLists.txt:392 (find_package)
+
+
+CMake Warning at /usr/share/cmake/Modules/FindBoost.cmake:1398 (message):
+  New Boost version may have incorrect or missing dependencies and imported
+  targets
+Call Stack (most recent call first):
+  /usr/share/cmake/Modules/FindBoost.cmake:1523 (_Boost_COMPONENT_DEPENDENCIES)
+  /usr/share/cmake/Modules/FindBoost.cmake:2134 (_Boost_MISSING_DEPENDENCIES)
+  build/cmake.linux-aarch64-cpython-311/vcpkg_installed/arm64-linux/share/boost/vcpkg-cmake-wrapper.cmake:11 (_find_package)
+  /vcpkg-src/scripts/buildsystems/vcpkg.cmake:836 (include)
+  /usr/share/cmake/Modules/CMakeFindDependencyMacro.cmake:76 (find_package)
+  build/cmake.linux-aarch64-cpython-311/vcpkg_installed/arm64-linux/share/folly/folly-config.cmake:84 (find_dependency)
+  build/cmake.linux-aarch64-cpython-311/vcpkg_installed/arm64-linux/share/folly/vcpkg-cmake-wrapper.cmake:4 (_find_package)
+  /vcpkg-src/scripts/buildsystems/vcpkg.cmake:836 (include)
+  CMakeLists.txt:392 (find_package)
+
+
+CMake Warning at /usr/share/cmake/Modules/FindBoost.cmake:1398 (message):
+  New Boost version may have incorrect or missing dependencies and imported
+  targets
+Call Stack (most recent call first):
+  /usr/share/cmake/Modules/FindBoost.cmake:1523 (_Boost_COMPONENT_DEPENDENCIES)
+  /usr/share/cmake/Modules/FindBoost.cmake:2134 (_Boost_MISSING_DEPENDENCIES)
+  build/cmake.linux-aarch64-cpython-311/vcpkg_installed/arm64-linux/share/boost/vcpkg-cmake-wrapper.cmake:11 (_find_package)
+  /vcpkg-src/scripts/buildsystems/vcpkg.cmake:836 (include)
+  /usr/share/cmake/Modules/CMakeFindDependencyMacro.cmake:76 (find_package)
+  build/cmake.linux-aarch64-cpython-311/vcpkg_installed/arm64-linux/share/folly/folly-config.cmake:84 (find_dependency)
+  build/cmake.linux-aarch64-cpython-311/vcpkg_installed/arm64-linux/share/folly/vcpkg-cmake-wrapper.cmake:4 (_find_package)
+  /vcpkg-src/scripts/buildsystems/vcpkg.cmake:836 (include)
+  CMakeLists.txt:392 (find_package)
+
+
+-- Found Boost: /work/repo/xllm/build/cmake.linux-aarch64-cpython-311/vcpkg_installed/arm64-linux/include (found version "1.84.0") found components: context filesystem program_options regex system thread chrono atomic 
+-- Found folly: /work/repo/xllm/build/cmake.linux-aarch64-cpython-311/vcpkg_installed/arm64-linux
+-- Found ZLIB: optimized;/work/repo/xllm/build/cmake.linux-aarch64-cpython-311/vcpkg_installed/arm64-linux/lib/libz.a;debug;/work/repo/xllm/build/cmake.linux-aarch64-cpython-311/vcpkg_installed/arm64-linux/debug/lib/libz.a (found version "1.3.1")  
+-- Found Protobuf: /work/repo/xllm/build/cmake.linux-aarch64-cpython-311/vcpkg_installed/arm64-linux/tools/protobuf/protoc (found version "3.21.12.0") 
+-- Found RE2 via CMake.
+-- Found pybind11: /work/repo/xllm/build/cmake.linux-aarch64-cpython-311/vcpkg_installed/arm64-linux/include (found version "2.11.1")
+CMake Warning at /vcpkg-src/scripts/buildsystems/vcpkg.cmake:882 (_find_package):
+  By not providing "FindJemalloc.cmake" in CMAKE_MODULE_PATH this project has
+  asked CMake to find a package configuration file provided by "Jemalloc",
+  but CMake did not find one.
+
+  Could not find a package configuration file provided by "Jemalloc" with any
+  of the following names:
+
+    JemallocConfig.cmake
+    jemalloc-config.cmake
+
+  Add the installation prefix of "Jemalloc" to CMAKE_PREFIX_PATH or set
+  "Jemalloc_DIR" to a directory containing one of the above files.  If
+  "Jemalloc" provides a separate development package or SDK, be sure it has
+  been installed.
+Call Stack (most recent call first):
+  CMakeLists.txt:424 (find_package)
+
+
+CMake Warning at /work/env210/lib/python3.11/site-packages/torch/share/cmake/Torch/TorchConfig.cmake:22 (message):
+  static library kineto_LIBRARY-NOTFOUND not found.
+Call Stack (most recent call first):
+  /work/env210/lib/python3.11/site-packages/torch/share/cmake/Torch/TorchConfig.cmake:125 (append_torchlib_if_found)
+  /vcpkg-src/scripts/buildsystems/vcpkg.cmake:882 (_find_package)
+  CMakeLists.txt:458 (find_package)
+
+
+-- Using libtorch at /work/env210/lib/python3.11/site-packages/torch
+-- VCPKG_INCLUDE_DIR = /work/repo/xllm/build/cmake.linux-aarch64-cpython-311/vcpkg_installed/arm64-linux/include
+-- Configured xllm_atb_layers from source: /work/repo/xllm/third_party/xllm_atb_layers
+-- TORCH_CXX_FLAGS: 
+-- CMAKE_CXX_FLAGS:  -fPIC -Wno-format-truncation -D_GLIBCXX_USE_CXX11_ABI=1 -fPIC -DC10_USE_GLOG
+-- CMAKE_CXX_FLAGS_DEBUG: -g -Og
+CMake Deprecation Warning at third_party/brpc/CMakeLists.txt:18 (cmake_minimum_required):
+  Compatibility with CMake < 3.5 will be removed from a future version of
+  CMake.
+
+  Update the VERSION argument <min> value or use a ...<max> suffix to tell
+  CMake that the project does not need compatibility with older versions.
+
+
+-- Found gflags: /work/repo/xllm/build/cmake.linux-aarch64-cpython-311/vcpkg_installed/arm64-linux/lib/libgflags.a
+cat: /work/repo/xllm/third_party/brpc/RELEASE_VERSION: No such file or directory
+-- Found Protobuf: optimized;/work/repo/xllm/build/cmake.linux-aarch64-cpython-311/vcpkg_installed/arm64-linux/lib/libprotobuf.a;debug;/work/repo/xllm/build/cmake.linux-aarch64-cpython-311/vcpkg_installed/arm64-linux/debug/lib/libprotobufd.a (found version "3.21.12") 
+CMake Deprecation Warning at third_party/smhasher/src/CMakeLists.txt:3 (cmake_minimum_required):
+  Compatibility with CMake < 3.5 will be removed from a future version of
+  CMake.
+
+  Update the VERSION argument <min> value or use a ...<max> suffix to tell
+  CMake that the project does not need compatibility with older versions.
+
+
+-- Setting gcc options
+CMake Warning at /usr/share/cmake/Modules/FindBoost.cmake:1398 (message):
+  New Boost version may have incorrect or missing dependencies and imported
+  targets
+Call Stack (most recent call first):
+  /usr/share/cmake/Modules/FindBoost.cmake:1523 (_Boost_COMPONENT_DEPENDENCIES)
+  /usr/share/cmake/Modules/FindBoost.cmake:2134 (_Boost_MISSING_DEPENDENCIES)
+  build/cmake.linux-aarch64-cpython-311/vcpkg_installed/arm64-linux/share/boost/vcpkg-cmake-wrapper.cmake:11 (_find_package)
+  /vcpkg-src/scripts/buildsystems/vcpkg.cmake:836 (include)
+  third_party/cpprestsdk/Release/cmake/cpprest_find_boost.cmake:49 (find_package)
+  third_party/cpprestsdk/Release/src/CMakeLists.txt:129 (cpprest_find_boost)
+
+
+CMake Warning at /usr/share/cmake/Modules/FindBoost.cmake:1398 (message):
+  New Boost version may have incorrect or missing dependencies and imported
+  targets
+Call Stack (most recent call first):
+  /usr/share/cmake/Modules/FindBoost.cmake:1523 (_Boost_COMPONENT_DEPENDENCIES)
+  /usr/share/cmake/Modules/FindBoost.cmake:2134 (_Boost_MISSING_DEPENDENCIES)
+  build/cmake.linux-aarch64-cpython-311/vcpkg_installed/arm64-linux/share/boost/vcpkg-cmake-wrapper.cmake:11 (_find_package)
+  /vcpkg-src/scripts/buildsystems/vcpkg.cmake:836 (include)
+  third_party/cpprestsdk/Release/cmake/cpprest_find_boost.cmake:49 (find_package)
+  third_party/cpprestsdk/Release/src/CMakeLists.txt:129 (cpprest_find_boost)
+
+
+CMake Warning at /usr/share/cmake/Modules/FindBoost.cmake:1398 (message):
+  New Boost version may have incorrect or missing dependencies and imported
+  targets
+Call Stack (most recent call first):
+  /usr/share/cmake/Modules/FindBoost.cmake:1523 (_Boost_COMPONENT_DEPENDENCIES)
+  /usr/share/cmake/Modules/FindBoost.cmake:2134 (_Boost_MISSING_DEPENDENCIES)
+  build/cmake.linux-aarch64-cpython-311/vcpkg_installed/arm64-linux/share/boost/vcpkg-cmake-wrapper.cmake:11 (_find_package)
+  /vcpkg-src/scripts/buildsystems/vcpkg.cmake:836 (include)
+  third_party/cpprestsdk/Release/cmake/cpprest_find_boost.cmake:49 (find_package)
+  third_party/cpprestsdk/Release/src/CMakeLists.txt:129 (cpprest_find_boost)
+
+
+CMake Warning at /usr/share/cmake/Modules/FindBoost.cmake:1398 (message):
+  New Boost version may have incorrect or missing dependencies and imported
+  targets
+Call Stack (most recent call first):
+  /usr/share/cmake/Modules/FindBoost.cmake:1523 (_Boost_COMPONENT_DEPENDENCIES)
+  /usr/share/cmake/Modules/FindBoost.cmake:2134 (_Boost_MISSING_DEPENDENCIES)
+  build/cmake.linux-aarch64-cpython-311/vcpkg_installed/arm64-linux/share/boost/vcpkg-cmake-wrapper.cmake:11 (_find_package)
+  /vcpkg-src/scripts/buildsystems/vcpkg.cmake:836 (include)
+  third_party/cpprestsdk/Release/cmake/cpprest_find_boost.cmake:49 (find_package)
+  third_party/cpprestsdk/Release/src/CMakeLists.txt:129 (cpprest_find_boost)
+
+
+CMake Warning at /usr/share/cmake/Modules/FindBoost.cmake:1398 (message):
+  New Boost version may have incorrect or missing dependencies and imported
+  targets
+Call Stack (most recent call first):
+  /usr/share/cmake/Modules/FindBoost.cmake:1523 (_Boost_COMPONENT_DEPENDENCIES)
+  /usr/share/cmake/Modules/FindBoost.cmake:2134 (_Boost_MISSING_DEPENDENCIES)
+  build/cmake.linux-aarch64-cpython-311/vcpkg_installed/arm64-linux/share/boost/vcpkg-cmake-wrapper.cmake:11 (_find_package)
+  /vcpkg-src/scripts/buildsystems/vcpkg.cmake:836 (include)
+  third_party/cpprestsdk/Release/cmake/cpprest_find_boost.cmake:49 (find_package)
+  third_party/cpprestsdk/Release/src/CMakeLists.txt:129 (cpprest_find_boost)
+
+
+CMake Warning at /usr/share/cmake/Modules/FindBoost.cmake:1398 (message):
+  New Boost version may have incorrect or missing dependencies and imported
+  targets
+Call Stack (most recent call first):
+  /usr/share/cmake/Modules/FindBoost.cmake:1523 (_Boost_COMPONENT_DEPENDENCIES)
+  /usr/share/cmake/Modules/FindBoost.cmake:2134 (_Boost_MISSING_DEPENDENCIES)
+  build/cmake.linux-aarch64-cpython-311/vcpkg_installed/arm64-linux/share/boost/vcpkg-cmake-wrapper.cmake:11 (_find_package)
+  /vcpkg-src/scripts/buildsystems/vcpkg.cmake:836 (include)
+  third_party/cpprestsdk/Release/cmake/cpprest_find_boost.cmake:49 (find_package)
+  third_party/cpprestsdk/Release/src/CMakeLists.txt:129 (cpprest_find_boost)
+
+
+CMake Warning at /usr/share/cmake/Modules/FindBoost.cmake:1398 (message):
+  New Boost version may have incorrect or missing dependencies and imported
+  targets
+Call Stack (most recent call first):
+  /usr/share/cmake/Modules/FindBoost.cmake:1523 (_Boost_COMPONENT_DEPENDENCIES)
+  /usr/share/cmake/Modules/FindBoost.cmake:2134 (_Boost_MISSING_DEPENDENCIES)
+  build/cmake.linux-aarch64-cpython-311/vcpkg_installed/arm64-linux/share/boost/vcpkg-cmake-wrapper.cmake:11 (_find_package)
+  /vcpkg-src/scripts/buildsystems/vcpkg.cmake:836 (include)
+  third_party/cpprestsdk/Release/cmake/cpprest_find_boost.cmake:49 (find_package)
+  third_party/cpprestsdk/Release/src/CMakeLists.txt:129 (cpprest_find_boost)
+
+
+CMake Warning at /usr/share/cmake/Modules/FindBoost.cmake:1398 (message):
+  New Boost version may have incorrect or missing dependencies and imported
+  targets
+Call Stack (most recent call first):
+  /usr/share/cmake/Modules/FindBoost.cmake:1523 (_Boost_COMPONENT_DEPENDENCIES)
+  /usr/share/cmake/Modules/FindBoost.cmake:2134 (_Boost_MISSING_DEPENDENCIES)
+  build/cmake.linux-aarch64-cpython-311/vcpkg_installed/arm64-linux/share/boost/vcpkg-cmake-wrapper.cmake:11 (_find_package)
+  /vcpkg-src/scripts/buildsystems/vcpkg.cmake:836 (include)
+  third_party/cpprestsdk/Release/cmake/cpprest_find_boost.cmake:49 (find_package)
+  third_party/cpprestsdk/Release/src/CMakeLists.txt:129 (cpprest_find_boost)
+
+
+-- Found Boost: /work/repo/xllm/build/cmake.linux-aarch64-cpython-311/vcpkg_installed/arm64-linux/include (found version "1.84.0") found components: random system thread filesystem chrono atomic date_time regex 
+-- Added test library httpclient_test
+-- Added test library httplistener_test
+-- Added test library json_test
+-- Added test library pplx_test
+-- Added test library streams_test
+-- Added test library uri_test
+-- Added test library utils_test
+-- Applied GCC 12+ warning suppressions for cpprestsdk
+CMake Deprecation Warning at third_party/etcd_cpp_apiv3/CMakeLists.txt:1 (cmake_minimum_required):
+  Compatibility with CMake < 3.5 will be removed from a future version of
+  CMake.
+
+  Update the VERSION argument <min> value or use a ...<max> suffix to tell
+  CMake that the project does not need compatibility with older versions.
+
+
+-- Building etcd-cpp-apiv3 with C++20
+-- Found GRPC: gRPC::gpr;gRPC::grpc;gRPC::grpc++, /work/repo/xllm/build/cmake.linux-aarch64-cpython-311/vcpkg_installed/arm64-linux/tools/grpc/grpc_cpp_plugin (found version: "1.51.1")
+-- xxHash: target architecture = aarch64
+-- xxHash: ARM using -march=armv8.2-a+dotprod+crypto
+-- xxHash: ARM platform (NEON / SVE via compile-time detection)
+-- Build spdlog: 1.12.0
+-- Build type: Release
+-- TRITON_BINARY_PATH = /work/repo/xllm/build/cmake.linux-aarch64-cpython-311/third_party/torch_npu_ops/triton_npu/binary
+-- Found Python3: /usr/local/python3.11.15/bin/python3 (found version "3.11.15") found components: Interpreter 
+CMAKE_BUILD_TYPE: Release
+-- [limit_jobs] Available memory: 2028294 MB, CPU cores: 638
+-- [limit_jobs] Compile jobs: 638 (1500 MB/job), Link jobs: 507 (4000 MB/job)
+-- [limit_jobs] Ninja job pools: compile=638, link=507
+-- Event-driven completion is disabled
+-- Use env ASCEND_HOME_PATH
+-- Http as metadata server support is enabled
+-- metrics is enabled
+YLT is imported by find_package
+-- -------------YLT CONFIG SETTING-------------
+-- YLT_ENABLE_DL: ON
+-- YLT_ENABLE_SSL: OFF
+-- YLT_ENABLE_NTLS: OFF
+-- Enable ibverbs support
+-- YLT_ENABLE_PMR: OFF
+-- YLT_ENABLE_IO_URING: OFF
+-- YLT_ENABLE_STRUCT_PACK_UNPORTABLE_TYPE: OFF
+-- YLT_ENABLE_STRUCT_PACK_OPTIMIZE: OFF
+-- --------------------------------------------
+-- etcd as metadata server support is enabled (go package)
+-- USE_NOF=OFF, NoF SSD pool support is disabled
+-- Found ASIO at: /usr/local/include
+-- Found Python3: /usr/local/python3.11.15/bin/python3 (found version "3.11.15") found components: Interpreter Development.Module 
+-- Ascend support fabric mem.
+-- Found library: /usr/local/Ascend/cann-9.1.0/aarch64-linux/lib64/libmetadef.so
+-- Found ZLIB: optimized;/work/repo/xllm/build/cmake.linux-aarch64-cpython-311/vcpkg_installed/arm64-linux/lib/libz.a;debug;/work/repo/xllm/build/cmake.linux-aarch64-cpython-311/vcpkg_installed/arm64-linux/debug/lib/libz.a (found suitable version "1.3.1", minimum required is "1")  
+-- CUDA: Disabled
+-- ROCm/HIP: Disabled
+-- Sunrise/Tang: Disabled
+-- Mooncake Store will be built
+-- AWS SDK not found, S3 functionality will be disabled
+-- Found xxHash: include=/usr/include lib=/usr/lib64/libxxhash.so
+-- io_uring: Enabled for mooncake_store
+-- Mooncake Store Rust bindings will be built
+/usr/local/Ascend/ascend-toolkit/latest/python/site-packages
+/usr/local/Ascend/ascend-toolkit/latest/python/site-packages
+YLT is imported by find_package
+-- -------------YLT CONFIG SETTING-------------
+-- YLT_ENABLE_DL: ON
+-- YLT_ENABLE_SSL: OFF
+-- YLT_ENABLE_NTLS: OFF
+-- Enable ibverbs support
+-- YLT_ENABLE_PMR: OFF
+-- YLT_ENABLE_IO_URING: OFF
+-- YLT_ENABLE_STRUCT_PACK_UNPORTABLE_TYPE: OFF
+-- YLT_ENABLE_STRUCT_PACK_OPTIMIZE: OFF
+-- --------------------------------------------
+-- running: /usr/bin/cmake;-E;env;CARGO_TARGET_DIR=/work/repo/xllm/build/cmake.linux-aarch64-cpython-311/xllm/core/framework/state_dict/safetensors /usr/bin/cargo ARGS build;--target;aarch64-unknown-linux-gnu;--release
+-- running: /usr/bin/cmake;-E;env;CARGO_TARGET_DIR=/work/repo/xllm/build/cmake.linux-aarch64-cpython-311/xllm/core/framework/tokenizer/tokenizers /usr/bin/cargo ARGS build;--target;aarch64-unknown-linux-gnu;--release
+-- build xllm binary and install
+-- Configuring done (23.9s)
+CMake Warning (dev) at third_party/Mooncake/mooncake-common/src/CMakeLists.txt:62 (target_link_libraries):
+  The library that is being linked to, yaml-cpp, is marked as being
+  deprecated by the owner.  The message provided by the developer is:
+
+  The target yaml-cpp is deprecated and will be removed in version 0.10.0.
+  Use the yaml-cpp::yaml-cpp target instead.
+
+This warning is for project developers.  Use -Wno-dev to suppress it.
+
+CMake Warning (dev) at third_party/Mooncake/mooncake-common/src/CMakeLists.txt:62 (target_link_libraries):
+  The library that is being linked to, yaml-cpp, is marked as being
+  deprecated by the owner.  The message provided by the developer is:
+
+  The target yaml-cpp is deprecated and will be removed in version 0.10.0.
+  Use the yaml-cpp::yaml-cpp target instead.
+
+This warning is for project developers.  Use -Wno-dev to suppress it.
+
+CMake Warning (dev) at third_party/Mooncake/mooncake-store/src/CMakeLists.txt:288 (target_link_libraries):
+  The library that is being linked to, yaml-cpp, is marked as being
+  deprecated by the owner.  The message provided by the developer is:
+
+  The target yaml-cpp is deprecated and will be removed in version 0.10.0.
+  Use the yaml-cpp::yaml-cpp target instead.
+
+This warning is for project developers.  Use -Wno-dev to suppress it.
+
+CMake Warning (dev) at third_party/Mooncake/mooncake-store/src/CMakeLists.txt:288 (target_link_libraries):
+  The library that is being linked to, yaml-cpp, is marked as being
+  deprecated by the owner.  The message provided by the developer is:
+
+  The target yaml-cpp is deprecated and will be removed in version 0.10.0.
+  Use the yaml-cpp::yaml-cpp target instead.
+
+This warning is for project developers.  Use -Wno-dev to suppress it.
+
+CMake Warning (dev) at third_party/Mooncake/mooncake-common/src/CMakeLists.txt:62 (target_link_libraries):
+  The library that is being linked to, yaml-cpp, is marked as being
+  deprecated by the owner.  The message provided by the developer is:
+
+  The target yaml-cpp is deprecated and will be removed in version 0.10.0.
+  Use the yaml-cpp::yaml-cpp target instead.
+
+This warning is for project developers.  Use -Wno-dev to suppress it.
+
+CMake Warning (dev) at third_party/Mooncake/mooncake-store/src/CMakeLists.txt:288 (target_link_libraries):
+  The library that is being linked to, yaml-cpp, is marked as being
+  deprecated by the owner.  The message provided by the developer is:
+
+  The target yaml-cpp is deprecated and will be removed in version 0.10.0.
+  Use the yaml-cpp::yaml-cpp target instead.
+
+This warning is for project developers.  Use -Wno-dev to suppress it.
+
+CMake Warning (dev) at third_party/Mooncake/mooncake-common/src/CMakeLists.txt:62 (target_link_libraries):
+  The library that is being linked to, yaml-cpp, is marked as being
+  deprecated by the owner.  The message provided by the developer is:
+
+  The target yaml-cpp is deprecated and will be removed in version 0.10.0.
+  Use the yaml-cpp::yaml-cpp target instead.
+
+This warning is for project developers.  Use -Wno-dev to suppress it.
+
+CMake Warning (dev) at third_party/Mooncake/mooncake-store/src/CMakeLists.txt:288 (target_link_libraries):
+  The library that is being linked to, yaml-cpp, is marked as being
+  deprecated by the owner.  The message provided by the developer is:
+
+  The target yaml-cpp is deprecated and will be removed in version 0.10.0.
+  Use the yaml-cpp::yaml-cpp target instead.
+
+This warning is for project developers.  Use -Wno-dev to suppress it.
+
+CMake Warning (dev) at third_party/Mooncake/mooncake-common/src/CMakeLists.txt:62 (target_link_libraries):
+  The library that is being linked to, yaml-cpp, is marked as being
+  deprecated by the owner.  The message provided by the developer is:
+
+  The target yaml-cpp is deprecated and will be removed in version 0.10.0.
+  Use the yaml-cpp::yaml-cpp target instead.
+
+This warning is for project developers.  Use -Wno-dev to suppress it.
+
+CMake Warning (dev) at third_party/Mooncake/mooncake-common/src/CMakeLists.txt:62 (target_link_libraries):
+  The library that is being linked to, yaml-cpp, is marked as being
+  deprecated by the owner.  The message provided by the developer is:
+
+  The target yaml-cpp is deprecated and will be removed in version 0.10.0.
+  Use the yaml-cpp::yaml-cpp target instead.
+
+This warning is for project developers.  Use -Wno-dev to suppress it.
+
+CMake Warning (dev) at third_party/Mooncake/mooncake-store/src/CMakeLists.txt:288 (target_link_libraries):
+  The library that is being linked to, yaml-cpp, is marked as being
+  deprecated by the owner.  The message provided by the developer is:
+
+  The target yaml-cpp is deprecated and will be removed in version 0.10.0.
+  Use the yaml-cpp::yaml-cpp target instead.
+
+This warning is for project developers.  Use -Wno-dev to suppress it.
+
+CMake Warning (dev) at third_party/Mooncake/mooncake-store/src/CMakeLists.txt:288 (target_link_libraries):
+  The library that is being linked to, yaml-cpp, is marked as being
+  deprecated by the owner.  The message provided by the developer is:
+
+  The target yaml-cpp is deprecated and will be removed in version 0.10.0.
+  Use the yaml-cpp::yaml-cpp target instead.
+
+This warning is for project developers.  Use -Wno-dev to suppress it.
+
+-- Generating done (1.9s)
+-- Build files have been written to: /work/repo/xllm/build/cmake.linux-aarch64-cpython-311
+I20270102 11:07:28.186031 1263435 utils.py:413] ✅ Export Mooncake Go toolchain to PATH: /root/.cache/xllm/go1.25.10/bin
+I20270102 11:07:28.199013 1263435 utils.py:430] Export Mooncake GOPROXY to environment: https://goproxy.cn|https://goproxy.io|direct
+Change Dir: '/work/repo/xllm/build/cmake.linux-aarch64-cpython-311'
+
+Run Build Command(s): /usr/local/python3.11.15/bin/ninja -v -j 638 xllm mooncake_master mooncake_client stage_mooncake_ha_runtime export_module
+[0/2] /usr/bin/cmake -P /work/repo/xllm/build/cmake.linux-aarch64-cpython-311/CMakeFiles/VerifyGlobs.cmake
+[1/7] cd /work/repo/xllm/build/cmake.linux-aarch64-cpython-311 && /usr/bin/cmake -E make_directory /work/repo/xllm/build/lib.linux-aarch64-cpython-311/xllm && /usr/bin/cmake -E copy_if_different /work/repo/xllm/build/cmake.linux-aarch64-cpython-311/third_party/Mooncake/mooncake-common/etcd/libetcd_wrapper.so /work/repo/xllm/build/lib.linux-aarch64-cpython-311/xllm/libetcd_wrapper.so
+[2/7] /usr/bin/ccache /usr/bin/g++ -DBUILD_LIBTORCH -DCPPREST_EXCLUDE_WEBSOCKETS=1 -DCPPREST_FORCE_HTTP_CLIENT_ASIO -DCPPREST_FORCE_HTTP_LISTENER_ASIO -DCPPREST_NO_SSL_LEAK_SUPPRESS -DGFLAGS_IS_A_DLL=0 -DSPDLOG_COMPILED_LIB -DTORCH_HIGHER_THAN_PTA6 -DTORCH_SETCUSTOMHANDLER=ON -DTRITON_BINARY_PATH=\"/work/repo/xllm/build/cmake.linux-aarch64-cpython-311/third_party/torch_npu_ops/triton_npu/binary\" -DUSE_C10D_GLOO -DUSE_DISTRIBUTED -DUSE_NPU -DUSE_RPC -DUSE_TENSORPIPE -DYLT_ENABLE_IBV -I/work/repo/xllm/xllm/. -I/work/repo/xllm/build/cmake.linux-aarch64-cpython-311/xllm -I/work/repo/xllm/third_party/spdlog/include -I/work/repo/xllm -I/work/repo/xllm/xllm/core -I/work/repo/xllm/third_party/etcd_cpp_apiv3 -I/work/repo/xllm/xllm -I/work/repo/xllm/build/cmake.linux-aarch64-cpython-311/xllm/proto -I/work/repo/xllm/third_party/smhasher/src -I/work/repo/xllm/third_party/xxHash -I/work/repo/xllm/third_party/xllm_atb_layers/core -I/work/repo/xllm/third_party/xllm_atb_layers/models -I/work/repo/xllm/third_party/xllm_atb_layers/operations -I/work/repo/xllm/third_party/xllm_atb_layers/pytorch -I/work/repo/xllm/third_party/xllm_atb_layers/pytorch/atb_torch/core/include -I/work/repo/xllm/third_party/torch_npu_ops/triton_npu -I/work/repo/xllm/third_party/cpprestsdk/Release/include -I/work/repo/xllm/build/cmake.linux-aarch64-cpython-311/third_party/sentencepiece -I/work/repo/xllm/third_party/minja/include -I/work/repo/xllm/third_party/xllm_ops/build/autogen -isystem /work/repo/xllm/build/cmake.linux-aarch64-cpython-311/vcpkg_installed/arm64-linux/include -isystem /usr/local/python3.11.15/include/python3.11 -isystem /work/env210/lib/python3.11/site-packages/torch/include -isystem /work/env210/lib/python3.11/site-packages/torch/include/torch/csrc/api/include -isystem /work/env210/lib/python3.11/site-packages/torch_npu/include -isystem /work/env210/lib/python3.11/site-packages/torch/include/torch/csrc/distributed -isystem /usr/local/Ascend/ascend-toolkit/latest/include -isystem /usr/local/Ascend/ascend-toolkit/latest/include/aclnnop -isystem /usr/local/Ascend/nnal/atb/latest/atb/cxx_abi_1/include -isystem /work/repo/xllm/third_party/torch_npu_ops -isystem /usr/local/Ascend/ascend-toolkit/latest/opp/vendors/custom_xllm_math/op_api/include/aclnnop -isystem /work/repo/xllm/third_party/xllm_atb_layers -isystem /work/repo/xllm/third_party/xllm_atb_layers/core/include -isystem /work/repo/xllm/build/cmake.linux-aarch64-cpython-311/third_party/brpc/output/include -isystem /work/repo/xllm/third_party -isystem /work/repo/xllm/third_party/Mooncake/mooncake-common/include -isystem /work/repo/xllm/third_party/Mooncake/mooncake-transfer-engine/include -isystem /work/repo/xllm/third_party/Mooncake/mooncake-store/include -isystem /work/repo/xllm/third_party/sentencepiece -isystem /work/repo/xllm/third_party/minja -fPIC -Wno-format-truncation -D_GLIBCXX_USE_CXX11_ABI=1 -fPIC -DC10_USE_GLOG -O3 -DNDEBUG -std=c++20 -fPIC -fdiagnostics-color=always -O3 -march=armv8.2-a+dotprod+crypto -Werror -MD -MT xllm/models/CMakeFiles/models.dir/model_registry.cpp.o -MF xllm/models/CMakeFiles/models.dir/model_registry.cpp.o.d -o xllm/models/CMakeFiles/models.dir/model_registry.cpp.o -c /work/repo/xllm/xllm/models/model_registry.cpp
+[3/7] : && /usr/bin/cmake -E rm -f xllm/models/libmodels.a && /usr/bin/ar qc xllm/models/libmodels.a  xllm/models/CMakeFiles/models.dir/model_registry.cpp.o xllm/models/CMakeFiles/models.dir/dit/utils/lanczos_resample.cpp.o xllm/models/CMakeFiles/models.dir/dit/utils/dit_block_weight_manager.cpp.o xllm/models/CMakeFiles/models.dir/vlm/utils/multimodal_utils.cpp.o xllm/models/CMakeFiles/models.dir/llm/py_causal_lm.cpp.o xllm/models/CMakeFiles/models.dir/py_model_helper.cpp.o && /usr/bin/ranlib xllm/models/libmodels.a && :
+[4/7] : && /usr/bin/g++ -fPIC -Wno-format-truncation -D_GLIBCXX_USE_CXX11_ABI=1 -fPIC -DC10_USE_GLOG -O3 -DNDEBUG -Wl,--export-dynamic -rdynamic third_party/Mooncake/mooncake-transfer-engine/src/transport/tcp_transport/CMakeFiles/tcp_transport.dir/tcp_transport.cpp.o xllm/core/distributed_runtime/spawn_worker_server/CMakeFiles/spawn_worker.dir/spawn_worker_server.cpp.o xllm/core/distributed_runtime/spawn_worker_server/CMakeFiles/spawn_worker.dir/spawn_worker_server_process.cpp.o -o /work/repo/xllm/build/lib.linux-aarch64-cpython-311/xllm/spawn_worker -L/work/env210/lib/python3.11/site-packages/torch   -L/work/env210/lib/python3.11/site-packages/torch/lib   -L/work/env210/lib/python3.11/site-packages/torch_npu/lib   -L/usr/local/Ascend/ascend-toolkit/latest/lib64   -L/usr/local/Ascend/nnal/atb/latest/atb/cxx_abi_1/lib   -L/usr/local/Ascend/ascend-toolkit/latest/opp/vendors/custom_xllm_math/op_api/lib   -L/work/repo/xllm/build/cmake.linux-aarch64-cpython-311/third_party/brpc/output/lib   -L/work/repo/xllm/build/cmake.linux-aarch64-cpython-311/third_party/Mooncake/mooncake-store/../mooncake-common/etcd   -L/work/repo/xllm/build/cmake.linux-aarch64-cpython-311/third_party/Mooncake/mooncake-transfer-engine/src/../../mooncake-common/etcd -Wl,-rpath,"\$ORIGIN:/work/env210/lib/python3.11/site-packages/torch:/work/env210/lib/python3.11/site-packages/torch/lib:/work/env210/lib/python3.11/site-packages/torch_npu/lib:/usr/local/Ascend/ascend-toolkit/latest/lib64:/usr/local/Ascend/nnal/atb/latest/atb/cxx_abi_1/lib:/usr/local/Ascend/ascend-toolkit/latest/opp/vendors/custom_xllm_math/op_api/lib:/work/repo/xllm/build/cmake.linux-aarch64-cpython-311/third_party/brpc/output/lib:/work/repo/xllm/build/cmake.linux-aarch64-cpython-311/third_party/Mooncake/mooncake-store/../mooncake-common/etcd:/work/repo/xllm/build/cmake.linux-aarch64-cpython-311/mooncake-common:/work/repo/xllm/build/cmake.linux-aarch64-cpython-311/third_party/Mooncake/mooncake-transfer-engine/src/../../mooncake-common/etcd:/usr/local/python3.11.15/lib:/usr/local/Ascend/cann-9.1.0/lib64"  -lcust_opapi  xllm/core/distributed_runtime/libdistributed_runtime.a  xllm/core/runtime/libruntime.a  xllm/core/scheduler/libscheduler.a  xllm/core/framework/libkv_cache_manager_factory.a  xllm/core/distributed_runtime/libdistributed_virtual_memory_coordinator.a  xllm/server/libxllm_server.a  xllm/core/framework/batch/libbatch.a  xllm/core/scheduler/profile/libprofile.a  xllm/core/distributed_runtime/libworker_memory_rpc.a  xllm/api_service/libapi_service.a  xllm/core/distributed_runtime/libmaster.a  xllm/core/distributed_runtime/libdistributed_runtime.a  xllm/core/runtime/libruntime.a  xllm/core/scheduler/libscheduler.a  xllm/core/framework/libkv_cache_manager_factory.a  xllm/core/distributed_runtime/libdistributed_virtual_memory_coordinator.a  xllm/server/libxllm_server.a  xllm/core/framework/batch/libbatch.a  xllm/core/scheduler/profile/libprofile.a  xllm/core/distributed_runtime/libworker_memory_rpc.a  xllm/api_service/libapi_service.a  xllm/core/distributed_runtime/libmaster.a  xllm/core/kv_cache/libvirtual_kv_cache_transfer_memory_provider_impl.a  xllm/core/framework/model_loader/weight/libmooncake_weight_transfer.a  xllm/core/kv_cache/liblinear_state_restore.a  xllm/core/framework/constrained/librec_constrained_decoding.a  xllm/core/framework/constrained/libjson_object_constraint_batch.a  xllm/core/distributed_runtime/libworker_service.a  xllm/core/distributed_runtime/libworker_model_codec.a  xllm/core/framework/speculative/libspeculative.a  xllm/core/kv_cache/transfer/libkv_cache_transfer.a  xllm/core/framework/transfer/libmooncake_transfer_engine.a  xllm/core/kv_cache/transfer/libpush_route.a  xllm/core/kv_cache/transfer/libreshard_planner.a  third_party/Mooncake/mooncake-store/src/libmooncake_store.a  /usr/lib64/libxxhash.so  third_party/Mooncake/mooncake-store/src/cachelib_memory_allocator/libcachelib_memory_allocator.a  -letcd_wrapper  /usr/lib64/libzstd.so  /usr/lib64/liburing.so  third_party/Mooncake/mooncake-transfer-engine/src/libtransfer_engine.a  mooncake-common/libasio.so  -letcd_wrapper  vcpkg_installed/arm64-linux/lib/libcurl.a  third_party/Mooncake/mooncake-transfer-engine/src/common/base/libbase.a  third_party/Mooncake/mooncake-common/src/libmooncake_common.a  vcpkg_installed/arm64-linux/lib/libyaml-cpp.a  -libverbs  vcpkg_installed/arm64-linux/lib/libjsoncpp.a  -lnuma  third_party/Mooncake/mooncake-transfer-engine/src/transport/ascend_transport/ascend_transport.a  -lllm_datadist  -lmetadef  -libverbs  xllm/core/kv_cache/transfer/libpd_topology_guard.a  xllm/core/kv_cache/transfer/libcache_layout.a  xllm/core/framework/allocator/libworker_physical_page_budget.a  xllm/core/kv_cache/libvmm_kv_page_allocator_impl.a  xllm/core/distributed_runtime/libcollective_service.a  xllm/api_service/libapi_response.a  xllm/function_call/libfunction_call.a  xllm/function_call/partial_json_parser/libpartial_json_parser.a  xllm/parser/libreasoning.a  xllm/core/framework/chat_template/libchat_template_factory.a  xllm/core/framework/chat_template/libdeepseek_v32_cpp_template.a  xllm/core/framework/chat_template/libdeepseek_v4_cpp_template.a  xllm/core/framework/config/libparallel_config_validation.a  xllm/models/libmodels.a  xllm/core/framework/model_loader/libmodel_loader.a  xllm/models/libmodels.a  xllm/core/framework/model_loader/libmodel_loader.a  xllm/core/framework/sampling/libsampler.a  xllm/models/vlm/mposition/libmposition.a  xllm/core/framework/dit_cache/libdit_cache.a  xllm/core/layers/liblayers.a  xllm/core/framework/model_context/libmodel_context.a  xllm/core/framework/eplb/libeplb.a  xllm/core/layers/npu/libnpu_layers.a  xllm/core/layers/common/libcommon_layers.a  xllm/core/layers/npu_torch/libnpu_torch_layers.a  xllm/core/framework/eplb/libeplb.a  xllm/core/layers/npu/libnpu_layers.a  xllm/core/layers/common/libcommon_layers.a  xllm/core/layers/npu_torch/libnpu_torch_layers.a  xllm/core/framework/eplb/libeplb.a  xllm/core/layers/npu/libnpu_layers.a  xllm/core/layers/common/libcommon_layers.a  xllm/core/layers/npu_torch/libnpu_torch_layers.a  xllm/processors/libprocessors.a  -ltorch_python  xllm/core/runtime/libworker_memory_resources.a  xllm/core/kv_cache/libvirtual_memory_kv_cache_storage.a  xllm/core/framework/allocator/torch/libvirtual_memory_torch.a  xllm/core/framework/model_loader/weight/libmodel_weight_store.a  xllm/core/framework/allocator/libglobal_virtual_memory_region.a  xllm/core/framework/allocator/virtual_memory/libvirtual_memory.a  xllm/core/layers/libattention_mask.a  xllm/core/framework/block/libblock.a  xllm/core/kv_cache/block/libkv_cache_block.a  xllm/core/framework/request/librequest.a  xllm/core/framework/chat_template/libjinja_chat_template.a  xllm/core/framework/chat_template/libchat_template.a  xllm/core/kv_cache/libkv_cache.a  xllm/core/kv_cache/libkv_cache_estimation.a  xllm/core/kv_cache/block/libvirtual_kv_cache_page_state.a  xllm/core/framework/constrained/libjson_object_grammar.a  xllm/core/framework/tokenizer/libtokenizer.a  xllm/core/framework/state_dict/libstate_dict.a  xllm/core/framework/state_dict/safetensors/aarch64-unknown-linux-gnu/release/librust_safetensors.a  third_party/sentencepiece/libsentencepiece.a  third_party/sentencepiece/libproto_sentencepiece.a  third_party/sentencepiece/libproto_sentencepiece_model.a  xllm/core/framework/tokenizer/tokenizers/aarch64-unknown-linux-gnu/release/librust_tokenizers.a  xllm/core/kv_cache/transfer/libkv_transfer_completion.a  xllm/core/kv_cache/block/libblock_utils.a  -lgraph  xllm/core/kernels/libkernels.a  xllm/core/kernels/npu/libnpu_kernels.a  xllm/core/kernels/npu/tilelang/libtilelang_kernels.a  /usr/local/Ascend/ascend-toolkit/latest/lib64/libascendc_runtime.a  /usr/local/Ascend/ascend-toolkit/latest/lib64/libtiling_api.a  /usr/local/Ascend/ascend-toolkit/latest/lib64/libascendcl.so  /usr/local/Ascend/ascend-toolkit/latest/lib64/libruntime.so  /usr/local/Ascend/ascend-toolkit/latest/lib64/libplatform.so  /usr/local/Ascend/ascend-toolkit/latest/lib64/libc_sec.so  /usr/local/Ascend/ascend-toolkit/latest/lib64/libascend_dump.so  /usr/local/Ascend/ascend-toolkit/latest/lib64/libprofapi.so  /usr/local/Ascend/ascend-toolkit/latest/lib64/libmmpa.so  -lunified_dlog  -lnnopbase  third_party/torch_npu_ops/libtorch_npu_kernels.a  -Wl,--whole-archive  -Wl,--no-whole-archive  xllm/core/kv_cache/prefix/libprefix_cache.a  xllm/core/kv_cache/prefix/libblock_hasher.a  xllm/core/kv_cache/block/libkv_cache_block_types.a  xllm/core/framework/multimodal/libmultimodal.a  xllm/core/framework/encoder_cache/libencoder_cache.a  xllm/processors/libprocessor_cache.a  xllm/core/framework/parallel_state/libparallel_state.a  xllm/core/common/libcommon.a  xllm/core/framework/parallel_state/libparallel_state.a  xllm/core/common/libcommon.a  xllm_atb_layers/libxllm_atb_layers.a  -lhccl  -lhcomm  -latb_customize  -lc_sec  xllm/core/framework/config/libconfig.a  xllm/core/platform/libplatform.a  xllm/core/framework/config/libconfig.a  xllm/core/platform/libplatform.a  xllm/core/util/libutil.a  xllm/proto/libxllm_proto.a  third_party/xxHash/libxxHash.a  vcpkg_installed/arm64-linux/lib/libfolly.a  vcpkg_installed/arm64-linux/lib/libfmt.a  vcpkg_installed/arm64-linux/lib/libboost_context.a  vcpkg_installed/arm64-linux/lib/libboost_filesystem.a  vcpkg_installed/arm64-linux/lib/libboost_program_options.a  vcpkg_installed/arm64-linux/lib/libboost_regex.a  vcpkg_installed/arm64-linux/lib/libboost_system.a  vcpkg_installed/arm64-linux/lib/libboost_thread.a  vcpkg_installed/arm64-linux/lib/libboost_chrono.a  vcpkg_installed/arm64-linux/lib/libboost_atomic.a  vcpkg_installed/arm64-linux/lib/libdouble-conversion.a  vcpkg_installed/arm64-linux/lib/libevent_extra.a  vcpkg_installed/arm64-linux/lib/libevent_pthreads.a  vcpkg_installed/arm64-linux/lib/libevent_core.a  third_party/brpc/output/lib/libbrpc.a  vcpkg_installed/arm64-linux/lib/libprotobuf.a  vcpkg_installed/arm64-linux/lib/libleveldb.a  vcpkg_installed/arm64-linux/lib/libprotoc.a  -lz  vcpkg_installed/arm64-linux/lib/libglog.a  vcpkg_installed/arm64-linux/lib/libgflags.a  vcpkg_installed/arm64-linux/lib/libsnappy.a  /usr/local/python3.11.15/lib/libpython3.11.so  third_party/smhasher/src/libSMHasherSupport.a  xllm/core/platform/npu/libplatform_npu.a  -lmsprofiler  vcpkg_installed/arm64-linux/lib/libleveldb.a  -ltcmalloc  -lms_tools_ext  vcpkg_installed/arm64-linux/lib/libboost_serialization.a  xllm/core/common/libnative_library.a  xllm/core/common/libextension_registry.a  third_party/cpprestsdk/Release/Binaries/libcpprest.a  -L/work/repo/xllm/build/cmake.linux-aarch64-cpython-311/vcpkg_installed/arm64-linux/lib/pkgconfig/../../lib  -lssl  -lcrypto  -ldl  vcpkg_installed/arm64-linux/lib/libboost_random.a  vcpkg_installed/arm64-linux/lib/libboost_system.a  vcpkg_installed/arm64-linux/lib/libboost_thread.a  vcpkg_installed/arm64-linux/lib/libboost_filesystem.a  vcpkg_installed/arm64-linux/lib/libboost_chrono.a  vcpkg_installed/arm64-linux/lib/libboost_atomic.a  vcpkg_installed/arm64-linux/lib/libboost_date_time.a  vcpkg_installed/arm64-linux/lib/libboost_regex.a  third_party/etcd_cpp_apiv3/src/libetcd-cpp-api.a  third_party/cpprestsdk/Release/Binaries/libcpprest.a  vcpkg_installed/arm64-linux/lib/libssl.a  vcpkg_installed/arm64-linux/lib/libcrypto.a  vcpkg_installed/arm64-linux/lib/libgrpc++.a  vcpkg_installed/arm64-linux/lib/libgrpc.a  vcpkg_installed/arm64-linux/lib/libssl.a  vcpkg_installed/arm64-linux/lib/libcrypto.a  vcpkg_installed/arm64-linux/lib/libre2.a  vcpkg_installed/arm64-linux/lib/libabsl_flags.a  vcpkg_installed/arm64-linux/lib/libabsl_flags_internal.a  vcpkg_installed/arm64-linux/lib/libabsl_flags_marshalling.a  vcpkg_installed/arm64-linux/lib/libabsl_flags_reflection.a  vcpkg_installed/arm64-linux/lib/libabsl_raw_hash_set.a  vcpkg_installed/arm64-linux/lib/libabsl_hashtablez_sampler.a  vcpkg_installed/arm64-linux/lib/libabsl_flags_config.a  vcpkg_installed/arm64-linux/lib/libabsl_flags_program_name.a  vcpkg_installed/arm64-linux/lib/libabsl_flags_private_handle_accessor.a  vcpkg_installed/arm64-linux/lib/libabsl_flags_commandlineflag.a  vcpkg_installed/arm64-linux/lib/libabsl_flags_commandlineflag_internal.a  vcpkg_installed/arm64-linux/lib/libabsl_hash.a  vcpkg_installed/arm64-linux/lib/libabsl_city.a  vcpkg_installed/arm64-linux/lib/libabsl_low_level_hash.a  vcpkg_installed/arm64-linux/lib/libgpr.a  vcpkg_installed/arm64-linux/lib/libabsl_random_distributions.a  vcpkg_installed/arm64-linux/lib/libabsl_random_seed_sequences.a  vcpkg_installed/arm64-linux/lib/libabsl_random_internal_pool_urbg.a  vcpkg_installed/arm64-linux/lib/libabsl_random_internal_randen.a  vcpkg_installed/arm64-linux/lib/libabsl_random_internal_randen_hwaes.a  vcpkg_installed/arm64-linux/lib/libabsl_random_internal_randen_hwaes_impl.a  vcpkg_installed/arm64-linux/lib/libabsl_random_internal_randen_slow.a  vcpkg_installed/arm64-linux/lib/libabsl_random_internal_platform.a  vcpkg_installed/arm64-linux/lib/libabsl_random_internal_seed_material.a  vcpkg_installed/arm64-linux/lib/libabsl_random_seed_gen_exception.a  vcpkg_installed/arm64-linux/lib/libupb_json.a  vcpkg_installed/arm64-linux/lib/libupb_textformat.a  vcpkg_installed/arm64-linux/lib/libupb_reflection.a  vcpkg_installed/arm64-linux/lib/libupb_collections.a  vcpkg_installed/arm64-linux/lib/libupb_mini_table.a  vcpkg_installed/arm64-linux/lib/libupb.a  vcpkg_installed/arm64-linux/lib/libupb_fastdecode.a  vcpkg_installed/arm64-linux/lib/libupb_utf8_range.a  vcpkg_installed/arm64-linux/lib/libupb_extension_registry.a  vcpkg_installed/arm64-linux/lib/libdescriptor_upb_proto.a  vcpkg_installed/arm64-linux/lib/libcares.a  vcpkg_installed/arm64-linux/lib/libaddress_sorting.a  vcpkg_installed/arm64-linux/lib/libabsl_statusor.a  vcpkg_installed/arm64-linux/lib/libabsl_bad_variant_access.a  vcpkg_installed/arm64-linux/lib/libabsl_status.a  vcpkg_installed/arm64-linux/lib/libabsl_cord.a  vcpkg_installed/arm64-linux/lib/libabsl_cordz_info.a  vcpkg_installed/arm64-linux/lib/libabsl_cord_internal.a  vcpkg_installed/arm64-linux/lib/libabsl_cordz_functions.a  vcpkg_installed/arm64-linux/lib/libabsl_exponential_biased.a  vcpkg_installed/arm64-linux/lib/libabsl_cordz_handle.a  vcpkg_installed/arm64-linux/lib/libabsl_synchronization.a  vcpkg_installed/arm64-linux/lib/libabsl_graphcycles_internal.a  vcpkg_installed/arm64-linux/lib/libabsl_kernel_timeout_internal.a  vcpkg_installed/arm64-linux/lib/libabsl_time.a  vcpkg_installed/arm64-linux/lib/libabsl_civil_time.a  vcpkg_installed/arm64-linux/lib/libabsl_time_zone.a  vcpkg_installed/arm64-linux/lib/libabsl_stacktrace.a  vcpkg_installed/arm64-linux/lib/libabsl_symbolize.a  vcpkg_installed/arm64-linux/lib/libabsl_malloc_internal.a  vcpkg_installed/arm64-linux/lib/libabsl_debugging_internal.a  vcpkg_installed/arm64-linux/lib/libabsl_demangle_internal.a  vcpkg_installed/arm64-linux/lib/libabsl_crc_cord_state.a  vcpkg_installed/arm64-linux/lib/libabsl_crc32c.a  vcpkg_installed/arm64-linux/lib/libabsl_crc_internal.a  vcpkg_installed/arm64-linux/lib/libabsl_crc_cpu_detect.a  vcpkg_installed/arm64-linux/lib/libabsl_bad_optional_access.a  vcpkg_installed/arm64-linux/lib/libabsl_str_format_internal.a  vcpkg_installed/arm64-linux/lib/libabsl_strings.a  vcpkg_installed/arm64-linux/lib/libabsl_string_view.a  vcpkg_installed/arm64-linux/lib/libabsl_strings_internal.a  vcpkg_installed/arm64-linux/lib/libabsl_base.a  vcpkg_installed/arm64-linux/lib/libabsl_spinlock_wait.a  vcpkg_installed/arm64-linux/lib/libabsl_int128.a  vcpkg_installed/arm64-linux/lib/libabsl_throw_delegate.a  vcpkg_installed/arm64-linux/lib/libabsl_raw_logging_internal.a  vcpkg_installed/arm64-linux/lib/libabsl_log_severity.a  vcpkg_installed/arm64-linux/lib/libabsl_strerror.a  /work/env210/lib/python3.11/site-packages/torch/lib/libtorch.so  vcpkg_installed/arm64-linux/lib/libprotobuf.a  -Wl,--no-as-needed,"/work/env210/lib/python3.11/site-packages/torch/lib/libtorch_cpu.so" -Wl,--as-needed  /work/env210/lib/python3.11/site-packages/torch/lib/libc10.so  vcpkg_installed/arm64-linux/lib/libopencv_highgui4.a  vcpkg_installed/arm64-linux/lib/libopencv_ml4.a  vcpkg_installed/arm64-linux/lib/libopencv_objdetect4.a  vcpkg_installed/arm64-linux/lib/libquirc.a  vcpkg_installed/arm64-linux/lib/libopencv_photo4.a  vcpkg_installed/arm64-linux/lib/libopencv_stitching4.a  vcpkg_installed/arm64-linux/lib/libopencv_video4.a  vcpkg_installed/arm64-linux/lib/libopencv_calib3d4.a  vcpkg_installed/arm64-linux/lib/libopencv_features2d4.a  vcpkg_installed/arm64-linux/lib/libopencv_flann4.a  vcpkg_installed/arm64-linux/lib/libopencv_videoio4.a  vcpkg_installed/arm64-linux/lib/libopencv_imgcodecs4.a  vcpkg_installed/arm64-linux/lib/libjpeg.a  vcpkg_installed/arm64-linux/lib/libwebpdecoder.a  vcpkg_installed/arm64-linux/lib/libwebp.a  vcpkg_installed/arm64-linux/lib/libwebpdemux.a  vcpkg_installed/arm64-linux/lib/libwebpmux.a  vcpkg_installed/arm64-linux/lib/libsharpyuv.a  vcpkg_installed/arm64-linux/lib/libpng16.a  vcpkg_installed/arm64-linux/lib/libtiff.a  vcpkg_installed/arm64-linux/lib/liblzma.a  vcpkg_installed/arm64-linux/lib/libjpeg.a  vcpkg_installed/arm64-linux/lib/libwebpdecoder.a  vcpkg_installed/arm64-linux/lib/libwebp.a  vcpkg_installed/arm64-linux/lib/libwebpdemux.a  vcpkg_installed/arm64-linux/lib/libwebpmux.a  vcpkg_installed/arm64-linux/lib/libsharpyuv.a  vcpkg_installed/arm64-linux/lib/libpng16.a  vcpkg_installed/arm64-linux/lib/libtiff.a  vcpkg_installed/arm64-linux/lib/liblzma.a  vcpkg_installed/arm64-linux/lib/libOpenEXR-3_1.a  vcpkg_installed/arm64-linux/lib/libz.a  vcpkg_installed/arm64-linux/lib/libImath-3_1.a  vcpkg_installed/arm64-linux/lib/libIlmThread-3_1.a  vcpkg_installed/arm64-linux/lib/libIex-3_1.a  vcpkg_installed/arm64-linux/lib/libopencv_imgproc4.a  vcpkg_installed/arm64-linux/lib/libopencv_core4.a  -ldl  -lrt  -lm  vcpkg_installed/arm64-linux/lib/libz.a  -lpthread  vcpkg_installed/arm64-linux/lib/manual-link/opencv4_thirdparty/libtegra_hal.a  -pthread  vcpkg_installed/arm64-linux/lib/libavformat.a  vcpkg_installed/arm64-linux/lib/libavcodec.a  vcpkg_installed/arm64-linux/lib/libswresample.a  vcpkg_installed/arm64-linux/lib/libswscale.a  vcpkg_installed/arm64-linux/lib/libavutil.a  vcpkg_installed/arm64-linux/lib/libx264.a  /lib64/libpthread.a  /lib64/libdl.a  -lm  xllm/core/kv_cache/events/libkv_cache_events.a  vcpkg_installed/arm64-linux/lib/libzmq.a  -lrt  xllm/core/kernels/npu/xllm_ops/libxllm_ops.a  /usr/local/python3.11.15/lib/libpython3.11.so  -ltorch_npu  third_party/spdlog/libspdlog.a  -latb  -lopapi  third_party/torch_npu_ops/libtriton_adapter.a  -lcust_opapi  vcpkg_installed/arm64-linux/lib/libglog.a  vcpkg_installed/arm64-linux/lib/libgflags.a  -lascendcl  /usr/local/Ascend/cann-9.1.0/lib64/libruntime.so && :
+[5/7] : && /usr/bin/g++ -fPIC -fPIC -Wno-format-truncation -D_GLIBCXX_USE_CXX11_ABI=1 -fPIC -DC10_USE_GLOG -O3 -DNDEBUG  -Wl,-Bsymbolic -Wl,--export-dynamic -shared -Wl,-soname,xllm_export.cpython-311-aarch64-linux-gnu.so -o /work/repo/xllm/build/lib.linux-aarch64-cpython-311/xllm/xllm_export.cpython-311-aarch64-linux-gnu.so third_party/Mooncake/mooncake-transfer-engine/src/transport/tcp_transport/CMakeFiles/tcp_transport.dir/tcp_transport.cpp.o xllm/pybind/CMakeFiles/xllm_export.dir/bind.cpp.o -L/work/env210/lib/python3.11/site-packages/torch   -L/work/env210/lib/python3.11/site-packages/torch/lib   -L/work/env210/lib/python3.11/site-packages/torch_npu/lib   -L/usr/local/Ascend/ascend-toolkit/latest/lib64   -L/usr/local/Ascend/nnal/atb/latest/atb/cxx_abi_1/lib   -L/usr/local/Ascend/ascend-toolkit/latest/opp/vendors/custom_xllm_math/op_api/lib   -L/work/repo/xllm/build/cmake.linux-aarch64-cpython-311/third_party/brpc/output/lib   -L/work/repo/xllm/build/cmake.linux-aarch64-cpython-311/third_party/Mooncake/mooncake-store/../mooncake-common/etcd   -L/work/repo/xllm/build/cmake.linux-aarch64-cpython-311/third_party/Mooncake/mooncake-transfer-engine/src/../../mooncake-common/etcd -Wl,-rpath,"\$ORIGIN/opp/vendors/custom_xllm_math/op_api/lib:\$ORIGIN:/work/env210/lib/python3.11/site-packages/torch:/work/env210/lib/python3.11/site-packages/torch/lib:/work/env210/lib/python3.11/site-packages/torch_npu/lib:/usr/local/Ascend/ascend-toolkit/latest/lib64:/usr/local/Ascend/nnal/atb/latest/atb/cxx_abi_1/lib:/usr/local/Ascend/ascend-toolkit/latest/opp/vendors/custom_xllm_math/op_api/lib:/work/repo/xllm/build/cmake.linux-aarch64-cpython-311/third_party/brpc/output/lib:/work/repo/xllm/build/cmake.linux-aarch64-cpython-311/third_party/Mooncake/mooncake-store/../mooncake-common/etcd:/work/repo/xllm/build/cmake.linux-aarch64-cpython-311/mooncake-common:/work/repo/xllm/build/cmake.linux-aarch64-cpython-311/third_party/Mooncake/mooncake-transfer-engine/src/../../mooncake-common/etcd:/usr/local/python3.11.15/lib:/usr/local/Ascend/cann-9.1.0/lib64"  -lcust_opapi  xllm/core/framework/config/libconfig.a  xllm/core/distributed_runtime/libmaster.a  xllm/core/framework/request/librequest.a  xllm/core/util/libutil.a  vcpkg_installed/arm64-linux/lib/libabsl_strings.a  third_party/brpc/output/lib/libbrpc.a  vcpkg_installed/arm64-linux/lib/libgflags.a  vcpkg_installed/arm64-linux/lib/libglog.a  -ltorch_python  xllm/core/distributed_runtime/libdistributed_runtime.a  xllm/core/scheduler/libscheduler.a  xllm/core/runtime/libruntime.a  xllm/core/framework/libkv_cache_manager_factory.a  xllm/core/distributed_runtime/libdistributed_virtual_memory_coordinator.a  xllm/core/framework/batch/libbatch.a  xllm/core/scheduler/profile/libprofile.a  xllm/server/libxllm_server.a  xllm/core/distributed_runtime/libworker_memory_rpc.a  xllm/api_service/libapi_service.a  xllm/core/distributed_runtime/libmaster.a  xllm/core/distributed_runtime/libdistributed_runtime.a  xllm/core/scheduler/libscheduler.a  xllm/core/runtime/libruntime.a  xllm/core/framework/libkv_cache_manager_factory.a  xllm/core/distributed_runtime/libdistributed_virtual_memory_coordinator.a  xllm/core/framework/batch/libbatch.a  xllm/core/scheduler/profile/libprofile.a  xllm/server/libxllm_server.a  xllm/core/distributed_runtime/libworker_memory_rpc.a  xllm/api_service/libapi_service.a  xllm/core/framework/config/libparallel_config_validation.a  xllm/core/framework/chat_template/libchat_template_factory.a  xllm/core/framework/chat_template/libdeepseek_v32_cpp_template.a  xllm/core/framework/chat_template/libdeepseek_v4_cpp_template.a  xllm/core/kv_cache/transfer/libpd_topology_guard.a  xllm/core/framework/model_loader/libmodel_loader.a  xllm/models/libmodels.a  xllm/core/framework/model_loader/libmodel_loader.a  xllm/models/libmodels.a  xllm/core/layers/liblayers.a  xllm/core/framework/model_context/libmodel_context.a  xllm/core/framework/dit_cache/libdit_cache.a  xllm/core/kv_cache/libvirtual_kv_cache_transfer_memory_provider_impl.a  xllm/core/framework/model_loader/weight/libmooncake_weight_transfer.a  xllm/core/kv_cache/liblinear_state_restore.a  xllm/core/framework/constrained/librec_constrained_decoding.a  xllm/core/framework/constrained/libjson_object_constraint_batch.a  xllm/core/distributed_runtime/libworker_service.a  xllm/core/distributed_runtime/libworker_model_codec.a  xllm/core/framework/speculative/libspeculative.a  xllm/core/framework/sampling/libsampler.a  xllm/core/kv_cache/transfer/libkv_cache_transfer.a  xllm/core/framework/transfer/libmooncake_transfer_engine.a  xllm/core/kv_cache/transfer/libpush_route.a  xllm/core/kv_cache/transfer/libreshard_planner.a  xllm/core/kv_cache/transfer/libcache_layout.a  third_party/Mooncake/mooncake-store/src/libmooncake_store.a  /usr/lib64/libxxhash.so  third_party/Mooncake/mooncake-store/src/cachelib_memory_allocator/libcachelib_memory_allocator.a  -letcd_wrapper  /usr/lib64/libzstd.so  /usr/lib64/liburing.so  third_party/Mooncake/mooncake-transfer-engine/src/libtransfer_engine.a  mooncake-common/libasio.so  -letcd_wrapper  vcpkg_installed/arm64-linux/lib/libcurl.a  third_party/Mooncake/mooncake-transfer-engine/src/common/base/libbase.a  third_party/Mooncake/mooncake-common/src/libmooncake_common.a  vcpkg_installed/arm64-linux/lib/libyaml-cpp.a  -libverbs  vcpkg_installed/arm64-linux/lib/libjsoncpp.a  -lnuma  third_party/Mooncake/mooncake-transfer-engine/src/transport/ascend_transport/ascend_transport.a  -lllm_datadist  -lmetadef  -libverbs  xllm/core/framework/allocator/libworker_physical_page_budget.a  xllm/core/kv_cache/libvmm_kv_page_allocator_impl.a  xllm/models/vlm/mposition/libmposition.a  xllm/core/layers/npu/libnpu_layers.a  xllm/core/framework/eplb/libeplb.a  xllm/core/layers/common/libcommon_layers.a  xllm/core/layers/npu_torch/libnpu_torch_layers.a  xllm/core/layers/npu/libnpu_layers.a  xllm/core/framework/eplb/libeplb.a  xllm/core/layers/common/libcommon_layers.a  xllm/core/layers/npu_torch/libnpu_torch_layers.a  xllm/core/layers/npu/libnpu_layers.a  xllm/core/framework/eplb/libeplb.a  xllm/core/layers/common/libcommon_layers.a  xllm/core/layers/npu_torch/libnpu_torch_layers.a  xllm/processors/libprocessors.a  -ltorch_python  xllm/core/layers/libattention_mask.a  -Wl,--whole-archive  -Wl,--no-whole-archive  xllm/core/framework/block/libblock.a  xllm/core/kv_cache/block/libkv_cache_block.a  xllm/core/kv_cache/transfer/libkv_transfer_completion.a  xllm/core/kv_cache/prefix/libprefix_cache.a  xllm/core/kv_cache/events/libkv_cache_events.a  vcpkg_installed/arm64-linux/lib/libzmq.a  -lgraph  xllm/core/kernels/libkernels.a  xllm/core/kernels/npu/libnpu_kernels.a  -lnnopbase  xllm/core/kernels/npu/tilelang/libtilelang_kernels.a  /usr/local/Ascend/ascend-toolkit/latest/lib64/libascendc_runtime.a  /usr/local/Ascend/ascend-toolkit/latest/lib64/libtiling_api.a  /usr/local/Ascend/ascend-toolkit/latest/lib64/libascendcl.so  /usr/local/Ascend/ascend-toolkit/latest/lib64/libruntime.so  /usr/local/Ascend/ascend-toolkit/latest/lib64/libplatform.so  /usr/local/Ascend/ascend-toolkit/latest/lib64/libc_sec.so  /usr/local/Ascend/ascend-toolkit/latest/lib64/libascend_dump.so  /usr/local/Ascend/ascend-toolkit/latest/lib64/libprofapi.so  /usr/local/Ascend/ascend-toolkit/latest/lib64/libmmpa.so  -lunified_dlog  third_party/torch_npu_ops/libtorch_npu_kernels.a  xllm/core/kernels/npu/xllm_ops/libxllm_ops.a  -lopapi  xllm/core/framework/request/librequest.a  xllm/core/framework/chat_template/libjinja_chat_template.a  xllm/core/kv_cache/libkv_cache.a  xllm/core/kv_cache/libkv_cache_estimation.a  xllm/core/kv_cache/block/libblock_utils.a  xllm/core/kv_cache/prefix/libblock_hasher.a  xllm/core/kv_cache/block/libkv_cache_block_types.a  xllm/core/framework/multimodal/libmultimodal.a  xllm/core/framework/encoder_cache/libencoder_cache.a  xllm/processors/libprocessor_cache.a  vcpkg_installed/arm64-linux/lib/libopencv_highgui4.a  vcpkg_installed/arm64-linux/lib/libopencv_ml4.a  vcpkg_installed/arm64-linux/lib/libopencv_objdetect4.a  vcpkg_installed/arm64-linux/lib/libquirc.a  vcpkg_installed/arm64-linux/lib/libopencv_photo4.a  vcpkg_installed/arm64-linux/lib/libopencv_stitching4.a  vcpkg_installed/arm64-linux/lib/libopencv_video4.a  vcpkg_installed/arm64-linux/lib/libopencv_calib3d4.a  vcpkg_installed/arm64-linux/lib/libopencv_features2d4.a  vcpkg_installed/arm64-linux/lib/libopencv_flann4.a  vcpkg_installed/arm64-linux/lib/libopencv_videoio4.a  vcpkg_installed/arm64-linux/lib/libopencv_imgcodecs4.a  vcpkg_installed/arm64-linux/lib/libjpeg.a  vcpkg_installed/arm64-linux/lib/libwebpdecoder.a  vcpkg_installed/arm64-linux/lib/libwebp.a  vcpkg_installed/arm64-linux/lib/libwebpdemux.a  vcpkg_installed/arm64-linux/lib/libwebpmux.a  vcpkg_installed/arm64-linux/lib/libsharpyuv.a  vcpkg_installed/arm64-linux/lib/libpng16.a  vcpkg_installed/arm64-linux/lib/libtiff.a  vcpkg_installed/arm64-linux/lib/liblzma.a  vcpkg_installed/arm64-linux/lib/libjpeg.a  vcpkg_installed/arm64-linux/lib/libwebpdecoder.a  vcpkg_installed/arm64-linux/lib/libwebp.a  vcpkg_installed/arm64-linux/lib/libwebpdemux.a  vcpkg_installed/arm64-linux/lib/libwebpmux.a  vcpkg_installed/arm64-linux/lib/libsharpyuv.a  vcpkg_installed/arm64-linux/lib/libpng16.a  vcpkg_installed/arm64-linux/lib/libtiff.a  vcpkg_installed/arm64-linux/lib/liblzma.a  vcpkg_installed/arm64-linux/lib/libOpenEXR-3_1.a  vcpkg_installed/arm64-linux/lib/libImath-3_1.a  vcpkg_installed/arm64-linux/lib/libIlmThread-3_1.a  vcpkg_installed/arm64-linux/lib/libIex-3_1.a  vcpkg_installed/arm64-linux/lib/libopencv_imgproc4.a  vcpkg_installed/arm64-linux/lib/libopencv_core4.a  vcpkg_installed/arm64-linux/lib/libz.a  -lpthread  vcpkg_installed/arm64-linux/lib/manual-link/opencv4_thirdparty/libtegra_hal.a  vcpkg_installed/arm64-linux/lib/libavformat.a  vcpkg_installed/arm64-linux/lib/libavcodec.a  vcpkg_installed/arm64-linux/lib/libswresample.a  vcpkg_installed/arm64-linux/lib/libswscale.a  vcpkg_installed/arm64-linux/lib/libavutil.a  vcpkg_installed/arm64-linux/lib/libx264.a  /lib64/libpthread.a  /lib64/libdl.a  -lm  xllm/core/framework/constrained/libjson_object_grammar.a  xllm/core/framework/tokenizer/libtokenizer.a  xllm/core/framework/state_dict/libstate_dict.a  xllm/core/framework/state_dict/safetensors/aarch64-unknown-linux-gnu/release/librust_safetensors.a  third_party/sentencepiece/libsentencepiece.a  third_party/sentencepiece/libproto_sentencepiece.a  third_party/sentencepiece/libproto_sentencepiece_model.a  xllm/core/framework/tokenizer/tokenizers/aarch64-unknown-linux-gnu/release/librust_tokenizers.a  xllm/core/distributed_runtime/libcollective_service.a  xllm/core/runtime/libworker_memory_resources.a  xllm/core/kv_cache/libvirtual_memory_kv_cache_storage.a  xllm/core/kv_cache/block/libvirtual_kv_cache_page_state.a  xllm/core/framework/allocator/torch/libvirtual_memory_torch.a  xllm/core/framework/model_loader/weight/libmodel_weight_store.a  xllm/core/framework/allocator/libglobal_virtual_memory_region.a  xllm/core/framework/allocator/virtual_memory/libvirtual_memory.a  xllm/api_service/libapi_response.a  xllm/core/framework/chat_template/libchat_template.a  xllm/function_call/libfunction_call.a  xllm/core/common/libcommon.a  xllm/core/framework/parallel_state/libparallel_state.a  xllm/core/common/libcommon.a  xllm/core/framework/parallel_state/libparallel_state.a  xllm/core/framework/config/libconfig.a  xllm/core/platform/libplatform.a  xllm/core/framework/config/libconfig.a  xllm/core/platform/libplatform.a  xllm/core/platform/npu/libplatform_npu.a  -lmsprofiler  /usr/local/python3.11.15/lib/libpython3.11.so  xllm/core/util/libutil.a  third_party/brpc/output/lib/libbrpc.a  vcpkg_installed/arm64-linux/lib/libprotobuf.a  vcpkg_installed/arm64-linux/lib/libleveldb.a  vcpkg_installed/arm64-linux/lib/libprotoc.a  -lz  vcpkg_installed/arm64-linux/lib/libglog.a  vcpkg_installed/arm64-linux/lib/libgflags.a  vcpkg_installed/arm64-linux/lib/libsnappy.a  vcpkg_installed/arm64-linux/lib/libfolly.a  vcpkg_installed/arm64-linux/lib/libfmt.a  vcpkg_installed/arm64-linux/lib/libboost_context.a  vcpkg_installed/arm64-linux/lib/libboost_filesystem.a  vcpkg_installed/arm64-linux/lib/libboost_program_options.a  vcpkg_installed/arm64-linux/lib/libboost_regex.a  vcpkg_installed/arm64-linux/lib/libboost_system.a  vcpkg_installed/arm64-linux/lib/libboost_thread.a  vcpkg_installed/arm64-linux/lib/libboost_chrono.a  vcpkg_installed/arm64-linux/lib/libboost_atomic.a  vcpkg_installed/arm64-linux/lib/libdouble-conversion.a  vcpkg_installed/arm64-linux/lib/libevent_extra.a  vcpkg_installed/arm64-linux/lib/libevent_pthreads.a  vcpkg_installed/arm64-linux/lib/libevent_core.a  /usr/local/python3.11.15/lib/libpython3.11.so  third_party/smhasher/src/libSMHasherSupport.a  third_party/xxHash/libxxHash.a  vcpkg_installed/arm64-linux/lib/libleveldb.a  -ltcmalloc  -lms_tools_ext  vcpkg_installed/arm64-linux/lib/libboost_serialization.a  xllm/core/common/libnative_library.a  xllm/core/common/libextension_registry.a  third_party/cpprestsdk/Release/Binaries/libcpprest.a  -pthread  -L/work/repo/xllm/build/cmake.linux-aarch64-cpython-311/vcpkg_installed/arm64-linux/lib/pkgconfig/../../lib  -lssl  -lcrypto  -ldl  vcpkg_installed/arm64-linux/lib/libboost_random.a  vcpkg_installed/arm64-linux/lib/libboost_system.a  vcpkg_installed/arm64-linux/lib/libboost_thread.a  vcpkg_installed/arm64-linux/lib/libboost_filesystem.a  vcpkg_installed/arm64-linux/lib/libboost_chrono.a  vcpkg_installed/arm64-linux/lib/libboost_atomic.a  vcpkg_installed/arm64-linux/lib/libboost_date_time.a  vcpkg_installed/arm64-linux/lib/libboost_regex.a  third_party/etcd_cpp_apiv3/src/libetcd-cpp-api.a  third_party/cpprestsdk/Release/Binaries/libcpprest.a  vcpkg_installed/arm64-linux/lib/libssl.a  vcpkg_installed/arm64-linux/lib/libcrypto.a  vcpkg_installed/arm64-linux/lib/libgrpc++.a  vcpkg_installed/arm64-linux/lib/libgrpc.a  vcpkg_installed/arm64-linux/lib/libssl.a  vcpkg_installed/arm64-linux/lib/libcrypto.a  vcpkg_installed/arm64-linux/lib/libre2.a  vcpkg_installed/arm64-linux/lib/libabsl_flags.a  vcpkg_installed/arm64-linux/lib/libabsl_flags_internal.a  vcpkg_installed/arm64-linux/lib/libabsl_flags_marshalling.a  vcpkg_installed/arm64-linux/lib/libabsl_flags_reflection.a  vcpkg_installed/arm64-linux/lib/libabsl_flags_config.a  vcpkg_installed/arm64-linux/lib/libabsl_flags_program_name.a  vcpkg_installed/arm64-linux/lib/libabsl_flags_private_handle_accessor.a  vcpkg_installed/arm64-linux/lib/libabsl_flags_commandlineflag.a  vcpkg_installed/arm64-linux/lib/libabsl_flags_commandlineflag_internal.a  vcpkg_installed/arm64-linux/lib/libgpr.a  vcpkg_installed/arm64-linux/lib/libupb_json.a  vcpkg_installed/arm64-linux/lib/libupb_textformat.a  vcpkg_installed/arm64-linux/lib/libupb_reflection.a  vcpkg_installed/arm64-linux/lib/libupb_collections.a  vcpkg_installed/arm64-linux/lib/libupb_mini_table.a  vcpkg_installed/arm64-linux/lib/libupb.a  vcpkg_installed/arm64-linux/lib/libupb_fastdecode.a  vcpkg_installed/arm64-linux/lib/libupb_utf8_range.a  vcpkg_installed/arm64-linux/lib/libupb_extension_registry.a  vcpkg_installed/arm64-linux/lib/libdescriptor_upb_proto.a  vcpkg_installed/arm64-linux/lib/libcares.a  vcpkg_installed/arm64-linux/lib/libaddress_sorting.a  -lrt  vcpkg_installed/arm64-linux/lib/libabsl_statusor.a  vcpkg_installed/arm64-linux/lib/libabsl_status.a  vcpkg_installed/arm64-linux/lib/libabsl_strerror.a  -lm  /work/env210/lib/python3.11/site-packages/torch/lib/libtorch.so  /work/env210/lib/python3.11/site-packages/torch/lib/libc10.so  -Wl,--no-as-needed,"/work/env210/lib/python3.11/site-packages/torch/lib/libtorch_cpu.so" -Wl,--as-needed  -ltorch_npu  xllm_atb_layers/libxllm_atb_layers.a  third_party/spdlog/libspdlog.a  -ldl  third_party/torch_npu_ops/libtriton_adapter.a  -lascendcl  /usr/local/Ascend/cann-9.1.0/lib64/libruntime.so  -lhccl  -lhcomm  -latb_customize  -latb  -lc_sec  xllm/proto/libxllm_proto.a  vcpkg_installed/arm64-linux/lib/libprotobuf.a  vcpkg_installed/arm64-linux/lib/libz.a  xllm/function_call/partial_json_parser/libpartial_json_parser.a  xllm/parser/libreasoning.a  -lcust_opapi  vcpkg_installed/arm64-linux/lib/libglog.a  vcpkg_installed/arm64-linux/lib/libgflags.a  vcpkg_installed/arm64-linux/lib/libabsl_random_distributions.a  vcpkg_installed/arm64-linux/lib/libabsl_random_seed_sequences.a  vcpkg_installed/arm64-linux/lib/libabsl_random_internal_pool_urbg.a  vcpkg_installed/arm64-linux/lib/libabsl_random_internal_randen.a  vcpkg_installed/arm64-linux/lib/libabsl_random_internal_randen_hwaes.a  vcpkg_installed/arm64-linux/lib/libabsl_random_internal_randen_hwaes_impl.a  vcpkg_installed/arm64-linux/lib/libabsl_random_internal_randen_slow.a  vcpkg_installed/arm64-linux/lib/libabsl_random_internal_platform.a  vcpkg_installed/arm64-linux/lib/libabsl_random_internal_seed_material.a  vcpkg_installed/arm64-linux/lib/libabsl_random_seed_gen_exception.a  vcpkg_installed/arm64-linux/lib/libabsl_cord.a  vcpkg_installed/arm64-linux/lib/libabsl_cordz_info.a  vcpkg_installed/arm64-linux/lib/libabsl_cord_internal.a  vcpkg_installed/arm64-linux/lib/libabsl_cordz_functions.a  vcpkg_installed/arm64-linux/lib/libabsl_cordz_handle.a  vcpkg_installed/arm64-linux/lib/libabsl_crc_cord_state.a  vcpkg_installed/arm64-linux/lib/libabsl_crc32c.a  vcpkg_installed/arm64-linux/lib/libabsl_str_format_internal.a  vcpkg_installed/arm64-linux/lib/libabsl_crc_internal.a  vcpkg_installed/arm64-linux/lib/libabsl_crc_cpu_detect.a  vcpkg_installed/arm64-linux/lib/libabsl_raw_hash_set.a  vcpkg_installed/arm64-linux/lib/libabsl_hash.a  vcpkg_installed/arm64-linux/lib/libabsl_bad_optional_access.a  vcpkg_installed/arm64-linux/lib/libabsl_bad_variant_access.a  vcpkg_installed/arm64-linux/lib/libabsl_city.a  vcpkg_installed/arm64-linux/lib/libabsl_low_level_hash.a  vcpkg_installed/arm64-linux/lib/libabsl_hashtablez_sampler.a  vcpkg_installed/arm64-linux/lib/libabsl_exponential_biased.a  vcpkg_installed/arm64-linux/lib/libabsl_synchronization.a  vcpkg_installed/arm64-linux/lib/libabsl_graphcycles_internal.a  vcpkg_installed/arm64-linux/lib/libabsl_kernel_timeout_internal.a  vcpkg_installed/arm64-linux/lib/libabsl_time.a  vcpkg_installed/arm64-linux/lib/libabsl_civil_time.a  vcpkg_installed/arm64-linux/lib/libabsl_time_zone.a  vcpkg_installed/arm64-linux/lib/libabsl_stacktrace.a  vcpkg_installed/arm64-linux/lib/libabsl_symbolize.a  vcpkg_installed/arm64-linux/lib/libabsl_strings.a  vcpkg_installed/arm64-linux/lib/libabsl_string_view.a  vcpkg_installed/arm64-linux/lib/libabsl_strings_internal.a  vcpkg_installed/arm64-linux/lib/libabsl_int128.a  vcpkg_installed/arm64-linux/lib/libabsl_throw_delegate.a  vcpkg_installed/arm64-linux/lib/libabsl_malloc_internal.a  vcpkg_installed/arm64-linux/lib/libabsl_debugging_internal.a  vcpkg_installed/arm64-linux/lib/libabsl_demangle_internal.a  vcpkg_installed/arm64-linux/lib/libabsl_base.a  vcpkg_installed/arm64-linux/lib/libabsl_raw_logging_internal.a  vcpkg_installed/arm64-linux/lib/libabsl_log_severity.a  vcpkg_installed/arm64-linux/lib/libabsl_spinlock_wait.a  -lrt && :
+[6/7] : && /usr/bin/g++ -fPIC -Wno-format-truncation -D_GLIBCXX_USE_CXX11_ABI=1 -fPIC -DC10_USE_GLOG -O3 -DNDEBUG -Wl,--export-dynamic -rdynamic  -Wl,--disable-new-dtags third_party/Mooncake/mooncake-transfer-engine/src/transport/tcp_transport/CMakeFiles/tcp_transport.dir/tcp_transport.cpp.o xllm/CMakeFiles/xllm.dir/xllm.cpp.o -o /work/repo/xllm/build/lib.linux-aarch64-cpython-311/xllm/xllm -L/work/env210/lib/python3.11/site-packages/torch   -L/work/env210/lib/python3.11/site-packages/torch/lib   -L/work/env210/lib/python3.11/site-packages/torch_npu/lib   -L/usr/local/Ascend/ascend-toolkit/latest/lib64   -L/usr/local/Ascend/nnal/atb/latest/atb/cxx_abi_1/lib   -L/usr/local/Ascend/ascend-toolkit/latest/opp/vendors/custom_xllm_math/op_api/lib   -L/work/repo/xllm/build/cmake.linux-aarch64-cpython-311/third_party/brpc/output/lib   -L/work/repo/xllm/build/cmake.linux-aarch64-cpython-311/third_party/Mooncake/mooncake-store/../mooncake-common/etcd   -L/work/repo/xllm/build/cmake.linux-aarch64-cpython-311/third_party/Mooncake/mooncake-transfer-engine/src/../../mooncake-common/etcd -Wl,-rpath,"\$ORIGIN/opp/vendors/custom_xllm_math/op_api/lib:\$ORIGIN:/work/env210/lib/python3.11/site-packages/torch:/work/env210/lib/python3.11/site-packages/torch/lib:/work/env210/lib/python3.11/site-packages/torch_npu/lib:/usr/local/Ascend/ascend-toolkit/latest/lib64:/usr/local/Ascend/nnal/atb/latest/atb/cxx_abi_1/lib:/usr/local/Ascend/ascend-toolkit/latest/opp/vendors/custom_xllm_math/op_api/lib:/work/repo/xllm/build/cmake.linux-aarch64-cpython-311/third_party/brpc/output/lib:/work/repo/xllm/build/cmake.linux-aarch64-cpython-311/third_party/Mooncake/mooncake-store/../mooncake-common/etcd:/work/repo/xllm/build/cmake.linux-aarch64-cpython-311/mooncake-common:/work/repo/xllm/build/cmake.linux-aarch64-cpython-311/third_party/Mooncake/mooncake-transfer-engine/src/../../mooncake-common/etcd:/usr/local/python3.11.15/lib:/usr/local/Ascend/cann-9.1.0/lib64:"  -lcust_opapi  xllm/core/distributed_runtime/libdistributed_virtual_memory_coordinator.a  xllm/core/runtime/libworker_memory_resources.a  xllm/core/platform/npu/libnpu_startup.a  xllm/core/framework/config/libconfig.a  xllm/server/libxllm_server.a  xllm/core/distributed_runtime/libmaster.a  xllm/core/framework/model_loader/libmodel_loader.a  xllm/core/framework/config/libkv_cache_store_config_validation.a  xllm/core/util/libutil.a  vcpkg_installed/arm64-linux/lib/libabsl_strings.a  vcpkg_installed/arm64-linux/lib/libboost_serialization.a  vcpkg_installed/arm64-linux/lib/libgflags.a  vcpkg_installed/arm64-linux/lib/libglog.a  vcpkg_installed/arm64-linux/lib/libfolly.a  vcpkg_installed/arm64-linux/lib/libglog.a  third_party/brpc/output/lib/libbrpc.a  vcpkg_installed/arm64-linux/lib/libleveldb.a  vcpkg_installed/arm64-linux/lib/libprotobuf.a  vcpkg_installed/arm64-linux/lib/libopencv_calib3d4.a  vcpkg_installed/arm64-linux/lib/libopencv_core4.a  vcpkg_installed/arm64-linux/lib/libopencv_features2d4.a  vcpkg_installed/arm64-linux/lib/libopencv_flann4.a  vcpkg_installed/arm64-linux/lib/libopencv_highgui4.a  vcpkg_installed/arm64-linux/lib/libopencv_imgcodecs4.a  vcpkg_installed/arm64-linux/lib/libopencv_imgproc4.a  vcpkg_installed/arm64-linux/lib/libopencv_ml4.a  vcpkg_installed/arm64-linux/lib/libopencv_objdetect4.a  vcpkg_installed/arm64-linux/lib/libopencv_photo4.a  vcpkg_installed/arm64-linux/lib/libopencv_stitching4.a  vcpkg_installed/arm64-linux/lib/libopencv_video4.a  vcpkg_installed/arm64-linux/lib/libopencv_videoio4.a  vcpkg_installed/arm64-linux/lib/libavformat.a  vcpkg_installed/arm64-linux/lib/libavcodec.a  vcpkg_installed/arm64-linux/lib/libswresample.a  vcpkg_installed/arm64-linux/lib/libswscale.a  vcpkg_installed/arm64-linux/lib/libavutil.a  vcpkg_installed/arm64-linux/lib/libx264.a  /lib64/libpthread.a  /lib64/libdl.a  -pthread  -lm  -ltorch_npu  -ltorch_python  -lnpu_profiler  -lascendcl  -latb_customize  -lunified_dlog  -lhccl  -lc_sec  -lnnopbase  -lms_tools_ext  /work/env210/lib/python3.11/site-packages/torch_npu/lib/libtensorpipe.so  xllm/core/distributed_runtime/libworker_memory_rpc.a  xllm/api_service/libapi_service.a  xllm/core/distributed_runtime/libdistributed_runtime.a  xllm/core/scheduler/libscheduler.a  xllm/core/runtime/libruntime.a  xllm/core/framework/libkv_cache_manager_factory.a  xllm/core/framework/batch/libbatch.a  xllm/core/scheduler/profile/libprofile.a  xllm/core/distributed_runtime/libdistributed_virtual_memory_coordinator.a  xllm/server/libxllm_server.a  xllm/core/distributed_runtime/libmaster.a  xllm/core/distributed_runtime/libworker_memory_rpc.a  xllm/api_service/libapi_service.a  xllm/core/distributed_runtime/libdistributed_runtime.a  xllm/core/scheduler/libscheduler.a  xllm/core/runtime/libruntime.a  xllm/core/framework/libkv_cache_manager_factory.a  xllm/core/framework/batch/libbatch.a  xllm/core/scheduler/profile/libprofile.a  xllm/core/framework/allocator/libworker_physical_page_budget.a  xllm/core/kv_cache/libvmm_kv_page_allocator_impl.a  xllm/core/distributed_runtime/libcollective_service.a  xllm/api_service/libapi_response.a  xllm/function_call/libfunction_call.a  xllm/function_call/partial_json_parser/libpartial_json_parser.a  xllm/parser/libreasoning.a  xllm/core/framework/config/libparallel_config_validation.a  xllm/core/framework/chat_template/libchat_template_factory.a  xllm/core/framework/chat_template/libdeepseek_v32_cpp_template.a  xllm/core/framework/chat_template/libdeepseek_v4_cpp_template.a  xllm/core/kv_cache/transfer/libpd_topology_guard.a  xllm/core/kv_cache/libvirtual_kv_cache_transfer_memory_provider_impl.a  xllm/core/framework/model_loader/weight/libmooncake_weight_transfer.a  xllm/core/kv_cache/liblinear_state_restore.a  xllm/core/framework/constrained/librec_constrained_decoding.a  xllm/core/framework/constrained/libjson_object_constraint_batch.a  xllm/core/distributed_runtime/libworker_service.a  xllm/core/distributed_runtime/libworker_model_codec.a  xllm/core/framework/speculative/libspeculative.a  xllm/core/kv_cache/transfer/libkv_cache_transfer.a  xllm/core/framework/transfer/libmooncake_transfer_engine.a  xllm/core/kv_cache/transfer/libpush_route.a  xllm/core/kv_cache/transfer/libreshard_planner.a  xllm/core/kv_cache/transfer/libcache_layout.a  third_party/Mooncake/mooncake-store/src/libmooncake_store.a  /usr/lib64/libxxhash.so  third_party/Mooncake/mooncake-store/src/cachelib_memory_allocator/libcachelib_memory_allocator.a  -letcd_wrapper  /usr/lib64/libzstd.so  /usr/lib64/liburing.so  third_party/Mooncake/mooncake-transfer-engine/src/libtransfer_engine.a  mooncake-common/libasio.so  -letcd_wrapper  vcpkg_installed/arm64-linux/lib/libcurl.a  third_party/Mooncake/mooncake-transfer-engine/src/common/base/libbase.a  third_party/Mooncake/mooncake-common/src/libmooncake_common.a  vcpkg_installed/arm64-linux/lib/libyaml-cpp.a  -libverbs  vcpkg_installed/arm64-linux/lib/libjsoncpp.a  -lnuma  third_party/Mooncake/mooncake-transfer-engine/src/transport/ascend_transport/ascend_transport.a  -lllm_datadist  -lmetadef  -libverbs  xllm/core/framework/model_loader/libmodel_loader.a  xllm/models/libmodels.a  xllm/core/framework/model_loader/libmodel_loader.a  xllm/models/libmodels.a  xllm/core/framework/model_context/libmodel_context.a  xllm/core/framework/dit_cache/libdit_cache.a  xllm/core/framework/sampling/libsampler.a  xllm/models/vlm/mposition/libmposition.a  xllm/core/layers/liblayers.a  xllm/core/layers/npu/libnpu_layers.a  xllm/core/framework/eplb/libeplb.a  xllm/core/layers/common/libcommon_layers.a  xllm/core/layers/npu_torch/libnpu_torch_layers.a  xllm/core/layers/npu/libnpu_layers.a  xllm/core/framework/eplb/libeplb.a  xllm/core/layers/common/libcommon_layers.a  xllm/core/layers/npu_torch/libnpu_torch_layers.a  xllm/core/layers/npu/libnpu_layers.a  xllm/core/framework/eplb/libeplb.a  xllm/core/layers/common/libcommon_layers.a  xllm/core/layers/npu_torch/libnpu_torch_layers.a  xllm/processors/libprocessors.a  -ltorch_python  xllm/core/runtime/libworker_memory_resources.a  xllm/core/kv_cache/libvirtual_memory_kv_cache_storage.a  xllm/core/framework/allocator/torch/libvirtual_memory_torch.a  xllm/core/framework/model_loader/weight/libmodel_weight_store.a  xllm/core/framework/allocator/libglobal_virtual_memory_region.a  xllm/core/framework/allocator/virtual_memory/libvirtual_memory.a  xllm/core/layers/libattention_mask.a  -Wl,--whole-archive  -Wl,--no-whole-archive  xllm/core/framework/block/libblock.a  xllm/core/kv_cache/block/libkv_cache_block.a  xllm/core/framework/request/librequest.a  xllm/core/framework/chat_template/libjinja_chat_template.a  xllm/core/kv_cache/libkv_cache.a  xllm/core/kv_cache/block/libvirtual_kv_cache_page_state.a  xllm/core/kv_cache/libkv_cache_estimation.a  xllm/core/framework/chat_template/libchat_template.a  xllm/core/framework/constrained/libjson_object_grammar.a  xllm/core/framework/tokenizer/libtokenizer.a  xllm/core/framework/state_dict/libstate_dict.a  xllm/core/framework/state_dict/safetensors/aarch64-unknown-linux-gnu/release/librust_safetensors.a  third_party/sentencepiece/libsentencepiece.a  third_party/sentencepiece/libproto_sentencepiece.a  third_party/sentencepiece/libproto_sentencepiece_model.a  xllm/core/framework/tokenizer/tokenizers/aarch64-unknown-linux-gnu/release/librust_tokenizers.a  xllm/core/kv_cache/transfer/libkv_transfer_completion.a  xllm/core/kv_cache/prefix/libprefix_cache.a  xllm/core/kv_cache/prefix/libblock_hasher.a  xllm/core/kv_cache/block/libkv_cache_block_types.a  xllm/core/framework/multimodal/libmultimodal.a  vcpkg_installed/arm64-linux/lib/libopencv_highgui4.a  vcpkg_installed/arm64-linux/lib/libopencv_ml4.a  vcpkg_installed/arm64-linux/lib/libopencv_objdetect4.a  vcpkg_installed/arm64-linux/lib/libquirc.a  vcpkg_installed/arm64-linux/lib/libopencv_photo4.a  vcpkg_installed/arm64-linux/lib/libopencv_stitching4.a  vcpkg_installed/arm64-linux/lib/libopencv_video4.a  vcpkg_installed/arm64-linux/lib/libopencv_calib3d4.a  vcpkg_installed/arm64-linux/lib/libopencv_features2d4.a  vcpkg_installed/arm64-linux/lib/libopencv_flann4.a  vcpkg_installed/arm64-linux/lib/libopencv_videoio4.a  vcpkg_installed/arm64-linux/lib/libopencv_imgcodecs4.a  vcpkg_installed/arm64-linux/lib/libjpeg.a  vcpkg_installed/arm64-linux/lib/libwebpdecoder.a  vcpkg_installed/arm64-linux/lib/libwebp.a  vcpkg_installed/arm64-linux/lib/libwebpdemux.a  vcpkg_installed/arm64-linux/lib/libwebpmux.a  vcpkg_installed/arm64-linux/lib/libsharpyuv.a  vcpkg_installed/arm64-linux/lib/libpng16.a  vcpkg_installed/arm64-linux/lib/libtiff.a  vcpkg_installed/arm64-linux/lib/liblzma.a  vcpkg_installed/arm64-linux/lib/libjpeg.a  vcpkg_installed/arm64-linux/lib/libwebpdecoder.a  vcpkg_installed/arm64-linux/lib/libwebp.a  vcpkg_installed/arm64-linux/lib/libwebpdemux.a  vcpkg_installed/arm64-linux/lib/libwebpmux.a  vcpkg_installed/arm64-linux/lib/libsharpyuv.a  vcpkg_installed/arm64-linux/lib/libpng16.a  vcpkg_installed/arm64-linux/lib/libtiff.a  vcpkg_installed/arm64-linux/lib/liblzma.a  vcpkg_installed/arm64-linux/lib/libOpenEXR-3_1.a  vcpkg_installed/arm64-linux/lib/libImath-3_1.a  vcpkg_installed/arm64-linux/lib/libIlmThread-3_1.a  vcpkg_installed/arm64-linux/lib/libIex-3_1.a  vcpkg_installed/arm64-linux/lib/libopencv_imgproc4.a  vcpkg_installed/arm64-linux/lib/libopencv_core4.a  vcpkg_installed/arm64-linux/lib/libz.a  -lpthread  vcpkg_installed/arm64-linux/lib/manual-link/opencv4_thirdparty/libtegra_hal.a  vcpkg_installed/arm64-linux/lib/libavformat.a  vcpkg_installed/arm64-linux/lib/libavcodec.a  vcpkg_installed/arm64-linux/lib/libswresample.a  vcpkg_installed/arm64-linux/lib/libswscale.a  vcpkg_installed/arm64-linux/lib/libavutil.a  vcpkg_installed/arm64-linux/lib/libx264.a  /lib64/libpthread.a  /lib64/libdl.a  -lm  xllm/core/framework/encoder_cache/libencoder_cache.a  xllm/processors/libprocessor_cache.a  xllm/core/common/libcommon.a  xllm/core/framework/parallel_state/libparallel_state.a  xllm/core/common/libcommon.a  xllm/core/framework/parallel_state/libparallel_state.a  xllm/core/common/libnative_library.a  xllm/core/common/libextension_registry.a  third_party/cpprestsdk/Release/Binaries/libcpprest.a  -pthread  -L/work/repo/xllm/build/cmake.linux-aarch64-cpython-311/vcpkg_installed/arm64-linux/lib/pkgconfig/../../lib  -lssl  -lcrypto  -ldl  vcpkg_installed/arm64-linux/lib/libboost_random.a  vcpkg_installed/arm64-linux/lib/libboost_system.a  vcpkg_installed/arm64-linux/lib/libboost_thread.a  vcpkg_installed/arm64-linux/lib/libboost_filesystem.a  vcpkg_installed/arm64-linux/lib/libboost_chrono.a  vcpkg_installed/arm64-linux/lib/libboost_atomic.a  vcpkg_installed/arm64-linux/lib/libboost_date_time.a  vcpkg_installed/arm64-linux/lib/libboost_regex.a  third_party/etcd_cpp_apiv3/src/libetcd-cpp-api.a  third_party/cpprestsdk/Release/Binaries/libcpprest.a  vcpkg_installed/arm64-linux/lib/libgrpc++.a  vcpkg_installed/arm64-linux/lib/libgrpc.a  vcpkg_installed/arm64-linux/lib/libre2.a  vcpkg_installed/arm64-linux/lib/libabsl_flags.a  vcpkg_installed/arm64-linux/lib/libabsl_flags_internal.a  vcpkg_installed/arm64-linux/lib/libabsl_flags_marshalling.a  vcpkg_installed/arm64-linux/lib/libabsl_flags_reflection.a  vcpkg_installed/arm64-linux/lib/libabsl_raw_hash_set.a  vcpkg_installed/arm64-linux/lib/libabsl_hashtablez_sampler.a  vcpkg_installed/arm64-linux/lib/libabsl_flags_config.a  vcpkg_installed/arm64-linux/lib/libabsl_flags_program_name.a  vcpkg_installed/arm64-linux/lib/libabsl_flags_private_handle_accessor.a  vcpkg_installed/arm64-linux/lib/libabsl_flags_commandlineflag.a  vcpkg_installed/arm64-linux/lib/libabsl_flags_commandlineflag_internal.a  vcpkg_installed/arm64-linux/lib/libgpr.a  vcpkg_installed/arm64-linux/lib/libabsl_random_distributions.a  vcpkg_installed/arm64-linux/lib/libabsl_random_seed_sequences.a  vcpkg_installed/arm64-linux/lib/libabsl_random_internal_pool_urbg.a  vcpkg_installed/arm64-linux/lib/libabsl_random_internal_randen.a  vcpkg_installed/arm64-linux/lib/libabsl_random_internal_randen_hwaes.a  vcpkg_installed/arm64-linux/lib/libabsl_random_internal_randen_hwaes_impl.a  vcpkg_installed/arm64-linux/lib/libabsl_random_internal_randen_slow.a  vcpkg_installed/arm64-linux/lib/libabsl_random_internal_platform.a  vcpkg_installed/arm64-linux/lib/libabsl_random_internal_seed_material.a  vcpkg_installed/arm64-linux/lib/libabsl_random_seed_gen_exception.a  vcpkg_installed/arm64-linux/lib/libupb_json.a  vcpkg_installed/arm64-linux/lib/libupb_textformat.a  vcpkg_installed/arm64-linux/lib/libupb_reflection.a  vcpkg_installed/arm64-linux/lib/libupb_collections.a  vcpkg_installed/arm64-linux/lib/libupb_mini_table.a  vcpkg_installed/arm64-linux/lib/libupb.a  vcpkg_installed/arm64-linux/lib/libupb_fastdecode.a  vcpkg_installed/arm64-linux/lib/libupb_utf8_range.a  vcpkg_installed/arm64-linux/lib/libupb_extension_registry.a  vcpkg_installed/arm64-linux/lib/libdescriptor_upb_proto.a  vcpkg_installed/arm64-linux/lib/libcares.a  vcpkg_installed/arm64-linux/lib/libaddress_sorting.a  vcpkg_installed/arm64-linux/lib/libabsl_hash.a  vcpkg_installed/arm64-linux/lib/libabsl_city.a  vcpkg_installed/arm64-linux/lib/libabsl_low_level_hash.a  vcpkg_installed/arm64-linux/lib/libabsl_statusor.a  vcpkg_installed/arm64-linux/lib/libabsl_status.a  vcpkg_installed/arm64-linux/lib/libabsl_cord.a  vcpkg_installed/arm64-linux/lib/libabsl_bad_optional_access.a  vcpkg_installed/arm64-linux/lib/libabsl_cordz_info.a  vcpkg_installed/arm64-linux/lib/libabsl_cord_internal.a  vcpkg_installed/arm64-linux/lib/libabsl_cordz_functions.a  vcpkg_installed/arm64-linux/lib/libabsl_exponential_biased.a  vcpkg_installed/arm64-linux/lib/libabsl_cordz_handle.a  vcpkg_installed/arm64-linux/lib/libabsl_crc_cord_state.a  vcpkg_installed/arm64-linux/lib/libabsl_crc32c.a  vcpkg_installed/arm64-linux/lib/libabsl_str_format_internal.a  vcpkg_installed/arm64-linux/lib/libabsl_crc_internal.a  vcpkg_installed/arm64-linux/lib/libabsl_crc_cpu_detect.a  vcpkg_installed/arm64-linux/lib/libabsl_strerror.a  vcpkg_installed/arm64-linux/lib/libabsl_bad_variant_access.a  xllm_atb_layers/libxllm_atb_layers.a  -lhcomm  xllm/core/kv_cache/events/libkv_cache_events.a  vcpkg_installed/arm64-linux/lib/libzmq.a  xllm/core/kv_cache/block/libblock_utils.a  -lgraph  xllm/core/kernels/libkernels.a  xllm/core/kernels/npu/libnpu_kernels.a  xllm/core/framework/config/libconfig.a  xllm/core/platform/libplatform.a  xllm/core/framework/config/libconfig.a  xllm/core/platform/libplatform.a  xllm/core/util/libutil.a  vcpkg_installed/arm64-linux/lib/libboost_serialization.a  vcpkg_installed/arm64-linux/lib/libfolly.a  vcpkg_installed/arm64-linux/lib/libfmt.a  vcpkg_installed/arm64-linux/lib/libboost_context.a  vcpkg_installed/arm64-linux/lib/libboost_filesystem.a  vcpkg_installed/arm64-linux/lib/libboost_program_options.a  vcpkg_installed/arm64-linux/lib/libboost_regex.a  vcpkg_installed/arm64-linux/lib/libboost_system.a  vcpkg_installed/arm64-linux/lib/libboost_thread.a  vcpkg_installed/arm64-linux/lib/libboost_chrono.a  vcpkg_installed/arm64-linux/lib/libboost_atomic.a  vcpkg_installed/arm64-linux/lib/libdouble-conversion.a  vcpkg_installed/arm64-linux/lib/libevent_extra.a  vcpkg_installed/arm64-linux/lib/libevent_pthreads.a  vcpkg_installed/arm64-linux/lib/libevent_core.a  third_party/brpc/output/lib/libbrpc.a  vcpkg_installed/arm64-linux/lib/libprotobuf.a  vcpkg_installed/arm64-linux/lib/libleveldb.a  vcpkg_installed/arm64-linux/lib/libprotoc.a  -lz  vcpkg_installed/arm64-linux/lib/libssl.a  vcpkg_installed/arm64-linux/lib/libcrypto.a  vcpkg_installed/arm64-linux/lib/libglog.a  vcpkg_installed/arm64-linux/lib/libgflags.a  vcpkg_installed/arm64-linux/lib/libsnappy.a  -lrt  vcpkg_installed/arm64-linux/lib/libleveldb.a  -ltcmalloc  xllm/proto/libxllm_proto.a  vcpkg_installed/arm64-linux/lib/libssl.a  vcpkg_installed/arm64-linux/lib/libcrypto.a  vcpkg_installed/arm64-linux/lib/libabsl_synchronization.a  vcpkg_installed/arm64-linux/lib/libabsl_graphcycles_internal.a  vcpkg_installed/arm64-linux/lib/libabsl_kernel_timeout_internal.a  vcpkg_installed/arm64-linux/lib/libabsl_time.a  vcpkg_installed/arm64-linux/lib/libabsl_civil_time.a  vcpkg_installed/arm64-linux/lib/libabsl_time_zone.a  vcpkg_installed/arm64-linux/lib/libabsl_stacktrace.a  vcpkg_installed/arm64-linux/lib/libabsl_symbolize.a  vcpkg_installed/arm64-linux/lib/libabsl_malloc_internal.a  vcpkg_installed/arm64-linux/lib/libabsl_debugging_internal.a  vcpkg_installed/arm64-linux/lib/libabsl_demangle_internal.a  /usr/local/python3.11.15/lib/libpython3.11.so  third_party/smhasher/src/libSMHasherSupport.a  third_party/xxHash/libxxHash.a  vcpkg_installed/arm64-linux/lib/libabsl_strings.a  vcpkg_installed/arm64-linux/lib/libabsl_string_view.a  vcpkg_installed/arm64-linux/lib/libabsl_strings_internal.a  vcpkg_installed/arm64-linux/lib/libabsl_base.a  vcpkg_installed/arm64-linux/lib/libabsl_spinlock_wait.a  -lrt  vcpkg_installed/arm64-linux/lib/libabsl_int128.a  vcpkg_installed/arm64-linux/lib/libabsl_throw_delegate.a  vcpkg_installed/arm64-linux/lib/libabsl_raw_logging_internal.a  vcpkg_installed/arm64-linux/lib/libabsl_log_severity.a  xllm/core/platform/npu/libplatform_npu.a  -lmsprofiler  xllm/core/kernels/npu/tilelang/libtilelang_kernels.a  /usr/local/Ascend/ascend-toolkit/latest/lib64/libascendc_runtime.a  /usr/local/Ascend/ascend-toolkit/latest/lib64/libtiling_api.a  /usr/local/Ascend/ascend-toolkit/latest/lib64/libascendcl.so  /usr/local/Ascend/ascend-toolkit/latest/lib64/libruntime.so  /usr/local/Ascend/ascend-toolkit/latest/lib64/libplatform.so  /usr/local/Ascend/ascend-toolkit/latest/lib64/libc_sec.so  /usr/local/Ascend/ascend-toolkit/latest/lib64/libascend_dump.so  /usr/local/Ascend/ascend-toolkit/latest/lib64/libprofapi.so  /usr/local/Ascend/ascend-toolkit/latest/lib64/libmmpa.so  -ldl  -lm  third_party/torch_npu_ops/libtorch_npu_kernels.a  /work/env210/lib/python3.11/site-packages/torch/lib/libtorch.so  vcpkg_installed/arm64-linux/lib/libprotobuf.a  vcpkg_installed/arm64-linux/lib/libz.a  -Wl,--no-as-needed,"/work/env210/lib/python3.11/site-packages/torch/lib/libtorch_cpu.so" -Wl,--as-needed  /work/env210/lib/python3.11/site-packages/torch/lib/libc10.so  xllm/core/kernels/npu/xllm_ops/libxllm_ops.a  -ltorch_npu  /usr/local/python3.11.15/lib/libpython3.11.so  third_party/spdlog/libspdlog.a  -latb  -lopapi  third_party/torch_npu_ops/libtriton_adapter.a  -lcust_opapi  /usr/local/Ascend/cann-9.1.0/lib64/libruntime.so  vcpkg_installed/arm64-linux/lib/libglog.a  vcpkg_installed/arm64-linux/lib/libgflags.a  -lascendcl  -latb_customize  -lunified_dlog  -lhccl  -lc_sec  -lnnopbase  -lms_tools_ext && :
+
+I20270102 11:12:02.444562 1263435 setup.py:172] Staged 76 Triton NPU runtime asset(s) into /work/repo/xllm/build/lib.linux-aarch64-cpython-311/xllm/triton_npu/binary
+I20270102 11:12:02.917492 1263435 npu_ops.py:124] Staged complete NPU operator vendor from /usr/local/Ascend/cann-9.1.0/opp/vendors/custom_xllm_math into /work/repo/xllm/build/lib.linux-aarch64-cpython-311/xllm/opp/vendors/custom_xllm_math
+I20270102 11:12:02.920566 1263435 setup.py:284] Staged Mooncake runtime library libasio.so into extdir
+I20270102 11:12:02.920907 1263435 setup.py:284] Staged Mooncake runtime library liburing.so.2 into extdir
+I20270102 11:12:02.921535 1263435 setup.py:241] Staged Triton compiler package into /work/repo/xllm/build/lib.linux-aarch64-cpython-311/xllm/compiler
+I20270102 11:12:02.922254 1263435 setup.py:314] Staged auto-tuning config into /work/repo/xllm/build/lib.linux-aarch64-cpython-311/xllm/auto_config
+[build210] done rc=0 2027-01-02T11:12:04+08:00
