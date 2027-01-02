@@ -145,6 +145,8 @@ class Qwen3Attention(nn.Module):
         self.num_heads = num_heads
         self.num_kv_heads = num_kv_heads
         self.head_dim = cfg.head_dim
+        if device.type == "cuda" and self.head_dim not in (64, 128, 256):
+            raise ValueError(f"CUDA Qwen3 fused QK norm and RoPE does not support head_dim={self.head_dim}")
         self.q_size = num_heads * self.head_dim
         self.kv_size = num_kv_heads * self.head_dim
 

@@ -15,9 +15,15 @@ limitations under the License.
 
 #include "core/kv_cache/layout/kv_cache_layout_policy.h"
 
+#include "core/framework/config/model_config.h"
 #include "core/framework/model/model_type.h"
+#include "core/platform/platform.h"
 
 namespace xllm {
+
+bool use_flashinfer_head_padding(std::string_view model_impl) {
+  return Platform::is_cuda() && ModelConfig::is_python_model_impl(model_impl);
+}
 
 bool use_npu_nz_kv_cache_layout(const std::string& model_type,
                                 bool enable_prefix_cache) {
