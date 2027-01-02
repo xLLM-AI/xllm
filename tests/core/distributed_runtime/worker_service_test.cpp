@@ -57,7 +57,7 @@ TEST_P(WorkerServiceOutputTest, WaitsForPendingCpuTokenSnapshot) {
   using namespace std::chrono_literals;
   runtime::Options options;
   options.enable_schedule_overlap(GetParam());
-  WorkerService service(options, torch::Device("npu:0"), nullptr);
+  WorkerService service(options, torch::Device(/*device_string=*/"npu:0"));
   Stream producer(torch::Device("npu:0"));
   ForwardOutput source;
   source.next_tokens_host = torch::full({1}, -1, torch::kInt64);
@@ -412,8 +412,8 @@ TEST(WorkerServiceTransferTest, IndependentStoreWritebacksCanOverlap) {
   const torch::Device device("npu:0");
   const ParallelArgs parallel(
       /*rank=*/0, /*world_size=*/1, /*process_group=*/nullptr);
-  WorkerService service(
-      options, device, std::make_unique<Worker>(parallel, device, options));
+  WorkerService service(options, device);
+  service.set_worker(std::make_unique<Worker>(parallel, device, options));
   service.TransferBlocks(&controllers[0], &request, &responses[0], &first);
   ASSERT_EQ(first.entered.get_future().wait_for(5s), std::future_status::ready);
   block->set_src_block_id(1);
@@ -425,28 +425,23 @@ TEST(WorkerServiceTransferTest, IndependentStoreWritebacksCanOverlap) {
   EXPECT_FALSE(controllers[1].Failed());
 }
 
-template <typename Request>
-void expect_rpc_rejection(
-    runtime::Options options,
-    bool initialized,
-    const Request& request,
-    void (WorkerService::*rpc)(google::protobuf::RpcController*,
-                               const Request*,
-                               proto::ForwardResponse*,
-                               google::protobuf::Closure*),
-    const std::string& expected_error,
-    const butil::IOBuf& attachment = {}) {
+template <typename Request, typename Rpc>
+void expect_rpc_rejection(runtime::Options options,
+                          bool initialized,
+                          const Request& request,
+                          Rpc rpc,
+                          const std::string& expected_error,
+                          const butil::IOBuf& attachment = {}) {
   brpc::Controller controller;
   controller.request_attachment().append(attachment);
   proto::ForwardResponse response;
   CountingClosure done;
   auto completed = done.get_future();
-  // The injected constructor marks the service initialized. A null Worker
-  // ensures rejected requests cannot accidentally enter model execution.
-  auto service = initialized ? std::make_unique<WorkerService>(
-                                   options, torch::Device("npu:0"), nullptr)
-                             : std::make_unique<WorkerService>(
-                                   options, torch::Device("npu:0"));
+  auto service = std::make_unique<WorkerService>(
+      options, torch::Device(/*device_string=*/"npu:0"));
+  if (initialized) {
+    service->set_worker(/*worker=*/nullptr);
+  }
   (service.get()->*rpc)(&controller, &request, &response, &done);
   EXPECT_EQ(completed.wait_for(std::chrono::seconds(5)),
             std::future_status::ready);
