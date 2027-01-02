@@ -110,6 +110,9 @@ void HierarchyKVTransfer::register_cache(CacheRegistration registration) {
   domain.device_kv_caches = registration.device_kv_caches;
   domain.kv_cache_shape = std::move(registration.kv_cache_shape);
   domain.create_options = std::move(registration.create_options);
+  if (domain.role == CacheRole::TARGET) {
+    store_snapshot_id_ = std::move(registration.store_snapshot_id);
+  }
   domain.store_key_component = std::move(registration.store_key_component);
   if (domain.store_key_component.empty()) {
     domain.store_key_component =
@@ -199,6 +202,7 @@ void HierarchyKVTransfer::finalize_registration() {
     store_config.metadata_server = options_.store_metadata_server();
     store_config.master_server_address = options_.store_master_server_address();
     store_config.model_id = options_.store_namespace();
+    store_config.snapshot_id = std::move(store_snapshot_id_);
     store_config.tp_rank = options_.tp_rank();
     store_config.tp_size = options_.tp_size();
     store_config.kv_split_size = options_.kv_split_size();

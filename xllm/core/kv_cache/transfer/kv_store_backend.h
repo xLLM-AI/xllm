@@ -27,12 +27,17 @@ limitations under the License.
 #include <set>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "core/common/constants.h"
 #include "core/kv_cache/transfer/prefetch_result.h"
 
 namespace xllm {
+
+namespace proto {
+class StoreKeyLayout;
+}
 
 struct KVCacheStoreInitConfig;
 
@@ -98,6 +103,20 @@ struct StoreTransfer {
 using StoreKeyHits = folly::Expected<std::vector<uint8_t>, std::string>;
 
 using StoreKeyPrefixes = std::map<BlockType, std::set<std::string>>;
+// All workers must agree on the source-layer layout before any lookup.
+class StoreKeyRegistry final {
+ public:
+  explicit StoreKeyRegistry(size_t dp_size) : layouts_(dp_size) {}
+  bool register_worker(uint32_t dp_rank, const proto::StoreKeyLayout& layout);
+  std::vector<StoreKeyPrefixes> take_layouts() && {
+    return std::move(layouts_);
+  }
+
+ private:
+  std::optional<std::string> snapshot_id_;
+  std::vector<StoreKeyPrefixes> layouts_;
+};
+
 class StoreReadLease {
  public:
   virtual ~StoreReadLease() = default;

@@ -53,6 +53,23 @@ struct LayerCacheLayout {
                          const LayerCacheLayout&) = default;
 };
 
+// The producer schedule includes consumers without physical tensors. Local
+// partition ordinals and speculative scratch rows are not part of this
+// contract.
+struct CachePartitionManifest {
+  std::string checkpoint_id;
+  int32_t layerwise_split_size = 1;
+  int32_t sliding_window = 0;
+  int32_t prefix_checkpoint_ratio = 0;
+  int64_t kv_lora_rank = 0;
+  int64_t qk_rope_head_dim = 0;
+  bool mla = false;
+  std::vector<LayerCacheLayout> layers;
+
+  friend bool operator==(const CachePartitionManifest&,
+                         const CachePartitionManifest&) = default;
+};
+
 // Physical backing of a tensor, independent of how its partition retains data.
 enum class CachePlacement : int8_t { RESIDENT, SHARED_SLAB, VMM };
 

@@ -94,6 +94,7 @@ class ModelCacheLayout final {
 
   CacheTensorLayoutContext tensor_layout_context(int32_t tp_rank,
                                                  int32_t tp_size) const;
+  CachePartitionManifest partition_manifest(std::string checkpoint_id) const;
   const std::string& fingerprint() const { return fingerprint_; }
 
   int64_t grouped_block_bytes(const PagedCachePartition& partition) const;

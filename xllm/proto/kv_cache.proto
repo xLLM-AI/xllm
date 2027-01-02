@@ -55,6 +55,9 @@ message StoreKeyLayout {
     bytes key_prefix = 2;
   }
   repeated Entry entries = 1;
+  // Absent on layouts that retain their original v3 Store keys.
+  uint32 schema_version = 2;
+  bytes snapshot_id = 3;
 }
 
 // Physical allocation selected by the planner. Capacity and shared slab

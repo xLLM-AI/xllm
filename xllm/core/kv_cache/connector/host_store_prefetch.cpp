@@ -106,23 +106,19 @@ HostKVConnector::StoreProbe HostKVConnector::store_prefix_keys(
                           : dependencies.history_stride();
   probe.base_tokens = base_tokens;
   probe.required_tail_units = dependencies.recurrent() ? 1 : 0;
-  size_t end = DenseCacheRestore::prefix_limit(sequence.num_tokens());
+  size_t end = host->prefix_token_limit(sequence.num_tokens());
   struct StorePartition {
     BlockManager* leaf;
     Slice<XXH3Key> hashes;
   };
   std::vector<StorePartition> histories;
   std::vector<StorePartition> tails;
-  histories.reserve(host->partition_entries().size());
+  histories.reserve(dependencies.partitions().size());
   tails.reserve(1);
-  // Preserve the Store's slot order within each unit, including when model
-  // partition ordinals differ from that order.
-  for (const auto& [type, entry] : host->leaf_entries()) {
-    auto& leaf = *entry.leaf;
+  // Dependencies preserve worker slot order and exclude request-private pages.
+  for (BlockManager* partition : dependencies.partitions()) {
+    auto& leaf = *partition;
     const auto retention = leaf.cache_retention();
-    if (retention == CacheRetention::SEQUENCE) {
-      continue;
-    }
     const size_t width = leaf.block_size();
     Slice<XXH3Key> hashes;
     if (retention == CacheRetention::RECURRENT) {
@@ -156,7 +152,8 @@ HostKVConnector::StoreProbe HostKVConnector::store_prefix_keys(
   if (base_tokens >= limit) {
     return probe;
   }
-  const auto prefix = store_prefix(sequence, *host, limit);
+  const auto prefix =
+      store_prefix_required_ ? store_prefix(sequence, *host, limit) : nullptr;
   probe.keys.units.reserve((limit - base_tokens) / probe.unit_tokens);
   auto append = [&](const StorePartition& source, size_t next) {
     auto* leaf = source.leaf;

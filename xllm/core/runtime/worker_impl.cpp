@@ -83,6 +83,7 @@ limitations under the License.
 #include "core/kv_cache/storage/linear_state_slot_table.h"
 #include "core/kv_cache/storage/static_kv_tensor_allocator.h"
 #include "core/kv_cache/storage/vmm_kv_tensor_allocator.h"
+#include "core/kv_cache/transfer/kv_cache_store.h"
 #include "core/kv_cache/transfer/vmm_kv_transfer_factory.h"
 #include "core/runtime/worker_cache_layout_creator.h"
 #include "core/runtime/worker_memory_resources.h"
@@ -1771,6 +1772,10 @@ void WorkerImpl::register_hierarchy_kv_cache(HierarchyKVTransfer& transfer) {
   registration.tensor_layout =
       cache_layout_->tensor_layout_context(parallel.rank() % tp_size, tp_size);
   registration.store_key_component = hierarchy_kv_cache_store_key_component_;
+  if (options_.enable_kvcache_store() && cache_layout_->grouped_kv_reuse()) {
+    registration.store_snapshot_id = KVCacheStore::snapshot_id(
+        *cache_layout_, cache_checkpoint_id(context_));
+  }
 
   transfer.register_cache(std::move(registration));
 }

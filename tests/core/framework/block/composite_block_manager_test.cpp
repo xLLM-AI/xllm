@@ -359,9 +359,7 @@ TEST(CompositeBlockManagerTest, ExplicitHostAllocationNeverPublishesProgress) {
   }
   host.publish_prefix(&sequence, 8);
   host.publish_prefix(&sequence);
-  EXPECT_EQ(
-      host.leaf_entries().at(BlockType::KV).leaf->num_blocks_in_prefix_cache(),
-      0u);
+  EXPECT_EQ(host.leaf_of(BlockType::KV)->num_blocks_in_prefix_cache(), 0u);
   EXPECT_EQ(device.num_blocks_in_prefix_cache(), 0u);
   EXPECT_EQ(sequence.kv_state().num_cached_blocks(BlockType::KV), 0u);
   EXPECT_EQ(sequence.host_kv_state().num_cached_blocks(BlockType::KV), 0u);
@@ -378,7 +376,7 @@ TEST(CompositeBlockManagerTest, ExplicitHostAllocationNeverPublishesProgress) {
   EXPECT_EQ(sequence.kv_state().blocks(BlockType::KV)[0].id(), device_id);
   EXPECT_EQ(sequence.kv_state().kv_cache_tokens_num(), 8u);
   EXPECT_EQ(host.num_blocks_in_prefix_cache(), 0u);
-  EXPECT_EQ(host.leaf_entries().at(BlockType::KV).leaf->num_used_blocks(), 0u);
+  EXPECT_EQ(host.leaf_of(BlockType::KV)->num_used_blocks(), 0u);
   device.deallocate_for_sequence(&sequence);
   sequence.reset();
   EXPECT_EQ(device.num_blocks_in_prefix_cache(), 2u);
@@ -424,7 +422,7 @@ TEST(CompositeBlockManagerTest, ExplicitPublicationEnablesHostOnlySharedMatch) {
   exact.host_kv_state().reset();
   host.deallocate_for_sequence(&source);
   source.host_kv_state().reset();
-  EXPECT_EQ(host.leaf_entries().at(BlockType::KV).leaf->num_used_blocks(), 0u);
+  EXPECT_EQ(host.leaf_of(BlockType::KV)->num_used_blocks(), 0u);
 }
 
 TEST(CompositeBlockManagerTest, FailedHostGrowthRollsBackAllStagedLeaves) {
@@ -437,23 +435,23 @@ TEST(CompositeBlockManagerTest, FailedHostGrowthRollsBackAllStagedLeaves) {
   Sequence sequence = MakeTestSequence(0, std::vector<int32_t>(129, 7));
   ASSERT_TRUE(device.allocate_sequence(&sequence, 128));
   const int32_t device_id = sequence.kv_state().blocks(BlockType::C4)[0].id();
-  BlockManager* c128 = host.leaf_entries().at(BlockType::C128).leaf;
+  BlockManager* c128 = host.leaf_of(BlockType::C128);
   auto held_blocks = c128->allocate(c128->num_free_blocks());
-  std::map<BlockType, size_t> used_before;
-  for (const auto& [type, entry] : host.leaf_entries()) {
-    used_before.emplace(type, entry.leaf->num_used_blocks());
+  std::map<CachePartitionId, size_t> used_before;
+  for (const auto& [id, entry] : host.partition_entries()) {
+    used_before.emplace(id, entry.leaf->num_used_blocks());
   }
 
   EXPECT_FALSE(host.allocate_sequence(&sequence, 128));
   EXPECT_FALSE(sequence.host_kv_state().has_any_blocks());
   EXPECT_EQ(sequence.kv_state().blocks(BlockType::C4)[0].id(), device_id);
-  for (const auto& [type, entry] : host.leaf_entries()) {
-    EXPECT_EQ(entry.leaf->num_used_blocks(), used_before.at(type));
+  for (const auto& [id, entry] : host.partition_entries()) {
+    EXPECT_EQ(entry.leaf->num_used_blocks(), used_before.at(id));
   }
   Block::release(std::move(held_blocks));
   ASSERT_TRUE(host.allocate_sequence(&sequence, 128));
-  for (const auto& [type, entry] : host.leaf_entries()) {
-    EXPECT_EQ(sequence.host_kv_state().blocks(type)[0].ref_count(), 1u);
+  for (const auto& [id, entry] : host.partition_entries()) {
+    EXPECT_EQ(sequence.host_kv_state().blocks(id)[0].ref_count(), 1u);
   }
   host.deallocate_for_sequence(&sequence);
   sequence.host_kv_state().reset();
@@ -1035,7 +1033,7 @@ TEST(CompositeBlockManagerTest,
       MakeTestSequence(0, std::vector<int32_t>(second_chunk_tokens, 7));
 
   ASSERT_TRUE(manager.allocate_sequence(&seq, first_chunk_tokens));
-  BlockManager* swa_leaf = manager.leaf_entries().at(BlockType::SWA).leaf;
+  BlockManager* swa_leaf = manager.leaf_of(BlockType::SWA);
   ASSERT_NE(swa_leaf, nullptr);
   EXPECT_EQ(swa_leaf->num_free_blocks(), 0u);
 
@@ -1300,18 +1298,9 @@ TEST(CompositeBlockManagerTest, Dsv4PrefixCachePostGrowCursorAdvances) {
             chunk / kBlockSizeRatio4);
   EXPECT_EQ(seq.kv_state().num_cached_blocks(BlockType::C128),
             chunk / kBlockSizeRatio128);
-  EXPECT_EQ(manager.leaf_entries()
-                .at(BlockType::SWA)
-                .leaf->num_blocks_in_prefix_cache(),
-            4u);
-  EXPECT_EQ(manager.leaf_entries()
-                .at(BlockType::C4)
-                .leaf->num_blocks_in_prefix_cache(),
-            32u);
-  EXPECT_EQ(manager.leaf_entries()
-                .at(BlockType::C128)
-                .leaf->num_blocks_in_prefix_cache(),
-            1u);
+  EXPECT_EQ(manager.leaf_of(BlockType::SWA)->num_blocks_in_prefix_cache(), 4u);
+  EXPECT_EQ(manager.leaf_of(BlockType::C4)->num_blocks_in_prefix_cache(), 32u);
+  EXPECT_EQ(manager.leaf_of(BlockType::C128)->num_blocks_in_prefix_cache(), 1u);
 
   manager.deallocate_for_sequence(&seq);
 }
@@ -1332,18 +1321,9 @@ TEST(CompositeBlockManagerTest, Dsv4PrefixCacheSkipsPartialCacheUnitTail) {
   seq.kv_state().incr_kv_cache_tokens_num(completed_tokens);
   manager.publish_prefix(&seq);
 
-  EXPECT_EQ(manager.leaf_entries()
-                .at(BlockType::SWA)
-                .leaf->num_blocks_in_prefix_cache(),
-            1u);
-  EXPECT_EQ(manager.leaf_entries()
-                .at(BlockType::C4)
-                .leaf->num_blocks_in_prefix_cache(),
-            32u);
-  EXPECT_EQ(manager.leaf_entries()
-                .at(BlockType::C128)
-                .leaf->num_blocks_in_prefix_cache(),
-            1u);
+  EXPECT_EQ(manager.leaf_of(BlockType::SWA)->num_blocks_in_prefix_cache(), 1u);
+  EXPECT_EQ(manager.leaf_of(BlockType::C4)->num_blocks_in_prefix_cache(), 32u);
+  EXPECT_EQ(manager.leaf_of(BlockType::C128)->num_blocks_in_prefix_cache(), 1u);
   EXPECT_EQ(seq.kv_state().num_cached_blocks(BlockType::SWA),
             kBlockSizeRatio128 / kBaseBlockSize);
   EXPECT_EQ(seq.kv_state().num_cached_blocks(BlockType::C4),
@@ -1777,9 +1757,9 @@ TEST(CompositeBlockManagerTest,
       .instance_is_decode(true);
   CompositeBlockManager manager(build_composite_partitions(opts), opts);
 
-  EXPECT_FALSE(manager.leaf_entries().at(BlockType::KV).supports_prefix_cache);
+  EXPECT_FALSE(manager.leaf_of(BlockType::KV)->options().enable_prefix_cache());
   EXPECT_FALSE(
-      manager.leaf_entries().at(BlockType::LINEAR).supports_prefix_cache);
+      manager.leaf_of(BlockType::LINEAR)->options().enable_prefix_cache());
 
   const std::vector<int32_t> prompt(4 * block_size, 5);
   Sequence seq = MakeTestSequence(0, prompt);
@@ -1987,7 +1967,7 @@ TEST(CompositeBlockManagerTest, RecurrentShortageCancelsVirtualHistoryGrowth) {
   ASSERT_TRUE(manager.allocate_sequence(&waiting, 32));
   const auto history = waiting.kv_state().blocks(BlockType::KV);
   ASSERT_EQ(history.size(), 8u);
-  const auto* leaf = manager.leaf_entries().at(BlockType::KV).leaf;
+  const auto* leaf = manager.leaf_of(BlockType::KV);
   for (const Block& block : history) {
     EXPECT_EQ(block.manager(), leaf);
   }
@@ -3047,7 +3027,7 @@ TEST_P(LinearStateWindowTest, DecodeReceiverNeedsOnlyOneAvailableSlot) {
       .enable_prefix_cache(false)
       .instance_is_decode(true);
   CompositeBlockManager manager(build_composite_partitions(options), options);
-  BlockManager* linear_leaf = manager.leaf_entries().at(BlockType::LINEAR).leaf;
+  BlockManager* linear_leaf = manager.leaf_of(BlockType::LINEAR);
   auto held_slots = linear_leaf->allocate(2);
   ASSERT_EQ(held_slots.size(), 2u);
   Sequence sequence = make_sequence(0, std::vector<int32_t>(11, 7));
@@ -3106,9 +3086,7 @@ TEST_P(LinearStateWindowTest, PrefillCheckpointsDoNotAliasLiveState) {
   ASSERT_EQ(blocks.size(), 1u);
   EXPECT_EQ(blocks.back().id(), previous_id);
   manager->deallocate_for_sequence(&sequence);
-  EXPECT_EQ(
-      manager->leaf_entries().at(BlockType::LINEAR).leaf->num_used_blocks(),
-      0u);
+  EXPECT_EQ(manager->leaf_of(BlockType::LINEAR)->num_used_blocks(), 0u);
 }
 
 TEST_P(LinearStateWindowTest, PoolPressureKeepsPrivatePrefillProgressing) {
@@ -3135,9 +3113,7 @@ TEST_P(LinearStateWindowTest, PoolPressureKeepsPrivatePrefillProgressing) {
     retained_old_read.reset();
   }
   manager->deallocate_for_sequence(&sequence);
-  EXPECT_EQ(
-      manager->leaf_entries().at(BlockType::LINEAR).leaf->num_used_blocks(),
-      0u);
+  EXPECT_EQ(manager->leaf_of(BlockType::LINEAR)->num_used_blocks(), 0u);
 }
 
 TEST_P(LinearStateWindowTest, PoolPressureCannotOverwriteSharedPrefillSource) {
@@ -3183,9 +3159,7 @@ TEST_P(LinearStateWindowTest,
   EXPECT_EQ(sequence.get_linear_state_slot_id(), source_id);
   EXPECT_EQ(sequence.kv_state().num_cached_blocks(BlockType::LINEAR), 0u);
   EXPECT_EQ(sequence.linear_state_hashes().size(), 0u);
-  EXPECT_EQ(manager->leaf_entries()
-                .at(BlockType::LINEAR)
-                .leaf->num_blocks_in_prefix_cache(),
+  EXPECT_EQ(manager->leaf_of(BlockType::LINEAR)->num_blocks_in_prefix_cache(),
             0u);
   manager->deallocate_for_sequence(&sequence);
 }
@@ -3309,9 +3283,7 @@ TEST_P(LinearStateWindowTest, KvFailureDoesNotChangeLinearWindow) {
   EXPECT_FALSE(manager->allocate_sequence(&sequence, 8));
   EXPECT_EQ(sequence.kv_state().num_blocks(BlockType::LINEAR), 1u);
   EXPECT_EQ(sequence.get_linear_state_slot_id(), source_id);
-  EXPECT_EQ(
-      manager->leaf_entries().at(BlockType::LINEAR).leaf->num_used_blocks(),
-      1u);
+  EXPECT_EQ(manager->leaf_of(BlockType::LINEAR)->num_used_blocks(), 1u);
   manager->deallocate_for_sequence(&sequence);
 }
 
@@ -3424,13 +3396,9 @@ TEST_P(LinearStateWindowTest, PrefillAdvancesWithOneUsableSlot) {
     EXPECT_EQ(sequence.kv_state().num_cached_blocks(BlockType::LINEAR), 0u);
     sequence.kv_state().set_kv_cache_tokens_num(target);
   }
-  EXPECT_EQ(
-      manager->leaf_entries().at(BlockType::LINEAR).leaf->num_used_blocks(),
-      1u);
+  EXPECT_EQ(manager->leaf_of(BlockType::LINEAR)->num_used_blocks(), 1u);
   manager->deallocate_for_sequence(&sequence);
-  EXPECT_EQ(
-      manager->leaf_entries().at(BlockType::LINEAR).leaf->num_used_blocks(),
-      0u);
+  EXPECT_EQ(manager->leaf_of(BlockType::LINEAR)->num_used_blocks(), 0u);
 }
 
 TEST_P(LinearStateWindowTest, DecodeReusesOneSlotAcrossCheckpointBoundaries) {
@@ -3460,7 +3428,7 @@ TEST_P(LinearStateWindowTest, DecodeReusesOneSlotAcrossCheckpointBoundaries) {
             sequence.append_token(Token(/*id=*/8));
           }
         }
-        BlockManager* leaf = manager->leaf_entries().at(BlockType::LINEAR).leaf;
+        BlockManager* leaf = manager->leaf_of(BlockType::LINEAR);
         EXPECT_EQ(leaf->num_used_blocks(), 1u);
         EXPECT_EQ(leaf->num_blocks_in_prefix_cache(), 0u);
         manager->deallocate_for_sequence(&sequence);
@@ -3538,9 +3506,7 @@ TEST_P(LinearStateWindowTest, DuplicateCheckpointHashesReusePrivateOutputs) {
   ASSERT_TRUE(manager->allocate_sequence(&second, 8));
   EXPECT_EQ(second.get_linear_state_slot_id(), second_source_id);
   EXPECT_EQ(second.kv_state().num_blocks(BlockType::LINEAR), 1u);
-  EXPECT_EQ(manager->leaf_entries()
-                .at(BlockType::LINEAR)
-                .leaf->num_blocks_in_prefix_cache(),
+  EXPECT_EQ(manager->leaf_of(BlockType::LINEAR)->num_blocks_in_prefix_cache(),
             GetParam() ? 1u : 0u);
   manager->deallocate_for_sequence(&first);
   manager->deallocate_for_sequence(&second);
@@ -4897,7 +4863,9 @@ TEST(CompositeBlockManagerTest,
       {PagedCachePartition(first, 4, false, components),
        PagedCachePartition(second, 8, false, components)});
   CompositeBlockManager manager(build_composite_partitions(options), options);
-  EXPECT_TRUE(manager.leaf_entries().empty());
+  for (const auto& [id, entry] : manager.partition_entries()) {
+    EXPECT_FALSE(entry.legacy_type.has_value());
+  }
   BlockManager* first_leaf = manager.partition_entries().at(first).leaf.get();
   BlockManager* second_leaf = manager.partition_entries().at(second).leaf.get();
   ASSERT_NE(first_leaf, second_leaf);
@@ -5180,7 +5148,7 @@ TEST(CompositeBlockManagerTest, NewHistoryGeometryNeedsNoWorkerEnum) {
           {{CacheComponentRole::KEY, CacheScalarType::BFLOAT16, {0}}},
           8)});
   CompositeBlockManager manager(build_composite_partitions(options), options);
-  EXPECT_TRUE(manager.leaf_entries().empty());
+  EXPECT_FALSE(manager.partition_entries().at(id).legacy_type.has_value());
   Sequence seq = MakeTestSequence(0, std::vector<int32_t>(64, 7));
   ASSERT_TRUE(manager.allocate_sequence(&seq, 33));
   EXPECT_EQ(seq.kv_state().view(id).resident_blocks, 2u);

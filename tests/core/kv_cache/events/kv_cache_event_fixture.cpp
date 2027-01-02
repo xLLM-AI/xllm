@@ -36,8 +36,7 @@ class FixtureKVCacheManager final : public xllm::KVCacheManager {
       : KVCacheManager(options, /*dp_size=*/2) {}
 
   xllm::BlockManager* device(int32_t rank) {
-    auto* composite = &device_blocks_->at(rank);
-    return composite->leaf_entries().at(xllm::BlockType::KV).leaf;
+    return device_blocks_->at(rank).leaf_of(xllm::BlockType::KV);
   }
 
   bool publisher_healthy() const {

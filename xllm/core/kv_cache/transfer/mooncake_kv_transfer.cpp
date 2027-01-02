@@ -201,21 +201,7 @@ void MooncakeKVTransferBase::configure_cache_layout(
   context.backend = "cpu";
 #endif
   context.fingerprint = model_layout.fingerprint();
-  auto& partition = context.partition;
-  partition.checkpoint_id = std::move(checkpoint_id);
-  partition.layerwise_split_size = model_layout.layerwise_split_size();
-  partition.mla = model_layout.enable_mla();
-  partition.prefix_checkpoint_ratio = model_layout.prefix_checkpoint_ratio();
-  partition.kv_lora_rank = context.tensor_layout.kv_lora_rank;
-  partition.qk_rope_head_dim = context.tensor_layout.qk_rope_head_dim;
-  if (!model_layout.grouped_partitions().empty()) {
-    partition.sliding_window =
-        model_layout.grouped_partitions().front().sliding_window();
-  }
-  partition.layers.reserve(model_layout.num_layers());
-  for (int32_t id = 0; id < model_layout.num_layers(); ++id) {
-    partition.layers.emplace_back(model_layout.layer(id));
-  }
+  context.partition = model_layout.partition_manifest(std::move(checkpoint_id));
   for (const auto& row : model_layout.allocation_rows()) {
     if (row.packing() != CachePacking::PLAIN) {
       context.packing.emplace(

@@ -68,22 +68,9 @@ struct CacheTensorManifest {
   CachePacking packing = CachePacking::PLAIN;
 };
 
-// The producer schedule includes consumers without physical tensors. Local
-// partition ordinals and speculative scratch rows are not part of this
-// contract.
-struct CachePartitionManifest {
-  std::string checkpoint_id;
-  int32_t layerwise_split_size = 1;
-  int32_t sliding_window = 0;
-  int32_t prefix_checkpoint_ratio = 0;
-  int64_t kv_lora_rank = 0;
-  int64_t qk_rope_head_dim = 0;
-  bool mla = false;
-  std::vector<LayerCacheLayout> layers;
-
-  friend bool operator==(const CachePartitionManifest&,
-                         const CachePartitionManifest&) = default;
-};
+void cache_partition_to_proto(const CachePartitionManifest& partition,
+                              CacheNamespace cache_namespace,
+                              proto::CachePartitionManifest* wire);
 
 class WorkerCacheLayoutManifest final {
  public:

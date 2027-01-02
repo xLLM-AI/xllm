@@ -48,6 +48,8 @@ using HostCacheStoreIndex =
 
 struct KVCacheStoreInitConfig : KVStoreConnectionConfig {
   std::string model_id;
+  // Only source-layer checkpoints require the versioned Store namespace.
+  std::string snapshot_id;
   uint32_t block_size = 128;
   uint32_t linear_stride = 0;
   bool kv_split_within_tp = true;
@@ -61,6 +63,9 @@ struct KVCacheStoreInitConfig : KVStoreConnectionConfig {
 
 class KVCacheStore final {
  public:
+  static std::string snapshot_id(const ModelCacheLayout& layout,
+                                 std::string checkpoint_id);
+
   KVCacheStore() = default;
   ~KVCacheStore();
   void get_store_key_layout(proto::StoreKeyLayout* layout) const;

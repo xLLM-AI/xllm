@@ -34,6 +34,8 @@ class StoreMetadata final : public ObjectStoreMetadata {
     StoreKeyPrefixes layout;
     for (const auto type : {BlockType::KV,
                             BlockType::LINEAR,
+                            BlockType::C1,
+                            BlockType::C2,
                             BlockType::C4,
                             BlockType::C128,
                             BlockType::SWA}) {
