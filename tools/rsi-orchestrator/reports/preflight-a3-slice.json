@@ -1,0 +1,44 @@
+{
+  "backend": "xllm",
+  "ready": false,
+  "production_ready": false,
+  "authenticity": "measured",
+  "timestamp": "2026-12-23T10:54:55+00:00",
+  "hardware": {
+    "target": "Atlas 800T A3, 8-die, P4D4 (4 prefill + 4 decode)",
+    "npu_count": 2,
+    "devices": [
+      "/dev/davinci10",
+      "/dev/davinci11"
+    ]
+  },
+  "topology": {
+    "mode": "P4D4",
+    "devices": 8,
+    "prefill": 4,
+    "decode": 4,
+    "strict_devices": true
+  },
+  "issues": [
+    {
+      "code": "INSUFFICIENT_NPUS",
+      "severity": "blocking",
+      "message": "required 8 NPUs but probe found 2"
+    },
+    {
+      "code": "MODEL_NOT_FOUND",
+      "severity": "blocking",
+      "message": "model directory or config.json not found at /models/Qwen4-35B-A3B"
+    },
+    {
+      "code": "XLLM_NOT_FOUND",
+      "severity": "blocking",
+      "message": "xLLM executable not found: xllm"
+    },
+    {
+      "code": "CONTEXT_LENGTH_UNVERIFIED",
+      "severity": "warning",
+      "message": "model config did not expose a context-length field; real long-context evidence is still required"
+    }
+  ]
+}
