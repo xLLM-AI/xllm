@@ -281,11 +281,9 @@ void MooncakeKVTransferDefault::register_kv_cache(
       cache_namespace == CacheNamespace::MAIN ? main_layout_ : spec_layout_;
   CHECK(registered_layout.empty())
       << "KV cache namespace is already registered.";
-  int64_t offset = 0;
   if (cache_namespace == CacheNamespace::SPEC_DRAFT) {
     CHECK(!main_layout_.empty())
         << "Main KV cache must be registered before spec draft KV cache.";
-    offset = main_layout_.back().back().buf_id + 1;
     if (pending_registration_context_) {
       CHECK(!local_cache_layout_.tensors.empty())
           << "Main cache layout must be published before SPEC_DRAFT.";
@@ -324,6 +322,11 @@ void MooncakeKVTransferDefault::register_kv_cache(
     }
   }
 
+  const bool split_layers =
+      cache_namespace == CacheNamespace::MAIN &&
+      pending_registration_context_ &&
+      pending_registration_context_->partition.layerwise_split_size > 1;
+  std::unordered_map<void*, int64_t> shared_buffers;
   BufLayout layout(kv_caches.size());
   std::vector<void*> addrs;
   std::vector<size_t> lens;
@@ -373,13 +376,22 @@ void MooncakeKVTransferDefault::register_kv_cache(
                (storage_bytes - logical_bytes) / element_size)
           << "Mooncake registration exceeds tensor storage capacity";
 
-      const int64_t buffer_id = offset + static_cast<int64_t>(addrs.size());
+      // Unowned layers alias one scratch allocation. Mooncake assigns a
+      // single segment buffer ID to each distinct address.
+      int64_t buffer_id = registered_buffers_;
+      if (split_layers) {
+        buffer_id = shared_buffers.try_emplace(tensor.data_ptr(), buffer_id)
+                        .first->second;
+      }
+      if (buffer_id == registered_buffers_) {
+        addrs.emplace_back(tensor.data_ptr());
+        lens.emplace_back(logical_bytes);
+        buf_bytes.emplace_back(logical_bytes / resource_count);
+        tensor_lifetime->emplace_back(tensor);
+        ++registered_buffers_;
+      }
       layer_buffers.emplace_back(RegisteredBufferDesc{
           buffer_id, cache_tensor.role, cache_tensor.group_id});
-      addrs.emplace_back(tensor.data_ptr());
-      lens.emplace_back(logical_bytes);
-      buf_bytes.emplace_back(logical_bytes / resource_count);
-      tensor_lifetime->emplace_back(tensor);
       if (pending_registration_context_.has_value()) {
         KVCacheTensor described_tensor = cache_tensor;
         std::string descriptor_error;
@@ -502,11 +514,14 @@ bool MooncakeKVTransferDefault::pull_kv_blocks(
   }
 
   std::vector<MooncakeTransferEngine::BufferTransferMapping> buffer_mappings;
+  // Prefill registers each layer in full, including layers skipped here.
+  uint64_t prefill_buffer_id = 0;
   for (const auto* layout : {&main_layout_, &spec_layout_}) {
     for (size_t layer_id = 0; layer_id < layout->size(); ++layer_id) {
       if (layout == &main_layout_ &&
           !local_cache_layout_.owns_layer(/*ns=*/CacheNamespace::MAIN,
                                           layer_id)) {
+        prefill_buffer_id += (*layout)[layer_id].size();
         continue;
       }
       for (const auto& buffer : (*layout)[layer_id]) {
@@ -520,9 +535,12 @@ bool MooncakeKVTransferDefault::pull_kv_blocks(
         }
         const KVTransferMapping& mapping = *mapping_it->second;
         if (!mapping.local_ids.empty()) {
-          buffer_mappings.push_back(
-              {buffer.buf_id, mapping.local_ids, mapping.remote_ids});
+          buffer_mappings.push_back({buffer.buf_id,
+                                     mapping.local_ids,
+                                     mapping.remote_ids,
+                                     prefill_buffer_id});
         }
+        ++prefill_buffer_id;
       }
     }
   }

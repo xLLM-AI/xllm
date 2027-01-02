@@ -702,7 +702,8 @@ bool MooncakeTransferEngine::move_memory_groups(
       ByteRegion region;
       region.local_buffer_id = static_cast<uint64_t>(buf_id);
       region.local_offset = local_block_id * block_bytes;
-      region.remote_buffer_id = static_cast<uint64_t>(buf_id);
+      region.remote_buffer_id =
+          mapping.remote_buf_id.value_or(region.local_buffer_id);
       region.remote_offset = remote_block_id * block_bytes;
       region.length = block_length * block_bytes;
       regions.emplace_back(std::move(region));

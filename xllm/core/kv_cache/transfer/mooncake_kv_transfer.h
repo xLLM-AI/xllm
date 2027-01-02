@@ -100,6 +100,7 @@ class MooncakeKVTransferDefault final : public MooncakeKVTransferBase {
 
   using BufLayout = std::vector<std::vector<RegisteredBufferDesc>>;
 
+  int64_t registered_buffers_ = 0;
   BufLayout main_layout_;
   BufLayout spec_layout_;
 };
