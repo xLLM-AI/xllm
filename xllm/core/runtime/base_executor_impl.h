@@ -41,6 +41,12 @@ class BaseExecutorImpl final : public ExecutorImpl {
                   std::vector<KVCache>& kv_caches,
                   ModelParams& params) override;
 
+  ModelOutput run_multimodal(const torch::Tensor& tokens,
+                             const torch::Tensor& positions,
+                             std::vector<KVCache>& kv_caches,
+                             ModelParams& params,
+                             MMBatchData& mm_data) override;
+
   void prepare_graph_input(const torch::Tensor& tokens,
                            const torch::Tensor& positions,
                            std::vector<KVCache>& kv_caches,
@@ -49,13 +55,16 @@ class BaseExecutorImpl final : public ExecutorImpl {
   void clear_multimodal_cache() override;
 
  private:
-  void prepare_multimodal_embeddings(const torch::Tensor& tokens,
-                                     ModelParams& params);
+  ModelOutput run_impl(const torch::Tensor& tokens,
+                       const torch::Tensor& positions,
+                       std::vector<KVCache>& kv_caches,
+                       ModelParams& params,
+                       MMBatchData* mm_data);
+
   torch::Tensor decode_positions(const torch::Tensor& positions) const;
 
   CausalLM* model_;
   bool multimodal_;
-  torch::Device device_;
   bool use_mrope_;
   bool enable_decode_graph_;
   std::unique_ptr<ExecutorImpl> graph_executor_;

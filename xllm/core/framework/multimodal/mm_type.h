@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <torch/types.h>
 
+#include <array>
 #include <optional>
 #include <string>
 #include <vector>
@@ -51,6 +52,17 @@ class MMType {
 };
 
 // Only valid for IMAGE / VIDEO / AUDIO multimodal items.
+struct EncoderModality {
+  const MMType::Value type_;
+  const char* const mask_key_;
+};
+
+inline constexpr std::array kEncoderModalities{
+    EncoderModality{MMType::IMAGE, "image|mask"},
+    EncoderModality{MMType::VIDEO, "video|mask"},
+    EncoderModality{MMType::AUDIO, "audio|mask"},
+};
+
 std::string get_embedding_key(MMType type);
 
 struct ImageMetadata {

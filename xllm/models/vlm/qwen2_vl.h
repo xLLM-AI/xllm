@@ -332,49 +332,20 @@ class Qwen2_VLForConditionalGenerationImpl : public torch::nn::Module {
         register_module("language_model", QWen2ForCausalLM(context));
   }
 
-  MMDict get_multimodal_embeddings(const ModelParams& input_params) {
-    const auto& mm_data = input_params.multimodal->mm_data;
-    auto pixel_values = mm_data.get<torch::Tensor>(/*key=*/"pixel_values")
-                            .value_or(torch::Tensor());
-    auto image_grid_thw = mm_data.get<torch::Tensor>(/*key=*/"image_grid_thw")
-                              .value_or(torch::Tensor());
-    if (!pixel_values.defined() || !image_grid_thw.defined()) {
-      return {};
-    }
-
-    auto image_embeds = visual_(pixel_values.to(options_), image_grid_thw);
-    const int32_t merge_size = model_args_.mm_image_merge_size();
-    auto image_tokens =
-        (image_grid_thw.prod(/*dim=*/-1) / merge_size / merge_size)
-            .cpu()
-            .contiguous()
-            .to(torch::kLong);
-
-    const torch::IntArrayRef image_token_sizes(
-        image_tokens.const_data_ptr<int64_t>(), image_tokens.numel());
-    MMDict multimodal_embeds;
-    multimodal_embeds["image|embedding"] =
-        image_embeds.split(image_token_sizes, /*dim=*/0);
-    return multimodal_embeds;
+  MMDict get_multimodal_embeddings(const MMBatchData& mm_data) {
+    return mm_data.encode_visual_inputs(
+        [this](MMType::Value,
+               const torch::Tensor& pixels,
+               const torch::Tensor& grid) {
+          return visual_(pixels.to(options_), grid);
+        },
+        /*include_video=*/false);
   }
 
-  torch::Tensor get_input_embeddings(const torch::Tensor input_ids,
-                                     const ModelParams& input_params) {
-    const auto& mm_data = input_params.multimodal->mm_data;
-    auto inputs_embeds = language_model_->get_input_embeddings(input_ids);
-    auto merge_modality = [&](const std::string& embed_key,
-                              const std::string& mask_key) {
-      auto emb = mm_data.get<torch::Tensor>(embed_key);
-      if (!emb.has_value()) return;
-      auto mask = mm_data.get<torch::Tensor>(mask_key);
-      if (!mask.has_value()) return;
-      inputs_embeds.index_put_({*mask}, *emb);
-    };
-
-    merge_modality("image|embedding", "image|mask");
-    merge_modality("video|embedding", "video|mask");
-
-    return inputs_embeds;
+  MultimodalEmbeddings get_input_embeddings(const torch::Tensor& input_ids,
+                                            const MMBatchData& mm_data) {
+    return mm_data.merge_visual_embeddings(
+        language_model_->get_input_embeddings(input_ids));
   }
 
   ModelOutput forward(const torch::Tensor& tokens,

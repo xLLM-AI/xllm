@@ -104,21 +104,6 @@ inline size_t get_string_size(const std::string& str) {
   return type_size<uint64_t> + str.size();
 }
 
-void normalize_linear_state_ids(std::vector<int32_t>& linear_state_ids,
-                                int32_t num_sequences) {
-  if (num_sequences <= 0) {
-    linear_state_ids.clear();
-    return;
-  }
-  if (linear_state_ids.empty()) {
-    linear_state_ids.assign(num_sequences, -1);
-    return;
-  }
-  CHECK_EQ(linear_state_ids.size(), static_cast<size_t>(num_sequences))
-      << "linear_state_ids size (" << linear_state_ids.size()
-      << ") must match num_sequences (" << num_sequences << ")";
-}
-
 inline void write_string(char*& buffer, const std::string& str) {
   const uint64_t len = str.size();
   write_data(buffer, len);
@@ -1369,11 +1354,7 @@ inline void deserialize_forward_input_payload(
 
   // Presence identifies VLM even when this decode step has no visual payload.
   auto& input_params = forward_input.input_params;
-  if (layout.domain == PackedInputDomain::VLM) {
-    input_params.multimodal.emplace();
-  } else {
-    input_params.multimodal.reset();
-  }
+  forward_input.set_multimodal(layout.domain == PackedInputDomain::VLM);
   int32_t batch_forward_type;
   read_data(context, batch_forward_type);
   input_params.meta.batch_forward_type = BatchForwardType(batch_forward_type);
@@ -1448,18 +1429,26 @@ inline void deserialize_forward_input_payload(
   read_vector(context, input_params.parallel.dp_global_kv_max_seq_lens);
   read_vector(context, input_params.parallel.dp_is_decode);
   read_vector(context, input_params.embedding.embedding_ids);
-  read_vector(context, input_params.embedding.linear_state_ids);
-  read_vector(context, input_params.embedding.linear_state_read_ids);
-  normalize_linear_state_ids(input_params.embedding.linear_state_ids,
-                             input_params.meta.num_sequences);
-  if (materialize_device_buffer &&
-      !input_params.embedding.linear_state_ids.empty()) {
-    input_params.embedding.linear_state_indices =
-        async_h2d_tensor(input_params.embedding.linear_state_ids, device);
-    if (!input_params.embedding.linear_state_read_ids.empty()) {
-      input_params.embedding.linear_state_read_indices = async_h2d_tensor(
-          input_params.embedding.linear_state_read_ids, device);
-    }
+  auto& embedding = input_params.embedding;
+  read_vector(context, embedding.linear_state_ids);
+  read_vector(context, embedding.linear_state_read_ids);
+  const int32_t num_sequences = input_params.meta.num_sequences;
+  if (num_sequences <= 0) {
+    embedding.linear_state_ids.clear();
+    embedding.linear_state_read_ids.clear();
+  } else if (embedding.linear_state_ids.empty()) {
+    embedding.linear_state_ids.assign(num_sequences, /*value=*/-1);
+  } else {
+    CHECK_EQ(embedding.linear_state_ids.size(),
+             static_cast<size_t>(num_sequences))
+        << "linear_state_ids must align with packed sequence rows";
+  }
+  embedding.linear_state_indices = torch::Tensor();
+  embedding.linear_state_read_indices = torch::Tensor();
+  if (materialize_device_buffer) {
+    std::tie(embedding.linear_state_indices,
+             embedding.linear_state_read_indices) =
+        embedding.materialize_linear_state_indices(device);
   }
   read_string_vector(context, input_params.embedding.request_ids);
   read_vector(context, input_params.embedding.linear_state_slot_rows);
@@ -1468,9 +1457,9 @@ inline void deserialize_forward_input_payload(
   read_vector(context, input_params.embedding.extra_token_ids);
   read_vector(context, input_params.embedding.mtp_bootstrap_row_idxes);
   read_tensor(context, input_params.embedding.mtp_bootstrap_embeddings, stream);
-  if (input_params.multimodal.has_value()) {
-    read_mm_batch_data(context, input_params.multimodal->mm_data);
-    read_vector_tensor(context, input_params.multimodal->deep_stacks, stream);
+  if (forward_input.mm_data_) {
+    read_mm_batch_data(context, *forward_input.mm_data_);
+    read_vector_tensor(context, input_params.embedding.deep_stacks_, stream);
   }
   read_tensor_and_vector(context,
                          input_params.attention.device.kv_cache_tokens_nums,
@@ -1509,9 +1498,15 @@ inline void deserialize_forward_input_payload(
     read_data(context, sampling_params.logprobs());
     read_data(context, sampling_params.is_embeddings());
     read_data(context, sampling_params.max_top_logprobs());
+  } else {
+    forward_input.sampling_params = SamplingParameters{};
   }
-  forward_input.input_host_sample_count =
+  const auto sample_count =
       static_cast<int32_t>(forward_input.sampling_params.num_sample_seqs());
+  CHECK(forward_input.input_host_sample_count == kUnknownPackedSampleCount ||
+        forward_input.input_host_sample_count == sample_count)
+      << "Packed sample count does not match the sampling sequence count";
+  forward_input.input_host_sample_count = sample_count;
   read_string_vector(context, forward_input.sample_sequence_ids);
   read_vector(context, forward_input.sample_prior_output_rows);
   read_json_object_state_snapshots(context,
@@ -1615,11 +1610,7 @@ bool packed_proto_to_forward_input_impl(
     return false;
   }
 
-  if (layout.domain == PackedInputDomain::VLM) {
-    forward_input.input_params.multimodal.emplace();
-  } else {
-    forward_input.input_params.multimodal.reset();
-  }
+  forward_input.set_multimodal(layout.domain == PackedInputDomain::VLM);
   bool use_pinned_memory = false;
 #if defined(USE_NPU) || defined(USE_CUDA) || defined(USE_MUSA) || \
     defined(USE_MLU)
@@ -1798,9 +1789,9 @@ inline void serialize_forward_input_sections(
   write_vector(context.descriptor,
                input_params.embedding.mtp_bootstrap_row_idxes);
   write_tensor(context, input_params.embedding.mtp_bootstrap_embeddings);
-  if (input_params.multimodal.has_value()) {
-    write_mm_batch_data(context, input_params.multimodal->mm_data);
-    write_vector_tensor(context, input_params.multimodal->deep_stacks);
+  if (input.mm_data_) {
+    write_mm_batch_data(context, *input.mm_data_);
+    write_vector_tensor(context, input_params.embedding.deep_stacks_);
   }
   write_host_vector_or_tensor(
       context,
@@ -2222,6 +2213,7 @@ bool PackedForwardCodec::read_token_input(
     data_ptr =
         static_cast<const char*>(input.runtime.input_host_buffer.data_ptr());
   }
+  input.input_host_sample_count = kUnknownPackedSampleCount;
   deserialize_forward_input_payload(
       data_ptr, layout, input, device, stream_, materialize_device_buffer);
 

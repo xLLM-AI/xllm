@@ -43,16 +43,11 @@ class ScheduleOverlap final {
   void shutdown();
 
  private:
-  std::optional<ForwardOutput> execute_impl(WorkerImpl& worker,
-                                            ForwardInput& input);
   void prepare_continuation_impl(WorkerImpl& worker, ForwardInput& input);
   torch::Tensor prepare_sampling_impl(WorkerImpl& worker, ForwardInput& input);
   void complete_step_impl(ForwardInput& input,
                           Stream& compute_stream,
                           std::optional<ForwardOutput>& output);
-  static void replace_tokens(ForwardInput& input,
-                             const ForwardOutput& prior_output,
-                             bool use_graph_decode_input);
 
   ScheduleOverlapState state_;
 };

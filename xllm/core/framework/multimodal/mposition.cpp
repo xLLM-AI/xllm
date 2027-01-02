@@ -25,34 +25,8 @@ limitations under the License.
 namespace xllm {
 namespace {
 
-std::vector<std::tuple<std::string, int32_t, int32_t>> group_by_token_type(
-    const std::vector<std::string>& token_types) {
-  std::vector<std::tuple<std::string, int32_t, int32_t>> groups;
-  if (token_types.empty()) {
-    return groups;
-  }
-
-  std::string current_key = token_types[0];
-  int32_t start = 0;
-
-  for (size_t i = 1; i < token_types.size(); ++i) {
-    if (token_types[i] != current_key) {
-      groups.emplace_back(current_key, start, i);
-      current_key = token_types[i];
-      start = static_cast<int32_t>(i);
-    }
-  }
-  groups.emplace_back(
-      current_key, start, static_cast<int32_t>(token_types.size()));
-  return groups;
-}
-
 torch::Tensor get_mm_tensor(const MMData& mm_data, const std::string& key) {
-  torch::Tensor tensor;
-  if (std::optional<torch::Tensor> result = mm_data.get<torch::Tensor>(key)) {
-    tensor = result.value();
-  }
-  return tensor;
+  return mm_data.get<torch::Tensor>(key).value_or(torch::Tensor());
 }
 
 }  // namespace
@@ -86,49 +60,42 @@ std::tuple<torch::Tensor, int32_t> Glm4VMPositionGenerator::generate(
   torch::Tensor video_grid_thw = get_mm_tensor(mm_data, "video_grid_thw");
   int32_t spatial_merge_size = model_args.mm_spatial_merge_size();
   int32_t image_token_id = model_args.image_token_id();
-  int32_t video_token_id = model_args.video_token_id();
   int32_t video_start_token_id = model_args.video_start_token_id();
   int32_t video_end_token_id = model_args.video_end_token_id();
 
   torch::Dtype dtype = torch::kInt32;
-
-  std::vector<std::string> input_token_type;
+  std::vector<std::pair<MMType::Value, int32_t>> groups;
   bool in_video = false;
-  int32_t num_tokens = static_cast<int32_t>(input_tokens.size());
-
-  for (int32_t index = 0; index < num_tokens; ++index) {
-    int32_t token = input_tokens[index];
+  for (int32_t token : input_tokens) {
     if (token == video_start_token_id) {
       in_video = true;
     } else if (token == video_end_token_id) {
       in_video = false;
     }
 
-    if (token == image_token_id && !in_video) {
-      input_token_type.push_back("image");
-    } else if (token == image_token_id && in_video) {
-      input_token_type.push_back("video");
+    auto type = MMType::NONE;
+    if (token == image_token_id) {
+      type = in_video ? MMType::VIDEO : MMType::IMAGE;
+    }
+    if (!groups.empty() && groups.back().first == type) {
+      ++groups.back().second;
     } else {
-      input_token_type.push_back("text");
+      groups.push_back({type, 1});
     }
   }
-  auto input_type_group = group_by_token_type(input_token_type);
   int32_t image_index = 0;
   int32_t video_index = 0;
   int32_t video_group_index = 0;
 
   std::vector<torch::Tensor> llm_pos_ids_list;
   int32_t video_frame_num = 1;
-  for (const auto& group : input_type_group) {
-    const std::string& modality_type = std::get<0>(group);
-    int32_t start_idx = std::get<1>(group);
-    int32_t end_idx = std::get<2>(group);
+  for (const auto& [type, text_len] : groups) {
     int32_t st_idx = 0;
     if (!llm_pos_ids_list.empty()) {
       st_idx = llm_pos_ids_list.back().max().item<int32_t>() + 1;
     }
 
-    if (modality_type == "image") {
+    if (type == MMType::IMAGE) {
       torch::Tensor grid = image_grid_thw[image_index];
       int32_t t = grid[0].item<int32_t>();
       int32_t h = grid[1].item<int32_t>() / spatial_merge_size;
@@ -145,7 +112,7 @@ std::tuple<torch::Tensor, int32_t> Glm4VMPositionGenerator::generate(
       llm_pos_ids_list.push_back(pos);
       video_frame_num = 1;
       image_index++;
-    } else if (modality_type == "video") {
+    } else if (type == MMType::VIDEO) {
       int32_t t = video_frame_num;
       int32_t h =
           video_grid_thw[video_index][1].item<int32_t>() / spatial_merge_size;
@@ -176,7 +143,6 @@ std::tuple<torch::Tensor, int32_t> Glm4VMPositionGenerator::generate(
       }
       video_frame_num++;
     } else {
-      int32_t text_len = end_idx - start_idx;
       torch::Tensor arange =
           torch::arange(text_len, dtype).view({1, -1}).expand({3, -1}) + st_idx;
       llm_pos_ids_list.push_back(arange);
@@ -332,6 +298,15 @@ std::tuple<torch::Tensor, int32_t> QwenVLMPositionGenerator::generate(
   return std::make_tuple(llm_positions, mrope_position_delta);
 }
 
+torch::Tensor expand_video_grid_to_frames(const torch::Tensor& video_grid_thw) {
+  const auto frame_counts =
+      video_grid_thw.select(/*dim=*/1, /*index=*/0).to(/*dtype=*/torch::kLong);
+  auto frame_grids =
+      torch::repeat_interleave(video_grid_thw, frame_counts, /*dim=*/0);
+  frame_grids.select(/*dim=*/1, /*index=*/0).fill_(/*value=*/1);
+  return frame_grids;
+}
+
 std::tuple<torch::Tensor, int32_t> Qwen3VLMPositionGenerator::generate(
     Slice<int32_t> input_tokens,
     const MMData& mm_data,
@@ -344,11 +319,7 @@ std::tuple<torch::Tensor, int32_t> Qwen3VLMPositionGenerator::generate(
   int32_t spatial_merge_size = model_args.mm_spatial_merge_size();
 
   if (video_grid_thw.defined() && video_grid_thw.numel() > 0) {
-    torch::Tensor t_counts =
-        video_grid_thw.index({torch::indexing::Slice(), 0}).to(torch::kLong);
-    video_grid_thw =
-        torch::repeat_interleave(video_grid_thw, t_counts, /*dim=*/0);
-    video_grid_thw.index_put_({torch::indexing::Slice(), 0}, 1);
+    video_grid_thw = expand_video_grid_to_frames(video_grid_thw);
   }
 
   torch::Tensor input_tokens_tensor =

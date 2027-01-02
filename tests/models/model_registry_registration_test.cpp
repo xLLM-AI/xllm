@@ -66,10 +66,10 @@ class MacroMultimodalModel final : public RegistryTestModel<9> {
  public:
   using RegistryTestModel<9>::RegistryTestModel;
 
-  MMDict encode(const ModelParams& /*parameters*/) override { return {}; }
+  MMDict encode(const MMBatchData&) override { return {}; }
 
-  torch::Tensor get_input_embeddings(const torch::Tensor& /*input_ids*/,
-                                     ModelParams& /*input_params*/) override {
+  MultimodalEmbeddings get_input_embeddings(const torch::Tensor&,
+                                            const MMBatchData&) override {
     return {};
   }
 };

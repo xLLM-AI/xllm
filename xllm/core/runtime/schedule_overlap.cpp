@@ -39,9 +39,8 @@ ScheduleOverlap::ScheduleOverlap(bool is_driver,
              /*retain_tokenless_output=*/enable_eplb,
              retire_unconsumed_inputs) {}
 
-std::optional<ForwardOutput> ScheduleOverlap::execute_impl(
-    WorkerImpl& worker,
-    ForwardInput& input) {
+std::optional<ForwardOutput> ScheduleOverlap::execute(WorkerImpl& worker,
+                                                      ForwardInput& input) {
   std::shared_ptr<const void> prior_tokens_owner;
   const auto& prior_tokens = state_.prior_output().sample_output.next_tokens;
   if (prior_tokens.defined()) {
@@ -51,28 +50,23 @@ std::optional<ForwardOutput> ScheduleOverlap::execute_impl(
   torch::Tensor sampling_rows;
   auto output = worker.step_for_schedule_overlap(
       input, [&]() { sampling_rows = prepare_sampling_impl(worker, input); });
-  if (sampling_rows.defined()) {
-    if (output.has_value()) {
-      // Keep the pinned H2D source alive through this output's completion.
+  if (output) {
+    if (sampling_rows.defined()) {
       output->retained_inputs.emplace_back(
           std::make_shared<torch::Tensor>(std::move(sampling_rows)));
-    } else {
-      CHECK_EQ(worker.compute_stream_->synchronize(), 0);
     }
-  }
-  // Composite workers may return retained inputs without an output event. The
-  // completion boundary must cover the full worker step before ownership is
-  // transferred to the overlap state.
-  if (output.has_value() && output->ready_event == nullptr &&
-      (!output->retained_inputs.empty() || prior_tokens_owner != nullptr)) {
-    output->ready_event = worker.compute_stream_->record_event_or_sync();
-  }
-  if (prior_tokens_owner != nullptr) {
-    if (output.has_value() && output->ready_event != nullptr) {
+    // Composite workers may return retained inputs without an output event. The
+    // completion boundary must cover the full worker step before ownership is
+    // transferred to the overlap state.
+    if (!output->ready_event &&
+        (!output->retained_inputs.empty() || prior_tokens_owner)) {
+      output->ready_event = worker.compute_stream_->record_event_or_sync();
+    }
+    if (output->ready_event && prior_tokens_owner) {
       output->retained_inputs.emplace_back(std::move(prior_tokens_owner));
-    } else {
-      CHECK_EQ(worker.compute_stream_->synchronize(), 0);
     }
+  } else if (sampling_rows.defined() || prior_tokens_owner) {
+    CHECK_EQ(worker.compute_stream_->synchronize(), 0);
   }
   worker.observe_execution_memory(input.input_params.meta.is_graph_warmup);
   complete_step_impl(input, *worker.compute_stream_, output);
@@ -113,13 +107,33 @@ void ScheduleOverlap::prepare_continuation_impl(WorkerImpl& worker,
                                    state_.sample_sequence_ids(),
                                    worker.device_,
                                    compute_stream);
-  if (reuse_tokens &&
-      !worker.prepare_model_decode_continuation(input, prior_output)) {
-    replace_tokens(
-        input,
-        prior_output,
-        worker.can_prepare_npu_graph_decode_input(input.input_params.meta));
+  if (!reuse_tokens ||
+      worker.prepare_model_decode_continuation(input, prior_output)) {
+    return;
   }
+#if defined(USE_NPU)
+  const bool use_graph_decode_input =
+      worker.can_prepare_npu_graph_decode_input(input);
+  auto next_tokens = prior_output.sample_output.next_tokens;
+  kernel::npu::replace_token(input.token_ids,
+                             next_tokens,
+                             /*synchronize_stream=*/false);
+  if (use_graph_decode_input) {
+    input.input_params.graph.input_tokens_override = input.token_ids;
+  }
+#elif defined(USE_MUSA)
+  auto next_tokens = prior_output.sample_output.next_tokens;
+  kernel::musa::replace_token(input.token_ids,
+                              next_tokens,
+                              /*synchronize_stream=*/false);
+#else
+  auto& flatten_tokens = input.token_ids;
+  auto neg_mask = flatten_tokens < 0;
+  auto clamped_neg_indices = torch::clamp(-flatten_tokens, /*min=*/0);
+  auto replacement =
+      prior_output.sample_output.next_tokens.index({clamped_neg_indices - 1});
+  input.token_ids = torch::where(neg_mask, replacement, flatten_tokens);
+#endif
 }
 
 torch::Tensor ScheduleOverlap::prepare_sampling_impl(WorkerImpl& worker,
@@ -187,41 +201,8 @@ void ScheduleOverlap::complete_step_impl(ForwardInput& input,
   }
 }
 
-std::optional<ForwardOutput> ScheduleOverlap::execute(WorkerImpl& worker,
-                                                      ForwardInput& input) {
-  return execute_impl(worker, input);
-}
-
 ForwardOutput ScheduleOverlap::consume() { return state_.consume(); }
 
 void ScheduleOverlap::shutdown() { state_.shutdown(); }
-
-void ScheduleOverlap::replace_tokens(
-    ForwardInput& input,
-    const ForwardOutput& prior_output,
-    [[maybe_unused]] bool use_graph_decode_input) {
-#if defined(USE_NPU)
-  // These APIs take a mutable Tensor handle without changing its storage.
-  auto next_tokens = prior_output.sample_output.next_tokens;
-  kernel::npu::replace_token(input.token_ids,
-                             next_tokens,
-                             /*synchronize_stream=*/false);
-  if (use_graph_decode_input) {
-    input.input_params.graph.input_tokens_override = input.token_ids;
-  }
-#elif defined(USE_MUSA)
-  auto next_tokens = prior_output.sample_output.next_tokens;
-  kernel::musa::replace_token(input.token_ids,
-                              next_tokens,
-                              /*synchronize_stream=*/false);
-#else
-  auto& flatten_tokens = input.token_ids;
-  auto neg_mask = flatten_tokens < 0;
-  auto clamped_neg_indices = torch::clamp(-flatten_tokens, 0);
-  auto replacement =
-      prior_output.sample_output.next_tokens.index({clamped_neg_indices - 1});
-  input.token_ids = torch::where(neg_mask, replacement, flatten_tokens);
-#endif
-}
 
 }  // namespace xllm

@@ -29,31 +29,14 @@ limitations under the License.
 
 namespace xllm {
 
-namespace MMDictItem {
-class IVisitor {
- public:
-  virtual ~IVisitor() = default;
-  virtual bool visit(const MMKey& key, MMValue& value) = 0;
-};
-}  // namespace MMDictItem
-
 using MMItemVec = std::vector<MMDataItem>;
 
 class MMData {
  public:
-  class IItemVisitor : public MMDataItem::IVisitor,
-                       public MMDictItem::IVisitor {
+  class IItemVisitor : public MMDataItem::IVisitor {
    public:
-    virtual ~IItemVisitor() = default;
-
     using MMDataItem::IVisitor::visit;
-    using MMDictItem::IVisitor::visit;
-  };
-
-  class IVisitor {
-   public:
-    virtual ~IVisitor() = default;
-    virtual bool visit(MMData& data) = 0;
+    virtual void visit(const MMKey& key, const MMValue& value) = 0;
   };
 
   using MMItems = std::variant<MMItemVec, MMDict>;
@@ -64,9 +47,6 @@ class MMData {
   MMData(uint32_t type, MMDict items);
 
   bool has(uint32_t type) const { return (type & type_) != 0; }
-  bool has(MMType type) const { return (type & type_) != 0; }
-
-  bool has(const MMKey& key) const;
   bool valid() const { return type_ != MMType::NONE; }
   bool spans_only() const { return spans_only_; }
   void mark_spans_only() { spans_only_ = true; }
@@ -75,72 +55,37 @@ class MMData {
   uint32_t type() const { return type_; }
   size_t size() const;
 
-  bool add(MMType type, const MMDataItem& item);
   MMDataItem& add(MMType type);
 
-  void get(uint32_t type, std::vector<MMDataItem>& items) const;
   void get(const MMKey& key, std::vector<torch::Tensor>& items) const;
-
-  template <typename T>
-  bool add(MMType type, const MMKey& key, const T& value) {
-    if (!hold<MMDict>()) items_ = MMDict();
-
-    auto& dict = items<MMDict>();
-
-    const auto& itor = dict.find(key);
-    if (itor != dict.end()) return false;
-
-    type_ |= type;
-    dict.insert({key, value});
-    return true;
-  }
 
   template <typename T>
   std::optional<T> get(const MMKey& key) const {
     if (!valid()) return std::nullopt;
 
-    if (hold<MMDict>()) {
-      auto& dict = items<MMDict>();
-
-      const auto& itor = dict.find(key);
-      if (itor != dict.end()) {
-        return std::get<T>(itor->second);
-      } else {
-        return std::nullopt;
-      }
-    } else if (hold<MMItemVec>()) {
-      auto& vec = items<MMItemVec>();
-
-      std::vector<torch::Tensor> lst;
-      for (const auto& item : vec) {
-        item.get(key, lst);
-      }
-
-      if (!lst.size()) {
-        return std::nullopt;
-      }
-
-      torch::Tensor ts;
-      bool res = safe_concat(lst, ts);
-
-      MMValue value;
-      if (res && std::is_same_v<T, std::vector<torch::Tensor>>) {
-        value = {ts};
-      } else if (res) {
-        value = ts;
-      } else {
-        value = lst;
-      }
-
-      return std::get<T>(value);
+    if (const auto* dict = std::get_if<MMDict>(&items_)) {
+      const auto it = dict->find(key);
+      return it == dict->end() ? std::nullopt
+                               : std::optional<T>(std::get<T>(it->second));
     }
-    return std::nullopt;
-  }
 
-  template <typename T>
-  void set(uint32_t type, T item) {
-    type_ = type;
-    items_ = std::move(item);
+    std::vector<torch::Tensor> tensors;
+    for (const auto& item : items<MMItemVec>()) {
+      item.get(key, tensors);
+    }
+    if (tensors.empty()) {
+      return std::nullopt;
+    }
+
+    torch::Tensor merged;
+    if (!safe_concat(tensors, merged)) {
+      return std::get<T>(MMValue(std::move(tensors)));
+    }
+    if constexpr (std::is_same_v<T, torch::Tensor>) {
+      return merged;
+    } else {
+      return T{std::move(merged)};
+    }
   }
 
   template <typename T>
@@ -155,11 +100,7 @@ class MMData {
 
   template <typename T>
   bool hold() const {
-    if (std::holds_alternative<T>(items_)) {
-      return true;
-    } else {
-      return false;
-    }
+    return std::holds_alternative<T>(items_);
   }
 
   template <typename T>
@@ -179,10 +120,8 @@ class MMData {
   }
 
   bool foreach (MMDataItem::IVisitor& v);
-  bool foreach (MMDictItem::IVisitor& v);
 
-  bool foreach (IItemVisitor& v);
-  void debug_print() const;
+  void foreach (IItemVisitor& v);
 
  private:
   uint32_t type_ = MMType::NONE;

@@ -32,6 +32,9 @@ using MMKey = std::string;
 using MMValue = std::variant<torch::Tensor, std::vector<torch::Tensor>>;
 using MMDict = std::unordered_map<MMKey, MMValue>;
 
+void append_mm_tensors(const MMValue& value,
+                       std::vector<torch::Tensor>& tensors);
+
 class MMDataItem {
   using MMMetadata = std::variant<ImageMetadata, VideoMetadata, AudioMetadata>;
 
@@ -39,7 +42,7 @@ class MMDataItem {
   class IVisitor {
    public:
     virtual ~IVisitor() = default;
-    virtual bool visit(MMDataItem& item) = 0;
+    virtual void visit(MMDataItem& item) = 0;
   };
 
  public:
@@ -51,34 +54,13 @@ class MMDataItem {
 
   const MMDict& data() const { return data_; }
   MMDict& mutable_data() { return data_; }
-  void set_data(MMDict data) { data_ = std::move(data); }
 
   MMType type() const { return type_; }
-  bool has(const MMKey& key) const;
+  bool is_embedded() const;
 
   void get(const MMKey& key, std::vector<torch::Tensor>& vec) const;
-  bool is_embedded() const {
-    if (type_ == MMType::IMAGE || type_ == MMType::VIDEO ||
-        type_ == MMType::AUDIO) {
-      return has(get_embedding_key(type_));
-    }
-    return false;
-  }
-
-  template <typename T>
-  std::optional<T> get(const MMKey& key) const {
-    if (!valid()) return std::nullopt;
-
-    const auto& itor = data_.find(key);
-    return itor != data_.end() ? std::optional<T>(std::get<T>(itor->second))
-                               : std::nullopt;
-  }
-
-  template <typename T>
-  bool add(const MMKey& key, const T& value) {
-    auto [iter, success] = data_.insert({key, value});
-    return success;
-  }
+  std::optional<torch::Tensor> get(const MMKey& key) const;
+  void add(MMKey key, torch::Tensor value);
 
   template <typename T>
   std::optional<T> get_metadata() const {
@@ -98,8 +80,6 @@ class MMDataItem {
 
   const MMItemState& state() const { return state_; }
   MMItemState& mutable_state() { return state_; }
-  const MMMetadata& metadata() const { return metadata_; }
-  void debug_print() const;
 
  private:
   MMType type_ = MMType::NONE;
