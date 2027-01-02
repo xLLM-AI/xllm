@@ -12,4 +12,4 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-omni_cpu_test_sources(dit_config_test.cpp)
+omni_cpu_test_sources(dit_model_config_test.cpp)

@@ -24,6 +24,7 @@ limitations under the License.
 #include <cstring>
 #include <future>
 #include <limits>
+#include <map>
 #include <memory>
 #include <new>
 #include <stdexcept>
@@ -44,6 +45,8 @@ limitations under the License.
 #include "core/kv_cache/connector/hierarchy_cache_connector.h"
 #include "core/kv_cache/connector/host_kv_connector.h"
 #include "core/kv_cache/connector/prefill_restore_batch.h"
+#include "core/kv_cache/layout/cache_partition_builder.h"
+#include "core/kv_cache/layout/model_cache_layout.h"
 #include "core/kv_cache/manager/kv_cache_manager.h"
 #include "core/kv_cache/prefix/prefix_cache_producer.h"
 #include "core/kv_cache/storage/vmm_kv_page_allocator.h"
@@ -57,6 +60,7 @@ limitations under the License.
 #include "framework/request/stopping_checker.h"
 #include "framework/sampling/sampling_params.h"
 #include "kv_cache.pb.h"
+#include "tests/core/kv_cache/deepseek_v41_flash_args.h"
 #include "tests/core/kv_cache/prefix_copy_recorder.h"
 #include "tests/core/kv_cache/store_metadata_test_peer.h"
 
@@ -86,11 +90,9 @@ class CacheTierTestPeer final {
     return pool.hierarchy_connector_->host_->host_managers_;
   }
 
-  static const CompositeBlockManager::LegacyLeafMap& host_leaves(
-      const KVCacheManager& pool,
-      int32_t dp_rank = 0) {
-    return pool.hierarchy_connector_->host_->host_manager(dp_rank)
-        ->leaf_entries();
+  static const CompositeBlockManager& host_composite(const KVCacheManager& pool,
+                                                     int32_t dp_rank = 0) {
+    return *pool.hierarchy_connector_->host_->host_manager(dp_rank);
   }
 
   static std::vector<BlockTransferInfo> pending_load_infos(
@@ -262,6 +264,13 @@ class DeferredOffloadCoordinator final : public KVTransferCoordinatorBase {
       return {};
     }
     last_direction = infos.front().transfer_type;
+    if (*last_direction == TransferType::H2G) {
+      auto& pages = store_writes.emplace_back();
+      pages.reserve(infos.size());
+      for (const auto& page : infos) {
+        pages.emplace_back(page.block_type);
+      }
+    }
     count_ = static_cast<uint32_t>(infos.size());
     promises_.clear();
     promises_.resize(worker_count_);
@@ -296,9 +305,12 @@ class DeferredOffloadCoordinator final : public KVTransferCoordinatorBase {
   }
 
   size_t restored_blocks = 0;
+  std::vector<std::vector<BlockType>> store_writes;
   std::optional<TransferType> last_direction;
   void finish_worker(size_t index, bool success) {
-    promises_.at(index).setValue(success ? count_ : 0u);
+    // The last receipt can synchronously submit the next phase.
+    auto promise = std::move(promises_.at(index));
+    promise.setValue(success ? count_ : 0u);
   }
 
   void fail_worker(size_t index) {
@@ -539,10 +551,8 @@ KVCacheManager::Options make_vmm_host_offload_options() {
 }
 
 void evict_device_prefix_cache(KVCacheManager& pool) {
-  BlockManager* leaf = CacheTierTestPeer::device_composite(pool)
-                           ->leaf_entries()
-                           .at(BlockType::KV)
-                           .leaf;
+  BlockManager* leaf =
+      CacheTierTestPeer::device_composite(pool)->leaf_of(BlockType::KV);
   const size_t capacity = leaf->num_total_blocks();
   std::vector<Block> blocks = leaf->allocate(capacity);
   ASSERT_EQ(blocks.size(), capacity);
@@ -569,6 +579,27 @@ KVCacheManager::Options make_typed_cache_options() {
       .host_num_blocks_by_type(
           {{BlockType::SWA, 512}, {BlockType::C4, 128}, {BlockType::C128, 16}});
   return opts;
+}
+
+KVCacheManager::Options make_v41_cache_options() {
+  CacheLayoutOptions config;
+  config.block_size = 128;
+  const ModelCacheLayout layout(test::deepseek_v41_flash_args(), config);
+  KVCacheManager::Options options;
+  options.model_id("v41")
+      .num_blocks(32)
+      .block_size(config.block_size)
+      .enable_prefix_cache(true)
+      .enable_host_offload(true)
+      .swa_blocks_per_seq(1)
+      .swa_num_blocks(16)
+      .grouped_partitions(build_grouped_cache_partitions(
+          options.model_id(), layout, config.block_size))
+      .host_num_blocks_by_type(
+          {{BlockType::SWA, 32}, {BlockType::C1, 64}, {BlockType::C2, 32}});
+  options.cache_tables(layout.cache_tables().bind(
+      options.model_id(), options.grouped_partitions()));
+  return options;
 }
 
 class CacheTierManagerTest : public ::testing::Test {
@@ -782,7 +813,8 @@ TEST_F(CacheTierManagerTest, RestoreDonorsAreScopedToTheModelPartition) {
   Sequence other = make_test_sequence(2, tokens);
   for (auto* pool : {&target, &draft}) {
     seed_host_prefix(
-        CacheTierTestPeer::host_leaves(*pool).at(BlockType::KV).leaf, tokens);
+        CacheTierTestPeer::host_composite(*pool).leaf_of(BlockType::KV),
+        tokens);
   }
   target.allocate_shared(&donor);
   target.allocate_shared(&peer);
@@ -827,13 +859,13 @@ TEST_F(CacheTierManagerTest, SharedHostPrefixCopiesEveryPrivateDestination) {
                         /*transfer_coordinator=*/nullptr);
 
     std::vector<int32_t> tokens(kPromptTokens, 41);
-    auto& host = CacheTierTestPeer::host_leaves(pool);
-    seed_host_prefix(host.at(BlockType::KV).leaf, tokens);
+    const auto& host = CacheTierTestPeer::host_composite(pool);
+    seed_host_prefix(host.leaf_of(BlockType::KV), tokens);
     if (hbm_prefix_tokens > 0) {
       CompositeBlockManager* device = CacheTierTestPeer::device_composite(pool);
       // MTP needs the next token to prove the second 16-token block.
       seed_host_prefix(
-          device->leaf_entries().at(BlockType::KV).leaf,
+          device->leaf_of(BlockType::KV),
           std::vector<int32_t>(tokens.begin(), tokens.begin() + 33));
     }
 
@@ -904,7 +936,7 @@ TEST_F(CacheTierManagerTest,
                       /*transfer_coordinator=*/nullptr);
   KVCacheManager& manager = pool;
   BlockManager* host_leaf =
-      CacheTierTestPeer::host_leaves(pool).at(BlockType::KV).leaf;
+      CacheTierTestPeer::host_composite(pool).leaf_of(BlockType::KV);
   const std::vector<int32_t> tokens(8, 61);
   seed_host_prefix(host_leaf, tokens);
   Sequence sequence = make_test_sequence(/*index=*/0, tokens);
@@ -933,11 +965,12 @@ TEST_F(CacheTierManagerTest, FlatKvHasSingleHostKvLeaf) {
                       /*transfer_coordinator=*/nullptr);
   const auto& per_dp = CacheTierTestPeer::host_block_managers(pool);
   ASSERT_EQ(per_dp.size(), 1u);
-  const auto& per_type = per_dp.front()->leaf_entries();
-  ASSERT_EQ(per_type.size(), 1u);
-  ASSERT_TRUE(per_type.count(BlockType::KV) == 1);
-  EXPECT_EQ(per_type.at(BlockType::KV).leaf->block_size(), 128);
-  EXPECT_EQ(per_type.at(BlockType::KV).leaf->num_total_blocks(), 127u);
+  const auto& host = *per_dp.front();
+  ASSERT_EQ(host.partition_entries().size(), 1u);
+  const auto* kv = host.leaf_of(BlockType::KV);
+  ASSERT_NE(kv, nullptr);
+  EXPECT_EQ(kv->block_size(), 128);
+  EXPECT_EQ(kv->num_total_blocks(), 127u);
 }
 
 TEST_F(CacheTierManagerTest, HostRestoreLeaseRetainsUsageUntilFinalRelease) {
@@ -954,12 +987,10 @@ TEST_F(CacheTierManagerTest, HostRestoreLeaseRetainsUsageUntilFinalRelease) {
                         std::nullopt,
                         /*transfer_coordinator=*/nullptr);
     const std::vector<int32_t> tokens(33, 41);
-    auto& host = CacheTierTestPeer::host_leaves(pool);
-    BlockManager* host_leaf = host.at(BlockType::KV).leaf;
-    BlockManager* device_leaf = CacheTierTestPeer::device_composite(pool)
-                                    ->leaf_entries()
-                                    .at(BlockType::KV)
-                                    .leaf;
+    const auto& host = CacheTierTestPeer::host_composite(pool);
+    BlockManager* host_leaf = host.leaf_of(BlockType::KV);
+    BlockManager* device_leaf =
+        CacheTierTestPeer::device_composite(pool)->leaf_of(BlockType::KV);
     seed_host_prefix(host_leaf, tokens);
     const size_t host_used = host_leaf->num_used_blocks();
     const size_t device_used = device_leaf->num_used_blocks();
@@ -1009,15 +1040,13 @@ TEST_F(CacheTierManagerTest, VmmOffloadPinsSourcePagesUntilCopyCompletes) {
                         coordinator);
     pool.reserve_virtual_memory_padding_blocks();
     EXPECT_EQ(pool.admission_capacity(/*dp_rank=*/0), 7u);
-    BlockManager* device_leaf = CacheTierTestPeer::device_composite(pool)
-                                    ->leaf_entries()
-                                    .at(BlockType::KV)
-                                    .leaf;
+    BlockManager* device_leaf =
+        CacheTierTestPeer::device_composite(pool)->leaf_of(BlockType::KV);
     EXPECT_EQ(device_leaf->num_used_blocks(), 0u);
     EXPECT_DOUBLE_EQ(device_leaf->kv_cache_utilization(), 0.0);
     EXPECT_DOUBLE_EQ(pool.kv_cache_utilization(), 0.0);
     BlockManager* host_leaf =
-        CacheTierTestPeer::host_leaves(pool).at(BlockType::KV).leaf;
+        CacheTierTestPeer::host_composite(pool).leaf_of(BlockType::KV);
     const std::vector<int32_t> tokens(25, 43);
     Sequence sequence = make_test_sequence(/*index=*/0, tokens);
     ASSERT_TRUE(pool.allocate(&sequence, tokens.size()));
@@ -1088,12 +1117,10 @@ TEST_F(CacheTierManagerTest,
                       std::nullopt,
                       std::make_shared<RecordingHostRestoreCoordinator>());
   pool.reserve_virtual_memory_padding_blocks();
-  BlockManager* device_leaf = CacheTierTestPeer::device_composite(pool)
-                                  ->leaf_entries()
-                                  .at(BlockType::KV)
-                                  .leaf;
+  BlockManager* device_leaf =
+      CacheTierTestPeer::device_composite(pool)->leaf_of(BlockType::KV);
   BlockManager* host_leaf =
-      CacheTierTestPeer::host_leaves(pool).at(BlockType::KV).leaf;
+      CacheTierTestPeer::host_composite(pool).leaf_of(BlockType::KV);
   const std::vector<int32_t> tokens(25, 47);
   seed_host_prefix(host_leaf, tokens);
   const size_t host_used = host_leaf->num_used_blocks();
@@ -1151,12 +1178,10 @@ TEST_F(CacheTierManagerTest,
                         std::nullopt,
                         coordinator);
     pool.reserve_virtual_memory_padding_blocks();
-    BlockManager* device_leaf = CacheTierTestPeer::device_composite(pool)
-                                    ->leaf_entries()
-                                    .at(BlockType::KV)
-                                    .leaf;
+    BlockManager* device_leaf =
+        CacheTierTestPeer::device_composite(pool)->leaf_of(BlockType::KV);
     BlockManager* host_leaf =
-        CacheTierTestPeer::host_leaves(pool).at(BlockType::KV).leaf;
+        CacheTierTestPeer::host_composite(pool).leaf_of(BlockType::KV);
     const std::vector<int32_t> tokens(25, 61);
     seed_host_prefix(host_leaf, tokens);
     Sequence sequence = make_test_sequence(/*index=*/0, tokens);
@@ -1210,7 +1235,7 @@ TEST_F(CacheTierManagerTest,
                       coordinator);
   const std::vector<int32_t> tokens(513, 71);
   BlockManager* host =
-      CacheTierTestPeer::host_leaves(pool).at(BlockType::KV).leaf;
+      CacheTierTestPeer::host_composite(pool).leaf_of(BlockType::KV);
   seed_host_prefix(host, tokens);
   Sequence sequence = make_test_sequence(/*index=*/0, tokens);
   ASSERT_TRUE(pool.allocate(&sequence, tokens.size()));
@@ -1243,8 +1268,8 @@ TEST_F(CacheTierManagerTest,
   KVCacheManager pool(
       options, 1, nullptr, std::nullopt, std::nullopt, transfer);
   std::vector<int32_t> tokens(257, 5);
-  seed_host_prefix(CacheTierTestPeer::host_leaves(pool).at(BlockType::KV).leaf,
-                   tokens);
+  seed_host_prefix(
+      CacheTierTestPeer::host_composite(pool).leaf_of(BlockType::KV), tokens);
   Sequence first = make_test_sequence(0, tokens);
   tokens.back() = 7;
   Sequence second = make_test_sequence(1, tokens);
@@ -1289,7 +1314,7 @@ TEST_F(CacheTierManagerTest,
   auto coordinator = std::make_shared<DeferredOffloadCoordinator>(2);
   KVCacheManager pool(
       options, 1, nullptr, std::nullopt, std::nullopt, coordinator);
-  const auto& host = CacheTierTestPeer::host_leaves(pool);
+  const auto& host = CacheTierTestPeer::host_composite(pool);
   const std::vector<int32_t> tokens(257, 31);
   Sequence seq = make_test_sequence(0, tokens);
   int32_t live_slot = -1;
@@ -1310,27 +1335,27 @@ TEST_F(CacheTierManagerTest,
     batch[0].process_sample_output(RawForwardOutput{},
                                    BatchOutputAction::RESERVE_PENDING);
     pool.scheduler_tasks()->run_ready();
-    EXPECT_EQ(host.at(BlockType::KV).leaf->num_blocks_in_prefix_cache(),
+    EXPECT_EQ(host.leaf_of(BlockType::KV)->num_blocks_in_prefix_cache(),
               chunk * 8);
-    EXPECT_EQ(host.at(BlockType::LINEAR).leaf->num_blocks_in_prefix_cache(),
+    EXPECT_EQ(host.leaf_of(BlockType::LINEAR)->num_blocks_in_prefix_cache(),
               0u);
     batch[0].process_sample_output(RawForwardOutput{},
                                    BatchOutputAction::COMMIT_PENDING);
     pool.scheduler_tasks()->run_ready();
-    EXPECT_EQ(host.at(BlockType::KV).leaf->num_blocks_in_prefix_cache(),
+    EXPECT_EQ(host.leaf_of(BlockType::KV)->num_blocks_in_prefix_cache(),
               chunk * 8);
     coordinator->finish_writeback(0);
     pool.scheduler_tasks()->run_ready();
-    EXPECT_EQ(host.at(BlockType::KV).leaf->num_blocks_in_prefix_cache(),
+    EXPECT_EQ(host.leaf_of(BlockType::KV)->num_blocks_in_prefix_cache(),
               chunk * 8);
     coordinator->finish_writeback(1);
     pool.scheduler_tasks()->run_ready();
-    EXPECT_EQ(host.at(BlockType::KV).leaf->num_blocks_in_prefix_cache(),
+    EXPECT_EQ(host.leaf_of(BlockType::KV)->num_blocks_in_prefix_cache(),
               (chunk + 1) * 8);
-    EXPECT_EQ(host.at(BlockType::LINEAR).leaf->num_blocks_in_prefix_cache(),
+    EXPECT_EQ(host.leaf_of(BlockType::LINEAR)->num_blocks_in_prefix_cache(),
               chunk);
   }
-  auto checkpoints = host.at(BlockType::LINEAR).leaf->prefix_cache_entries();
+  auto checkpoints = host.leaf_of(BlockType::LINEAR)->prefix_cache_entries();
   ASSERT_EQ(checkpoints.size(), 1u);
   EXPECT_EQ(checkpoints.front().hash, seq.linear_state_hashes()[0]);
   pool.deallocate_without_cache(&seq);
@@ -1343,7 +1368,7 @@ TEST_F(CacheTierManagerTest, BatchRestoresOnlyItsSequencesAndRetiresEachLease) {
   options.num_blocks(16).host_num_blocks(8);
   KVCacheManager pool(
       options, /*dp_size=*/1, nullptr, std::nullopt, std::nullopt, transfer);
-  auto* host = CacheTierTestPeer::host_leaves(pool).at(BlockType::KV).leaf;
+  auto* host = CacheTierTestPeer::host_composite(pool).leaf_of(BlockType::KV);
   auto* device =
       CacheTierTestPeer::device_composite(pool)->leaf_of(BlockType::KV);
   const std::vector<int32_t> keep_tokens(129, 3), cancel_tokens(129, 5),
@@ -1415,7 +1440,7 @@ TEST_F(CacheTierManagerTest, HostRestorePlanRetiresOnceAndCanOutliveItsBatch) {
                       std::nullopt,
                       transfers);
   std::vector<int32_t> tokens(129, 37);
-  auto* host = CacheTierTestPeer::host_leaves(pool).at(BlockType::KV).leaf;
+  auto* host = CacheTierTestPeer::host_composite(pool).leaf_of(BlockType::KV);
   seed_host_prefix(host, tokens);
   Sequence sequence = make_test_sequence(0, tokens);
   ASSERT_TRUE(pool.allocate(&sequence, tokens.size()));
@@ -1461,7 +1486,7 @@ TEST_F(CacheTierManagerTest,
                       coordinator);
   const std::vector<int32_t> tokens(513, 73);
   BlockManager* host =
-      CacheTierTestPeer::host_leaves(pool).at(BlockType::KV).leaf;
+      CacheTierTestPeer::host_composite(pool).leaf_of(BlockType::KV);
   seed_host_prefix(host, tokens);
   Sequence sequence = make_test_sequence(/*index=*/0, tokens);
   ASSERT_TRUE(pool.allocate(&sequence, tokens.size()));
@@ -1501,12 +1526,10 @@ TEST_F(CacheTierManagerTest, VmmRestoreCompletionPublishesOnlyRestoredTokens) {
                       std::nullopt,
                       coordinator);
   pool.reserve_virtual_memory_padding_blocks();
-  BlockManager* device_leaf = CacheTierTestPeer::device_composite(pool)
-                                  ->leaf_entries()
-                                  .at(BlockType::KV)
-                                  .leaf;
+  BlockManager* device_leaf =
+      CacheTierTestPeer::device_composite(pool)->leaf_of(BlockType::KV);
   BlockManager* host_leaf =
-      CacheTierTestPeer::host_leaves(pool).at(BlockType::KV).leaf;
+      CacheTierTestPeer::host_composite(pool).leaf_of(BlockType::KV);
   const std::vector<int32_t> tokens(25, 67);
   seed_host_prefix(host_leaf, std::vector<int32_t>(17, 67));
   Sequence sequence = make_test_sequence(/*index=*/0, tokens);
@@ -1544,12 +1567,10 @@ TEST_F(CacheTierManagerTest,
                       std::nullopt,
                       coordinator);
   pool.reserve_virtual_memory_padding_blocks();
-  BlockManager* device_leaf = CacheTierTestPeer::device_composite(pool)
-                                  ->leaf_entries()
-                                  .at(BlockType::KV)
-                                  .leaf;
+  BlockManager* device_leaf =
+      CacheTierTestPeer::device_composite(pool)->leaf_of(BlockType::KV);
   BlockManager* host_leaf =
-      CacheTierTestPeer::host_leaves(pool).at(BlockType::KV).leaf;
+      CacheTierTestPeer::host_composite(pool).leaf_of(BlockType::KV);
   const std::vector<int32_t> tokens(25, 59);
   seed_host_prefix(host_leaf, tokens);
 
@@ -1618,9 +1639,9 @@ TEST_F(CacheTierManagerTest, VmmChunkGrowthOffloadsEachCompletedBlockOnce) {
     coordinator->finish_worker(0, true);
     pool.scheduler_tasks()->run_ready();
     EXPECT_FALSE(pool.has_pending_async_block_release());
-    EXPECT_EQ(CacheTierTestPeer::host_leaves(pool)
-                  .at(BlockType::KV)
-                  .leaf->num_blocks_in_prefix_cache(),
+    EXPECT_EQ(CacheTierTestPeer::host_composite(pool)
+                  .leaf_of(BlockType::KV)
+                  ->num_blocks_in_prefix_cache(),
               3u);
   }
   EXPECT_EQ(allocator.mapped_pages(), 0u);
@@ -1825,23 +1846,26 @@ TEST_F(CacheTierManagerTest, TypedLayoutHasSwaC4C128HostLeaves) {
                       /*transfer_coordinator=*/nullptr);
   const auto& per_dp = CacheTierTestPeer::host_block_managers(pool);
   ASSERT_EQ(per_dp.size(), 1u);
-  const auto& per_type = per_dp.front()->leaf_entries();
-  ASSERT_EQ(per_type.size(), 3u);
+  const auto& host = *per_dp.front();
+  ASSERT_EQ(host.partition_entries().size(), 3u);
 
   // SWA: gap-tolerant leaf with the base block size.
-  ASSERT_TRUE(per_type.count(BlockType::SWA) == 1);
-  EXPECT_EQ(per_type.at(BlockType::SWA).leaf->block_size(), 128);
-  EXPECT_EQ(per_type.at(BlockType::SWA).leaf->num_total_blocks(), 511u);
+  const auto* swa = host.leaf_of(BlockType::SWA);
+  ASSERT_NE(swa, nullptr);
+  EXPECT_EQ(swa->block_size(), 128);
+  EXPECT_EQ(swa->num_total_blocks(), 511u);
 
   // C4: block_size = base * 4.
-  ASSERT_TRUE(per_type.count(BlockType::C4) == 1);
-  EXPECT_EQ(per_type.at(BlockType::C4).leaf->block_size(), 128 * 4);
-  EXPECT_EQ(per_type.at(BlockType::C4).leaf->num_total_blocks(), 127u);
+  const auto* c4 = host.leaf_of(BlockType::C4);
+  ASSERT_NE(c4, nullptr);
+  EXPECT_EQ(c4->block_size(), 128 * 4);
+  EXPECT_EQ(c4->num_total_blocks(), 127u);
 
   // C128: block_size = base * 128.
-  ASSERT_TRUE(per_type.count(BlockType::C128) == 1);
-  EXPECT_EQ(per_type.at(BlockType::C128).leaf->block_size(), 128 * 128);
-  EXPECT_EQ(per_type.at(BlockType::C128).leaf->num_total_blocks(), 15u);
+  const auto* c128 = host.leaf_of(BlockType::C128);
+  ASSERT_NE(c128, nullptr);
+  EXPECT_EQ(c128->block_size(), 128 * 128);
+  EXPECT_EQ(c128->num_total_blocks(), 15u);
 }
 
 // Multi-DP: each DP rank owns its own host leaf triplet with fresh block-id
@@ -1857,11 +1881,10 @@ TEST_F(CacheTierManagerTest, TypedLayoutHasPerDpRankLeaves) {
   const auto& per_dp = CacheTierTestPeer::host_block_managers(pool);
   ASSERT_EQ(per_dp.size(), static_cast<size_t>(kDpSize));
   for (const auto& composite : per_dp) {
-    const auto& per_type = composite->leaf_entries();
-    EXPECT_EQ(per_type.size(), 3u);
-    EXPECT_TRUE(per_type.count(BlockType::SWA) == 1);
-    EXPECT_TRUE(per_type.count(BlockType::C4) == 1);
-    EXPECT_TRUE(per_type.count(BlockType::C128) == 1);
+    EXPECT_EQ(composite->partition_entries().size(), 3u);
+    EXPECT_NE(composite->leaf_of(BlockType::SWA), nullptr);
+    EXPECT_NE(composite->leaf_of(BlockType::C4), nullptr);
+    EXPECT_NE(composite->leaf_of(BlockType::C128), nullptr);
   }
 }
 
@@ -1875,18 +1898,21 @@ TEST_F(CacheTierManagerTest, DecodeTypedLayoutKeepsSwaHostLeafForOffloadOnly) {
                       std::nullopt,
                       /*transfer_coordinator=*/nullptr);
 
-  const auto& per_type = CacheTierTestPeer::host_leaves(pool);
-  ASSERT_EQ(per_type.size(), 3u);
-  ASSERT_TRUE(per_type.count(BlockType::SWA) == 1);
-  ASSERT_TRUE(per_type.count(BlockType::C4) == 1);
-  ASSERT_TRUE(per_type.count(BlockType::C128) == 1);
+  const auto& host = CacheTierTestPeer::host_composite(pool);
+  ASSERT_EQ(host.partition_entries().size(), 3u);
+  const auto* swa = host.leaf_of(BlockType::SWA);
+  ASSERT_NE(swa, nullptr);
+  const auto* c4 = host.leaf_of(BlockType::C4);
+  ASSERT_NE(c4, nullptr);
+  const auto* c128 = host.leaf_of(BlockType::C128);
+  ASSERT_NE(c128, nullptr);
 
   // Decode never probes or restores Host SWA, but it still needs an SWA Host
   // destination so completed decode blocks can be offloaded. Compressed leaves
   // continue to participate in prefix matching.
-  EXPECT_FALSE(per_type.at(BlockType::SWA).supports_prefix_cache);
-  EXPECT_TRUE(per_type.at(BlockType::C4).supports_prefix_cache);
-  EXPECT_TRUE(per_type.at(BlockType::C128).supports_prefix_cache);
+  EXPECT_FALSE(swa->options().enable_prefix_cache());
+  EXPECT_TRUE(c4->options().enable_prefix_cache());
+  EXPECT_TRUE(c128->options().enable_prefix_cache());
 }
 
 TEST_F(CacheTierManagerTest, DecodeTypedLayoutProbesOnlyDeviceC4C128) {
@@ -1902,12 +1928,12 @@ TEST_F(CacheTierManagerTest, DecodeTypedLayoutProbesOnlyDeviceC4C128) {
   std::vector<int32_t> tokens(kPromptTokens, 83);
 
   CompositeBlockManager* device = CacheTierTestPeer::device_composite(pool);
-  auto& host = CacheTierTestPeer::host_leaves(pool);
-  seed_host_prefix(device->leaf_entries().at(BlockType::C4).leaf, tokens);
-  seed_host_prefix(device->leaf_entries().at(BlockType::C128).leaf, tokens);
-  seed_host_prefix(host.at(BlockType::SWA).leaf, tokens);
-  seed_host_prefix(host.at(BlockType::C4).leaf, tokens);
-  seed_host_prefix(host.at(BlockType::C128).leaf, tokens);
+  const auto& host = CacheTierTestPeer::host_composite(pool);
+  seed_host_prefix(device->leaf_of(BlockType::C4), tokens);
+  seed_host_prefix(device->leaf_of(BlockType::C128), tokens);
+  seed_host_prefix(host.leaf_of(BlockType::SWA), tokens);
+  seed_host_prefix(host.leaf_of(BlockType::C4), tokens);
+  seed_host_prefix(host.leaf_of(BlockType::C128), tokens);
 
   Sequence sequence = make_test_sequence(/*index=*/0, tokens);
   sequence.kv_state().set_kv_cache_tokens_num(kPromptTokens);
@@ -1957,10 +1983,10 @@ TEST_F(CacheTierManagerTest, AllocateSharedMountsMatchesWithoutH2d) {
                       std::nullopt,
                       /*transfer_coordinator=*/nullptr);
   std::vector<int32_t> tokens(kPromptTokens, 5);
-  auto& host_leaves = CacheTierTestPeer::host_leaves(pool);
-  seed_host_prefix(host_leaves.at(BlockType::SWA).leaf, tokens);
-  seed_host_prefix(host_leaves.at(BlockType::C4).leaf, tokens);
-  seed_host_prefix(host_leaves.at(BlockType::C128).leaf, tokens);
+  const auto& host = CacheTierTestPeer::host_composite(pool);
+  seed_host_prefix(host.leaf_of(BlockType::SWA), tokens);
+  seed_host_prefix(host.leaf_of(BlockType::C4), tokens);
+  seed_host_prefix(host.leaf_of(BlockType::C128), tokens);
 
   Sequence sequence = make_test_sequence(/*index=*/0, tokens);
   pool.allocate_shared(&sequence);
@@ -1984,10 +2010,10 @@ TEST_F(CacheTierManagerTest, AllocateSharedAdvertisesC128AlignedCopyUnits) {
                       std::nullopt,
                       /*transfer_coordinator=*/nullptr);
   std::vector<int32_t> tokens(kPromptTokens, 6);
-  auto& host = CacheTierTestPeer::host_leaves(pool);
-  seed_host_prefix(host.at(BlockType::SWA).leaf, tokens);
-  seed_host_prefix(host.at(BlockType::C4).leaf, tokens);
-  seed_host_prefix(host.at(BlockType::C128).leaf, tokens);
+  const auto& host = CacheTierTestPeer::host_composite(pool);
+  seed_host_prefix(host.leaf_of(BlockType::SWA), tokens);
+  seed_host_prefix(host.leaf_of(BlockType::C4), tokens);
+  seed_host_prefix(host.leaf_of(BlockType::C128), tokens);
 
   Sequence sequence = make_test_sequence(/*index=*/0, tokens);
   pool.allocate_shared(&sequence);
@@ -2020,6 +2046,92 @@ TEST_F(CacheTierManagerTest, AllocateSharedAdvertisesC128AlignedCopyUnits) {
   pool.deallocate(&sequence);
 }
 
+TEST_F(CacheTierManagerTest,
+       V41RestoresOffloadedSourceCheckpointAndCancelsLoad) {
+  const auto options = make_v41_cache_options();
+  auto transfers = std::make_shared<DeferredOffloadCoordinator>();
+  KVCacheManager pool(
+      options, 1, nullptr, std::nullopt, std::nullopt, transfers);
+  const std::vector<int32_t> tokens(769, 19);
+  Sequence producer = make_test_sequence(0, tokens);
+  ASSERT_TRUE(pool.allocate(&producer, 512));
+  producer.kv_state().set_kv_cache_tokens_num(512);
+  pool.deallocate(&producer);
+  // Two checkpoints, each with two C1 pages, one C2 page and one window.
+  ASSERT_EQ(CacheTierTestPeer::pending_offload_pair_count(pool), 8u);
+  pool.transfer_blocks();
+  transfers->finish_worker(0, true);
+  pool.scheduler_tasks()->run_ready();
+  ASSERT_TRUE(pool.evict_device_prefix_cache());
+
+  Sequence first = make_test_sequence(1, tokens);
+  Sequence second = make_test_sequence(2, tokens);
+  pool.allocate_shared(&first);
+  pool.allocate_shared(&second);
+  ASSERT_EQ(first.host_kv_state().kv_cache_tokens_num(), 512u);
+  EXPECT_FALSE(first.host_kv_state().swa_replay_start());
+  PrefillRestoreEstimate estimate;
+  EXPECT_EQ(pool.estimate_host_cache_restore(&first, estimate).copy_units, 2u);
+  EXPECT_EQ(pool.estimate_host_cache_restore(&second, estimate).copy_units, 0u);
+  pool.deallocate(&second);
+
+  ASSERT_TRUE(pool.allocate(&first, 640));
+  const auto& decoder = options.cache_tables()->decoder_window()->partition_id;
+  EXPECT_EQ(first.host_kv_state().num_blocks(decoder), 0u);
+  EXPECT_EQ(first.kv_state().view(decoder).resident_blocks, 1u);
+  EXPECT_EQ(first.kv_state().kv_cache_tokens_num(), 512u);
+  const auto copies = CacheTierTestPeer::pending_load_infos(pool);
+  EXPECT_EQ(
+      std::ranges::count(copies, BlockType::C1, &BlockTransferInfo::block_type),
+      4);
+  EXPECT_EQ(
+      std::ranges::count(copies, BlockType::C2, &BlockTransferInfo::block_type),
+      2);
+  EXPECT_EQ(std::ranges::count(
+                copies, BlockType::SWA, &BlockTransferInfo::block_type),
+            1);
+  pool.deallocate(&first);
+  EXPECT_TRUE(CacheTierTestPeer::pending_load_infos(pool).empty());
+  EXPECT_FALSE(pool.has_pending_async_block_release());
+  Sequence retry = make_test_sequence(3, tokens);
+  pool.allocate_shared(&retry);
+  EXPECT_EQ(retry.kv_state().kv_cache_tokens_num(), 0u);
+  EXPECT_EQ(retry.host_kv_state().kv_cache_tokens_num(), 512u);
+  pool.deallocate(&retry);
+}
+
+TEST_F(CacheTierManagerTest, V41RequiresBothHistoriesAndTheSelectedWindow) {
+  const auto options = make_v41_cache_options();
+  KVCacheManager pool(options);
+  const std::vector<int32_t> tokens(1409, 13);
+  const auto& host = CacheTierTestPeer::host_composite(pool);
+  seed_host_prefix(host.leaf_of(BlockType::C1), tokens);
+  seed_host_prefix(host.leaf_of(BlockType::C2), std::vector<int32_t>(1024, 13));
+  // At 1280 the C2 history is incomplete. Both 1024 and the copy-budget
+  // boundary at 512 lack a window, so each selection must step back.
+  auto* window = host.leaf_of(BlockType::SWA);
+  auto blocks = window->allocate(3);
+  ASSERT_EQ(blocks.size(), 3u);
+  std::vector<Block> sparse(10);
+  sparse[1] = std::move(blocks[0]);
+  sparse[5] = std::move(blocks[1]);
+  sparse[9] = std::move(blocks[2]);
+  window->cache(tokens, sparse);
+  window->deallocate(sparse);
+
+  Sequence sequence = make_test_sequence(0, tokens);
+  pool.allocate_shared(&sequence);
+  ASSERT_EQ(sequence.kv_cache_tokens_num(), 768u);
+  const auto selected = pool.select_host_cache_restore(&sequence, 2);
+  EXPECT_EQ(selected.restore_target_tokens, 256u);
+  EXPECT_EQ(selected.copy_units, 1u);
+  pool.trim_host_cache(&sequence, selected);
+  ASSERT_TRUE(pool.allocate(&sequence, 384));
+  EXPECT_EQ(sequence.kv_state().kv_cache_tokens_num(), 256u);
+  EXPECT_EQ(CacheTierTestPeer::pending_load_infos(pool).size(), 4u);
+  pool.deallocate(&sequence);
+}
+
 TEST_F(CacheTierManagerTest, SuccessfulAllocateBuildsTypedC128AlignedH2dPlan) {
   constexpr size_t kPromptTokens = 20001;
   constexpr size_t kSafeHitTokens = 16384;
@@ -2031,10 +2143,10 @@ TEST_F(CacheTierManagerTest, SuccessfulAllocateBuildsTypedC128AlignedH2dPlan) {
                       /*transfer_coordinator=*/nullptr);
   std::vector<int32_t> tokens(kPromptTokens, 7);
 
-  auto& host_leaves = CacheTierTestPeer::host_leaves(pool);
-  seed_host_prefix(host_leaves.at(BlockType::SWA).leaf, tokens);
-  seed_host_prefix(host_leaves.at(BlockType::C4).leaf, tokens);
-  seed_host_prefix(host_leaves.at(BlockType::C128).leaf, tokens);
+  const auto& host = CacheTierTestPeer::host_composite(pool);
+  seed_host_prefix(host.leaf_of(BlockType::SWA), tokens);
+  seed_host_prefix(host.leaf_of(BlockType::C4), tokens);
+  seed_host_prefix(host.leaf_of(BlockType::C128), tokens);
 
   Sequence sequence = make_test_sequence(/*index=*/0, tokens);
   ASSERT_TRUE(allocate_with_host_cache_budget(
@@ -2097,9 +2209,9 @@ TEST_F(CacheTierManagerTest, MissingHostHistoryDisablesPartialPrefixRestore) {
       {{BlockType::SWA, 512}, {BlockType::C128, 16}});
   KVCacheManager pool(options, /*dp_size=*/1);
   const std::vector<int32_t> tokens(16385, 17);
-  const auto& host = CacheTierTestPeer::host_leaves(pool);
-  seed_host_prefix(host.at(BlockType::SWA).leaf, tokens);
-  seed_host_prefix(host.at(BlockType::C128).leaf, tokens);
+  const auto& host = CacheTierTestPeer::host_composite(pool);
+  seed_host_prefix(host.leaf_of(BlockType::SWA), tokens);
+  seed_host_prefix(host.leaf_of(BlockType::C128), tokens);
 
   Sequence sequence = make_test_sequence(/*index=*/0, tokens);
   pool.allocate_shared(&sequence);
@@ -2120,10 +2232,10 @@ TEST_F(CacheTierManagerTest, IncompleteTiersDoNotCombineIntoHostRestore) {
   std::vector<int32_t> tokens(kPromptTokens, 17);
 
   CompositeBlockManager* device = CacheTierTestPeer::device_composite(pool);
-  auto& host = CacheTierTestPeer::host_leaves(pool);
-  seed_host_prefix(device->leaf_entries().at(BlockType::C4).leaf, tokens);
-  seed_host_prefix(device->leaf_entries().at(BlockType::C128).leaf, tokens);
-  seed_host_prefix(host.at(BlockType::SWA).leaf, tokens);
+  const auto& host = CacheTierTestPeer::host_composite(pool);
+  seed_host_prefix(device->leaf_of(BlockType::C4), tokens);
+  seed_host_prefix(device->leaf_of(BlockType::C128), tokens);
+  seed_host_prefix(host.leaf_of(BlockType::SWA), tokens);
 
   Sequence sequence = make_test_sequence(/*index=*/0, tokens);
   pool.allocate_shared(&sequence);
@@ -2166,16 +2278,15 @@ TEST_F(CacheTierManagerTest,
   // Model an HBM prefix retained after a failed allocation, while the released
   // Host tier still needs a fresh probe. Every typed leaf must cover the same
   // C128-aligned prefix for the shared-token cursor to be meaningful.
-  auto& device_leaves = device->leaf_entries();
   sequence.kv_state().mount_composite_shared(
       BlockType::SWA,
-      device_leaves.at(BlockType::SWA).leaf->allocate(kSharedTokens / 128));
+      device->leaf_of(BlockType::SWA)->allocate(kSharedTokens / 128));
   sequence.kv_state().mount_composite_shared(
       BlockType::C4,
-      device_leaves.at(BlockType::C4).leaf->allocate(kSharedTokens / 512));
+      device->leaf_of(BlockType::C4)->allocate(kSharedTokens / 512));
   sequence.kv_state().mount_composite_shared(
       BlockType::C128,
-      device_leaves.at(BlockType::C128).leaf->allocate(kSharedTokens / 16384));
+      device->leaf_of(BlockType::C128)->allocate(kSharedTokens / 16384));
   sequence.kv_state().set_kv_cache_tokens_num(kSharedTokens);
   sequence.kv_state().set_prefix_cache_matched();
   ASSERT_EQ(sequence.kv_state().kv_cache_tokens_num(), kSharedTokens);
@@ -2201,8 +2312,8 @@ TEST_F(CacheTierManagerTest, FlatKvRestoreBudgetRemainsBlockLinear) {
                       std::nullopt,
                       std::make_shared<RecordingHostRestoreCoordinator>());
   std::vector<int32_t> tokens(kPromptTokens, 23);
-  auto& host = CacheTierTestPeer::host_leaves(pool);
-  seed_host_prefix(host.at(BlockType::KV).leaf, tokens);
+  const auto& host = CacheTierTestPeer::host_composite(pool);
+  seed_host_prefix(host.leaf_of(BlockType::KV), tokens);
 
   Sequence sequence = make_test_sequence(/*index=*/0, tokens);
   pool.allocate_shared(&sequence);
@@ -2236,8 +2347,8 @@ TEST_F(CacheTierManagerTest, ZeroCopyRestoreTargetDoesNotReprobeHostCache) {
                       std::nullopt,
                       /*transfer_coordinator=*/nullptr);
   std::vector<int32_t> tokens(kPromptTokens, 67);
-  auto& host = CacheTierTestPeer::host_leaves(pool);
-  seed_host_prefix(host.at(BlockType::KV).leaf, tokens);
+  const auto& host = CacheTierTestPeer::host_composite(pool);
+  seed_host_prefix(host.leaf_of(BlockType::KV), tokens);
 
   Sequence sequence = make_test_sequence(/*index=*/0, tokens);
   pool.allocate_shared(&sequence);
@@ -2265,7 +2376,7 @@ TEST_F(CacheTierManagerTest, FailedHostGrowthStillRestoresExistingPrefix) {
                       std::make_shared<RecordingHostRestoreCoordinator>());
   std::vector<int32_t> tokens(257, 23);
   BlockManager* host_leaf =
-      CacheTierTestPeer::host_leaves(pool).at(BlockType::KV).leaf;
+      CacheTierTestPeer::host_composite(pool).leaf_of(BlockType::KV);
   seed_host_prefix(host_leaf, tokens);
   Sequence sequence = make_test_sequence(0, tokens);
 
@@ -2308,8 +2419,8 @@ TEST_F(CacheTierManagerTest, FailedHbmAllocationDoesNotQueueH2d) {
                       std::nullopt,
                       /*transfer_coordinator=*/nullptr);
   std::vector<int32_t> tokens(kPromptTokens, 29);
-  auto& host = CacheTierTestPeer::host_leaves(pool);
-  seed_host_prefix(host.at(BlockType::KV).leaf, tokens);
+  const auto& host = CacheTierTestPeer::host_composite(pool);
+  seed_host_prefix(host.leaf_of(BlockType::KV), tokens);
 
   Sequence sequence = make_test_sequence(/*index=*/0, tokens);
   pool.allocate_shared(&sequence);
@@ -2336,8 +2447,8 @@ TEST_F(CacheTierManagerTest, ExistingBlocksSkipHostCacheRematch) {
                       std::nullopt,
                       std::make_shared<RecordingHostRestoreCoordinator>());
   std::vector<int32_t> tokens(kPromptTokens, 31);
-  auto& host = CacheTierTestPeer::host_leaves(pool);
-  seed_host_prefix(host.at(BlockType::KV).leaf, tokens);
+  const auto& host = CacheTierTestPeer::host_composite(pool);
+  seed_host_prefix(host.leaf_of(BlockType::KV), tokens);
 
   Sequence sequence = make_test_sequence(/*index=*/0, tokens);
   pool.allocate_shared(&sequence);
@@ -2373,8 +2484,8 @@ TEST_F(CacheTierManagerTest, ExistingHostBlocksSkipPrefixRematch) {
                       std::nullopt,
                       /*transfer_coordinator=*/nullptr);
   std::vector<int32_t> tokens(kPromptTokens, 43);
-  auto& host = CacheTierTestPeer::host_leaves(pool);
-  seed_host_prefix(host.at(BlockType::KV).leaf,
+  const auto& host = CacheTierTestPeer::host_composite(pool);
+  seed_host_prefix(host.leaf_of(BlockType::KV),
                    std::vector<int32_t>(tokens.begin(),
                                         tokens.begin() + kInitialCachedTokens));
 
@@ -2384,7 +2495,7 @@ TEST_F(CacheTierManagerTest, ExistingHostBlocksSkipPrefixRematch) {
   ASSERT_TRUE(sequence.host_kv_state().has_any_blocks());
   ASSERT_EQ(sequence.kv_cache_tokens_num(), kInitialCachedTokens);
 
-  seed_host_prefix(host.at(BlockType::KV).leaf, tokens);
+  seed_host_prefix(host.leaf_of(BlockType::KV), tokens);
   pool.allocate_shared(&sequence);
   EXPECT_EQ(sequence.kv_cache_tokens_num(), kInitialCachedTokens);
   EXPECT_EQ(sequence.host_kv_state().num_blocks(BlockType::KV), 1u);
@@ -2407,7 +2518,7 @@ TEST_F(CacheTierManagerTest, ExistingBlocksSkipHbmPrefixRematch) {
   sequence.kv_state().set_kv_cache_tokens_num(/*num=*/768);
 
   CompositeBlockManager* device = CacheTierTestPeer::device_composite(pool);
-  seed_host_prefix(device->leaf_entries().at(BlockType::KV).leaf,
+  seed_host_prefix(device->leaf_of(BlockType::KV),
                    std::vector<int32_t>(tokens.begin(), tokens.begin() + 1280));
 
   pool.allocate_shared(&sequence);
@@ -2428,10 +2539,10 @@ TEST_F(CacheTierManagerTest, HbmAllocationFailureDoesNotQueueH2d) {
                       std::nullopt,
                       /*transfer_coordinator=*/nullptr);
   std::vector<int32_t> tokens(kPromptTokens, 11);
-  auto& host_leaves = CacheTierTestPeer::host_leaves(pool);
-  seed_host_prefix(host_leaves.at(BlockType::SWA).leaf, tokens);
-  seed_host_prefix(host_leaves.at(BlockType::C4).leaf, tokens);
-  seed_host_prefix(host_leaves.at(BlockType::C128).leaf, tokens);
+  const auto& host = CacheTierTestPeer::host_composite(pool);
+  seed_host_prefix(host.leaf_of(BlockType::SWA), tokens);
+  seed_host_prefix(host.leaf_of(BlockType::C4), tokens);
+  seed_host_prefix(host.leaf_of(BlockType::C128), tokens);
 
   CompositeBlockManager* device = CacheTierTestPeer::device_composite(pool);
   std::vector<Block> exhausted_c128 =
@@ -2656,10 +2767,10 @@ TEST_F(CacheTierManagerTest, H2dRestoreIsPublishedOnlyAfterCopyCompletion) {
                       std::nullopt,
                       std::make_shared<RecordingHostRestoreCoordinator>());
   std::vector<int32_t> tokens(kPromptTokens, 13);
-  auto& host_leaves = CacheTierTestPeer::host_leaves(pool);
-  seed_host_prefix(host_leaves.at(BlockType::SWA).leaf, tokens);
-  seed_host_prefix(host_leaves.at(BlockType::C4).leaf, tokens);
-  seed_host_prefix(host_leaves.at(BlockType::C128).leaf, tokens);
+  const auto& host = CacheTierTestPeer::host_composite(pool);
+  seed_host_prefix(host.leaf_of(BlockType::SWA), tokens);
+  seed_host_prefix(host.leaf_of(BlockType::C4), tokens);
+  seed_host_prefix(host.leaf_of(BlockType::C128), tokens);
 
   Sequence restored = make_test_sequence(/*index=*/0, tokens);
   ASSERT_TRUE(allocate_with_host_cache_budget(
@@ -2702,10 +2813,10 @@ TEST_F(CacheTierManagerTest,
                       std::nullopt,
                       /*transfer_coordinator=*/nullptr);
   std::vector<int32_t> tokens(kPromptTokens, 47);
-  auto& host_leaves = CacheTierTestPeer::host_leaves(pool);
-  seed_host_prefix(host_leaves.at(BlockType::SWA).leaf, tokens);
-  seed_host_prefix(host_leaves.at(BlockType::C4).leaf, tokens);
-  seed_host_prefix(host_leaves.at(BlockType::C128).leaf, tokens);
+  const auto& host = CacheTierTestPeer::host_composite(pool);
+  seed_host_prefix(host.leaf_of(BlockType::SWA), tokens);
+  seed_host_prefix(host.leaf_of(BlockType::C4), tokens);
+  seed_host_prefix(host.leaf_of(BlockType::C128), tokens);
 
   Sequence sequence = make_test_sequence(/*index=*/0, tokens);
   pool.allocate_shared(&sequence);
@@ -2717,7 +2828,7 @@ TEST_F(CacheTierManagerTest,
   ASSERT_TRUE(pool.allocate(&sequence, kTargetTokens));
 
   const auto* device = CacheTierTestPeer::device_composite(pool);
-  const BlockManager* swa_leaf = device->leaf_entries().at(BlockType::SWA).leaf;
+  const BlockManager* swa_leaf = device->leaf_of(BlockType::SWA);
   const size_t blocks_per_window = swa_leaf->options().swa_blocks_per_seq();
   const size_t chunk_blocks = kChunkTokens / swa_leaf->block_size();
   EXPECT_EQ(count_valid_blocks(sequence.kv_state().blocks(BlockType::SWA)),
@@ -2764,8 +2875,8 @@ TEST_F(CacheTierManagerTest,
                       std::nullopt,
                       std::make_shared<RecordingHostRestoreCoordinator>());
   std::vector<int32_t> tokens(kPromptTokens, 37);
-  auto& host = CacheTierTestPeer::host_leaves(pool);
-  seed_host_prefix(host.at(BlockType::KV).leaf, tokens);
+  const auto& host = CacheTierTestPeer::host_composite(pool);
+  seed_host_prefix(host.leaf_of(BlockType::KV), tokens);
 
   Sequence sequence = make_test_sequence(/*index=*/0, tokens);
   pool.allocate_shared(&sequence);
@@ -2794,9 +2905,9 @@ TEST_F(CacheTierManagerTest, H2dPreservesPublishedPrefixUntilCopyCompletion) {
                         std::nullopt,
                         std::make_shared<RecordingHostRestoreCoordinator>());
     const std::vector<int32_t> tokens(kPromptTokens, 41);
-    const auto& host_leaves = CacheTierTestPeer::host_leaves(pool);
+    const auto& host = CacheTierTestPeer::host_composite(pool);
     seed_host_prefix(
-        host_leaves.at(BlockType::KV).leaf,
+        host.leaf_of(BlockType::KV),
         std::vector<int32_t>(tokens.begin(),
                              tokens.begin() + kHostCachedTokens + 1));
 
@@ -2862,8 +2973,8 @@ TEST_F(CacheTierManagerTest, H2dUsesSequenceDpRank) {
                       std::nullopt,
                       nullptr);
   const std::vector<int32_t> tokens(kPromptTokens, 43);
-  const auto& host_leaves = CacheTierTestPeer::host_leaves(pool, 1);
-  seed_host_prefix(host_leaves.at(BlockType::KV).leaf, tokens);
+  const auto& host = CacheTierTestPeer::host_composite(pool, 1);
+  seed_host_prefix(host.leaf_of(BlockType::KV), tokens);
 
   auto request = make_test_request(tokens);
   Sequence* sequence = request->sequences().front().get();
@@ -2900,10 +3011,10 @@ TEST_F(CacheTierManagerTest,
   std::vector<int32_t> first_tokens(kPromptTokens, 41);
   std::vector<int32_t> second_tokens = first_tokens;
   second_tokens.back() = 43;
-  auto& host_leaves = CacheTierTestPeer::host_leaves(pool);
-  seed_host_prefix(host_leaves.at(BlockType::SWA).leaf, first_tokens);
-  seed_host_prefix(host_leaves.at(BlockType::C4).leaf, first_tokens);
-  seed_host_prefix(host_leaves.at(BlockType::C128).leaf, first_tokens);
+  const auto& host = CacheTierTestPeer::host_composite(pool);
+  seed_host_prefix(host.leaf_of(BlockType::SWA), first_tokens);
+  seed_host_prefix(host.leaf_of(BlockType::C4), first_tokens);
+  seed_host_prefix(host.leaf_of(BlockType::C128), first_tokens);
 
   Sequence first = make_test_sequence(/*index=*/0, first_tokens);
   Sequence second = make_test_sequence(/*index=*/1, second_tokens);
@@ -2933,25 +3044,25 @@ TEST_F(CacheTierManagerTest, IncompleteDevicePrefixRequiresFullHostCopyUnit) {
                       /*transfer_coordinator=*/nullptr);
   std::vector<int32_t> tokens(kPromptTokens, 53);
   CompositeBlockManager* device = CacheTierTestPeer::device_composite(pool);
-  auto& host = CacheTierTestPeer::host_leaves(pool);
+  const auto& host = CacheTierTestPeer::host_composite(pool);
 
   seed_host_prefix(
-      device->leaf_entries().at(BlockType::SWA).leaf,
+      device->leaf_of(BlockType::SWA),
       std::vector<int32_t>(tokens.begin(), tokens.begin() + 16384));
   seed_host_prefix(
-      device->leaf_entries().at(BlockType::C4).leaf,
+      device->leaf_of(BlockType::C4),
       std::vector<int32_t>(tokens.begin(), tokens.begin() + 31 * 512));
   seed_host_prefix(
-      device->leaf_entries().at(BlockType::C128).leaf,
+      device->leaf_of(BlockType::C128),
       std::vector<int32_t>(tokens.begin(), tokens.begin() + 16384));
   seed_host_prefix(
-      host.at(BlockType::SWA).leaf,
+      host.leaf_of(BlockType::SWA),
       std::vector<int32_t>(tokens.begin(), tokens.begin() + 16384));
   seed_host_prefix(
-      host.at(BlockType::C4).leaf,
+      host.leaf_of(BlockType::C4),
       std::vector<int32_t>(tokens.begin(), tokens.begin() + 33 * 512));
   seed_host_prefix(
-      host.at(BlockType::C128).leaf,
+      host.leaf_of(BlockType::C128),
       std::vector<int32_t>(tokens.begin(), tokens.begin() + 32768));
 
   Sequence sequence = make_test_sequence(/*index=*/0, tokens);
@@ -2977,25 +3088,25 @@ TEST_F(CacheTierManagerTest,
                       /*transfer_coordinator=*/nullptr);
   std::vector<int32_t> tokens(kPromptTokens, 59);
   CompositeBlockManager* device = CacheTierTestPeer::device_composite(pool);
-  auto& host = CacheTierTestPeer::host_leaves(pool);
+  const auto& host = CacheTierTestPeer::host_composite(pool);
 
   seed_host_prefix(
-      device->leaf_entries().at(BlockType::SWA).leaf,
+      device->leaf_of(BlockType::SWA),
       std::vector<int32_t>(tokens.begin(), tokens.begin() + 16384));
   seed_host_prefix(
-      device->leaf_entries().at(BlockType::C4).leaf,
+      device->leaf_of(BlockType::C4),
       std::vector<int32_t>(tokens.begin(), tokens.begin() + 31 * 512));
   seed_host_prefix(
-      device->leaf_entries().at(BlockType::C128).leaf,
+      device->leaf_of(BlockType::C128),
       std::vector<int32_t>(tokens.begin(), tokens.begin() + 16384));
   seed_host_prefix(
-      host.at(BlockType::SWA).leaf,
+      host.leaf_of(BlockType::SWA),
       std::vector<int32_t>(tokens.begin(), tokens.begin() + 32768));
   seed_host_prefix(
-      host.at(BlockType::C4).leaf,
+      host.leaf_of(BlockType::C4),
       std::vector<int32_t>(tokens.begin(), tokens.begin() + 65 * 512));
   seed_host_prefix(
-      host.at(BlockType::C128).leaf,
+      host.leaf_of(BlockType::C128),
       std::vector<int32_t>(tokens.begin(), tokens.begin() + 32768));
 
   Sequence sequence = make_test_sequence(/*index=*/0, tokens);
@@ -3034,8 +3145,8 @@ TEST_F(CacheTierManagerTest,
   std::vector<int32_t> tokens(kRestoreTokens + 1, 61);
   Sequence sequence = make_test_sequence(/*index=*/0, tokens);
 
-  auto& host = CacheTierTestPeer::host_leaves(pool);
-  BlockManager* swa_leaf = host.at(BlockType::SWA).leaf;
+  const auto& host = CacheTierTestPeer::host_composite(pool);
+  BlockManager* swa_leaf = host.leaf_of(BlockType::SWA);
   const size_t block_size = swa_leaf->block_size();
   const size_t tail_blocks = swa_leaf->options().swa_blocks_per_seq();
   ASSERT_GT(tail_blocks, 0u);
@@ -3060,10 +3171,8 @@ TEST_F(CacheTierManagerTest,
       /*num_cached_blocks=*/restore_end);
   sequence.set_host_cache_match(kRestoreTokens, /*copy_units=*/4);
 
-  BlockManager* device_swa = CacheTierTestPeer::device_composite(pool)
-                                 ->leaf_entries()
-                                 .at(BlockType::SWA)
-                                 .leaf;
+  BlockManager* device_swa =
+      CacheTierTestPeer::device_composite(pool)->leaf_of(BlockType::SWA);
   std::vector<Block> device_window = device_swa->allocate(tail_blocks);
   ASSERT_EQ(device_window.size(), tail_blocks);
   const size_t incomplete_boundary = kInitialBudgetBoundary / block_size;
@@ -3101,11 +3210,11 @@ TEST_F(CacheTierManagerTest,
        {BlockType::SWA, BlockType::C4, BlockType::C128}) {
     seed_host_prefix(device->leaf_of(type), resident);
   }
-  auto& host = CacheTierTestPeer::host_leaves(pool);
+  const auto& host = CacheTierTestPeer::host_composite(pool);
   for (const BlockType type : {BlockType::C4, BlockType::C128}) {
-    seed_host_prefix(host.at(type).leaf, tokens);
+    seed_host_prefix(host.leaf_of(type), tokens);
   }
-  BlockManager* swa = host.at(BlockType::SWA).leaf;
+  BlockManager* swa = host.leaf_of(BlockType::SWA);
   std::vector<Block> sparse(kHostTokens / swa->block_size());
   std::vector<Block> checkpoint = swa->allocate(/*num_blocks=*/1);
   ASSERT_EQ(checkpoint.size(), 1u);
@@ -3142,8 +3251,8 @@ TEST_F(CacheTierManagerTest, ExistingHostPrefixSkipsDuplicateD2h) {
                       std::nullopt,
                       /*transfer_coordinator=*/nullptr);
   std::vector<int32_t> tokens(kCachedTokens + 1, 19);
-  auto& host = CacheTierTestPeer::host_leaves(pool);
-  seed_host_prefix(host.at(BlockType::KV).leaf, tokens);
+  const auto& host = CacheTierTestPeer::host_composite(pool);
+  seed_host_prefix(host.leaf_of(BlockType::KV), tokens);
 
   Sequence sequence = make_test_sequence(/*index=*/0, tokens);
   sequence.set_dp_rank(0);
@@ -3177,9 +3286,10 @@ TEST_F(CacheTierManagerTest,
                           coordinator);
       const size_t completed_tokens = typed ? 16384 : 256;
       const std::vector<int32_t> tokens(completed_tokens + 1, 19);
-      const auto& host_leaves = CacheTierTestPeer::host_leaves(pool);
-      const auto& device_leaves =
-          CacheTierTestPeer::device_composite(pool)->leaf_entries();
+      const auto& host_partitions =
+          CacheTierTestPeer::host_composite(pool).partition_entries();
+      const auto& device_partitions =
+          CacheTierTestPeer::device_composite(pool)->partition_entries();
       {
         Sequence sequence = make_test_sequence(0, tokens);
         ASSERT_TRUE(pool.allocate(&sequence, completed_tokens));
@@ -3190,7 +3300,7 @@ TEST_F(CacheTierManagerTest,
       const size_t transfer_count =
           CacheTierTestPeer::pending_offload_pair_count(pool);
       EXPECT_EQ(transfer_count, typed ? 34u : 2u);
-      for (const auto& [type, entry] : host_leaves) {
+      for (const auto& [id, entry] : host_partitions) {
         EXPECT_EQ(entry.leaf->num_blocks_in_prefix_cache(), 0u);
         EXPECT_GT(entry.leaf->num_used_blocks(), 0u);
       }
@@ -3199,12 +3309,12 @@ TEST_F(CacheTierManagerTest,
       EXPECT_TRUE(pool.has_pending_async_block_release());
       coordinator->finish_worker(/*index=*/0, /*success=*/copy_ok);
       EXPECT_TRUE(pool.has_pending_async_block_release());
-      for (const auto& [type, entry] : host_leaves) {
+      for (const auto& [id, entry] : host_partitions) {
         EXPECT_EQ(entry.leaf->num_blocks_in_prefix_cache(), 0u);
       }
       coordinator->finish_worker(/*index=*/1, /*success=*/true);
       EXPECT_TRUE(pool.has_pending_async_block_release());
-      for (const auto& [type, entry] : host_leaves) {
+      for (const auto& [id, entry] : host_partitions) {
         EXPECT_EQ(entry.leaf->num_blocks_in_prefix_cache(), 0u);
       }
       const auto commit_start = std::chrono::steady_clock::now();
@@ -3218,11 +3328,11 @@ TEST_F(CacheTierManagerTest,
           typed ? "grouped_offload_commit_us" : "dense_offload_commit_us",
           std::to_string(commit_us));
       EXPECT_FALSE(pool.has_pending_async_block_release());
-      for (const auto& [type, entry] : host_leaves) {
+      for (const auto& [id, entry] : host_partitions) {
         EXPECT_EQ(entry.leaf->num_used_blocks(), 0u);
         EXPECT_EQ(entry.leaf->num_blocks_in_prefix_cache() > 0, copy_ok);
       }
-      for (const auto& [type, entry] : device_leaves) {
+      for (const auto& [id, entry] : device_partitions) {
         EXPECT_EQ(entry.leaf->num_used_blocks(), 0u);
       }
 
@@ -3245,7 +3355,7 @@ TEST_F(CacheTierManagerTest,
                       std::nullopt,
                       coordinator);
   BlockManager* host =
-      CacheTierTestPeer::host_leaves(pool).at(BlockType::KV).leaf;
+      CacheTierTestPeer::host_composite(pool).leaf_of(BlockType::KV);
   const std::vector<int32_t> tokens(257, 79);
   {
     Sequence sequence = make_test_sequence(/*index=*/0, tokens);
@@ -3303,7 +3413,7 @@ TEST_F(CacheTierManagerTest, HostKVConnectorSavesAndLoadsAcrossDeviceReuse) {
                       std::nullopt,
                       transfer);
   BlockManager* host =
-      CacheTierTestPeer::host_leaves(pool).at(BlockType::KV).leaf;
+      CacheTierTestPeer::host_composite(pool).leaf_of(BlockType::KV);
   BlockManager* device =
       CacheTierTestPeer::device_composite(pool)->leaf_of(BlockType::KV);
   const std::vector<int32_t> tokens(257, 89);
@@ -3359,7 +3469,7 @@ TEST_F(CacheTierManagerTest,
   KVCacheManager pool(
       options, 2, nullptr, std::nullopt, std::nullopt, transfer);
   ASSERT_EQ(CacheTierTestPeer::host_block_managers(pool).size(), 1u);
-  auto* host = CacheTierTestPeer::host_leaves(pool).at(BlockType::KV).leaf;
+  auto* host = CacheTierTestPeer::host_composite(pool).leaf_of(BlockType::KV);
   ASSERT_EQ(host->num_total_blocks(), 1u);
   const std::vector<int32_t> tokens(129, 71);
   Sequence source = make_test_sequence(0, tokens);
@@ -3421,7 +3531,7 @@ TEST_F(CacheTierManagerTest,
   BlockManager* device =
       CacheTierTestPeer::device_composite(pool)->leaf_of(BlockType::KV);
   BlockManager* host =
-      CacheTierTestPeer::host_leaves(pool).at(BlockType::KV).leaf;
+      CacheTierTestPeer::host_composite(pool).leaf_of(BlockType::KV);
   const std::vector<int32_t> tokens(257, 103);
   seed_host_prefix(host, std::vector<int32_t>(256, 103));
 
@@ -3480,7 +3590,7 @@ TEST_F(CacheTierManagerTest, HostKVConnectorShutdownWaitsForSubmittedWrites) {
     pool.deallocate(&sequence);
     pool.transfer_blocks();
     BlockManager* host =
-        CacheTierTestPeer::host_leaves(pool).at(BlockType::KV).leaf;
+        CacheTierTestPeer::host_composite(pool).leaf_of(BlockType::KV);
     BlockManager* device =
         CacheTierTestPeer::device_composite(pool)->leaf_of(BlockType::KV);
     auto owner = CacheTierTestPeer::take_host_connector(pool);
@@ -3904,7 +4014,8 @@ TEST_F(CacheTierManagerTest, DeviceOnlyManagerAdmitsWithoutStoreOrHostWork) {
 
 TEST_F(CacheTierManagerTest, RejectedStoreSnapshotReleasesCachedHostPages) {
   KVCacheManager manager(make_flat_kv_options());
-  auto* host = CacheTierTestPeer::host_leaves(manager).at(BlockType::KV).leaf;
+  auto* host =
+      CacheTierTestPeer::host_composite(manager).leaf_of(BlockType::KV);
   const std::vector<int32_t> tokens(256, 31);
   seed_host_prefix(host, tokens);
   const size_t used = host->num_used_blocks();
@@ -3984,7 +4095,7 @@ TEST_F(CacheTierManagerTest, StoreLocalHitQueuesCompletionWithoutTransfer) {
   KVCacheManager pool(options);
   const std::vector<int32_t> tokens(257, 71);
   BlockManager* host =
-      CacheTierTestPeer::host_leaves(pool).at(BlockType::KV).leaf;
+      CacheTierTestPeer::host_composite(pool).leaf_of(BlockType::KV);
   seed_host_prefix(host,
                    std::vector<int32_t>(tokens.begin(), tokens.end() - 1));
   auto request = make_test_request(tokens);
@@ -4055,7 +4166,8 @@ TEST_F(CacheTierManagerTest, LookupDeadlineIncludesExecutorQueue) {
   metadata->error = true;
   manager.configure_store({std::move(metadata), /*timeout_ms=*/1});
   const std::vector<int32_t> tokens(257, 73);
-  auto* host = CacheTierTestPeer::host_leaves(manager).at(BlockType::KV).leaf;
+  auto* host =
+      CacheTierTestPeer::host_composite(manager).leaf_of(BlockType::KV);
   seed_host_prefix(host, std::vector<int32_t>(128, 73));
   auto request = make_test_request(tokens);
   auto& sequence = *request->sequences().front();
@@ -4093,9 +4205,9 @@ TEST_F(CacheTierManagerTest, StoreOnlyFillsMissingHostPagesAndCheckpoint) {
     const std::vector<int32_t> tokens(257, 83);
     auto request = make_test_request(tokens);
     auto* sequence = request->sequences().front().get();
-    const auto& host = CacheTierTestPeer::host_leaves(manager);
-    auto* dense = host.at(BlockType::KV).leaf;
-    auto* linear = host.at(BlockType::LINEAR).leaf;
+    const auto& host = CacheTierTestPeer::host_composite(manager);
+    auto* dense = host.leaf_of(BlockType::KV);
+    auto* linear = host.leaf_of(BlockType::LINEAR);
     seed_host_prefix(dense, tokens);
     seed_host_prefix(
         linear,
@@ -4141,9 +4253,9 @@ TEST_F(CacheTierManagerTest,
   KVCacheManager manager(
       options, /*dp_size=*/1, nullptr, std::nullopt, std::nullopt, workers);
   test::StoreMetadata::attach(manager);
-  const auto& host = CacheTierTestPeer::host_leaves(manager);
-  auto* dense = host.at(BlockType::KV).leaf;
-  auto* linear = host.at(BlockType::LINEAR).leaf;
+  const auto& host = CacheTierTestPeer::host_composite(manager);
+  auto* dense = host.leaf_of(BlockType::KV);
+  auto* linear = host.leaf_of(BlockType::LINEAR);
   const std::vector<int32_t> prefix(128, 83);
   seed_host_prefix(dense, prefix);
   seed_host_prefix(linear, prefix);
@@ -4197,7 +4309,8 @@ TEST_F(CacheTierManagerTest, StoreLookupReservesOnlyTheSelectedHostRange) {
   // Only one shard of the third logical page is absent.
   metadata.hits = {1, 1, 1, 1, 1, 0, 1, 1};
   auto request = make_test_request(std::vector<int32_t>(513, 73));
-  auto* host = CacheTierTestPeer::host_leaves(manager).at(BlockType::KV).leaf;
+  auto* host =
+      CacheTierTestPeer::host_composite(manager).leaf_of(BlockType::KV);
   const auto available = host->num_free_blocks();
   size_t admissions = 0;
   manager.prefetch_from_storage(request, [&](auto) { ++admissions; });
@@ -4224,7 +4337,8 @@ TEST_F(CacheTierManagerTest,
   KVCacheManager manager(
       options, 1, nullptr, std::nullopt, std::nullopt, workers);
   auto& metadata = test::StoreMetadata::attach(manager);
-  auto* host = CacheTierTestPeer::host_leaves(manager).at(BlockType::KV).leaf;
+  auto* host =
+      CacheTierTestPeer::host_composite(manager).leaf_of(BlockType::KV);
   const std::vector<int32_t> tokens(641, 73);
   seed_host_prefix(host,
                    std::vector<int32_t>(tokens.begin(), tokens.begin() + 128));
@@ -4272,7 +4386,8 @@ TEST_F(CacheTierManagerTest, StoreReadWaitsForLastRpcAndLeaseRelease) {
     auto metadata = std::make_unique<LeasedStoreMetadata>();
     auto& store = *metadata;
     manager.configure_store({std::move(metadata)});
-    auto* host = CacheTierTestPeer::host_leaves(manager).at(BlockType::KV).leaf;
+    auto* host =
+        CacheTierTestPeer::host_composite(manager).leaf_of(BlockType::KV);
     const size_t available = host->num_free_blocks();
     auto request = make_test_request(std::vector<int32_t>(257, 73));
     request->sequences().front()->set_dp_rank(/*dp_rank=*/0);
@@ -4405,7 +4520,7 @@ TEST_F(CacheTierManagerTest, StoreMultiSequenceRequestWaitsForEveryRank) {
   request->sequences()[1]->set_dp_rank(1);
   // DP 0 completes locally; DP 1 still needs a Store read.
   BlockManager* host =
-      CacheTierTestPeer::host_leaves(pool, 0).at(BlockType::KV).leaf;
+      CacheTierTestPeer::host_composite(pool, 0).leaf_of(BlockType::KV);
   seed_host_prefix(host, std::vector<int32_t>(256, 79));
   size_t admissions = 0;
   pool.prefetch_from_storage(request, [&](std::shared_ptr<Request> ready) {
@@ -4437,7 +4552,7 @@ TEST_F(CacheTierManagerTest, StoreShutdownWaitsForWritesAndReleasesTargets) {
                       coordinator);
   test::StoreMetadata::attach(pool);
   BlockManager* host =
-      CacheTierTestPeer::host_leaves(pool).at(BlockType::KV).leaf;
+      CacheTierTestPeer::host_composite(pool).leaf_of(BlockType::KV);
   const size_t free_before = host->num_free_blocks();
   auto request = make_test_request(std::vector<int32_t>(257, 83));
   size_t admissions = 0;
@@ -4592,7 +4707,7 @@ TEST_F(CacheTierManagerTest, CancelledStoragePrefetchReleasesReservedBlocks) {
   std::shared_ptr<Request> request = make_test_request(tokens);
   Sequence* sequence = request->sequences().front().get();
   BlockManager* host_leaf =
-      CacheTierTestPeer::host_leaves(pool).at(BlockType::KV).leaf;
+      CacheTierTestPeer::host_composite(pool).leaf_of(BlockType::KV);
   const std::vector<int32_t> cached_tokens(tokens.begin(),
                                            tokens.begin() + 512);
   seed_host_prefix(host_leaf, cached_tokens);
@@ -4672,7 +4787,7 @@ TEST_F(CacheTierManagerTest, FailedStoragePrefetchDoesNotPublishHostPrefix) {
   std::shared_ptr<Request> request = make_test_request(tokens);
   Sequence* sequence = request->sequences().front().get();
   BlockManager* host_leaf =
-      CacheTierTestPeer::host_leaves(pool).at(BlockType::KV).leaf;
+      CacheTierTestPeer::host_composite(pool).leaf_of(BlockType::KV);
   bool completed = false;
 
   pool.prefetch_from_storage(
@@ -4779,6 +4894,178 @@ TEST_F(CacheTierManagerTest, TypedStoragePrefetchStopsAtFirstIncompleteUnit) {
   EXPECT_EQ(sequence->kv_cache_tokens_num(), 0u);
 }
 
+TEST_F(CacheTierManagerTest, StorePublishesWindowOnlyAfterAllHistoryWriters) {
+  for (const bool complete : {false, true}) {
+    SCOPED_TRACE(complete);
+    SchedulerTaskQueue scheduler;
+    auto workers = std::make_shared<DeferredOffloadCoordinator>(
+        /*worker_count=*/2);
+    GlobalKVConnector store(scheduler, workers);
+    Block source(/*id=*/0, /*allocator=*/nullptr);
+    std::vector<BlockTransferInfo> mappings;
+    mappings.reserve(4);
+    for (const auto type :
+         {BlockType::C1, BlockType::SWA, BlockType::C2, BlockType::C1}) {
+      mappings.emplace_back(source.id(),
+                            -1,
+                            source.get_immutable_hash_value(),
+                            TransferType::H2G,
+                            type);
+    }
+    ASSERT_TRUE(store
+                    .write_snapshot(/*dp_rank=*/0,
+                                    std::vector<Block>(4, source),
+                                    std::move(mappings))
+                    .ok());
+    workers->finish_worker(/*index=*/1, /*success=*/true);
+    EXPECT_EQ(workers->store_writes,
+              (std::vector<std::vector<BlockType>>{
+                  {BlockType::C1, BlockType::C2, BlockType::C1}}));
+    workers->finish_worker(/*index=*/0, complete);
+    EXPECT_EQ(workers->store_writes.size(), complete ? 2u : 1u);
+    if (workers->store_writes.size() == 2u) {
+      EXPECT_EQ(workers->store_writes.back(),
+                (std::vector<BlockType>{BlockType::SWA}));
+      workers->finish_worker(/*index=*/1, /*success=*/true);
+      scheduler.run_ready();
+      EXPECT_TRUE(source.is_shared());
+      workers->finish_worker(/*index=*/0, /*success=*/true);
+    }
+    scheduler.run_ready();
+    EXPECT_FALSE(source.is_shared());
+  }
+}
+
+TEST_F(CacheTierManagerTest,
+       V41StoreWritesKeepSequenceAndCheckpointBoundaries) {
+  for (const bool layerwise : {false, true}) {
+    SCOPED_TRACE(layerwise);
+    auto options = make_v41_cache_options();
+    options.enable_kvcache_store(true).layerwise_host_offload(layerwise);
+    auto transfers = std::make_shared<DeferredOffloadCoordinator>();
+    KVCacheManager manager(
+        options, 1, nullptr, std::nullopt, std::nullopt, transfers);
+    std::vector<std::vector<BlockTransferInfo>> snapshots;
+    snapshots.reserve(2);
+    CacheTierTestPeer::host_connector(manager).set_snapshot_callback(
+        [&](int32_t /*dp_rank*/,
+            std::vector<Block> blocks,
+            std::vector<BlockTransferInfo> mappings) {
+          snapshots.emplace_back(std::move(mappings));
+          Block::release(std::move(blocks));
+        });
+    auto first = make_test_sequence(0, std::vector<int32_t>(769, 19));
+    auto second = make_test_sequence(1, std::vector<int32_t>(769, 23));
+    ASSERT_TRUE(manager.allocate(&first, 512));
+    ASSERT_TRUE(manager.allocate(&second, 512));
+    if (layerwise) {
+      BatchGroup batch =
+          BatchFactory(1).create_batches({&first, &second}, {512, 512});
+      manager.transfer_blocks(batch);
+      batch[0].bind_kv_transfers().lock()->complete();
+      transfers->finish_writeback(/*index=*/0);
+    } else {
+      for (auto* sequence : {&first, &second}) {
+        sequence->kv_state().set_kv_cache_tokens_num(512);
+        manager.deallocate(sequence);
+      }
+      manager.transfer_blocks();
+      transfers->finish_worker(/*index=*/0, /*success=*/true);
+    }
+    manager.scheduler_tasks()->run_ready();
+    ASSERT_EQ(snapshots.size(), 2u);
+    for (const auto& pages : snapshots) {
+      ASSERT_EQ(pages.size(), 8u);
+      std::map<BlockType, std::vector<uint32_t>> positions;
+      for (const auto& page : pages) {
+        EXPECT_EQ(page.transfer_type, TransferType::H2G);
+        positions[page.block_type].emplace_back(page.store_page);
+      }
+      EXPECT_EQ(positions[BlockType::C1], (std::vector<uint32_t>{0, 1, 2, 3}));
+      EXPECT_EQ(positions[BlockType::C2], (std::vector<uint32_t>{0, 1}));
+      EXPECT_EQ(positions[BlockType::SWA], (std::vector<uint32_t>{1, 3}));
+    }
+    if (layerwise) {
+      manager.deallocate_without_cache(&first);
+      manager.deallocate_without_cache(&second);
+    }
+  }
+}
+
+TEST_F(CacheTierManagerTest, V41StoreRequiresAllShardsAndRoomForTheDecoder) {
+  for (const BlockType missing :
+       {BlockType::C1, BlockType::C2, BlockType::SWA}) {
+    SCOPED_TRACE(static_cast<int32_t>(missing));
+    auto options = make_v41_cache_options();
+    options.enable_kvcache_store(true);
+    auto workers =
+        std::make_shared<FakePrefetchCoordinator>(/*worker_count=*/2);
+    KVCacheManager manager(
+        options, 1, nullptr, std::nullopt, std::nullopt, workers);
+    auto& metadata =
+        test::StoreMetadata::attach(manager, /*dp_size=*/1, /*shards=*/2);
+    // The last token alone cannot rebuild the decoder. Of the two earlier
+    // checkpoints, the second lacks one shard of a required component.
+    metadata.hits.assign(16, 1);
+    const size_t page = missing == BlockType::C1   ? 5
+                        : missing == BlockType::C2 ? 6
+                                                   : 7;
+    metadata.hits[2 * page + 1] = 0;
+    auto request = make_test_request(std::vector<int32_t>(769, 19));
+    auto& sequence = *request->sequences().front();
+    auto& state = sequence.host_kv_state();
+    manager.prefetch_from_storage(request, [](auto /*unused*/) {});
+    manager.scheduler_tasks()->run_ready();
+    ASSERT_NE(workers->result(), nullptr);
+    const auto& plan = workers->request();
+    ASSERT_EQ(plan.units.size(), 1u);
+    EXPECT_EQ(plan.transfer_infos.size(), 4u);
+    workers->finish_worker(/*worker_index=*/0, /*hit_units=*/1);
+    manager.scheduler_tasks()->run_ready();
+    EXPECT_EQ(state.kv_cache_tokens_num(), 0u);
+    workers->finish_worker(/*worker_index=*/1, /*hit_units=*/1);
+    manager.scheduler_tasks()->run_ready();
+    EXPECT_EQ(state.kv_cache_tokens_num(), 256u);
+    EXPECT_EQ(state.num_blocks(BlockType::C1), 2u);
+    EXPECT_EQ(state.num_blocks(BlockType::C2), 1u);
+    EXPECT_EQ(count_valid_blocks(state.blocks(BlockType::SWA)), 1u);
+    EXPECT_EQ(state.num_blocks(
+                  options.cache_tables()->decoder_window()->partition_id),
+              0u);
+    ASSERT_TRUE(manager.allocate(&sequence, 384));
+    EXPECT_EQ(sequence.kv_state().kv_cache_tokens_num(), 256u);
+    EXPECT_EQ(CacheTierTestPeer::pending_load_infos(manager).size(), 4u);
+    manager.deallocate(request.get());
+  }
+}
+
+TEST_F(CacheTierManagerTest, CancelledV41StoreReadDoesNotPublishAnyPartition) {
+  auto options = make_v41_cache_options();
+  options.enable_kvcache_store(true);
+  auto workers = std::make_shared<FakePrefetchCoordinator>(/*worker_count=*/1);
+  KVCacheManager manager(
+      options, 1, nullptr, std::nullopt, std::nullopt, workers);
+  test::StoreMetadata::attach(manager);
+  auto request = make_test_request(std::vector<int32_t>(769, 19));
+  manager.prefetch_from_storage(request, [](auto /*unused*/) {});
+  manager.scheduler_tasks()->run_ready();
+  ASSERT_NE(workers->result(), nullptr);
+  const auto& state = request->sequences().front()->host_kv_state();
+  ASSERT_EQ(workers->request().units.size(), 2u);
+  EXPECT_EQ(state.num_blocks(BlockType::C1), 4u);
+  EXPECT_EQ(state.num_blocks(BlockType::C2), 2u);
+  EXPECT_EQ(count_valid_blocks(state.blocks(BlockType::SWA)), 2u);
+  request->set_cancel();
+  workers->finish_worker(/*worker_index=*/0, /*hit_units=*/2);
+  manager.scheduler_tasks()->run_ready();
+  EXPECT_FALSE(state.has_any_blocks());
+  for (const auto& [id, entry] :
+       CacheTierTestPeer::host_composite(manager).partition_entries()) {
+    EXPECT_EQ(entry.leaf->num_used_blocks(), 0u);
+    EXPECT_EQ(entry.leaf->num_blocks_in_prefix_cache(), 0u);
+  }
+}
+
 TEST_F(CacheTierManagerTest, StoreWindowMissRetainsOnlyTheLastCompleteUnit) {
   auto options = make_typed_cache_options();
   options.enable_kvcache_store(true);
@@ -4814,10 +5101,10 @@ TEST_F(CacheTierManagerTest, StoreWindowMissRetainsOnlyTheLastCompleteUnit) {
   EXPECT_EQ(count_valid_blocks(window), 1u);
   EXPECT_EQ(window.back().id(),
             plan.transfer_infos.at(plan.units.front().gated_end).dst_block_id);
-  const auto& host = CacheTierTestPeer::host_leaves(manager);
+  const auto& host = CacheTierTestPeer::host_composite(manager);
   for (const BlockType type :
        {BlockType::SWA, BlockType::C4, BlockType::C128}) {
-    auto* leaf = host.at(type).leaf;
+    auto* leaf = host.leaf_of(type);
     const size_t kept = type == BlockType::C4 ? 32u : 1u;
     EXPECT_EQ(leaf->num_blocks_in_prefix_cache(), kept);
     EXPECT_EQ(leaf->num_free_blocks() + kept, leaf->num_total_blocks());
@@ -4951,7 +5238,8 @@ TEST_F(CacheTierManagerTest, TypedLayoutSupportsStoragePrefetch) {
                       std::nullopt,
                       std::nullopt,
                       /*transfer_coordinator=*/nullptr);
-  EXPECT_EQ(CacheTierTestPeer::host_leaves(pool).size(), 3u);
+  EXPECT_EQ(CacheTierTestPeer::host_composite(pool).partition_entries().size(),
+            3u);
 }
 
 namespace {
@@ -4992,17 +5280,22 @@ TEST_P(CacheRestoreLifecycleTest,
                       std::nullopt,
                       transfers);
   auto* device = CacheTierTestPeer::device_composite(pool);
-  const auto& host = CacheTierTestPeer::host_leaves(pool);
+  const auto& host = CacheTierTestPeer::host_composite(pool);
+  const auto& partitions = device->partition_entries();
   std::unordered_map<BlockType, size_t> device_free;
   std::unordered_map<BlockType, size_t> host_free;
   const size_t reuse_tokens =
       strategy == HostRestoreStrategy::RECURRENT ? 384 : restore_tokens;
   const std::vector<int32_t> tokens(reuse_tokens + 1, 101);
   const std::vector<int32_t> host_tokens(restore_tokens + 1, 101);
-  for (const auto& [type, entry] : device->leaf_entries()) {
+  for (const auto& [id, entry] : partitions) {
+    ASSERT_TRUE(entry.legacy_type.has_value());
+    const BlockType type = *entry.legacy_type;
     device_free.emplace(type, entry.leaf->num_free_blocks());
-    host_free.emplace(type, host.at(type).leaf->num_free_blocks());
-    seed_host_prefix(host.at(type).leaf, host_tokens);
+    BlockManager* host_leaf = host.leaf_of(type);
+    ASSERT_NE(host_leaf, nullptr);
+    host_free.emplace(type, host_leaf->num_free_blocks());
+    seed_host_prefix(host_leaf, host_tokens);
   }
   Sequence sequence = make_test_sequence(/*index=*/0, tokens);
   size_t completed_copies = 0;
@@ -5022,11 +5315,12 @@ TEST_P(CacheRestoreLifecycleTest,
   for (const auto& info : transfers->dispatched_infos()) {
     retired_destinations[info.block_type].insert(info.dst_block_id);
   }
-  ASSERT_EQ(retired_destinations.size(), device->leaf_entries().size());
+  ASSERT_EQ(retired_destinations.size(), partitions.size());
   pool.deallocate_without_cache(&sequence);
   EXPECT_FALSE(sequence.has_any_blocks());
   EXPECT_TRUE(pool.has_pending_async_block_release());
-  for (const auto& [type, entry] : device->leaf_entries()) {
+  for (const auto& [id, entry] : partitions) {
+    const BlockType type = *entry.legacy_type;
     SCOPED_TRACE(static_cast<int32_t>(type));
     EXPECT_GT(entry.leaf->num_used_blocks(), 0u);
     EXPECT_EQ(entry.leaf->num_blocks_in_prefix_cache(), 0u);
@@ -5045,7 +5339,8 @@ TEST_P(CacheRestoreLifecycleTest,
   ++completed_copies;
   pool.scheduler_tasks()->run_ready();
   pool.publish_prefix(&sequence);
-  for (const auto& [type, entry] : device->leaf_entries()) {
+  for (const auto& [id, entry] : partitions) {
+    const BlockType type = *entry.legacy_type;
     SCOPED_TRACE(static_cast<int32_t>(type));
     EXPECT_EQ(entry.leaf->num_blocks_in_prefix_cache(), 0u);
   }
@@ -5065,9 +5360,10 @@ TEST_P(CacheRestoreLifecycleTest,
   pool.allocate_shared(&reused);
   EXPECT_EQ(reused.kv_state().kv_cache_tokens_num(), reuse_tokens);
   EXPECT_TRUE(CacheTierTestPeer::pending_load_infos(pool).empty());
-  for (const auto& [type, entry] : device->leaf_entries()) {
+  for (const auto& [id, entry] : partitions) {
+    const BlockType type = *entry.legacy_type;
     SCOPED_TRACE(static_cast<int32_t>(type));
-    const Slice<Block> blocks = reused.kv_state().blocks(type);
+    const Slice<Block> blocks = reused.kv_state().blocks(id);
     EXPECT_GT(count_valid_blocks(blocks), 0u);
     for (const Block& block : blocks) {
       if (!block.is_valid()) {
@@ -5078,15 +5374,16 @@ TEST_P(CacheRestoreLifecycleTest,
   }
   pool.deallocate_without_cache(&reused);
   pool.deallocate_without_cache(&sequence);
-  for (const auto& [type, entry] : device->leaf_entries()) {
+  for (const auto& [id, entry] : partitions) {
+    const BlockType type = *entry.legacy_type;
     SCOPED_TRACE(static_cast<int32_t>(type));
     EXPECT_EQ(entry.leaf->num_used_blocks(), 0u);
-    EXPECT_EQ(host.at(type).leaf->num_used_blocks(), 0u);
+    BlockManager* host_leaf = host.leaf_of(type);
+    EXPECT_EQ(host_leaf->num_used_blocks(), 0u);
     entry.leaf->evict_prefix_cache(entry.leaf->num_blocks_in_prefix_cache());
-    host.at(type).leaf->evict_prefix_cache(
-        host.at(type).leaf->num_blocks_in_prefix_cache());
+    host_leaf->evict_prefix_cache(host_leaf->num_blocks_in_prefix_cache());
     EXPECT_EQ(entry.leaf->num_free_blocks(), device_free.at(type));
-    EXPECT_EQ(host.at(type).leaf->num_free_blocks(), host_free.at(type));
+    EXPECT_EQ(host_leaf->num_free_blocks(), host_free.at(type));
   }
 }
 
@@ -5116,13 +5413,15 @@ TEST_F(CacheTierManagerTest, FlatKvLinearLayoutBuildsKvAndLinearHostLeaves) {
                       std::nullopt,
                       std::nullopt,
                       /*transfer_coordinator=*/nullptr);
-  const auto& per_type = CacheTierTestPeer::host_leaves(pool);
-  ASSERT_EQ(per_type.size(), 2u);
-  ASSERT_TRUE(per_type.count(BlockType::KV) == 1);
-  ASSERT_TRUE(per_type.count(BlockType::LINEAR) == 1);
-  EXPECT_EQ(per_type.at(BlockType::LINEAR).leaf->block_size(), 128u);
-  EXPECT_TRUE(per_type.at(BlockType::LINEAR).supports_prefix_cache);
-  EXPECT_TRUE(per_type.at(BlockType::KV).supports_prefix_cache);
+  const auto& host = CacheTierTestPeer::host_composite(pool);
+  ASSERT_EQ(host.partition_entries().size(), 2u);
+  const auto* kv = host.leaf_of(BlockType::KV);
+  ASSERT_NE(kv, nullptr);
+  const auto* linear = host.leaf_of(BlockType::LINEAR);
+  ASSERT_NE(linear, nullptr);
+  EXPECT_EQ(linear->block_size(), 128u);
+  EXPECT_TRUE(linear->options().enable_prefix_cache());
+  EXPECT_TRUE(kv->options().enable_prefix_cache());
 }
 
 TEST_F(CacheTierManagerTest,
@@ -5177,13 +5476,13 @@ TEST_F(CacheTierManagerTest, SparseHostCheckpointReplacesOlderDeviceState) {
                       std::nullopt,
                       /*transfer_coordinator=*/nullptr);
   std::vector<int32_t> tokens(385, 41);
-  auto& host = CacheTierTestPeer::host_leaves(pool);
-  seed_host_prefix(host.at(BlockType::KV).leaf, tokens);
+  const auto& host = CacheTierTestPeer::host_composite(pool);
+  seed_host_prefix(host.leaf_of(BlockType::KV), tokens);
 
   Sequence probe = make_test_sequence(/*index=*/0, tokens);
   probe.update_linear_state_hashes(/*chunk_stride=*/128);
   ASSERT_EQ(probe.linear_state_hashes().size(), 3u);
-  BlockManager* host_linear = host.at(BlockType::LINEAR).leaf;
+  BlockManager* host_linear = host.leaf_of(BlockType::LINEAR);
   {
     std::vector<Block> block = host_linear->allocate(1);
     ASSERT_EQ(block.size(), 1u);
@@ -5254,9 +5553,9 @@ TEST_F(CacheTierManagerTest,
                       std::nullopt,
                       /*transfer_coordinator=*/nullptr);
   std::vector<int32_t> tokens(385, 41);
-  auto& host = CacheTierTestPeer::host_leaves(pool);
-  seed_host_prefix(host.at(BlockType::KV).leaf, tokens);
-  seed_host_prefix(host.at(BlockType::LINEAR).leaf, tokens);
+  const auto& host = CacheTierTestPeer::host_composite(pool);
+  seed_host_prefix(host.leaf_of(BlockType::KV), tokens);
+  seed_host_prefix(host.leaf_of(BlockType::LINEAR), tokens);
 
   Sequence sequence = make_test_sequence(/*index=*/0, tokens);
   pool.allocate_shared(&sequence);

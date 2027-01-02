@@ -17,12 +17,13 @@ limitations under the License.
 
 #include <cstdint>
 #include <optional>
+#include <span>
 
 #include "core/common/options.h"
+#include "core/framework/config/option_category.h"
 
 namespace xllm {
 
-struct OptionCategory;
 struct ResolvedModel;
 
 // Both executables own their serving logic. Keep process setup, the embedded
@@ -30,7 +31,7 @@ struct ResolvedModel;
 int32_t server_main(int argc,
                     char** argv,
                     int32_t (&serve)(),
-                    const OptionCategory* extra_options = nullptr);
+                    std::span<const OptionCategory> extra_options = {});
 
 std::optional<Options> prepare_server_options(const ResolvedModel& model);
 

@@ -501,8 +501,11 @@ ModelOutput PyExecutorImpl::run(const torch::Tensor& tokens,
   }
   if (context_parallel_ && !decode) {
     execution_kwargs["execution_mode"] = "context_parallel";
-  } else if (params.parallel.dp_global_token_nums.size() > 1 &&
-             !layer::all_dp_ranks_are_decode(params)) {
+  } else if (!params.meta.swa_replay.engram_history.empty() ||
+             (params.parallel.dp_global_token_nums.size() > 1 &&
+              !layer::all_dp_ranks_are_decode(params))) {
+    // A one-token prefill can fit a decode graph, but the graph has no
+    // input for the Engram history at the restored checkpoint.
     execution_kwargs["execution_mode"] = "no_graph";
   }
   py::object hidden_obj =

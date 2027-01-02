@@ -24,7 +24,7 @@ limitations under the License.
 #include <algorithm>
 #include <utility>
 
-#include "xllm-omni/core/framework/config/dit_config.h"
+#include "xllm-omni/core/framework/config/dit_video_config.h"
 #include "xllm-omni/core/framework/model_context/dit_model_context.h"
 #include "xllm-omni/core/framework/model_loader/dit_model_loader.h"
 #include "xllm-omni/core/framework/model_policy/dit_model_policy.h"
@@ -88,11 +88,12 @@ DiTForwardOutput DiTWorker::step(const DiTForwardInput& inputs) {
         inputs.model_params.stage == DiTModelParams::Stage::ENCODE;
     xllm::ProcessGroup* group = nullptr;
     if (encoding) {
-      const auto& config = DiTConfig::get_instance();
+      const auto& video_config = DiTVideoConfig::get_instance();
       const bool world =
-          config.dit_video_encoder_parallel() == "replicate" ||
-          config.encoder_group_size(parallel_args_.world_size,
-                                    parallel_args_.sizes.text_encoder_tp) ==
+          video_config.dit_video_encoder_parallel() == "replicate" ||
+          video_config.encoder_group_size(
+              parallel_args_.world_size,
+              parallel_args_.sizes.text_encoder_tp) ==
               parallel_args_.world_size;
       group = world ? parallel_args_.world.get()
                     : parallel_args_.text_encoder_tp.get();

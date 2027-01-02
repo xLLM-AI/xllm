@@ -23,7 +23,7 @@ namespace xllm {
 
 class Sequence;
 
-// A copy budget is expressed in dense KV (or C128) blocks. Every required
+// A copy budget counts complete history checkpoints. Every required
 // partition of a unit must already have a destination for that unit to be free.
 class PrefillRestoreSources {
  public:

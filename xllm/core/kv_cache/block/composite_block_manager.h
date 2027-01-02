@@ -44,13 +44,6 @@ class CompositeBlockManager final {
   };
   using PartitionMap = std::map<CachePartitionId, LeafEntry>;
 
-  // Borrowed compatibility entries; the PartitionMap is the sole leaf owner.
-  struct LegacyLeafEntry {
-    BlockManager* leaf;
-    bool supports_prefix_cache;
-  };
-  using LegacyLeafMap = std::map<BlockType, LegacyLeafEntry>;
-
   // Raw prefix-cache aliases returned by one leaf. The caller must either
   // mount every valid alias or return it with release_probes().
   struct ProbeResult {
@@ -76,6 +69,7 @@ class CompositeBlockManager final {
   void release_out_of_window_for_sequence(Sequence* seq);
   void deallocate_for_sequence(Sequence* seq, bool cache_prefix = true);
   void bind_sequence_state(KVCacheState& state) const;
+  size_t prefix_token_limit(size_t prompt_tokens) const;
   void allocate_shared_for_sequence(Sequence* seq);
   std::shared_ptr<KVCacheBlockLease> begin_prefix_batch();
   void publish_prefix(Sequence* seq);
@@ -94,7 +88,6 @@ class CompositeBlockManager final {
   std::vector<ProbeResult> probe_prefix_cache(Sequence& seq) const;
   static void release_probes(std::vector<ProbeResult>& probes);
 
-  const LegacyLeafMap& leaf_entries() const { return leaves_; }
   const PartitionMap& partition_entries() const { return partitions_; }
   const PrefixCacheDependencies& prefix_dependencies() const {
     return prefix_dependencies_;
@@ -139,7 +132,8 @@ class CompositeBlockManager final {
   std::shared_ptr<StaticKVBlockPool> shared_block_pool_;
   std::shared_ptr<VmmKVBlockPool> virtual_block_pool_;
   PartitionMap partitions_;
-  LegacyLeafMap leaves_;
+  // Worker slots borrow leaves in partition storage.
+  std::map<BlockType, BlockManager*> leaves_;
   // Preserve legacy acquisition order, including EMBEDDING before LINEAR.
   std::vector<BlockManager*> growth_order_;
   PrefixCacheDependencies prefix_dependencies_;

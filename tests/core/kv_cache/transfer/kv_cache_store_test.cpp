@@ -29,9 +29,12 @@ limitations under the License.
 #include <map>
 #include <optional>
 #include <string>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
+#include "core/kv_cache/layout/model_cache_layout.h"
+#include "core/kv_cache/transfer/cache_layout.h"
 #include "core/kv_cache/transfer/lmcache/lmcache_client.h"
 #include "core/kv_cache/transfer/lmcache/lmcache_transfer.h"
 #include "core/kv_cache/transfer/mooncake_store_backend.h"
@@ -620,6 +623,145 @@ TEST(LMCacheStoreTest, PendingLookupDoesNotBlockReleasingEarlierLocks) {
     ASSERT_TRUE(second.hasValue() && second->lease);
     EXPECT_TRUE(second->lease->finish().get());
   }
+}
+
+class SnapshotObjects final : public ObjectStoreMetadata {
+ public:
+  StoreKeyHits exists(const std::vector<std::string>& keys) override {
+    std::vector<uint8_t> present;
+    present.reserve(keys.size());
+    for (const auto& key : keys) {
+      present.emplace_back(objects.contains(key));
+    }
+    return present;
+  }
+  std::unordered_set<std::string> objects;
+};
+
+TEST(KVCacheStoreTest, SourceCheckpointsRequireOneLayoutAndEveryShard) {
+  ModelArgs args;
+  args.model_type("deepseek_v41")
+      .n_layers(5)
+      .head_dim(16)
+      .index_head_dim(8)
+      .sliding_window(128)
+      .compress_ratios({0, 2, 2, 1, 1})
+      .kv_source_layer_ids({1, 3})
+      .index_source_layer_ids({1, 2, 3})
+      .enable_swa_bounded_replay(true);
+  CacheLayoutOptions options;
+  options.block_size = 128;
+  options.indexer_cache_dtype = "int8";
+  const ModelCacheLayout layout(args, options);
+  const std::string id = KVCacheStore::snapshot_id(layout, "checkpoint-a");
+  EXPECT_NE(id, KVCacheStore::snapshot_id(layout, "checkpoint-b"));
+  args.index_source_layer_ids({1, 3});
+  // Same KV owners and shapes, but layer 2 now reuses top-k.
+  EXPECT_NE(id,
+            KVCacheStore::snapshot_id(ModelCacheLayout(args, options),
+                                      "checkpoint-a"));
+  args.index_source_layer_ids({1, 2, 3});
+  args.enable_swa_bounded_replay(false);
+  EXPECT_NE(id,
+            KVCacheStore::snapshot_id(ModelCacheLayout(args, options),
+                                      "checkpoint-a"));
+  args.enable_swa_bounded_replay(true);
+  options.indexer_cache_dtype = "auto";
+  EXPECT_NE(id,
+            KVCacheStore::snapshot_id(ModelCacheLayout(args, options),
+                                      "checkpoint-a"));
+
+  DeepSeekV4KVCacheTensors tensors;
+  tensors.key_cache = torch::ones({2, 8});
+  tensors.index_cache = torch::ones({2, 4});
+  tensors.compressed_block_type = BlockType::C1;
+  KVCache c1(tensors);
+  tensors.compressed_block_type = BlockType::C2;
+  tensors.swa_cache = torch::ones({2, 3, 8});
+  tensors.compress_kv_state = torch::ones({2, 8});
+  tensors.compress_score_state = torch::ones({2, 8});
+  KVCache c2(tensors);
+  StoragePrefetchRequest probe;
+  probe.transfer_infos = {make_block_info(1, BlockType::C1),
+                          make_block_info(2, BlockType::C1),
+                          make_block_info(3, BlockType::C2),
+                          make_block_info(4, BlockType::SWA)};
+  probe.units.push_back({3, 4, true});
+  StoreKeyRegistry registry(/*dp_size=*/1);
+  SnapshotObjects metadata;
+  std::vector<std::string> keys;
+  for (uint32_t rank = 0; rank < 2; ++rank) {
+    KVCacheStore store;
+    auto config = make_store_config("model", rank, /*tp_size=*/2);
+    config.snapshot_id = id;
+    KVCacheStoreTestPeer::initialize_index(
+        &store,
+        config,
+        {{BlockType::C1, {{0, "main", &c1}}},
+         {BlockType::C2, {{0, "main", &c2}}},
+         {BlockType::SWA, {{0, "main", &c2}}}});
+    KVCacheStoreTestPeer::mark_initialized(&store);
+    proto::StoreKeyLayout report;
+    store.get_store_key_layout(&report);
+    ASSERT_EQ(report.schema_version(), kCacheLayoutSchemaVersion);
+    ASSERT_TRUE(registry.register_worker(/*dp_rank=*/0, report));
+    report.set_schema_version(kLegacyCacheLayoutSchemaVersion);
+    EXPECT_FALSE(registry.register_worker(/*dp_rank=*/0, report));
+    report.set_schema_version(kCacheLayoutSchemaVersion);
+    report.set_snapshot_id(KVCacheStore::snapshot_id(layout, "checkpoint-b"));
+    EXPECT_FALSE(registry.register_worker(/*dp_rank=*/0, report));
+    keys = KVCacheStoreTestPeer::build_keys(store, probe.transfer_infos);
+    ASSERT_EQ(keys.size(), 4u);
+    for (const auto& key : keys) {
+      EXPECT_TRUE(key.starts_with("xllm-kv-v4:"));
+      EXPECT_TRUE(metadata.objects.emplace(key).second);
+    }
+  }
+  metadata.set_prefix_layouts(std::move(registry).take_layouts());
+  const auto lookup = [&] {
+    return metadata
+        .lookup_prefix(/*dp_rank=*/0,
+                       probe,
+                       /*required_tail_units=*/1,
+                       {})
+        .get();
+  };
+  for (const auto& key : keys) {
+    metadata.objects.erase(key);
+    const auto missing = lookup();
+    ASSERT_TRUE(missing.hasValue());
+    EXPECT_TRUE(missing->selected.units.empty());
+    metadata.objects.insert(key);
+  }
+  const auto complete = lookup();
+  ASSERT_TRUE(complete.hasValue());
+  EXPECT_EQ(complete->selected.transfer_infos.size(), 4u);
+}
+
+TEST(KVCacheStoreTest, LegacyWorkerReadsUnversionedKeysOnlyForExistingPools) {
+  proto::StoreKeyLayout legacy;
+  auto* entry = legacy.add_entries();
+  entry->set_block_type(proto::C128);
+  entry->set_key_prefix("xllm-kv-v3:existing");
+  StoreKeyRegistry registry(/*dp_size=*/1);
+  ASSERT_TRUE(registry.register_worker(/*dp_rank=*/0, legacy));
+  entry->set_block_type(proto::C2);
+  EXPECT_FALSE(registry.register_worker(/*dp_rank=*/0, legacy));
+  SnapshotObjects metadata;
+  metadata.set_prefix_layouts(std::move(registry).take_layouts());
+  StoragePrefetchRequest probe;
+  probe.transfer_infos.emplace_back(make_block_info(1, BlockType::C128));
+  probe.units.push_back({1, 1});
+  metadata.objects.insert("xllm-kv-v3:existing" +
+                          std::string(XXH3_128BITS_HASH_VALUE_LEN, '\1'));
+  const auto hit = metadata
+                       .lookup_prefix(/*dp_rank=*/0,
+                                      probe,
+                                      /*required_tail_units=*/0,
+                                      {})
+                       .get();
+  ASSERT_TRUE(hit.hasValue());
+  EXPECT_EQ(hit->selected.units.size(), 1u);
 }
 
 TEST(KVCacheStoreTest, TargetKeyDoesNotDependOnDraftRegistration) {

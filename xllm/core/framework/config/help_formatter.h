@@ -18,6 +18,7 @@ limitations under the License.
 #include <gflags/gflags.h>
 
 #include <iostream>
+#include <span>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -30,7 +31,7 @@ class HelpFormatter {
  public:
   [[nodiscard]] static const std::vector<OptionCategory>& option_categories();
 
-  static std::string generate_help(const OptionCategory* extra = nullptr) {
+  static std::string generate_help(std::span<const OptionCategory> extra = {}) {
     std::ostringstream oss;
 
     oss << "MODEL PATH:\n";
@@ -39,12 +40,7 @@ class HelpFormatter {
     oss << "HELP OPTIONS:\n";
     oss << "  -h, --help: Display this help message and exit.\n\n";
 
-    // Print flags(options) by category
-    auto categories = option_categories();
-    if (extra) {
-      categories.push_back(*extra);
-    }
-    for (const OptionCategory& option_category : categories) {
+    const auto append_category = [&oss](const OptionCategory& option_category) {
       std::ostringstream category_oss;
 
       for (const std::string& option_name : option_category.option_names) {
@@ -63,6 +59,12 @@ class HelpFormatter {
         oss << option_category.category_name << ":\n";
         oss << category_help << "\n";
       }
+    };
+    for (const auto& category : option_categories()) {
+      append_category(category);
+    }
+    for (const auto& category : extra) {
+      append_category(category);
     }
 
     oss << "For more information and all available options, visit:\n";
@@ -74,7 +76,7 @@ class HelpFormatter {
     return oss.str();
   }
 
-  static void print_help(const OptionCategory* extra = nullptr) {
+  static void print_help(std::span<const OptionCategory> extra = {}) {
     std::cout << generate_help(extra);
   }
 

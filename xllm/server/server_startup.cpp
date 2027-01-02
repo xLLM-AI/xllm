@@ -29,6 +29,7 @@ namespace py = pybind11;
 #include <memory>
 #include <optional>
 #include <random>
+#include <span>
 #include <string>
 
 #include "core/common/instance_name.h"
@@ -192,7 +193,6 @@ Options create_options(const std::string& instance_name, bool is_local) {
       .layerwise_split_size(parallel_config.layerwise_split_size())
       .enable_mm_encoder_dp(parallel_config.enable_mm_encoder_dp())
       .ep_size(parallel_config.ep_size())
-      .tp_size(static_cast<int32_t>(parallel_config.tp_size()))
       .instance_name(instance_name)
       .enable_disagg_pd(disagg_pd_config.enable_disagg_pd())
       .enable_schedule_overlap(scheduler_config.enable_schedule_overlap())
@@ -447,7 +447,7 @@ std::optional<Options> prepare_server_options(const ResolvedModel& model) {
 int32_t server_main(int argc,
                     char** argv,
                     int32_t (&serve)(),
-                    const OptionCategory* extra_options) {
+                    std::span<const OptionCategory> extra_options) {
   for (int32_t i = 1; i < argc; ++i) {
     std::string arg(argv[i]);
     if (arg == "--help" || arg == "-h") {

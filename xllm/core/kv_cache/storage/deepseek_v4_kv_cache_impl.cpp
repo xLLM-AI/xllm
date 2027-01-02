@@ -29,6 +29,7 @@ limitations under the License.
 
 #include <algorithm>
 #include <cstdint>
+#include <ranges>
 #include <sstream>
 #include <utility>
 
@@ -150,12 +151,13 @@ DeepSeekV4KVCacheImpl::DeepSeekV4KVCacheImpl(
     const KVCacheShape& kv_cache_shape,
     const KVCacheCreateOptions& create_options,
     BlockType type,
-    int64_t layer_count) {
+    int64_t layer_count)
+    : compressed_block_type_(type) {
   CHECK(kv_cache_shape.has_key_cache_shape())
       << "DeepSeek V4 host kv cache shape must contain pool counts.";
   const std::vector<int64_t>& pool_counts = kv_cache_shape.key_cache_shape();
-  CHECK_GE(pool_counts.size(), 3) << "DeepSeek V4 host kv cache shape must be "
-                                  << "[swa_count, c4_count, c128_count].";
+  CHECK_GE(pool_counts.size(), 3)
+      << "DeepSeek V4/V4.1 host cache requires SWA and both history counts.";
   CHECK_GT(create_options.block_size(), 0)
       << "DeepSeek V4 block_size must be positive.";
   CHECK_GT(create_options.head_dim(), 0)
@@ -182,54 +184,72 @@ DeepSeekV4KVCacheImpl::DeepSeekV4KVCacheImpl(
     return shape;
   };
 
-  // Host H2D resumes only at a C128 boundary. Compressor/index state represents
-  // partial compression within the current C4/C128 group and is regenerated
-  // after such a boundary, so the SWA host group stores the persistent window
-  // for every DSV4 layer but no compressor scratch tensors.
   switch (type) {
     case BlockType::SWA: {
-      // Host restore resumes at a C128 boundary, so every stored C128 unit
-      // needs exactly one corresponding persistent SWA window. MTP drafts
-      // without compressed layers still offload their standalone SWA cache.
-      const int64_t swa_source_count =
-          pool_counts[2] > 0 ? pool_counts[2] : pool_counts[0];
-      const int64_t host_swa_count =
-          scale_host_block_count(swa_source_count, factor);
-      host_page_aligned_regions_.reserve(1);
+      const int64_t host_swa_count = host_window_block_count(
+          pool_counts, create_options.window_blocks_per_checkpoint(), factor);
+      // Only the C2 sources covered by this window own parked pair state.
+      const auto ratios =
+          std::views::take(create_options.compress_ratios(), layer_count);
+      const int64_t state_layers = std::ranges::count(ratios, 2);
+      host_page_aligned_regions_.reserve(state_layers > 0 ? 3 : 1);
       create_host_tensor(create_options,
                          KVCacheTensorRole::SWA,
                          host_group_shape(host_swa_count, n_heads, head_dim),
                          create_options.dtype(),
                          &swa_cache_,
                          nullptr);
+      if (state_layers > 0) {
+        const std::vector<int64_t> state_shape = {
+            host_swa_count, state_layers, block_size, head_dim};
+        torch::Tensor kv;
+        torch::Tensor score;
+        create_host_tensor(create_options,
+                           KVCacheTensorRole::KV_STATE,
+                           state_shape,
+                           torch::kFloat32,
+                           &kv,
+                           nullptr);
+        create_host_tensor(create_options,
+                           KVCacheTensorRole::SCORE_STATE,
+                           state_shape,
+                           torch::kFloat32,
+                           &score,
+                           nullptr);
+        compress_state_ =
+            DeepSeekV4StateCache::from_split(std::move(kv), std::move(score));
+      }
       break;
     }
+    case BlockType::C1:
+    case BlockType::C2:
     case BlockType::C4: {
-      const int64_t host_c4_count =
-          scale_host_block_count(pool_counts[1], factor);
+      const int64_t host_count = scale_host_block_count(
+          type == BlockType::C2 ? pool_counts[2] : pool_counts[1], factor);
+      const bool is_c4 = type == BlockType::C4;
       host_page_aligned_regions_.reserve(3);
       create_host_tensor(create_options,
                          KVCacheTensorRole::KEY,
-                         host_group_shape(host_c4_count, n_heads, head_dim),
+                         host_group_shape(host_count, n_heads, head_dim),
                          create_options.dtype(),
                          &key_cache_,
                          nullptr);
       create_host_tensor(
           create_options,
           KVCacheTensorRole::INDEX,
-          host_group_shape(host_c4_count, index_n_heads, index_head_dim),
-          cache_policy.index_dtype,
+          host_group_shape(host_count, index_n_heads, index_head_dim),
+          is_c4 ? cache_policy.index_dtype : create_options.index_dtype(),
           &index_cache_,
           nullptr);
-      // C4 indexer values are int8; the fp16 per-token scale must travel with
-      // them for correct dequantization on H2D restore.
-      if (cache_policy.has_indexer_cache_scale) {
-        std::vector<int64_t> scale_shape = {host_c4_count, block_size, 1};
-        scale_shape.insert(scale_shape.begin() + 1, layer_count);
+      const bool has_scale = is_c4
+                                 ? cache_policy.has_indexer_cache_scale
+                                 : create_options.enable_indexer_cache_quant();
+      if (has_scale) {
         create_host_tensor(create_options,
                            KVCacheTensorRole::INDEX_SCALE,
-                           scale_shape,
-                           cache_policy.scale_dtype,
+                           {host_count, layer_count, block_size, index_n_heads},
+                           is_c4 ? cache_policy.scale_dtype
+                                 : create_options.index_scale_dtype(),
                            &indexer_cache_scale_,
                            nullptr);
       }
@@ -338,32 +358,25 @@ std::vector<KVCacheTensor> DeepSeekV4KVCacheImpl::get_cache_tensors() const {
 BlockTypeTensorMap DeepSeekV4KVCacheImpl::get_block_type_tensors(
     BlockType type) const {
   BlockTypeTensorMap tensor_map;
-  switch (type) {
-    case BlockType::SWA:
-      if (swa_cache_.defined() && swa_cache_.numel() > 0) {
-        tensor_map.emplace(KVCacheTensorRole::SWA, swa_cache_);
-      }
-      break;
-    case BlockType::C4:
-      if (key_cache_.defined() && key_cache_.numel() > 0 &&
-          index_cache_.defined() && index_cache_.numel() > 0) {
-        tensor_map.emplace(KVCacheTensorRole::KEY, key_cache_);
-        tensor_map.emplace(KVCacheTensorRole::INDEX, index_cache_);
-        if (indexer_cache_scale_.defined() &&
-            indexer_cache_scale_.numel() > 0) {
-          tensor_map.emplace(KVCacheTensorRole::INDEX_SCALE,
-                             indexer_cache_scale_);
-        }
-      }
-      break;
-    case BlockType::C128:
-      if (key_cache_.defined() && key_cache_.numel() > 0 &&
-          (!index_cache_.defined() || index_cache_.numel() == 0)) {
-        tensor_map.emplace(KVCacheTensorRole::KEY, key_cache_);
-      }
-      break;
-    default:
-      break;
+  auto add_tensor = [&](KVCacheTensorRole::Value role,
+                        const torch::Tensor& tensor) {
+    if (tensor.defined() && tensor.numel() > 0) {
+      tensor_map.emplace(role, tensor);
+    }
+  };
+  if (type == BlockType::SWA) {
+    add_tensor(KVCacheTensorRole::SWA, swa_cache_);
+    // The Host window group contains C2 state alongside the persistent SWA.
+    // V4 C4/C128 sources resume at a complete compression boundary.
+    if (compressed_block_type_ == BlockType::C2 ||
+        compressed_block_type_ == BlockType::SWA) {
+      add_tensor(KVCacheTensorRole::KV_STATE, compress_state_.kv());
+      add_tensor(KVCacheTensorRole::SCORE_STATE, compress_state_.score());
+    }
+  } else if (type == compressed_block_type_) {
+    add_tensor(KVCacheTensorRole::KEY, key_cache_);
+    add_tensor(KVCacheTensorRole::INDEX, index_cache_);
+    add_tensor(KVCacheTensorRole::INDEX_SCALE, indexer_cache_scale_);
   }
   return tensor_map;
 }

@@ -743,6 +743,25 @@ int64_t ModelCacheLayout::bytes_per_unit(BlockType pool) const {
   return bytes;
 }
 
+CachePartitionManifest ModelCacheLayout::partition_manifest(
+    std::string checkpoint_id) const {
+  CachePartitionManifest partition;
+  partition.checkpoint_id = std::move(checkpoint_id);
+  partition.layerwise_split_size = layerwise_split_size();
+  partition.mla = enable_mla();
+  partition.prefix_checkpoint_ratio = prefix_checkpoint_ratio();
+  partition.kv_lora_rank = tensor_layout_context_.kv_lora_rank;
+  partition.qk_rope_head_dim = tensor_layout_context_.qk_rope_head_dim;
+  if (!grouped_partitions().empty()) {
+    partition.sliding_window = grouped_partitions().front().sliding_window();
+  }
+  partition.layers.reserve(num_layers());
+  for (int32_t id = 0; id < num_layers(); ++id) {
+    partition.layers.emplace_back(layer(id));
+  }
+  return partition;
+}
+
 CacheTensorLayoutContext ModelCacheLayout::tensor_layout_context(
     int32_t tp_rank,
     int32_t tp_size) const {

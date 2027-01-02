@@ -27,7 +27,7 @@ limitations under the License.
 #include <utility>
 
 #include "xllm-omni/core/distributed_runtime/dit_master.h"
-#include "xllm-omni/core/framework/config/dit_config.h"
+#include "xllm-omni/core/framework/config/dit_video_config.h"
 #include "xllm-omni/core/framework/request/dit_request_output.h"
 #include "xllm-omni/core/framework/request/dit_request_params.h"
 #include "xllm/api_service/mm_service_utils.h"
@@ -166,7 +166,7 @@ GenerationService::GenerationService(DiTMaster* master,
     : master_(master), models_(models.begin(), models.end()) {
   CHECK(master_ != nullptr);
   CHECK(!models_.empty());
-  if (!DiTConfig::get_instance().dit_video_encoder_device().empty()) {
+  if (!DiTVideoConfig::get_instance().dit_video_encoder_device().empty()) {
     video_job_service_ =
         std::make_unique<VideoJobService>(master_, models.front());
   }

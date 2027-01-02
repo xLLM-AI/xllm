@@ -31,7 +31,7 @@ limitations under the License.
 
 #include "xllm-omni/api_service/video_request_adapter.h"
 #include "xllm-omni/core/distributed_runtime/dit_master.h"
-#include "xllm-omni/core/framework/config/dit_config.h"
+#include "xllm-omni/core/framework/config/dit_video_config.h"
 #include "xllm/api_service/multipart_form_data.h"
 #include "xllm/api_service/openai_json.h"
 #include "xllm/api_service/request_id.h"
@@ -111,7 +111,7 @@ Json build_job_snapshot(const VideoJob& job) {
 // Only the result store survives outstanding DiT callbacks on service shutdown.
 class VideoJobStore final {
  public:
-  explicit VideoJobStore(const DiTConfig& config)
+  explicit VideoJobStore(const DiTVideoConfig& config)
       : max_jobs_(config.dit_video_max_jobs()),
         max_input_bytes_(static_cast<size_t>(config.dit_video_inputs_mib())
                          << 20),
@@ -285,7 +285,7 @@ class __attribute__((visibility("hidden"))) VideoJobService::Impl {
  public:
   DiTMaster* master;
   std::shared_ptr<VideoJobStore> store =
-      std::make_shared<VideoJobStore>(DiTConfig::get_instance());
+      std::make_shared<VideoJobStore>(DiTVideoConfig::get_instance());
   api_service::VideoRequestAdapter request_adapter;
   Impl(DiTMaster* owner, const std::string& model)
       : master(owner),
@@ -294,7 +294,7 @@ class __attribute__((visibility("hidden"))) VideoJobService::Impl {
                         owner->video_request_policy()) {}
   xllm::ThreadPool encoding_pool{/*num_threads=*/1};
   std::unique_ptr<xllm::ThreadPool> cache_hit_pool =
-      DiTConfig::get_instance().dit_video_encoder_device() == "shared"
+      DiTVideoConfig::get_instance().uses_shared_encoder()
           ? nullptr
           : std::make_unique<xllm::ThreadPool>(/*num_threads=*/1);
   xllm::ThreadPool parsing_pool{/*num_threads=*/1};

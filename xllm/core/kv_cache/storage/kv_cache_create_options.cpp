@@ -17,6 +17,7 @@ limitations under the License.
 
 #include "core/kv_cache/layout/model_cache_layout.h"
 #include "core/kv_cache/layout/vmm_kv_layout.h"
+#include "core/kv_cache/storage/host_cache_layout.h"
 
 namespace xllm {
 
@@ -43,6 +44,8 @@ KVCacheCreateOptions::KVCacheCreateOptions(const ModelCacheLayout& layout)
       resolved_index_scale_dtype_(layout.index_scale_dtype()) {
   if (grouped_cache_) {
     compress_ratios_ = layout.history_ratios();
+    decoder_swa_start_layer_ = layout.cache_tables().decoder_swa_start_layer();
+    window_blocks_per_checkpoint_ = host_window_blocks_per_checkpoint(layout);
   } else if (enable_indexer_cache_) {
     indexer_cache_enabled_layers_ = layout.indexer_layer_mask();
   }

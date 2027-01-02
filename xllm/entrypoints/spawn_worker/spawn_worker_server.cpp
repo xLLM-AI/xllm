@@ -59,7 +59,6 @@ SpawnWorkerServer::SpawnWorkerServer(int32_t local_rank,
       .kv_split_size(options.kv_split_size())
       .layerwise_split_size(options.layerwise_split_size())
       .enable_mm_encoder_dp(options.enable_mm_encoder_dp())
-      .tp_size(options.tp_size())
       .communication_backend(communication_backend);
   DistributedConfig::get_instance().master_node_addr(
       options.master_node_addr().value());

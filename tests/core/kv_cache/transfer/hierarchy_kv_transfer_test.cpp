@@ -33,6 +33,7 @@ limitations under the License.
 #include "core/framework/request/sequence.h"
 #include "core/kv_cache/layout/kv_cache_capacity.h"
 #include "core/kv_cache/layout/kv_cache_shape.h"
+#include "core/kv_cache/layout/model_cache_layout.h"
 #include "core/kv_cache/manager/kv_cache_manager.h"
 #include "core/kv_cache/transfer/kv_transfer_coordinator_base.h"
 #include "framework/model/model_args.h"
@@ -140,6 +141,109 @@ TEST(HierarchyKVTransferTest, RoundTripPublishesStrategyLayerReadyGranularity) {
                              cache.get_k_cache()[kDestinationBlockId]));
     EXPECT_TRUE(torch::equal(cache.get_v_cache()[kSourceBlockId],
                              cache.get_v_cache()[kDestinationBlockId]));
+  }
+}
+
+TEST(HierarchyKVTransferTest, RestoresDeepSeekV41SourcesAndEncoderWindow) {
+  if (Platform::device_count() < 1) {
+    GTEST_SKIP() << "An accelerator device is required for Host offload.";
+  }
+  Device device(/*device_index=*/0);
+  device.set_device();
+  device.init_device_context();
+  ModelArgs args;
+  args.model_type("deepseek_v41")
+      .n_layers(6)
+      .head_dim(16)
+      .index_head_dim(8)
+      .sliding_window(128)
+      .compress_ratios({0, 2, 2, 2, 1, 1})
+      .kv_source_layer_ids({1, 3, 4})
+      .index_source_layer_ids({1, 2, 3, 4, 5})
+      .enable_swa_bounded_replay(true);
+  CacheLayoutOptions options;
+  options.block_size = 128;
+  options.indexer_cache_dtype = "int8";
+  const ModelCacheLayout layout(args, options);
+  KVCacheCapacity capacity;
+  capacity.block_size(128).swa_count(7).c1_count(8).c2_count(4);
+  const KVCacheShape shape(capacity, layout);
+  KVCacheCreateOptions create(layout);
+  create.device(device.unwrap());
+  std::vector<KVCache> caches;
+  allocate_kv_caches(caches, shape, create);
+  auto stream = device.current_stream();
+  HierarchyKVTransfer::Options transfer_options;
+  transfer_options.host_blocks_factor(2.0).layers_wise_copy_batchs(2);
+  HierarchyKVTransfer transfer(transfer_options, device.unwrap(), *stream);
+  transfer.register_cache({.device_kv_caches = &caches,
+                           .kv_cache_shape = shape,
+                           .create_options = create});
+  transfer.finalize_registration();
+
+  constexpr int32_t kSource = 1;
+  constexpr int32_t kHost = 5;
+  constexpr int32_t kWindow = 3;
+  constexpr int32_t kC1 = 6;
+  constexpr int32_t kC2 = 2;
+  struct CheckpointTensor {
+    torch::Tensor tensor;
+    int32_t destination;
+  };
+  std::vector<CheckpointTensor> checkpoint;
+  checkpoint.reserve(17);
+  for (int32_t id = 0; id < 4; ++id) {
+    checkpoint.emplace_back(caches[id].get_swa_cache(), kWindow);
+  }
+  for (const int32_t id : {1, 3, 4}) {
+    KVCache& cache = caches[id];
+    EXPECT_TRUE(cache.get_block_type_tensors(BlockType::C4).empty());
+    const int32_t destination = id == 4 ? kC1 : kC2;
+    checkpoint.emplace_back(cache.get_k_cache(), destination);
+    checkpoint.emplace_back(cache.get_index_cache(), destination);
+    ASSERT_TRUE(cache.get_indexer_cache_scale().has_value());
+    checkpoint.emplace_back(*cache.get_indexer_cache_scale(), destination);
+    if (id != 4) {
+      checkpoint.emplace_back(cache.get_compress_kv_state(), kWindow);
+      checkpoint.emplace_back(cache.get_compress_score_state(), kWindow);
+    }
+  }
+  for (size_t i = 0; i < checkpoint.size(); ++i) {
+    auto& tensor = checkpoint[i].tensor;
+    tensor.zero_();
+    tensor[kSource].fill_(static_cast<int64_t>(i + 1));
+  }
+  // The last KV source and subsequent layers use separate decoder SWA IDs.
+  for (const int32_t id : {4, 5}) {
+    caches[id].get_swa_cache()[kSource].fill_(19);
+    caches[id].get_swa_cache()[kWindow].fill_(27);
+  }
+  ASSERT_EQ(device.synchronize_default_stream(), 0);
+  const uint8_t key[XXH3_128BITS_HASH_VALUE_LEN] = {};
+  const std::vector<BlockTransferInfo> offload{
+      {kSource, kHost, key, TransferType::D2H, BlockType::C1},
+      {kSource, kHost, key, TransferType::D2H, BlockType::C2},
+      {kSource, kHost, key, TransferType::D2H, BlockType::SWA}};
+  ASSERT_EQ(transfer.transfer_kv_blocks(/*batch_id=*/0, offload), 3u);
+  for (auto& block : checkpoint) {
+    block.tensor[kSource].zero_();
+  }
+  ASSERT_EQ(device.synchronize_default_stream(), 0);
+  const std::vector<BlockTransferInfo> restore{
+      {kHost, kWindow, key, TransferType::H2D, BlockType::SWA},
+      {kHost, kC2, key, TransferType::H2D, BlockType::C2},
+      {kHost, kC1, key, TransferType::H2D, BlockType::C1}};
+  ASSERT_EQ(transfer.transfer_kv_blocks(/*batch_id=*/0, restore), 3u);
+  for (size_t i = 0; i < checkpoint.size(); ++i) {
+    const auto& [tensor, destination] = checkpoint[i];
+    const auto restored = tensor[destination];
+    EXPECT_TRUE(torch::equal(
+        restored, torch::full_like(restored, static_cast<int64_t>(i + 1))))
+        << i;
+  }
+  for (const int32_t id : {4, 5}) {
+    const auto untouched = caches[id].get_swa_cache()[kWindow];
+    EXPECT_TRUE(torch::equal(untouched, torch::full_like(untouched, 27)));
   }
 }
 

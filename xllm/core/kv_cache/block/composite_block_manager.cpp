@@ -59,6 +59,13 @@ const CacheTableSlot* decoder_window(const BlockManager::Options& options) {
   return tables ? tables->decoder_window() : nullptr;
 }
 
+// Replaying only the encoder can reconstruct a missing resident window.
+// Host and virtual histories need the original snapshot at the same boundary.
+bool can_replay_encoder(const BlockManager::Options& options) {
+  return decoder_window(options) && !options.enable_vmm_kvcache() &&
+         !options.enable_host_offload();
+}
+
 SlidingWindowRetention window_retention(const BlockManager& leaf) {
   return SlidingWindowRetention(leaf.block_size(),
                                 leaf.options().sliding_window_size(),
@@ -489,24 +496,23 @@ CompositeBlockManager::CompositeBlockManager(PartitionMap partitions,
     if (const auto& pool = entry.leaf->options().virtual_block_pool()) {
       virtual_block_pool_ = pool;
     }
-    const bool supports_prefix_cache =
-        entry.leaf->options().enable_prefix_cache();
-    CHECK(entry.legacy_type.has_value() ||
-          (!options_.enable_disagg_pd() && !options_.enable_kvcache_store() &&
-           !options_.enable_host_offload()))
-        << "Unbound partitions require partition-aware transfer protocols";
     if (!entry.legacy_type.has_value()) {
+      // Host and Store restore the encoder window. The decoder uses private
+      // pages rebuilt from the prompt suffix and has no transfer slot.
+      const auto* decoder = decoder_window(options_);
+      CHECK(!options_.enable_disagg_pd() &&
+            ((!options_.enable_host_offload() &&
+              !options_.enable_kvcache_store()) ||
+             (decoder && id == decoder->partition_id)))
+          << "Unbound partitions require partition-aware transfer protocols";
       continue;
     }
-    CHECK(leaves_
-              .emplace(*entry.legacy_type,
-                       LegacyLeafEntry{entry.leaf.get(), supports_prefix_cache})
-              .second)
+    CHECK(leaves_.emplace(*entry.legacy_type, entry.leaf.get()).second)
         << "A worker slot can bind only one partition";
   }
   growth_order_.reserve(partitions_.size());
-  for (const auto& [type, entry] : leaves_) {
-    growth_order_.emplace_back(entry.leaf);
+  for (const auto& [type, leaf] : leaves_) {
+    growth_order_.emplace_back(leaf);
   }
   for (const auto& [id, entry] : partitions_) {
     if (!entry.legacy_type.has_value()) {
@@ -527,7 +533,7 @@ CompositeBlockManager::CompositeBlockManager(PartitionMap partitions,
 
 BlockManager* CompositeBlockManager::leaf_of(BlockType type) const {
   auto it = leaves_.find(type);
-  return it == leaves_.end() ? nullptr : it->second.leaf;
+  return it == leaves_.end() ? nullptr : it->second;
 }
 
 void CompositeBlockManager::bind_sequence_state(KVCacheState& state) const {
@@ -590,9 +596,7 @@ void CompositeBlockManager::publish_prefix_up_to(
       continue;
     }
     if (leaf.cache_retention() == CacheRetention::WINDOW) {
-      // Virtual histories need the original encoder window at the checkpoint.
-      // Publish it before a later chunk can retire its SWA and Engram slots.
-      if (decoder_window(options_) && !options_.enable_vmm_kvcache() &&
+      if (can_replay_encoder(options_) &&
           kv.kv_cache_tokens_num() < seq->num_prompt_tokens()) {
         continue;
       }
@@ -854,6 +858,19 @@ void CompositeBlockManager::release_probes(std::vector<ProbeResult>& probes) {
   probes.clear();
 }
 
+size_t CompositeBlockManager::prefix_token_limit(size_t prompt_tokens) const {
+  const size_t limit = DenseCacheRestore::prefix_limit(prompt_tokens);
+  if (!decoder_window(options_)) {
+    return limit;
+  }
+  // Every tier must leave the decoder enough tokens to rebuild its private
+  // window and cover speculative backtracking before the next prediction.
+  const size_t suffix =
+      leaf_of(BlockType::SWA)->options().sliding_window_size() +
+      options_.num_speculative_tokens();
+  return limit - std::min(limit, suffix);
+}
+
 void CompositeBlockManager::allocate_shared_for_sequence(Sequence* seq) {
   if (seq == nullptr || prefix_dependencies_.empty()) {
     return;
@@ -887,33 +904,21 @@ void CompositeBlockManager::allocate_shared_for_sequence(Sequence* seq) {
   const size_t previous_tokens = kv_state.kv_cache_tokens_num();
   auto probes = probe_prefix_cache(*seq);
   const bool bounded_replay = decoder_window(options_) != nullptr;
-  size_t limit = DenseCacheRestore::prefix_limit(num_tokens);
-  size_t window_tokens = 0;
+  size_t limit = prefix_token_limit(num_tokens);
   for (const auto& probe : probes) {
     const auto& leaf = *probe.leaf;
     if (leaf.cache_retention() == CacheRetention::HISTORY) {
       limit = std::min(limit, probe.blocks.size() * leaf.block_size());
-    } else if (bounded_replay &&
-               leaf.cache_retention() == CacheRetention::WINDOW) {
-      // Decoder replay also needs the speculative backtracking allowance.
-      window_tokens = leaf.options().sliding_window_size();
-      const size_t suffix =
-          window_tokens + options_.num_speculative_tokens() + 1;
-      limit = std::min(limit, num_tokens - std::min(num_tokens, suffix));
     }
   }
   const size_t history = limit / stride * stride;
-  // Decoder rows are private in both modes. Only a resident history can
-  // replay a missing encoder window. Virtual sources must agree on a complete
-  // checkpoint, including the SWA slots carrying C2 state and Engram history.
-  const bool can_replay_encoder =
-      bounded_replay && !options_.enable_vmm_kvcache();
-  const size_t floor = can_replay_encoder && history > 0 ? history - stride : 0;
+  const bool allow_replay = can_replay_encoder(options_);
+  const size_t floor = allow_replay && history > 0 ? history - stride : 0;
   const size_t selected =
       prefix_dependencies_.select_tokens(history, floor, [&](size_t slot) {
         return Slice<Block>(probes[slot].blocks);
       });
-  const bool replay_window = can_replay_encoder && selected < history;
+  const bool replay_window = allow_replay && selected < history;
   const size_t restored = replay_window ? history : selected;
   if (restored <= previous_tokens) {
     release_probes(probes);
@@ -936,6 +941,8 @@ void CompositeBlockManager::allocate_shared_for_sequence(Sequence* seq) {
   }
   if (replay_window) {
     // Keep the mounted history immutable while replaying the C2-aligned tail.
+    const size_t window_tokens =
+        leaf_of(BlockType::SWA)->options().sliding_window_size();
     const size_t start = (restored - std::min(restored, window_tokens)) / 2 * 2;
     kv_state.set_swa_replay_start(start);
     kv_state.set_kv_cache_tokens_num(start);
@@ -1085,6 +1092,9 @@ void CompositeBlockManager::finish_prefetch(Sequence& seq,
                  seq.block_hashes(static_cast<uint32_t>(stride), lookahead));
     }
     state.replace_composite_blocks(id, std::move(slots), end, end);
+  }
+  if (decoder_window(options_)) {
+    state.set_shared_tokens_num(hit_tokens);
   }
   state.set_kv_cache_tokens_num(hit_tokens);
   state.set_prefix_cache_matched();

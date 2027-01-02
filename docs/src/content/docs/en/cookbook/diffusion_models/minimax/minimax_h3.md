@@ -40,7 +40,7 @@ export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 
 xllm serve \
   --nnodes="$N" --model="$MODEL_PATH" --model_id=minimax-h3 \
-  --model_impl=python --dit_h3_task_type=fl2va \
+  --model_impl=python --dit_minimax_h3_task_type=fl2va \
   --tp_size="$TP" --sp_size="$SP" --cfg_size=1 \
   --vae_size="$N" --text_encoder_tp_size="$N" \
   --max_seqs_per_batch=1 --enable_rolling_load=false --enable_graph=false \
@@ -141,7 +141,7 @@ Running jobs check cancellation at steps 0, 1 and 3, at intervals of 4 to 8
 steps depending on the schedule and device count, and before decoding.
 Results expire after one hour
 or earlier under pressure (64 jobs, 1 GiB of MP4s). Use the matching
-`--dit_h3_task_type` for each deployment. The default raw prompt limit is
+`--dit_minimax_h3_task_type` for each deployment. The default raw prompt limit is
 1,032,192 pixels per frame (`--dit_generation_image_area_max`). For 15 seconds
 at 1344x768, allow `--output_shm_size=1100` MiB per worker or disable SHM.
 
@@ -271,7 +271,7 @@ with `parameters.enable_cache_dit=false`.
 
 Keep `transformer_ref`, install TileLang and put `bisheng` on `PATH`. On 910B2,
 use TP2/SP2 on four devices or any eight-device layout above. Set
-`--dit_h3_task_type=ref2va` and `--dit_minimax_h3_rainfusion_enabled=true`.
+`--dit_minimax_h3_task_type=ref2va` and `--dit_minimax_h3_rainfusion_enabled=true`.
 Disable Laser, generic sparse attention, FP16 video VAE and VAE decoder partitioning.
 
 Use the matching Ref2VA encoder for the prompt and references, then send the

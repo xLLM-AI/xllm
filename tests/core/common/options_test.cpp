@@ -274,6 +274,20 @@ TEST(OptionsTest, ValidatesNativeFP8BeforeEngineCreation) {
   options.validate(kModelType);
 }
 
+TEST(OptionsTest, V41AllowsHostAndStoreOffloadWithoutDraft) {
+  constexpr std::string_view kModelType = "deepseek_v41";
+  Options options;
+  options.model_impl("python").host_blocks_factor(/*value=*/2.0);
+  options.validate(kModelType);
+  options.enable_kvcache_store(/*value=*/true).validate(kModelType);
+  EXPECT_DEATH(options.enable_disagg_pd(/*value=*/true).validate(kModelType),
+               "does not support disaggregated PD");
+  EXPECT_DEATH(options.speculative_algorithm("dspark")
+                   .num_speculative_tokens(/*value=*/5)
+                   .validate(kModelType),
+               "DSpark does not support host KV offload");
+}
+
 TEST(OptionsTest, RejectsNativeV41BoundedReplayAtStartup) {
   EXPECT_DEATH(
       {

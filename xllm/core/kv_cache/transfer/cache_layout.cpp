@@ -218,34 +218,6 @@ Status validate_partition(const CachePartitionManifest& partition) {
   return {};
 }
 
-void partition_to_proto(const CachePartitionManifest& partition,
-                        proto::CachePartitionManifest* wire) {
-  wire->set_checkpoint_id(partition.checkpoint_id);
-  wire->set_layerwise_split_size(partition.layerwise_split_size);
-  wire->set_sliding_window(partition.sliding_window);
-  wire->set_prefix_checkpoint_ratio(partition.prefix_checkpoint_ratio);
-  wire->set_kv_lora_rank(partition.kv_lora_rank);
-  wire->set_qk_rope_head_dim(partition.qk_rope_head_dim);
-  wire->set_mla(partition.mla);
-  wire->mutable_layers()->Reserve(
-      static_cast<int32_t>(partition.layers.size()));
-  for (const auto& layer : partition.layers) {
-    auto* binding = wire->add_layers();
-    if (layer.kv_source) {
-      binding->set_kv_source(*layer.kv_source);
-    }
-    if (layer.topk_source) {
-      binding->set_topk_source(*layer.topk_source);
-    }
-    if (layer.owner_rank) {
-      binding->set_owner_rank(*layer.owner_rank);
-    }
-    binding->set_owns_index(layer.owns_index);
-    binding->set_reindex(layer.reindex);
-    binding->set_history_ratio(layer.history_ratio);
-  }
-}
-
 Status partition_from_proto(const proto::CachePartitionManifest& wire,
                             WorkerCacheLayoutManifest* manifest) {
   if (has_unknown_fields(wire) || !wire.has_cache_namespace() ||
@@ -349,6 +321,37 @@ Status descriptor_from_proto(
 }
 
 }  // namespace
+
+void cache_partition_to_proto(const CachePartitionManifest& partition,
+                              CacheNamespace cache_namespace,
+                              proto::CachePartitionManifest* wire) {
+  wire->set_cache_namespace(
+      static_cast<proto::CacheNamespace>(cache_namespace));
+  wire->set_checkpoint_id(partition.checkpoint_id);
+  wire->set_layerwise_split_size(partition.layerwise_split_size);
+  wire->set_sliding_window(partition.sliding_window);
+  wire->set_prefix_checkpoint_ratio(partition.prefix_checkpoint_ratio);
+  wire->set_kv_lora_rank(partition.kv_lora_rank);
+  wire->set_qk_rope_head_dim(partition.qk_rope_head_dim);
+  wire->set_mla(partition.mla);
+  wire->mutable_layers()->Reserve(
+      static_cast<int32_t>(partition.layers.size()));
+  for (const auto& layer : partition.layers) {
+    auto* binding = wire->add_layers();
+    if (layer.kv_source) {
+      binding->set_kv_source(*layer.kv_source);
+    }
+    if (layer.topk_source) {
+      binding->set_topk_source(*layer.topk_source);
+    }
+    if (layer.owner_rank) {
+      binding->set_owner_rank(*layer.owner_rank);
+    }
+    binding->set_owns_index(layer.owns_index);
+    binding->set_reindex(layer.reindex);
+    binding->set_history_ratio(layer.history_ratio);
+  }
+}
 
 bool WorkerCacheLayoutManifest::supports_version(uint32_t version) const {
   if (version == schema_version) {
@@ -584,9 +587,7 @@ void cache_layout_to_proto(const WorkerCacheLayoutManifest& manifest,
   coordinates->set_kv_split_size(manifest.coordinates.kv_split_size);
 
   for (const auto& [ns, partition] : manifest.partitions) {
-    auto* wire = proto_manifest->add_partitions();
-    wire->set_cache_namespace(static_cast<proto::CacheNamespace>(ns));
-    partition_to_proto(partition, wire);
+    cache_partition_to_proto(partition, ns, proto_manifest->add_partitions());
   }
   proto_manifest->mutable_tensors()->Reserve(
       static_cast<int32_t>(manifest.tensors.size()));

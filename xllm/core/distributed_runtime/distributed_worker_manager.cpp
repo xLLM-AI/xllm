@@ -73,15 +73,12 @@ void DistributedWorkerManager::connect_global_kv_store(
   CHECK(!worker_clients_.empty() &&
         worker_clients_.size() % options.dp_size() == 0);
   const size_t workers_per_dp = worker_clients_.size() / options.dp_size();
-  std::vector<StoreKeyPrefixes> layouts(options.dp_size());
+  StoreKeyRegistry registry(options.dp_size());
   for (size_t rank = 0; rank < worker_clients_.size(); ++rank) {
     proto::StoreKeyLayout layout;
     worker_clients_[rank]->get_store_key_layout(&layout);
-    auto& prefixes = layouts[rank / workers_per_dp];
-    for (const auto& entry : layout.entries()) {
-      prefixes[static_cast<BlockType>(entry.block_type())].insert(
-          entry.key_prefix());
-    }
+    CHECK(registry.register_worker(rank / workers_per_dp, layout))
+        << "Incompatible KV Store snapshot layout from worker " << rank;
   }
   KVStoreConnectionConfig config;
   config.localhost_name = make_store_local_hostname(
@@ -95,9 +92,9 @@ void DistributedWorkerManager::connect_global_kv_store(
   config.timeout_ms = options.prefetch_timeout();
   config.max_inflight_lookups = options.max_inflight_lookups();
   config.master_server_address = options.store_master_server_address();
-  manager.configure_store(
-      {KVStoreBackend::create_metadata(config, std::move(layouts)),
-       options.prefetch_timeout()});
+  manager.configure_store({KVStoreBackend::create_metadata(
+                               config, std::move(registry).take_layouts()),
+                           options.prefetch_timeout()});
 }
 
 DistributedWorkerManager::DistributedWorkerManager(

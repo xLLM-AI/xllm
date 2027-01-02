@@ -89,8 +89,14 @@ class KVCacheCreateOptions final {
   PROPERTY(int64_t, index_head_dim) = 0;
   // Non-owners have no history allocation, even when they compute new top-k.
   PROPERTY(std::vector<int32_t>, compress_ratios);
+  std::optional<int32_t> decoder_swa_start_layer() const {
+    return decoder_swa_start_layer_;
+  }
+  PROPERTY(int64_t, window_blocks_per_checkpoint) = 1;
 
  private:
+  std::optional<int32_t> decoder_swa_start_layer_;
+
   // Standalone callers still derive storage types from dtype and legacy flags.
   std::optional<torch::ScalarType> resolved_kv_dtype_;
   std::optional<torch::ScalarType> resolved_index_dtype_;

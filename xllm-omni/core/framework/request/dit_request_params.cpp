@@ -19,7 +19,8 @@ limitations under the License.
 #include <cmath>
 #include <optional>
 
-#include "xllm-omni/core/framework/config/dit_config.h"
+#include "xllm-omni/core/framework/config/cache_dit_options.h"
+#include "xllm-omni/core/framework/config/dit_model_config.h"
 #include "xllm-omni/core/framework/request/dit_source_decoder.h"
 #include "xllm/core/common/instance_name.h"
 #include "xllm/core/common/types.h"
@@ -207,11 +208,11 @@ template <typename ParamsProto>
 void apply_cache_dit(DiTGenerationParams& generation_params,
                      const ParamsProto& params,
                      xllm::Status& request_parse_status) {
-  const DiTConfig& config = DiTConfig::get_instance();
+  const auto& cache = CacheDiTOptions::get_instance();
   generation_params.enable_cache_dit = params.has_enable_cache_dit()
                                            ? params.enable_cache_dit()
-                                           : config.enable_cache_dit();
-  generation_params.cache_dit_params = config.cache_dit_params();
+                                           : cache.enable_cache_dit();
+  generation_params.cache_dit_params = cache.cache_dit_params();
   generation_params.cache_dit_params.merge_from_proto(
       params.cache_dit_params());
   const std::string error =
@@ -317,7 +318,7 @@ const char* minimax_h3_video_reject_reason(
   }
   return minimax_h3_media_reject_reason(
       input_params.media_sources,
-      DiTConfig::get_instance().dit_h3_task_type() == "ref2va");
+      DiTModelConfig::get_instance().is_minimax_h3_ref2va());
 }
 
 const char* minimax_h3_media_reject_reason(const DiTMediaSources& media_sources,
@@ -606,7 +607,7 @@ xllm::Status DiTRequestParams::validate() const {
   }
 
   const int64_t limit =
-      DiTConfig::get_instance().dit_generation_image_area_max();
+      DiTModelConfig::get_instance().dit_generation_image_area_max();
   const int64_t area =
       static_cast<int64_t>(generation_params.width) * generation_params.height;
   if (limit > 0 && area > limit) {

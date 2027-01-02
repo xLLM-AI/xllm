@@ -248,13 +248,12 @@ void HostKVConnector::trim(Sequence* sequence,
   CHECK_LE(restore_tokens, matched_tokens);
 
   const auto& composite = device_managers_.at(dp_rank);
-  for (const auto& [id, entry] : composite.partition_entries()) {
-    const auto retention = entry.leaf->cache_retention();
-    if (retention == CacheRetention::SEQUENCE ||
-        retention == CacheRetention::RECURRENT) {
+  for (const auto* leaf : composite.prefix_dependencies().partitions()) {
+    if (leaf->cache_retention() == CacheRetention::RECURRENT) {
       continue;
     }
-    const size_t keep = restore_tokens / entry.leaf->block_size();
+    const auto& id = leaf->partition_id();
+    const size_t keep = restore_tokens / leaf->block_size();
     host_state.set_num_cached_blocks(
         id, std::min(host_state.num_cached_blocks(id), keep));
     if (hbm_state.num_blocks(id) > keep) {
@@ -383,6 +382,12 @@ std::shared_ptr<const proto::StorePrefix> HostKVConnector::store_prefix(
     const CompositeBlockManager& host,
     size_t end) const {
   if (!store_prefix_required_) {
+    // Object keys already include the content hash. An empty prefix keeps
+    // each grouped write and its logical page indices together when several
+    // sequences share a D2H batch, without copying prompt tokens.
+    if (snapshot_callback_ && host.prefix_dependencies().has_window()) {
+      return std::make_shared<proto::StorePrefix>();
+    }
     return nullptr;
   }
   auto prefix = std::make_shared<proto::StorePrefix>();
@@ -951,7 +956,19 @@ void HostKVConnector::prepare_prefill_writeback(int32_t dp_rank, Batch& batch) {
           width, entry.leaf->options().num_lookahead_tokens());
       const size_t count =
           std::min({end / width, pages.size(), slots.size(), hashes.size()});
+      size_t window_stride = 1;
+      size_t skip = 0;
+      if (entry.leaf->cache_retention() == CacheRetention::WINDOW) {
+        // Copy only the window tail consumed by each Store checkpoint.
+        window_stride = host->prefix_dependencies().history_stride() / width;
+        skip = window_stride -
+               std::min<size_t>(window_stride,
+                                entry.leaf->options().swa_blocks_per_seq());
+      }
       for (size_t i = ready / width; i < count; ++i) {
+        if (skip && i % window_stride < skip) {
+          continue;
+        }
         claim(i, pages[i], hashes[i].data);
       }
     }

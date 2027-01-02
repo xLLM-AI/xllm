@@ -1406,8 +1406,8 @@ class DeepseekV41Model(nn.Module):
                 dsa = metadata.dsa_metadata
                 dsa.swa_history_floors = tuple(max(0, start) for start in replay_starts)
                 dsa.compressed_write_floors = tuple(replay_ends)
-                if history_ids:
-                    replay_history = input_ids.new_tensor(history_ids).view(len(replay_starts), -1)
+            if history_ids:
+                replay_history = input_ids.new_tensor(history_ids).view(-1, self.cfg.engram_max_ngram_size - 1)
 
         engram_hashes, engram_mask, prefetched_engram = self._prepare_engram(
             backend, metadata, input_ids, positions, replay_history

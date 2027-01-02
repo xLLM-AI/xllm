@@ -20,10 +20,11 @@ limitations under the License.
 
 #include <algorithm>
 #include <optional>
+#include <string>
 #include <utility>
 
 #include "xllm-omni/core/distributed_runtime/dit_worker_service.h"
-#include "xllm-omni/core/framework/config/dit_config.h"
+#include "xllm-omni/core/framework/config/dit_video_config.h"
 #include "xllm-omni/core/framework/request/dit_request_state.h"
 #include "xllm/core/common/metrics.h"
 #include "xllm/core/common/types.h"
@@ -77,13 +78,13 @@ DiTEngine::DiTEngine(const xllm::runtime::Options& options,
     transports_.emplace_back(std::make_unique<DiTWorkerTransport>(
         workers_->worker_transport(rank), options));
   }
-  const auto& config = DiTConfig::get_instance();
-  if (config.dit_video_encoder_device() == "shared") {
-    const auto& mode = config.dit_video_encoder_parallel();
-    workers_per_encoder_group_ =
-        mode == "replicate"
-            ? world_size
-            : config.encoder_group_size(world_size, sizes.text_encoder_tp);
+  const auto& video_config = DiTVideoConfig::get_instance();
+  if (video_config.uses_shared_encoder()) {
+    const std::string& mode = video_config.dit_video_encoder_parallel();
+    workers_per_encoder_group_ = mode == "replicate"
+                                     ? world_size
+                                     : video_config.encoder_group_size(
+                                           world_size, sizes.text_encoder_tp);
     if (mode == "dp") {
       encoder_replicas_ = world_size / workers_per_encoder_group_;
     }

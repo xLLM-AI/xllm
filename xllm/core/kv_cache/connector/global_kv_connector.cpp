@@ -98,13 +98,46 @@ class GlobalKVConnector::WritePlan final : public TransferPlan {
       : TransferPlan(owner, dp_rank, std::nullopt),
         workers_(owner.workers_),
         source_(std::move(blocks)),
-        mappings_(std::move(mappings)) {}
+        mappings_(std::move(mappings)) {
+    // The window carries compressor state and closes a grouped checkpoint.
+    // Retain the Host lease across both writes. A sparse write can contain
+    // only one phase if the other pages were already cached.
+    const auto first = std::ranges::find(
+        mappings_, BlockType::SWA, &BlockTransferInfo::block_type);
+    if (first == mappings_.end()) {
+      return;
+    }
+    windows_.reserve(mappings_.end() - first);
+    auto history = first;
+    for (auto it = first; it != mappings_.end(); ++it) {
+      if (it->block_type == BlockType::SWA) {
+        windows_.emplace_back(std::move(*it));
+      } else {
+        *history++ = std::move(*it);
+      }
+    }
+    mappings_.erase(history, mappings_.end());
+  }
 
  private:
   void dispatch(Done done) const override {
-    folly::collectAll(workers_->transfer_kv_blocks(dp_rank, mappings_))
+    auto write = mappings_.empty() ? folly::makeFuture(true) : put(mappings_);
+    if (!windows_.empty()) {
+      write = std::move(write).thenValue([this](bool complete) {
+        return complete ? put(windows_) : folly::makeFuture(false);
+      });
+    }
+    std::move(write).thenValue([expected = mappings_.size() + windows_.size(),
+                                done = std::move(done)](bool complete) {
+      done({complete ? Outcome::SUCCEEDED : Outcome::INCOMPLETE,
+            complete ? expected : 0});
+    });
+  }
+
+  folly::Future<bool> put(const std::vector<BlockTransferInfo>& pages) const {
+    return folly::collectAll(workers_->transfer_kv_blocks(dp_rank, pages))
         .via(&folly::InlineExecutor::instance())
-        .thenValue([expected = mappings_.size(), done = std::move(done)](
+        .thenValue([expected = pages.size()](
                        std::vector<folly::Try<uint32_t>>&& receipts) {
           bool success = !receipts.empty();
           for (const auto& receipt : receipts) {
@@ -112,19 +145,20 @@ class GlobalKVConnector::WritePlan final : public TransferPlan {
                 << "Lost Store Put completion while reading a Host snapshot";
             success &= receipt.value() == expected;
           }
-          done({success ? Outcome::SUCCEEDED : Outcome::INCOMPLETE,
-                success ? expected : 0});
+          return success;
         });
   }
+
   void finish(const Result& result) const override {
     if (result.outcome != Outcome::SUCCEEDED) {
-      LOG(WARNING) << "Incomplete Store Put for " << mappings_.size()
-                   << " Host blocks";
+      LOG(WARNING) << "Incomplete Store Put for "
+                   << mappings_.size() + windows_.size() << " Host blocks";
     }
   }
   std::shared_ptr<KVTransferCoordinatorBase> workers_;
   KVCacheBlockLease source_;
-  const std::vector<BlockTransferInfo> mappings_;
+  std::vector<BlockTransferInfo> mappings_;
+  std::vector<BlockTransferInfo> windows_;
 };
 
 GlobalKVConnector::GlobalKVConnector(

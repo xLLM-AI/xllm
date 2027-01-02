@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "xllm-omni/core/framework/model_loader/dit_model_loader.h"
 
+#include <gflags/gflags.h>
 #include <gtest/gtest.h>
 
 #include <cstdint>
@@ -23,10 +24,16 @@ limitations under the License.
 #include <fstream>
 #include <memory>
 #include <string>
+#include <tuple>
 #include <variant>
 #include <vector>
 
-#include "xllm-omni/core/framework/config/dit_config.h"
+#include "xllm-omni/core/framework/config/cache_dit_options.h"
+#include "xllm-omni/core/framework/config/dit_kernel_config.h"
+#include "xllm-omni/core/framework/config/dit_model_config.h"
+#include "xllm-omni/core/framework/config/dit_parallel_config.h"
+#include "xllm-omni/core/framework/config/dit_vae_config.h"
+#include "xllm-omni/core/framework/config/dit_video_config.h"
 #include "xllm-omni/core/framework/model_context/dit_model_context.h"
 #include "xllm-omni/core/framework/model_policy/dit_model_policy.h"
 #include "xllm-omni/core/framework/request/dit_request_params.h"
@@ -200,7 +207,7 @@ TEST_F(DiTModelLoaderTest, FluxEnforcesCheckpointBlockBudgetBeforeInputs) {
   std::filesystem::create_directory(transformer);
   std::ofstream(transformer / "config.json")
       << R"({"num_layers":2,"num_single_layers":3})";
-  auto& config = DiTConfig::get_instance();
+  auto& config = CacheDiTOptions::get_instance();
   const bool saved = config.enable_cache_dit();
   xllm::ScopeGuard restore([&] { config.enable_cache_dit(saved); });
   config.enable_cache_dit(true);
@@ -232,9 +239,9 @@ TEST_F(DiTModelLoaderTest, Flux2KleinTakesTextInsteadOfPromptEmbeddings) {
 }
 
 TEST_F(DiTModelLoaderTest, MiniMaxH3AliasChecksReferencesForConfiguredTask) {
-  auto& config = DiTConfig::get_instance();
-  const std::string saved = config.dit_h3_task_type();
-  xllm::ScopeGuard restore([&] { config.dit_h3_task_type(saved); });
+  auto& minimax_h3_config = DiTModelConfig::get_instance().minimax_h3_config;
+  const std::string saved = minimax_h3_config.task_type();
+  xllm::ScopeGuard restore([&] { minimax_h3_config.task_type(saved); });
   DiTRequestParams params;
   params.request_kind = DiTRequestKind::kVideo;
   params.generation_params.width = 64;
@@ -243,13 +250,13 @@ TEST_F(DiTModelLoaderTest, MiniMaxH3AliasChecksReferencesForConfiguredTask) {
       "prompt_embed",
       torch::zeros({1, 5120}),
       {{"prompt_token_tags", std::vector<int64_t>{1}}});
-  config.dit_h3_task_type("fl2va");
+  minimax_h3_config.task_type("fl2va");
   const auto fl2va = request_policy("MiniMaxH3ModularPipeline");
   ASSERT_TRUE(fl2va.video_request_policy.has_value());
   EXPECT_EQ(fl2va.video_request_policy->validate_references, nullptr);
   EXPECT_EQ(fl2va.validate(params), nullptr);
 
-  config.dit_h3_task_type("ref2va");
+  minimax_h3_config.task_type("ref2va");
   const auto ref2va = request_policy("MiniMaxH3ModularPipeline");
   ASSERT_TRUE(ref2va.video_request_policy.has_value());
   ASSERT_NE(ref2va.video_request_policy->validate_references, nullptr);
@@ -331,10 +338,10 @@ TEST_F(DiTModelLoaderTest, RejectsUnsupportedOptionsBeforeWorkerSetup) {
       .model_id("FluxPipeline")
       .model_impl("python");
   EXPECT_EQ(DiTModelPolicy::resolve_request(options).required_batch_size, 1);
-  auto& config = DiTConfig::get_instance();
+  auto& config = DiTModelConfig::get_instance();
   EXPECT_DEATH(
       {
-        config.enable_cache_dit(true);
+        CacheDiTOptions::get_instance().enable_cache_dit(true);
         DiTModelPolicy::resolve_request(options);
       },
       "Cache-DiT requires .*FluxPipeline");
@@ -347,13 +354,17 @@ TEST_F(DiTModelLoaderTest, RejectsUnsupportedOptionsBeforeWorkerSetup) {
       "WanImageToVideoPipeline");
   EXPECT_DEATH(
       {
-        config.dit_minimax_h3_rainfusion_enabled(true);
+        google::SetCommandLineOption("dit_minimax_h3_rainfusion_enabled",
+                                     "true");
+        config.from_flags();
         DiTModelPolicy::resolve_request(options);
       },
       "RainFusion requires Python MiniMax-H3");
   EXPECT_DEATH(
       {
-        config.dit_minimax_h3_vae_decoder_partition(true);
+        google::SetCommandLineOption("dit_minimax_h3_vae_decoder_partition",
+                                     "true");
+        config.from_flags();
         DiTModelPolicy::resolve_request(options);
       },
       "dit_minimax_h3_vae_decoder_partition requires Python MiniMax-H3");
@@ -393,7 +404,7 @@ TEST_F(DiTModelLoaderTest, FluxPreloadsCacheOnlyWhenEnabled) {
   std::ofstream(transformer / "model.safetensors");
   std::ofstream(transformer / "config.json") << "{}";
   DiTModelLoader loader(model_path_.string());
-  auto& config = DiTConfig::get_instance();
+  auto& config = CacheDiTOptions::get_instance();
   const bool saved = config.enable_cache_dit();
   xllm::ScopeGuard restore([&] { config.enable_cache_dit(saved); });
   config.enable_cache_dit(false);
@@ -428,13 +439,16 @@ TEST_F(DiTModelLoaderTest, WanResolvesSparseAttentionAndSpOverlapPerWorker) {
   std::ofstream(model_path_ / "model_index.json")
       << R"({"_class_name":"WanImageToVideoPipeline"})";
   DiTModelLoader loader(model_path_.string());
-  auto& config = DiTConfig::get_instance();
-  const DiTConfig saved = config;
-  xllm::ScopeGuard restore([&] { config = saved; });
-  config.dit_sparse_attention_enabled(true);
-  config.dit_sparse_attention_sparse_start_step(3);
-  config.dit_sp_communication_overlap(true);
-  config.enable_cache_dit(true);
+  auto& kernel_config = DiTKernelConfig::get_instance();
+  auto& parallel_config = DiTParallelConfig::get_instance();
+  auto& cache = CacheDiTOptions::get_instance();
+  const auto saved = std::make_tuple(kernel_config, parallel_config, cache);
+  xllm::ScopeGuard restore(
+      [&] { std::tie(kernel_config, parallel_config, cache) = saved; });
+  kernel_config.dit_sparse_attention_enabled(true);
+  kernel_config.dit_sparse_attention_sparse_start_step(3);
+  parallel_config.dit_sp_communication_overlap(true);
+  cache.enable_cache_dit(true);
   DiTParallelArgs parallel;
   const auto single = pipeline_options(loader, parallel);
   EXPECT_EQ(single.cache_dit, CacheDiTMode::ON_DEMAND);
@@ -449,15 +463,15 @@ TEST_F(DiTModelLoaderTest, WanResolvesSparseAttentionAndSpOverlapPerWorker) {
       /*rank=*/0, parallel.sizes.sp, torch::kCPU);
   EXPECT_EQ(pipeline_options(loader, parallel).sp_exchange_async,
             parallel.sp.get());
-  config.dit_sp_communication_overlap(false);
-  config.dit_sparse_attention_enabled(false);
+  parallel_config.dit_sp_communication_overlap(false);
+  kernel_config.dit_sparse_attention_enabled(false);
   const auto dense = pipeline_options(loader, parallel);
   EXPECT_EQ(dense.sp_exchange_async, nullptr);
   EXPECT_EQ(dense.kwargs.count("rainfusion"), 0);
 }
 
 TEST_F(DiTModelLoaderTest, WanSelectsExpertsFromCheckpointComponents) {
-  auto& config = DiTConfig::get_instance();
+  auto& config = DiTVaeConfig::get_instance();
   const std::string saved = config.dit_vae_decode_dtype();
   xllm::ScopeGuard restore([&] { config.dit_vae_decode_dtype(saved); });
   config.dit_vae_decode_dtype("bf16");
@@ -498,13 +512,16 @@ TEST_F(DiTModelLoaderTest, SharedVideoEncoderBindsOnlyParticipatingRanks) {
   std::ofstream(model_path_ / "model_index.json")
       << R"({"_class_name":"MiniMaxH3ModularPipeline"})";
   DiTModelLoader loader(model_path_.string());
-  auto& config = DiTConfig::get_instance();
-  const DiTConfig saved = config;
-  xllm::ScopeGuard restore([&] { config = saved; });
-  config.dit_h3_task_type("fl2va");
-  config.dit_video_encoder_device("shared");
-  config.dit_video_encoder_parallel("tp");
-  config.dit_vae_decode_dtype("fp16");
+  auto& minimax_h3_config = DiTModelConfig::get_instance().minimax_h3_config;
+  auto& video_config = DiTVideoConfig::get_instance();
+  auto& vae = DiTVaeConfig::get_instance();
+  const auto saved = std::make_tuple(minimax_h3_config, video_config, vae);
+  xllm::ScopeGuard restore(
+      [&] { std::tie(minimax_h3_config, video_config, vae) = saved; });
+  minimax_h3_config.task_type("fl2va");
+  video_config.dit_video_encoder_device("shared");
+  video_config.dit_video_encoder_parallel("tp");
+  vae.dit_vae_decode_dtype("fp16");
   for (int32_t rank : {0, 2}) {
     DiTParallelArgs parallel;
     parallel.rank = rank;
@@ -547,7 +564,7 @@ TEST_F(DiTModelLoaderTest, QwenImageEditLoadsTransformerDtype) {
   EXPECT_EQ(loader.get_torch_dtype(), "bfloat16");
   const auto options = pipeline_options(loader, DiTParallelArgs{});
   EXPECT_EQ(std::get<int64_t>(options.kwargs.at("vae_image_size")),
-            DiTConfig::get_instance().dit_vae_image_size());
+            DiTVaeConfig::get_instance().dit_vae_image_size());
   EXPECT_EQ(options.kwargs.count("vae_decode_dtype"), 0);
   EXPECT_FALSE(options.component_quantization.has_value());
   EXPECT_EQ(options.kwargs.count("w8a8_enabled"), 0);
@@ -612,7 +629,7 @@ TEST(DiTModelPolicyTest, ResolvesPythonOnlyDiTWithCustomModelId) {
 }
 
 TEST_F(DiTModelLoaderTest, VideoDecodePrecisionDependsOnPipeline) {
-  auto& config = DiTConfig::get_instance();
+  auto& config = DiTVaeConfig::get_instance();
   const std::string saved = config.dit_vae_decode_dtype();
   xllm::ScopeGuard restore([&] { config.dit_vae_decode_dtype(saved); });
 
@@ -649,7 +666,7 @@ TEST_F(DiTModelLoaderTest, RejectsUnsupportedVideoDecodeBeforeWorkerSetup) {
   options.model_impl("native");
   EXPECT_FALSE(DiTModelPolicy::resolve_request(options).required_batch_size);
   const auto resolve = [&](const std::string& impl) {
-    DiTConfig::get_instance().dit_vae_decode_dtype("bf16");
+    DiTVaeConfig::get_instance().dit_vae_decode_dtype("bf16");
     options.model_impl(impl);
     DiTModelPolicy::resolve_request(options);
   };
@@ -670,7 +687,7 @@ TEST_F(DiTModelLoaderTest,
                                   torch::TensorOptions().device(torch::kCPU),
                                   model_type,
                                   impl};
-    DiTConfig::get_instance().dit_vae_decode_dtype(dtype);
+    DiTVaeConfig::get_instance().dit_vae_decode_dtype(dtype);
     DiTModelPolicy::resolve(context);
   };
   EXPECT_DEATH(create("WanImageToVideoPipeline", "fp16", "python"),
@@ -724,7 +741,7 @@ TEST_F(DiTModelLoaderTest, QwenImageEditValidatesPackedLatentsBeforeBatching) {
 }
 
 TEST_F(DiTModelLoaderTest, WanI2VRequiresOneLatentRowPerVaeRank) {
-  auto& config = DiTConfig::get_instance();
+  auto& config = DiTParallelConfig::get_instance();
   const int32_t saved = config.vae_size();
   xllm::ScopeGuard restore([&] { config.vae_size(saved); });
   config.vae_size(4);

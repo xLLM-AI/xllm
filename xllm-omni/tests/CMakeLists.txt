@@ -42,7 +42,7 @@ set_tests_properties(diffusion_model_help PROPERTIES
   PASS_REGULAR_EXPRESSION "--dit_video_encoder_device")
 set_tests_properties(language_model_help PROPERTIES
   PASS_REGULAR_EXPRESSION "--model_impl"
-  FAIL_REGULAR_EXPRESSION "--dit_video_encoder_device;Traceback")
+  FAIL_REGULAR_EXPRESSION "--tp_size;--dit_video_encoder_device;Traceback")
 
 set(omni_test_deps
   :xllm_omni
