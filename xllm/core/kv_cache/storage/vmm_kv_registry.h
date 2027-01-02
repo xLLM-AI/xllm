@@ -112,6 +112,12 @@ class VmmKVRegistry final {
       const std::string& model_id,
       std::optional<VmmKVPartition> partition = std::nullopt) const;
 
+  // Resolve all roles and pin the corresponding shared-arena pages while
+  // holding the same lock that serializes model mapping changes.
+  std::optional<PinnedKVBlocks> pin_blocks(
+      const std::string& model_id,
+      const std::vector<uint64_t>& block_ids) const;
+
   std::optional<VmmKVBlockGlobalOffsets> get_global_offsets_for_block(
       const std::string& model_id,
       int64_t layer_id,

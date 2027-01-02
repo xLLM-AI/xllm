@@ -21,6 +21,7 @@ limitations under the License.
 #include <map>
 #include <optional>
 #include <set>
+#include <span>
 #include <string>
 #include <tuple>
 #include <unordered_map>
@@ -705,6 +706,58 @@ bool same_bound_domain(const BoundRegion& lhs, const BoundRegion& rhs) {
          lhs.remote_resource_id == rhs.remote_resource_id;
 }
 
+using RoleRanges = std::vector<VmmKVPageRange> VmmKVBlockRanges::*;
+
+RoleRanges page_ranges_for_role(int32_t role) {
+  switch (role) {
+    case KVCacheTensorRole::KEY:
+      return &VmmKVBlockRanges::key;
+    case KVCacheTensorRole::VALUE:
+      return &VmmKVBlockRanges::value;
+    case KVCacheTensorRole::INDEX:
+      return &VmmKVBlockRanges::index;
+    default:
+      return nullptr;
+  }
+}
+
+// Repeats in a single template advance in tensor order, even when the
+// corresponding physical pages are not contiguous or sorted by address.
+class PageRangeCursor final {
+ public:
+  explicit PageRangeCursor(std::span<const VmmKVPageRange> ranges)
+      : ranges_(ranges) {}
+
+  bool covers(uint64_t block_bytes, uint64_t arena_bytes) const {
+    for (const auto& range : ranges_) {
+      if (range.bytes == 0 || range.bytes > block_bytes ||
+          range.offset > arena_bytes ||
+          range.bytes > arena_bytes - range.offset) {
+        return false;
+      }
+      block_bytes -= range.bytes;
+    }
+    return block_bytes == 0;
+  }
+
+  VmmKVPageRange at(uint64_t block_offset) {
+    while (!ranges_.empty()) {
+      const auto& page = ranges_.front();
+      const uint64_t skip = block_offset - begin_;
+      if (skip < page.bytes) {
+        return {page.offset + skip, page.bytes - skip};
+      }
+      begin_ += page.bytes;
+      ranges_ = ranges_.subspan(1);
+    }
+    return {};
+  }
+
+ private:
+  std::span<const VmmKVPageRange> ranges_;
+  uint64_t begin_ = 0;
+};
+
 struct ResourceMappingView {
   const std::vector<uint64_t>* local_ids = nullptr;
   const std::vector<uint64_t>* remote_ids = nullptr;
@@ -1243,6 +1296,82 @@ Status RequestRegionBinder::bind_explicit(
                       cache_namespace,
                       layer_id,
                       regions);
+}
+
+Status RequestRegionBinder::bind_page_ranges(
+    const ReshardPlanTemplate& plan,
+    const KVTransferMapping& mapping,
+    const PinnedKVBlocks& local,
+    const PinnedKVBlocks& remote,
+    int64_t layer_id,
+    std::vector<ByteRegion>* regions) const {
+  if (regions == nullptr) {
+    return invalid("bound region output must not be null");
+  }
+  regions->clear();
+  const size_t layer = static_cast<size_t>(layer_id);
+  const size_t count = mapping.local_ids.size();
+  if (layer >= local.layers.size() || layer >= remote.layers.size() ||
+      mapping.remote_ids.size() != count ||
+      local.layers[layer].size() != count ||
+      remote.layers[layer].size() != count) {
+    return invalid(
+        "pinned cache layer or block count does not match the request");
+  }
+
+  std::vector<ByteRegion> bound;
+  bound.reserve(count * 3);
+  for (const auto& region : plan.regions) {
+    if (region.layer_id != layer_id) {
+      continue;
+    }
+    const RoleRanges role = page_ranges_for_role(region.role);
+    if (role == nullptr || region.cache_namespace != CacheNamespace::MAIN ||
+        region.group_id != mapping.group_id ||
+        !region.local_explicit_resource_offsets ||
+        !region.remote_explicit_resource_offsets ||
+        region.local_buffer_id != 0 || region.remote_buffer_id != 0) {
+      return invalid("pinned ranges require a MAIN virtual K/V/INDEX plan");
+    }
+    for (size_t i = 0; i < count; ++i) {
+      if (mapping.local_ids[i] >= region.local_resource_count ||
+          mapping.remote_ids[i] >= region.remote_resource_count) {
+        return invalid("request cache resource id is outside its manifest");
+      }
+      PageRangeCursor local_pages(local.layers[layer][i].*role);
+      PageRangeCursor remote_pages(remote.layers[layer][i].*role);
+      if (!local_pages.covers(region.local_resource_stride,
+                              region.local_buffer_bytes) ||
+          !remote_pages.covers(region.remote_resource_stride,
+                               region.remote_buffer_bytes)) {
+        return invalid(
+            "pinned page ranges do not cover a complete cache block");
+      }
+      for (uint64_t repeat = 0; repeat < region.repeat_count; ++repeat) {
+        uint64_t local_offset =
+            region.local_offset_in_resource + repeat * region.local_stride;
+        uint64_t remote_offset =
+            region.remote_offset_in_resource + repeat * region.remote_stride;
+        uint64_t remaining = region.bytes_per_region;
+        while (remaining > 0) {
+          const auto left = local_pages.at(local_offset);
+          const auto right = remote_pages.at(remote_offset);
+          const uint64_t length =
+              std::min({remaining, left.bytes, right.bytes});
+          if (length == 0) {
+            return invalid("planned transfer exceeds pinned cache block");
+          }
+          bound.emplace_back(
+              ByteRegion{0, left.offset, 0, right.offset, length});
+          local_offset += length;
+          remote_offset += length;
+          remaining -= length;
+        }
+      }
+    }
+  }
+  *regions = std::move(bound);
+  return {};
 }
 
 }  // namespace xllm

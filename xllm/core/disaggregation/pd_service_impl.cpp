@@ -33,6 +33,7 @@ limitations under the License.
 #include "core/disaggregation/pd_scheduler.h"
 #include "core/distributed_runtime/distributed_vmm_coordinator.h"
 #include "core/distributed_runtime/engine.h"
+#include "core/framework/config/kv_cache_config.h"
 #include "core/framework/constrained/json_object_grammar.h"
 #include "core/framework/request/request_output.h"
 #include "core/kv_cache/manager/kv_cache_manager.h"
@@ -234,14 +235,17 @@ void PDServiceImpl::decode_recv_new_requests(
 
     Sequence* sequence = new_request->sequences().front().get();
     resp->set_dp_rank(sequence->dp_rank());
+    // Elastic peers resolve and pin each worker's actual pages when the
+    // transfer starts. Only fixed arenas publish offsets at reservation time.
+    const bool publish_offsets =
+        scheduler_.kv_cache_manager_->uses_virtual_memory() &&
+        !KVCacheConfig::get_instance().vmm_elastic();
     std::vector<int32_t> virtual_memory_block_ids;
     append_pd_kv_transfer_groups(
         sequence->kv_state(),
         has_linear_attention_layers(scheduler_.engine_->model_args()),
         resp,
-        scheduler_.kv_cache_manager_->uses_virtual_memory()
-            ? &virtual_memory_block_ids
-            : nullptr);
+        publish_offsets ? &virtual_memory_block_ids : nullptr);
     if (!append_vmm_kv_offsets(virtual_memory_block_ids, resp)) {
       resp->clear_groups();
       resp->set_status_code(500);

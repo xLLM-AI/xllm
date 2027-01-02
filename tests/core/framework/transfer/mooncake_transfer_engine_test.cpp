@@ -20,12 +20,16 @@ limitations under the License.
 #include <google/protobuf/descriptor.pb.h>
 #include <gtest/gtest.h>
 
+#include <array>
 #include <memory>
 #include <utility>
 
 #include "core/framework/transfer/mooncake_session_service.h"
+#include "core/util/scope_guard.h"
+#include "tests/core/framework/transfer/mooncake_transfer_engine_test_peer.h"
 
 namespace xllm {
+
 namespace {
 
 class RecordingClosure final : public google::protobuf::Closure {
@@ -214,6 +218,77 @@ TEST(MooncakeTransferEngineServiceTest, MissingArgumentsCompleteRpc) {
       EXPECT_TRUE(controller.Failed());
     }
   }
+}
+
+TEST(MooncakeTransferEngineTest, SharedPageLeasesAndSparseLoopbackTransfers) {
+  constexpr size_t kPage = 4096;
+  alignas(kPage) std::array<uint8_t, 3 * kPage> source{};
+  alignas(kPage) std::array<uint8_t, 3 * kPage> destination{};
+  auto local = std::make_unique<TransferEngine>();
+  TransferEngine remote;
+  ASSERT_TRUE(MooncakeTransferEngineTestPeer::start_loopback(*local));
+  ASSERT_TRUE(MooncakeTransferEngineTestPeer::start_loopback(remote));
+  auto& core = MooncakeTransferEngineCore::get_instance();
+  ASSERT_EQ(core.engine(), nullptr);
+  MooncakeTransferEngineTestPeer::set_engine(std::move(local));
+  ScopeGuard reset([] { MooncakeTransferEngineTestPeer::set_engine(nullptr); });
+  MooncakeTransferEngine transfer(/*listen_port=*/0, torch::kCPU);
+  const std::string address = remote.getLocalIpAndPort();
+  ASSERT_TRUE(transfer.open_session("", address));
+  ScopeGuard close([&] { transfer.close_session("", address); });
+
+  auto pin = std::make_shared<uint8_t>(0);
+  std::weak_ptr<uint8_t> first_pin = pin;
+  auto first = core.register_pages(
+      source.data(), kPage, {2 * kPage, 0, 0}, std::move(pin));
+  ASSERT_NE(first, nullptr);
+  ASSERT_FALSE(first_pin.expired());
+  auto second = core.register_pages(
+      source.data(), kPage, {0}, std::make_shared<uint8_t>(0));
+  ASSERT_NE(second, nullptr);
+  EXPECT_FALSE(core.unregister_memory(source.data()));
+
+  // Link before publishing the buffers and register in reverse address order.
+  // The middle page of each arena must never be touched.
+  ASSERT_EQ(remote.registerLocalMemory(destination.data() + 2 * kPage, kPage),
+            0);
+  ASSERT_EQ(remote.registerLocalMemory(destination.data(), kPage), 0);
+  const auto move = [&](const std::vector<ByteRegion>& regions,
+                        MooncakeTransferEngine::MoveOpcode opcode) {
+    return transfer.move_page_ranges(
+        address,
+        reinterpret_cast<uint64_t>(source.data()),
+        reinterpret_cast<uint64_t>(destination.data()),
+        regions,
+        opcode);
+  };
+  using Opcode = MooncakeTransferEngine::MoveOpcode;
+  source[kPage - 1] = 17;
+  source[2 * kPage] = 23;
+  std::vector<ByteRegion> fragments{
+      {.local_offset = kPage - 1, .remote_offset = 2 * kPage + 1, .length = 1},
+      {.local_offset = 2 * kPage, .remote_offset = kPage - 2, .length = 2}};
+  auto invalid = fragments;
+  invalid.back().remote_offset = kPage - 1;
+  EXPECT_FALSE(move(invalid, Opcode::WRITE));
+  EXPECT_EQ(destination[2 * kPage + 1], 0);
+  ASSERT_TRUE(move(fragments, Opcode::WRITE));
+  EXPECT_EQ(destination[2 * kPage + 1], 17);
+  EXPECT_EQ(destination[kPage - 2], 23);
+  EXPECT_EQ(destination[kPage], 0);
+  first.reset();
+  EXPECT_TRUE(first_pin.expired());
+  EXPECT_TRUE(core.is_memory_registered(source.data(), kPage));
+  EXPECT_FALSE(core.is_memory_registered(source.data() + 2 * kPage, kPage));
+  EXPECT_FALSE(move(fragments, Opcode::READ));
+  fragments.pop_back();
+  destination[2 * kPage + 1] = 31;
+  ASSERT_TRUE(move(fragments, Opcode::READ));
+  EXPECT_EQ(source[kPage - 1], 31);
+  second.reset();
+  EXPECT_FALSE(core.is_memory_registered(source.data(), kPage));
+  EXPECT_EQ(remote.unregisterLocalMemory(destination.data()), 0);
+  EXPECT_EQ(remote.unregisterLocalMemory(destination.data() + 2 * kPage), 0);
 }
 
 TEST(MooncakeTransferEngineTest, FailedRegistrationDoesNotRetainMappingLease) {

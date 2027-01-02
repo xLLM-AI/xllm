@@ -21,6 +21,7 @@ limitations under the License.
 #include <optional>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "core/kv_cache/layout/vmm_kv_offsets.h"
 
@@ -36,6 +37,8 @@ struct VmmKVTransferRegion {
   // reserved arena with unmapped slots cannot be passed to the transport. The
   // provider must acquire a lease atomically with the residency check.
   bool fully_resident = false;
+  // With elastic backing only the ranges returned by pin_blocks are valid.
+  bool elastic = false;
 };
 
 // The runtime supplies shared mappings and physical byte offsets for virtual
@@ -45,6 +48,12 @@ class VmmKVTransferProvider {
   virtual ~VmmKVTransferProvider() = default;
 
   virtual VmmKVTransferRegion memory_region() const = 0;
+
+  virtual std::optional<PinnedKVBlocks> pin_blocks(
+      const std::string& /*model_id*/,
+      const std::vector<uint64_t>& /*block_ids*/) const {
+    return std::nullopt;
+  }
 
   virtual std::optional<VmmKVBlockGlobalOffsets> get_global_offsets_for_block(
       const std::string& model_id,

@@ -16,7 +16,9 @@ limitations under the License.
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <optional>
+#include <vector>
 
 namespace xllm {
 
@@ -26,6 +28,25 @@ struct VmmKVBlockGlobalOffsets {
   uint64_t k_offset = 0;
   uint64_t v_offset = 0;
   std::optional<uint64_t> index_offset;
+};
+
+// One valid byte interval within a single physical page, relative to the
+// shared arena. Consecutive intervals need not use adjacent physical pages.
+struct VmmKVPageRange {
+  uint64_t offset;
+  uint64_t bytes;
+};
+
+struct VmmKVBlockRanges {
+  std::vector<VmmKVPageRange> key;
+  std::vector<VmmKVPageRange> value;
+  std::vector<VmmKVPageRange> index;
+};
+
+struct PinnedKVBlocks {
+  // Indexed by layer, then by position in the requested block list.
+  std::vector<std::vector<VmmKVBlockRanges>> layers;
+  std::shared_ptr<void> lifetime;
 };
 
 }  // namespace xllm

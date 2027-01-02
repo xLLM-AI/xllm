@@ -21,6 +21,7 @@ limitations under the License.
 #include <utility>
 
 #include "core/framework/allocator/global_virtual_memory_region.h"
+#include "core/framework/allocator/virtual_memory/physical_page_pool.h"
 #include "core/kv_cache/storage/vmm_kv_registry.h"
 
 namespace xllm {
@@ -39,7 +40,14 @@ class RegistryKVTransferProvider final : public VmmKVTransferProvider {
             region_.total_size(),
             std::move(lifetime),
             region_.page_size(),
-            fully_resident};
+            fully_resident,
+            PhysicalPagePool::get_instance().is_elastic()};
+  }
+
+  std::optional<PinnedKVBlocks> pin_blocks(
+      const std::string& model_id,
+      const std::vector<uint64_t>& block_ids) const override {
+    return registry_.pin_blocks(model_id, block_ids);
   }
 
   std::optional<VmmKVBlockGlobalOffsets> get_global_offsets_for_block(

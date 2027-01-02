@@ -456,6 +456,18 @@ VmmKVRegistry::get_global_offsets_for_block(
   return regions->get_global_offsets_for_block(layer_id, block_id);
 }
 
+std::optional<PinnedKVBlocks> VmmKVRegistry::pin_blocks(
+    const std::string& model_id,
+    const std::vector<uint64_t>& block_ids) const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  const auto it = regions_.find(model_id);
+  if (it == regions_.end() || it->second.size() != 1 ||
+      it->second.front().partition.cache_namespace != CacheNamespace::MAIN) {
+    return std::nullopt;
+  }
+  return it->second.front().regions->pin_blocks(block_ids);
+}
+
 std::pair<uint64_t, uint64_t> VmmKVRegistry::get_global_offsets_for_block(
     const std::string& model_id,
     int64_t layer_id,

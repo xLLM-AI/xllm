@@ -52,6 +52,15 @@ struct VmmKVPullSession {
   uint64_t destination_layout_generation = 0;
 };
 
+// A transfer owns both registrations until every submitted layer has drained.
+struct VirtualKVTransfer {
+  uint64_t local_base = 0;
+  uint64_t remote_base = 0;
+  std::vector<std::vector<ByteRegion>> layers;
+  std::shared_ptr<void> local_pages;
+  std::shared_ptr<void> remote_pages;
+};
+
 class MooncakeKVTransferState final {
  public:
   static MooncakeKVTransferState& get_instance();
@@ -69,6 +78,17 @@ class MooncakeKVTransferState final {
       std::vector<VirtualKVCacheLayerGlobalOffsets>* layer_offsets,
       uint64_t* physical_page_size_bytes) const;
   std::optional<WorkerCacheLayoutManifest> local_cache_layout() const;
+  std::optional<PinnedKVBlocks> pin_pages(
+      const std::string& incarnation_id,
+      uint64_t layout_generation,
+      const std::vector<uint64_t>& block_ids,
+      VmmKVTransferRegion* arena) const;
+  bool pin_remote_pages(const proto::PinVirtualKVPagesRequest& request,
+                        proto::PinVirtualKVPagesResponse* response);
+  void release_remote_pages(const std::string& transfer_id);
+  Status outgoing_page_plan(const std::string& addr,
+                            uint64_t* cluster_id,
+                            ReshardPlanTemplate* plan) const;
   Status set_cache_peer(const WorkerCacheLayoutManifest& peer_manifest,
                         CachePeerMode mode);
   Status bind_outgoing_regions(const std::string& remote_addr,
@@ -87,7 +107,9 @@ class MooncakeKVTransferState final {
   MooncakeKVTransferState();
   mutable std::mutex mutex_;
   MooncakeTransferEngineCore& transport_;
+  std::unordered_map<std::string, std::shared_ptr<void>> remote_pages_;
   struct CachePeerLink {
+    uint64_t cluster_id = 0;
     std::string destination_incarnation;
     uint64_t destination_layout_generation = 0;
     CachePeerMode mode = CachePeerMode::PLAN_ONLY;
@@ -111,6 +133,11 @@ class MooncakeKVTransferEngine : public MooncakeTransferEngine {
   Status set_local_cache_layout(const WorkerCacheLayoutManifest& manifest);
   Status set_vmm_provider(std::string model_id,
                           std::shared_ptr<VmmKVTransferProvider> provider);
+  std::optional<VirtualKVTransfer> prepare_page_transfer(
+      const WorkerCacheLayoutManifest& local,
+      const std::string& remote_addr,
+      const KVTransferMapping& mapping,
+      std::optional<uint64_t> pull_source);
   virtual bool get_remote_virtual_offsets(
       uint64_t cluster_id,
       const std::string& remote_addr,
@@ -151,6 +178,10 @@ class MooncakeKVTransferEngine : public MooncakeTransferEngine {
                                CachePeerMode mode);
   virtual bool open_local_session(const std::string& remote_addr);
   virtual bool close_local_session(const std::string& remote_addr);
+  virtual std::shared_ptr<void> pin_peer_pages(
+      uint64_t cluster_id,
+      const proto::PinVirtualKVPagesRequest& request,
+      proto::PinVirtualKVPagesResponse* response);
   virtual bool fetch_virtual_offsets(
       uint64_t cluster_id,
       const proto::VirtualKVCacheOffsetsRequest& request,
@@ -198,6 +229,14 @@ class MooncakeKVTransferService final
                               const proto::CacheLayoutRequest* request,
                               proto::WorkerCacheLayoutManifest* response,
                               google::protobuf::Closure* done) override;
+  void PinVirtualKVPages(google::protobuf::RpcController* controller,
+                         const proto::PinVirtualKVPagesRequest* request,
+                         proto::PinVirtualKVPagesResponse* response,
+                         google::protobuf::Closure* done) override;
+  void ReleaseVirtualKVPages(google::protobuf::RpcController* controller,
+                             const proto::ReleaseVirtualKVPagesRequest* request,
+                             proto::Status* response,
+                             google::protobuf::Closure* done) override;
   void GetVirtualKVCacheOffsets(
       google::protobuf::RpcController* controller,
       const proto::VirtualKVCacheOffsetsRequest* request,

@@ -26,11 +26,39 @@ limitations under the License.
 
 #include "core/common/constants.h"
 #include "core/framework/allocator/torch/mapped_virtual_memory_tensor_view.h"
+#include "core/framework/allocator/virtual_memory/physical_page_pool.h"
 #include "core/kv_cache/layout/vmm_kv_page_layout.h"
 #include "core/platform/device.h"
 
 namespace xllm {
 namespace {
+
+bool append_block_ranges(const MappedVirtualMemoryRegion& region,
+                         size_t block_id,
+                         size_t block_bytes,
+                         std::vector<VmmKVPageRange>& ranges,
+                         std::vector<page_id_t>& pages) {
+  // Tensor creation bounds the entire logical extent, including the last
+  // partial page. No alignment padding belongs to a transferred block.
+  const size_t page_size = region.page_size();
+  size_t pos = block_id * block_bytes;
+  const size_t end = pos + block_bytes;
+  ranges.reserve((end - 1) / page_size - pos / page_size + 1);
+  while (pos < end) {
+    const size_t within = pos % page_size;
+    const page_id_t page =
+        region.get_phy_page_id(static_cast<offset_t>(pos - within));
+    if (page < 0) {
+      return false;
+    }
+    const size_t bytes = std::min(end - pos, page_size - within);
+    ranges.emplace_back(static_cast<uint64_t>(page) * page_size + within,
+                        bytes);
+    pages.emplace_back(page);
+    pos += bytes;
+  }
+  return true;
+}
 
 std::optional<uint64_t> get_role_block_global_offset(
     const MappedVirtualMemoryRegion& region,
@@ -376,6 +404,58 @@ void VmmKVRegions::collect_block_pages(TensorRegions& storage,
       ranges.emplace_back(&storage, change.page, change.page + 1);
     }
   }
+}
+
+std::optional<PinnedKVBlocks> VmmKVRegions::pin_blocks(
+    const std::vector<uint64_t>& block_ids) const {
+  if (block_ids.empty() || keys_.owners != static_cast<size_t>(num_layers_) ||
+      values_.owners != static_cast<size_t>(num_layers_) ||
+      index_scales_.owners != 0 || packed_mla_) {
+    return std::nullopt;
+  }
+  for (uint64_t id : block_ids) {
+    if (id >= num_blocks_ ||
+        (mapping_unit_ == MappingUnit::BLOCK &&
+         !mapped_blocks_.contains(static_cast<int64_t>(id)))) {
+      return std::nullopt;
+    }
+  }
+  PinnedKVBlocks result;
+  result.layers.resize(num_layers_);
+  std::vector<page_id_t> pages;
+  pages.reserve((keys_.owners + values_.owners + indices_.owners) *
+                block_ids.size());
+  for (size_t layer = 0; layer < result.layers.size(); ++layer) {
+    auto& blocks = result.layers[layer];
+    blocks.reserve(block_ids.size());
+    const bool has_index = !indices_.layers.empty() && indices_.layers[layer];
+    for (size_t block : block_ids) {
+      auto& ranges = blocks.emplace_back();
+      if (!append_block_ranges(*keys_.layers[layer],
+                               block,
+                               keys_.block_bytes,
+                               ranges.key,
+                               pages) ||
+          !append_block_ranges(*values_.layers[layer],
+                               block,
+                               values_.block_bytes,
+                               ranges.value,
+                               pages) ||
+          (has_index && !append_block_ranges(*indices_.layers[layer],
+                                             block,
+                                             indices_.block_bytes,
+                                             ranges.index,
+                                             pages))) {
+        return std::nullopt;
+      }
+    }
+  }
+  result.lifetime =
+      PhysicalPagePool::get_instance().pin_shared_pages(std::move(pages));
+  if (!result.lifetime) {
+    return std::nullopt;
+  }
+  return result;
 }
 
 std::optional<VmmKVBlockGlobalOffsets>

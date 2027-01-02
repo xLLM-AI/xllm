@@ -16,6 +16,7 @@ limitations under the License.
 #include "core/framework/transfer/mooncake_transfer_engine.h"
 
 #include <brpc/controller.h>
+#include <c10/core/DeviceGuard.h>
 #include <glog/logging.h>
 
 #include <algorithm>
@@ -26,6 +27,7 @@ limitations under the License.
 #include "core/common/metrics.h"
 #include "core/framework/transfer/mooncake_session_service.h"
 #include "core/util/net.h"
+#include "core/util/scope_guard.h"
 
 namespace xllm {
 using namespace mooncake;
@@ -100,6 +102,7 @@ void MooncakeTransferEngineCore::shutdown() {
   // Destroy registrations in the backend before releasing their memory leases.
   engine_.reset();
   memory_registrations_.clear();
+  failed_deregistrations_.clear();
   initialized_ = false;
 }
 
@@ -117,6 +120,7 @@ bool MooncakeTransferEngineCore::initialize(uint16_t listen_port,
 
   engine_ = std::make_unique<TransferEngine>(true);
 
+  registration_device_ = device;
   Device dev(device);
   dev.set_device();
   dev.init_device_context();
@@ -287,6 +291,17 @@ SegmentHandle MooncakeTransferEngineCore::get_handle(
   return it->second.handle;
 }
 
+SegmentHandle MooncakeTransferEngineCore::retain_session(
+    const std::string& remote_addr) {
+  std::lock_guard lock(mutex_);
+  const auto it = handles_.find(remote_addr);
+  if (it == handles_.end()) {
+    return static_cast<SegmentHandle>(-1);
+  }
+  ++it->second.ref_count;
+  return it->second.handle;
+}
+
 bool MooncakeTransferEngineCore::register_memory(
     void* base,
     size_t bytes,
@@ -298,6 +313,9 @@ bool MooncakeTransferEngineCore::register_memory(
   }
   const auto existing = memory_registrations_.find(base);
   if (existing != memory_registrations_.end()) {
+    if (existing->second.page_users != 0) {
+      return false;
+    }
     if (existing->second.bytes != bytes) {
       LOG(ERROR) << "Registered region size changed, addr=" << base
                  << ", existing=" << existing->second.bytes
@@ -325,6 +343,91 @@ bool MooncakeTransferEngineCore::register_memory(
   return true;
 }
 
+std::shared_ptr<void> MooncakeTransferEngineCore::register_pages(
+    void* base,
+    size_t page_size,
+    std::vector<uint64_t> page_offsets,
+    std::shared_ptr<void> lifetime) {
+  if (!base || !page_size || page_offsets.empty() || !lifetime) {
+    return nullptr;
+  }
+  std::sort(page_offsets.begin(), page_offsets.end());
+  page_offsets.erase(std::unique(page_offsets.begin(), page_offsets.end()),
+                     page_offsets.end());
+  const uintptr_t start = reinterpret_cast<uintptr_t>(base);
+  std::vector<void*> pages;
+  pages.reserve(page_offsets.size());
+  std::vector<BufferEntry> missing;
+  missing.reserve(page_offsets.size());
+
+  std::unique_lock lock(mutex_);
+  if (!engine_) {
+    return nullptr;
+  }
+  for (uint64_t offset : page_offsets) {
+    if (offset % page_size != 0 || offset > UINTPTR_MAX - start ||
+        page_size > UINTPTR_MAX - start - offset) {
+      return nullptr;
+    }
+    void* page = reinterpret_cast<void*>(start + offset);
+    const auto it = memory_registrations_.find(page);
+    if (it == memory_registrations_.end()) {
+      missing.emplace_back(BufferEntry{page, page_size});
+    } else if (it->second.bytes != page_size || it->second.page_users == 0) {
+      return nullptr;
+    }
+    pages.emplace_back(page);
+  }
+
+  if (!missing.empty()) {
+    // The peer can request registration from a BRPC thread without a device
+    // context. Install it for the backend call on either endpoint.
+    const torch::DeviceGuard device_guard(registration_device_);
+    if (engine_->registerLocalMemoryBatch(missing, kWildcardLocation) != 0) {
+      LOG(ERROR) << "Failed to register Mooncake transfer pages";
+      return nullptr;
+    }
+    for (const auto& page : missing) {
+      memory_registrations_.emplace(page.addr,
+                                    MemoryRegistration{page_size, nullptr});
+    }
+  }
+  for (void* page : pages) {
+    ++memory_registrations_.at(page).page_users;
+  }
+  lock.unlock();
+  return std::shared_ptr<void>(
+      base,
+      [this, pages = std::move(pages), lifetime = std::move(lifetime)](
+          void* /*base*/) mutable {
+        release_pages(std::move(pages), std::move(lifetime));
+      });
+}
+
+void MooncakeTransferEngineCore::release_pages(std::vector<void*> pages,
+                                               std::shared_ptr<void> lifetime) {
+  std::lock_guard lock(mutex_);
+  std::erase_if(pages, [this](void* page) {
+    auto it = memory_registrations_.find(page);
+    if (it == memory_registrations_.end() || it->second.page_users == 0 ||
+        --it->second.page_users != 0) {
+      return true;
+    }
+    memory_registrations_.erase(it);
+    return false;
+  });
+  if (pages.empty()) {
+    return;
+  }
+  const torch::DeviceGuard device_guard(registration_device_);
+  if (engine_->unregisterLocalMemoryBatch(pages) != 0) {
+    // A partial failure does not identify which registrations are still live.
+    // Keep their backing until shutdown has destroyed the transport.
+    LOG(ERROR) << "Cannot confirm Mooncake page deregistration";
+    failed_deregistrations_.emplace_back(std::move(lifetime));
+  }
+}
+
 bool MooncakeTransferEngineCore::is_memory_registered(void* base,
                                                       size_t bytes) const {
   std::lock_guard<std::mutex> lock(mutex_);
@@ -338,6 +441,9 @@ bool MooncakeTransferEngineCore::unregister_memory(void* base) {
   const auto existing = memory_registrations_.find(base);
   if (existing == memory_registrations_.end()) {
     return true;
+  }
+  if (existing->second.page_users != 0) {
+    return false;
   }
   const int32_t result = engine_->unregisterLocalMemory(base);
   if (result != 0) {
@@ -722,6 +828,85 @@ bool MooncakeTransferEngine::move_memory_regions(
                       latency_microseconds);
   }
   return true;
+}
+
+bool MooncakeTransferEngine::move_page_ranges(
+    const std::string& remote_addr,
+    uint64_t local_base,
+    uint64_t remote_base,
+    const std::vector<ByteRegion>& regions,
+    MoveOpcode move_opcode) {
+  if (regions.empty()) {
+    return true;
+  }
+  const SegmentHandle handle = core_.retain_session(remote_addr);
+  if (handle == static_cast<SegmentHandle>(-1)) {
+    return false;
+  }
+  ScopeGuard release([&] { core_.close_session("", remote_addr); });
+  TransferEngine* engine = core_.engine();
+  const auto metadata = engine->getMetadata();
+  if (!metadata) {
+    LOG(ERROR) << "Page transfers require registered segment metadata";
+    return false;
+  }
+  // The link can predate either registration. Refresh even when a previous
+  // mapping happened to occupy the same address (its RDMA key can change).
+  const auto remote =
+      metadata->getSegmentDescByID(handle, /*force_update=*/true);
+  const auto local = metadata->getSegmentDescByID(LOCAL_SEGMENT_ID);
+  if (!local || !remote) {
+    return false;
+  }
+
+  std::vector<size_t> local_offsets;
+  std::vector<size_t> remote_offsets;
+  std::vector<size_t> lengths;
+  local_offsets.reserve(regions.size());
+  remote_offsets.reserve(regions.size());
+  lengths.reserve(regions.size());
+  size_t local_capacity = 0;
+  size_t remote_capacity = 0;
+  for (const auto& region : regions) {
+    if (region.length == 0 || region.local_offset > UINT64_MAX - local_base ||
+        region.remote_offset > UINT64_MAX - remote_base ||
+        region.length > UINT64_MAX - local_base - region.local_offset ||
+        region.length > UINT64_MAX - remote_base - region.remote_offset ||
+        local->buffer_range_index.findCovering(local_base + region.local_offset,
+                                               region.length) < 0 ||
+        remote->buffer_range_index.findCovering(
+            remote_base + region.remote_offset, region.length) < 0) {
+      LOG(ERROR) << "Mooncake page range is outside registered memory";
+      return false;
+    }
+    local_offsets.emplace_back(region.local_offset);
+    remote_offsets.emplace_back(region.remote_offset);
+    lengths.emplace_back(region.length);
+    local_capacity =
+        std::max(local_capacity, local_offsets.back() + lengths.back());
+    remote_capacity =
+        std::max(remote_capacity, remote_offsets.back() + lengths.back());
+  }
+
+  // Scatter drains all submitted fragments, including on timeout or partial
+  // submission failure. A batch status alone can fail with DMA still in flight.
+  const auto result = engine->transferScatter({{
+      .opcode = move_opcode == MoveOpcode::READ ? TransferRequest::READ
+                                                : TransferRequest::WRITE,
+      .remote_segment = remote_addr,
+      .remote_base_offset = remote_base,
+      .remote_size = remote_capacity,
+      .local_buffer = reinterpret_cast<void*>(local_base),
+      .local_capacity = local_capacity,
+      .local_offsets = local_offsets,
+      .remote_offsets = remote_offsets,
+      .lengths = lengths,
+      .on_fragment_complete = {},
+  }});
+  if (!result.ok()) {
+    LOG(ERROR) << "Mooncake page transfer failed: " << result.ToString();
+  }
+  return result.ok();
 }
 
 bool MooncakeTransferEngine::move_memory_by_global_offsets(

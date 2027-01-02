@@ -1443,6 +1443,201 @@ TEST(ReshardPlannerTest, SupportsCompositeDescriptors) {
   EXPECT_EQ(regions[0].length + regions[1].length, kTokenCount);
 }
 
+WorkerCacheLayoutManifest make_pinned_mla_manifest(const std::string& addr) {
+  auto worker = make_virtual_mla_manifest(
+      /*tp_rank=*/0, /*tp_size=*/1, {true}, addr);
+  worker.schema_version = kCacheLayoutSchemaVersion;
+  worker.layout_family += kVirtualPageRangeSuffix;
+  auto& partition = worker.partitions[CacheNamespace::MAIN];
+  partition.mla = true;
+  auto& layer = partition.layers.emplace_back();
+  layer.kv_source = 0;
+  layer.owns_index = true;
+  layer.topk_source = 0;
+  for (auto& tensor : worker.tensors) {
+    tensor.group_id = cache_group_id(BlockType::KV);
+  }
+  return worker;
+}
+
+TEST(RequestRegionBinderTest, NativePullSplitsAtBothPinnedPageBoundaries) {
+  const auto source = make_pinned_mla_manifest("source");
+  auto destination = make_pinned_mla_manifest("destination");
+  destination.layout_family = "mla_virtual_memory_v2";
+  ReshardPlanTemplate plan;
+  ReshardPlanner planner;
+  EXPECT_FALSE(planner.build_native_pull_plan(destination, source, &plan).ok());
+  destination.layout_family = source.layout_family;
+  const Status status =
+      planner.build_native_pull_plan(destination, source, &plan);
+  ASSERT_TRUE(status.ok()) << status.message();
+
+  KVTransferMapping mapping;
+  mapping.group_id = cache_group_id(BlockType::KV);
+  mapping.local_ids = {1};
+  mapping.remote_ids = {2};
+  PinnedKVBlocks local;
+  PinnedKVBlocks remote;
+  VmmKVBlockRanges dst;
+  dst.key = {{28, 4}, {8, 8}};
+  dst.value = {{40, 6}};
+  dst.index = {{48, 3}};
+  local.layers = {{dst}};
+  VmmKVBlockRanges src;
+  src.key = {{14, 2}, {0, 8}, {24, 2}};
+  src.value = {{39, 1}, {32, 5}};
+  src.index = {{53, 3}};
+  remote.layers = {{src}};
+  std::vector<ByteRegion> regions;
+  ASSERT_TRUE(RequestRegionBinder()
+                  .bind_page_ranges(plan,
+                                    mapping,
+                                    local,
+                                    remote,
+                                    /*layer_id=*/0,
+                                    &regions)
+                  .ok());
+  const std::array<ByteRegion, 7> expected = {{{0, 28, 0, 14, 2},
+                                               {0, 30, 0, 0, 2},
+                                               {0, 8, 0, 2, 6},
+                                               {0, 14, 0, 24, 2},
+                                               {0, 40, 0, 39, 1},
+                                               {0, 41, 0, 32, 5},
+                                               {0, 48, 0, 53, 3}}};
+  ASSERT_EQ(regions.size(), expected.size());
+  for (size_t i = 0; i < expected.size(); ++i) {
+    SCOPED_TRACE(i);
+    EXPECT_EQ(regions[i].local_buffer_id, 0U);
+    EXPECT_EQ(regions[i].remote_buffer_id, 0U);
+    EXPECT_EQ(regions[i].local_offset, expected[i].local_offset);
+    EXPECT_EQ(regions[i].remote_offset, expected[i].remote_offset);
+    EXPECT_EQ(regions[i].length, expected[i].length);
+  }
+}
+
+TEST(RequestRegionBinderTest, PushReshardsOnlyOwnedHeadsAcrossPinnedPages) {
+  auto source = make_head_manifest(
+      /*tp_rank=*/0,
+      /*tp_size=*/1,
+      /*global_heads=*/4,
+      /*buffer_id=*/0,
+      "source");
+  auto destination = make_head_manifest(
+      /*tp_rank=*/1,
+      /*tp_size=*/2,
+      /*global_heads=*/4,
+      /*buffer_id=*/0,
+      "destination");
+  for (auto* worker : {&source, &destination}) {
+    worker->schema_version = kCacheLayoutSchemaVersion;
+    worker->partitions[CacheNamespace::MAIN].layers.emplace_back().kv_source =
+        0;
+    worker->layout_family += kVirtualPageRangeSuffix;
+    worker->tensors.front().group_id = cache_group_id(BlockType::KV);
+    worker->tensors.front().explicit_resource_offsets = true;
+    worker->tensors.front().buffer_bytes = 64;
+  }
+  ReshardPlanTemplate plan;
+  const Status status =
+      ReshardPlanner().build_outgoing_plan(source, destination, &plan);
+  ASSERT_TRUE(status.ok()) << status.message();
+  KVTransferMapping mapping;
+  mapping.group_id = cache_group_id(BlockType::KV);
+  mapping.local_ids = {0};
+  mapping.remote_ids = {3};
+  PinnedKVBlocks local;
+  PinnedKVBlocks remote;
+  VmmKVBlockRanges src;
+  src.key = {{13, 3}, {32, 8}, {0, 1}};
+  local.layers = {{src}};
+  VmmKVBlockRanges dst;
+  dst.key = {{14, 2}, {0, 4}};
+  remote.layers = {{dst}};
+  std::vector<ByteRegion> regions;
+  ASSERT_TRUE(RequestRegionBinder()
+                  .bind_page_ranges(plan,
+                                    mapping,
+                                    local,
+                                    remote,
+                                    /*layer_id=*/0,
+                                    &regions)
+                  .ok());
+
+  // Each token has four heads on P. Rank one on D consumes the last two.
+  std::array<uint8_t, 64> prefill{};
+  std::array<uint8_t, 64> decode{};
+  prefill[15] = 3;
+  prefill[32] = 4;
+  prefill[35] = 7;
+  prefill[36] = 8;
+  prefill[39] = 11;
+  prefill[0] = 12;
+  decode.fill(255);
+  for (const auto& region : regions) {
+    ASSERT_LE(region.local_offset + region.length, prefill.size());
+    ASSERT_LE(region.remote_offset + region.length, decode.size());
+    std::memcpy(decode.data() + region.remote_offset,
+                prefill.data() + region.local_offset,
+                region.length);
+  }
+  std::array<uint8_t, 64> expected{};
+  expected.fill(255);
+  expected[14] = 3;
+  expected[15] = 4;
+  expected[0] = 7;
+  expected[1] = 8;
+  expected[2] = 11;
+  expected[3] = 12;
+  EXPECT_EQ(decode, expected);
+}
+
+TEST(RequestRegionBinderTest, InvalidPinnedPageDoesNotPublishPartialRegions) {
+  const auto source = make_pinned_mla_manifest("source");
+  const auto destination = make_pinned_mla_manifest("destination");
+  ReshardPlanTemplate plan;
+  ASSERT_TRUE(
+      ReshardPlanner().build_native_pull_plan(destination, source, &plan).ok());
+  KVTransferMapping mapping;
+  mapping.group_id = cache_group_id(BlockType::KV);
+  mapping.local_ids = {1};
+  mapping.remote_ids = {2};
+  PinnedKVBlocks local;
+  VmmKVBlockRanges block;
+  block.key = {{0, 12}};
+  block.value = {{16, 6}};
+  block.index = {{32, 3}};
+  local.layers = {{block}};
+  PinnedKVBlocks remote = local;
+  std::vector<ByteRegion> regions;
+  const auto bind = [&] {
+    return RequestRegionBinder().bind_page_ranges(
+        plan, mapping, local, remote, /*layer_id=*/0, &regions);
+  };
+  ASSERT_TRUE(bind().ok());
+  ASSERT_FALSE(regions.empty());
+  auto& index = remote.layers.front().front().index;
+  index.clear();
+  EXPECT_FALSE(bind().ok());
+  EXPECT_TRUE(regions.empty());
+  index = {{32, 2}};
+  EXPECT_FALSE(bind().ok());
+  index = {{32, 4}};
+  EXPECT_FALSE(bind().ok());
+  index = {{32, 0}, {64, 3}};
+  EXPECT_FALSE(bind().ok());
+  index = {{4094, 3}};
+  EXPECT_FALSE(bind().ok());
+  index = {{std::numeric_limits<uint64_t>::max(), 3}};
+  EXPECT_FALSE(bind().ok());
+  index = block.index;
+  mapping.local_ids.front() = kResourceCount;
+  EXPECT_FALSE(bind().ok());
+  mapping.local_ids.front() = 1;
+  remote.layers.front().clear();
+  EXPECT_FALSE(bind().ok());
+  EXPECT_TRUE(regions.empty());
+}
+
 TEST(RequestRegionBinderTest, BindsExplicitVirtualMemoryResourceOffsets) {
   WorkerCacheLayoutManifest source = make_head_manifest(0, 1, 1, 0, "source");
   WorkerCacheLayoutManifest destination =

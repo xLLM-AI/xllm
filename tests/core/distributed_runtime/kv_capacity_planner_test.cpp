@@ -452,11 +452,9 @@ TEST_F(KVCapacityPlannerTest, SharesSlotIdsAcrossTargetAndDraftState) {
   EXPECT_EQ(target.cache_size_in_bytes(), 12 * kPageSize);
 }
 
-TEST_F(KVCapacityPlannerTest, RequiresFixedMainCacheForTransfer) {
+TEST_F(KVCapacityPlannerTest, RequiresMainCacheForTransfer) {
   auto target = capacity();
   options_.instance_role(InstanceRole::PREFILL);
-  expect_rejection(target, "fixed pool");
-  config_.vmm_elastic(false);
   expect_rejection(target, "main cache namespace", &target);
   const auto layout = KVCapacityPlanner::prepare_virtual_memory(
       options_, target, nullptr, [](int64_t) -> size_t { return 16; });
@@ -464,13 +462,13 @@ TEST_F(KVCapacityPlannerTest, RequiresFixedMainCacheForTransfer) {
   EXPECT_EQ(target.n_blocks(), 64);
 }
 
-TEST_F(KVCapacityPlannerTest, OnlyPDRequiresEachTensorToDivideThePage) {
+TEST_F(KVCapacityPlannerTest, OnlyFixedPDRequiresEachTensorToDivideThePage) {
   args_.enable_mla(true).kv_lora_rank(384).qk_rope_head_dim(64);
   auto target = capacity();
   config_.vmm_elastic(false);
   options_.enable_disagg_pd(true);
   expect_rejection(target, "tensor blocks must divide");
-  options_.enable_disagg_pd(false);
+  config_.vmm_elastic(true);
   const auto layout = KVCapacityPlanner::prepare_virtual_memory(
       options_, target, nullptr, [](int64_t) -> size_t { return 14; });
   ASSERT_TRUE(layout);
