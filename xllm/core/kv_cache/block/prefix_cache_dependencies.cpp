@@ -15,7 +15,6 @@ limitations under the License.
 
 #include "core/kv_cache/block/prefix_cache_dependencies.h"
 
-#include <algorithm>
 #include <limits>
 #include <numeric>
 
@@ -62,17 +61,31 @@ PrefixCacheDependencies::PrefixCacheDependencies(
   }
 }
 
+CheckpointBlockRange PrefixCacheDependencies::required_blocks(
+    const BlockManager& leaf,
+    size_t tokens) {
+  const size_t stride = leaf.block_size();
+  switch (leaf.cache_retention()) {
+    case CacheRetention::HISTORY:
+      return CheckpointBlockRange::history(tokens, stride);
+    case CacheRetention::WINDOW:
+      return CheckpointBlockRange::window(
+          tokens, stride, leaf.options().swa_blocks_per_seq());
+    case CacheRetention::RECURRENT:
+      return CheckpointBlockRange::recurrent(tokens, stride);
+    case CacheRetention::SEQUENCE:
+      return {};
+  }
+  return {};
+}
+
 size_t PrefixCacheDependencies::published_units(
     const KVCacheState& state) const {
-  size_t tokens = std::numeric_limits<size_t>::max();
-  for (const auto* leaf : partitions_) {
-    if (leaf->cache_retention() == CacheRetention::HISTORY) {
-      tokens = std::min(
-          tokens,
-          state.num_cached_blocks(leaf->partition_id()) * leaf->block_size());
-    }
-  }
-  return empty() ? 0 : tokens / history_stride_;
+  const size_t tokens =
+      history_tokens(std::numeric_limits<size_t>::max(), [&](size_t slot) {
+        return state.num_cached_blocks(partitions_[slot]->partition_id());
+      });
+  return tokens / history_stride_;
 }
 
 size_t PrefixCacheDependencies::select_tokens(

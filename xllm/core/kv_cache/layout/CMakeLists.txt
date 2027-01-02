@@ -36,6 +36,7 @@ cc_library(
   HDRS
     recurrent_state_growth_plan.h
   DEPS
+    :cache_restore
     glog::glog
 )
 

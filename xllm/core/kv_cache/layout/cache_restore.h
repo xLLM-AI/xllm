@@ -27,6 +27,48 @@ struct HostCacheRestorePoint {
   size_t copy_units = 0;
 };
 
+// Half-open logical block positions in one partition at a token boundary.
+// Publication can accumulate a partial window before the first full one.
+// complete describes the boundary alone, independent of block residency.
+struct CheckpointBlockRange {
+  size_t begin;
+  size_t end;
+  bool complete;
+
+  static CheckpointBlockRange history(size_t tokens, size_t stride) {
+    return {0, tokens / stride, tokens > 0 && tokens % stride == 0};
+  }
+
+  static CheckpointBlockRange window(size_t tokens,
+                                     size_t stride,
+                                     size_t width) {
+    const size_t end = tokens / stride;
+    return {
+        end - std::min(end, width), end, end >= width && tokens % stride == 0};
+  }
+
+  static CheckpointBlockRange recurrent(size_t tokens, size_t stride) {
+    if (tokens == 0 || tokens % stride != 0) {
+      return {};
+    }
+    const size_t end = tokens / stride;
+    return {end - 1, end, true};
+  }
+
+  template <typename IsAvailable>
+  bool available(const IsAvailable& is_available) const {
+    if (!complete) {
+      return false;
+    }
+    for (size_t index = begin; index < end; ++index) {
+      if (!is_available(index)) {
+        return false;
+      }
+    }
+    return true;
+  }
+};
+
 // A dense restore needs every preceding history block. Limits and copy budgets
 // are applied in complete token strides, leaving a prompt token for forward.
 class DenseCacheRestore final {
@@ -41,8 +83,9 @@ class DenseCacheRestore final {
   }
 
   size_t bounded_tokens(size_t available_tokens, size_t token_limit) const {
-    return std::min(available_tokens, token_limit) / token_stride_ *
-           token_stride_;
+    const auto blocks = CheckpointBlockRange::history(
+        std::min(available_tokens, token_limit), token_stride_);
+    return blocks.end * token_stride_;
   }
 
   size_t prefix_tokens(size_t matched_blocks, size_t prompt_tokens) const {
@@ -92,7 +135,9 @@ class RecurrentCacheRestore final {
         std::min(logical_checkpoints, token_limit / checkpoint_stride_);
     for (size_t index = end; index > 0; --index) {
       const size_t tokens = index * checkpoint_stride_;
-      if (tokens % history_stride_ == 0 && is_available(index - 1)) {
+      const auto checkpoint =
+          CheckpointBlockRange::recurrent(tokens, checkpoint_stride_);
+      if (tokens % history_stride_ == 0 && checkpoint.available(is_available)) {
         return tokens;
       }
     }
@@ -131,7 +176,9 @@ class GroupedCacheRestore final {
         std::min(token_limit, logical_window_blocks * window_stride_) /
         token_stride_ * token_stride_;
     while (tokens > resident_tokens) {
-      if (has_window(tokens, is_available)) {
+      const auto window = CheckpointBlockRange::window(
+          tokens, window_stride_, blocks_per_window_);
+      if (window.available(is_available)) {
         return tokens;
       }
       tokens -= token_stride_;
@@ -140,20 +187,6 @@ class GroupedCacheRestore final {
   }
 
  private:
-  template <typename IsAvailable>
-  bool has_window(size_t tokens, const IsAvailable& is_available) const {
-    const size_t end = tokens / window_stride_;
-    if (end < blocks_per_window_) {
-      return false;
-    }
-    for (size_t index = end - blocks_per_window_; index < end; ++index) {
-      if (!is_available(index)) {
-        return false;
-      }
-    }
-    return true;
-  }
-
   size_t token_stride_;
   size_t window_stride_;
   size_t blocks_per_window_;

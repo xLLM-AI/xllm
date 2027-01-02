@@ -31,6 +31,7 @@ limitations under the License.
 #include "core/kv_cache/block/concurrent_block_manager_impl.h"
 #include "core/kv_cache/block/sliding_window_block_manager.h"
 #include "core/kv_cache/connector/prefill_restore_batch.h"
+#include "core/kv_cache/layout/cache_restore.h"
 #include "core/kv_cache/manager/kv_cache_manager_options.h"
 #include "core/util/uuid.h"
 #include "kv_cache.pb.h"
@@ -938,18 +939,16 @@ void HostKVConnector::prepare_prefill_writeback(int32_t dp_rank, Batch& batch) {
       if (entry.leaf->cache_retention() == CacheRetention::RECURRENT) {
         // This checkpoint belongs to the previous chunk. With no spare device
         // slot the current forward overwrites its only live copy.
-        if (ready == 0 || ready % width != 0 || is_loading(seq)) {
-          continue;
-        }
-        const size_t checkpoint = ready / width;
-        if (checkpoint > slots.size() ||
-            slots[checkpoint - 1].ref_count() != 1) {
+        const auto checkpoint = CheckpointBlockRange::recurrent(ready, width);
+        if (!checkpoint.complete || is_loading(seq) ||
+            checkpoint.end > slots.size() ||
+            slots[checkpoint.begin].ref_count() != 1) {
           continue;
         }
         seq->update_linear_state_hashes(width);
-        claim(checkpoint - 1,
+        claim(checkpoint.begin,
               pages.front(),
-              seq->linear_state_hashes()[checkpoint - 1].data);
+              seq->linear_state_hashes()[checkpoint.begin].data);
         continue;
       }
       const auto hashes = seq->block_hashes(
@@ -960,10 +959,12 @@ void HostKVConnector::prepare_prefill_writeback(int32_t dp_rank, Batch& batch) {
       size_t skip = 0;
       if (entry.leaf->cache_retention() == CacheRetention::WINDOW) {
         // Copy only the window tail consumed by each Store checkpoint.
-        window_stride = host->prefix_dependencies().history_stride() / width;
-        skip = window_stride -
-               std::min<size_t>(window_stride,
-                                entry.leaf->options().swa_blocks_per_seq());
+        const auto window = CheckpointBlockRange::window(
+            host->prefix_dependencies().history_stride(),
+            width,
+            entry.leaf->options().swa_blocks_per_seq());
+        window_stride = window.end;
+        skip = window.begin;
       }
       for (size_t i = ready / width; i < count; ++i) {
         if (skip && i % window_stride < skip) {
