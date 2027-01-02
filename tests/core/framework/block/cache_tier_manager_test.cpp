@@ -24,6 +24,7 @@ limitations under the License.
 #include <cstring>
 #include <future>
 #include <limits>
+#include <map>
 #include <memory>
 #include <new>
 #include <stdexcept>
@@ -265,6 +266,13 @@ class DeferredOffloadCoordinator final : public KVTransferCoordinatorBase {
       return {};
     }
     last_direction = infos.front().transfer_type;
+    if (*last_direction == TransferType::H2G) {
+      auto& pages = store_writes.emplace_back();
+      pages.reserve(infos.size());
+      for (const auto& page : infos) {
+        pages.emplace_back(page.block_type);
+      }
+    }
     count_ = static_cast<uint32_t>(infos.size());
     promises_.clear();
     promises_.resize(worker_count_);
@@ -299,9 +307,12 @@ class DeferredOffloadCoordinator final : public KVTransferCoordinatorBase {
   }
 
   size_t restored_blocks = 0;
+  std::vector<std::vector<BlockType>> store_writes;
   std::optional<TransferType> last_direction;
   void finish_worker(size_t index, bool success) {
-    promises_.at(index).setValue(success ? count_ : 0u);
+    // The last receipt can synchronously submit the next phase.
+    auto promise = std::move(promises_.at(index));
+    promise.setValue(success ? count_ : 0u);
   }
 
   void fail_worker(size_t index) {
@@ -4887,6 +4898,177 @@ TEST_F(CacheTierManagerTest, TypedStoragePrefetchStopsAtFirstIncompleteUnit) {
   EXPECT_FALSE(sequence->host_kv_state().has_any_blocks());
   EXPECT_TRUE(sequence->host_kv_state().prefix_cache_matched());
   EXPECT_EQ(sequence->kv_cache_tokens_num(), 0u);
+}
+
+TEST_F(CacheTierManagerTest, StorePublishesWindowOnlyAfterAllHistoryWriters) {
+  for (const bool complete : {false, true}) {
+    SCOPED_TRACE(complete);
+    SchedulerTaskQueue scheduler;
+    auto workers = std::make_shared<DeferredOffloadCoordinator>(
+        /*worker_count=*/2);
+    GlobalKVConnector store(scheduler, workers);
+    Block source(/*id=*/0, /*allocator=*/nullptr);
+    std::vector<BlockTransferInfo> mappings;
+    mappings.reserve(4);
+    for (const auto type :
+         {BlockType::C1, BlockType::SWA, BlockType::C2, BlockType::C1}) {
+      mappings.emplace_back(source.id(),
+                            -1,
+                            source.get_immutable_hash_value(),
+                            TransferType::H2G,
+                            type);
+    }
+    ASSERT_TRUE(store
+                    .write_snapshot(/*dp_rank=*/0,
+                                    std::vector<Block>(4, source),
+                                    std::move(mappings))
+                    .ok());
+    workers->finish_worker(/*index=*/1, /*success=*/true);
+    EXPECT_EQ(workers->store_writes,
+              (std::vector<std::vector<BlockType>>{
+                  {BlockType::C1, BlockType::C2, BlockType::C1}}));
+    workers->finish_worker(/*index=*/0, complete);
+    EXPECT_EQ(workers->store_writes.size(), complete ? 2u : 1u);
+    if (workers->store_writes.size() == 2u) {
+      EXPECT_EQ(workers->store_writes.back(),
+                (std::vector<BlockType>{BlockType::SWA}));
+      workers->finish_worker(/*index=*/1, /*success=*/true);
+      scheduler.run_ready();
+      EXPECT_TRUE(source.is_shared());
+      workers->finish_worker(/*index=*/0, /*success=*/true);
+    }
+    scheduler.run_ready();
+    EXPECT_FALSE(source.is_shared());
+  }
+}
+
+TEST_F(CacheTierManagerTest,
+       V41StoreWritesKeepSequenceAndCheckpointBoundaries) {
+  for (const bool layerwise : {false, true}) {
+    SCOPED_TRACE(layerwise);
+    auto options = make_v41_cache_options();
+    options.enable_kvcache_store(true).layerwise_host_offload(layerwise);
+    auto transfers = std::make_shared<DeferredOffloadCoordinator>();
+    KVCacheManager manager(
+        options, 1, nullptr, std::nullopt, std::nullopt, transfers);
+    std::vector<std::vector<BlockTransferInfo>> snapshots;
+    snapshots.reserve(2);
+    CacheTierTestPeer::host_connector(manager).set_snapshot_callback(
+        [&](int32_t /*dp_rank*/,
+            std::vector<Block> blocks,
+            std::vector<BlockTransferInfo> mappings) {
+          snapshots.emplace_back(std::move(mappings));
+          Block::release(std::move(blocks));
+        });
+    auto first = make_test_sequence(0, std::vector<int32_t>(769, 19));
+    auto second = make_test_sequence(1, std::vector<int32_t>(769, 23));
+    ASSERT_TRUE(manager.allocate(&first, 512));
+    ASSERT_TRUE(manager.allocate(&second, 512));
+    if (layerwise) {
+      BatchGroup batch =
+          BatchFactory(1).create_batches({&first, &second}, {512, 512});
+      manager.transfer_blocks(batch);
+      batch[0].bind_kv_transfers().lock()->complete();
+      transfers->finish_writeback(/*index=*/0);
+    } else {
+      for (auto* sequence : {&first, &second}) {
+        sequence->kv_state().set_kv_cache_tokens_num(512);
+        manager.deallocate(sequence);
+      }
+      manager.transfer_blocks();
+      transfers->finish_worker(/*index=*/0, /*success=*/true);
+    }
+    manager.scheduler_tasks()->run_ready();
+    ASSERT_EQ(snapshots.size(), 2u);
+    for (const auto& pages : snapshots) {
+      ASSERT_EQ(pages.size(), 8u);
+      std::map<BlockType, std::vector<uint32_t>> positions;
+      for (const auto& page : pages) {
+        EXPECT_EQ(page.transfer_type, TransferType::H2G);
+        positions[page.block_type].emplace_back(page.store_page);
+      }
+      EXPECT_EQ(positions[BlockType::C1], (std::vector<uint32_t>{0, 1, 2, 3}));
+      EXPECT_EQ(positions[BlockType::C2], (std::vector<uint32_t>{0, 1}));
+      EXPECT_EQ(positions[BlockType::SWA], (std::vector<uint32_t>{1, 3}));
+    }
+    if (layerwise) {
+      manager.deallocate_without_cache(&first);
+      manager.deallocate_without_cache(&second);
+    }
+  }
+}
+
+TEST_F(CacheTierManagerTest, V41StoreRequiresAllShardsAndRoomForTheDecoder) {
+  for (const BlockType missing :
+       {BlockType::C1, BlockType::C2, BlockType::SWA}) {
+    SCOPED_TRACE(static_cast<int32_t>(missing));
+    auto options = make_v41_cache_options();
+    options.enable_kvcache_store(true);
+    auto workers =
+        std::make_shared<FakePrefetchCoordinator>(/*worker_count=*/2);
+    KVCacheManager manager(
+        options, 1, nullptr, std::nullopt, std::nullopt, workers);
+    auto& metadata =
+        test::StoreMetadata::attach(manager, /*dp_size=*/1, /*shards=*/2);
+    // The last token alone cannot rebuild the decoder. Of the two earlier
+    // checkpoints, the second lacks one shard of a required component.
+    metadata.hits.assign(16, 1);
+    const size_t page = missing == BlockType::C1   ? 5
+                        : missing == BlockType::C2 ? 6
+                                                   : 7;
+    metadata.hits[2 * page + 1] = 0;
+    auto request = make_test_request(std::vector<int32_t>(769, 19));
+    auto& sequence = *request->sequences().front();
+    auto& state = sequence.host_kv_state();
+    manager.prefetch_from_storage(request, [](auto /*unused*/) {});
+    manager.scheduler_tasks()->run_ready();
+    ASSERT_NE(workers->result(), nullptr);
+    const auto& plan = workers->request();
+    ASSERT_EQ(plan.units.size(), 1u);
+    EXPECT_EQ(plan.transfer_infos.size(), 4u);
+    workers->finish_worker(/*worker_index=*/0, /*hit_units=*/1);
+    manager.scheduler_tasks()->run_ready();
+    EXPECT_EQ(state.kv_cache_tokens_num(), 0u);
+    workers->finish_worker(/*worker_index=*/1, /*hit_units=*/1);
+    manager.scheduler_tasks()->run_ready();
+    EXPECT_EQ(state.kv_cache_tokens_num(), 256u);
+    EXPECT_EQ(state.num_blocks(BlockType::C1), 2u);
+    EXPECT_EQ(state.num_blocks(BlockType::C2), 1u);
+    EXPECT_EQ(count_valid_blocks(state.blocks(BlockType::SWA)), 1u);
+    EXPECT_EQ(state.num_blocks(
+                  options.cache_tables()->decoder_window()->partition_id),
+              0u);
+    ASSERT_TRUE(manager.allocate(&sequence, 384));
+    EXPECT_EQ(sequence.kv_state().kv_cache_tokens_num(), 256u);
+    EXPECT_EQ(CacheTierTestPeer::pending_load_infos(manager).size(), 4u);
+    manager.deallocate(request.get());
+  }
+}
+
+TEST_F(CacheTierManagerTest, CancelledV41StoreReadDoesNotPublishAnyPartition) {
+  auto options = make_v41_cache_options();
+  options.enable_kvcache_store(true);
+  auto workers = std::make_shared<FakePrefetchCoordinator>(/*worker_count=*/1);
+  KVCacheManager manager(
+      options, 1, nullptr, std::nullopt, std::nullopt, workers);
+  test::StoreMetadata::attach(manager);
+  auto request = make_test_request(std::vector<int32_t>(769, 19));
+  manager.prefetch_from_storage(request, [](auto /*unused*/) {});
+  manager.scheduler_tasks()->run_ready();
+  ASSERT_NE(workers->result(), nullptr);
+  const auto& state = request->sequences().front()->host_kv_state();
+  ASSERT_EQ(workers->request().units.size(), 2u);
+  EXPECT_EQ(state.num_blocks(BlockType::C1), 4u);
+  EXPECT_EQ(state.num_blocks(BlockType::C2), 2u);
+  EXPECT_EQ(count_valid_blocks(state.blocks(BlockType::SWA)), 2u);
+  request->set_cancel();
+  workers->finish_worker(/*worker_index=*/0, /*hit_units=*/2);
+  manager.scheduler_tasks()->run_ready();
+  EXPECT_FALSE(state.has_any_blocks());
+  for (const auto& [type, entry] : CacheTierTestPeer::host_leaves(manager)) {
+    EXPECT_EQ(entry.leaf->num_used_blocks(), 0u);
+    EXPECT_EQ(entry.leaf->num_blocks_in_prefix_cache(), 0u);
+  }
 }
 
 TEST_F(CacheTierManagerTest, StoreWindowMissRetainsOnlyTheLastCompleteUnit) {

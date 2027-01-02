@@ -25,6 +25,8 @@ limitations under the License.
 #include <utility>
 
 #include "core/framework/multimodal/content_hash.h"
+#include "core/kv_cache/layout/model_cache_layout.h"
+#include "core/kv_cache/transfer/cache_layout.h"
 #include "kv_cache.pb.h"
 #include "util/hash_util.h"
 
@@ -39,6 +41,39 @@ void append_key_field(std::string& key, const std::string& value) {
 }
 
 }  // namespace
+
+std::string KVCacheStore::snapshot_id(const ModelCacheLayout& layout,
+                                      std::string checkpoint_id) {
+  // Every object, including SWA, must belong to the same source schedule
+  // and physical format. Exclude pool capacities and local page addresses.
+  const auto partition = layout.partition_manifest(std::move(checkpoint_id));
+  proto::CachePartitionManifest wire;
+  cache_partition_to_proto(partition, CacheNamespace::MAIN, &wire);
+  std::string schema;
+  append_key_field(schema, layout.fingerprint());
+  append_key_field(schema, wire.SerializeAsString());
+  const auto append = [&schema](int64_t value) {
+    schema.append(std::to_string(value)).push_back(':');
+  };
+  append(layout.block_size());
+  append(layout.kv_split_size());
+  append(layout.use_npu_nz_layout());
+  append(layout.cache_tables().decoder_swa_start_layer().value_or(-1));
+  for (const auto& row : layout.allocation_rows()) {
+    append(static_cast<int32_t>(row.pool()));
+    append_key_field(schema, row.role().to_string());
+    append_key_field(schema, torch::toString(row.dtype()));
+    append(static_cast<int32_t>(row.packing()));
+    append(row.rows_per_unit());
+    append(row.shape().size());
+    for (const int64_t dim : row.shape()) {
+      append(dim);
+    }
+  }
+  const XXH3Key digest = hash_string(schema);
+  return std::string(reinterpret_cast<const char*>(digest.data),
+                     sizeof(digest.data));
+}
 
 bool KVCacheStore::init(const KVCacheStoreInitConfig& config,
                         HostCacheStoreIndex store_index) {
@@ -91,6 +126,11 @@ KVCacheStore::~KVCacheStore() { backend_.reset(); }
 
 void KVCacheStore::get_store_key_layout(proto::StoreKeyLayout* layout) const {
   CHECK(is_initialized_);
+  layout->Clear();
+  if (!config_.snapshot_id.empty()) {
+    layout->set_schema_version(kCacheLayoutSchemaVersion);
+    layout->set_snapshot_id(config_.snapshot_id);
+  }
   for (const auto& [type, prefixes] : prefixes_) {
     for (const auto& prefix : prefixes) {
       auto* out = layout->add_entries();
@@ -227,7 +267,13 @@ std::string KVCacheStore::build_key_prefix(const std::string& key_component,
                                            bool is_tp_replicated,
                                            bool is_kv_split_cache,
                                            bool include_rank) const {
-  std::string prefix = "xllm-kv-v3:";
+  std::string prefix;
+  if (config_.snapshot_id.empty()) {
+    prefix = "xllm-kv-v3:";
+  } else {
+    prefix = "xllm-kv-v4:" + std::to_string(kCacheLayoutSchemaVersion) + ":";
+    append_key_field(prefix, config_.snapshot_id);
+  }
   append_key_field(prefix, config_.model_id);
   append_key_field(prefix, key_component);
   if (is_tp_replicated) {

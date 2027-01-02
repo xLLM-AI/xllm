@@ -60,6 +60,7 @@ class HierarchyKVTransfer final {
     KVCacheShape kv_cache_shape;
     KVCacheCreateOptions create_options;
     std::string store_key_component;
+    std::string store_snapshot_id;
   };
 
   struct Options {
@@ -161,6 +162,7 @@ class HierarchyKVTransfer final {
 
   std::unique_ptr<HostKVTransfer> host_kv_transfer_;
   std::unique_ptr<KVCacheStore> kv_cache_store_;
+  std::string store_snapshot_id_;
 
   mutable std::mutex mutex_;
   std::unordered_map<uint64_t, std::shared_ptr<LayerSynchronizer>>

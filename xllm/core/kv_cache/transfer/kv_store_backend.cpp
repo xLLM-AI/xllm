@@ -22,9 +22,11 @@ limitations under the License.
 #include <utility>
 
 #include "core/framework/model/model_input_types.h"
+#include "core/kv_cache/transfer/cache_layout.h"
 #include "core/kv_cache/transfer/kv_cache_store.h"
 #include "core/kv_cache/transfer/lmcache/lmcache_store_backend.h"
 #include "core/kv_cache/transfer/mooncake_store_backend.h"
+#include "kv_cache.pb.h"
 
 namespace xllm {
 
@@ -107,6 +109,33 @@ std::optional<std::vector<StoreBufferRange>> unique_host_ranges(
   return unique;
 }
 
+bool StoreKeyRegistry::register_worker(uint32_t dp_rank,
+                                       const proto::StoreKeyLayout& layout) {
+  const auto& id = layout.snapshot_id();
+  const bool legacy = layout.schema_version() == 0;
+  if ((legacy ? !id.empty()
+              : layout.schema_version() != kCacheLayoutSchemaVersion ||
+                    id.size() != XXH3_128BITS_HASH_VALUE_LEN) ||
+      (snapshot_id_ && id != *snapshot_id_)) {
+    return false;
+  }
+  for (const auto& entry : layout.entries()) {
+    if (!proto::BlockType_IsValid(entry.block_type()) ||
+        entry.key_prefix().empty() ||
+        (legacy && (entry.block_type() == proto::C1 ||
+                    entry.block_type() == proto::C2))) {
+      return false;
+    }
+  }
+  snapshot_id_ = id;
+  auto& prefixes = layouts_.at(dp_rank);
+  for (const auto& entry : layout.entries()) {
+    prefixes[static_cast<BlockType>(entry.block_type())].insert(
+        entry.key_prefix());
+  }
+  return true;
+}
+
 void ObjectStoreMetadata::set_prefix_layouts(
     std::vector<StoreKeyPrefixes> layouts) {
   layouts_ = std::move(layouts);
@@ -139,6 +168,9 @@ KVStoreMetadata::LookupFuture ObjectStoreMetadata::lookup_prefix(
   if (!hits.hasValue()) {
     return folly::makeSemiFuture(
         StorePrefixMatch(folly::makeUnexpected(std::move(hits).error())));
+  }
+  if (context.stopped()) {
+    return folly::makeSemiFuture(StorePrefixMatch(StoreLookup{}));
   }
   for (size_t i = 0; i < blocks.size(); ++i) {
     const auto first = hits->begin() + offsets[i];

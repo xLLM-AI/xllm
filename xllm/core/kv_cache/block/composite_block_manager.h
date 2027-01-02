@@ -76,6 +76,7 @@ class CompositeBlockManager final {
   void release_out_of_window_for_sequence(Sequence* seq);
   void deallocate_for_sequence(Sequence* seq, bool cache_prefix = true);
   void bind_sequence_state(KVCacheState& state) const;
+  size_t prefix_token_limit(size_t prompt_tokens) const;
   void allocate_shared_for_sequence(Sequence* seq);
   std::shared_ptr<KVCacheBlockLease> begin_prefix_batch();
   void publish_prefix(Sequence* seq);

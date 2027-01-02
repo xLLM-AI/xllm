@@ -188,8 +188,6 @@ void Options::validate(std::string_view model_type) const {
     return;
   }
   if (model_type == "deepseek_v41") {
-    CHECK(!enable_kvcache_store())
-        << "DeepSeek-V4.1 does not support KV cache Store.";
     if (KVCacheConfig::get_instance().enable_swa_bounded_replay()) {
       CHECK(is_python)
           << "DeepSeek-V4.1 SWA bounded replay requires the Python model.";
