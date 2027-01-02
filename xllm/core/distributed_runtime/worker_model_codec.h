@@ -25,13 +25,12 @@ namespace xllm {
 
 // Encode only completed, contiguous CPU outputs. A failed conversion leaves
 // the destination unchanged.
-bool encode_forward_output(const ForwardOutput& output,
-                           const std::vector<SpeculativeTokenStats>& stats,
-                           proto::ForwardResponse* response,
-                           butil::IOBuf* attachment = nullptr);
-
-bool decode_forward_output(const proto::ForwardResponse& response,
-                           RawForwardOutput& output,
-                           const BinaryPayload* attachment = nullptr);
+bool encode_output(const ForwardOutput& output,
+                   const std::vector<SpeculativeTokenStats>& stats,
+                   proto::ForwardResponse& response,
+                   butil::IOBuf* attachment = nullptr);
+bool decode_output(const proto::ForwardResponse& response,
+                   RawForwardOutput& output,
+                   const BinaryPayload* attachment = nullptr);
 
 }  // namespace xllm

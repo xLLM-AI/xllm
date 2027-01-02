@@ -60,34 +60,6 @@ std::vector<SpeculativeTokenStats> record_speculative_metrics(
                              *output.verify_json_object_mask_);
 }
 
-template <typename Input>
-int32_t get_decode_sequence_count(const Input& input) {
-  const int64_t num_seqs = input.sampling_params.num_sample_seqs();
-  if (num_seqs > 0) {
-    return static_cast<int32_t>(num_seqs);
-  }
-  if (input.input_host_sample_count != kUnknownPackedSampleCount) {
-    return input.input_host_sample_count;
-  }
-  if (!input.runtime.input_host_buffer_has_layout) {
-    return 0;
-  }
-  Input unpacked_input;
-  const bool unpacked =
-      detail::unpack_from_input_host_buffer(input, unpacked_input);
-  return unpacked ? static_cast<int32_t>(
-                        unpacked_input.sampling_params.num_sample_seqs())
-                  : 0;
-}
-
-template <typename Input>
-void stabilize_host_views(Input& input) {
-  input.token_ids_host = materialize_cpu_tensor(input.token_ids_host);
-  input.positions_host = materialize_cpu_tensor(input.positions_host);
-  input.input_params.attention.host.block_tables =
-      materialize_cpu_tensor(input.input_params.attention.host.block_tables);
-}
-
 class WorkerPrefetchSession final
     : public brpc::StreamInputHandler,
       public std::enable_shared_from_this<WorkerPrefetchSession> {
@@ -322,23 +294,6 @@ WorkerService::WorkerService(runtime::Options options,
       /*pool_name=*/"WorkerService.request");
 }
 
-WorkerService::WorkerService(runtime::Options options,
-                             const torch::Device& device,
-                             std::unique_ptr<Worker> worker)
-    : options_(options),
-      initialized_(true),
-      device_(device),
-      worker_(std::move(worker)) {
-  device_.set_device();
-  device_.init_device_context();
-  stream_ = device_.get_stream_from_pool();
-  threadpool_ = std::make_unique<ThreadPool>(
-      /*num_threads=*/4,
-      /*init_func=*/[this]() mutable { device_.set_device(); },
-      /*cpu_binding=*/false,
-      /*pool_name=*/"WorkerService.request");
-}
-
 WorkerService::~WorkerService() {
   begin_shutdown();
   if (polling_thread_ && polling_thread_->joinable()) {
@@ -464,7 +419,6 @@ void WorkerService::collect_output(const ForwardOutput& output,
                 torch::dtype(torch::kFloat32).device(torch::kCPU),
                 /*non_blocking=*/true);
     auto& mm_embeddings = cpu_output.sample_output.mm_embeddings;
-    mm_embeddings.clear();
     mm_embeddings.reserve(sample.mm_embeddings.size());
     for (const auto& sequence : sample.mm_embeddings) {
       std::vector<torch::Tensor> cpu_sequence;
@@ -509,19 +463,6 @@ void WorkerService::run_step(
     ForwardInput& input,
     ForwardOutput& cpu_output,
     std::vector<SpeculativeTokenStats>& speculative_token_stats) {
-  speculative_token_stats.clear();
-  const bool worker_rebuilds_host_views =
-      input.runtime.input_host_buffer_has_layout &&
-      input.runtime.input_host_buffer.defined() &&
-      input.runtime.input_host_buffer.device().is_cpu() &&
-      input.runtime.input_host_buffer.is_contiguous() &&
-      input.runtime.input_host_buffer.numel() > 0 &&
-      !input.runtime.device_tensors_ready;
-  if (options_.enable_schedule_overlap() && !worker_rebuilds_host_views) {
-    // Packed preparation rebuilds views from its retained owner. Device-ready
-    // inputs reuse their existing views, which can still borrow shared memory.
-    stabilize_host_views(input);
-  }
   auto future = worker_->step_async(input);
   if (!options_.enable_schedule_overlap()) {
     auto output = std::move(future).get();
@@ -533,9 +474,20 @@ void WorkerService::run_step(
   }
   const auto int_options = torch::TensorOptions().device(torch::kCPU);
   if (worker_->is_driver()) {
-    const int32_t sequence_count = get_decode_sequence_count(input);
+    int32_t sequence_count;
+    if (input.input_host_sample_count == kUnknownPackedSampleCount) {
+      ForwardInput unpacked;
+      sequence_count = detail::unpack_from_input_host_buffer(input, unpacked)
+                           ? unpacked.input_host_sample_count
+                           : 0;
+    } else {
+      sequence_count = input.input_host_sample_count;
+    }
     cpu_output.sample_output.next_tokens = torch::arange(
-        -1, -(sequence_count + 1), -1, int_options.dtype(torch::kInt32));
+        /*start=*/-1,
+        -1 - sequence_count,
+        /*step=*/-1,
+        int_options.dtype(/*dtype=*/torch::kInt32));
     std::move(future).deferValue([](auto&&) {});
   }
   cpu_output.expert_load_data =
@@ -554,7 +506,11 @@ void WorkerService::poll_shm(
     ForwardInput input;
     if (!input_shm_manager_->input_read(input, device_, policy) ||
         input.uses_vlm_transport() != options_.multimodal()) {
-      break;
+      if (input_shm_manager_->input_read_stopped()) {
+        break;
+      }
+      output_shm_manager->publish_input_error();
+      continue;
     }
     Timer timer;
     ForwardOutput cpu_output;
@@ -586,22 +542,32 @@ void WorkerService::ExecuteModel(::google::protobuf::RpcController* controller,
     // The packed header identifies the input domain for both transports.
     const auto& attachment =
         static_cast<brpc::Controller*>(controller)->request_attachment();
-    const bool decoded =
-        attachment.empty()
-            ? input.from_packed_proto(request->packed_input())
-            : input.from_packed_attachment(request->packed_input(), attachment);
-    if (!decoded || input.uses_vlm_transport() != options_.multimodal()) {
+    if (!input.from_packed_proto(request->packed_input(),
+                                 attachment.empty() ? nullptr : &attachment,
+                                 options_.multimodal())) {
       controller->SetFailed("Invalid forward input domain, schema, or layout");
       return;
+    }
+    // Reject invalid descriptors before the asynchronous worker takes
+    // ownership.
+    ForwardInput unpacked;
+    if (!detail::unpack_from_input_host_buffer(input, unpacked)) {
+      controller->SetFailed(/*reason=*/"Invalid packed forward input");
+      return;
+    }
+    if (detail::use_contiguous_input_buffer(device_)) {
+      input.input_host_sample_count = unpacked.input_host_sample_count;
+    } else {
+      input = std::move(unpacked);
     }
     ForwardOutput cpu_output;
     std::vector<SpeculativeTokenStats> speculative_token_stats;
     run_step(input, cpu_output, speculative_token_stats);
-    if (!encode_forward_output(cpu_output,
-                               speculative_token_stats,
-                               response,
-                               &static_cast<brpc::Controller*>(controller)
-                                    ->response_attachment())) {
+    if (!encode_output(cpu_output,
+                       speculative_token_stats,
+                       *response,
+                       &static_cast<brpc::Controller*>(controller)
+                            ->response_attachment())) {
       controller->SetFailed("Failed to serialize model output");
       return;
     }
@@ -631,11 +597,11 @@ void WorkerService::GetLastStepResult(
       collect_output(*output, cpu_output, speculative_token_stats);
     }
     // Embedding-only results are valid completed outputs.
-    if (!encode_forward_output(cpu_output,
-                               speculative_token_stats,
-                               response,
-                               &static_cast<brpc::Controller*>(controller)
-                                    ->response_attachment())) {
+    if (!encode_output(cpu_output,
+                       speculative_token_stats,
+                       *response,
+                       &static_cast<brpc::Controller*>(controller)
+                            ->response_attachment())) {
       controller->SetFailed("Failed to serialize last-step output");
     }
   });

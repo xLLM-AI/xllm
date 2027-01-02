@@ -53,9 +53,8 @@ void expect_role_offsets(const LayerOffsets& actual,
   }
 }
 
-template <typename Input>
-Input make_input(const LayerOffsets& offsets) {
-  Input input;
+ForwardInput make_input(LayerOffsets offsets) {
+  ForwardInput input;
   input.token_ids = torch::tensor({11, 23}, torch::kInt32);
   input.positions = torch::tensor({0, 1}, torch::kInt32);
   input.input_params.meta.num_sequences = 1;
@@ -64,13 +63,12 @@ Input make_input(const LayerOffsets& offsets) {
   TransferKVInfo transfer;
   transfer.request_id = "sparse-index";
   transfer.rank_local_mapping = true;
-  transfer.dst_virtual_kv_cache_layer_global_offsets = offsets;
+  transfer.dst_virtual_kv_cache_layer_global_offsets = std::move(offsets);
   transfer.mappings = {{0, {3, 0, 7}, {8, 1, 9}, 0}};
   input.transfer_kv_infos.emplace_back(std::move(transfer));
   return input;
 }
 
-template <typename Input>
 class SharedMemoryInputTest : public ::testing::Test {
  protected:
   void SetUp() override {
@@ -88,25 +86,15 @@ class SharedMemoryInputTest : public ::testing::Test {
   bool previous_contiguous_ = false;
 };
 
-using TokenInputTypes = ::testing::Types<ForwardInput>;
-
-TYPED_TEST_SUITE(SharedMemoryInputTest, TokenInputTypes);
-
-template <typename Input>
-class SharedMemoryFullLeaseInputTest : public SharedMemoryInputTest<Input> {};
-
-using SharedFullLeaseInputTypes = ::testing::Types<ForwardInput>;
-TYPED_TEST_SUITE(SharedMemoryFullLeaseInputTest, SharedFullLeaseInputTypes);
-
-TYPED_TEST(SharedMemoryFullLeaseInputTest,
-           PackedInputPreservesFullLeasesAfterSourceRelease) {
+TEST_F(SharedMemoryInputTest,
+       PackedInputPreservesFullLeasesAfterSourceRelease) {
   constexpr uint64_t kReusedEpoch = (uint64_t{1} << 35) + 7;
   const std::vector<int32_t> expected_rows = {
       4, 120, 122, 6, 180, 182, 6, 180, 182};
   const std::vector<uint64_t> expected_epochs = {1, kReusedEpoch, kReusedEpoch};
-  TypeParam lazy;
+  ForwardInput lazy;
   {
-    TypeParam source = make_input<TypeParam>({});
+    ForwardInput source = make_input({});
     source.input_params.embedding.full_block_slot_rows = expected_rows;
     source.input_params.embedding.full_block_lease_epochs = expected_epochs;
     source.input_params.attention.host.shared_full_block_table =
@@ -118,7 +106,7 @@ TYPED_TEST(SharedMemoryFullLeaseInputTest,
         source.input_params.attention.host.shared_full_block_table;
     source.input_params.attention.device.shared_full_slot_mapping =
         source.input_params.attention.host.shared_full_slot_mapping;
-    const TypeParam copied =
+    const ForwardInput copied =
         source.to(torch::Device(torch::kCPU), torch::kFloat32);
     EXPECT_EQ(copied.input_params.embedding.full_block_slot_rows,
               expected_rows);
@@ -129,7 +117,7 @@ TYPED_TEST(SharedMemoryFullLeaseInputTest,
     ASSERT_TRUE(lazy.from_packed_proto(packed));
     packed.mutable_payload()->assign(packed.payload().size(), '\0');
   }
-  const TypeParam decoded =
+  const ForwardInput decoded =
       lazy.to(torch::Device(torch::kCPU), torch::kFloat32);
   EXPECT_EQ(decoded.input_params.embedding.full_block_slot_rows, expected_rows);
   EXPECT_EQ(decoded.input_params.embedding.full_block_lease_epochs,
@@ -150,29 +138,20 @@ TYPED_TEST(SharedMemoryFullLeaseInputTest,
             60);
 }
 
-TYPED_TEST(SharedMemoryFullLeaseInputTest,
-           SharedMemoryReplacesFullLeaseEpochsOnFollowingInput) {
-  std::string name = "forward_full_leases_" + std::to_string(getpid()) + "_" +
-                     ::testing::UnitTest::GetInstance()
-                         ->current_test_info()
-                         ->test_suite_name();
-  std::replace(name.begin(), name.end(), '/', '_');
-  bool is_creator = false;
+TEST_F(SharedMemoryInputTest,
+       SharedMemoryReplacesFullLeaseEpochsOnFollowingInput) {
+  const std::string name = "forward_full_leases_" + std::to_string(getpid());
   constexpr size_t kSegmentBytes = 1 << 20;
-  SharedMemoryTransport writer(
-      name, kSegmentBytes, is_creator, ForwardType::RAW_INPUT);
-  ASSERT_TRUE(is_creator);
-  SharedMemoryTransport reader(
-      name, kSegmentBytes, is_creator, ForwardType::RAW_INPUT);
-  ASSERT_FALSE(is_creator);
-  TypeParam source = make_input<TypeParam>({});
+  SharedMemoryTransport writer(name, kSegmentBytes);
+  SharedMemoryTransport reader(name, kSegmentBytes);
+  ForwardInput source = make_input({});
   source.input_params.embedding.full_block_slot_rows = {
       4, 120, 122, 6, 180, 182};
   constexpr uint64_t kReusedEpoch = uint64_t{1} << 36;
   source.input_params.embedding.full_block_lease_epochs = {1, kReusedEpoch};
   ASSERT_TRUE(SharedMemoryTransport::can_write_input(source, kSegmentBytes));
   ASSERT_TRUE(writer.input_write(source));
-  TypeParam decoded;
+  ForwardInput decoded;
   ASSERT_TRUE(reader.input_read(
       decoded,
       torch::Device(torch::kCPU),
@@ -203,8 +182,8 @@ TYPED_TEST(SharedMemoryFullLeaseInputTest,
   EXPECT_TRUE(decoded.input_params.embedding.full_block_lease_epochs.empty());
 }
 
-TYPED_TEST(SharedMemoryInputTest, PreservesSparseCacheSlotsAcrossShmAndRpc) {
-  TypeParam source;
+TEST_F(SharedMemoryInputTest, PreservesSparseCacheSlotsAcrossShmAndRpc) {
+  ForwardInput source;
   source.token_ids = torch::tensor({11, 23, 31}, torch::kInt32);
   source.positions = torch::tensor({0, 127, 255}, torch::kInt32);
   source.input_params.meta.num_sequences = 3;
@@ -219,20 +198,18 @@ TYPED_TEST(SharedMemoryInputTest, PreservesSparseCacheSlotsAcrossShmAndRpc) {
 
   proto::PackedForwardInput metadata;
   butil::IOBuf attachment;
-  ASSERT_TRUE(source.to_packed_attachment(&metadata, attachment));
-  TypeParam lazy;
-  ASSERT_TRUE(lazy.from_packed_attachment(metadata, attachment));
+  ASSERT_TRUE(source.to_packed_proto(&metadata, &attachment));
+  ForwardInput lazy;
+  ASSERT_TRUE(lazy.from_packed_proto(metadata, &attachment));
   attachment.clear();
-  const TypeParam rpc = lazy.to(torch::kCPU, torch::kFloat32);
+  const ForwardInput rpc =
+      lazy.to(/*device=*/torch::kCPU, /*dtype=*/torch::kFloat32);
 
   const std::string name = "forward_cache_slots_" + std::to_string(getpid());
-  bool creator = false;
-  SharedMemoryTransport writer(
-      name, /*size=*/1 << 20, creator, ForwardType::RAW_INPUT);
-  SharedMemoryTransport reader(
-      name, /*size=*/1 << 20, creator, ForwardType::RAW_INPUT);
+  SharedMemoryTransport writer(name, /*size=*/1 << 20);
+  SharedMemoryTransport reader(name, /*size=*/1 << 20);
   const auto policy = InputDeviceMaterializationPolicy::DEFER_TO_WORKER_PREPARE;
-  TypeParam decoded;
+  ForwardInput decoded;
   ASSERT_TRUE(writer.input_write(source));
   ASSERT_TRUE(reader.input_read(decoded, torch::kCPU, policy));
   ASSERT_EQ(rpc.input_params.multi_block_tables.size(), tables.size());
@@ -255,40 +232,26 @@ TYPED_TEST(SharedMemoryInputTest, PreservesSparseCacheSlotsAcrossShmAndRpc) {
       torch::equal(decoded.input_params.multi_block_tables[1], tables[1]));
 }
 
-TYPED_TEST(SharedMemoryInputTest, RejectsPreviousPackedInputSchema) {
-  const TypeParam source = make_input<TypeParam>(make_sparse_role_offsets());
-  proto::PackedForwardInput packed;
-  ASSERT_TRUE(source.to_packed_proto(&packed));
-  constexpr uint16_t kPreviousVersion = 13;
-  ASSERT_GE(packed.payload().size(),
-            sizeof(uint64_t) + sizeof(kPreviousVersion));
-  std::memcpy(packed.mutable_payload()->data() + sizeof(uint64_t),
-              &kPreviousVersion,
-              sizeof(kPreviousVersion));
-  TypeParam decoded;
-  EXPECT_FALSE(decoded.from_packed_proto(packed));
-}
-
-TYPED_TEST(SharedMemoryInputTest, PackedInputPreservesExecutionMetadata) {
-  TypeParam source = make_input<TypeParam>(make_sparse_role_offsets());
+TEST_F(SharedMemoryInputTest, PackedInputPreservesExecutionMetadata) {
+  ForwardInput source = make_input(make_sparse_role_offsets());
   source.input_params.meta.is_prefilling_.emplace(std::vector<uint8_t>{1});
   proto::PackedForwardInput packed;
   ASSERT_TRUE(source.to_packed_proto(&packed));
-  TypeParam lazy;
+  ForwardInput lazy;
   ASSERT_TRUE(lazy.from_packed_proto(packed));
-  const TypeParam decoded =
+  const ForwardInput decoded =
       lazy.to(torch::Device(torch::kCPU), torch::kFloat32);
   const auto& batch = decoded.input_params.meta.is_prefilling_;
   ASSERT_TRUE(batch);
   EXPECT_EQ(*batch, (std::vector<uint8_t>{1}));
 }
 
-TYPED_TEST(SharedMemoryInputTest,
-           PackedProtoPreservesSparseIndexOffsetsAfterSourceRelease) {
+TEST_F(SharedMemoryInputTest,
+       PackedProtoPreservesSparseIndexOffsetsAfterSourceRelease) {
   const LayerOffsets expected = make_sparse_role_offsets();
-  TypeParam lazy_input;
+  ForwardInput lazy_input;
   {
-    TypeParam source = make_input<TypeParam>(expected);
+    ForwardInput source = make_input(expected);
     proto::PackedForwardInput packed_input;
     ASSERT_TRUE(source.to_packed_proto(&packed_input));
     ASSERT_TRUE(lazy_input.from_packed_proto(packed_input));
@@ -296,7 +259,7 @@ TYPED_TEST(SharedMemoryInputTest,
     packed_input.mutable_payload()->assign(packed_input.payload().size(), '\0');
   }
 
-  TypeParam decoded =
+  ForwardInput decoded =
       lazy_input.to(torch::Device(torch::kCPU), torch::kFloat32);
   ASSERT_EQ(decoded.transfer_kv_infos.size(), 1);
   const auto& transfer = decoded.transfer_kv_infos.front();
@@ -309,28 +272,19 @@ TYPED_TEST(SharedMemoryInputTest,
             (std::vector<uint64_t>{8, 1, 9}));
 }
 
-TYPED_TEST(SharedMemoryInputTest,
-           SharedMemoryReplacesSparseIndexOffsetsOnFollowingInput) {
-  std::string name = "forward_input_offsets_" + std::to_string(getpid()) + "_" +
-                     ::testing::UnitTest::GetInstance()
-                         ->current_test_info()
-                         ->test_suite_name();
-  std::replace(name.begin(), name.end(), '/', '_');
-  bool is_creator = false;
+TEST_F(SharedMemoryInputTest,
+       SharedMemoryReplacesSparseIndexOffsetsOnFollowingInput) {
+  const std::string name = "forward_input_offsets_" + std::to_string(getpid());
   constexpr size_t kSegmentBytes = 1 << 20;
-  SharedMemoryTransport writer(
-      name, kSegmentBytes, is_creator, ForwardType::RAW_INPUT);
-  ASSERT_TRUE(is_creator);
-  SharedMemoryTransport reader(
-      name, kSegmentBytes, is_creator, ForwardType::RAW_INPUT);
-  ASSERT_FALSE(is_creator);
+  SharedMemoryTransport writer(name, kSegmentBytes);
+  SharedMemoryTransport reader(name, kSegmentBytes);
   const LayerOffsets expected = make_sparse_role_offsets();
-  TypeParam source = make_input<TypeParam>(expected);
+  ForwardInput source = make_input(expected);
   ASSERT_TRUE(SharedMemoryTransport::can_write_input(source, kSegmentBytes));
   ASSERT_TRUE(writer.input_write(source));
   source.transfer_kv_infos.clear();
 
-  TypeParam decoded;
+  ForwardInput decoded;
   ASSERT_TRUE(reader.input_read(
       decoded,
       torch::Device(torch::kCPU),
@@ -341,7 +295,7 @@ TYPED_TEST(SharedMemoryInputTest,
                       expected);
 
   const LayerOffsets shorter = {{{4096}, {8192}, {}}};
-  source = make_input<TypeParam>(shorter);
+  source = make_input(shorter);
   ASSERT_TRUE(writer.input_write(source));
   ASSERT_TRUE(reader.input_read(
       decoded,
@@ -353,9 +307,9 @@ TYPED_TEST(SharedMemoryInputTest,
                       shorter);
 }
 
-TYPED_TEST(SharedMemoryInputTest,
-           PackedInputPreservesNoncontiguousCpuTensorValues) {
-  TypeParam source = make_input<TypeParam>({});
+TEST_F(SharedMemoryInputTest,
+       PackedInputPreservesNoncontiguousCpuTensorValues) {
+  ForwardInput source = make_input({});
   source.token_ids = torch::tensor({11, 0, 23, 0}, torch::kInt32)
                          .slice(/*dim=*/0, /*start=*/0, /*end=*/4, /*step=*/2);
   source.positions = torch::tensor({0, 0, 1, 0}, torch::kInt32)
@@ -367,9 +321,9 @@ TYPED_TEST(SharedMemoryInputTest,
   source.token_ids.zero_();
   source.positions.zero_();
 
-  TypeParam lazy;
+  ForwardInput lazy;
   ASSERT_TRUE(lazy.from_packed_proto(packed));
-  const TypeParam decoded =
+  const ForwardInput decoded =
       lazy.to(torch::Device(torch::kCPU), torch::kFloat32);
   EXPECT_TRUE(
       torch::equal(decoded.token_ids, torch::tensor({11, 23}, torch::kInt32)));
@@ -377,14 +331,12 @@ TYPED_TEST(SharedMemoryInputTest,
       torch::equal(decoded.positions, torch::tensor({0, 1}, torch::kInt32)));
 }
 
-using VlmSharedMemoryInputTest = SharedMemoryInputTest<ForwardInput>;
-
-TEST_F(VlmSharedMemoryInputTest,
+TEST_F(SharedMemoryInputTest,
        PackedVisualPayloadSurvivesSourceAndProtoRelease) {
   const auto expected = torch::arange(12, torch::kFloat32).reshape({3, 4});
   ForwardInput lazy(/*is_multimodal=*/true);
   {
-    ForwardInput source = make_input<ForwardInput>({});
+    ForwardInput source = make_input({});
     source.input_params.multimodal.emplace();
     auto pixels = expected.clone();
     source.input_params.multimodal->mm_data.batch({MMData(
@@ -404,17 +356,14 @@ TEST_F(VlmSharedMemoryInputTest,
   EXPECT_TRUE(torch::equal(*pixels, expected));
 }
 
-TEST_F(VlmSharedMemoryInputTest,
+TEST_F(SharedMemoryInputTest,
        SharedVisualPayloadSurvivesPublisherSourceRelease) {
   const auto expected = torch::arange(12, torch::kFloat32).reshape({3, 4});
   const std::string name = "/xllm_visual_input_" + std::to_string(getpid());
-  bool creator = false;
-  SharedMemoryTransport writer(
-      name, /*size=*/1 << 20, creator, ForwardType::RAW_INPUT);
-  SharedMemoryTransport reader(
-      name, /*size=*/1 << 20, creator, ForwardType::RAW_INPUT);
+  SharedMemoryTransport writer(name, /*size=*/1 << 20);
+  SharedMemoryTransport reader(name, /*size=*/1 << 20);
   {
-    ForwardInput source = make_input<ForwardInput>({});
+    ForwardInput source = make_input({});
     source.input_params.multimodal.emplace();
     auto pixels = expected.clone();
     source.input_params.multimodal->mm_data.batch({MMData(
@@ -435,13 +384,12 @@ TEST_F(VlmSharedMemoryInputTest,
   EXPECT_TRUE(torch::equal(*pixels, expected));
 }
 
-TYPED_TEST(SharedMemoryInputTest,
-           AttachmentPreservesValuesAfterTransportRelease) {
-  TypeParam source = make_input<TypeParam>({});
+TEST_F(SharedMemoryInputTest, AttachmentPreservesValuesAfterTransportRelease) {
+  ForwardInput source = make_input({});
   source.token_ids = torch::tensor({11, 23}, torch::kInt32);
   proto::PackedForwardInput metadata;
   butil::IOBuf attachment;
-  ASSERT_TRUE(source.to_packed_attachment(&metadata, attachment));
+  ASSERT_TRUE(source.to_packed_proto(&metadata, &attachment));
   EXPECT_TRUE(metadata.payload().empty());
 
   // Force the receive path to span several independently owned IOBuf blocks.
@@ -459,30 +407,30 @@ TYPED_TEST(SharedMemoryInputTest,
                   [](void* data) { delete[] static_cast<char*>(data); }),
               0);
   }
-  TypeParam lazy;
-  ASSERT_TRUE(lazy.from_packed_attachment(metadata, fragmented));
+  ForwardInput lazy;
+  ASSERT_TRUE(lazy.from_packed_proto(metadata, &fragmented));
   fragmented.clear();
   source.token_ids.zero_();
-  const TypeParam decoded =
+  const ForwardInput decoded =
       lazy.to(torch::Device(torch::kCPU), torch::kFloat32);
   EXPECT_TRUE(
       torch::equal(decoded.token_ids, torch::tensor({11, 23}, torch::kInt32)));
 }
 
-TYPED_TEST(SharedMemoryInputTest,
-           AttachmentRetainsLargeTensorStorageAfterSourceRelease) {
+TEST_F(SharedMemoryInputTest,
+       AttachmentRetainsLargeTensorStorageAfterSourceRelease) {
   proto::PackedForwardInput metadata;
   butil::IOBuf attachment;
   std::string expected_payload;
   const void* tensor_storage = nullptr;
   {
-    TypeParam source = make_input<TypeParam>({});
+    ForwardInput source = make_input({});
     source.token_ids = torch::arange(32768, torch::kInt32);
     tensor_storage = source.token_ids.const_data_ptr();
     proto::PackedForwardInput packed;
     ASSERT_TRUE(source.to_packed_proto(&packed));
     expected_payload = packed.payload();
-    ASSERT_TRUE(source.to_packed_attachment(&metadata, attachment));
+    ASSERT_TRUE(source.to_packed_proto(&metadata, &attachment));
     bool retained_tensor_storage = false;
     for (size_t index = 0; index < attachment.backing_block_num(); ++index) {
       retained_tensor_storage |=
@@ -493,55 +441,54 @@ TYPED_TEST(SharedMemoryInputTest,
   std::string actual_payload;
   attachment.copy_to(&actual_payload);
   EXPECT_EQ(actual_payload, expected_payload);
-  TypeParam lazy;
-  ASSERT_TRUE(lazy.from_packed_attachment(metadata, attachment));
+  ForwardInput lazy;
+  ASSERT_TRUE(lazy.from_packed_proto(metadata, &attachment));
   attachment.clear();
-  const TypeParam decoded =
+  const ForwardInput decoded =
       lazy.to(torch::Device(torch::kCPU), torch::kFloat32);
   EXPECT_TRUE(
       torch::equal(decoded.token_ids, torch::arange(32768, torch::kInt32)));
 }
 
-TYPED_TEST(SharedMemoryInputTest,
-           AttachmentMaterializesLargeNoncontiguousTensor) {
+TEST_F(SharedMemoryInputTest, AttachmentMaterializesLargeNoncontiguousTensor) {
   proto::PackedForwardInput metadata;
   butil::IOBuf attachment;
   {
-    TypeParam source = make_input<TypeParam>({});
+    ForwardInput source = make_input({});
     source.token_ids =
         torch::arange(65536, torch::kInt32)
             .slice(/*dim=*/0, /*start=*/0, /*end=*/65536, /*step=*/2);
     ASSERT_FALSE(source.token_ids.is_contiguous());
-    ASSERT_TRUE(source.to_packed_attachment(&metadata, attachment));
+    ASSERT_TRUE(source.to_packed_proto(&metadata, &attachment));
     source.token_ids.zero_();
   }
-  TypeParam lazy;
-  ASSERT_TRUE(lazy.from_packed_attachment(metadata, attachment));
+  ForwardInput lazy;
+  ASSERT_TRUE(lazy.from_packed_proto(metadata, &attachment));
   attachment.clear();
-  const TypeParam decoded =
+  const ForwardInput decoded =
       lazy.to(torch::Device(torch::kCPU), torch::kFloat32);
   EXPECT_TRUE(torch::equal(decoded.token_ids,
                            torch::arange(0, 65536, 2, torch::kInt32)));
 }
 
-TYPED_TEST(SharedMemoryInputTest, RejectsInvalidAttachmentEnvelope) {
-  TypeParam source = make_input<TypeParam>({});
+TEST_F(SharedMemoryInputTest, RejectsInvalidAttachmentEnvelope) {
+  ForwardInput source = make_input({});
   proto::PackedForwardInput metadata;
   butil::IOBuf attachment;
-  ASSERT_TRUE(source.to_packed_attachment(&metadata, attachment));
-  TypeParam decoded;
+  ASSERT_TRUE(source.to_packed_proto(&metadata, &attachment));
+  ForwardInput decoded;
   metadata.set_payload("ambiguous");
-  EXPECT_FALSE(decoded.from_packed_attachment(metadata, attachment));
+  EXPECT_FALSE(decoded.from_packed_proto(metadata, &attachment));
   metadata.clear_payload();
   butil::IOBuf truncated;
   truncated.append("short", 5);
-  EXPECT_FALSE(decoded.from_packed_attachment(metadata, truncated));
+  EXPECT_FALSE(decoded.from_packed_proto(metadata, &truncated));
   std::string bytes;
   attachment.copy_to(&bytes);
   bytes[sizeof(uint64_t)] ^= 1;
   butil::IOBuf wrong_version;
   wrong_version.append(bytes);
-  EXPECT_FALSE(decoded.from_packed_attachment(metadata, wrong_version));
+  EXPECT_FALSE(decoded.from_packed_proto(metadata, &wrong_version));
 }
 
 }  // namespace

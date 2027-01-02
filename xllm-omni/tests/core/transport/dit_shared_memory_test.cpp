@@ -41,15 +41,12 @@ class SharedMemoryOutputTest : public ::testing::Test {
     const std::string prefix =
         "forward_output_" + std::to_string(getpid()) + "_" +
         ::testing::UnitTest::GetInstance()->current_test_info()->name();
-    const std::string name = xllm::SharedMemoryTransport::create_unique_name(
-        prefix, /*dp_group=*/0, xllm::ForwardType::RAW_OUTPUT, /*rank=*/0);
-    bool is_creator = false;
-    writer_ = std::make_unique<xllm::SharedMemoryTransport>(
-        name, kSegmentBytes, is_creator, xllm::ForwardType::RAW_OUTPUT);
-    ASSERT_TRUE(is_creator);
-    reader_ = std::make_unique<xllm::SharedMemoryTransport>(
-        name, kSegmentBytes, is_creator, xllm::ForwardType::RAW_OUTPUT);
-    ASSERT_FALSE(is_creator);
+    const std::string name =
+        xllm::SharedMemoryTransport::output_name(prefix, /*rank=*/0);
+    writer_ =
+        std::make_unique<xllm::SharedMemoryTransport>(name, kSegmentBytes);
+    reader_ =
+        std::make_unique<xllm::SharedMemoryTransport>(name, kSegmentBytes);
   }
 
   void TearDown() override {

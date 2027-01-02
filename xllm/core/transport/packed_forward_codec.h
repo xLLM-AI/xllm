@@ -23,45 +23,27 @@ limitations under the License.
 
 namespace xllm {
 class Stream;
-class ForwardInput;
-
-enum class InputDeviceMaterializationPolicy : int8_t {
-  MATERIALIZE_ON_READ = 0,
-  DEFER_TO_WORKER_PREPARE,
-};
 
 // Encodes forward messages into a bounded payload region. Publication and
 // shared-memory ownership belong to the transport, not this codec.
 class PackedForwardCodec final {
  public:
-  explicit PackedForwardCodec(void* data,
-                              int64_t capacity,
-                              Stream* stream = nullptr)
-      : data_(data), capacity_(capacity < 0 ? 0 : capacity), stream_(stream) {}
+  PackedForwardCodec(void* data, int64_t capacity)
+      : data_(static_cast<char*>(data)),
+        capacity_(capacity > 0 ? static_cast<size_t>(capacity) : 0) {}
 
   static bool can_write_input(const ForwardInput& input, size_t capacity);
-
   bool input_write(const ForwardInput& input);
-
   bool input_read(ForwardInput& input,
                   const torch::Device& device,
-                  InputDeviceMaterializationPolicy policy);
+                  Stream* input_copy_stream);
 
   bool write_token_output(const ForwardOutput& output,
-                          const std::vector<SpeculativeTokenStats>& stats,
-                          const char* domain);
-  bool read_token_output(RawForwardOutput& output, const char* domain);
+                          const std::vector<SpeculativeTokenStats>& stats);
+  bool read_token_output(RawForwardOutput& output);
 
  private:
-  bool write_token_input(const ForwardInput& input);
-  bool read_token_input(ForwardInput& input,
-                        const torch::Device& device,
-                        InputDeviceMaterializationPolicy policy);
-  void* base_address() const { return data_; }
-  int64_t size() const { return capacity_; }
-
-  void* data_;
-  int64_t capacity_;
-  Stream* stream_;
+  char* data_;
+  size_t capacity_;
 };
 }  // namespace xllm
