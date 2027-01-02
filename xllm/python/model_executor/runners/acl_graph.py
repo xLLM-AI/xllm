@@ -117,7 +117,7 @@ class AclGraphEntry:
     static_output: ModelExecutionOutput
     execution_state: AclGraphExecutionState
     graph_tasks: list[AclGraphTask]
-    static_tensor_inputs: tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+    static_tensor_inputs: tuple[torch.Tensor, ...]
     num_context_tokens: int
 
     __slots__ = (

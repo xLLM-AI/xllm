@@ -261,6 +261,7 @@ PyExecutorImpl::PyExecutorImpl(CausalLM* model,
           options.num_speculative_tokens(),
           options.speculative_algorithm(),
           options.is_draft_engine()));
+  py_causal_lm_->bind_sampling(py_executor_);
   prepares_graph_input_ =
       py_executor_.attr("prepares_graph_input").cast<bool>();
   supports_layerwise_kv_load_ =

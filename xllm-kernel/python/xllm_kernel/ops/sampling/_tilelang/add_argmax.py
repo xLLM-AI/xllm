@@ -1,10 +1,12 @@
 # Copyright 2026 The xLLM Authors. Licensed under Apache-2.0.
-"""BF16 addition and greedy selection for the DSpark Markov head."""
+"""BF16 addition and greedy selection."""
 
 import tilelang.language as T
 from tilelang import tvm
 
-MARKOV_ARGMAX_PASS_CONFIGS = {
+from xllm_kernel.ops.sampling.add_argmax import MAX_PARTS, PARTIAL_RECORD_SIZE, VOCAB_TILE
+
+ADD_ARGMAX_PASS_CONFIGS = {
     "tl.disable_safe_memory_legalize": True,
     "tl.ascend_auto_sync": True,
     "tl.ascend_memory_planning": True,
@@ -12,14 +14,12 @@ MARKOV_ARGMAX_PASS_CONFIGS = {
     "tl.ascend_auto_cv_combine": False,
 }
 
-from xllm_kernel.ops.speculative.dspark_markov import MAX_PARTS, PARTIAL_RECORD_SIZE, VOCAB_TILE
 
-
-def build_dspark_markov_argmax_partial_kernel(task_count: int) -> tvm.tir.PrimFunc:
+def build_add_argmax_partial_kernel(task_count: int) -> tvm.tir.PrimFunc:
     tile_size = VOCAB_TILE
 
     @T.prim_func
-    def dspark_markov_argmax_partial(
+    def add_argmax_partial(
         base_handle: T.handle,
         bias_handle: T.handle,
         partial_handle: T.handle,
@@ -27,7 +27,7 @@ def build_dspark_markov_argmax_partial_kernel(task_count: int) -> tvm.tir.PrimFu
         vocab: T.int32,
         base_stride: T.int32,
         bias_stride: T.int32,
-    ):
+    ) -> tvm.ir.TupleType([]):
         base = T.match_buffer(base_handle, (T.Select(batch > 0, (batch - 1) * base_stride + vocab, 0),), "bfloat16")
         bias = T.match_buffer(bias_handle, (T.Select(batch > 0, (batch - 1) * bias_stride + vocab, 0),), "bfloat16")
         partial = T.match_buffer(
@@ -93,26 +93,26 @@ def build_dspark_markov_argmax_partial_kernel(task_count: int) -> tvm.tir.PrimFu
                     # One cache-line record per writer keeps partial stores disjoint.
                     T.copy(record_ub, partial[job * PARTIAL_RECORD_SIZE : (job + 1) * PARTIAL_RECORD_SIZE])
 
-    return dspark_markov_argmax_partial
+    return add_argmax_partial
 
 
-def build_dspark_markov_argmax_finish_kernel(task_count: int) -> tvm.tir.PrimFunc:
+def build_add_argmax_finish_kernel(task_count: int) -> tvm.tir.PrimFunc:
     tile_size = MAX_PARTS
 
     @T.prim_func
-    def dspark_markov_argmax_finish(
+    def add_argmax_finish(
         partial_handle: T.handle,
         tokens_handle: T.handle,
-        proposal_handle: T.handle,
+        output_handle: T.handle,
         batch: T.int32,
         parts: T.int32,
-        proposal_stride: T.int32,
-    ):
+        output_stride: T.int32,
+    ) -> tvm.ir.TupleType([]):
         partial = T.match_buffer(partial_handle, (batch * parts * PARTIAL_RECORD_SIZE,), "float32")
         tokens = T.match_buffer(tokens_handle, (T.Select(batch > 0, batch, 0),), "int64")
-        proposal = T.match_buffer(
-            proposal_handle,
-            (T.Select(batch > 0, (batch - 1) * proposal_stride + 1, 0),),
+        output = T.match_buffer(
+            output_handle,
+            (T.Select(batch > 0, (batch - 1) * output_stride + 1, 0),),
             "int64",
         )
         with T.Kernel(task_count // 2, is_npu=True) as (core, vid), T.Scope("V"):
@@ -171,6 +171,6 @@ def build_dspark_markov_argmax_finish_kernel(task_count: int) -> tvm.tir.PrimFun
                     winner = T.Cast("int32", index_ub[0]) % 1048576
                     token_ub[0] = T.Cast("int64", winner)
                     T.copy(token_ub[0:1], tokens[row : row + 1])
-                    T.copy(token_ub[0:1], proposal[row * proposal_stride : row * proposal_stride + 1])
+                    T.copy(token_ub[0:1], output[row * output_stride : row * output_stride + 1])
 
-    return dspark_markov_argmax_finish
+    return add_argmax_finish

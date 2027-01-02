@@ -40,13 +40,6 @@ namespace xllm {
 
 namespace {
 
-bool can_use_greedy_argmax(const SamplingParameters& params) {
-  return params.is_all_greedy() && !params.logits_bias().defined() &&
-         !params.frequency_penalties().defined() &&
-         !params.presence_penalties().defined() &&
-         !params.repetition_penalties().defined();
-}
-
 bool can_use_device_anchors(const ForwardInput& input) {
   const auto& params = input.input_params;
   if (params.meta.is_graph_warmup || params.multi_block_tables.empty() ||
@@ -69,15 +62,12 @@ void DSparkWorkerImpl::init_draft_state() {
   auto& target = dynamic_cast<PyCausalLM&>(*impl_->get_causal_lm());
   auto& draft = dynamic_cast<PyCausalLM&>(*draft_impl_->get_causal_lm());
   pybind11::gil_scoped_acquire gil;
-  use_greedy_target_ = options_.cp_size() == 1 &&
-                       pybind11::hasattr(target.python_model(),
-                                         /*name=*/"greedy_target_tokens");
+  use_greedy_target_ =
+      options_.cp_size() == 1 && target.supports_sharded_sampling();
   reuse_verify_slots_ = draft_impl_->context_.get_model_args().model_type() ==
                         "deepseek_v41_dspark";
   use_markov_sampler_ =
-      draft_impl_->options().enable_graph() && !draft.d2t().defined() &&
-      pybind11::hasattr(pybind11::type::of(draft.python_model()),
-                        /*name=*/"markov_sampler");
+      draft_impl_->options().enable_graph() && !draft.d2t().defined();
 }
 
 std::optional<ForwardOutput> DSparkWorkerImpl::run_draft_and_verify(
@@ -89,9 +79,8 @@ std::optional<ForwardOutput> DSparkWorkerImpl::run_draft_and_verify(
       run_decode_draft(input, validate_input, draft_forward_input);
   ForwardInput target_forward_input;
   const auto& params = input.sampling_params;
-  if (use_greedy_target_ && can_use_greedy_argmax(params) &&
-      !params.is_embeddings() && !params.filter_bitmask().defined() &&
-      !params.bad_words().defined() && input.json_object_states.empty() &&
+  if (use_greedy_target_ && PyCausalLM::can_sample_greedy(params) &&
+      input.json_object_states.empty() &&
       input.json_object_state_snapshots.empty()) {
     // Project just the selected rows on each TP shard for plain greedy
     // requests.
@@ -107,25 +96,13 @@ std::optional<ForwardOutput> DSparkWorkerImpl::run_draft_and_verify(
   Timer validation_timer;
   SampleOutput sample;
   if (validate_input.lm_head_output == LmHeadOutput::HIDDEN_ONLY) {
-    const int64_t width = draft_token_ids.size(1) + 1;
-    const auto& sampling = target_forward_input.sampling_params;
-    auto* model = static_cast<PyCausalLM*>(impl_->get_causal_lm());
-    torch::Tensor tokens;
-    {
-      torch::NoGradGuard no_grad;
-      pybind11::gil_scoped_acquire gil;
-      PyCausalLM::set_active_instance(model);
-      tokens = model->python_model()
-                   .attr(/*key=*/"greedy_target_tokens")(
-                       target.selected_hidden,
-                       optional_tensor(sampling.min_token_ids()),
-                       optional_tensor(sampling.min_tokens_remaining()),
-                       width)
-                   .cast<torch::Tensor>();
-    }
+    auto& model = static_cast<PyCausalLM&>(*impl_->get_causal_lm());
+    auto tokens = model.greedy_sample(target.selected_hidden,
+                                      target_forward_input.sampling_params);
     target.selected_hidden = torch::Tensor();
     sample.next_tokens = greedy_rejection_sample(
-        draft_token_ids, tokens.view({draft_token_ids.size(0), width}));
+        draft_token_ids,
+        tokens.view({-1, draft_token_ids.size(/*dim=*/1) + 1}));
   } else {
     sample =
         rejection_sample(params, draft_token_ids, draft_logits, target.logits);
@@ -286,15 +263,10 @@ std::pair<torch::Tensor, torch::Tensor> DSparkWorkerImpl::run_decode_draft(
                                            num_speculative_tokens)
                                     .to(torch::kLong);
   auto& draft = static_cast<PyCausalLM&>(*draft_impl_->get_causal_lm());
-  if (use_markov_sampler_ && can_use_greedy_argmax(sampling)) {
-    torch::NoGradGuard no_grad;
-    pybind11::gil_scoped_acquire gil;
-    auto sampler = draft.python_model().attr(/*key=*/"markov_sampler");
-    if (!sampler.is_none()) {
-      auto proposal = sampler(base_logits, anchors);
-      if (!proposal.is_none()) {
-        return {proposal.cast<torch::Tensor>(), {}};
-      }
+  if (use_markov_sampler_ && PyCausalLM::can_sample_greedy(sampling)) {
+    auto tokens = draft.greedy_sample_with_bias(base_logits, anchors);
+    if (tokens.defined()) {
+      return {tokens, {}};
     }
   }
 

@@ -27,7 +27,6 @@ from torch import nn
 from xllm.python.layers.layernorm import RMSNorm
 from xllm.python.layers.linear import ColumnParallelLinear
 from xllm.python.model_executor.forward_context import LayerSynchronizer
-from xllm.python.model_executor.runners.dspark_markov import DSparkMarkovSampler
 from xllm.python.model_loader import StateDictLike, W8A8WeightLoader
 from xllm.python.models.base import PyModelBase
 from xllm.python.models.deepseek_v41 import (
@@ -163,10 +162,6 @@ class DeepseekV41DSparkForCausalLM(DeepseekV41ForCausalLM, DSparkForCausalLMBase
         self.lm_head = ColumnParallelLinear(
             cfg.hidden_size, cfg.vocab_size // cfg.tp_size, cfg.tp_size, gather_output=True, dtype=dtype, device=device
         )
-
-    @cached_property
-    def markov_sampler(self) -> DSparkMarkovSampler | None:
-        return DSparkMarkovSampler.for_device(self.markov_head, self.markov_head.markov_w1.weight.device)
 
     def rotate_context_projection(self, target: PyModelBase) -> None:
         """The embedded mtp.0.main_proj already consumes the checkpoint's target residuals."""
