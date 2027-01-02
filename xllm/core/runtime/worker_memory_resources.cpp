@@ -26,6 +26,7 @@ limitations under the License.
 #include "core/framework/config/kv_cache_config.h"
 #include "core/platform/device.h"
 #include "core/platform/vmm_api.h"
+#include "core/util/scope_guard.h"
 
 namespace xllm {
 namespace {
@@ -68,7 +69,7 @@ WorkerMemoryResources::~WorkerMemoryResources() {
 }
 
 void WorkerMemoryResources::destroy() {
-  std::lock_guard<std::mutex> lock(mutex_);
+  auto lock = lock_kv_mapping();
   mapping_transaction_.reset();
   retired_mapping_transaction_id_ = 0;
   weight_transaction_.reset();
@@ -112,7 +113,7 @@ void WorkerMemoryResources::init_physical_page_pool(
     int64_t initial_pages,
     bool lazy,
     size_t growth_memory_reserve_bytes) {
-  std::unique_lock<std::mutex> lock(mutex_);
+  auto lock = lock_kv_mapping();
   CHECK(initialized_) << "Worker memory resources must be initialized first";
   const size_t page_size = static_cast<size_t>(
       KVCacheConfig::get_instance().phy_page_granularity_size());
@@ -198,7 +199,6 @@ size_t WorkerMemoryResources::trim_idle_physical_pages(size_t keep_pages) {
 std::optional<size_t> WorkerMemoryResources::count_missing_pages(
     const std::string& model_id,
     VmmKVBlocks blocks) const {
-  std::lock_guard<std::mutex> lock(mutex_);
   return kv_cache_memory_.count_missing_pages(model_id, std::move(blocks));
 }
 
@@ -217,6 +217,17 @@ bool WorkerMemoryResources::prepare_kv_mapping(
   return prepare_kv_transaction({transaction_id, model_id, offsets});
 }
 
+std::unique_lock<std::mutex> WorkerMemoryResources::lock_kv_mapping(
+    const std::string* model_id) {
+  std::unique_lock<std::mutex> lock(mutex_);
+  // Only one transaction can own the worker's undo record. Access to other
+  // models does not depend on the pending prepare.
+  kv_prepared_.wait(lock, [&] {
+    return !preparing_model_ || (model_id && *preparing_model_ != *model_id);
+  });
+  return lock;
+}
+
 void WorkerMemoryResources::retire_kv_mapping() {
   retired_mapping_transaction_id_ = mapping_transaction_->id;
   mapping_transaction_.reset();
@@ -224,7 +235,7 @@ void WorkerMemoryResources::retire_kv_mapping() {
 
 bool WorkerMemoryResources::prepare_kv_transaction(
     KvMappingTransaction transaction) {
-  std::lock_guard<std::mutex> lock(mutex_);
+  auto lock = lock_kv_mapping();
   if (transaction.id <= retired_mapping_transaction_id_) {
     return false;
   }
@@ -248,6 +259,13 @@ bool WorkerMemoryResources::prepare_kv_transaction(
   const std::string& model_id = transaction.model_id;
   bool mapped;
   if (blocks) {
+    preparing_model_ = &model_id;
+    lock.unlock();
+    ScopeGuard finish([&] {
+      lock.lock();
+      preparing_model_ = nullptr;
+      kv_prepared_.notify_all();
+    });
     mapped = kv_cache_memory_.map_block_batch(
         model_id, *blocks, transaction.expected_pages);
   } else {
@@ -264,7 +282,7 @@ bool WorkerMemoryResources::prepare_kv_transaction(
 }
 
 bool WorkerMemoryResources::commit_kv_mapping(uint64_t transaction_id) {
-  std::lock_guard<std::mutex> lock(mutex_);
+  auto lock = lock_kv_mapping();
   if (!mapping_transaction_.has_value() ||
       mapping_transaction_->id != transaction_id) {
     return false;
@@ -276,7 +294,7 @@ bool WorkerMemoryResources::commit_kv_mapping(uint64_t transaction_id) {
 }
 
 bool WorkerMemoryResources::abort_kv_mapping(uint64_t transaction_id) {
-  std::lock_guard<std::mutex> lock(mutex_);
+  auto lock = lock_kv_mapping();
   if (transaction_id == 0) {
     return false;
   }
@@ -354,7 +372,7 @@ bool WorkerMemoryResources::map_to_kv_tensors(
 std::optional<size_t> WorkerMemoryResources::unmap_kv_blocks(
     const std::string& model_id,
     const VmmKVBlocks& blocks) {
-  std::lock_guard<std::mutex> lock(mutex_);
+  auto lock = lock_kv_mapping(&model_id);
   const auto pages = kv_cache_memory_.unmap_block_batch(model_id, blocks);
   if (!pages) {
     return std::nullopt;
@@ -512,11 +530,12 @@ std::optional<VmmKVBlockGlobalOffsets>
 WorkerMemoryResources::get_global_offsets_for_block(const std::string& model_id,
                                                     int64_t layer_id,
                                                     int64_t block_id) {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::unique_lock<std::mutex> lock(mutex_);
   if (!GlobalVirtualMemoryRegion::get_instance().is_initialized()) {
     LOG(ERROR) << "GlobalVirtualMemoryRegion not initialized";
     return std::nullopt;
   }
+  lock.unlock();
   return kv_cache_memory_.get_global_offsets_for_block(
       model_id, layer_id, block_id);
 }
@@ -526,11 +545,12 @@ WorkerMemoryResources::get_global_offsets_for_block(const std::string& model_id,
                                                     int64_t layer_id,
                                                     int64_t block_id,
                                                     size_t block_size) {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::unique_lock<std::mutex> lock(mutex_);
   if (!GlobalVirtualMemoryRegion::get_instance().is_initialized()) {
     LOG(ERROR) << "GlobalVirtualMemoryRegion not initialized";
     return {UINT64_MAX, UINT64_MAX};
   }
+  lock.unlock();
   return kv_cache_memory_.get_global_offsets_for_block(
       model_id, layer_id, block_id, block_size);
 }

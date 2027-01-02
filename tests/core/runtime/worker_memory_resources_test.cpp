@@ -19,15 +19,19 @@ limitations under the License.
 #include <glog/logging.h>
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <future>
 #include <limits>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
 #include "core/framework/allocator/global_virtual_memory_region.h"
 #include "core/framework/allocator/virtual_memory/physical_page_pool.h"
+#include "core/platform/stream.h"
 #include "tests/core/framework/allocator/virtual_memory_test_utils.h"
 #include "tests/npu_test_environment.h"
 
@@ -92,6 +96,20 @@ class WorkerMemoryResourcesTest : public ::testing::Test {
     VirtualMemoryTestPeer::release_resources();
   }
 
+  void create_state(const std::string& model_id, CacheNamespace ns) {
+    auto& pool = PhysicalPagePool::get_instance();
+    auto& registry = WorkerMemoryResources::get_instance().kv_cache_memory();
+    for (const auto role : {KVCacheTensorRole::CONV, KVCacheTensorRole::SSM}) {
+      registry.create_tensors(model_id,
+                              {ns, 1},
+                              role,
+                              {4, static_cast<int64_t>(pool.page_size() / 2)},
+                              torch::kUInt8,
+                              /*num_layers=*/1,
+                              /*layer_owned=*/{});
+    }
+  }
+
   bool resources_initialized_ = false;
   std::vector<page_id_t> blocking_page_ids_;
 };
@@ -146,18 +164,6 @@ TEST_F(WorkerMemoryResourcesTest, BlockAbortReleasesAllBoundStatePartitions) {
   auto& resources = WorkerMemoryResources::get_instance();
   auto& registry = resources.kv_cache_memory();
   auto& pool = PhysicalPagePool::get_instance();
-  const auto create_state = [&](const std::string& model_id,
-                                CacheNamespace ns) {
-    for (const auto role : {KVCacheTensorRole::CONV, KVCacheTensorRole::SSM}) {
-      registry.create_tensors(model_id,
-                              {ns, 1},
-                              role,
-                              {4, static_cast<int64_t>(pool.page_size() / 2)},
-                              torch::kUInt8,
-                              /*num_layers=*/1,
-                              /*layer_owned=*/{});
-    }
-  };
   create_state(kModelId, CacheNamespace::MAIN);
   create_state("draft", CacheNamespace::SPEC_DRAFT);
   ASSERT_TRUE(registry.bind_mapping_group(kModelId, {kModelId, "draft"}));
@@ -178,6 +184,68 @@ TEST_F(WorkerMemoryResourcesTest, BlockAbortReleasesAllBoundStatePartitions) {
   EXPECT_EQ(resources.count_missing_pages(kModelId, growth), 4u);
   EXPECT_EQ(pool.num_available(), kPoolPages - 4);
   EXPECT_EQ(resources.unmap_kv_blocks(kModelId, padding), 4u);
+  EXPECT_EQ(pool.num_available(), kPoolPages);
+}
+
+TEST_F(WorkerMemoryResourcesTest, PaddingWaitAllowsOtherModelsToProgress) {
+  using namespace std::chrono_literals;
+  auto& resources = WorkerMemoryResources::get_instance();
+  auto& pool = PhysicalPagePool::get_instance();
+  const VmmKVPartition state{CacheNamespace::MAIN, 1};
+  const VmmKVBlocks padding{{state, {0}}};
+  create_state(kModelId, CacheNamespace::MAIN);
+  create_state("peer", CacheNamespace::MAIN);
+  // Releasing slot 2 while slot 3 is live requires no device unmap.
+  ASSERT_TRUE(resources.kv_cache_memory().map_blocks("peer", state, {2, 3}));
+  ASSERT_EQ(pool.num_available(), kPoolPages - 2);
+
+  Stream stream(resources.device());
+  std::promise<void> release;
+  auto gate = release.get_future();
+  ASSERT_EQ(aclrtLaunchHostFunc(
+                stream.get_stream()->stream(),
+                [](void* data) {
+                  static_cast<std::future<void>*>(data)->wait_for(10s);
+                },
+                &gate),
+            ACL_SUCCESS);
+  auto prepare = std::async(std::launch::async, [&] {
+    auto guard = stream.set_stream_guard();
+    return resources.prepare_kv_blocks(1, kModelId, padding, 2);
+  });
+  // Observe the reservation independently of both locks before probing them.
+  const auto deadline = std::chrono::steady_clock::now() + 5s;
+  while (pool.num_available() != kPoolPages - 4 &&
+         std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(1ms);
+  }
+  EXPECT_EQ(pool.num_available(), kPoolPages - 4);
+  auto commit = std::async(std::launch::async,
+                           [&] { return resources.commit_kv_mapping(1); });
+  auto same_model = std::async(std::launch::async, [&] {
+    return resources.count_missing_pages(kModelId, {{state, {1}}});
+  });
+  auto peer = std::async(std::launch::async, [&] {
+    const VmmKVBlocks slot{{state, {2}}};
+    return resources.unmap_kv_blocks("peer", slot) == 0u &&
+           resources.count_missing_pages("peer", slot) == 0u;
+  });
+  const auto progress = peer.wait_for(2s);
+  const auto early_commit = commit.wait_for(100ms);
+  const auto early_quote = same_model.wait_for(0ms);
+  const auto early_prepare = prepare.wait_for(0ms);
+  release.set_value();
+  EXPECT_TRUE(prepare.get());
+  EXPECT_TRUE(commit.get());
+  EXPECT_TRUE(peer.get());
+  EXPECT_EQ(same_model.get(), 0u);
+  EXPECT_EQ(stream.synchronize(), ACL_SUCCESS);
+  EXPECT_EQ(progress, std::future_status::ready);
+  EXPECT_EQ(early_prepare, std::future_status::timeout);
+  EXPECT_EQ(early_commit, std::future_status::timeout);
+  EXPECT_EQ(early_quote, std::future_status::timeout);
+  EXPECT_TRUE(resources.abort_kv_mapping(1));
+  EXPECT_EQ(resources.unmap_kv_blocks("peer", {{state, {3}}}), 2u);
   EXPECT_EQ(pool.num_available(), kPoolPages);
 }
 

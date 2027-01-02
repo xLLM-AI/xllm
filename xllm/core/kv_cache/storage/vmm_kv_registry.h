@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <torch/types.h>
 
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -24,6 +25,7 @@ limitations under the License.
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -183,7 +185,12 @@ class VmmKVRegistry final {
       std::vector<std::pair<MappedVirtualMemoryRegion*, offset_t>>& targets)
       const;
 
+  std::unique_lock<std::mutex> lock_model(const std::string& model_id) const;
+
   mutable std::mutex mutex_;
+  mutable std::condition_variable initialization_done_;
+  // A group maps under its group ID. All of its members share the same wait.
+  std::unordered_set<std::string> initializing_;
   bool initialized_ = false;
   torch::Device device_{torch::kCPU};
   size_t page_size_ = 0;

@@ -108,7 +108,7 @@ class VmmKVRegions final {
                       Operation operation,
                       bool require_change);
   void commit_blocks(const BlockChanges& changes, Operation operation);
-  void initialize_mapped_storage(const BlockChanges& changes) const;
+  bool enqueue_initialization(const BlockChanges& changes) const;
   void collect_block_pages(TensorRegions& storage,
                            BlockChanges& changes,
                            Operation operation) const;
