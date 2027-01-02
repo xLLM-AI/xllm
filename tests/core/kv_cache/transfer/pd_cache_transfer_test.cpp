@@ -26,8 +26,10 @@ limitations under the License.
 #include <vector>
 
 #include "core/common/types.h"
+#include "core/framework/model/model_args.h"
 #include "core/framework/request/sequence_kv_state.h"
 #include "core/kv_cache/block/block_manager_impl.h"
+#include "core/kv_cache/layout/cache_table_layout.h"
 
 namespace xllm {
 namespace {
@@ -332,6 +334,112 @@ TEST(PDCacheTransferTest, PushPreservesGroupedTablesAndSequenceScopedSlots) {
             std::vector<uint64_t>{static_cast<uint64_t>(linear.back().id())});
   EXPECT_EQ(chunk.info.mappings[4].local_ids,
             std::vector<uint64_t>{static_cast<uint64_t>(embedding[0].id())});
+}
+
+TEST(PDCacheTransferTest, SourceHistoriesAdvanceAtIndependentTokenStrides) {
+  ModelArgs args;
+  args.model_type("deepseek_v41")
+      .n_layers(4)
+      .compress_ratios({2, 2, 1, 1})
+      .kv_source_layer_ids({0, 2});
+  const auto tables = std::make_shared<CacheTableLayout>(args);
+  ASSERT_EQ(tables->slots().size(), 3u);
+  const auto& window = tables->slots().front().partition_id;
+  const auto& c1 = tables->slots()[tables->history_slot(1)].partition_id;
+  const auto& c2 = tables->slots()[tables->history_slot(2)].partition_id;
+  BlockManager::Options options;
+  options.num_blocks(12).block_size(4).enable_prefix_cache(false);
+  BlockManagerImpl uncompressed(options);
+  options.block_size(8);
+  BlockManagerImpl compressed(options);
+  KVCacheState state;
+  state.bind_cache_tables(tables);
+  state.add_blocks(window, uncompressed.allocate(3));
+  state.add_blocks(c1, uncompressed.allocate(3));
+  TransferKVInfo info;
+  info.mappings = {
+      {.group_id = cache_group_id(BlockType::C2), .remote_ids = {300, 301}},
+      {.group_id = cache_group_id(BlockType::SWA),
+       .remote_ids = {std::numeric_limits<uint64_t>::max(), 101, 102}},
+      {.group_id = cache_group_id(BlockType::C1),
+       .remote_ids = {200, 201, 202}}};
+
+  // Even if the peer omits the same required source, the layout still owns it.
+  auto missing = info;
+  missing.mappings.erase(missing.mappings.begin());
+  PDCacheTransfer incomplete(std::move(missing));
+  EXPECT_TRUE(incomplete.build_push(state.pd_partitions(), 6, 1, nullptr)
+                  .info.mappings.empty());
+  EXPECT_TRUE(incomplete.push_failed());
+
+  state.add_blocks(c2, compressed.allocate(2));
+  state.start_pd_send(std::move(info));
+  const auto& send = state.pd_transfer();
+  const auto first = state.prepare_pd_push(6, 1);
+  ASSERT_EQ(first.info.mappings.size(), 3u);
+  EXPECT_EQ(first.info.mappings[0].remote_ids, std::vector<uint64_t>{300});
+  EXPECT_EQ(first.info.mappings[1].remote_ids, std::vector<uint64_t>{101});
+  EXPECT_EQ(first.info.mappings[2].remote_ids,
+            (std::vector<uint64_t>{200, 201}));
+  EXPECT_FALSE(first.next_block_indices.contains(c2));
+  EXPECT_EQ(first.next_block_indices.at(c1), 1u);
+  submit_completed_push(*send, first);
+  const auto last = state.prepare_pd_push(11, 1);
+  ASSERT_EQ(last.info.mappings.size(), 3u);
+  EXPECT_EQ(last.info.mappings[0].remote_ids,
+            (std::vector<uint64_t>{300, 301}));
+  EXPECT_EQ(last.info.mappings[1].remote_ids,
+            (std::vector<uint64_t>{101, 102}));
+  EXPECT_EQ(last.info.mappings[2].remote_ids,
+            (std::vector<uint64_t>{201, 202}));
+  EXPECT_EQ(last.next_block_indices.at(c2), 1u);
+  EXPECT_EQ(last.next_block_indices.at(c1), 2u);
+  EXPECT_FALSE(send->wait_for_push(/*prompt_tokens=*/11));
+  submit_completed_push(*send, last);
+  EXPECT_TRUE(send->wait_for_push(/*prompt_tokens=*/11));
+}
+
+TEST(PDCacheTransferTest, SourceRestoreRequiresCompleteHistoryAndWindowSuffix) {
+  BlockManager::Options options;
+  options.num_blocks(8).block_size(4).enable_prefix_cache(false);
+  BlockManagerImpl manager(options);
+  options.block_size(8);
+  BlockManagerImpl compressed(options);
+  KVCacheState state;
+  std::vector<Block> window(1);
+  const auto live = manager.allocate(2);
+  window.insert(window.end(), live.begin(), live.end());
+  state.add_blocks(BlockType::SWA, window);
+  state.add_blocks(BlockType::C2, compressed.allocate(2));
+  state.start_pd_receive(/*target_tokens=*/11);
+  const auto& receive = state.pd_transfer();
+  const KVTransferMapping swa{.group_id = cache_group_id(BlockType::SWA),
+                              .remote_ids = {100, 101, 102}};
+  const KVTransferMapping c2{.group_id = cache_group_id(BlockType::C2),
+                             .remote_ids = {200, 201}};
+  auto truncated = swa;
+  truncated.remote_ids = {102};
+  EXPECT_FALSE(receive->prepare_pull({truncated, c2}));
+  truncated = c2;
+  truncated.remote_ids.pop_back();
+  EXPECT_FALSE(receive->prepare_pull({swa, truncated}));
+  EXPECT_TRUE(receive->info().mappings.empty());
+  ASSERT_TRUE(receive->prepare_pull({c2, swa}));
+  const auto& pull = receive->info().mappings;
+  ASSERT_EQ(pull.size(), 2u);
+  EXPECT_EQ(pull[0].remote_ids, c2.remote_ids);
+  EXPECT_EQ(pull[1].remote_ids, (std::vector<uint64_t>{101, 102}));
+  EXPECT_EQ(pull[1].local_ids,
+            (std::vector<uint64_t>{static_cast<uint64_t>(live[0].id()),
+                                   static_cast<uint64_t>(live[1].id())}));
+
+  // P cannot fill a D window position that has already expired locally.
+  TransferKVInfo destination;
+  destination.mappings = {swa, c2};
+  PDCacheTransfer send(std::move(destination));
+  EXPECT_TRUE(send.build_push(state.pd_partitions(), 11, 1, nullptr)
+                  .info.mappings.empty());
+  EXPECT_TRUE(send.push_failed());
 }
 
 TEST(PDCacheTransferTest, PushSessionDoesNotRetainCompletedChunkResources) {

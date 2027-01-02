@@ -19,6 +19,7 @@ limitations under the License.
 
 #include <algorithm>
 #include <limits>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -26,6 +27,8 @@ limitations under the License.
 
 namespace xllm {
 namespace {
+
+constexpr auto kExpiredWindowBlock = std::numeric_limits<uint64_t>::max();
 
 // Match the complete peer table before constructing any worker mappings.
 // The peer can list the slots in a different order. Embeddings normally
@@ -64,10 +67,6 @@ void append_virtual_kv_cache_global_offsets(
     TransferKVInfo* info,
     const TransferKVInfo& full_info,
     const std::vector<size_t>& remote_idxs) {
-  if (full_info.dst_virtual_kv_cache_layer_global_offsets.empty()) {
-    return;
-  }
-
   info->dst_virtual_kv_cache_layer_global_offsets.reserve(
       full_info.dst_virtual_kv_cache_layer_global_offsets.size());
   for (const VirtualKVCacheLayerGlobalOffsets& full_layer :
@@ -139,20 +138,33 @@ bool PDCacheTransfer::prepare_pull(std::vector<KVTransferMapping> mappings) {
     const Destination& destination = *bindings[i];
     const auto& ids = destination.ids;
     size_t local_begin = 0;
-    if (destination.type == BlockType::SWA && !mapping.remote_ids.empty() &&
-        mapping.remote_ids.size() < ids.size()) {
-      local_begin = ids.size() - mapping.remote_ids.size();
+    if (destination.type == BlockType::SWA) {
+      // Prefill can retain earlier blocks for its last chunk. Decode needs
+      // every resident window row, including the compressor state.
+      while (local_begin < ids.size() && ids[local_begin] < 0) {
+        ++local_begin;
+      }
+      const size_t required = ids.size() - local_begin;
+      if (mapping.remote_ids.size() > required &&
+          mapping.remote_ids.size() <= ids.size()) {
+        mapping.remote_ids.erase(mapping.remote_ids.begin(),
+                                 mapping.remote_ids.end() - required);
+      }
     }
     mapping.local_ids.clear();
     mapping.local_ids.reserve(ids.size() - local_begin);
     for (size_t index = local_begin; index < ids.size(); ++index) {
-      if (ids[index] >= 0) {
-        mapping.local_ids.emplace_back(static_cast<uint64_t>(ids[index]));
+      if (ids[index] < 0) {
+        return false;
       }
+      mapping.local_ids.emplace_back(static_cast<uint64_t>(ids[index]));
     }
-    if (mapping.local_ids.size() != mapping.remote_ids.size()) {
-      LOG(ERROR) << "PULL KV mapping size mismatch, group_id="
-                 << mapping.group_id << ", local=" << mapping.local_ids.size()
+    if (mapping.local_ids.empty() ||
+        mapping.local_ids.size() != mapping.remote_ids.size() ||
+        std::ranges::find(mapping.remote_ids, kExpiredWindowBlock) !=
+            mapping.remote_ids.end()) {
+      LOG(ERROR) << "Incomplete PULL KV mapping, group_id=" << mapping.group_id
+                 << ", local=" << mapping.local_ids.size()
                  << ", remote=" << mapping.remote_ids.size();
       return false;
     }
@@ -215,11 +227,14 @@ PDCacheTransfer::Chunk PDCacheTransfer::build_push(
       continue;
     }
 
-    const auto* live = std::ranges::find_if(blocks, &Block::is_valid);
-    const uint32_t block_size = live == blocks.end() ? 0 : live->size();
+    // The latest row is live even after the window's prefix has expired.
+    const uint32_t block_size =
+        blocks.back().is_valid() ? blocks.back().size() : 0;
     if (block_size == 0) {
-      info.mappings.emplace_back(std::move(step_mapping));
-      continue;
+      LOG(ERROR) << "Missing live PD source blocks, group_id="
+                 << full_mapping.group_id;
+      state_ = State::SEND_FAILED;
+      return {};
     }
 
     const bool is_flat_kv = block_type == BlockType::KV;
@@ -228,9 +243,15 @@ PDCacheTransfer::Chunk PDCacheTransfer::build_push(
     const size_t next_transfer_idx = cursor == next_block_indices_.end()
                                          ? full_mapping.remote_shared_num
                                          : cursor->second;
-    const size_t win_end =
+    const size_t map_end =
         static_cast<size_t>(util::ceil_div(seq_len, block_size));
-    const size_t map_end = std::min(win_end, blocks.size());
+    if (map_end > blocks.size()) {
+      LOG(ERROR) << "Insufficient PD source blocks, request_id="
+                 << full_info.request_id
+                 << ", group_id=" << full_mapping.group_id;
+      state_ = State::SEND_FAILED;
+      return {};
+    }
     const size_t remote_stride = uses_kv_split && !full_info.rank_local_mapping
                                      ? static_cast<size_t>(kv_split_size)
                                      : 1;
@@ -258,10 +279,8 @@ PDCacheTransfer::Chunk PDCacheTransfer::build_push(
     }
 
     const size_t stable_end = static_cast<size_t>(seq_len / block_size);
-    const size_t advanced_transfer_idx =
-        std::max(next_transfer_idx, std::min(stable_end, map_end));
-    if (advanced_transfer_idx != next_transfer_idx) {
-      chunk.next_block_indices.emplace(partition.id, advanced_transfer_idx);
+    if (stable_end > next_transfer_idx) {
+      chunk.next_block_indices.emplace(partition.id, stable_end);
     }
     if (next_transfer_idx >= map_end || map_end <= remote_origin) {
       info.mappings.emplace_back(std::move(step_mapping));
@@ -271,36 +290,37 @@ PDCacheTransfer::Chunk PDCacheTransfer::build_push(
     const size_t block_count = map_end - next_transfer_idx;
     step_mapping.local_ids.reserve(block_count);
     step_mapping.remote_ids.reserve(block_count * remote_stride);
+    const bool needs_offsets =
+        is_flat_kv &&
+        !full_info.dst_virtual_kv_cache_layer_global_offsets.empty();
     std::vector<size_t> remote_idxs;
-    remote_idxs.reserve(block_count * remote_stride);
+    if (needs_offsets) {
+      remote_idxs.reserve(block_count * remote_stride);
+    }
     for (size_t local_idx = next_transfer_idx; local_idx < map_end;
          ++local_idx) {
-      if (!blocks[local_idx].is_valid()) {
+      const size_t begin = (local_idx - remote_origin) * remote_stride;
+      const size_t end =
+          std::min(begin + remote_stride, full_mapping.remote_ids.size());
+      const auto remote =
+          std::span(full_mapping.remote_ids).subspan(begin, end - begin);
+      const size_t expired = std::ranges::count(remote, kExpiredWindowBlock);
+      if (block_type == BlockType::SWA && expired == remote.size() &&
+          end < full_mapping.remote_ids.size()) {
         continue;
       }
-      const size_t remote_ids_begin = step_mapping.remote_ids.size();
-      const size_t remote_idxs_begin = remote_idxs.size();
-      bool has_remote_sentinel = false;
-      for (size_t offset = 0; offset < remote_stride; ++offset) {
-        const size_t remote_idx =
-            (local_idx - remote_origin) * remote_stride + offset;
-        if (remote_idx >= full_mapping.remote_ids.size()) {
-          CHECK_GT(remote_stride, static_cast<size_t>(1));
-          break;
-        }
-        if (full_mapping.remote_ids[remote_idx] ==
-            std::numeric_limits<uint64_t>::max()) {
-          has_remote_sentinel = true;
-          break;
-        }
-        step_mapping.remote_ids.emplace_back(
-            full_mapping.remote_ids[remote_idx]);
-        remote_idxs.emplace_back(remote_idx);
+      if (!blocks[local_idx].is_valid() || expired != 0) {
+        LOG(ERROR) << "Incomplete PD block pair, group_id="
+                   << full_mapping.group_id << ", position=" << local_idx;
+        state_ = State::SEND_FAILED;
+        return {};
       }
-      if (has_remote_sentinel) {
-        step_mapping.remote_ids.resize(remote_ids_begin);
-        remote_idxs.resize(remote_idxs_begin);
-        continue;
+      step_mapping.remote_ids.insert(
+          step_mapping.remote_ids.end(), remote.begin(), remote.end());
+      if (needs_offsets) {
+        for (size_t remote_idx = begin; remote_idx < end; ++remote_idx) {
+          remote_idxs.emplace_back(remote_idx);
+        }
       }
       step_mapping.local_ids.emplace_back(
           static_cast<uint64_t>(blocks[local_idx].id()));
@@ -309,11 +329,12 @@ PDCacheTransfer::Chunk PDCacheTransfer::build_push(
       info.mappings.emplace_back(std::move(step_mapping));
       continue;
     }
-    if (is_flat_kv) {
+    if (needs_offsets) {
       append_virtual_kv_cache_global_offsets(&info, full_info, remote_idxs);
     }
     info.mappings.emplace_back(std::move(step_mapping));
   }
+  chunk.end_tokens = seq_len;
   return chunk;
 }
 
@@ -322,10 +343,11 @@ void PDCacheTransfer::submit_push(const Chunk& chunk,
   for (const auto& [id, next] : chunk.next_block_indices) {
     next_block_indices_.insert_or_assign(id, next);
   }
+  submitted_tokens_ = std::max<size_t>(submitted_tokens_, chunk.end_tokens);
   push_receipts_.emplace_back(std::move(receipt));
 }
 
-bool PDCacheTransfer::wait_for_push() const {
+bool PDCacheTransfer::wait_for_push(size_t prompt_tokens) const {
   // A failed chunk must not release the reservation while other writes run.
   for (const auto& receipt : push_receipts_) {
     receipt.wait();
@@ -333,7 +355,9 @@ bool PDCacheTransfer::wait_for_push() const {
   for (const auto& receipt : push_receipts_) {
     receipt.get();
   }
-  return !push_failed();
+  // A partial tail advances no block cursor. Only an actually submitted
+  // final chunk certifies that the last state update reached the peer.
+  return !push_failed() && submitted_tokens_ >= prompt_tokens;
 }
 
 }  // namespace xllm

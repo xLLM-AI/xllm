@@ -50,6 +50,12 @@ class RegistryKVTransferProvider final : public VmmKVTransferProvider {
     return registry_.pin_blocks(model_id, block_ids);
   }
 
+  std::optional<PinnedKVPartitions> pin_partitions(
+      const std::string& model_id,
+      const std::vector<KVTransferMapping>& mappings) const override {
+    return registry_.pin_partitions(model_id, mappings);
+  }
+
   std::optional<VmmKVBlockGlobalOffsets> get_global_offsets_for_block(
       const std::string& model_id,
       int64_t layer_id,

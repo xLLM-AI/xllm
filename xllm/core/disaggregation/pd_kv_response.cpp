@@ -54,6 +54,15 @@ void append_groups(const KVCacheState& state,
       has_linear = true;
       continue;
     }
+    if (!destination && type == BlockType::SWA) {
+      // PULL omits expired positions. Only a contiguous live suffix can be
+      // aligned to the end of the decode window.
+      size_t begin = blocks.size();
+      while (begin > 0 && blocks[begin - 1].is_valid()) {
+        --begin;
+      }
+      blocks = blocks.slice(begin);
+    }
     if (destination) {
       group.set_remote_shared_num(
           static_cast<uint32_t>(partition.shared_blocks));

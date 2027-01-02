@@ -49,4 +49,18 @@ struct PinnedKVBlocks {
   std::shared_ptr<void> lifetime;
 };
 
+struct PinnedKVTensor {
+  int32_t group_id;
+  int64_t layer_id;
+  int32_t role;
+  // Each block contains only valid bytes, in the caller's local ID order.
+  std::vector<std::vector<VmmKVPageRange>> blocks;
+};
+
+struct PinnedKVPartitions {
+  std::vector<PinnedKVTensor> tensors;
+  // All requested partitions share one physical page reservation.
+  std::shared_ptr<void> lifetime;
+};
+
 }  // namespace xllm

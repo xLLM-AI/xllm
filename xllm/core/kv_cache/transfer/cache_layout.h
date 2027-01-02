@@ -18,6 +18,7 @@ limitations under the License.
 #include <cstdint>
 #include <map>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -29,6 +30,7 @@ namespace xllm {
 
 inline constexpr uint32_t kLegacyCacheLayoutSchemaVersion = 1;
 inline constexpr uint32_t kCacheLayoutSchemaVersion = 2;
+inline constexpr char kSourcePartitionFamily[] = "deepseek_v41";
 inline constexpr char kVirtualPageRangeSuffix[] = "_virtual_memory_ranges_v1";
 
 struct ParallelCoordinates {
@@ -88,6 +90,13 @@ class WorkerCacheLayoutManifest final {
   std::vector<CacheTensorManifest> tensors;
   std::map<CacheNamespace, CachePartitionManifest> partitions;
 
+  bool uses_source_partitions() const {
+    std::string_view family = layout_family;
+    if (uses_page_ranges()) {
+      family.remove_suffix(sizeof(kVirtualPageRangeSuffix) - 1);
+    }
+    return family == kSourcePartitionFamily;
+  }
   bool uses_page_ranges() const {
     return layout_family.ends_with(kVirtualPageRangeSuffix);
   }

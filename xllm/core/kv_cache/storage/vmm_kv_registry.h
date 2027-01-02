@@ -29,12 +29,15 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "core/kv_cache/block/block.h"
 #include "core/kv_cache/layout/cache_layout_types.h"
 #include "core/kv_cache/layout/kv_cache_tensor_role.h"
 #include "core/kv_cache/storage/kv_cache_mapping_plan.h"
 #include "core/kv_cache/storage/vmm_kv_regions.h"
 
 namespace xllm {
+
+struct KVTransferMapping;
 
 // Owns and synchronizes worker-local model KV mappings. The runtime supplies
 // device/page geometry and must stop all tensor users before erasing mappings.
@@ -50,7 +53,8 @@ class VmmKVRegistry final {
       torch::ScalarType dtype,
       int64_t num_layers,
       const std::vector<bool>& layer_owned,
-      CachePacking packing = CachePacking::PLAIN);
+      CachePacking packing = CachePacking::PLAIN,
+      BlockType pool = BlockType::KV);
 
   std::vector<torch::Tensor> create_k_tensors(
       const std::string& model_id,
@@ -122,6 +126,10 @@ class VmmKVRegistry final {
       const std::string& model_id,
       const std::vector<uint64_t>& block_ids) const;
 
+  std::optional<PinnedKVPartitions> pin_partitions(
+      const std::string& model_id,
+      const std::vector<KVTransferMapping>& mappings) const;
+
   std::optional<VmmKVBlockGlobalOffsets> get_global_offsets_for_block(
       const std::string& model_id,
       int64_t layer_id,
@@ -143,6 +151,8 @@ class VmmKVRegistry final {
  private:
   struct PartitionRegions {
     VmmKVPartition partition;
+    // Table ordinals depend on which pools exist. PD identifies the pool.
+    BlockType pool;
     std::unique_ptr<VmmKVRegions> regions;
   };
 

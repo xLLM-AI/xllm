@@ -218,6 +218,69 @@ Status validate_partition(const CachePartitionManifest& partition) {
   return {};
 }
 
+Status validate_source_partitions(const WorkerCacheLayoutManifest& manifest,
+                                  const std::set<TensorKey>& keys) {
+  const auto& partition = manifest.partitions.at(CacheNamespace::MAIN);
+  if (manifest.partitions.size() != 1 || partition.layerwise_split_size != 1) {
+    return invalid("source cache requires one unsplit main layout");
+  }
+  using Role = KVCacheTensorRole;
+  std::set<TensorKey> expected;
+  bool scaled_index = false;
+  for (const auto& tensor : manifest.tensors) {
+    if (tensor.shard.kind != LogicalShardKind::REPLICATED ||
+        tensor.shard.resource_scope != CacheResourceScope::BLOCK ||
+        tensor.physical_rows_per_resource != 1 ||
+        tensor.explicit_resource_offsets != manifest.uses_page_ranges() ||
+        (tensor.explicit_resource_offsets &&
+         (tensor.mooncake_buffer_id != 0 ||
+          tensor.storage_offset_bytes != 0))) {
+      return invalid("source cache requires replicated block tensors");
+    }
+    if (tensor.role == Role::INDEX && tensor.element_bytes == 1) {
+      scaled_index = true;
+    }
+  }
+  for (size_t id = 0; id < partition.layers.size(); ++id) {
+    const auto& layer = partition.layers[id];
+    const bool source = layer.history_ratio != 0;
+    if ((layer.history_ratio != 0 && layer.history_ratio != 1 &&
+         layer.history_ratio != 2) ||
+        source != (layer.kv_source == static_cast<int32_t>(id)) ||
+        source != layer.owns_index ||
+        (layer.kv_source && !partition.layers[*layer.kv_source].owns_index) ||
+        (layer.topk_source &&
+         partition.layers[*layer.topk_source].topk_source !=
+             layer.topk_source) ||
+        (layer.reindex && (!layer.kv_source || source ||
+                           layer.topk_source != static_cast<int32_t>(id)))) {
+      return invalid("invalid source cache layer dependency");
+    }
+    const auto require = [&](proto::BlockType pool, Role::Value role) {
+      expected.emplace(CacheNamespace::MAIN, id, pool, role);
+    };
+    require(proto::SWA, Role::WINDOW);
+    if (!source) {
+      continue;
+    }
+    const auto history = layer.history_ratio == 1 ? proto::C1 : proto::C2;
+    require(history, Role::KEY);
+    require(history, Role::INDEX);
+    if (scaled_index) {
+      require(history, Role::INDEX_SCALE);
+    }
+    if (history == proto::C2) {
+      require(proto::SWA, Role::KV_STATE);
+      require(proto::SWA, Role::SCORE_STATE);
+    }
+  }
+  if (keys != expected) {
+    return invalid(
+        "source cache history, window or compressor state is incomplete");
+  }
+  return {};
+}
+
 Status partition_from_proto(const proto::CachePartitionManifest& wire,
                             WorkerCacheLayoutManifest* manifest) {
   if (has_unknown_fields(wire) || !wire.has_cache_namespace() ||
@@ -354,7 +417,8 @@ void cache_partition_to_proto(const CachePartitionManifest& partition,
 }
 
 bool WorkerCacheLayoutManifest::supports_version(uint32_t version) const {
-  if (uses_page_ranges() && version != kCacheLayoutSchemaVersion) {
+  if ((uses_page_ranges() || uses_source_partitions()) &&
+      version != kCacheLayoutSchemaVersion) {
     return false;
   }
   if (version == schema_version) {
@@ -557,6 +621,9 @@ Status validate_worker_cache_layout(const WorkerCacheLayoutManifest& manifest) {
     if (!coverage_status.ok()) {
       return coverage_status;
     }
+  }
+  if (manifest.uses_source_partitions()) {
+    return validate_source_partitions(manifest, tensor_keys);
   }
   if (namespaces.size() != manifest.partitions.size()) {
     return invalid("cache partition namespace has no registered tensors");

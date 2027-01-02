@@ -227,7 +227,7 @@ Status DisaggPDConnector::send_first_generation(
   bool push_succeeded = true;
   for (const auto& source : request.sequences()) {
     const auto& transfer = source->kv_state().pd_transfer();
-    if (transfer && !transfer->wait_for_push()) {
+    if (transfer && !transfer->wait_for_push(source->num_prompt_tokens())) {
       push_succeeded = false;
     }
   }
@@ -517,7 +517,7 @@ void DisaggPDConnector::submit_push(Batch& batch,
     if (has_write) {
       mappings.emplace_back(std::move(chunk.info));
     }
-    if (has_write || !chunk.next_block_indices.empty()) {
+    if (chunk.end_tokens > 0) {
       writes.emplace_back(PushPlan::Write{transfer, std::move(chunk)});
     }
   }

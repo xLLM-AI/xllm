@@ -60,7 +60,8 @@ class VmmKVTensorAllocator final : public KVTensorAllocator {
                                            row.dtype(),
                                            num_layers_,
                                            owned,
-                                           row.packing());
+                                           row.packing(),
+                                           row.pool());
     if (row.rows_per_unit() > 1) {
       for (int32_t layer : layers) {
         tensors[layer] = tensors[layer].flatten(0, 1);

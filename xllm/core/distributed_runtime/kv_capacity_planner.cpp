@@ -177,8 +177,12 @@ std::optional<VmmKVLayout> KVCapacityPlanner::prepare_virtual_memory(
         << "Virtual packed MLA requires device-only inference without CP";
   }
   if (grouped) {
-    CHECK(!pd && options.nnodes() == 1 && options.devices().size() == 1 &&
-          options.dp_size() == 1 && options.host_blocks_factor() <= 1.0 &&
+    const bool source_transfer =
+        pd && target.model_layout()->grouped_kv_reuse();
+    CHECK((source_transfer ||
+           (!pd && options.nnodes() == 1 && options.devices().size() == 1 &&
+            options.dp_size() == 1)) &&
+          options.host_blocks_factor() <= 1.0 &&
           !options.enable_kvcache_store() && config.kv_events_config().empty())
         << "Virtual DeepSeek V4 history requires local device-only inference "
            "on one NPU";
@@ -216,7 +220,7 @@ std::optional<VmmKVLayout> KVCapacityPlanner::prepare_virtual_memory(
         << "Virtual memory PD requires the main cache namespace only";
     CHECK(!layout.has_recurrent_state())
         << "Virtual memory PD supports only K/V/INDEX tensors";
-    if (!config.vmm_elastic()) {
+    if (!grouped && !config.vmm_elastic()) {
       layout.validate_pd_page_size(page_size);
     }
   }

@@ -1460,6 +1460,195 @@ WorkerCacheLayoutManifest make_pinned_mla_manifest(const std::string& addr) {
   return worker;
 }
 
+WorkerCacheLayoutManifest make_source_partition_manifest(bool paged) {
+  auto worker = make_head_manifest(/*tp_rank=*/0,
+                                   /*tp_size=*/2,
+                                   /*global_heads=*/1,
+                                   /*buffer_id=*/0,
+                                   "prefill");
+  worker.schema_version = kCacheLayoutSchemaVersion;
+  worker.layout_family = kSourcePartitionFamily;
+  if (paged) {
+    worker.layout_family += kVirtualPageRangeSuffix;
+  }
+  auto& partition = worker.partitions[CacheNamespace::MAIN];
+  partition.sliding_window = 3;
+  partition.prefix_checkpoint_ratio = 2;
+  partition.layers.resize(3);
+  auto& c1 = partition.layers[0];
+  c1.kv_source = 0;
+  c1.topk_source = 0;
+  c1.history_ratio = 1;
+  c1.owns_index = true;
+  auto& reuse = partition.layers[1];
+  reuse.kv_source = 0;
+  reuse.topk_source = 1;
+  reuse.reindex = true;
+  auto& c2 = partition.layers[2];
+  c2.kv_source = 2;
+  c2.topk_source = 2;
+  c2.history_ratio = 2;
+  c2.owns_index = true;
+
+  using Role = KVCacheTensorRole;
+  worker.tensors.clear();
+  worker.tensors.reserve(9);
+  const auto add = [&](int64_t layer, BlockType pool, Role role) {
+    const bool state = role == Role::KV_STATE || role == Role::SCORE_STATE;
+    CacheTensorManifest tensor;
+    tensor.layer_id = layer;
+    tensor.group_id = cache_group_id(pool);
+    tensor.role = static_cast<Role::Value>(role);
+    tensor.scalar_type = state ? 6 : 15;
+    tensor.element_bytes = state ? 4 : 2;
+    tensor.shape = {kResourceCount, kTokenCount, 1};
+    tensor.stride = {kTokenCount, 1, 1};
+    tensor.contiguous = true;
+    tensor.resource_count = kResourceCount;
+    tensor.resource_stride_bytes = kTokenCount * tensor.element_bytes;
+    tensor.block_token_capacity = kTokenCount;
+    tensor.explicit_resource_offsets = paged;
+    tensor.mooncake_buffer_id =
+        paged ? 0 : static_cast<int64_t>(worker.tensors.size());
+    tensor.buffer_bytes =
+        paged ? 256 : kResourceCount * tensor.resource_stride_bytes;
+    auto& span = tensor.shard.spans.emplace_back();
+    span.logical_tensor = role.to_string();
+    span.bytes_per_region = tensor.resource_stride_bytes;
+    worker.tensors.emplace_back(std::move(tensor));
+  };
+  add(/*layer=*/0, BlockType::SWA, Role::WINDOW);
+  add(/*layer=*/0, BlockType::C1, Role::KEY);
+  add(/*layer=*/0, BlockType::C1, Role::INDEX);
+  add(/*layer=*/1, BlockType::SWA, Role::WINDOW);
+  add(/*layer=*/2, BlockType::SWA, Role::WINDOW);
+  add(/*layer=*/2, BlockType::C2, Role::KEY);
+  add(/*layer=*/2, BlockType::C2, Role::INDEX);
+  add(/*layer=*/2, BlockType::SWA, Role::KV_STATE);
+  add(/*layer=*/2, BlockType::SWA, Role::SCORE_STATE);
+  return worker;
+}
+
+TEST(RequestRegionBinderTest, NativePullBindsPhysicalSourceBuffersByRole) {
+  auto source = make_source_partition_manifest(/*paged=*/false);
+  source.coordinates.tp_rank = 1;
+  auto destination = source;
+  destination.addr = "decode";
+  std::reverse(destination.tensors.begin(), destination.tensors.end());
+  for (auto& tensor : destination.tensors) {
+    tensor.mooncake_buffer_id += 10;
+  }
+
+  ReshardPlanTemplate plan;
+  const Status status =
+      ReshardPlanner().build_native_pull_plan(destination, source, &plan);
+  ASSERT_TRUE(status.ok()) << status.message();
+  const std::vector<KVTransferMapping> mappings = {
+      {cache_group_id(BlockType::C1), {3, 1}, {1, 0}},
+      {cache_group_id(BlockType::C2), {0}, {1}},
+      {cache_group_id(BlockType::SWA), {2}, {3}}};
+  std::vector<ByteRegion> regions;
+  ASSERT_TRUE(RequestRegionBinder()
+                  .bind(plan,
+                        mappings,
+                        CacheNamespace::MAIN,
+                        /*layer_id=*/-1,
+                        &regions)
+                  .ok());
+  ASSERT_EQ(regions.size(), 11U);
+  // The reindex layer has one window. Both compressor tensors follow the SWA
+  // block, independent of the C2 history IDs.
+  for (const auto& region : regions) {
+    EXPECT_EQ(region.local_buffer_id, region.remote_buffer_id + 10);
+    if (region.remote_buffer_id == 3) {
+      EXPECT_EQ(region.local_offset, 12U);
+      EXPECT_EQ(region.remote_offset, 18U);
+    } else if (region.remote_buffer_id >= 7) {
+      EXPECT_EQ(region.local_offset, 24U);
+      EXPECT_EQ(region.remote_offset, 36U);
+      EXPECT_EQ(region.length, 12U);
+    }
+  }
+}
+
+TEST(RequestRegionBinderTest, PushBindsReplicatedSourcePartitionsAcrossTp) {
+  using Role = KVCacheTensorRole;
+  const auto source = make_source_partition_manifest(/*paged=*/true);
+  auto replica = source;
+  replica.coordinates.tp_rank = 1;
+  auto destination = source;
+  destination.addr = "decode";
+  destination.coordinates.tp_size = 4;
+  destination.coordinates.tp_rank = 3;
+  ReshardPlanner planner;
+  std::vector<size_t> selected;
+  const Status status =
+      planner.select_sources({source, replica}, destination, &selected);
+  ASSERT_TRUE(status.ok()) << status.message();
+  EXPECT_EQ(selected, std::vector<size_t>({0}));
+  ReshardPlanTemplate plan;
+  ASSERT_TRUE(planner.build_outgoing_plan(source, destination, &plan).ok());
+
+  // This chunk has no new C1 blocks. Its window still changes on every layer.
+  constexpr int32_t kWindow = cache_group_id(BlockType::SWA);
+  constexpr int32_t kHistory = cache_group_id(BlockType::C2);
+  std::vector<KVTransferMapping> mappings = {
+      {kHistory, {0}, {1}},
+      {kWindow, {2}, {3}},
+      {cache_group_id(BlockType::C1), {}, {}}};
+  PinnedKVPartitions local;
+  local.tensors = {{kWindow, 0, Role::WINDOW, {{{0, 6}}}},
+                   {kWindow, 1, Role::WINDOW, {{{8, 6}}}},
+                   {kWindow, 2, Role::WINDOW, {{{16, 6}}}},
+                   {kHistory, 2, Role::KEY, {{{24, 6}}}},
+                   {kHistory, 2, Role::INDEX, {{{32, 6}}}},
+                   {kWindow, 2, Role::KV_STATE, {{{48, 12}}}},
+                   {kWindow, 2, Role::SCORE_STATE, {{{76, 4}, {96, 8}}}}};
+  auto remote = local;
+  std::reverse(remote.tensors.begin(), remote.tensors.end());
+  remote.tensors.front().blocks = {{{120, 8}, {64, 4}}};
+  std::vector<std::vector<ByteRegion>> layers;
+  const auto bind = [&] {
+    layers.resize(3);
+    return RequestRegionBinder().bind_partition_ranges(
+        plan, mappings, local, remote, &layers);
+  };
+  ASSERT_TRUE(bind().ok());
+  ASSERT_EQ(layers.size(), 3U);
+  ASSERT_EQ(layers[0].size(), 1U);
+  ASSERT_EQ(layers[1].size(), 1U);
+  EXPECT_EQ(layers[1].front().remote_offset, 8U);
+  std::array<uint8_t, 128> prefill{};
+  std::array<uint8_t, 128> decode{};
+  for (size_t i = 0; i < prefill.size(); ++i) {
+    prefill[i] = static_cast<uint8_t>(i);
+  }
+  for (const auto& region : layers[2]) {
+    ASSERT_LE(region.local_offset + region.length, prefill.size());
+    ASSERT_LE(region.remote_offset + region.length, decode.size());
+    std::memcpy(decode.data() + region.remote_offset,
+                prefill.data() + region.local_offset,
+                region.length);
+  }
+  EXPECT_EQ(decode[24], 24);
+  EXPECT_EQ(decode[32], 32);
+  EXPECT_EQ(decode[59], 59);
+  EXPECT_EQ(decode[120], 76);
+  EXPECT_EQ(decode[127], 99);
+  EXPECT_EQ(decode[64], 100);
+  EXPECT_EQ(decode[67], 103);
+  EXPECT_EQ(decode[68], 0);
+
+  remote.tensors.front().blocks.front().back().bytes = 3;
+  EXPECT_FALSE(bind().ok());
+  EXPECT_TRUE(layers.empty());
+  remote.tensors.front() = remote.tensors.back();
+  EXPECT_FALSE(bind().ok());
+  remote.tensors.erase(remote.tensors.begin());
+  EXPECT_FALSE(bind().ok());
+  EXPECT_TRUE(layers.empty());
+}
+
 TEST(RequestRegionBinderTest, NativePullSplitsAtBothPinnedPageBoundaries) {
   const auto source = make_pinned_mla_manifest("source");
   auto destination = make_pinned_mla_manifest("destination");

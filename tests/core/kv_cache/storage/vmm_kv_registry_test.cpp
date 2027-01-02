@@ -22,6 +22,7 @@ limitations under the License.
 #include <torch_npu/csrc/core/npu/NPUGuard.h>
 #include <torch_npu/csrc/core/npu/NPUStream.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -31,6 +32,7 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "core/common/types.h"
 #include "core/framework/allocator/virtual_memory/physical_page_pool.h"
 #include "core/framework/allocator/virtual_memory/shared_physical_page_mapping.h"
 #include "core/kv_cache/layout/cache_allocation_row.h"
@@ -1271,6 +1273,86 @@ TEST_F(VmmCompressedKVCacheRegistryTest,
   EXPECT_EQ(pool.num_available(), pool_pages());
 }
 
+TEST_F(VmmCompressedKVCacheRegistryTest,
+       DeepSeekV41PinsOnlyExportedTensorOwners) {
+  auto args = test::deepseek_v41_flash_args();
+  args.enable_swa_bounded_replay(false);
+  CacheLayoutOptions options;
+  options.block_size = kBlockSize;
+  options.indexer_cache_dtype = "int8";
+  auto layout = std::make_shared<const ModelCacheLayout>(args, options);
+  KVCacheCapacity capacity;
+  capacity.swa_count(3).c1_count(4).c2_count(2);
+  const KVCacheAllocation allocation{KVCacheShape(capacity, *layout), layout};
+  KVCacheCreateOptions storage(*layout);
+  storage.device(device_)
+      .model_id("flash")
+      .enable_vmm_kvcache(true)
+      .tensor_allocator(create_vmm_kv_tensor_allocator(
+          registry_, "flash", CacheNamespace::MAIN, allocation));
+  std::vector<KVCache> caches;
+  allocate_kv_caches(caches, allocation.shape, storage);
+
+  auto& pool = PhysicalPagePool::get_instance();
+  auto mapping = std::make_shared<SharedPhysicalPageMapping>();
+  pool.attach_shared_mapping(mapping);
+  const VmmKVPartition window{CacheNamespace::MAIN, 0};
+  const VmmKVPartition c1{CacheNamespace::MAIN, 1};
+  const VmmKVPartition c2{CacheNamespace::MAIN, 2};
+  ASSERT_TRUE(registry_.map_blocks("flash", window, {2}));
+  ASSERT_TRUE(registry_.map_blocks("flash", c1, {1, 3}));
+  ASSERT_TRUE(registry_.map_blocks("flash", c2, {1}));
+  const size_t available = pool.num_available();
+
+  // A logical hole can share backing with a live neighbor. An invalid last
+  // group must not leave pages from the preceding groups pinned.
+  std::vector<KVTransferMapping> mappings{
+      {cache_group_id(BlockType::C2), {1}, {}},
+      {cache_group_id(BlockType::SWA), {2}, {}},
+      {cache_group_id(BlockType::C1), {3, 0}, {}}};
+  EXPECT_FALSE(registry_.pin_partitions("flash", mappings));
+  mappings.back().local_ids = {3, 1};
+  auto pinned = registry_.pin_partitions("flash", mappings);
+  ASSERT_TRUE(pinned);
+
+  // Compare the VMM transfer plan against the actual worker tensor exports,
+  // including C2 compressor state, quantized scales and non-owning layers.
+  size_t exported = 0;
+  for (int64_t layer = 0; layer < args.n_layers(); ++layer) {
+    SCOPED_TRACE(layer);
+    for (const auto& item : caches.at(layer).get_cache_tensors()) {
+      ++exported;
+      const auto tensor = std::ranges::find_if(
+          pinned->tensors, [&](const PinnedKVTensor& candidate) {
+            return candidate.layer_id == layer &&
+                   candidate.group_id == item.group_id &&
+                   candidate.role == static_cast<int32_t>(item.role);
+          });
+      ASSERT_NE(tensor, pinned->tensors.end());
+      const auto group = std::ranges::find(
+          mappings, item.group_id, &KVTransferMapping::group_id);
+      ASSERT_NE(group, mappings.end());
+      ASSERT_EQ(tensor->blocks.size(), group->local_ids.size());
+      const size_t bytes = item.tensor.stride(0) * item.tensor.element_size();
+      for (size_t i = 0; i < tensor->blocks.size(); ++i) {
+        const auto& ranges = tensor->blocks[i];
+        ASSERT_EQ(ranges.size(), 1u);
+        EXPECT_EQ(ranges.front().bytes, bytes);
+        EXPECT_EQ(ranges.front().offset % page_size_,
+                  group->local_ids[i] * bytes % page_size_);
+      }
+    }
+  }
+  EXPECT_EQ(pinned->tensors.size(), exported);
+  ASSERT_TRUE(registry_.unmap_blocks("flash", c2, {1}));
+  ASSERT_TRUE(registry_.unmap_blocks("flash", c1, {1, 3}));
+  ASSERT_TRUE(registry_.unmap_blocks("flash", window, {2}));
+  EXPECT_EQ(pool.num_available(), available);
+  pinned.reset();
+  EXPECT_EQ(pool.num_available(), pool_pages());
+  EXPECT_TRUE(pool.detach_shared_mapping(mapping.get()));
+}
+
 TEST_F(VmmKVRegistryTest, DeepSeekV41C2OnlyUsesSecondHistoryCount) {
   ModelArgs args;
   args.model_type("deepseek_v41")
@@ -1290,13 +1372,33 @@ TEST_F(VmmKVRegistryTest, DeepSeekV41C2OnlyUsesSecondHistoryCount) {
       registry_, "c2", CacheNamespace::MAIN, allocation);
   // C2 moves to table slot one, but the wire shape remains [SWA, 0, C2].
   const VmmKVPartition c2{CacheNamespace::MAIN, 1};
+  auto& pool = PhysicalPagePool::get_instance();
+  auto mapping = std::make_shared<SharedPhysicalPageMapping>();
+  pool.attach_shared_mapping(mapping);
   ASSERT_TRUE(registry_.map_blocks("c2", c2, {4}));
   allocator->begin_layer(0);
   const auto keys = allocator->allocate(
       Role::KEY, {5, kBlockSize, 1, kLatentSize}, torch::kBFloat16, device_);
   fill_block_pattern(keys, /*block_id=*/4, /*pattern=*/37);
   expect_block_pattern(keys, /*block_id=*/4, /*pattern=*/37);
+  EXPECT_FALSE(registry_.pin_partitions(
+      "c2", {{cache_group_id(BlockType::C1), {4}, {}}}));
+  auto pinned =
+      registry_.pin_partitions("c2",
+                               {{cache_group_id(BlockType::SWA), {}, {}},
+                                {cache_group_id(BlockType::C2), {4}, {}}});
+  ASSERT_TRUE(pinned);
+  const auto key = std::ranges::find(
+      pinned->tensors, static_cast<int32_t>(Role::KEY), &PinnedKVTensor::role);
+  ASSERT_NE(key, pinned->tensors.end());
+  ASSERT_EQ(key->blocks.size(), 1u);
+  ASSERT_EQ(key->blocks.front().size(), 1u);
+  EXPECT_EQ(key->group_id, cache_group_id(BlockType::C2));
   ASSERT_TRUE(registry_.unmap_blocks("c2", c2, {4}));
+  expect_global_block_pattern(
+      *mapping, key->blocks.front().front().offset, keys, /*pattern=*/37);
+  pinned.reset();
+  EXPECT_TRUE(pool.detach_shared_mapping(mapping.get()));
 }
 
 class VmmWindowKVCacheRegistryTest : public VmmKVRegistryTest {

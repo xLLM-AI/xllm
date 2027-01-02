@@ -276,6 +276,42 @@ TEST_F(KVCapacityPlannerTest, BudgetsDeepSeekV41SourceLayersOnly) {
   EXPECT_EQ(layout->block_capacity(kWindowPages + 6, kPageSize), 16u);
 }
 
+TEST_F(KVCapacityPlannerTest, PlansV41SourceTransfersAcrossTwoNpus) {
+  args_.model_type("deepseek_v41")
+      .n_layers(4)
+      .head_dim(512)
+      .index_head_dim(128)
+      .sliding_window(128)
+      .compress_ratios({2, 2, 1, 1})
+      .kv_source_layer_ids({0, 2})
+      .index_source_layer_ids({0, 2})
+      .enable_swa_bounded_replay(false);
+  estimate_.world_size = 2;
+  options_.model_impl("python").devices(
+      {torch::Device(torch::kPrivateUse1, 0),
+       torch::Device(torch::kPrivateUse1, 1)});
+  expect_rejection(capacity(), "one NPU");
+
+  options_.enable_disagg_pd(true);
+  for (const bool elastic : {false, true}) {
+    SCOPED_TRACE(elastic);
+    config_.vmm_elastic(elastic);
+    auto target = capacity();
+    const auto layout = KVCapacityPlanner::prepare_virtual_memory(
+        options_, target, nullptr, [](int64_t reserved) -> size_t {
+          EXPECT_EQ(reserved, 0);
+          return 16;
+        });
+    ASSERT_TRUE(layout);
+    EXPECT_TRUE(layout->uses_block_mapping());
+    EXPECT_GT(target.swa_count(), 0);
+    EXPECT_GT(target.c2_count(), 0);
+    EXPECT_EQ(target.c1_count(), target.n_blocks());
+    EXPECT_EQ(target.c2_count() * 2, target.n_blocks());
+    EXPECT_EQ(target.cache_size_in_bytes(), 16 * kPageSize);
+  }
+}
+
 TEST_F(KVCapacityPlannerTest, SupportsSingleSourceHistoryWithoutPrefix) {
   args_.model_type("deepseek_v41")
       .n_layers(2)

@@ -27,6 +27,8 @@ limitations under the License.
 
 namespace xllm {
 
+struct KVTransferMapping;
+
 // The optional lease keeps the mapping valid while registered for transfers.
 struct VmmKVTransferRegion {
   void* base_address = nullptr;
@@ -37,7 +39,7 @@ struct VmmKVTransferRegion {
   // reserved arena with unmapped slots cannot be passed to the transport. The
   // provider must acquire a lease atomically with the residency check.
   bool fully_resident = false;
-  // With elastic backing only the ranges returned by pin_blocks are valid.
+  // With elastic backing only pinned ranges are valid.
   bool elastic = false;
 };
 
@@ -52,6 +54,12 @@ class VmmKVTransferProvider {
   virtual std::optional<PinnedKVBlocks> pin_blocks(
       const std::string& /*model_id*/,
       const std::vector<uint64_t>& /*block_ids*/) const {
+    return std::nullopt;
+  }
+
+  virtual std::optional<PinnedKVPartitions> pin_partitions(
+      const std::string& /*model_id*/,
+      const std::vector<KVTransferMapping>& /*mappings*/) const {
     return std::nullopt;
   }
 

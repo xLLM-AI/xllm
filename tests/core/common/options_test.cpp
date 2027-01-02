@@ -280,12 +280,36 @@ TEST(OptionsTest, V41AllowsHostAndStoreOffloadWithoutDraft) {
   options.model_impl("python").host_blocks_factor(/*value=*/2.0);
   options.validate(kModelType);
   options.enable_kvcache_store(/*value=*/true).validate(kModelType);
-  EXPECT_DEATH(options.enable_disagg_pd(/*value=*/true).validate(kModelType),
-               "does not support disaggregated PD");
   EXPECT_DEATH(options.speculative_algorithm("dspark")
                    .num_speculative_tokens(/*value=*/5)
                    .validate(kModelType),
                "DSpark does not support host KV offload");
+}
+
+TEST(OptionsTest, V41PdRequiresOneWindowAndUnsplitSourceRows) {
+  constexpr std::string_view kModelType = "deepseek_v41";
+  auto& cache = KVCacheConfig::get_instance();
+  const bool previous = cache.enable_swa_bounded_replay();
+  ScopeGuard restore([&] { cache.enable_swa_bounded_replay(previous); });
+  cache.enable_swa_bounded_replay(false);
+  Options options;
+  options.model_impl("python").enable_disagg_pd(true);
+  options.validate(kModelType);
+  EXPECT_DEATH(options.speculative_algorithm("dspark")
+                   .num_speculative_tokens(5)
+                   .validate(kModelType),
+               "PD does not support DSpark");
+  EXPECT_DEATH(options.cp_size(2).validate(kModelType),
+               "unsplit source cache rows");
+  EXPECT_DEATH(options.kv_split_size(2).validate(kModelType),
+               "unsplit source cache rows");
+
+  cache.enable_swa_bounded_replay(true);
+  EXPECT_DEATH(options.validate(kModelType), "enable_swa_bounded_replay=false");
+  options.enable_disagg_pd(false).instance_role(InstanceRole::DECODE);
+  EXPECT_DEATH(options.validate(kModelType), "enable_swa_bounded_replay=false");
+  cache.enable_swa_bounded_replay(false);
+  options.validate(kModelType);
 }
 
 TEST(OptionsTest, RejectsNativeV41BoundedReplayAtStartup) {

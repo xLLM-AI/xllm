@@ -160,18 +160,21 @@ bool same_logical_span(const LogicalSpan& lhs, const LogicalSpan& rhs) {
          lhs.owner_tp_rank == rhs.owner_tp_rank;
 }
 
-Status validate_native_pull_tensor(const CacheTensorManifest& tensor) {
-  const bool supported_role = tensor.role == KVCacheTensorRole::KEY ||
-                              tensor.role == KVCacheTensorRole::VALUE ||
-                              tensor.role == KVCacheTensorRole::INDEX;
-  if (tensor.cache_namespace != CacheNamespace::MAIN || !supported_role ||
-      !tensor.explicit_resource_offsets || !tensor.contiguous ||
+Status validate_native_pull_tensor(const CacheTensorManifest& tensor,
+                                   bool source_partitions) {
+  if (tensor.cache_namespace != CacheNamespace::MAIN ||
       tensor.physical_rows_per_resource != 1 ||
       tensor.block_token_capacity == 0 ||
       tensor.shard.resource_scope != CacheResourceScope::BLOCK) {
-    return invalid(
-        "native PULL requires explicit MAIN block tensors with K/V/INDEX "
-        "roles");
+    return invalid("native PULL requires MAIN block tensors");
+  }
+  // Source partitions have their own role contract in the validated layer
+  // table. A consumer can have a window without owning any history tensor.
+  if (!source_partitions && (!tensor.explicit_resource_offsets ||
+                             (tensor.role != KVCacheTensorRole::KEY &&
+                              tensor.role != KVCacheTensorRole::VALUE &&
+                              tensor.role != KVCacheTensorRole::INDEX))) {
+    return invalid("native flat PULL requires explicit K/V/INDEX tensors");
   }
   return Status();
 }
@@ -758,12 +761,77 @@ class PageRangeCursor final {
   uint64_t begin_ = 0;
 };
 
+bool is_pinned_region(const StridedRegionTemplate& region) {
+  return region.cache_namespace == CacheNamespace::MAIN &&
+         region.local_explicit_resource_offsets &&
+         region.remote_explicit_resource_offsets &&
+         region.local_buffer_id == 0 && region.remote_buffer_id == 0;
+}
+
+Status bind_pinned_block(const StridedRegionTemplate& region,
+                         uint64_t local_id,
+                         uint64_t remote_id,
+                         std::span<const VmmKVPageRange> local,
+                         std::span<const VmmKVPageRange> remote,
+                         std::vector<ByteRegion>* bound) {
+  if (local_id >= region.local_resource_count ||
+      remote_id >= region.remote_resource_count) {
+    return invalid("request cache resource id is outside its manifest");
+  }
+  PageRangeCursor local_pages(local);
+  PageRangeCursor remote_pages(remote);
+  if (!local_pages.covers(region.local_resource_stride,
+                          region.local_buffer_bytes) ||
+      !remote_pages.covers(region.remote_resource_stride,
+                           region.remote_buffer_bytes)) {
+    return invalid("pinned page ranges do not cover a complete cache block");
+  }
+  for (uint64_t repeat = 0; repeat < region.repeat_count; ++repeat) {
+    uint64_t local_offset =
+        region.local_offset_in_resource + repeat * region.local_stride;
+    uint64_t remote_offset =
+        region.remote_offset_in_resource + repeat * region.remote_stride;
+    uint64_t remaining = region.bytes_per_region;
+    while (remaining > 0) {
+      const auto left = local_pages.at(local_offset);
+      const auto right = remote_pages.at(remote_offset);
+      const uint64_t length = std::min({remaining, left.bytes, right.bytes});
+      if (length == 0) {
+        return invalid("planned transfer exceeds pinned cache block");
+      }
+      bound->emplace_back(ByteRegion{0, left.offset, 0, right.offset, length});
+      local_offset += length;
+      remote_offset += length;
+      remaining -= length;
+    }
+  }
+  return {};
+}
+
 struct ResourceMappingView {
   const std::vector<uint64_t>* local_ids = nullptr;
   const std::vector<uint64_t>* remote_ids = nullptr;
   const std::vector<uint64_t>* local_offsets = nullptr;
   const std::vector<uint64_t>* remote_offsets = nullptr;
 };
+
+Status index_mappings(
+    const std::vector<KVTransferMapping>& mappings,
+    std::unordered_map<int32_t, ResourceMappingView>* mappings_by_group) {
+  mappings_by_group->reserve(mappings.size());
+  for (const KVTransferMapping& mapping : mappings) {
+    if (mapping.local_ids.size() != mapping.remote_ids.size()) {
+      return invalid("KV transfer mapping source/destination sizes differ");
+    }
+    ResourceMappingView view;
+    view.local_ids = &mapping.local_ids;
+    view.remote_ids = &mapping.remote_ids;
+    if (!mappings_by_group->emplace(mapping.group_id, view).second) {
+      return invalid("KV transfer mapping contains a duplicate group id");
+    }
+  }
+  return {};
+}
 
 uint64_t explicit_mapping_key(int32_t group_id, int32_t role) {
   return (static_cast<uint64_t>(static_cast<uint32_t>(group_id)) << 32) |
@@ -1156,11 +1224,15 @@ Status ReshardPlanner::build_native_pull_plan(
     return invalid("native PULL source and destination tensor roles differ");
   }
 
-  std::unordered_map<int64_t, std::array<const CacheTensorManifest*, 3>>
+  const bool source_partitions = local_destination.uses_source_partitions();
+  constexpr size_t kRoleCount = KVCacheTensorRole::KPOOL_TAIL + 1;
+  std::unordered_map<int64_t,
+                     std::array<const CacheTensorManifest*, kRoleCount>>
       remote_tensors;
   remote_tensors.reserve(remote_source.tensors.size());
   for (const CacheTensorManifest& tensor : remote_source.tensors) {
-    const Status tensor_status = validate_native_pull_tensor(tensor);
+    const Status tensor_status =
+        validate_native_pull_tensor(tensor, source_partitions);
     if (!tensor_status.ok()) {
       return tensor_status;
     }
@@ -1174,8 +1246,8 @@ Status ReshardPlanner::build_native_pull_plan(
   }
   for (const auto& [layer_id, roles] : remote_tensors) {
     static_cast<void>(layer_id);
-    if (roles[KVCacheTensorRole::KEY] == nullptr ||
-        roles[KVCacheTensorRole::VALUE] == nullptr) {
+    if (!source_partitions && (roles[KVCacheTensorRole::KEY] == nullptr ||
+                               roles[KVCacheTensorRole::VALUE] == nullptr)) {
       return invalid("native PULL requires both K and V tensors in each layer");
     }
   }
@@ -1190,7 +1262,8 @@ Status ReshardPlanner::build_native_pull_plan(
   candidate.destination_addr = local_destination.addr;
   candidate.regions.reserve(local_destination.tensors.size());
   for (const CacheTensorManifest& local_tensor : local_destination.tensors) {
-    const Status tensor_status = validate_native_pull_tensor(local_tensor);
+    const Status tensor_status =
+        validate_native_pull_tensor(local_tensor, source_partitions);
     if (!tensor_status.ok()) {
       return tensor_status;
     }
@@ -1228,8 +1301,10 @@ Status ReshardPlanner::build_native_pull_plan(
     region.remote_resource_stride = remote_tensor.resource_stride_bytes;
     region.local_buffer_bytes = local_tensor.buffer_bytes;
     region.remote_buffer_bytes = remote_tensor.buffer_bytes;
-    region.local_explicit_resource_offsets = true;
-    region.remote_explicit_resource_offsets = true;
+    region.local_explicit_resource_offsets =
+        local_tensor.explicit_resource_offsets;
+    region.remote_explicit_resource_offsets =
+        remote_tensor.explicit_resource_offsets;
     candidate.regions.emplace_back(std::move(region));
   }
   *plan = std::move(candidate);
@@ -1242,17 +1317,9 @@ Status RequestRegionBinder::bind(const ReshardPlanTemplate& plan,
                                  int64_t layer_id,
                                  std::vector<ByteRegion>* regions) const {
   std::unordered_map<int32_t, ResourceMappingView> mappings_by_group;
-  mappings_by_group.reserve(mappings.size());
-  for (const KVTransferMapping& mapping : mappings) {
-    if (mapping.local_ids.size() != mapping.remote_ids.size()) {
-      return invalid("KV transfer mapping source/destination sizes differ");
-    }
-    ResourceMappingView view;
-    view.local_ids = &mapping.local_ids;
-    view.remote_ids = &mapping.remote_ids;
-    if (!mappings_by_group.emplace(mapping.group_id, view).second) {
-      return invalid("KV transfer mapping contains a duplicate group id");
-    }
+  const Status status = index_mappings(mappings, &mappings_by_group);
+  if (!status.ok()) {
+    return status;
   }
   return bind_regions(plan,
                       &mappings_by_group,
@@ -1326,51 +1393,109 @@ Status RequestRegionBinder::bind_page_ranges(
       continue;
     }
     const RoleRanges role = page_ranges_for_role(region.role);
-    if (role == nullptr || region.cache_namespace != CacheNamespace::MAIN ||
-        region.group_id != mapping.group_id ||
-        !region.local_explicit_resource_offsets ||
-        !region.remote_explicit_resource_offsets ||
-        region.local_buffer_id != 0 || region.remote_buffer_id != 0) {
+    if (role == nullptr || !is_pinned_region(region) ||
+        region.group_id != mapping.group_id) {
       return invalid("pinned ranges require a MAIN virtual K/V/INDEX plan");
     }
     for (size_t i = 0; i < count; ++i) {
-      if (mapping.local_ids[i] >= region.local_resource_count ||
-          mapping.remote_ids[i] >= region.remote_resource_count) {
-        return invalid("request cache resource id is outside its manifest");
-      }
-      PageRangeCursor local_pages(local.layers[layer][i].*role);
-      PageRangeCursor remote_pages(remote.layers[layer][i].*role);
-      if (!local_pages.covers(region.local_resource_stride,
-                              region.local_buffer_bytes) ||
-          !remote_pages.covers(region.remote_resource_stride,
-                               region.remote_buffer_bytes)) {
-        return invalid(
-            "pinned page ranges do not cover a complete cache block");
-      }
-      for (uint64_t repeat = 0; repeat < region.repeat_count; ++repeat) {
-        uint64_t local_offset =
-            region.local_offset_in_resource + repeat * region.local_stride;
-        uint64_t remote_offset =
-            region.remote_offset_in_resource + repeat * region.remote_stride;
-        uint64_t remaining = region.bytes_per_region;
-        while (remaining > 0) {
-          const auto left = local_pages.at(local_offset);
-          const auto right = remote_pages.at(remote_offset);
-          const uint64_t length =
-              std::min({remaining, left.bytes, right.bytes});
-          if (length == 0) {
-            return invalid("planned transfer exceeds pinned cache block");
-          }
-          bound.emplace_back(
-              ByteRegion{0, left.offset, 0, right.offset, length});
-          local_offset += length;
-          remote_offset += length;
-          remaining -= length;
-        }
+      const Status status = bind_pinned_block(region,
+                                              mapping.local_ids[i],
+                                              mapping.remote_ids[i],
+                                              local.layers[layer][i].*role,
+                                              remote.layers[layer][i].*role,
+                                              &bound);
+      if (!status.ok()) {
+        return status;
       }
     }
   }
   *regions = std::move(bound);
+  return {};
+}
+
+Status RequestRegionBinder::bind_partition_ranges(
+    const ReshardPlanTemplate& plan,
+    const std::vector<KVTransferMapping>& mappings,
+    const PinnedKVPartitions& local,
+    const PinnedKVPartitions& remote,
+    std::vector<std::vector<ByteRegion>>* layers) const {
+  if (layers == nullptr) {
+    return invalid("bound cache layer output must not be null");
+  }
+  std::vector<std::vector<ByteRegion>> bound;
+  bound.swap(*layers);
+  for (auto& layer : bound) {
+    layer.clear();
+  }
+  std::unordered_map<int32_t, ResourceMappingView> groups;
+  const Status status = index_mappings(mappings, &groups);
+  if (!status.ok()) {
+    return status;
+  }
+
+  // A worker can register tensors in a different order. Pair by the same
+  // layer, group and role used during layout negotiation.
+  struct TensorPair {
+    const PinnedKVTensor* local = nullptr;
+    const PinnedKVTensor* remote = nullptr;
+  };
+  std::vector<std::unordered_map<uint64_t, TensorPair>> tensors(bound.size());
+  if (local.tensors.size() != remote.tensors.size()) {
+    return invalid("pinned cache tensor counts differ");
+  }
+  for (const bool local_side : {true, false}) {
+    const auto& pins = local_side ? local : remote;
+    for (const auto& tensor : pins.tensors) {
+      const auto it = groups.find(tensor.group_id);
+      if (static_cast<size_t>(tensor.layer_id) >= bound.size() ||
+          it == groups.end() || tensor.blocks.empty() ||
+          tensor.blocks.size() != it->second.local_ids->size()) {
+        return invalid("pinned tensor does not match its partition request");
+      }
+      auto& pair = tensors[tensor.layer_id]
+                          [explicit_mapping_key(tensor.group_id, tensor.role)];
+      auto& slot = local_side ? pair.local : pair.remote;
+      if (slot != nullptr) {
+        return invalid("duplicate pinned partition tensor");
+      }
+      slot = &tensor;
+    }
+  }
+
+  for (const auto& region : plan.regions) {
+    const size_t layer = static_cast<size_t>(region.layer_id);
+    const auto group = groups.find(region.group_id);
+    if (layer >= bound.size() || !is_pinned_region(region) ||
+        group == groups.end()) {
+      return invalid("missing mapping or invalid pinned partition plan");
+    }
+    const auto& mapping = group->second;
+    if (mapping.local_ids->empty()) {
+      continue;
+    }
+    const auto it =
+        tensors[layer].find(explicit_mapping_key(region.group_id, region.role));
+    if (it == tensors[layer].end() || it->second.local == nullptr ||
+        it->second.remote == nullptr) {
+      return invalid("missing pinned partition tensor");
+    }
+    const auto& pair = it->second;
+    if (bound[layer].empty()) {
+      bound[layer].reserve(tensors[layer].size() * mapping.local_ids->size());
+    }
+    for (size_t i = 0; i < mapping.local_ids->size(); ++i) {
+      const Status block_status = bind_pinned_block(region,
+                                                    (*mapping.local_ids)[i],
+                                                    (*mapping.remote_ids)[i],
+                                                    pair.local->blocks[i],
+                                                    pair.remote->blocks[i],
+                                                    &bound[layer]);
+      if (!block_status.ok()) {
+        return block_status;
+      }
+    }
+  }
+  *layers = std::move(bound);
   return {};
 }
 
