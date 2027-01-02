@@ -26,7 +26,7 @@ limitations under the License.
 #include <json2pb/pb_to_json.h>
 
 #include <memory>
-#include <optional>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 
@@ -454,45 +454,30 @@ void APIService::EmbeddingsHttp(::google::protobuf::RpcController* controller,
         ctrl, body_status.code(), body_status.message());
     return;
   }
-  const bool has_binary_suffix =
-      attachment.size() != ctrl->request_attachment().size();
   bool multimodal = !embedding_service_impl_;
-  std::optional<nlohmann::json> parsed_body;
-  if (embedding_service_impl_ && mm_embedding_service_impl_) {
-    auto [parse_status, json] = api_service::parse_openai_request(attachment);
-    multimodal =
-        json.contains(/*key=*/"messages") && !json.contains(/*key=*/"input");
-    if (multimodal || !has_binary_suffix) {
-      if (!parse_status.ok()) {
-        api_service::write_openai_error(ctrl,
-                                        parse_status.code(),
-                                        parse_status.message(),
-                                        /*param=*/"",
-                                        /*schema_error=*/true);
-        return;
-      }
-      parsed_body.emplace(std::move(json));
-    }
-  }
-  if (!multimodal && has_binary_suffix) {
-    attachment = ctrl->request_attachment().to_string();
-  }
   const auto endpoint = multimodal ? api_service::OpenAIEndpoint::MM_EMBEDDING
                                    : api_service::OpenAIEndpoint::EMBEDDING;
+  const bool dual = embedding_service_impl_ && mm_embedding_service_impl_;
+  const bool has_suffix = attachment.size() < ctrl->request_attachment().size();
   std::string error_param;
   bool schema_error = false;
   auto [status, body] =
-      parsed_body.has_value()
-          ? api_service::normalize_openai_json(std::move(*parsed_body),
-                                               endpoint,
-                                               default_model_,
-                                               &error_param,
-                                               &schema_error)
-          : api_service::normalize_openai_request(std::move(attachment),
-                                                  endpoint,
-                                                  default_model_,
-                                                  &error_param,
-                                                  &schema_error);
+      api_service::normalize_openai_request(std::move(attachment),
+                                            endpoint,
+                                            default_model_,
+                                            &error_param,
+                                            &schema_error,
+                                            /*model=*/nullptr,
+                                            dual ? &multimodal : nullptr);
+  if (!multimodal && has_suffix) {
+    // Text embeddings must validate the entire attachment.
+    std::tie(status, body) = api_service::normalize_openai_request(
+        ctrl->request_attachment().to_string(),
+        endpoint,
+        default_model_,
+        &error_param,
+        &schema_error);
+  }
   if (!status.ok()) {
     api_service::write_openai_error(
         ctrl, status.code(), status.message(), error_param, schema_error);
