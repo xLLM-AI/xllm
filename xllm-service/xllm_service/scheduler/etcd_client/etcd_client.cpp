@@ -21,6 +21,7 @@ limitations under the License.
 
 #include "common/types.h"
 #include "common/utils.h"
+#include "core/common/etcd_utils.h"
 
 namespace xllm_service {
 
@@ -59,7 +60,7 @@ EtcdClient::EtcdClient(const std::string& etcd_addr,
                        const std::string& etcd_namespace)
     : client_(etcd_addr),
       etcd_addr_(etcd_addr),
-      etcd_namespace_prefix_(utils::normalize_etcd_namespace(etcd_namespace)) {
+      etcd_namespace_prefix_(xllm::normalize_etcd_namespace(etcd_namespace)) {
   LOG(INFO) << "EtcdClient init put start!";
   auto response = client_.put(namespaced_key("XLLM_PING"), "PING");
   LOG(INFO) << "EtcdClient init put end!";
@@ -75,7 +76,7 @@ EtcdClient::EtcdClient(const std::string& etcd_addr,
                        const std::string& etcd_namespace)
     : client_(etcd_addr, username, password),
       etcd_addr_(etcd_addr),
-      etcd_namespace_prefix_(utils::normalize_etcd_namespace(etcd_namespace)) {
+      etcd_namespace_prefix_(xllm::normalize_etcd_namespace(etcd_namespace)) {
   LOG(INFO) << "EtcdClient init put start!";
   auto response = client_.put(namespaced_key("XLLM_PING"), "PING");
   LOG(INFO) << "EtcdClient init put end!";

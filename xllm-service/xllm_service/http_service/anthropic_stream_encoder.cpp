@@ -19,13 +19,13 @@ limitations under the License.
 #include <utility>
 
 #include "api_service/anthropic_stream_utils.h"
-#include "common/xllm/uuid.h"
+#include "core/util/uuid.h"
 #include "http_service/usage_proto_adapter.h"
 
 namespace xllm_service {
 namespace {
 
-thread_local llm::ShortUUID short_uuid;
+thread_local xllm::ShortUUID short_uuid;
 
 AnthropicAdaptResult ok_result() { return AnthropicAdaptResult{}; }
 

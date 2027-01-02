@@ -22,6 +22,7 @@ limitations under the License.
 #include "common/metrics.h"
 #include "common/utils.h"
 #include "common/xllm/status.h"
+#include "core/util/env_var.h"
 #include "http_service/anthropic_adapter.h"
 #include "http_service/anthropic_stream_encoder.h"
 #include "loadbalance_policy/cache_aware_routing.h"
@@ -62,9 +63,9 @@ Scheduler::Scheduler(const Options& options) : options_(options) {
   LOG(INFO) << "Initialized chat template for model_type=" << model_type;
 
   const std::string etcd_username =
-      utils::get_optional_string_env(kEtcdUsernameEnvVar).value_or("");
+      xllm::util::get_optional_string_env(kEtcdUsernameEnvVar).value_or("");
   const std::string etcd_password =
-      utils::get_optional_string_env(kEtcdPasswordEnvVar).value_or("");
+      xllm::util::get_optional_string_env(kEtcdPasswordEnvVar).value_or("");
   const bool has_etcd_auth_user = !etcd_username.empty();
   const bool has_etcd_auth_password = !etcd_password.empty();
   if (has_etcd_auth_user != has_etcd_auth_password) {

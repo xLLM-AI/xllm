@@ -9,14 +9,11 @@ cc_library(
     blocking_counter.h
     blockingconcurrentqueue.h
     closure_guard.h
-    concurrent_queue.h
     concurrentqueue.h
     cpu_affinity.h
-    env_var.h
     hash_util.h
     http_downloader.h
     int32_map.h
-    json_reader.h
     lightweightsemaphore.h
     linalg.h
     net.h
@@ -24,25 +21,20 @@ cc_library(
     pybind_helper.h
     scope_guard.h
     shared_memory_manager.h
-    slice.h
     spin_lock.h
     spin_rw_lock.h
     tensor_codec.h
     tensor_helper.h
     tensor_options.h
     threadpool.h
-    timer.h
     type_traits.h
     utils.h
-    uuid.h
     verbose_trace_logger.h
   SRCS
     binary_payload.cpp
     cpu_affinity.cpp
-    env_var.cpp
     hash_util.cpp
     http_downloader.cpp
-    json_reader.cpp
     linalg.cpp
     net.cpp
     pretty_print.cpp
@@ -50,11 +42,10 @@ cc_library(
     tensor_codec.cpp
     tensor_options.cpp
     threadpool.cpp
-    timer.cpp
     utils.cpp
-    uuid.cpp
     verbose_trace_logger.cpp
   DEPS
+    XLLM::base
     CURL::libcurl
     Folly::folly
     torch

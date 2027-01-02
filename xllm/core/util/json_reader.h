@@ -79,6 +79,17 @@ class JsonReader {
     return std::nullopt;
   }
 
+  // Some tokenizer configs store multiple named templates in an array.
+  // Scalar-only readers must skip those without disabling array-valued keys.
+  template <typename T>
+  std::optional<T> scalar(const std::string& key) const {
+    const auto* data = resolve(key);
+    if (data == nullptr || data->is_null() || data->is_structured()) {
+      return std::nullopt;
+    }
+    return data->get<T>();
+  }
+
   // Resolve a dot-separated key path against a json object; returns nullptr if
   // any segment is missing.
   static const nlohmann::json* resolve_path(const nlohmann::json& root,
