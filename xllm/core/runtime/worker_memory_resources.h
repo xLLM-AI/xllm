@@ -146,6 +146,8 @@ class WorkerMemoryResources final {
     size_t expected_pages = 0;
     bool committed = false;
   };
+  std::unique_lock<std::mutex> lock_kv_mapping(
+      const std::string* model_id = nullptr);
   bool prepare_kv_transaction(KvMappingTransaction transaction);
   void retire_kv_mapping();
 
@@ -155,6 +157,11 @@ class WorkerMemoryResources final {
     size_t num_pages = 0;
     bool committed = false;
   };
+
+  // Borrows the model ID from prepare_kv_transaction until it reacquires
+  // mutex_ to publish the result. Only read or change this under mutex_.
+  const std::string* preparing_model_ = nullptr;
+  std::condition_variable kv_prepared_;
 
   // Keep one reversible result and a retired watermark. Delayed RPCs must
   // never recreate mappings from an already aborted transaction.

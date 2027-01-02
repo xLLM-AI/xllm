@@ -28,7 +28,6 @@ limitations under the License.
 #include "core/framework/allocator/torch/mapped_virtual_memory_tensor_view.h"
 #include "core/framework/allocator/virtual_memory/physical_page_pool.h"
 #include "core/kv_cache/layout/vmm_kv_page_layout.h"
-#include "core/platform/device.h"
 
 namespace xllm {
 namespace {
@@ -314,7 +313,6 @@ void VmmKVRegions::commit_blocks(const BlockChanges& changes,
     return;
   }
   if (operation == Operation::MAP) {
-    initialize_mapped_storage(changes);
     mapping_unit_ = MappingUnit::BLOCK;
     mapped_blocks_.insert(block_ids.begin(), block_ids.end());
   } else {
@@ -331,9 +329,11 @@ void VmmKVRegions::commit_blocks(const BlockChanges& changes,
   }
 }
 
-void VmmKVRegions::initialize_mapped_storage(
-    const BlockChanges& changes) const {
-  const MappedVirtualMemoryRegion* owner = nullptr;
+bool VmmKVRegions::enqueue_initialization(const BlockChanges& changes) const {
+  if (changes.block_ids.empty()) {
+    return false;
+  }
+  bool enqueued = false;
   const auto clear =
       [&](const TensorRegions& storage, size_t offset, size_t bytes) {
         for (const auto& layer : storage.layers) {
@@ -341,7 +341,7 @@ void VmmKVRegions::initialize_mapped_storage(
             create_mapped_virtual_memory_tensor_view(
                 *layer, torch::kUInt8, offset, {static_cast<int64_t>(bytes)})
                 .zero_();
-            owner = layer.get();
+            enqueued = true;
           }
         }
       };
@@ -360,9 +360,7 @@ void VmmKVRegions::initialize_mapped_storage(
       }
     }
   }
-  if (owner) {
-    CHECK_EQ(Device(owner->device()).current_stream()->synchronize(), 0);
-  }
+  return enqueued;
 }
 
 void VmmKVRegions::collect_block_pages(TensorRegions& storage,

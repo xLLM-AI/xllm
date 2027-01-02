@@ -21,6 +21,9 @@ limitations under the License.
 #include <numeric>
 #include <unordered_set>
 
+#include "core/platform/device.h"
+#include "core/util/scope_guard.h"
+
 namespace xllm {
 namespace {
 
@@ -33,6 +36,20 @@ VmmKVBlocks partition_blocks(VmmKVPartition partition,
 }
 
 }  // namespace
+
+std::unique_lock<std::mutex> VmmKVRegistry::lock_model(
+    const std::string& model_id) const {
+  std::unique_lock<std::mutex> lock(mutex_);
+  initialization_done_.wait(lock, [&] {
+    if (initializing_.empty()) {
+      return true;
+    }
+    const auto member = member_groups_.find(model_id);
+    const auto& id = member == member_groups_.end() ? model_id : member->second;
+    return !initializing_.contains(id);
+  });
+  return lock;
+}
 
 void VmmKVRegistry::init(const torch::Device& device, size_t page_size) {
   CHECK_GT(page_size, 0);
@@ -325,7 +342,7 @@ bool VmmKVRegistry::unmap_blocks(const std::string& model_id,
 std::optional<size_t> VmmKVRegistry::count_missing_pages(
     const std::string& model_id,
     VmmKVBlocks blocks) const {
-  std::lock_guard<std::mutex> lock(mutex_);
+  auto lock = lock_model(model_id);
   const auto batch = prepare_block_batch(
       model_id, std::move(blocks), Operation::MAP, /*require_change=*/true);
   if (!batch) {
@@ -421,7 +438,11 @@ std::optional<size_t> VmmKVRegistry::update_blocks(
     Operation operation,
     bool require_change,
     std::optional<size_t> expected_pages) {
-  std::lock_guard<std::mutex> lock(mutex_);
+  // Only the group ID can change a bound group's block mappings. Requests
+  // using a different member ID are rejected by prepare_block_batch.
+  std::unique_lock<std::mutex> lock(mutex_);
+  initialization_done_.wait(lock,
+                            [&] { return !initializing_.contains(model_id); });
   const auto batch = prepare_block_batch(
       model_id, std::move(blocks), operation, require_change);
   if (!batch || (expected_pages && *expected_pages != batch->physical_pages)) {
@@ -443,9 +464,27 @@ std::optional<size_t> VmmKVRegistry::update_blocks(
       CHECK(it->first->unmap(it->second));
     }
   }
-  // A new block can share an existing page and still needs its reference.
+  bool enqueued = false;
   for (const auto& [regions, changes] : batch->partitions) {
+    // Padding can share an existing page and still need initialization.
+    if (operation == Operation::MAP) {
+      enqueued |= regions->enqueue_initialization(changes);
+    }
     regions->commit_blocks(changes, operation);
+  }
+  if (enqueued) {
+    // All partitions enqueue on the calling thread's stream on this device.
+    // Keep the mappings alive and private until that stream has finished.
+    initializing_.insert(model_id);
+    lock.unlock();
+    ScopeGuard finish([&] {
+      {
+        std::lock_guard<std::mutex> guard(mutex_);
+        initializing_.erase(model_id);
+      }
+      initialization_done_.notify_all();
+    });
+    CHECK_EQ(Device(device_).current_stream()->synchronize(), 0);
   }
   return targets.size();
 }
@@ -467,7 +506,7 @@ VmmKVRegistry::get_global_offsets_for_block(
     int64_t layer_id,
     int64_t block_id,
     std::optional<VmmKVPartition> partition) const {
-  std::lock_guard<std::mutex> lock(mutex_);
+  auto lock = lock_model(model_id);
   const auto* regions = find_regions(model_id, partition);
   if (!regions) {
     LOG(ERROR) << "Model " << model_id << " has no KV cache regions";
@@ -479,7 +518,7 @@ VmmKVRegistry::get_global_offsets_for_block(
 std::optional<PinnedKVBlocks> VmmKVRegistry::pin_blocks(
     const std::string& model_id,
     const std::vector<uint64_t>& block_ids) const {
-  std::lock_guard<std::mutex> lock(mutex_);
+  auto lock = lock_model(model_id);
   const auto it = regions_.find(model_id);
   if (it == regions_.end() || it->second.size() != 1 ||
       it->second.front().partition.cache_namespace != CacheNamespace::MAIN) {
@@ -493,7 +532,7 @@ std::pair<uint64_t, uint64_t> VmmKVRegistry::get_global_offsets_for_block(
     int64_t layer_id,
     int64_t block_id,
     size_t block_size) const {
-  std::lock_guard<std::mutex> lock(mutex_);
+  auto lock = lock_model(model_id);
   const auto* regions = find_regions(model_id);
   if (!regions) {
     LOG(ERROR) << "Model " << model_id << " has no KV cache regions";
@@ -503,7 +542,7 @@ std::pair<uint64_t, uint64_t> VmmKVRegistry::get_global_offsets_for_block(
 }
 
 void VmmKVRegistry::erase(const std::string& model_id) {
-  std::lock_guard<std::mutex> lock(mutex_);
+  auto lock = lock_model(model_id);
   const auto membership = member_groups_.find(model_id);
   if (membership == member_groups_.end()) {
     regions_.erase(model_id);
@@ -518,7 +557,8 @@ void VmmKVRegistry::erase(const std::string& model_id) {
 }
 
 void VmmKVRegistry::clear() {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::unique_lock<std::mutex> lock(mutex_);
+  initialization_done_.wait(lock, [this] { return initializing_.empty(); });
   mapping_groups_.clear();
   member_groups_.clear();
   regions_.clear();
