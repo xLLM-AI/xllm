@@ -324,7 +324,8 @@ void MooncakeKVTransferDefault::register_kv_cache(
   tensor_lifetime->reserve(kv_caches.size() * 4);
 
   // Mooncake assigns one ID per address. Unowned layers share scratch.
-  const auto register_buffer = [&](const torch::Tensor& tensor, int64_t rows) {
+  const auto register_buffer = [&](const torch::Tensor& tensor,
+                                   int64_t resource_count) {
     if (split_layers) {
       const auto [it, inserted] =
           shared_buffers.try_emplace(tensor.data_ptr(), registered_buffers_);
@@ -334,11 +335,14 @@ void MooncakeKVTransferDefault::register_kv_cache(
     }
     addrs.emplace_back(tensor.data_ptr());
     lens.emplace_back(tensor.nbytes());
-    buf_bytes.emplace_back(tensor.nbytes() / rows);
+    buf_bytes.emplace_back(tensor.nbytes() / resource_count);
     tensor_lifetime->emplace_back(tensor);
     return registered_buffers_++;
   };
 
+  const auto prefill_base = cache_namespace == CacheNamespace::MAIN
+                                ? 0
+                                : local_cache_layout_.tensors.size();
   std::vector<CacheTensorManifest> tensor_manifests;
   for (int64_t layer_id = 0; layer_id < num_layers; ++layer_id) {
     const std::vector<KVCacheTensor> transfer_tensors =
@@ -382,10 +386,9 @@ void MooncakeKVTransferDefault::register_kv_cache(
           << "Mooncake registration exceeds tensor storage capacity";
 
       const auto buffer_id = register_buffer(tensor, resource_count);
-      const auto prefill_id =
-          pending_registration_context_
-              ? local_cache_layout_.tensors.size() + tensor_manifests.size()
-              : static_cast<uint64_t>(buffer_id);
+      const auto prefill_id = pending_registration_context_
+                                  ? prefill_base + tensor_manifests.size()
+                                  : static_cast<uint64_t>(buffer_id);
       layer_buffers.emplace_back(RegisteredBufferDesc{
           buffer_id, cache_tensor.role, cache_tensor.group_id, prefill_id});
       if (pending_registration_context_.has_value()) {

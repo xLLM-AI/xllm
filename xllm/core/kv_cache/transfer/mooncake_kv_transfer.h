@@ -96,7 +96,7 @@ class MooncakeKVTransferDefault final : public MooncakeKVTransferBase {
     int64_t buf_id;
     KVCacheTensorRole role;
     int32_t group_id;
-    uint64_t prefill_id_;
+    uint64_t prefill_id_ = 0;
   };
 
   using BufLayout = std::vector<std::vector<RegisteredBufferDesc>>;
