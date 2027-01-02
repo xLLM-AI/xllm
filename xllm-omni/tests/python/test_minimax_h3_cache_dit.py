@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 
 import os
+from dataclasses import replace
 from importlib.util import find_spec
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
@@ -83,6 +84,65 @@ def test_nondecoder_policy(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(minimax_h3, "torch", SimpleNamespace(device=lambda _: device, npu=npu))
     protected = _pipeline("auto", "ref2va")
     assert protected._offload_encoder and not protected._stage_decoder
+
+
+@pytest.mark.parametrize(
+    ("option", "cache_bytes", "local_vote", "group_vote", "staged"),
+    [
+        (None, 0, (1, 0), (4, 0), True),
+        (None, 1 << 20, (0, 0), (0, 0), False),
+        ("1", 1 << 20, (0, 1), (0, 1), None),
+        ("0", 0, (0, 0), (0, 0), False),
+        ("1", 0, (1, 0), (4, 0), True),
+        (None, 0, (1, 0), (1, 0), None),
+        ("1", 0, (1, 0), (3, 0), None),
+        ("0", 0, (0, 0), (0, 1), None),
+        ("", 0, (0, 1), (0, 1), None),
+    ],
+)
+def test_fasth3_omni_load_vote(
+    monkeypatch: pytest.MonkeyPatch,
+    option: str | None,
+    cache_bytes: int,
+    local_vote: tuple[int, int],
+    group_vote: tuple[int, int],
+    staged: bool | None,
+) -> None:
+    key = "XLLM_FASTH3_OMNI_STAGE_DECODER"
+    if option is None:
+        monkeypatch.delenv(key, raising=False)
+    else:
+        monkeypatch.setenv(key, option)
+    monkeypatch.delenv("XLLM_H3_QWEN_RESIDENT_LAYERS", raising=False)
+    pipeline = _pipeline("auto", "ref2va")
+    from xllm_omni.python.dit import minimax_h3_conditioning
+    from xllm_omni.python.dit.pipelines import minimax_h3
+
+    events = []
+
+    def reduce(votes: torch.Tensor) -> torch.Tensor:
+        assert tuple(votes.tolist()) == local_vote
+        events.append("vote")
+        return votes.new_tensor(group_vote)
+
+    # Emulate the protected four-rank topology without initializing device groups.
+    pipeline._offload_encoder = True
+    pipeline._conditioning_cache_budget_bytes = cache_bytes
+    pipeline._tp = replace(pipeline._tp, size=2)
+    pipeline._sp = replace(pipeline._sp, size=2)
+    pipeline._tiles = replace(pipeline._tiles, size=4)
+    pipeline._encoder_tp = (0, 4, reduce)
+    monkeypatch.setattr(minimax_h3, "load_fasth3", lambda *_: minimax_h3.FastH3.OMNI)
+    monkeypatch.setattr(minimax_h3_conditioning, "load_parallel_encoder", lambda *_: events.append("load"))
+    monkeypatch.setattr(pipeline, "_place_nondecoder", lambda _: events.append("place"))
+    if staged is None:
+        with pytest.raises(ValueError, match=key):
+            pipeline.load_component("text_encoder", "text_encoder", [])
+        assert events == ["vote"]
+    else:
+        pipeline.load_component("text_encoder", "text_encoder", [])
+        assert pipeline._offload_encoder and pipeline._stage_decoder is staged
+        assert events == (["vote", "load", "place"] if staged else ["vote", "load"])
 
 
 def test_nondecoder_conditioning_recovery(monkeypatch: pytest.MonkeyPatch) -> None:

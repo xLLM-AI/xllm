@@ -19,6 +19,7 @@ from copy import copy
 from dataclasses import dataclass, replace
 from functools import lru_cache
 from math import floor, sqrt
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -27,6 +28,7 @@ from diffusers import MiniMaxH3Scheduler
 from scripts.logger import logger
 from xllm.python.device_stream import get_device_stream
 from xllm_omni.python.dit import ComponentLoad
+from xllm_omni.python.dit.fasth3 import DMD_RUNGS, PDD_MAX_T, PDD_NODES, FastH3, load_fasth3
 from xllm_omni.python.dit.models.transformers.minimax_h3 import AUDIO_CHANNELS as _AUDIO_CHANNELS
 from xllm_omni.python.dit.models.transformers.minimax_h3 import (
     ROPE_FRAME_SCALE,
@@ -58,6 +60,7 @@ if TYPE_CHECKING:
     from xllm_kernel.ops.attention.rainfusion.backend import MinimaxH3RainfusionRequest
 
 _KEYFRAME_NOISE_AUG = 0.999
+_PDDBlock = tuple[int, torch.Tensor, torch.Tensor]
 
 
 @dataclass(frozen=True)
@@ -178,15 +181,34 @@ def _prepare_noise(
 
 
 def _build_denoise_schedule(
-    steps: int, video_shift: float, audio_shift: float, device: torch.device
-) -> tuple[MiniMaxH3Scheduler, MiniMaxH3Scheduler, tuple[tuple[torch.Tensor, int], ...]]:
-    video_scheduler = MiniMaxH3Scheduler(shift=video_shift)
-    audio_scheduler = MiniMaxH3Scheduler(shift=audio_shift)
+    steps: int, video_shift: float, audio_shift: float, device: torch.device, release: FastH3 | None = None
+) -> tuple[MiniMaxH3Scheduler, MiniMaxH3Scheduler, tuple[tuple[torch.Tensor, int], ...], tuple[_PDDBlock, ...]]:
+    schedulers = []
+    weights = []
     # Diffusers counts grid points, including the terminal sigma. Keep the
     # ordering decisions on CPU until the complete schedule is ready.
-    for scheduler in (video_scheduler, audio_scheduler):
-        scheduler.set_timesteps(steps + 1, device="cpu")
+    for shift in (video_shift, audio_shift):
+        if release is None:
+            scheduler = MiniMaxH3Scheduler(shift=shift)
+            scheduler.set_timesteps(steps + 1, device="cpu")
+        else:
+            scheduler = MiniMaxH3Scheduler(shift=shift, shift_provided_sigmas=False)
+            if release is FastH3.V2:
+                base = torch.tensor((*DMD_RUNGS, 0), dtype=torch.float32) / 1000
+                sigmas = shift * base / (1 + (shift - 1) * base)
+            else:
+                # PDD shifts the fine grid around a fixed 0.999 endpoint. Fuse
+                # each block's velocities before taking one coarse Euler step.
+                base = torch.linspace(PDD_MAX_T, 0, PDD_NODES[-1] + 1, dtype=torch.float64)
+                fine = shift * base * PDD_MAX_T / (PDD_MAX_T + (shift - 1) * base)
+                delta = fine.diff().view(steps, -1)
+                weights.append((delta / delta.sum(dim=1, keepdim=True)).to(device=device, dtype=torch.float32))
+                sigmas = fine[list(PDD_NODES)].float()
+            scheduler.set_timesteps(sigmas=sigmas, device="cpu")
         scheduler.set_begin_index(0)
+        schedulers.append(scheduler)
+    video_scheduler, audio_scheduler = schedulers
+    pdd_blocks = tuple(zip(PDD_NODES[:-1], *weights, strict=True)) if weights else ()
     video_times = video_scheduler.timesteps
     audio_times = audio_scheduler.timesteps
     modes = tuple(
@@ -208,7 +230,7 @@ def _build_denoise_schedule(
         (times if mode else times[:1], mode)
         for times, mode in zip(joint_times.view(-1, 2).unbind(), modes, strict=True)
     )
-    return video_scheduler, audio_scheduler, step_layouts
+    return video_scheduler, audio_scheduler, step_layouts, pdd_blocks
 
 
 def _step_generated_rows(
@@ -301,11 +323,13 @@ class MiniMaxH3Pipeline:
         self._video_vae_fp16 = video_vae_fp16
         self._is_driver = is_driver
         self._task_type = task_type
+        self._fasth3: FastH3 | None = None
         self._transformer_component = "transformer_ref" if task_type == "ref2va" else "transformer"
         quant_method, descriptions = (component_quantization or {}).get(self._transformer_component, ("", {}))
         self._serialized_w8a8_tensors = w8a8_tensor_names(quant_method, descriptions, "MiniMax-H3")
         self._offload_encoder = encoder_offload == "always"
-        if encoder_tp and encoder_offload == "auto" and self._device.type == "npu":
+        self._auto_offload = encoder_offload == "auto"
+        if encoder_tp and self._auto_offload and self._device.type == "npu":
             # BF16 Ref2VA with DiT TP2 and Qwen TP4 exhausted 64 GiB. Smaller
             # shards of either model reduce the per-rank weight footprint.
             self._offload_encoder = (
@@ -316,7 +340,7 @@ class MiniMaxH3Pipeline:
                 and torch.npu.get_device_properties(self._device).total_memory <= 64 << 30
             )
         self._stage_decoder = False
-        if encoder_tp and encoder_offload == "auto" and not self._offload_encoder:
+        if encoder_tp and self._auto_offload and not self._offload_encoder:
             resident = os.getenv("XLLM_H3_QWEN_RESIDENT_LAYERS", "0")
             if resident not in ("0", "nondecoder"):
                 raise ValueError("Expected XLLM_H3_QWEN_RESIDENT_LAYERS to be 0 or nondecoder")
@@ -475,10 +499,38 @@ class MiniMaxH3Pipeline:
             self._encoder_broadcast(hidden, encoder_root_rank)
         return hidden
 
+    def _select_omni_staging(self) -> bool:
+        _, size, reduce = self._encoder_tp
+        supported = (
+            self._auto_offload
+            and self._offload_encoder
+            and self._tp.size == self._sp.size == 2
+            and size == self._tiles.size == 4
+            and not self._conditioning_cache_budget_bytes
+        )
+        # Reloading all Qwen layers alongside the warm video working set can
+        # exhaust the allocator on 64 GiB ranks. Keep an explicit opt-out.
+        option = os.getenv("XLLM_FASTH3_OMNI_STAGE_DECODER", "1" if supported else "0")
+        # Even disabled ranks must vote. Reject invalid settings on every rank
+        # before any worker starts placing weights or enters Qwen collectives.
+        enabled = option == "1" and supported
+        invalid = option != "0" and not enabled
+        votes = torch.tensor([float(enabled), float(invalid)], device=self._device)
+        count, errors = (reduce(votes) if size > 1 else votes).tolist()
+        if errors or count not in (0, size):
+            raise ValueError(
+                "XLLM_FASTH3_OMNI_STAGE_DECODER must be uniformly 0 or 1; 1 requires protected auto "
+                "offload, DiT TP2/SP2, shared Qwen TP4, VAE4 and no conditioning cache"
+            )
+        return count == size
+
     def load_component(self, name: str, path: str, shards: Sequence[StateDictShard]) -> None:
         if name == "text_encoder" and self._encoder_tp:
             from xllm_omni.python.dit.minimax_h3_conditioning import load_parallel_encoder
 
+            if self._task_type == "ref2va" and load_fasth3(Path(path).parent, self._task_type) is FastH3.OMNI:
+                if self._select_omni_staging():
+                    self._stage_decoder = True
             rank, size, reduce = self._encoder_tp
             group = TensorParallel(rank, size, reduce, self._tp.gather)
             device = torch.device("cpu") if self._offload_encoder or self._stage_decoder else self._device
@@ -487,6 +539,15 @@ class MiniMaxH3Pipeline:
                 self._place_nondecoder(encoder)
             self._encoder = encoder
         elif name == self._transformer_component:
+            self._fasth3 = load_fasth3(Path(path).parent, self._task_type)
+            if (
+                self._fasth3 is FastH3.OMNI
+                and not self._encoder_tp
+                and os.getenv("XLLM_FASTH3_OMNI_STAGE_DECODER", "0") != "0"
+            ):
+                raise ValueError("FastH3 Omni decoder staging requires a shared encoder on every rank")
+            if self._fasth3 is not None:
+                self._scheduler_shifts["scheduler"] = self._fasth3.video_shift
             self._denoiser = MiniMaxH3Denoiser(
                 path,
                 shards,
@@ -498,6 +559,7 @@ class MiniMaxH3Pipeline:
                 rainfusion_enabled=self._rainfusion_enabled,
                 w8a8_enabled=self._w8a8_enabled,
                 serialized_w8a8_tensors=self._serialized_w8a8_tensors,
+                vsa_tile_size=self._fasth3.tile_size if self._fasth3 is not None else None,
             )
         elif name == "vae":
             self._video_decoder = load_video_decoder(
@@ -531,7 +593,10 @@ class MiniMaxH3Pipeline:
                 )
         elif name in self._scheduler_shifts:
             config = MiniMaxH3Scheduler.load_config(path)
-            self._scheduler_shifts[name] = float(config.get("shift", self._scheduler_shifts[name]))
+            shift = float(config.get("shift", self._scheduler_shifts[name]))
+            if self._fasth3 is not None and shift != self._scheduler_shifts[name]:
+                raise ValueError(f"FastH3 {name} shift conflicts with fastvideo_inference.json")
+            self._scheduler_shifts[name] = shift
         else:
             raise ValueError(f"Unknown MiniMax-H3 component: {name}")
 
@@ -660,6 +725,8 @@ class MiniMaxH3Pipeline:
         progress_callback: Callable[[int, int], bool] | None = None,
         media_sources: Sequence[tuple[str, str, torch.Tensor, Mapping[str, Any]]] = (),
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        if self._fasth3 is not None:
+            self._fasth3.validate_request(steps, cache_parameters is not None, [item[1] for item in media_sources])
         geometry = self._video_geometry(height, width, frames)
         duration = geometry.output_frames / fps
         trim_frames = geometry.output_frames - frames if exact_frames else 0
@@ -668,14 +735,22 @@ class MiniMaxH3Pipeline:
         audio_latents = floor(duration * (sampling_rate // self._audio_geometry.hop_length) + 0.5)
         video_config = self._denoiser.model.config
 
-        video_template, audio_template, step_layouts = self._denoise_schedule(
-            steps, self._scheduler_shifts["scheduler"], self._scheduler_shifts["audio_scheduler"], self._device
+        video_template, audio_template, step_layouts, pdd_blocks = self._denoise_schedule(
+            steps,
+            self._scheduler_shifts["scheduler"],
+            self._scheduler_shifts["audio_scheduler"],
+            self._device,
+            self._fasth3,
         )
         # Schedule tensors are read-only. Each request advances its own cursor.
         video_scheduler, audio_scheduler = copy(video_template), copy(audio_template)
         audio_shape = (1, _AUDIO_CHANNELS * audio_latents, video_config.audio_in_channels)
         # The denoiser reads the initial noise and the scheduler returns new tensors.
         video, audio = self._initial_noise(geometry, video_config.in_channels, audio_shape, seed, self._device)
+        if pdd_blocks:
+            # Scale targets only, without mutating the cached unit noise.
+            video = video * video_scheduler.sigmas[0]
+            audio = audio * audio_scheduler.sigmas[0]
         if media_sources and self._task_type == "ref2va":
             references = encode_reference_media(
                 media_sources,
@@ -713,12 +788,13 @@ class MiniMaxH3Pipeline:
                 )
                 video = torch.cat((keyframes, video), dim=1)
 
-        conditioning = self._denoiser.prepare_conditioning(prompt_embed, layout)
+        grid_t = geometry.latent_frames
+        grid_h = geometry.latent_height // geometry.patch_height
+        grid_w = geometry.latent_width // geometry.patch_width
+        video_grid = (grid_t, grid_h, grid_w) if self._fasth3 is not None else None
+        conditioning = self._denoiser.prepare_conditioning(prompt_embed, layout, video_grid=video_grid)
         rainfusion_request = None
         if self._rainfusion_enabled:
-            grid_t = geometry.latent_frames
-            grid_h = geometry.latent_height // geometry.patch_height
-            grid_w = geometry.latent_width // geometry.patch_width
             executed_steps = int(video_scheduler.timesteps.numel())
             rainfusion_request, rainfusion_reason = self._prepare_rainfusion(
                 layout, grid_t, grid_h, grid_w, executed_steps
@@ -761,6 +837,7 @@ class MiniMaxH3Pipeline:
             cache_parameters,
             rainfusion_request,
             progress_callback,
+            pdd_blocks=pdd_blocks,
         )
         if denoised is None:
             return None
@@ -837,9 +914,17 @@ class MiniMaxH3Pipeline:
         cache_parameters: Mapping[str, Any] | None,
         rainfusion: "MinimaxH3RainfusionRequest | None",
         progress_callback: Callable[[int, int], bool] | None = None,
+        *,
+        pdd_blocks: tuple[_PDDBlock, ...] = (),
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
         layout = conditioning.layout
-        time_inputs = build_step_layouts(layout, video_scheduler.timesteps, step_layouts, _KEYFRAME_NOISE_AUG)
+        time_inputs = build_step_layouts(
+            layout,
+            video_scheduler.timesteps,
+            step_layouts,
+            _KEYFRAME_NOISE_AUG,
+            target_audio_times=audio_scheduler.timesteps if pdd_blocks else None,
+        )
         ref2va = self._task_type == "ref2va"
         with self._cache_request(cache_parameters, len(time_inputs)):
             for step, (times, timestep_indices) in enumerate(time_inputs):
@@ -851,8 +936,16 @@ class MiniMaxH3Pipeline:
                     rainfusion if rainfusion is not None and rainfusion.policy.includes_step(step) else None
                 )
                 video_pred, audio_pred = self._denoiser(
-                    video, audio, times, timestep_indices, conditioning, rainfusion=step_rainfusion
+                    video,
+                    audio,
+                    times,
+                    timestep_indices,
+                    conditioning,
+                    rainfusion=step_rainfusion,
+                    pdd_block=pdd_blocks[step] if pdd_blocks else None,
                 )
+                if self._fasth3 is FastH3.V2:
+                    video_pred, audio_pred = video_pred.float(), audio_pred.float()
                 video = _step_generated_rows(
                     video_scheduler, video_t, video, video_pred, layout.num_condition_video_rows, ref2va
                 )
