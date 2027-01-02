@@ -38,12 +38,23 @@ SequencesGroup::SequencesGroup(const std::string& prompt,
 
 void SequencesGroup::add() {
   const size_t index = sequences_.size();
+  // End a single-position prefill at the logits row, even across chunks.
+  // Keep the full prompt on the request for usage accounting.
+  std::vector<int32_t> prefix;
+  const auto* slots = sequence_params_.sample_slots;
+  if (slots && slots->size() == 1) {
+    const size_t end = slots->front().source_position() + 1;
+    if (end < prompt_tokens_.size()) {
+      prefix.assign(prompt_tokens_.begin(), prompt_tokens_.begin() + end);
+    }
+  }
+  const auto& tokens = prefix.empty() ? prompt_tokens_ : prefix;
   IncrementalDecoder decoder(prompt_,
-                             prompt_tokens_.size(),
+                             tokens.size(),
                              sequence_params_.echo,
                              sequence_params_.skip_special_tokens);
   sequences_.emplace_back(std::make_unique<Sequence>(index,
-                                                     prompt_tokens_,
+                                                     tokens,
                                                      input_embedding_,
                                                      mm_data_,
                                                      std::move(decoder),
