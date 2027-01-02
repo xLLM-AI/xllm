@@ -27,7 +27,7 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
-#include "core/kv_cache/layout/cache_allocation_row.h"
+#include "core/kv_cache/layout/cache_layout_types.h"
 #include "core/kv_cache/layout/kv_cache_tensor_role.h"
 #include "core/kv_cache/storage/kv_cache_mapping_plan.h"
 #include "core/kv_cache/storage/vmm_kv_regions.h"
@@ -98,6 +98,8 @@ class VmmKVRegistry final {
 
   // A batch must own every block it adds so rollback cannot release an older
   // mapping. Repeated IDs within the batch still represent one block.
+  // Bound groups accept the group model's logical partitions only. Unbound
+  // models address each (namespace, ordinal) independently.
   std::optional<size_t> count_missing_pages(const std::string& model_id,
                                             VmmKVBlocks blocks) const;
   bool map_block_batch(const std::string& model_id,
@@ -144,9 +146,9 @@ class VmmKVRegistry final {
 
   struct MappingGroup {
     std::vector<std::string> members;
-    // Flat groups expand page offsets across all members. Partitioned
-    // groups receive explicit block IDs for each target/draft namespace.
-    std::unordered_map<CacheNamespace, std::string> partition_owners;
+    // Empty for flat page groups. Each logical ordinal addresses all its
+    // physical owners. Binding freezes their storage until the group is erased.
+    std::unordered_map<uint32_t, std::vector<VmmKVRegions*>> block_partitions;
   };
 
   using Operation = VmmKVRegions::Operation;

@@ -116,6 +116,8 @@ if(USE_NPU)
     VmmIndexedKVCacheRegistryTest.IsolatesNamespacesAndPartitions
     VmmMLAKVCacheRegistryTest.RecurrentSlotsMapAllCheckpointRows
     VmmMLAKVCacheRegistryTest.HybridGroupMapsDraftHistoryByNamespace
+    VmmMLAKVCacheRegistryTest.PackedMlaGroupSharesPagesAcrossBlocks
+    VmmKVRegistryTest.RejectsIncompatibleBlockGroupBeforeBinding
     VmmKVRegistryTest.CrossPageBlocksKeepSharedPagesUntilLastRelease
     VmmKVRegistryTest.PinnedRangesSurviveModelUnmapAndConcurrentTrim
     VmmIndexedKVCacheRegistryTest.PinRejectsHolesAndPreservesIndexOwners

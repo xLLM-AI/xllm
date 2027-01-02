@@ -36,25 +36,7 @@ void VmmKVBlockPool::reserve_padding(VmmKVBlocks padding) {
   padding_ = std::move(padding);
 }
 
-void VmmKVBlockPool::append_draft_blocks(VmmKVBlocks& blocks) const {
-  if (draft_partitions_.empty()) {
-    return;
-  }
-  // A full-attention draft shares history IDs only. A hybrid draft also
-  // follows the target's recurrent slot IDs in its own namespace.
-  const size_t count = blocks.size();
-  blocks.reserve(count * 2);
-  for (size_t i = 0; i < count; ++i) {
-    const auto& [partition, ids] = blocks[i];
-    if (std::ranges::find(draft_partitions_, partition.ordinal) !=
-        draft_partitions_.end()) {
-      blocks.push_back({{CacheNamespace::SPEC_DRAFT, partition.ordinal}, ids});
-    }
-  }
-}
-
 bool VmmKVBlockPool::reserve(VmmKVBlocks blocks) {
-  append_draft_blocks(blocks);
   std::vector<VmmKVBlocks> ranks(dp_rank_ + 1);
   ranks.back() = std::move(blocks);
   return allocator_.reserve_blocks(model_id_, std::move(ranks));
@@ -64,8 +46,8 @@ bool VmmKVBlockPool::map_growth(std::span<const Growth> growth) {
   VmmKVBlocks partitions;
   partitions.reserve(growth.size());
   for (const auto& entry : growth) {
-    const VmmKVPartition partition{CacheNamespace::MAIN,
-                                   entry.leaf.partition_id().ordinal};
+    const VmmKVPartition partition{.ordinal =
+                                       entry.leaf.partition_id().ordinal};
     auto& ids = partitions.emplace_back(partition).block_ids;
     ids.reserve(entry.reservation.size());
     for (const Block& block : entry.reservation.blocks()) {
@@ -144,7 +126,6 @@ bool VmmKVBlockPool::reserve_growth(
 }
 
 void VmmKVBlockPool::release(VmmKVBlocks blocks) {
-  append_draft_blocks(blocks);
   std::vector<VmmKVBlocks> ranks(dp_rank_ + 1);
   ranks.back() = std::move(blocks);
   CHECK(allocator_.release_blocks(model_id_, std::move(ranks)))
@@ -216,8 +197,7 @@ void VmmPartitionBlockManager<Base>::release_mappings() {
   if (retired_.empty()) {
     return;
   }
-  const VmmKVPartition partition{CacheNamespace::MAIN,
-                                 this->partition_id().ordinal};
+  const VmmKVPartition partition{.ordinal = this->partition_id().ordinal};
   VmmKVBlocks blocks;
   blocks.emplace_back(partition, retired_);
   this->options_.virtual_block_pool()->release(std::move(blocks));

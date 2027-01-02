@@ -40,9 +40,6 @@ class VmmKVLayout final {
   // Packed, grouped and recurrent caches map each physical row by block ID.
   bool uses_block_mapping() const { return !history_.empty(); }
   bool has_recurrent_state() const { return !recurrent_.empty(); }
-  const std::vector<uint32_t>& draft_partitions() const {
-    return draft_partitions_;
-  }
 
   size_t block_capacity(size_t physical_page_budget, size_t page_size) const;
 
@@ -68,7 +65,6 @@ class VmmKVLayout final {
   };
 
   std::vector<PartitionTensor> recurrent_;
-  std::vector<uint32_t> draft_partitions_;
   uint32_t history_ordinal_ = 0;
   size_t window_blocks_ = 0;
   std::vector<PartitionTensor> windows_;

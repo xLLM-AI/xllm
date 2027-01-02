@@ -22,6 +22,7 @@ limitations under the License.
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -138,6 +139,45 @@ TEST_F(WorkerMemoryResourcesTest, BlockAbortPreservesLiveAndReusedPages) {
   EXPECT_EQ(pool.num_available(), kPoolPages - 2);
   EXPECT_EQ(resources.unmap_kv_blocks(kModelId, {{draft, {2}}, {target, {0}}}),
             2u);
+  EXPECT_EQ(pool.num_available(), kPoolPages);
+}
+
+TEST_F(WorkerMemoryResourcesTest, BlockAbortReleasesAllBoundStatePartitions) {
+  auto& resources = WorkerMemoryResources::get_instance();
+  auto& registry = resources.kv_cache_memory();
+  auto& pool = PhysicalPagePool::get_instance();
+  const auto create_state = [&](const std::string& model_id,
+                                CacheNamespace ns) {
+    for (const auto role : {KVCacheTensorRole::CONV, KVCacheTensorRole::SSM}) {
+      registry.create_tensors(model_id,
+                              {ns, 1},
+                              role,
+                              {4, static_cast<int64_t>(pool.page_size() / 2)},
+                              torch::kUInt8,
+                              /*num_layers=*/1,
+                              /*layer_owned=*/{});
+    }
+  };
+  create_state(kModelId, CacheNamespace::MAIN);
+  create_state("draft", CacheNamespace::SPEC_DRAFT);
+  ASSERT_TRUE(registry.bind_mapping_group(kModelId, {kModelId, "draft"}));
+
+  const VmmKVPartition state{CacheNamespace::MAIN, 1};
+  const VmmKVBlocks padding{{state, {0}}};
+  ASSERT_TRUE(resources.prepare_kv_blocks(
+      /*transaction_id=*/1, kModelId, padding, /*expected_pages=*/4));
+  ASSERT_TRUE(resources.commit_kv_mapping(/*transaction_id=*/1));
+
+  // Slot 1 shares padding's pages. Slot 2 needs new pages in both members.
+  const VmmKVBlocks growth{{state, {1}}, {state, {1, 2}}};
+  ASSERT_EQ(resources.count_missing_pages(kModelId, growth), 4u);
+  ASSERT_TRUE(resources.prepare_kv_blocks(
+      /*transaction_id=*/2, kModelId, growth, /*expected_pages=*/4));
+  EXPECT_EQ(pool.num_available(), kPoolPages - 8);
+  ASSERT_TRUE(resources.abort_kv_mapping(/*transaction_id=*/2));
+  EXPECT_EQ(resources.count_missing_pages(kModelId, growth), 4u);
+  EXPECT_EQ(pool.num_available(), kPoolPages - 4);
+  EXPECT_EQ(resources.unmap_kv_blocks(kModelId, padding), 4u);
   EXPECT_EQ(pool.num_available(), kPoolPages);
 }
 
