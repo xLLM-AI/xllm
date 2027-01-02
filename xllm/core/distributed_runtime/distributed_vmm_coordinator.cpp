@@ -124,14 +124,15 @@ void DistributedVmmCoordinator::init_model_memory(
         << "Failed to initialize KV cache physical page pools";
   }
   const auto dp_size = distributed_worker_manager.dp_size();
-  init_page_budget(
-      phy_pool.num_total(),
-      dp_size,
-      static_cast<int32_t>(distributed_worker_manager.num_workers()),
-      config.phy_page_granularity_size(),
-      config.enable_vmm_kvcache());
-  set_model_parallel_strategy(
-      model_id, dp_size, distributed_worker_manager.tp_size());
+  const auto worker_count =
+      static_cast<int32_t>(distributed_worker_manager.num_workers());
+  init_page_budget(phy_pool.num_total(),
+                   dp_size,
+                   worker_count,
+                   config.phy_page_granularity_size(),
+                   config.enable_vmm_kvcache());
+  // CP ranks also own cache pages, even when they replicate TP weights.
+  set_model_parallel_strategy(model_id, dp_size, worker_count / dp_size);
 }
 
 void DistributedVmmCoordinator::destroy() {
