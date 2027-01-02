@@ -195,8 +195,6 @@ class APIService final : public proto::XllmAPIService {
                      ::google::protobuf::Closure* done) override;
 
  private:
-  void init_llm_services();
-
   MasterManager master_manager_;
   std::unique_ptr<ControlServiceImpl> control_service_impl_;
   std::string default_model_;

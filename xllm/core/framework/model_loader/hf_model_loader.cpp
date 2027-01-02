@@ -129,23 +129,6 @@ class ScopedMmap {
   int fd_ = -1;
 };
 
-int64_t unsharded_weight_size(const std::string& path) {
-  ScopedMmap file;
-  if (!file.map_read_only(path)) {
-    return -1;
-  }
-  // A safetensors file starts with the little-endian JSON header length.
-  if (file.size() > sizeof(uint64_t)) {
-    const auto header_size = boost::endian::load_little_u64(file.data());
-    const auto remaining = file.size() - sizeof(uint64_t);
-    if (header_size > 0 && header_size < remaining) {
-      return remaining - header_size;
-    }
-  }
-  LOG(ERROR) << "Invalid safetensors header size in " << path;
-  return -1;
-}
-
 bool log_safetensors_error(::Status status,
                            const char* op,
                            const std::string& weights_file,
@@ -214,32 +197,44 @@ std::vector<std::unique_ptr<StateDict>>& HFModelLoader::get_state_dicts() {
 }
 
 int64_t HFModelLoader::get_total_weight_size() const {
-  int64_t result = 0;
+  std::string index_json_path;
   for (const auto& entry :
        std::filesystem::directory_iterator(model_weights_path_)) {
-    if (!absl::EndsWith(entry.path().string(), /*suffix=*/".index.json")) {
-      continue;
+    if (absl::EndsWith(entry.path().string(), /*suffix=*/".index.json")) {
+      index_json_path = entry.path().string();
+      break;
     }
-    JsonReader reader;
-    if (!reader.parse(entry.path().string())) {
-      LOG(ERROR) << "Failed to parse shard index " << entry.path();
-      return -1;
-    }
-    result = reader.value<int64_t>(/*key=*/"metadata.total_size").value_or(0);
-    if (result <= 0) {
-      LOG(ERROR) << "Invalid metadata.total_size in " << entry.path();
-      return -1;
-    }
-    break;
   }
 
-  if (result == 0) {
+  int64_t result;
+  if (index_json_path.empty()) {
     if (model_weights_files_.size() != 1) {
       LOG(ERROR) << "Missing shard index in " << model_weights_path_;
       return -1;
     }
-    result = unsharded_weight_size(model_weights_files_.front());
+    const auto& path = model_weights_files_.front();
+    ScopedMmap file;
+    if (!file.map_read_only(path)) {
+      return -1;
+    }
+    // Safetensors prefixes its JSON header with a little-endian uint64.
+    const auto header = file.size() >= sizeof(uint64_t)
+                            ? boost::endian::load_little_u64(file.data())
+                            : 0;
+    if (header == 0 || header >= file.size() - sizeof(uint64_t)) {
+      LOG(ERROR) << "Invalid safetensors header size in " << path;
+      return -1;
+    }
+    result = file.size() - sizeof(uint64_t) - header;
+  } else {
+    JsonReader reader;
+    if (!reader.parse(index_json_path)) {
+      LOG(ERROR) << "Failed to parse shard index " << index_json_path;
+      return -1;
+    }
+    result = reader.value<int64_t>(/*key=*/"metadata.total_size").value_or(0);
     if (result <= 0) {
+      LOG(ERROR) << "Invalid metadata.total_size in " << index_json_path;
       return -1;
     }
   }

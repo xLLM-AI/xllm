@@ -37,6 +37,7 @@ limitations under the License.
 
 #include "api_service/multipart_form_data.h"
 #include "api_service/openai_http.h"
+#include "api_service/request_dispatch.h"
 #include "api_service/request_id.h"
 #include "api_service/rpc_request_metrics.h"
 #include "core/common/instance_name.h"
@@ -352,13 +353,7 @@ void SpeechToTextServiceImpl::process_http_request(
   file->mutable_binary()->set_offset(0);
   file->mutable_binary()->set_length(file_part.value.size());
 
-  auto resp_pb = std::make_unique<proto::SpeechToTextResponse>();
-  auto call = std::make_shared<SpeechToTextCall>(ctrl,
-                                                 guard.release(),
-                                                 req_pb.release(),
-                                                 resp_pb.release(),
-                                                 /*use_arena=*/false,
-                                                 /*is_http_request=*/true);
+  auto call = make_http_call<SpeechToTextCall>(guard, req_pb.release());
   call->set_request_payload(std::move(file_part.value));
   service->process_async(std::move(call));
 }

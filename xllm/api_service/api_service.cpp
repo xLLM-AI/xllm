@@ -20,8 +20,6 @@ limitations under the License.
 #include <brpc/controller.h>
 #include <butil/iobuf.h>
 #include <glog/logging.h>
-#include <google/protobuf/io/zero_copy_stream_impl_lite.h>
-#include <google/protobuf/util/json_util.h>
 #include <json2pb/json_to_pb.h>
 #include <json2pb/pb_to_json.h>
 
@@ -134,36 +132,31 @@ APIService::APIService(std::unique_ptr<Master> master)
   if (::xllm::DistributedConfig::get_instance().node_rank() != 0) {
     return;
   }
-  const auto& primary = master_manager_.primary_master();
+  auto& primary = master_manager_.primary_master();
   system_fingerprint_ = api_service::openai_system_fingerprint(
       primary.options(), primary.model_args());
-  init_llm_services();
-}
-
-void APIService::init_llm_services() {
-  auto* master = dynamic_cast<LLMMaster*>(&master_manager_.primary_master());
-  if (!master) {
+  auto* llm = dynamic_cast<LLMMaster*>(&primary);
+  if (!llm) {
     return;
   }
-  const bool multimodal = master->supports_multimodal();
+  const bool multimodal = llm->supports_multimodal();
   completion_service_impl_ =
       std::make_unique<CompletionServiceImpl>(master_manager_);
   sample_service_impl_ = std::make_unique<SampleServiceImpl>(master_manager_);
   chat_service_impl_ = std::make_unique<ChatServiceImpl>();
   if (multimodal) {
-    mm_embedding_service_impl_ =
-        std::make_unique<MMEmbeddingServiceImpl>(master);
+    mm_embedding_service_impl_ = std::make_unique<MMEmbeddingServiceImpl>(llm);
     audio_transcription_service_impl_ =
-        std::make_unique<SpeechToTextServiceImpl>(master,
+        std::make_unique<SpeechToTextServiceImpl>(llm,
                                                   SpeechToTextTask::TRANSCRIBE);
     audio_translation_service_impl_ = std::make_unique<SpeechToTextServiceImpl>(
-        master, SpeechToTextTask::TRANSLATE);
-    if (!master->options().uses_python_model()) {
+        llm, SpeechToTextTask::TRANSLATE);
+    if (!llm->options().uses_python_model()) {
       return;
     }
   }
 
-  if (!multimodal || master->options().task_type() == "embed") {
+  if (!multimodal || llm->options().task_type() == "embed") {
     embedding_service_impl_ =
         std::make_unique<EmbeddingServiceImpl>(master_manager_);
   }
@@ -461,22 +454,20 @@ void APIService::EmbeddingsHttp(::google::protobuf::RpcController* controller,
   const bool has_suffix = attachment.size() < ctrl->request_attachment().size();
   std::string error_param;
   bool schema_error = false;
+  const auto normalize = [&](std::string json, bool* route = nullptr) {
+    return api_service::normalize_openai_request(std::move(json),
+                                                 endpoint,
+                                                 default_model_,
+                                                 &error_param,
+                                                 &schema_error,
+                                                 /*model=*/nullptr,
+                                                 route);
+  };
   auto [status, body] =
-      api_service::normalize_openai_request(std::move(attachment),
-                                            endpoint,
-                                            default_model_,
-                                            &error_param,
-                                            &schema_error,
-                                            /*model=*/nullptr,
-                                            dual ? &multimodal : nullptr);
+      normalize(std::move(attachment), dual ? &multimodal : nullptr);
   if (!multimodal && has_suffix) {
     // Text embeddings must validate the entire attachment.
-    std::tie(status, body) = api_service::normalize_openai_request(
-        ctrl->request_attachment().to_string(),
-        endpoint,
-        default_model_,
-        &error_param,
-        &schema_error);
+    std::tie(status, body) = normalize(ctrl->request_attachment().to_string());
   }
   if (!status.ok()) {
     api_service::write_openai_error(
@@ -577,13 +568,10 @@ void APIService::ModelsHttp(::google::protobuf::RpcController* controller,
   auto* ctrl = done_guard.controller();
   ctrl->http_response().set_content_type("application/json");
   api_service::ensure_http_x_request_id(ctrl);
-  auto arena = response->GetArena();
-  auto resp_pb =
-      google::protobuf::Arena::CreateMessage<proto::ModelListResponse>(arena);
-  std::unique_ptr<proto::ModelListResponse> owner(arena ? nullptr : resp_pb);
-  models_service_impl_->list_models(resp_pb);
+  proto::ModelListResponse models;
+  models_service_impl_->list_models(&models);
   ctrl->response_attachment().append(
-      api_service::openai_models_json(*resp_pb).dump());
+      api_service::openai_models_json(models).dump());
 }
 
 void APIService::ModelVersionsHttp(
