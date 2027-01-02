@@ -65,12 +65,6 @@ void apply_rotary(torch::Tensor& query,
                   const torch::Tensor& sin,
                   const std::string& input_layout);
 
-torch::Tensor npu_packed_bidirectional_attention(
-    const torch::Tensor& query,
-    const torch::Tensor& key,
-    const torch::Tensor& value,
-    c10::SymIntArrayRef sequence_ends);
-
 std::tuple<torch::Tensor, torch::Tensor> npu_fused_infer_attention(
     const torch::Tensor& query,
     const torch::Tensor& key,
@@ -80,7 +74,6 @@ std::tuple<torch::Tensor, torch::Tensor> npu_fused_infer_attention(
     const std::vector<int64_t>& actual_seq_lengths,
     const std::vector<int64_t>& actual_seq_lengths_kv,
     double scale,
-    bool is_decode,
     bool softmax_lse_flag = false,
     bool is_causal = true,
     int64_t sliding_window = 0);
@@ -90,8 +83,8 @@ torch::Tensor npu_fused_infer_attention_decode_get_max_workspace(
     const torch::Tensor& key,
     const torch::Tensor& value,
     const torch::Tensor& block_table,
-    const std::vector<int64_t>& actual_seq_lengths,
-    const std::vector<int64_t>& actual_seq_lengths_kv,
+    torch::IntArrayRef actual_seq_lengths,
+    torch::IntArrayRef actual_seq_lengths_kv,
     double scale,
     bool softmax_lse_flag = false,
     const torch::Tensor& mask = {},
@@ -102,8 +95,8 @@ void npu_fused_infer_attention_decode_out(
     const torch::Tensor& key,
     const torch::Tensor& value,
     const torch::Tensor& block_table,
-    const std::vector<int64_t>& actual_seq_lengths,
-    const std::vector<int64_t>& actual_seq_lengths_kv,
+    torch::IntArrayRef actual_seq_lengths,
+    torch::IntArrayRef actual_seq_lengths_kv,
     double scale,
     const torch::Tensor& workspace,
     torch::Tensor& output,
@@ -116,8 +109,8 @@ void npu_fused_infer_attention_decode_out_cached(
     const torch::Tensor& key,
     const torch::Tensor& value,
     const torch::Tensor& block_table,
-    const std::vector<int64_t>& actual_seq_lengths,
-    const std::vector<int64_t>& actual_seq_lengths_kv,
+    torch::IntArrayRef actual_seq_lengths,
+    torch::IntArrayRef actual_seq_lengths_kv,
     double scale,
     torch::Tensor& output);
 

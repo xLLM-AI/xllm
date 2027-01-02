@@ -52,64 +52,20 @@ namespace xllm::runtime::musa {
 namespace {
 
 bool s_enable_graph_timing() {
-  static const bool val = [] {
-    const char* env = std::getenv("XLLM_GRAPH_TIMING");
-    return env != nullptr && std::string(env) == "1";
-  }();
-  return val;
+  static const bool enabled =
+      util::get_optional_string_env(/*name=*/"XLLM_GRAPH_TIMING") == "1";
+  return enabled;
 }
 
 bool s_use_fa3_decode(int64_t gqa_ratio) {
   static const int32_t setting = [] {
-    const char* decode_env = std::getenv("XLLM_USE_FA3_DECODE");
-    if (decode_env != nullptr) {
-      return std::string(decode_env) == "1" ? int32_t{1} : int32_t{0};
+    auto value = util::get_optional_string_env(/*name=*/"XLLM_USE_FA3_DECODE");
+    if (!value) {
+      value = util::get_optional_string_env(/*name=*/"XLLM_USE_FA3");
     }
-    const char* env = std::getenv("XLLM_USE_FA3");
-    if (env == nullptr) {
-      return int32_t{-1};
-    }
-    return std::string(env) == "1" ? int32_t{1} : int32_t{0};
+    return value ? static_cast<int32_t>(*value == "1") : -1;
   }();
   return setting < 0 ? gqa_ratio == 8 : setting == 1;
-}
-
-// Phase D: wall+device time for packed/eager pure-prefill forwards.
-bool s_enable_prefill_fwd_timing() {
-  static const bool val = [] {
-    const char* env = std::getenv("XLLM_PREFILL_FWD_TIMING");
-    return env != nullptr && std::string(env) == "1";
-  }();
-  return val;
-}
-
-bool s_enable_prefill_empty_cache() {
-  static const bool val = [] {
-    const char* env = std::getenv("XLLM_PREFILL_EMPTY_CACHE");
-    return env != nullptr && std::string(env) == "1";
-  }();
-  return val;
-}
-
-void maybe_empty_prefill_cache() {
-  // The caching allocator only releases already-free blocks here. Reclaiming
-  // them unconditionally adds driver work to the first-token path without
-  // affecting the lifetime of the forward result or live KV-cache tensors.
-  // Keep reclamation as an explicit operator/recovery policy.
-  if (!s_enable_prefill_empty_cache()) {
-    return;
-  }
-  if (!s_enable_prefill_fwd_timing()) {
-    Device::empty_cache(/*device_index=*/-1);
-    return;
-  }
-
-  const auto start = std::chrono::steady_clock::now();
-  Device::empty_cache(/*device_index=*/-1);
-  const auto end = std::chrono::steady_clock::now();
-  const double elapsed_ms =
-      std::chrono::duration<double, std::milli>(end - start).count();
-  LOG(INFO) << "[PREFILL_POST] empty_cache_ms=" << elapsed_ms;
 }
 
 bool is_contiguous_int_tensor(const torch::Tensor& tensor) {
@@ -300,7 +256,8 @@ void MusaGraphPersistentParam::update_llm_decode_metadata_fast_path(
     const ModelParams& params,
     uint32_t padded_num_tokens) {
   const int64_t actual_num_tokens = tokens.size(/*dim=*/0);
-  const int32_t query_width = std::max(params.meta.q_max_seq_len, /*b=*/1);
+  const int32_t query_width =
+      util::graph_query_width(params.attention.host.q_cu_seq_lens);
   const int64_t actual_batch_size = params.meta.actual_num_sequences > 0
                                         ? params.meta.actual_num_sequences
                                         : actual_num_tokens / query_width;
@@ -468,7 +425,8 @@ std::shared_ptr<layer::AttentionMetadata> MusaGraphPersistentParam::update(
 
   const uint32_t actual_num_tokens = tokens.size(0);
   const bool is_decode = params.meta.batch_forward_type.is_decode();
-  const int32_t query_width = std::max(params.meta.q_max_seq_len, /*b=*/1);
+  const int32_t query_width =
+      util::graph_query_width(params.attention.host.q_cu_seq_lens);
   const int64_t actual_batch_size =
       params.meta.actual_num_sequences > 0 ? params.meta.actual_num_sequences
       : is_decode                          ? actual_num_tokens / query_width
@@ -539,7 +497,7 @@ std::shared_ptr<layer::AttentionMetadata> MusaGraphPersistentParam::update(
           .slice(/*dim=*/0,
                  /*start=*/actual_num_tokens,
                  /*end=*/padded_num_tokens)
-          .fill_(params.meta.batch_forward_type.is_decode() ? kPadSlotId : 0);
+          .fill_(is_decode ? kPadSlotId : 0);
     }
 
     if (params.attention.device.kv_cache_tokens_nums.defined()) {
@@ -696,8 +654,7 @@ std::shared_ptr<layer::AttentionMetadata> MusaGraphPersistentParam::update(
                /*end=*/actual_batch_size + 1)
         .copy_(params.attention.device.paged_kv_indptr, /*non_blocking=*/true);
     const bool pad_decode_metadata =
-        params.meta.batch_forward_type.is_decode() &&
-        metadata_batch > actual_batch_size;
+        is_decode && metadata_batch > actual_batch_size;
     if (pad_decode_metadata) {
       persistent_paged_kv_indptr_
           .slice(/*dim=*/0,
@@ -813,9 +770,7 @@ std::shared_ptr<layer::AttentionMetadata> MusaGraphPersistentParam::update(
               static_cast<int32_t>(n_kv_heads),
               head_dim,
               head_dim,
-              std::max<int32_t>(
-                  util::max_query_len(attn_metadata->q_cu_seq_lens_host_),
-                  /*b=*/1),
+              query_width,
               std::max<int32_t>(attn_metadata->max_seq_len, 1),
               sliding_window,
               cu_seqlens_q,
@@ -1199,10 +1154,9 @@ ModelOutput MusaGraph::replay(const torch::Tensor& tokens,
     // otherwise stall the CPU for ~48 ms waiting for the previous graph to
     // complete on the same stream. Set XLLM_KEEP_HOST_MIRROR_REFRESH=1 to
     // re-enable for debugging.
-    static const bool s_keep_host_mirror_refresh = [] {
-      const char* env = std::getenv("XLLM_KEEP_HOST_MIRROR_REFRESH");
-      return env && std::string(env) == "1";
-    }();
+    static const bool s_keep_host_mirror_refresh =
+        util::get_optional_string_env(
+            /*name=*/"XLLM_KEEP_HOST_MIRROR_REFRESH") == "1";
     if (s_keep_host_mirror_refresh) {
       refresh_persistent_paged_kv_host_mirrors(*attn_metadata);
     }
@@ -1308,61 +1262,64 @@ ModelOutput MusaGraphExecutorImpl::run(const torch::Tensor& tokens,
                                        std::vector<KVCache>& kv_caches,
                                        ModelParams& params) {
   torch::NoGradGuard no_grad;
-  const bool is_prefill = params.meta.batch_forward_type.is_prefill();
-  const bool is_decode = params.meta.batch_forward_type.is_decode();
-
+  const auto& type = params.meta.batch_forward_type;
   const uint32_t n_tokens = tokens.size(/*dim=*/0);
-  const int64_t effective_num_sequences = params.meta.actual_num_sequences > 0
-                                              ? params.meta.actual_num_sequences
-                                              : params.meta.num_sequences;
-  const bool multi_sequence_prefill = is_prefill && effective_num_sequences > 1;
-
-  if (is_prefill) {
+  if (type.no_decode() || type.is_mixed()) {
     COUNTER_INC(num_model_execution_total_eager);
-    const bool time_fwd = s_enable_prefill_fwd_timing();
-    if (time_fwd) {
+    static const bool timing = util::get_optional_string_env(
+                                   /*name=*/"XLLM_PREFILL_FWD_TIMING") == "1";
+    static const bool empty_cache =
+        util::get_optional_string_env(/*name=*/"XLLM_PREFILL_EMPTY_CACHE") ==
+        "1";
+    const bool time_forward = timing && type.is_prefill();
+    using Clock = std::chrono::steady_clock;
+    Clock::time_point start;
+    if (time_forward) {
       c10::musa::getCurrentMUSAStream(device_.index()).synchronize();
-      const auto t0 = std::chrono::steady_clock::now();
-      auto result = model_->forward(tokens, positions, kv_caches, params);
-      c10::musa::getCurrentMUSAStream(device_.index()).synchronize();
-      const auto t1 = std::chrono::steady_clock::now();
-      const double ms =
-          std::chrono::duration<double, std::milli>(t1 - t0).count();
-      if (s_enable_prefill_fwd_timing()) {
-        LOG(INFO) << "[PREFILL_FWD] n_tokens=" << n_tokens
-                  << " batch_bs=" << params.meta.num_sequences
-                  << " packed_prefill=" << multi_sequence_prefill
-                  << " mode=eager"
-                  << " fwd_ms=" << ms;
-      }
-      maybe_empty_prefill_cache();
-      return result;
+      start = Clock::now();
     }
     auto result = model_->forward(tokens, positions, kv_caches, params);
-    maybe_empty_prefill_cache();
+    if (time_forward) {
+      c10::musa::getCurrentMUSAStream(device_.index()).synchronize();
+      const double ms =
+          std::chrono::duration<double, std::milli>(Clock::now() - start)
+              .count();
+      const int32_t sequences = params.meta.actual_num_sequences > 0
+                                    ? params.meta.actual_num_sequences
+                                    : params.meta.num_sequences;
+      LOG(INFO) << "[PREFILL_FWD] n_tokens=" << n_tokens
+                << " batch_bs=" << params.meta.num_sequences
+                << " packed_prefill=" << (sequences > 1)
+                << " mode=eager fwd_ms=" << ms;
+    }
+    if (empty_cache) {
+      if (timing) {
+        start = Clock::now();
+      }
+      Device::empty_cache(/*device_index=*/-1);
+      if (timing) {
+        LOG(INFO) << "[PREFILL_POST] empty_cache_ms="
+                  << std::chrono::duration<double, std::milli>(Clock::now() -
+                                                               start)
+                         .count();
+      }
+    }
     return result;
   }
 
-  const uint32_t query_width = std::max(params.meta.q_max_seq_len, /*b=*/1);
-  if (params.meta.batch_forward_type.is_chunked_prefill() ||
-      params.meta.batch_forward_type.is_mixed()) {
-    COUNTER_INC(num_model_execution_total_eager);
-    auto result = model_->forward(tokens, positions, kv_caches, params);
-    maybe_empty_prefill_cache();
-    return result;
-  }
-
+  const bool is_decode = type.is_decode();
   const bool is_qwen35_mtp = args_.model_type() == "qwen3_5_mtp" ||
                              args_.model_type() == "qwen3_5_moe_mtp";
   if (is_decode && is_qwen35_mtp) {
     COUNTER_INC(num_model_execution_total_eager);
     return model_->forward(tokens, positions, kv_caches, params);
   }
+  const auto& offsets = params.attention.host.q_cu_seq_lens;
+  const auto uniform = util::uniform_q_len(offsets);
+  const uint32_t query_width =
+      uniform ? *uniform : std::max(util::max_query_len(offsets), /*b=*/1);
   if (is_decode && query_width > 1) {
-    const auto& q_cu_seq_lens = params.attention.host.q_cu_seq_lens;
-    CHECK(
-        util::uniform_q_len(params.attention.host.q_cu_seq_lens).has_value() &&
-        n_tokens == (q_cu_seq_lens.size() - 1) * query_width)
+    CHECK(uniform && n_tokens == (offsets.size() - 1) * query_width)
         << "MUSA decode requires uniform query widths";
   }
   const uint32_t bucket_num_tokens =
@@ -1372,7 +1329,8 @@ ModelOutput MusaGraphExecutorImpl::run(const torch::Tensor& tokens,
 
   if (is_decode) {
     const auto max_seq_len = args_.max_position_embeddings();
-    const bool seq_len_supported = params.meta.kv_max_seq_len <= max_seq_len;
+    const bool seq_len_supported =
+        util::max_len(params.attention.host.kv_seq_lens) <= max_seq_len;
 
     if (!seq_len_supported) {
       LOG(WARNING) << "Not suitable for MUSA graph operations, falling back to "

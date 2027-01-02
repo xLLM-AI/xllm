@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <c10/core/StreamGuard.h>
 
+#include <algorithm>
 #include <utility>
 
 #include "common/metrics.h"
@@ -32,7 +33,7 @@ namespace xllm {
 SuffixWorkerImpl::SuffixWorkerImpl(const ParallelArgs& parallel_args,
                                    const torch::Device& device,
                                    const runtime::Options& options)
-    : SpeculativeWorkerImpl(parallel_args, device, options, options),
+    : SpeculativeWorkerImpl(parallel_args, device, options),
       suffix_cache_(options_.speculative_suffix_cache_max_depth(),
                     options_.speculative_suffix_max_cached_requests()) {}
 
@@ -104,43 +105,48 @@ std::optional<ForwardOutput> SuffixWorkerImpl::step_prefill(
   }
 
   const auto& input_params = input.input_params;
-  const int32_t num_sequences = input_params.meta.num_sequences;
-  const auto& request_ids = input_params.embedding.request_ids;
-
-  if (request_ids.size() == static_cast<size_t>(num_sequences)) {
+  const auto& embedding = input_params.embedding;
+  const auto& request_ids = embedding.request_ids;
+  const size_t num_samples = input.sampling_params.num_sample_seqs();
+  const auto& sampled = output.sample_output.next_tokens;
+  if (num_samples && sampled.defined() &&
+      sampled.numel() == static_cast<int64_t>(num_samples) &&
+      request_ids.size() == num_samples &&
+      embedding.embedding_ids.size() == num_samples) {
+    const auto responses =
+        to_cpu_contiguous(sampled.flatten(), /*dtype=*/torch::kInt);
+    const auto next_tokens = tensor_slice(responses);
     const auto token_ids = tensor_slice(input.token_ids_host);
-
-    const auto& q_cu_seq_lens = input_params.attention.host.q_cu_seq_lens;
-    for (int32_t seq_id = 0; seq_id < num_sequences; ++seq_id) {
-      const auto seq_tokens =
-          token_ids.slice(q_cu_seq_lens[seq_id], q_cu_seq_lens[seq_id + 1]);
-
-      const std::string& req_id = request_ids[seq_id];
-      if (req_id.empty()) {
+    const auto& host = input_params.attention.host;
+    const auto& offsets = host.q_cu_seq_lens;
+    torch::Tensor indices;
+    if (num_samples + 1 != offsets.size() ||
+        std::ranges::any_of(request_ids, &std::string::empty)) {
+      indices = to_cpu_contiguous(input.sampling_params.logits_indices(),
+                                  /*dtype=*/torch::kInt);
+    }
+    const auto* positions =
+        indices.defined() ? indices.const_data_ptr<int32_t>() : nullptr;
+    size_t seq = 0;
+    for (size_t sample_idx = 0; sample_idx < num_samples; ++sample_idx) {
+      const auto& id = request_ids[sample_idx];
+      const int32_t slot = embedding.embedding_ids[sample_idx];
+      if (id.empty() || slot < 0 || next_tokens[sample_idx] < 0) {
         continue;
       }
-
-      suffix_cache_.start_request(req_id, seq_tokens);
-    }
-
-    if (output.sample_output.next_tokens.defined() &&
-        output.sample_output.next_tokens.numel() ==
-            static_cast<int64_t>(num_sequences)) {
-      torch::Tensor next_tokens = to_cpu_contiguous(
-          output.sample_output.next_tokens.view({-1}), torch::kInt);
-      Slice<int32_t> next_tokens_slice = tensor_slice(next_tokens);
-      for (int32_t seq_id = 0; seq_id < num_sequences; ++seq_id) {
-        int32_t token = next_tokens_slice[seq_id];
-        if (token < 0) {
-          continue;
+      if (positions) {
+        while (offsets[seq + 1] <= positions[sample_idx]) {
+          ++seq;
         }
-        const std::string& req_id = request_ids[seq_id];
-        if (req_id.empty()) {
-          continue;
-        }
-        suffix_cache_.add_active_response(req_id,
-                                          std::span<const int32_t>(&token, 1));
+      } else {
+        seq = sample_idx;
       }
+      suffix_cache_.prefill(slot,
+                            id,
+                            token_ids.slice(offsets[seq], offsets[seq + 1]),
+                            next_tokens[sample_idx],
+                            input_params.meta.batch_forward_type.has_decode() &&
+                                host.kv_cache_tokens_nums[seq] > 0);
     }
   }
 
@@ -153,24 +159,26 @@ std::optional<ForwardOutput> SuffixWorkerImpl::step_decode(
   const int32_t num_speculative_tokens = options_.num_speculative_tokens();
   const int32_t num_sequences = input.input_params.meta.num_sequences;
   const int32_t num_val_tokens = num_speculative_tokens + 1;
-  const auto& request_ids = input.input_params.embedding.request_ids;
-
+  const auto& embedding = input.input_params.embedding;
+  const auto& request_ids = embedding.request_ids;
+  const auto& slots = embedding.embedding_ids;
   const bool has_request_ids =
-      request_ids.size() == static_cast<size_t>(num_sequences);
+      request_ids.size() == static_cast<size_t>(num_sequences) &&
+      slots.size() == request_ids.size();
   if (has_request_ids) {
-    std::unordered_set<std::string> current_req_ids;
-    for (int32_t seq_id = 0; seq_id < num_sequences; ++seq_id) {
-      if (!request_ids[seq_id].empty()) {
-        current_req_ids.insert(request_ids[seq_id]);
+    std::unordered_map<int32_t, std::string> current;
+    current.reserve(request_ids.size());
+    for (int32_t i = 0; i < num_sequences; ++i) {
+      if (slots[i] >= 0 && !request_ids[i].empty()) {
+        current.emplace(slots[i], request_ids[i]);
       }
     }
-
-    for (const auto& req_id : suffix_active_decode_req_ids_) {
-      if (!current_req_ids.contains(req_id)) {
-        suffix_cache_.stop_request(req_id);
+    for (const auto& [slot, id] : active_decode_slots_) {
+      if (!current.contains(slot)) {
+        suffix_cache_.stop_request(slot, id);
       }
     }
-    suffix_active_decode_req_ids_ = std::move(current_req_ids);
+    active_decode_slots_ = std::move(current);
   }
 
   const auto input_token_ids = tensor_slice(input.token_ids_host);
@@ -182,11 +190,11 @@ std::optional<ForwardOutput> SuffixWorkerImpl::step_decode(
 
   for (int32_t seq_id = 0; seq_id < num_sequences; ++seq_id) {
     const int32_t fallback_token = input_token_ids[seq_id];
-    if (has_request_ids && !request_ids[seq_id].empty()) {
-      const Draft draft = suffix_cache_.speculate(
-          request_ids[seq_id],
-          std::span<const int32_t>(&fallback_token, /*count=*/1),
-          num_speculative_tokens);
+    if (has_request_ids && slots[seq_id] >= 0 && !request_ids[seq_id].empty()) {
+      const Draft draft = suffix_cache_.speculate(slots[seq_id],
+                                                  request_ids[seq_id],
+                                                  fallback_token,
+                                                  num_speculative_tokens);
       draft_tokens_flat.insert(draft_tokens_flat.end(),
                                draft.token_ids.begin(),
                                draft.token_ids.end());
@@ -202,6 +210,8 @@ std::optional<ForwardOutput> SuffixWorkerImpl::step_decode(
     CHECK(compute_stream_->wait_event(input.runtime.metadata_ready_event))
         << "failed to wait Suffix input metadata ready event";
     prepare_validate_inputs(input, validate_input, draft_tokens_flat);
+    validate_input.sampling_params.logits_indices() =
+        arange_indices(validate_input.token_ids.numel(), device_);
     validate_input.runtime.metadata_ready_event =
         compute_stream_->record_event_or_sync();
   }
@@ -246,8 +256,7 @@ std::optional<ForwardOutput> SuffixWorkerImpl::step_decode(
     std::vector<int32_t> accepted;
     accepted.reserve(num_val_tokens);
     for (int32_t seq_id = 0; seq_id < num_sequences; ++seq_id) {
-      const std::string& req_id = request_ids[seq_id];
-      if (req_id.empty()) {
+      if (slots[seq_id] < 0 || request_ids[seq_id].empty()) {
         continue;
       }
 
@@ -261,8 +270,7 @@ std::optional<ForwardOutput> SuffixWorkerImpl::step_decode(
       }
 
       if (!accepted.empty()) {
-        suffix_cache_.add_active_response(
-            req_id, std::span<const int32_t>(accepted.data(), accepted.size()));
+        suffix_cache_.add_active_response(slots[seq_id], accepted);
       }
     }
   }

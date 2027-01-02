@@ -17,7 +17,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from functools import cached_property
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -26,8 +25,8 @@ from torch import nn
 
 from xllm.python.layers.layernorm import RMSNorm
 from xllm.python.layers.linear import ColumnParallelLinear
+from xllm.python.layers.markov_head import MarkovHead
 from xllm.python.model_executor.forward_context import LayerSynchronizer
-from xllm.python.model_executor.runners.dspark_markov import DSparkMarkovSampler
 from xllm.python.model_loader import StateDictLike, W8A8WeightLoader
 from xllm.python.models.base import PyModelBase
 from xllm.python.models.deepseek_v41 import (
@@ -37,7 +36,6 @@ from xllm.python.models.deepseek_v41 import (
     DeepseekV41Model,
     _detect_v41_quant_mode,
 )
-from xllm.python.models.dspark import DSparkForCausalLMBase
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -49,6 +47,7 @@ _SWA_ROPE_MAX_TOKENS = 4096
 
 @dataclass
 class DeepseekV41DSparkConfig(DeepseekV41Config):
+    draft_vocab_size: int = 0
     markov_rank: int = 256
 
     @classmethod
@@ -56,8 +55,13 @@ class DeepseekV41DSparkConfig(DeepseekV41Config):
         count = int(config.get("num_nextn_predict_layers", config.get("dspark_num_layers", 3)))
         if count <= 0:
             raise ValueError("DeepSeek-V4.1 DSpark requires at least one draft layer")
+        cfg = super().from_dict(config, parallel_config)
+        draft_vocab_size = int(config.get("draft_vocab_size", cfg.vocab_size))
+        if draft_vocab_size <= 0 or draft_vocab_size % cfg.tp_size:
+            raise ValueError("draft_vocab_size must be positive and divisible by tp_size")
         return replace(
-            super().from_dict(config, parallel_config),
+            cfg,
+            draft_vocab_size=draft_vocab_size,
             model_type="deepseek_v41_dspark",
             n_layers=count,
             markov_rank=int(config.get("markov_rank", config.get("dspark_markov_rank", 256))),
@@ -143,30 +147,25 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
         return projected
 
 
-class DeepseekV41DSparkForCausalLM(DeepseekV41ForCausalLM, DSparkForCausalLMBase):
+class DeepseekV41DSparkForCausalLM(DeepseekV41ForCausalLM):
     def __init__(self, config: dict[str, Any], parallel_config: dict[str, Any], device: torch.device) -> None:
         cfg = DeepseekV41DSparkConfig.from_dict(config, parallel_config)
         if _detect_v41_quant_mode(cfg.model_path) != V41_QUANT_ASCEND:
             raise ValueError("DeepSeek-V4.1 DSpark requires an Ascend ModelSlim checkpoint")
         dtype = cfg.dtype
-        DSparkForCausalLMBase.__init__(
-            self,
-            vocab_size=cfg.vocab_size,
-            draft_vocab_size=cfg.vocab_size,
-            markov_rank=cfg.markov_rank,
-            dtype=dtype,
-            device=device,
-        )
+        PyModelBase.__init__(self)
+        self.markov_head = MarkovHead(cfg, device)
         self.cfg = cfg
         self.quant_mode = V41_QUANT_ASCEND
         self.model = DeepseekV41DSparkModel(cfg, device, config)
         self.lm_head = ColumnParallelLinear(
-            cfg.hidden_size, cfg.vocab_size // cfg.tp_size, cfg.tp_size, gather_output=True, dtype=dtype, device=device
+            cfg.hidden_size,
+            cfg.draft_vocab_size // cfg.tp_size,
+            cfg.tp_size,
+            gather_output=True,
+            dtype=dtype,
+            device=device,
         )
-
-    @cached_property
-    def markov_sampler(self) -> DSparkMarkovSampler | None:
-        return DSparkMarkovSampler.for_device(self.markov_head, self.markov_head.markov_w1.weight.device)
 
     def rotate_context_projection(self, target: PyModelBase) -> None:
         """The embedded mtp.0.main_proj already consumes the checkpoint's target residuals."""

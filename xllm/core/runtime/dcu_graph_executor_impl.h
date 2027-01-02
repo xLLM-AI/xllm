@@ -101,10 +101,10 @@ class DcuGraphPersistentParam final {
                                  uint32_t padded_num_tokens,
                                  uint32_t graph_max_seq_len);
 
-  void update_decode_input_buffer(const torch::Tensor& tokens,
-                                  const torch::Tensor& positions,
-                                  const ModelParams& params,
-                                  uint32_t padded_num_tokens);
+  uint32_t update_decode_input_buffer(const torch::Tensor& tokens,
+                                      const torch::Tensor& positions,
+                                      const ModelParams& params,
+                                      uint32_t padded_num_tokens);
 
   uint32_t copy_input_buffers(const torch::Tensor& tokens,
                               const torch::Tensor& positions,

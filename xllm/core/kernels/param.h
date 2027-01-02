@@ -1786,8 +1786,6 @@ struct QuantLightningIndexerMetadataParams {
   int64_t head_dim = 0;
   c10::optional<torch::Tensor> actual_seq_lengths_query;
   torch::Tensor actual_seq_lengths_key;
-  int64_t max_seqlen_q = 0;
-  int64_t max_seqlen_k = 0;
   int64_t sparse_count = 0;
   int64_t cmp_ratio = 1;
 };
@@ -1801,8 +1799,6 @@ struct SparseAttnSharedkvMetadataParams {
   c10::optional<torch::Tensor> cu_seqlens_cmp_kv;
   c10::optional<torch::Tensor> seqused_q;
   torch::Tensor seqused_kv;
-  int64_t max_seqlen_q = 0;
-  int64_t max_seqlen_kv = 0;
   int64_t ori_topk = 0;
   int64_t cmp_topk = 0;
   int64_t cmp_ratio = 1;

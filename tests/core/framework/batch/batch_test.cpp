@@ -1975,7 +1975,6 @@ TEST(BatchTest, Basic) {
   const auto& input_params = forward_input.input_params;
   EXPECT_TRUE(input_params.meta.batch_forward_type.is_mixed());
   EXPECT_EQ(input_params.meta.num_sequences, 4);
-  EXPECT_EQ(input_params.meta.kv_max_seq_len, 16);
   EXPECT_EQ(input_params.embedding.embedding_ids, std::vector<int32_t>({-1, -1, -1}));
   EXPECT_EQ(input_params.embedding.linear_state_ids,
             std::vector<int32_t>({-1, -1, -1, -1}));
@@ -3287,7 +3286,6 @@ TEST(BatchTest, ThreadedPrefillPreservesChunkSlicesAndFinalSamplingOffset) {
     const auto& input_params = forward_input.input_params;
     EXPECT_TRUE(input_params.meta.batch_forward_type.is_chunked_prefill());
     EXPECT_EQ(input_params.meta.num_sequences, 2);
-    EXPECT_EQ(input_params.meta.kv_max_seq_len, 32773);
     EXPECT_TRUE(torch::equal(input_params.expert.eplb_decode_token_mask,
                              torch::zeros({65536}, torch::kBool)));
     const auto& is_prefilling = input_params.meta.is_prefilling_;
@@ -3802,8 +3800,6 @@ TEST(BatchTest, SharedMemoryRoundTripPreservesLinearStateIds) {
   forward_input.positions_host = forward_input.positions;
   forward_input.input_params.meta.batch_forward_type = BatchForwardType::DECODE;
   forward_input.input_params.meta.num_sequences = 2;
-  forward_input.input_params.meta.kv_max_seq_len = 1;
-  forward_input.input_params.meta.q_max_seq_len = 1;
   forward_input.input_params.attention.host.kv_seq_lens = {1, 1};
   forward_input.input_params.attention.host.q_cu_seq_lens = {0, 1, 2};
   forward_input.input_params.attention.host.kv_cache_tokens_nums = {0, 0};

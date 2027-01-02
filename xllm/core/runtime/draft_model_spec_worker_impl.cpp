@@ -34,6 +34,7 @@ limitations under the License.
 #include "core/framework/config/model_config.h"
 #include "core/framework/model/model_args.h"
 #include "core/framework/model/model_type.h"
+#include "core/framework/model/seq_lens.h"
 #include "core/framework/multimodal/content_hash.h"
 #include "core/framework/parallel_state/process_group.h"
 #include "core/framework/sampling/sampling_params.h"
@@ -42,7 +43,6 @@ limitations under the License.
 #include "core/kv_cache/layout/kv_cache_estimation.h"
 #include "core/kv_cache/layout/kv_cache_layout_policy.h"
 #include "core/kv_cache/layout/kv_cache_shape.h"
-#include "core/kv_cache/storage/static_kv_tensor_allocator.h"
 #include "core/kv_cache/transfer/hierarchy_kv_transfer.h"
 #include "core/kv_cache/transfer/kv_transfer.h"
 #include "core/platform/npu/device_capture_lock.h"
@@ -69,7 +69,8 @@ void DraftModelSpecWorkerImpl::prepare_draft_padding(
   const auto& raw_tokens = params.parallel.raw_dp_global_token_nums;
   bool is_prefill = meta.batch_forward_type.no_decode();
   if (meta.batch_forward_type.is_decode()) {
-    is_prefill = meta.q_max_seq_len > 1;
+    is_prefill =
+        util::has_multi_token_query(params.attention.host.q_cu_seq_lens);
     const auto& scheduled_tokens = raw_tokens.empty() ? tokens : raw_tokens;
     const auto& dp_is_decode = params.parallel.dp_is_decode;
     if (!is_prefill && scheduled_tokens.size() > 1 &&
@@ -178,19 +179,7 @@ DraftModelSpecWorkerImpl::DraftModelSpecWorkerImpl(
     const runtime::Options& options,
     ParallelArgs draft_parallel_args,
     const runtime::Options& draft_opts)
-    : SpeculativeWorkerImpl(
-          parallel_args,
-          device,
-          options,
-          [&options] {
-            runtime::Options target_opts = options;
-            target_opts
-                .cache_namespace(/*cache_namespace=*/CacheNamespace::MAIN)
-                .enable_graph_aux_hidden_states(
-                    /*enable_graph_aux_hidden_states=*/true);
-            return target_opts;
-          }()),
-      draft_impl_([&] {
+    : SpeculativeWorkerImpl(parallel_args, device, options), draft_impl_([&] {
         draft_parallel_args.layerwise_split_size(/*value=*/1);
         auto& mapping = draft_parallel_args.mapping_data();
         if (mapping.contains(/*key=*/"attnLayerwiseSplit")) {
@@ -248,15 +237,10 @@ bool DraftModelSpecWorkerImpl::init_model(const std::string& model_weights_path,
   if (result && draft_impl_->get_status() == WorkerImpl::Status::LOADED) {
     auto& draft_model = *draft_impl_->get_causal_lm();
     auto& target_model = *impl_->get_causal_lm();
-    const auto draft_vocab_size =
-        draft_impl_->context_.get_model_args().draft_vocab_size();
-    const auto target_vocab_size =
-        impl_->context_.get_model_args().vocab_size();
-    CHECK(draft_vocab_size == target_vocab_size ||
+    CHECK(draft_impl_->context_.get_model_args().draft_vocab_size() ==
+              context_.get_model_args().vocab_size() ||
           draft_model.has_own_lm_head())
         << "A reduced-vocabulary draft must provide its own lm_head.";
-    draft_vocab_ = DraftVocabMapping(
-        draft_model.d2t(), draft_vocab_size, target_vocab_size, device_);
     draft_model.rotate_context_projection(target_model);
     draft_model.share_target_embed_and_head(target_model);
   }
@@ -381,23 +365,6 @@ void DraftModelSpecWorkerImpl::finalize_hierarchy_kv_transfers() {
   }
 }
 
-void DraftModelSpecWorkerImpl::allocate_draft_kv_cache(
-    const KVCacheAllocation& allocation,
-    const std::shared_ptr<KVTransfer>& transfer) {
-  const auto& shape = allocation.shape;
-  KVCacheCreateOptions layout;
-  if (shape.shared_draft_layers() > 0) {
-    const auto shared = impl_->shared_kv_cache_layout();
-    layout.static_layout(shared.static_layout())
-        .shared_draft_cache(/*value=*/true)
-        .full_block_slot_table(shared.full_block_slot_table())
-        .tensor_allocator(create_static_draft_kv_tensor_allocator(
-            std::static_pointer_cast<StaticKVTensorAllocator>(
-                shared.tensor_allocator())));
-  }
-  draft_impl_->allocate_kv_cache(allocation, layout, transfer);
-}
-
 void DraftModelSpecWorkerImpl::prepare_shared_pd_kv_transfer() {
 #if defined(USE_NPU) || defined(USE_MLU)
   if (!kv_transfer_) {
@@ -407,22 +374,6 @@ void DraftModelSpecWorkerImpl::prepare_shared_pd_kv_transfer() {
     kv_transfer_ = std::move(transfer);
   }
 #endif
-}
-
-void DraftModelSpecWorkerImpl::finish_kv_cache_allocation(int64_t blocks) {
-  if (KVCacheConfig::get_instance().enable_vmm_kvcache()) {
-    const auto& target_model_id = impl_->context_.get_model_id();
-    const auto& draft_model_id = draft_impl_->context_.get_model_id();
-    if (target_model_id != draft_model_id) {
-      CHECK(WorkerMemoryResources::get_instance()
-                .kv_cache_memory()
-                .bind_mapping_group(target_model_id,
-                                    {target_model_id, draft_model_id}));
-    }
-  }
-
-  finalize_hierarchy_kv_transfers();
-  embedding_cache_ = std::make_unique<EmbeddingCache>(blocks);
 }
 
 bool DraftModelSpecWorkerImpl::allocate_pools(
@@ -465,16 +416,29 @@ bool DraftModelSpecWorkerImpl::allocate_pools(
     prepare_shared_pd_kv_transfer();
   }
 
-  if (target_status == Status::LOADED &&
-      !(with_transfer
-            ? SpeculativeWorkerImpl::allocate_kv_cache_with_transfer(allocation)
-            : SpeculativeWorkerImpl::allocate_kv_cache(allocation))) {
-    return false;
+  const auto transfer = with_transfer ? kv_transfer_ : nullptr;
+  if (target_status == Status::LOADED) {
+    impl_->allocate_kv_cache(allocation, transfer);
   }
   if (draft_status == Status::LOADED) {
-    allocate_draft_kv_cache(*draft, with_transfer ? kv_transfer_ : nullptr);
+    draft_impl_->allocate_kv_cache(
+        *draft,
+        transfer,
+        draft->shape.shared_draft_layers() > 0 ? impl_.get() : nullptr);
   }
-  finish_kv_cache_allocation(key_shape.front());
+  if (KVCacheConfig::get_instance().enable_vmm_kvcache()) {
+    const auto& target_model_id = impl_->context_.get_model_id();
+    const auto& draft_model_id = draft_impl_->context_.get_model_id();
+    if (target_model_id != draft_model_id) {
+      CHECK(WorkerMemoryResources::get_instance()
+                .kv_cache_memory()
+                .bind_mapping_group(target_model_id,
+                                    {target_model_id, draft_model_id}));
+    }
+  }
+
+  finalize_hierarchy_kv_transfers();
+  embedding_cache_ = std::make_unique<EmbeddingCache>(key_shape.front());
   return true;
 }
 
@@ -542,15 +506,14 @@ bool DraftModelSpecWorkerImpl::prepare_model_decode_continuation(
   return true;
 }
 
-void DraftModelSpecWorkerImpl::prepare_verify_token_ids(
-    ForwardInput& validate_input,
+void DraftModelSpecWorkerImpl::fill_draft_tokens(
+    ForwardInput& target_input,
     const torch::Tensor& draft_token_ids) {
-  const auto num_val_tokens = draft_token_ids.size(/*dim=*/1) + 1;
-  validate_input.token_ids
-      .view({draft_token_ids.size(/*dim=*/0), num_val_tokens})
+  const int64_t target_width = draft_token_ids.size(/*dim=*/1) + 1;
+  target_input.token_ids.view({draft_token_ids.size(/*dim=*/0), target_width})
       .slice(/*dim=*/1, /*start=*/1)
       .copy_(draft_token_ids, /*non_blocking=*/true);
-  validate_input.runtime.device_tensors_ready = true;
+  target_input.runtime.device_tensors_ready = true;
 }
 
 std::optional<ForwardOutput> DraftModelSpecWorkerImpl::run_draft_forward(
@@ -572,43 +535,6 @@ std::optional<ForwardOutput> DraftModelSpecWorkerImpl::run_draft_forward(
       draft_forward_input,
       *compute_stream_,
       /*completion=*/ForwardCompletion::CALLER_RETAINS_INPUT);
-}
-
-ForwardOutput DraftModelSpecWorkerImpl::run_target_forward(
-    const ForwardInput& validate_input,
-    ForwardInput& target_forward_input,
-    Stream* prepare_stream) {
-  auto output =
-      step_target_async(validate_input, target_forward_input, prepare_stream)
-          .value();
-  auto& embeddings = output.sample_output.embeddings;
-  if (embeddings.defined()) {
-    const int64_t num_verify_tokens = options_.num_speculative_tokens() + 1;
-    embeddings =
-        embeddings.view({-1, num_verify_tokens, embeddings.size(/*dim=*/-1)});
-  }
-  return output;
-}
-
-ForwardOutput DraftModelSpecWorkerImpl::run_target_prefill(
-    const ForwardInput& input,
-    ForwardInput& processed_input,
-    ForwardCompletion completion) {
-  AUTO_COUNTER(speculative_execution_latency_seconds_target);
-  const auto& embedding = input.input_params.embedding;
-  const auto num_samples = input.sampling_params.num_sample_seqs();
-  if (num_samples > 0) {
-    CHECK_EQ(embedding.embedding_ids.size(), static_cast<size_t>(num_samples));
-    CHECK_EQ(embedding.request_ids.size(), embedding.embedding_ids.size());
-  }
-  auto output = step_target_async(
-                    input, processed_input, prepare_stream_.get(), completion)
-                    .value();
-  if (num_samples > 0) {
-    CHECK(output.sample_output.next_tokens.sizes().equals({num_samples}))
-        << "prefill requires one target token per sampled row";
-  }
-  return output;
 }
 
 Slice<int64_t> DraftModelSpecWorkerImpl::prepare_target_prefill_output(

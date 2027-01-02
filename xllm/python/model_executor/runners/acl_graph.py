@@ -117,7 +117,7 @@ class AclGraphEntry:
     static_output: ModelExecutionOutput
     execution_state: AclGraphExecutionState
     graph_tasks: list[AclGraphTask]
-    static_tensor_inputs: tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+    static_tensor_inputs: tuple[torch.Tensor, ...]
     num_context_tokens: int
 
     __slots__ = (
@@ -320,6 +320,8 @@ class AclGraphRunner(BaseRunner):
         self,
         entry: AclGraphEntry,
         forward: Callable[[AclGraphEntry], ModelExecutionOutput] | None = None,
+        *,
+        private_pool: bool = False,
     ) -> None:
         stream = self._stream
         context = None
@@ -363,7 +365,7 @@ class AclGraphRunner(BaseRunner):
                 nullcontext() if context is None else forward_context(context),
                 torch.npu.graph(
                     entry.graph,
-                    pool=_get_graph_pool(),
+                    pool=None if private_pool else _get_graph_pool(),
                     stream=stream,
                     capture_error_mode="global" if context is None else self._capture_error_mode,
                 ),

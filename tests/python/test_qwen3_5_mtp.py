@@ -23,8 +23,7 @@ import pytest
 import torch
 import torch.nn as nn
 
-from tests.python.model_config_test_utils import split_parallel_config
-from tests.python.qwen3_5_test_utils import StateDict
+from tests.python.model_config_test_utils import StateDict, split_parallel_config
 from xllm.python.model_loader import ParallelLoadContext, ScopedWeightLoader
 from xllm.python.models import qwen3_5, qwen3_5_mtp
 from xllm.python.models.qwen3_5 import Qwen3_5Config

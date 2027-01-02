@@ -27,11 +27,9 @@ import pytest
 import torch
 import xllm_kernel
 
+from tests.python.model_config_test_utils import StateDict
 from tests.python.qwen3_5_test_utils import (
     ConstantModule as _ConstantModule,
-)
-from tests.python.qwen3_5_test_utils import (
-    StateDict as _StateDict,
 )
 from tests.python.qwen3_5_test_utils import (
     gemma_rms_norm as _gemma_rms_norm,
@@ -306,7 +304,7 @@ def test_npu_fused_attention_preparation_matches_unfused_after_reload() -> None:
         tensors: dict[str, torch.Tensor],
     ) -> None:
         layer.load_weights(
-            ScopedWeightLoader([_StateDict(tensors)]),
+            ScopedWeightLoader([StateDict(tensors)]),
             context,
         )
 
@@ -458,7 +456,7 @@ def test_npu_gdn_loads_native_conv_weight_layout() -> None:
         "norm.weight": torch.zeros(4),
         "out_proj.weight": torch.zeros(8, 8),
     }
-    layer.load_weights(ScopedWeightLoader([_StateDict(tensors)]), ParallelLoadContext(tp_rank=0, tp_size=1))
+    layer.load_weights(ScopedWeightLoader([StateDict(tensors)]), ParallelLoadContext(tp_rank=0, tp_size=1))
     torch.testing.assert_close(layer.conv1d_weight, checkpoint_conv.squeeze(1).transpose(0, 1))
 
 
@@ -504,7 +502,7 @@ def test_npu_gdn_packs_rank_local_projection_weights(tp_size: int, tp_rank: int)
     }
 
     layer.load_weights(
-        ScopedWeightLoader([_StateDict(tensors)], "linear_attn."),
+        ScopedWeightLoader([StateDict(tensors)], "linear_attn."),
         ParallelLoadContext(tp_rank=tp_rank, tp_size=tp_size),
     )
 
@@ -715,7 +713,7 @@ def test_npu_moe_loads_native_weight_order() -> None:
     layer = NpuQwen3_5DecoderLayer(cfg, 0, torch.device("cpu"), MagicMock())
     tensors = _moe_checkpoint(cfg)
     context = ParallelLoadContext(tp_rank=0, tp_size=2, moe_tp_rank=1, moe_tp_size=2)
-    layer.mlp.load_weights(ScopedWeightLoader([_StateDict(tensors)]), context)
+    layer.mlp.load_weights(ScopedWeightLoader([StateDict(tensors)]), context)
 
     gate, up = tensors["experts.gate_up_proj"].chunk(2, dim=1)
     local_gate, local_up = gate.chunk(2, dim=1)[1], up.chunk(2, dim=1)[1]
@@ -1679,7 +1677,7 @@ def test_npu_moe_partitions_expert_axis_for_ep() -> None:
     layer = NpuQwen3_5DecoderLayer(cfg, 0, torch.device("cpu"), MagicMock())
     tensors = _moe_checkpoint(cfg)
     context = ParallelLoadContext(tp_rank=2, tp_size=4, moe_tp_rank=0, moe_tp_size=1, ep_rank=2, ep_size=4)
-    layer.mlp.load_weights(ScopedWeightLoader([_StateDict(tensors)]), context)
+    layer.mlp.load_weights(ScopedWeightLoader([StateDict(tensors)]), context)
     expected_gate_up = tensors["experts.gate_up_proj"][4:6].transpose(1, 2)
     expected_down = tensors["experts.down_proj"][4:6].transpose(1, 2)
     torch.testing.assert_close(layer.mlp.experts.w13, expected_gate_up.to(torch.bfloat16))

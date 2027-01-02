@@ -700,7 +700,7 @@ std::tuple<torch::Tensor, torch::Tensor> Glm5NextKPoolIndexerImpl::forward(
   CHECK_EQ(execution.batch->row_batch.numel(), positions.numel());
   CHECK(execution.batch->tail_indices.defined());
   if (!attn_metadata.is_prefill() && !attn_metadata.is_chunked_prefill() &&
-      util::max_query_len(attn_metadata.q_cu_seq_lens_host_) > 1) {
+      util::has_multi_token_query(attn_metadata.q_cu_seq_lens_host_)) {
     CHECK_LE(util::max_query_len(execution.batch->q_cu_seq_lens_host_),
              tail_cache.size(/*dim=*/2) - index_kpool_)
         << "KPool tail capacity does not cover the speculative write window.";

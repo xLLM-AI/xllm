@@ -18,15 +18,15 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, ClassVar, cast
+from typing import TYPE_CHECKING, Any
 
 import torch
 
+from xllm.python.layers.markov_head import MarkovHead
 from xllm.python.model_loader import ScopedWeightLoader, StateDictLike
-from xllm.python.models.dspark import DSparkForCausalLMBase
 from xllm.python.models.qwen3_dflash import (
     DFlashQwen3Config,
-    DFlashQwen3Model,
+    DFlashQwen3ForCausalLM,
     load_draft_lm_head,
 )
 
@@ -36,43 +36,26 @@ if TYPE_CHECKING:
 
 @dataclass
 class Qwen3DSparkConfig(DFlashQwen3Config):
-    supports_reduced_draft_vocab: ClassVar[bool] = True
-
     markov_rank: int = 0
 
     @classmethod
     def from_dict(cls, d: dict[str, Any], parallel_config: dict[str, Any]) -> Self:
         cfg = super().from_dict(d, parallel_config)
         cfg.markov_rank = int(d.get("markov_rank", 0))
+        if cfg.markov_rank <= 0:
+            raise ValueError("Qwen3 DSpark requires markov_rank > 0")
         return cfg
 
-    def validate(self) -> None:
-        super().validate()
-        if self.markov_rank <= 0:
-            raise ValueError("Qwen3 DSpark requires markov_rank > 0")
 
+class Qwen3DSparkForCausalLM(DFlashQwen3ForCausalLM):
+    config_cls: type[DFlashQwen3Config] = Qwen3DSparkConfig
 
-class Qwen3DSparkForCausalLM(DSparkForCausalLMBase):
     def __init__(self, config: dict[str, Any], parallel_config: dict[str, Any], device: torch.device) -> None:
-        cfg = Qwen3DSparkConfig.from_dict(config, parallel_config)
-        cfg.validate()
-        super().__init__(
-            vocab_size=cfg.vocab_size,
-            draft_vocab_size=cfg.draft_vocab_size,
-            markov_rank=cfg.markov_rank,
-            dtype=cfg.dtype,
-            device=device,
-        )
-        self.cfg = cfg
-        self.model = DFlashQwen3Model(cfg, device)
-        self.lm_head = None
+        super().__init__(config, parallel_config, device)
+        self.markov_head = MarkovHead(self.cfg, device)
 
     def load_weights(self, state_dicts: Sequence[StateDictLike]) -> None:
         weights = ScopedWeightLoader(state_dicts, src_prefixes=("", "model."))
-        model = cast("DFlashQwen3Model", self.model)
-        model.load_weights(weights)
-        head = load_draft_lm_head(weights, self.cfg, model.norm.weight)
-        if head is not None:
-            self.lm_head = head
-        weights.load_tensor(self.markov_head.markov_w1.weight, "markov_head.markov_w1.weight")
-        weights.load_tensor(self.markov_head.markov_w2.weight, "markov_head.markov_w2.weight")
+        self.model.load_weights(weights)
+        self.lm_head = load_draft_lm_head(weights, self.cfg, self.model.norm.weight.device)
+        self.markov_head.load_weights(weights.with_prefix("markov_head."))

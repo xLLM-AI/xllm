@@ -800,8 +800,7 @@ def test_context_kv_eager_fallback_keeps_cache_and_synchronizer(
     config = {"enable_graph": True, "max_position_embeddings": 128, "max_seqs_per_batch": 2}
     model = _FakeModel()
     hidden = torch.zeros(1, 4)
-    expected_success = not layer_synchronized
-    model.model.write_context_kv = MagicMock(return_value=hidden if expected_success else None)
+    model.model.write_context_kv = MagicMock(return_value=hidden if not layer_synchronized else None)
     with patch("xllm.python.model_executor.executor._create_attention_backend", return_value=StubAttentionBackend()):
         executor = ModelExecutor(model, *split_parallel_config(config))
     cache = torch.empty(2, 4, 2, 64)
@@ -812,6 +811,10 @@ def test_context_kv_eager_fallback_keeps_cache_and_synchronizer(
     runner = executor.decode_graph_runner
     assert isinstance(runner, DecodeAclGraphRunner)
     with patch.object(runner, "replay_context_kv", wraps=runner.replay_context_kv) as replay:
-        assert executor.write_context_kv(hidden, slots, slots, synchronizer) is expected_success
+        if layer_synchronized:
+            with pytest.raises(RuntimeError, match="context KV completion"):
+                executor.write_context_kv(hidden, slots, slots, layer_synchronizer=synchronizer)
+        else:
+            executor.write_context_kv(hidden, slots, slots)
     assert replay.call_count == int(not layer_synchronized)
     model.model.write_context_kv.assert_called_once_with(hidden, slots, slots, caches, synchronizer)

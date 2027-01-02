@@ -346,7 +346,7 @@ DeepseekV2AttentionImpl::ForwardResult DeepseekV2AttentionImpl::forward(
     DsaTopkTransfer* topk_transfer) {
   bool is_prefill_or_chunked_prefill =
       attn_metadata.is_prefill() || attn_metadata.is_chunked_prefill() ||
-      util::max_query_len(attn_metadata.q_cu_seq_lens_host_) > 1;
+      util::has_multi_token_query(attn_metadata.q_cu_seq_lens_host_);
   if (cp_ctx != nullptr && !use_kpool_indexer_ &&
       (has_indexer_ ||
        (topk_transfer != nullptr && topk_transfer->input() != nullptr))) {

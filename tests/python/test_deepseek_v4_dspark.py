@@ -20,7 +20,7 @@ import pytest
 import torch
 import xllm_kernel
 
-from tests.python.model_config_test_utils import split_parallel_config
+from tests.python.model_config_test_utils import StateDict, split_parallel_config
 from xllm.python.models import deepseek_v4_dspark
 from xllm.python.models.deepseek_v4_dspark import (
     DeepseekV4DSparkForCausalLM,
@@ -77,17 +77,6 @@ _DSPARK_CONFIG = {
 }
 
 
-class _StateDict:
-    def __init__(self, tensors: dict[str, torch.Tensor]) -> None:
-        self._tensors = tensors
-
-    def has(self, name: str) -> bool:
-        return name in self._tensors
-
-    def get_tensor(self, name: str) -> torch.Tensor:
-        return self._tensors[name]
-
-
 def test_dspark_config_builds_only_draft_layers() -> None:
     model = DeepseekV4DSparkForCausalLM(*split_parallel_config(_DSPARK_CONFIG), torch.device("cpu"))
 
@@ -141,7 +130,7 @@ def test_dspark_loads_dedicated_vocab_and_heads(monkeypatch: pytest.MonkeyPatch)
         }
     )
 
-    model.load_weights([_StateDict(tensors)])
+    model.load_weights([StateDict(tensors)])
 
     torch.testing.assert_close(model.model.main_proj.weight, tensors["model.mtp.0.main_proj.weight"])
     torch.testing.assert_close(model.model.main_norm.weight, tensors["model.mtp.0.main_norm.weight"])
@@ -185,7 +174,7 @@ def test_dspark_loads_quantized_main_projection_and_head(monkeypatch: pytest.Mon
     for layer_id in range(3):
         tensors[f"model.mtp.{layer_id}.attn.wq_a.weight"] = torch.ones(1)
 
-    model.load_weights([_StateDict(tensors)])
+    model.load_weights([StateDict(tensors)])
 
     assert model.model.main_proj.use_w8a8 is True
     assert model.model.main_proj.weight is None
@@ -214,7 +203,7 @@ def test_dspark_attention_loader_requires_weight_scale() -> None:
     }
     loader = deepseek_v4_dspark.W8A8WeightLoader(
         model,
-        [_StateDict(tensors)],
+        [StateDict(tensors)],
         tp_size=1,
         tp_rank=0,
         src_prefixes=("", "model."),
@@ -257,7 +246,7 @@ def test_dspark_loads_moe_from_mlp_checkpoint_prefix(
         )
     loader = deepseek_v4_dspark.W8A8WeightLoader(
         model,
-        [_StateDict(tensors)],
+        [StateDict(tensors)],
         tp_size=1,
         tp_rank=0,
         src_prefixes=("", "model."),

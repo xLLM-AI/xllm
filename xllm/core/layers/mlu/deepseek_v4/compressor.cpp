@@ -263,7 +263,7 @@ torch::Tensor CompressorImpl::forward(
     std::optional<torch::Tensor> projected_kv,
     std::optional<torch::Tensor> projected_score) {
   if (attn_metadata.is_prefill() || attn_metadata.is_chunked_prefill() ||
-      util::max_query_len(attn_metadata.q_cu_seq_lens_host_) > 1) {
+      util::has_multi_token_query(attn_metadata.q_cu_seq_lens_host_)) {
     return forward_prefill(attn_metadata,
                            hidden_states,
                            kv_cache,

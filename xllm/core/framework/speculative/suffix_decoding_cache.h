@@ -21,10 +21,11 @@ limitations under the License.
 
 #include <cstdint>
 #include <list>
-#include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 
 #include "core/framework/speculative/suffix_tree.h"
 
@@ -35,16 +36,19 @@ class SuffixDecodingCache final {
   explicit SuffixDecodingCache(int32_t max_tree_depth,
                                int32_t max_cached_requests);
 
-  SuffixTree* start_request(const std::string& req_id,
-                            std::span<const int32_t> prompt_token_ids);
+  void stop_request(int32_t slot, const std::string& req_id);
 
-  void stop_request(const std::string& req_id);
+  void prefill(int32_t slot,
+               const std::string& req_id,
+               std::span<const int32_t> tokens,
+               int32_t response,
+               bool continuation);
 
-  void add_active_response(const std::string& req_id,
-                           std::span<const int32_t> token_ids);
+  void add_active_response(int32_t slot, std::span<const int32_t> token_ids);
 
-  Draft speculate(const std::string& req_id,
-                  std::span<const int32_t> seed_tokens,
+  Draft speculate(int32_t slot,
+                  const std::string& req_id,
+                  int32_t token,
                   int32_t max_tokens);
 
  private:
@@ -53,21 +57,29 @@ class SuffixDecodingCache final {
     std::list<std::string>::iterator order_it;
   };
 
-  void generate_seq_id(const std::string& req_id);
-
-  void maybe_evict_requests();
-
   void evict(const std::string& req_id);
 
   int32_t max_tree_depth_;
   int32_t max_cached_requests_;
 
-  SuffixTree global_tree_;
-  std::unordered_map<std::string, std::unique_ptr<SuffixTree>> local_trees_;
+  class LocalRequest final {
+   public:
+    LocalRequest(const std::string& id, int32_t depth)
+        : id_(id), tree_(depth) {}
+    std::string id_;
+    SuffixTree tree_;
+  };
+  LocalRequest& local_request(int32_t slot,
+                              const std::string& req_id,
+                              std::span<const int32_t> initial,
+                              bool restart = false);
+
+  std::optional<SuffixTree> global_tree_;
+  std::unordered_map<int32_t, LocalRequest> local_trees_;
 
   std::unordered_map<std::string, CacheEntry> req_to_seq_id_;
-  Int32Map<std::string> seq_to_req_id_;
-  int32_t next_seq_id_ = 0;
+  std::unordered_set<int32_t> seq_ids_;
+  uint32_t next_seq_id_ = 0;
 
   std::list<std::string> cache_order_;
 };

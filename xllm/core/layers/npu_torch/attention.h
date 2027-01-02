@@ -45,20 +45,6 @@ class AttentionImpl : public torch::nn::Module {
       KVCache& kv_cache);
 
  private:
-  void prefill_forward(torch::Tensor& query,
-                       torch::Tensor& key,
-                       torch::Tensor& value,
-                       torch::Tensor& output,
-                       const torch::Tensor& k_cache,
-                       const torch::Tensor& v_cache,
-                       const AttentionMetadata& attn_metadata);
-
-  void decoder_forward(torch::Tensor& query,
-                       torch::Tensor& output,
-                       const torch::Tensor& k_cache,
-                       const torch::Tensor& v_cache,
-                       const AttentionMetadata& attn_metadata);
-
   int64_t num_heads_;
   int64_t head_size_;
   float scale_;

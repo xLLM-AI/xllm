@@ -166,7 +166,7 @@ void update_chunked_prefill_plan_info(const AttentionMetadata& attn_meta,
   const int64_t batch_size = attn_meta.paged_kv_last_page_len.size(/*dim=*/0);
   const bool has_query_offsets =
       attn_meta.is_chunked_prefill() ||
-      util::max_query_len(attn_meta.q_cu_seq_lens_host_) > 1;
+      util::has_multi_token_query(attn_meta.q_cu_seq_lens_host_);
   const torch::Tensor qo_indptr_host =
       has_query_offsets
           ? attn_meta.q_cu_seq_lens.cpu()

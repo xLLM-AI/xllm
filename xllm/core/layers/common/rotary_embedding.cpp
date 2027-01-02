@@ -177,7 +177,7 @@ void MRotaryEmbeddingImpl::forward(torch::Tensor& q,
       !mrope_section_.empty() &&
       (attn_metadata.is_prefill() || attn_metadata.is_chunked_prefill() ||
        (positions.dim() == 2 &&
-        util::max_query_len(attn_metadata.q_cu_seq_lens_host_) > 1));
+        util::has_multi_token_query(attn_metadata.q_cu_seq_lens_host_)));
   if (!apply_mrope) {
     torch::Tensor position_ids = positions;
     if (positions.dim() == 2) {

@@ -431,6 +431,7 @@ void MluGraph::prepare_model_graph_metadata(CausalLM* model,
   ModelParams& graph_params = graph_input.mutable_params();
   // Captured metadata must use bucket-shaped tensors.
   const ModelParams& captured = params_.value();
+  graph_params.graph.history_capacity = plan_.history_capacity;
   graph_params.attention.device.kv_seq_lens =
       captured.attention.device.kv_seq_lens;
   graph_params.attention.device.q_cu_seq_lens =
@@ -538,9 +539,7 @@ void MluGraph::update_input_buffer(CausalLM* model,
     ModelParams& graph_params = params_.value();
     graph_params.enable_graph = true;
     graph_params.meta.num_sequences = plan_.layout.padded_num_reqs;
-    if (plan_.history_capacity > 0) {
-      graph_params.meta.kv_max_seq_len = plan_.history_capacity;
-    }
+    graph_params.graph.history_capacity = plan_.history_capacity;
     graph_params.attn_metadata.reset();
     graph_params.num_accepted_tokens =
         plan_.grouped &&

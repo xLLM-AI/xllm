@@ -29,7 +29,6 @@ limitations under the License.
 #include "common/flash_comm1_context.h"
 #include "kernels/ops_api.h"
 #include "layers/npu_torch/deepseek_v4_cp_context.h"
-#include "util/utils.h"
 #include "xllm/core/kernels/npu/xllm_ops/xllm_ops_api.h"
 
 namespace xllm {
@@ -76,6 +75,15 @@ std::optional<torch::Tensor> as_optional(const torch::Tensor& tensor) {
     return std::optional<torch::Tensor>(tensor);
   }
   return std::nullopt;
+}
+
+std::optional<torch::Tensor> ori_kv_offsets(const AttentionMetadata& metadata) {
+  if (!metadata.use_ragged_kv_ && !metadata.use_paged_prefill_) {
+    return std::nullopt;
+  }
+  const auto& dsa = *metadata.dsa_metadata;
+  return as_optional(dsa.v4_cp_context ? dsa.kv_cu_seq_lens
+                                       : dsa.actual_seq_lengths_query);
 }
 
 torch::Tensor get_layer_cache_tensor(
@@ -384,10 +392,10 @@ Dsv4PreprocessOutputs run_dsv4_preprocess_fallback(
 
 }  // namespace
 
-void build_deepseek_v4_sparse_metadata(DSAMetadata& dsa,
+void build_deepseek_v4_sparse_metadata(const AttentionMetadata& metadata,
                                        const ModelArgs& args,
-                                       int64_t local_heads,
-                                       bool is_prefill) {
+                                       int64_t local_heads) {
+  auto& dsa = *metadata.dsa_metadata;
   dsa.c1_metadata = torch::Tensor();
   dsa.c4_metadata = torch::Tensor();
   dsa.c128_metadata = torch::Tensor();
@@ -395,12 +403,11 @@ void build_deepseek_v4_sparse_metadata(DSAMetadata& dsa,
 
   const auto& cu_seqlens_q = dsa.actual_seq_lengths_query;
   const auto& seqused_kv = dsa.actual_seq_lengths_kv;
-  if (!cu_seqlens_q.defined() || !seqused_kv.defined()) {
+  if (!cu_seqlens_q.defined() || !seqused_kv.defined() ||
+      seqused_kv.numel() == 0) {
     return;
   }
-  const auto& cu_seqlens_ori_kv =
-      dsa.v4_cp_context ? dsa.kv_cu_seq_lens : cu_seqlens_q;
-  const std::optional<torch::Tensor> empty_int32 = torch::empty(
+  const auto empty_int32 = torch::empty(
       /*size=*/{0},
       torch::dtype(/*dtype=*/torch::kInt32).device(cu_seqlens_q.device()));
   const int64_t sparse_topk = args.index_topk();
@@ -410,13 +417,10 @@ void build_deepseek_v4_sparse_metadata(DSAMetadata& dsa,
       .num_heads_kv = 1,
       .head_dim = head_dim,
       .cu_seqlens_q = as_optional(cu_seqlens_q),
-      .cu_seqlens_ori_kv =
-          is_prefill ? as_optional(cu_seqlens_ori_kv) : empty_int32,
+      .cu_seqlens_ori_kv = ori_kv_offsets(metadata).value_or(empty_int32),
       .cu_seqlens_cmp_kv = empty_int32,
       .seqused_q = empty_int32,
       .seqused_kv = seqused_kv,
-      .max_seqlen_q = dsa.max_query_len,
-      .max_seqlen_kv = dsa.max_seq_len,
       .sliding_window_ = args.sliding_window(),
       .layout_q = "TND",
       .layout_kv = "PA_ND",
@@ -435,9 +439,7 @@ void build_deepseek_v4_sparse_metadata(DSAMetadata& dsa,
       cu_seqlens_q.dim() > 0 && cu_seqlens_q.size(/*dim=*/0) > 1
           ? cu_seqlens_q.slice(/*dim=*/0, /*start=*/1).clone()
           : dsa.q_seq_lens;
-  const auto& key_lens = dsa.seq_lens.defined() ? dsa.seq_lens : seqused_kv;
-  if (!query_lens.defined() || query_lens.numel() == 0 ||
-      key_lens.numel() == 0) {
+  if (!query_lens.defined() || query_lens.numel() == 0) {
     return;
   }
   kernel::QuantLightningIndexerMetadataParams indexer{
@@ -445,9 +447,7 @@ void build_deepseek_v4_sparse_metadata(DSAMetadata& dsa,
       .num_heads_k = 1,
       .head_dim = args.index_head_dim(),
       .actual_seq_lengths_query = query_lens,
-      .actual_seq_lengths_key = key_lens,
-      .max_seqlen_q = dsa.max_query_len,
-      .max_seqlen_k = dsa.max_seq_len,
+      .actual_seq_lengths_key = seqused_kv,
       .sparse_count = sparse_topk,
       .cmp_ratio = 4,
   };
@@ -667,7 +667,7 @@ torch::Tensor DSAttentionImpl::forward(const AttentionMetadata& metadata,
   // Chunked prefill needs prefix KV, so it reads the persistent SWA cache.
   torch::Tensor ori_kv_for_attn;
   torch::Tensor ori_block_table_for_attn = ori_block_table;
-  if (metadata.is_prefill()) {
+  if (metadata.use_ragged_kv_) {
     const int64_t block_size =
         ori_kv.defined() && ori_kv.dim() > 1 ? ori_kv.size(1) : 128;
     // Under CP `kv` was projected from the gathered global rows, so its request
@@ -745,18 +745,6 @@ torch::Tensor DSAttentionImpl::forward(const AttentionMetadata& metadata,
                              kv_hidden_states);
   }
 
-  std::optional<torch::Tensor> cu_seqlens_ori_kv_for_attn = std::nullopt;
-  if (metadata.is_prefill() || metadata.is_chunked_prefill()) {
-    // Prefill-style sparse metadata uses query cu-seqlens for ori_kv. Without
-    // CP the two coincide (one query row per new kv row); under CP the kv
-    // window is longer than this rank's query block, and it is the window that
-    // describes ori_kv. Must match the cu_seqlens_ori_kv that
-    // build_precomputed_metadata baked into the sparse metadata tiling.
-    cu_seqlens_ori_kv_for_attn =
-        cp_ctx ? as_optional(attn_metadata.kv_cu_seq_lens)
-               : as_optional(attn_metadata.actual_seq_lengths_query);
-  }
-
   kernel::SparseAttnSharedkvParams sparse{
       .q = std::move(q),
       .ori_kv = as_optional(ori_kv_for_attn),
@@ -765,7 +753,7 @@ torch::Tensor DSAttentionImpl::forward(const AttentionMetadata& metadata,
       .ori_block_table = as_optional(ori_block_table_for_attn),
       .cmp_block_table = as_optional(cmp_block_table),
       .cu_seqlens_q = as_optional(attn_metadata.actual_seq_lengths_query),
-      .cu_seqlens_ori_kv = cu_seqlens_ori_kv_for_attn,
+      .cu_seqlens_ori_kv = ori_kv_offsets(metadata),
       .seqused_kv = as_optional(attn_metadata.actual_seq_lengths_kv),
       .sinks = attn_sink_loaded_ ? as_optional(attn_sink_) : std::nullopt,
       .metadata = sparse_metadata,
@@ -778,7 +766,7 @@ torch::Tensor DSAttentionImpl::forward(const AttentionMetadata& metadata,
   auto attn_output = std::get<0>(kernel::sparse_attn_sharedkv(sparse));
 
   // 8) Deferred cache write for full prefill.
-  if (metadata.is_prefill()) {
+  if (metadata.use_ragged_kv_) {
     scatter_by_slot(ori_kv, ori_slot, kv);
   }
 

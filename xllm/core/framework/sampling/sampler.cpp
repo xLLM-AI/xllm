@@ -152,8 +152,6 @@ SampleOutput sample(torch::Tensor& logits, const SamplingParameters& params) {
 
   if (return_logprobs) {
     if (reranker) {
-      constexpr int64_t kNoTokenId = 2152;
-      constexpr int64_t kYesTokenId = 9693;
       logits = torch::stack({logits.select(/*dim=*/1, kNoTokenId),
                              logits.select(/*dim=*/1, kYesTokenId)},
                             /*dim=*/1);

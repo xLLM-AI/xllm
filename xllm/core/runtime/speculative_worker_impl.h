@@ -56,8 +56,7 @@ class SpeculativeWorkerImpl : public WorkerImpl {
  protected:
   SpeculativeWorkerImpl(const ParallelArgs& parallel_args,
                         const torch::Device& device,
-                        const runtime::Options& options,
-                        runtime::Options target_options);
+                        const runtime::Options& options);
 
  public:
   // initialize model, cache manager. blocking call
@@ -126,11 +125,9 @@ class SpeculativeWorkerImpl : public WorkerImpl {
 
   int32_t logical_block_size() const;
   void correct_target_decode_positions(ForwardInput& input) const;
-  std::optional<ForwardOutput> step_target_async(
-      const ForwardInput& input,
-      ForwardInput& processed_input,
-      Stream* prepare_stream,
-      ForwardCompletion completion = ForwardCompletion::CALLER_RETAINS_INPUT);
+  std::optional<ForwardOutput> step_target_async(const ForwardInput& input,
+                                                 ForwardInput& processed_input,
+                                                 Stream* prepare_stream);
 
   // Algorithm-specific virtual methods for subclasses to implement
   virtual std::optional<ForwardOutput> step_prefill(

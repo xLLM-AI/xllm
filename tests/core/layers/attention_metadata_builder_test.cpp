@@ -32,10 +32,10 @@ ModelParams make_params() {
   ModelParams params;
   params.meta.batch_forward_type = BatchForwardType::PREFILL;
   params.meta.num_sequences = 3;
-  params.meta.kv_max_seq_len = 8;
   params.attention.host.q_cu_seq_lens = {0, 1, 2, 3};
   const torch::TensorOptions options =
       torch::TensorOptions().dtype(torch::kInt32).device(torch::kCPU);
+  params.attention.host.kv_seq_lens = {1, 4, 8};
   params.attention.device.kv_seq_lens = torch::tensor({1, 4, 8}, options);
   params.attention.device.q_cu_seq_lens =
       torch::tensor(std::vector<int32_t>{0, 1, 2, 3}, options);
@@ -137,7 +137,6 @@ TEST(AttentionMetadataBuilderTest, MaterializesColdMaskForDummyShard) {
   ModelParams params;
   params.meta.batch_forward_type = BatchForwardType::CHUNKED_PREFILL;
   params.meta.num_sequences = 0;
-  params.meta.kv_max_seq_len = 0;
 
   AttentionMetadata metadata =
       AttentionMetadataBuilder::build(params,
@@ -164,7 +163,6 @@ TEST(AttentionMetadataBuilderTest, BuildsMusaMetadataWithCommonBuilder) {
   ModelParams params;
   params.meta.batch_forward_type = BatchForwardType::DECODE;
   params.meta.num_sequences = 2;
-  params.meta.kv_max_seq_len = 7;
   params.attention.host.q_cu_seq_lens = {0, 1, 2};
   params.attention.host.kv_seq_lens = {3, 7};
 

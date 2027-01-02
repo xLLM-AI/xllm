@@ -23,8 +23,8 @@ import torch
 import xllm_kernel
 from torch import nn
 
-from tests.python.model_config_test_utils import split_parallel_config
-from tests.python.qwen3_5_test_utils import ConstantModule, StateDict, gemma_rms_norm, make_config
+from tests.python.model_config_test_utils import StateDict, split_parallel_config
+from tests.python.qwen3_5_test_utils import ConstantModule, gemma_rms_norm, make_config
 from xllm.python.layers.npu.qwen3_5.attention import NpuQwen3_5Attention
 from xllm.python.layers.qwen3_5.attention import Qwen3_5Attention
 from xllm.python.layers.qwen3_5.common import PartialRotaryEmbedding
@@ -65,9 +65,6 @@ class _IdentityVLDecoder(nn.Module):
         residual: torch.Tensor | None,
         positions: torch.Tensor,
         cos_sin_cache: torch.Tensor,
-        cos: torch.Tensor | None,
-        sin: torch.Tensor | None,
-        mrope_section: list[int] | None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         return hidden, residual
 

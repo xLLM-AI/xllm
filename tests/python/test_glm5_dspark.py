@@ -21,7 +21,7 @@ import pytest
 import torch
 import xllm_kernel
 
-from tests.python.model_config_test_utils import split_parallel_config
+from tests.python.model_config_test_utils import StateDict, split_parallel_config
 from xllm.python.attention.backend import LayerCache
 from xllm.python.model_executor.forward_context import ForwardContext, forward_context
 from xllm.python.model_loader import ParallelLoadContext, ScopedWeightLoader
@@ -70,21 +70,10 @@ def model(monkeypatch: pytest.MonkeyPatch) -> Glm5DSparkForCausalLM:
     result = Glm5DSparkForCausalLM(*split_parallel_config(_config()), torch.device("cpu"))
     torch.manual_seed(17)
     with torch.no_grad():
-        result.model.context_proj.load_weight(torch.randn(8, 16), 0)
+        result.model.context_proj.load_weight(torch.randn(8, 16))
         for parameter in result.parameters():
             parameter.normal_(0, 0.2)
     return result
-
-
-class _StateDict:
-    def __init__(self, tensors: dict[str, torch.Tensor]) -> None:
-        self.tensors = tensors
-
-    def has(self, name: str) -> bool:
-        return name in self.tensors
-
-    def get_tensor(self, name: str) -> torch.Tensor:
-        return self.tensors[name]
 
 
 def test_speculators_config_uses_mla_dimensions_and_nested_rope() -> None:
@@ -110,7 +99,6 @@ def test_speculators_config_uses_mla_dimensions_and_nested_rope() -> None:
         },
         {},
     )
-    config.validate()
     assert config.head_dim == 256
     assert config.n_kv_heads == 1
     assert config.rope_theta == 8000000
@@ -197,9 +185,8 @@ def test_context_writes_compressed_latent_and_rotary_cache_only(
 def test_attention_tp_loads_head_shards_and_replicated_latents(model: Glm5DSparkForCausalLM) -> None:
     tensors = {key: value.detach().clone() for key, value in model.model.layers[0].self_attn.state_dict().items()}
     cfg = Glm5DSparkConfig.from_dict(*split_parallel_config(_config(tp_size=2, tp_rank=1)))
-    cfg.validate()
     attention = Glm5DSparkAttention(cfg, 0, torch.device("cpu"))
-    attention.load_weights(ScopedWeightLoader([_StateDict(tensors)]), ParallelLoadContext(1, 2))
+    attention.load_weights(ScopedWeightLoader([StateDict(tensors)]), ParallelLoadContext(1, 2))
     torch.testing.assert_close(attention.q_a_proj.weight, tensors["q_a_proj.weight"])
     torch.testing.assert_close(attention.kv_a_proj_with_mqa.weight, tensors["kv_a_proj_with_mqa.weight"])
     torch.testing.assert_close(attention.q_b_proj.weight, tensors["q_b_proj.weight"][4:])
@@ -215,7 +202,7 @@ def test_checkpoint_loads_original_mla_and_context_weight_names(model: Glm5DSpar
         tensors[f"layers.{index}.mlp.gate_proj.weight"], tensors[f"layers.{index}.mlp.up_proj.weight"] = fused.chunk(2)
     tensors["embed_tokens.weight"] = torch.randn(16, 8)
     tensors["lm_head.weight"] = torch.randn(16, 8)
-    model.load_weights([_StateDict(tensors)])
+    model.load_weights([StateDict(tensors)])
     torch.testing.assert_close(model.model.context_projection_weight, tensors["context_proj.weight"])
     torch.testing.assert_close(model.model.context_norm.weight, tensors["context_norm.weight"])
     torch.testing.assert_close(model.model.embed_tokens.weight, tensors["embed_tokens.weight"])

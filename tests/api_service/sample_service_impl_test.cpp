@@ -179,7 +179,6 @@ TEST(SampleServiceImplTest, BuildRequestParamsAndEmptyResponseForSelectorMiss) {
   EXPECT_TRUE(params.logprobs);
   EXPECT_EQ(params.top_logprobs,
             sample_service_internal::kDefaultSampleLogprobs);
-  EXPECT_TRUE(params.is_sample_request);
   EXPECT_TRUE(params.sample_slots.empty());
   EXPECT_FALSE(params.request_id.empty());
 
@@ -215,7 +214,6 @@ TEST(SampleServiceImplTest,
   EXPECT_EQ(params.request_id, "sample-explicit");
   EXPECT_TRUE(params.logprobs);
   EXPECT_EQ(params.top_logprobs, 4);
-  EXPECT_TRUE(params.is_sample_request);
   ASSERT_EQ(params.sample_slots.size(), 2);
   EXPECT_EQ(params.sample_slots[0].request_id, "sample-explicit");
   EXPECT_EQ(params.sample_slots[0].sample_id, 0);

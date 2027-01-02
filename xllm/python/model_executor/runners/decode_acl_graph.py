@@ -217,7 +217,7 @@ class DecodeAclGraphRunner(AclGraphRunner):
         )
 
     @torch.inference_mode()
-    def _capture_kv_write_variants(self, metadata: AttentionMetadata) -> None:
+    def _capture_context_kv_variants(self, metadata: AttentionMetadata) -> None:
         weight = getattr(self.model, "context_projection_weight", None)
         if weight is None:
             return
@@ -248,6 +248,32 @@ class DecodeAclGraphRunner(AclGraphRunner):
                 self._graphs[rows] = entry
                 logger.info("Python context KV ACL graph captured: model=%s rows=%d", type(self.model).__name__, rows)
         caller_stream.wait_stream(stream)
+
+    def run_proposal(
+        self,
+        logits: torch.Tensor,
+        anchors: torch.Tensor,
+        propose: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
+    ) -> torch.Tensor:
+        batch_size, steps, vocab = logits.shape
+        bucket = 1 << (batch_size - 1).bit_length()
+        key = ("proposal", bucket, steps, vocab)
+        entry = self._graphs.get(key)
+        if entry is None:
+            with device_capture_lock(self.device):
+                caller = torch.npu.current_stream(self.device)
+                self._stream.wait_stream(caller)
+                entry = AclGraphEntry()
+                with torch.npu.stream(self._stream):
+                    entry.static_tensor_inputs = (logits.new_zeros((bucket, steps, vocab)), anchors.new_zeros(bucket))
+                    self._capture(entry, lambda batch: propose(*batch.static_tensor_inputs), private_pool=True)
+                caller.wait_stream(self._stream)
+                self._graphs[key] = entry
+        static_logits, static_anchors = entry.static_tensor_inputs
+        static_logits[:batch_size].copy_(logits)
+        static_anchors[:batch_size].copy_(anchors)
+        entry.graph.replay()
+        return cast("torch.Tensor", entry.static_output)[:batch_size]
 
     @torch.inference_mode()
     def replay_context_kv(
@@ -318,7 +344,7 @@ class DecodeAclGraphRunner(AclGraphRunner):
         if self._fixed_dp_graph_layout and not token_only:
             raise ValueError("Fixed DP graphs require token-only decode inputs")
         if is_graph_warmup:
-            self._capture_kv_write_variants(metadata)
+            self._capture_context_kv_variants(metadata)
         backend = self.attention_backend
         if not batch_size or not getattr(backend, "moe_graph_capturable", True):
             return None

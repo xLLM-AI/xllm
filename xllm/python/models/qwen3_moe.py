@@ -36,13 +36,13 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any, cast
+from typing import Any
 
 import torch
 import torch.nn as nn
 import xllm_kernel
 
-from xllm.python.layers import ColumnParallelLinear, GatedMLP, RMSNorm
+from xllm.python.layers import ColumnParallelLinear
 from xllm.python.layers.moe_parallel import dp_gather_tokens, reduce_and_scatter
 from xllm.python.model_loader import (
     ParallelLoadContext,
@@ -51,7 +51,7 @@ from xllm.python.model_loader import (
     load_causal_lm_weights,
 )
 from xllm.python.models.base import PyModelBase, pick_config_value
-from xllm.python.models.qwen3 import Qwen3Attention, Qwen3Config, Qwen3Model
+from xllm.python.models.qwen3 import Qwen3Config, Qwen3DecoderLayer, Qwen3Model
 
 
 @dataclass
@@ -245,56 +245,10 @@ class Qwen3MoeSparseBlock(nn.Module):
             del staged
 
 
-class Qwen3MoeDecoderLayer(nn.Module):
-    """Qwen3's decoder layer with routed experts in place of the dense FFN."""
-
-    def __init__(
-        self,
-        cfg: Qwen3MoeConfig,
-        layer_id: int,
-        device: torch.device,
-    ) -> None:
-        super().__init__()
-        dtype = cfg.dtype
-        self.layer_id = layer_id
-        self.input_layernorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, dtype=dtype, device=device)
-        self.self_attn = Qwen3Attention(cfg, layer_id, device)
-        self.post_attention_layernorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, dtype=dtype, device=device)
-        self.is_moe = cfg.is_moe_layer(layer_id)
-        self.mlp: nn.Module = (
-            Qwen3MoeSparseBlock(cfg, device)
-            if self.is_moe
-            else GatedMLP(cfg.hidden_size, cfg.intermediate_size, cfg.tp_size, dtype, device)
-        )
-
-    def forward(
-        self,
-        hidden: torch.Tensor,
-        residual: torch.Tensor | None,
-        positions: torch.Tensor,
-        cos_sin_cache: torch.Tensor,
-        cos: torch.Tensor | None,
-        sin: torch.Tensor | None,
-        mrope_section: list[int] | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        if residual is None:
-            residual = hidden
-            hidden = self.input_layernorm(hidden)
-        else:
-            hidden, residual = self.input_layernorm(hidden, residual)
-
-        hidden = self.self_attn(positions, hidden, cos_sin_cache, cos, sin, mrope_section)
-
-        hidden, residual = self.post_attention_layernorm(hidden, residual)
-        hidden = self.mlp(hidden)
-        return hidden, residual
-
-    def load_weights(self, weights: ScopedWeightLoader, context: ParallelLoadContext) -> None:
-        weights.load_tensor(self.input_layernorm.weight, "input_layernorm.weight")
-        weights.load_tensor(self.post_attention_layernorm.weight, "post_attention_layernorm.weight")
-        self.self_attn.load_weights(weights.with_prefix("self_attn."), context)
-        self.mlp.load_weights(weights.with_prefix("mlp."), context)
-        self.mlp.process_weights_after_loading()
+class Qwen3MoeDecoderLayer(Qwen3DecoderLayer):
+    def __init__(self, cfg: Qwen3MoeConfig, layer_id: int, device: torch.device) -> None:
+        mlp = Qwen3MoeSparseBlock(cfg, device) if cfg.is_moe_layer(layer_id) else None
+        super().__init__(cfg, layer_id, device, mlp)
 
 
 class Qwen3MoeForCausalLM(PyModelBase):
@@ -317,7 +271,7 @@ class Qwen3MoeForCausalLM(PyModelBase):
         self.model = Qwen3Model(  # pyright: ignore[reportIncompatibleVariableOverride]
             self.cfg,
             device,
-            decoder_layer_type=cast(Any, Qwen3MoeDecoderLayer),
+            decoder_layer_type=Qwen3MoeDecoderLayer,
         )
         self.lm_head = None
         if not config.get("embedding_mode", False):

@@ -34,7 +34,6 @@ limitations under the License.
 #include "core/kv_cache/layout/kv_cache_shape.h"
 #include "core/platform/device.h"
 #include "core/platform/platform.h"
-#include "core/runtime/dflash_worker_impl.h"
 #include "core/runtime/llm_worker_impl.h"
 #include "core/runtime/mtp_worker_impl.h"
 #include "core/runtime/options.h"
@@ -64,33 +63,14 @@ ModelArgs make_model_args(const std::string& model_type,
 KVCacheShape make_cache_shape(const ModelArgs& model_args) {
   KVCacheCapacity capacity;
   capacity.n_blocks(kBlockCount).block_size(kBlockSize);
+  const auto& ratios = model_args.compress_ratios();
+  if (!ratios.empty()) {
+    capacity.swa_count(kBlockCount)
+        .c4_count(std::ranges::count(ratios, /*value=*/4) ? kBlockCount : 0)
+        .c128_count(std::ranges::count(ratios, /*value=*/128) ? kBlockCount
+                                                              : 0);
+  }
   return KVCacheShape(capacity, model_args, /*world_size=*/1);
-}
-
-KVCacheShape make_dsv4_cache_shape(const ModelArgs& model_args,
-                                   int64_t c4_count,
-                                   int64_t c128_count) {
-  KVCacheCapacity capacity;
-  capacity.n_blocks(kBlockCount)
-      .block_size(kBlockSize)
-      .swa_count(kBlockCount)
-      .c4_count(c4_count)
-      .c128_count(c128_count);
-  return KVCacheShape(capacity, model_args, /*world_size=*/1);
-}
-
-runtime::Options make_runtime_options(double host_blocks_factor) {
-  runtime::Options options;
-  options.model_id("test_target")
-      .draft_model_path(/*value=*/"test_draft")
-      .block_size(kBlockSize)
-      .num_speculative_tokens(1)
-      .host_blocks_factor(host_blocks_factor)
-      .layers_wise_copy_batchs(1)
-      .world_size(1)
-      .dp_size(1)
-      .cp_size(1);
-  return options;
 }
 
 class CacheAllocationModel final : public CausalLM {
@@ -257,55 +237,15 @@ class TestMTPWorker final : public MTPWorkerImpl {
     draft_impl_ = std::move(draft);
   }
 
-  void prepare_hierarchy_transfers() { prepare_hierarchy_kv_transfers(); }
+  using DraftModelSpecWorkerImpl::finalize_hierarchy_kv_transfers;
+  using DraftModelSpecWorkerImpl::prepare_hierarchy_kv_transfers;
 
-  void finalize_hierarchy_transfers() { finalize_hierarchy_kv_transfers(); }
-
-  std::shared_ptr<HierarchyKVTransfer> target_transfer_owner() const {
-    return get_hierarchy_kv_transfer();
-  }
-
-  std::shared_ptr<HierarchyKVTransfer> target_worker_transfer() const {
-    return impl_->get_hierarchy_kv_transfer();
-  }
-
-  std::shared_ptr<HierarchyKVTransfer> draft_worker_transfer() const {
-    return draft_impl_->get_hierarchy_kv_transfer();
-  }
-
-  void block_outer_executor(std::promise<void>* started,
+  void block_outer_executor(std::promise<void>& started,
                             std::shared_future<void> release) {
-    CHECK(started != nullptr);
-    threadpool_.schedule([started, release = std::move(release)]() mutable {
-      started->set_value();
+    threadpool_.schedule([&started, release = std::move(release)]() {
+      started.set_value();
       release.wait();
     });
-  }
-};
-
-class TestDFlashWorker final : public DFlashWorkerImpl {
- public:
-  TestDFlashWorker(const ParallelArgs& parallel_args,
-                   const torch::Device& device,
-                   const runtime::Options& options)
-      : DFlashWorkerImpl(parallel_args, device, options) {}
-
-  void replace_transfer_workers(std::unique_ptr<LLMWorkerImpl> target,
-                                std::unique_ptr<LLMWorkerImpl> draft) {
-    impl_ = std::move(target);
-    draft_impl_ = std::move(draft);
-  }
-
-  std::shared_ptr<HierarchyKVTransfer> transfer_owner() const {
-    return get_hierarchy_kv_transfer();
-  }
-
-  std::shared_ptr<HierarchyKVTransfer> target_worker_transfer() const {
-    return impl_->get_hierarchy_kv_transfer();
-  }
-
-  std::shared_ptr<HierarchyKVTransfer> draft_worker_transfer() const {
-    return draft_impl_->get_hierarchy_kv_transfer();
   }
 };
 
@@ -315,7 +255,22 @@ class MTPHostOffloadTest : public ::testing::Test {
     if (Platform::device_count() < 1) {
       GTEST_SKIP() << "An accelerator is required for MTP host offload tests.";
     }
+    device_.emplace(/*device_index=*/0);
+    device_->set_device();
+    device_->init_device_context();
+    options_.model_id(/*value=*/"test_target")
+        .draft_model_path(/*value=*/"test_draft")
+        .block_size(kBlockSize)
+        .num_speculative_tokens(/*value=*/1)
+        .host_blocks_factor(/*value=*/2.0)
+        .layers_wise_copy_batchs(/*value=*/1);
   }
+
+  std::optional<Device> device_;
+  const ParallelArgs parallel_args_{/*rank=*/0,
+                                    /*world_size=*/1,
+                                    /*process_group=*/nullptr};
+  runtime::Options options_;
 };
 
 TEST(SpeculativeDraftKVCacheShapeTest, ReusesGroupedTargetPoolCounts) {
@@ -345,12 +300,6 @@ TEST(SpeculativeDraftKVCacheShapeTest, ReusesGroupedTargetPoolCounts) {
 }
 
 TEST_F(MTPHostOffloadTest, BindsAndReleasesUnifiedTransferOwner) {
-  Device device(/*device_index=*/0);
-  device.set_device();
-  device.init_device_context();
-  const ParallelArgs parallel_args(
-      /*rank=*/0, /*world_size=*/1, /*process_group=*/nullptr);
-  const runtime::Options options = make_runtime_options(2.0);
   const ModelArgs target_model_args =
       make_model_args("test_target", /*layer_count=*/2, /*head_dim=*/8);
   const ModelArgs draft_model_args =
@@ -361,17 +310,17 @@ TEST_F(MTPHostOffloadTest, BindsAndReleasesUnifiedTransferOwner) {
 
   {
     auto worker = std::make_unique<TestMTPWorker>(
-        parallel_args, device.unwrap(), options);
+        parallel_args_, device_->unwrap(), options_);
     auto target = std::make_unique<HierarchyTransferTestWorker>(
-        parallel_args, device.unwrap(), options, target_model_args);
+        parallel_args_, device_->unwrap(), options_, target_model_args);
     auto draft = std::make_unique<HierarchyTransferTestWorker>(
-        parallel_args, device.unwrap(), options, draft_model_args);
+        parallel_args_, device_->unwrap(), options_, draft_model_args);
     HierarchyTransferTestWorker* target_ptr = target.get();
     HierarchyTransferTestWorker* draft_ptr = draft.get();
 
     worker->replace_transfer_workers(std::move(target), std::move(draft));
-    worker->prepare_hierarchy_transfers();
-    worker->prepare_hierarchy_transfers();
+    worker->prepare_hierarchy_kv_transfers();
+    worker->prepare_hierarchy_kv_transfers();
 
     ASSERT_NE(target_ptr->get_hierarchy_kv_transfer(), nullptr);
     ASSERT_NE(draft_ptr->get_hierarchy_kv_transfer(), nullptr);
@@ -386,18 +335,13 @@ TEST_F(MTPHostOffloadTest, BindsAndReleasesUnifiedTransferOwner) {
         target_ptr->get_hierarchy_kv_transfer()->registration_finalized());
     EXPECT_FALSE(
         draft_ptr->get_hierarchy_kv_transfer()->registration_finalized());
-    worker->finalize_hierarchy_transfers();
-    worker->finalize_hierarchy_transfers();
+    worker->finalize_hierarchy_kv_transfers();
+    worker->finalize_hierarchy_kv_transfers();
 
-    std::shared_ptr<HierarchyKVTransfer> target_owner =
-        worker->target_transfer_owner();
-    std::shared_ptr<HierarchyKVTransfer> target_worker_transfer =
-        worker->target_worker_transfer();
-    std::shared_ptr<HierarchyKVTransfer> draft_worker_transfer =
-        worker->draft_worker_transfer();
+    const auto target_owner = worker->get_hierarchy_kv_transfer();
     ASSERT_NE(target_owner, nullptr);
-    EXPECT_EQ(target_owner.get(), target_worker_transfer.get());
-    EXPECT_EQ(target_owner.get(), draft_worker_transfer.get());
+    EXPECT_EQ(target_owner, target_ptr->get_hierarchy_kv_transfer());
+    EXPECT_EQ(target_owner, draft_ptr->get_hierarchy_kv_transfer());
     EXPECT_TRUE(target_owner->registration_finalized());
     transfer_lifetime = target_owner;
   }
@@ -405,45 +349,31 @@ TEST_F(MTPHostOffloadTest, BindsAndReleasesUnifiedTransferOwner) {
   EXPECT_TRUE(transfer_lifetime.expired());
 }
 
-TEST_F(MTPHostOffloadTest, DFlashUsesSpeculativeHierarchyTransferLifecycle) {
-  Device device(/*device_index=*/0);
-  device.set_device();
-  device.init_device_context();
-  const ParallelArgs parallel_args(
-      /*rank=*/0, /*world_size=*/1, /*process_group=*/nullptr);
-  runtime::Options options = make_runtime_options(2.0);
-  options.speculative_algorithm("DFlash");
-  const ModelArgs model_args =
-      make_model_args("test_dflash", /*layer_count=*/2, /*head_dim=*/8);
+TEST_F(MTPHostOffloadTest, AllocationFinalizesSharedTransfer) {
+  const ModelArgs model_args = make_model_args(
+      /*model_type=*/"test_target", /*layer_count=*/2, /*head_dim=*/8);
   const KVCacheShape cache_shape = make_cache_shape(model_args);
-  std::weak_ptr<HierarchyKVTransfer> transfer_lifetime;
+  TestMTPWorker worker(parallel_args_, device_->unwrap(), options_);
+  auto target = std::make_unique<HierarchyTransferTestWorker>(
+      parallel_args_, device_->unwrap(), options_, model_args);
+  auto draft = std::make_unique<HierarchyTransferTestWorker>(
+      parallel_args_, device_->unwrap(), options_, model_args);
+  target->mark_loaded();
+  draft->mark_loaded();
+  worker.replace_transfer_workers(std::move(target), std::move(draft));
 
-  {
-    auto worker = std::make_unique<TestDFlashWorker>(
-        parallel_args, device.unwrap(), options);
-    auto target = std::make_unique<HierarchyTransferTestWorker>(
-        parallel_args, device.unwrap(), options, model_args);
-    auto draft = std::make_unique<HierarchyTransferTestWorker>(
-        parallel_args, device.unwrap(), options, model_args);
-    target->mark_loaded();
-    draft->mark_loaded();
-    worker->replace_transfer_workers(std::move(target), std::move(draft));
-
-    const auto layout = try_create_worker_cache_layout(
-        model_args, options, parallel_args, cache_shape, torch::kFloat32);
-    ASSERT_TRUE(layout);
-    const auto draft_cache = std::make_shared<KVCacheAllocation>(
-        KVCacheAllocation{cache_shape, layout});
-    ASSERT_TRUE(worker->allocate_kv_cache({cache_shape, layout, draft_cache}));
-    std::shared_ptr<HierarchyKVTransfer> transfer = worker->transfer_owner();
-    ASSERT_NE(transfer, nullptr);
-    EXPECT_EQ(transfer.get(), worker->target_worker_transfer().get());
-    EXPECT_EQ(transfer.get(), worker->draft_worker_transfer().get());
-    EXPECT_TRUE(transfer->registration_finalized());
-    transfer_lifetime = transfer;
-  }
-
-  EXPECT_TRUE(transfer_lifetime.expired());
+  const auto layout = try_create_worker_cache_layout(model_args,
+                                                     options_,
+                                                     parallel_args_,
+                                                     cache_shape,
+                                                     /*dtype=*/torch::kFloat32);
+  ASSERT_TRUE(layout);
+  const auto draft_cache = std::make_shared<KVCacheAllocation>(
+      KVCacheAllocation{cache_shape, layout});
+  ASSERT_TRUE(worker.allocate_kv_cache({cache_shape, layout, draft_cache}));
+  const auto transfer = worker.get_hierarchy_kv_transfer();
+  ASSERT_NE(transfer, nullptr);
+  EXPECT_TRUE(transfer->registration_finalized());
 }
 
 class TestSuffixWorker final : public SuffixWorkerImpl {
@@ -457,30 +387,25 @@ class TestSuffixWorker final : public SuffixWorkerImpl {
 
 TEST_F(MTPHostOffloadTest, SuffixRestoresTheTargetWithoutADraftCache) {
   constexpr uint64_t kBatchId = 93;
-  Device device(/*device_index=*/0);
-  device.set_device();
-  device.init_device_context();
-  const ParallelArgs parallel_args(
-      /*rank=*/0, /*world_size=*/1, /*process_group=*/nullptr);
-  auto options = make_runtime_options(2.0);
-  options.speculative_algorithm("Suffix").draft_model_path(std::nullopt);
+  options_.speculative_algorithm(/*value=*/"Suffix")
+      .draft_model_path(std::nullopt);
   const auto args =
       make_model_args("test_target", /*layer_count=*/2, /*head_dim=*/8);
   const auto shape = make_cache_shape(args);
   const auto layout = try_create_worker_cache_layout(
-      args, options, parallel_args, shape, torch::kFloat32);
+      args, options_, parallel_args_, shape, /*dtype=*/torch::kFloat32);
   ASSERT_TRUE(layout);
 
-  TestSuffixWorker worker(parallel_args, device.unwrap(), options);
+  TestSuffixWorker worker(parallel_args_, device_->unwrap(), options_);
   auto target = std::make_unique<HierarchyTransferTestWorker>(
-      parallel_args, device.unwrap(), options, args);
+      parallel_args_, device_->unwrap(), options_, args);
   auto* cache = target.get();
   target->mark_loaded();
   worker.replace_target(std::move(target));
   ASSERT_TRUE(worker.allocate_kv_cache({shape, layout}));
   cache->fill_block(/*block_id=*/0, /*value=*/7.0);
   cache->zero_block(/*block_id=*/1);
-  ASSERT_EQ(device.synchronize_default_stream(), 0);
+  ASSERT_EQ(device_->synchronize_default_stream(), 0);
 
   BlockTransferInfo offload(/*src_block_id=*/0, /*dst_block_id=*/0);
   offload.block_type = BlockType::KV;
@@ -508,36 +433,30 @@ TEST_F(MTPHostOffloadTest, UnifiedTransferRoundTripUsesSharedSynchronizer) {
   constexpr uint64_t kBatchId = 91;
   constexpr int64_t kSourceBlockId = 0;
   constexpr int64_t kDestinationBlockId = 1;
-  Device device(/*device_index=*/0);
-  device.set_device();
-  device.init_device_context();
-  const ParallelArgs parallel_args(
-      /*rank=*/0, /*world_size=*/1, /*process_group=*/nullptr);
-  const runtime::Options options = make_runtime_options(2.0);
   const ModelArgs target_model_args =
       make_model_args("test_target", /*layer_count=*/2, /*head_dim=*/8);
   const ModelArgs draft_model_args =
       make_model_args("test_draft", /*layer_count=*/1, /*head_dim=*/4);
   const KVCacheShape target_shape = make_cache_shape(target_model_args);
   const KVCacheShape draft_shape = make_cache_shape(draft_model_args);
-  TestMTPWorker worker(parallel_args, device.unwrap(), options);
+  TestMTPWorker worker(parallel_args_, device_->unwrap(), options_);
   auto target = std::make_unique<HierarchyTransferTestWorker>(
-      parallel_args, device.unwrap(), options, target_model_args);
+      parallel_args_, device_->unwrap(), options_, target_model_args);
   auto draft = std::make_unique<HierarchyTransferTestWorker>(
-      parallel_args, device.unwrap(), options, draft_model_args);
+      parallel_args_, device_->unwrap(), options_, draft_model_args);
   HierarchyTransferTestWorker* target_ptr = target.get();
   HierarchyTransferTestWorker* draft_ptr = draft.get();
   worker.replace_transfer_workers(std::move(target), std::move(draft));
-  worker.prepare_hierarchy_transfers();
+  worker.prepare_hierarchy_kv_transfers();
   target_ptr->initialize_hierarchy_cache(target_shape);
   draft_ptr->initialize_hierarchy_cache(draft_shape);
-  worker.finalize_hierarchy_transfers();
+  worker.finalize_hierarchy_kv_transfers();
 
   target_ptr->fill_block(kSourceBlockId, /*value=*/3.0);
   draft_ptr->fill_block(kSourceBlockId, /*value=*/13.0);
   target_ptr->zero_block(kDestinationBlockId);
   draft_ptr->zero_block(kDestinationBlockId);
-  ASSERT_EQ(device.synchronize_default_stream(), 0);
+  ASSERT_EQ(device_->synchronize_default_stream(), 0);
 
   BlockTransferInfo offload_info(kSourceBlockId, /*dst_block_id=*/0);
   offload_info.block_type = BlockType::KV;
@@ -575,36 +494,30 @@ TEST_F(MTPHostOffloadTest, UnifiedTransferRoundTripUsesSharedSynchronizer) {
 TEST_F(MTPHostOffloadTest, D2HUsesSpeculativeWorkerExecutor) {
   constexpr uint64_t kBatchId = 84;
   constexpr int64_t kSourceBlockId = 0;
-  Device device(/*device_index=*/0);
-  device.set_device();
-  device.init_device_context();
-  const ParallelArgs parallel_args(
-      /*rank=*/0, /*world_size=*/1, /*process_group=*/nullptr);
-  runtime::Options options = make_runtime_options(2.0);
-  options.enable_schedule_overlap(true);
+  options_.enable_schedule_overlap(/*value=*/true);
   const ModelArgs target_model_args =
       make_model_args("test_target", /*layer_count=*/2, /*head_dim=*/8);
   const ModelArgs draft_model_args =
       make_model_args("test_draft", /*layer_count=*/1, /*head_dim=*/4);
   const KVCacheShape target_shape = make_cache_shape(target_model_args);
   const KVCacheShape draft_shape = make_cache_shape(draft_model_args);
-  TestMTPWorker worker(parallel_args, device.unwrap(), options);
+  TestMTPWorker worker(parallel_args_, device_->unwrap(), options_);
   auto target = std::make_unique<ImmediateHierarchyTransferTestWorker>(
-      parallel_args, device.unwrap(), options, target_model_args);
+      parallel_args_, device_->unwrap(), options_, target_model_args);
   auto draft = std::make_unique<HierarchyTransferTestWorker>(
-      parallel_args, device.unwrap(), options, draft_model_args);
+      parallel_args_, device_->unwrap(), options_, draft_model_args);
   ImmediateHierarchyTransferTestWorker* target_ptr = target.get();
   HierarchyTransferTestWorker* draft_ptr = draft.get();
   worker.replace_transfer_workers(std::move(target), std::move(draft));
-  worker.prepare_hierarchy_transfers();
+  worker.prepare_hierarchy_kv_transfers();
   target_ptr->initialize_hierarchy_cache(target_shape);
   draft_ptr->initialize_hierarchy_cache(draft_shape);
-  worker.finalize_hierarchy_transfers();
+  worker.finalize_hierarchy_kv_transfers();
 
   std::promise<void> blocker_started;
   std::future<void> blocker_started_future = blocker_started.get_future();
   std::promise<void> release_blocker;
-  worker.block_outer_executor(&blocker_started,
+  worker.block_outer_executor(blocker_started,
                               release_blocker.get_future().share());
   blocker_started_future.get();
 
@@ -627,12 +540,6 @@ TEST_F(MTPHostOffloadTest, Dsv4DraftSkipsUnsupportedCompressedBlockTypes) {
   constexpr uint64_t kBatchId = 92;
   constexpr int64_t kSourceBlockId = 0;
   constexpr int64_t kDestinationBlockId = 1;
-  Device device(/*device_index=*/0);
-  device.set_device();
-  device.init_device_context();
-  const ParallelArgs parallel_args(
-      /*rank=*/0, /*world_size=*/1, /*process_group=*/nullptr);
-  const runtime::Options options = make_runtime_options(2.0);
 
   ModelArgs target_model_args =
       make_model_args("deepseek_v4", /*layer_count=*/3, /*head_dim=*/8);
@@ -644,23 +551,21 @@ TEST_F(MTPHostOffloadTest, Dsv4DraftSkipsUnsupportedCompressedBlockTypes) {
   draft_model_args.index_head_dim(4)
       .sliding_window(kBlockSize)
       .compress_ratios({1});
-  const KVCacheShape target_shape = make_dsv4_cache_shape(
-      target_model_args, /*c4_count=*/kBlockCount, /*c128_count=*/kBlockCount);
-  const KVCacheShape draft_shape =
-      make_dsv4_cache_shape(draft_model_args, /*c4_count=*/0, /*c128_count=*/0);
+  const KVCacheShape target_shape = make_cache_shape(target_model_args);
+  const KVCacheShape draft_shape = make_cache_shape(draft_model_args);
 
-  TestMTPWorker worker(parallel_args, device.unwrap(), options);
+  TestMTPWorker worker(parallel_args_, device_->unwrap(), options_);
   auto target = std::make_unique<HierarchyTransferTestWorker>(
-      parallel_args, device.unwrap(), options, target_model_args);
+      parallel_args_, device_->unwrap(), options_, target_model_args);
   auto draft = std::make_unique<HierarchyTransferTestWorker>(
-      parallel_args, device.unwrap(), options, draft_model_args);
+      parallel_args_, device_->unwrap(), options_, draft_model_args);
   HierarchyTransferTestWorker* target_ptr = target.get();
   HierarchyTransferTestWorker* draft_ptr = draft.get();
   worker.replace_transfer_workers(std::move(target), std::move(draft));
-  worker.prepare_hierarchy_transfers();
+  worker.prepare_hierarchy_kv_transfers();
   target_ptr->initialize_hierarchy_cache(target_shape);
   draft_ptr->initialize_hierarchy_cache(draft_shape);
-  worker.finalize_hierarchy_transfers();
+  worker.finalize_hierarchy_kv_transfers();
 
   const std::vector<BlockType> block_types = {
       BlockType::SWA, BlockType::C4, BlockType::C128};
@@ -683,7 +588,7 @@ TEST_F(MTPHostOffloadTest, Dsv4DraftSkipsUnsupportedCompressedBlockTypes) {
     load_info.back().block_type = block_type;
     load_info.back().transfer_type = TransferType::H2D;
   }
-  ASSERT_EQ(device.synchronize_default_stream(), 0);
+  ASSERT_EQ(device_->synchronize_default_stream(), 0);
 
   EXPECT_EQ(worker.transfer_kv_blocks(kBatchId, offload_info),
             block_types.size());

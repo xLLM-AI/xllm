@@ -259,9 +259,6 @@ class BatchInputMeta {
   BatchForwardType batch_forward_type;
   int32_t num_sequences = 0;
   int32_t actual_num_sequences = 0;
-  int32_t q_max_seq_len = 0;
-  int32_t kv_max_seq_len = 0;
-  int32_t num_speculative_tokens = 0;
   std::optional<std::vector<uint8_t>> is_prefilling_;
   SwaReplayInput swa_replay;
   uint64_t batch_id = 0;
@@ -440,6 +437,9 @@ class GraphInput final {
  public:
   torch::Tensor attn_mask;
   torch::Tensor tiling_data;
+#if defined(USE_MLU)
+  int64_t history_capacity = 0;
+#endif
 #if defined(USE_NPU)
   torch::Tensor paged_attention_mask;
   std::shared_ptr<npu::AclGraphTaskUpdateContext> acl_graph_task_update_context;
@@ -449,6 +449,9 @@ class GraphInput final {
   GraphInput to(const torch::Device& device) const {
     GraphInput out;
     out.attn_mask = safe_to(attn_mask, device, true);
+#if defined(USE_MLU)
+    out.history_capacity = history_capacity;
+#endif
     out.tiling_data = safe_to(tiling_data, device, true);
 #if defined(USE_NPU)
     out.paged_attention_mask =

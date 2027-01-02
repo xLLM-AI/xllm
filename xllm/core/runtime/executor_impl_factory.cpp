@@ -35,6 +35,8 @@ limitations under the License.
 
 namespace xllm {
 
+REGISTER_EXECUTOR(/*executor_type=*/"python", PyExecutorImpl);
+
 ExecutorImplFactory& ExecutorImplFactory::get_instance() {
   static ExecutorImplFactory instance;
   return instance;

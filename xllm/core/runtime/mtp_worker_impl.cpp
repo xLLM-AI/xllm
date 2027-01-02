@@ -144,7 +144,6 @@ runtime::Options MTPWorkerImpl::draft_options(const runtime::Options& options) {
   if (KVCacheConfig::get_instance().enable_vmm_kvcache()) {
     draft_options.model_id(options.model_id() + "::mtp_draft");
   }
-  draft_options.enable_graph_aux_hidden_states(/*value=*/true);
   return draft_options;
 }
 
@@ -204,6 +203,11 @@ bool MTPWorkerImpl::init_model(const std::string& model_weights_path,
 
   if (draft_impl_->get_status() == WorkerImpl::Status::LOADED) {
     const auto& target_args = context_.get_model_args();
+    draft_vocab_map_ = DraftVocabMapping(
+        draft_impl_->get_causal_lm()->d2t(),
+        draft_impl_->context_.get_model_args().draft_vocab_size(),
+        target_args.vocab_size(),
+        device_);
     if (draft_impl_->options().enable_graph() && Platform::is_npu() &&
         device_.unwrap().is_privateuseone() &&
         options_.npu_kernel_backend() == "TORCH" &&
@@ -390,8 +394,10 @@ std::optional<ForwardOutput> MTPWorkerImpl::step_prefill(
   CHECK_LE(static_cast<size_t>(num_tokens), token_ids.size())
       << "MTP prefill query lengths exceed the input token count";
 
-  const bool has_sampled_requests = input.sampling_params.num_sample_seqs() > 0;
-  if (has_sampled_requests) {
+  const int64_t num_samples = input.sampling_params.num_sample_seqs();
+  if (num_samples) {
+    CHECK_EQ(embedding.embedding_ids.size(), static_cast<size_t>(num_samples));
+    CHECK_EQ(embedding.request_ids.size(), embedding.embedding_ids.size());
     CHECK_EQ(
         static_cast<size_t>(std::ranges::count(extra_token_ids, /*value=*/-1)),
         embedding.embedding_ids.size())
@@ -406,7 +412,18 @@ std::optional<ForwardOutput> MTPWorkerImpl::step_prefill(
 
   ForwardInputs forward_inputs;
   forward_inputs.draft_forward_inputs.resize(/*count=*/1);
-  auto output = run_target_prefill(input, forward_inputs.target_forward_input);
+  ForwardOutput output;
+  {
+    AUTO_COUNTER(speculative_execution_latency_seconds_target);
+    output =
+        step_target_async(
+            input, forward_inputs.target_forward_input, prepare_stream_.get())
+            .value();
+    if (num_samples) {
+      CHECK(output.sample_output.next_tokens.sizes().equals({num_samples}))
+          << "prefill requires one target token per sampled row";
+    }
+  }
 
   const auto& embeddings = output.sample_output.embeddings;
   if (embeddings.defined()) {
@@ -439,7 +456,7 @@ std::optional<ForwardOutput> MTPWorkerImpl::step_prefill(
           token_ids.data() + start + 1, end - start - 1, shifted_ids + start);
       shifted_ids[end - 1] = extra_token_ids[row];
     }
-    if (!has_sampled_requests) {
+    if (!num_samples) {
       prefill_input.token_ids = safe_to(prefill_input.token_ids_host,
                                         prefill_input.positions.options(),
                                         /*non_blocking=*/true);
@@ -447,13 +464,13 @@ std::optional<ForwardOutput> MTPWorkerImpl::step_prefill(
     prefill_input.runtime.metadata_ready_event =
         prepare_stream_->record_event_or_sync();
 
-    if (embeddings.defined() || has_sampled_requests) {
+    if (embeddings.defined() || num_samples) {
       c10::StreamGuard compute_guard = compute_stream_->set_stream_guard();
       if (embeddings.defined()) {
         prefill_input.input_params.embedding.input_embedding =
             embeddings.clone();
       }
-      if (has_sampled_requests) {
+      if (num_samples) {
         maybe_broadcast_spec_tokens(output.sample_output.next_tokens,
                                     input.sampling_params.sampling_mode());
         sampled_token_ids = prepare_target_prefill_output(output);
@@ -484,7 +501,7 @@ std::optional<ForwardOutput> MTPWorkerImpl::step_prefill(
   COUNTER_ADD(speculative_execution_latency_seconds_draft,
               draft_timer.elapsed_seconds());
 
-  if (has_sampled_requests) {
+  if (num_samples) {
     c10::StreamGuard stream_guard = compute_stream_->set_stream_guard();
     torch::Tensor mrope_positions;
     if (input.uses_mrope()) {
@@ -742,9 +759,9 @@ std::optional<ForwardOutput> MTPWorkerImpl::step_decode(
     }
     maybe_broadcast_spec_tokens(draft_sample.next_tokens,
                                 draft_sampling_params.sampling_mode());
-    this->draft_vocab_.draft_id_to_target_id(draft_sample.next_tokens,
-                                             &draft_output.logits);
     draft_sample.next_tokens = draft_sample.next_tokens.flatten();
+    draft_vocab_map_.draft_id_to_target_id(draft_sample.next_tokens,
+                                           draft_output.logits);
     if (!is_final_draft) {
       current_draft_input.token_ids_host = torch::Tensor();
       current_draft_input.token_ids =
@@ -819,12 +836,16 @@ std::optional<ForwardOutput> MTPWorkerImpl::run_validate(
           target_decode_input.token_ids;
 #endif
     } else {
-      this->prepare_verify_token_ids(target_decode_input, draft_token_ids);
+      this->fill_draft_tokens(target_decode_input, draft_token_ids);
     }
   }
-  auto target_output = this->run_target_forward(
-      target_decode_input, forward_inputs.target_forward_input);
-  const auto& target_hidden_states = target_output.sample_output.embeddings;
+  auto target_output = step_target_async(target_decode_input,
+                                         forward_inputs.target_forward_input,
+                                         /*prepare_stream=*/nullptr)
+                           .value();
+  const auto target_hidden_states =
+      target_output.sample_output.embeddings.unflatten(/*dim=*/0,
+                                                       {-1, num_val_tokens});
   CHECK_EQ(target_hidden_states.size(/*dim=*/-1),
            embedding_placeholder_.numel())
       << "Target hidden-state width does not match draft extend input";

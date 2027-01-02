@@ -49,6 +49,7 @@ cc_library(
     $<$<BOOL:${USE_CUDA}>:cuda_graph_executor_impl.h>
     $<$<BOOL:${USE_MUSA}>:musa_graph_executor_impl.h>
     py_executor_impl.h
+    py_speculative_decode_runner.h
     py_attention_metadata.h
     $<$<BOOL:${USE_DCU}>:dcu_graph_executor_impl.h>
     worker.h
@@ -65,8 +66,6 @@ cc_library(
     suffix_worker_impl.h
     eagle3_worker_impl.h
     dflash_worker_impl.h
-    dflash2_worker_impl.h
-    dspark_worker_impl.h
     worker_rendezvous.h
   SRCS
     executor.cpp
@@ -84,6 +83,7 @@ cc_library(
     $<$<BOOL:${USE_CUDA}>:cuda_graph_executor_impl.cpp>
     $<$<BOOL:${USE_MUSA}>:musa_graph_executor_impl.cpp>
     py_executor_impl.cpp
+    py_speculative_decode_runner.cpp
     py_attention_metadata.cpp
     $<$<BOOL:${USE_DCU}>:dcu_graph_executor_impl.cpp>
     worker.cpp
@@ -100,8 +100,6 @@ cc_library(
     suffix_worker_impl.cpp
     eagle3_worker_impl.cpp
     dflash_worker_impl.cpp
-    dflash2_worker_impl.cpp
-    dspark_worker_impl.cpp
   DEPS
     :content_hash
     :decode_graph_bucket

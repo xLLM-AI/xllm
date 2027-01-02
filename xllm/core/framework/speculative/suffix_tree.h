@@ -111,10 +111,6 @@ class SuffixTree {
  public:
   SuffixTree(int32_t max_depth);
 
-  // Append a new element to the sequence with id seq_id.
-  void append(int32_t seq_id, int32_t token);
-
-  // Append multiple new elements to the sequence with id seq_id.
   void extend(int32_t seq_id, std::span<const int32_t> tokens);
 
   std::span<const int32_t> tail(int32_t seq_id, size_t n) const;
@@ -125,6 +121,8 @@ class SuffixTree {
   Draft speculate(std::span<const int32_t> context, int32_t max_tokens);
 
  private:
+  void append(int32_t seq_id, int32_t token);
+
   // Maximum depth of the suffix tree.
   int32_t max_depth_;
 

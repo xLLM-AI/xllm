@@ -164,6 +164,8 @@ void ForwardInputFactory::prepare_rank_inputs(BatchGroup& batches,
     }
     const auto& input = state.inputs[dp_rank];
     const auto& meta = input.input_params.meta;
+    const auto max_kv_len =
+        util::max_len(input.input_params.attention.host.kv_seq_lens);
     const BatchForwardType& current_forward_type = meta.batch_forward_type;
     const int64_t actual_scheduled_tokens = input.host_token_ids().numel();
     if (is_deepseek_v4) {
@@ -176,14 +178,16 @@ void ForwardInputFactory::prepare_rank_inputs(BatchGroup& batches,
              "load, or check chunked-prefill padding. Details: dp_rank="
           << dp_rank << ", actual_scheduled_tokens=" << actual_scheduled_tokens
           << ", max_tokens_per_batch=" << options_.max_tokens_per_batch
-          << ", q_max_seq_len=" << meta.q_max_seq_len
-          << ", kv_max_seq_len=" << meta.kv_max_seq_len
+          << ", q_max_seq_len="
+          << util::max_query_len(
+                 input.input_params.attention.host.q_cu_seq_lens)
+          << ", kv_max_seq_len=" << max_kv_len
           << ", batch_forward_type=" << current_forward_type.to_string();
     }
     state.dp_token_counts[dp_rank] =
         static_cast<int32_t>(actual_scheduled_tokens);
     state.dp_sequence_counts[dp_rank] = meta.num_sequences;
-    state.dp_kv_max_seq_lens[dp_rank] = meta.kv_max_seq_len;
+    state.dp_kv_max_seq_lens[dp_rank] = max_kv_len;
     const bool is_decode = current_forward_type.is_decode();
     if (!current_forward_type.is_empty()) {
       if (state.batch_forward_type.is_empty()) {
@@ -192,7 +196,9 @@ void ForwardInputFactory::prepare_rank_inputs(BatchGroup& batches,
       state.all_non_empty_batches_are_decode &= is_decode;
     }
     state.is_graph_warmup = state.is_graph_warmup || meta.is_graph_warmup;
-    state.dp_is_decode[dp_rank] = is_decode && meta.q_max_seq_len == 1;
+    state.dp_is_decode[dp_rank] =
+        is_decode && util::max_query_len(
+                         input.input_params.attention.host.q_cu_seq_lens) == 1;
   }
 }
 

@@ -655,7 +655,6 @@ class DeepseekV4AttentionTest : public ::testing::Test {
     dsa->kv_cu_seq_lens = torch::tensor(kv_cu, int_options);
     dsa->q_seq_lens = torch::tensor(q_seq, int_options);
     dsa->kv_seq_lens = torch::tensor(kv_seq, int_options);
-    dsa->seq_lens = dsa->kv_seq_lens;
     dsa->actual_seq_lengths_query = dsa->q_cu_seq_lens;
     dsa->actual_seq_lengths_kv = dsa->kv_seq_lens;
     dsa->index_c4_seq_lens = torch::tensor(c4_seq, int_options);

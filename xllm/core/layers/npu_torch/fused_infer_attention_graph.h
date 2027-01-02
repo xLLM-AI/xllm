@@ -33,7 +33,7 @@ void run_fused_infer_attention_graph(
     const torch::Tensor& key,
     const torch::Tensor& value,
     const torch::Tensor& block_table,
-    const std::vector<int64_t>& actual_seq_lengths,
+    torch::IntArrayRef actual_seq_lengths,
     const std::vector<int64_t>& actual_seq_lengths_kv,
     double scale,
     torch::Tensor& output,

@@ -60,7 +60,7 @@ from xllm.python.model_executor.forward_context import (
     wait_for_kv_layer,
 )
 from xllm.python.model_loader import W8A8WeightLoader, moe_shard
-from xllm.python.models.aux_hidden_capture import AuxHiddenCapture
+from xllm.python.models.aux_hidden_capture import AuxHiddenCapture, parse_capture_layers
 from xllm.python.models.base import PyModelBase, pick_config_value
 from xllm.python.models.deepseek_v32 import (
     DeepseekV3CausalLMBase,
@@ -208,11 +208,12 @@ class Glm52Config:
         rope_scaling_factor = float(rpick_nz("factor", "rope_scaling_factor", default=1.0))
         original_max = int(rpick_nz("original_max_position_embeddings", default=max_pe))
 
+        n_layers = int(pick_config_value(d, "n_layers", "num_hidden_layers", default=78))
         cfg = cls(
             dtype=PyModelBase.resolve_dtype(d),
             model_type=str(pick_config_value(d, "model_type", default="glm_moe_dsa")),
             hidden_size=hidden,
-            n_layers=int(pick_config_value(d, "n_layers", "num_hidden_layers", default=78)),
+            n_layers=n_layers,
             n_heads=n_heads,
             head_dim=int(pick_config_value(d, "head_dim", default=hidden // n_heads if n_heads else 0)),
             intermediate_size=int(pick_config_value(d, "intermediate_size", default=12288)),
@@ -271,9 +272,7 @@ class Glm52Config:
             index_share_for_mtp_iteration=bool(pick_config_value(d, "index_share_for_mtp_iteration", default=False)),
             enable_mlapo=bool(pick_config_value(d, "enable_mlapo", default=True)),
             enable_attn_dp_weight_sharding=bool(pick_config_value(d, "enable_attn_dp_weight_sharding", default=False)),
-            layers_to_capture=tuple(
-                int(layer_id) for layer_id in pick_config_value(d, "layers_to_capture", default=[])
-            ),
+            layers_to_capture=parse_capture_layers(d.get("layers_to_capture"), n_layers),
             enable_mega_moe=bool(pick_config_value(d, "enable_mega_moe", default=False)),
             mega_moe_context=d.get("mega_moe_context"),
             mega_moe_ccl_buffer_size=int(pick_config_value(d, "mega_moe_ccl_buffer_size", default=0)),

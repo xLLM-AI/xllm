@@ -297,8 +297,6 @@ void ForwardInputBuilder::process_sequences_multithreaded() {
     }
     append(state_.sample_sequence_ids, state.sample_sequence_ids);
     append(state_.sample_prior_output_rows, state.sample_prior_output_rows);
-    state_.max_seq_len = std::max(state_.max_seq_len, state.max_seq_len);
-    state_.q_max_seq_len = std::max(state_.q_max_seq_len, state.q_max_seq_len);
     append(state_.seq_lens, state.seq_lens);
     for (size_t i = 1; i < state.q_cu_seq_lens_.size(); ++i) {
       state_.q_cu_seq_lens_.emplace_back(token_offset +
@@ -364,8 +362,6 @@ void ForwardInputBuilder::process_single_sequence(int32_t seq_index,
            n_kv_cache_tokens + q_seq_len);
   const uint32_t seq_len = n_kv_cache_tokens + q_seq_len;
 
-  state.max_seq_len = std::max(state.max_seq_len, seq_len);
-  state.q_max_seq_len = std::max(state.q_max_seq_len, q_seq_len);
   state.kv_cache_tokens_nums.emplace_back(n_kv_cache_tokens);
   if (options_.build_execution_batch) {
     state.is_prefilling.emplace_back(
@@ -451,59 +447,66 @@ void ForwardInputBuilder::extract_tokens_and_positions(Sequence* sequence,
     }
   }
 
-  if (sample_slots.empty()) {
-    state.flatten_tokens_vec.insert(state.flatten_tokens_vec.end(),
-                                    token_ids.begin() + n_kv_cache_tokens,
-                                    token_ids.begin() + seq_len);
-    if (!use_mrope_) {
-      const size_t position_begin = state.flatten_positions_vec.size();
-      state.flatten_positions_vec.resize(position_begin +
-                                         (seq_len - n_kv_cache_tokens));
-      std::iota(state.flatten_positions_vec.begin() + position_begin,
-                state.flatten_positions_vec.end(),
-                n_kv_cache_tokens);
+  append_linear_state_row(sequence, state);
+  const bool last_chunk = seq_len == n_tokens;
+  state.extra_token_ids.emplace_back(last_chunk ? -1 : token_ids[seq_len]);
+  const size_t begin = state.flatten_tokens_vec.size();
+  state.flatten_tokens_vec.insert(state.flatten_tokens_vec.end(),
+                                  token_ids.begin() + n_kv_cache_tokens,
+                                  token_ids.begin() + seq_len);
+  if (!use_mrope_) {
+    state.flatten_positions_vec.resize(state.flatten_tokens_vec.size());
+    std::iota(state.flatten_positions_vec.begin() + begin,
+              state.flatten_positions_vec.end(),
+              n_kv_cache_tokens);
+  }
+  auto append_sample = [&](uint32_t position) {
+    const auto index = begin + (position - n_kv_cache_tokens);
+    state.sampling.append(*sequence, static_cast<int32_t>(index));
+    state.sample_sequence_ids.emplace_back(sequence->sample_sequence_id());
+    const int32_t sampled_input_token = token_ids[position];
+    state.sample_prior_output_rows.emplace_back(
+        sampled_input_token < 0 ? -sampled_input_token - 1 : -1);
+    if (options_.enable_json_object_output) {
+      const JsonObjectGrammarState* json_state = sequence->json_object_state();
+      state.json_object_states.push_back(
+          json_state == nullptr ? JsonObjectGrammarState() : *json_state);
     }
-    if (seq_len == n_tokens) {
-      handle_sampling_parameters(sequence, state);
+  };
+  if (sample_slots.empty()) {
+    if (last_chunk) {
+      append_sample(seq_len - 1);
     }
   } else {
-    size_t sample_slot_idx = 0;
-    for (uint32_t j = n_kv_cache_tokens; j < seq_len; ++j) {
-      state.flatten_tokens_vec.emplace_back(token_ids[j]);
-      if (!use_mrope_) {
-        state.flatten_positions_vec.push_back(static_cast<int32_t>(j));
+    const bool has_embedding = sequence->get_embedding_block_id() >= 0;
+    auto slot = std::lower_bound(sample_slots.begin(),
+                                 sample_slots.end(),
+                                 n_kv_cache_tokens,
+                                 [](const auto& item, uint32_t start) {
+                                   return item.source_position() < start;
+                                 });
+    for (; slot != sample_slots.end() && slot->source_position() < seq_len;
+         ++slot) {
+      append_sample(slot->source_position());
+      if (has_embedding) {
+        state.embedding_ids.emplace_back(kPadSlotId);
+        state.request_ids.emplace_back();
       }
-
-      // Sample requests need one sampling entry per selector hit. The logits
-      // for selector start position come from the preceding token's hidden
-      // state.
-      while (sample_slot_idx < sample_slots.size()) {
-        const uint32_t sample_source_position =
-            sample_slots[sample_slot_idx].source_position();
-        if (sample_source_position < j) {
-          ++sample_slot_idx;
-          continue;
-        }
-        if (sample_source_position > j) {
-          break;
-        }
-        handle_sampling_parameters(sequence, state);
-        ++sample_slot_idx;
-      }
+    }
+    if (has_embedding) {
+      return;
     }
   }
 
-  append_linear_state_row(sequence, state);
-
-  if (n_tokens == seq_len) {
-    state.extra_token_ids.emplace_back(-1);
+  if (last_chunk) {
     state.embedding_ids.emplace_back(sequence->get_embedding_block_id());
     state.request_ids.emplace_back(sequence->request_id());
-    torch::Tensor mtp_bootstrap = sequence->get_mtp_bootstrap_embedding();
-    if (state.batch_forward_type.is_decode() && mtp_bootstrap.defined()) {
-      const int32_t token_id = token_ids[n_kv_cache_tokens];
-      const bool is_fake_token = token_id < 0;
-      if (is_fake_token) {
+    if (!state.batch_forward_type.is_decode()) {
+      return;
+    }
+    if (auto mtp_bootstrap = sequence->get_mtp_bootstrap_embedding();
+        mtp_bootstrap.defined()) {
+      if (token_ids[n_kv_cache_tokens] < 0) {
         CHECK(sequence->enable_schedule_overlap())
             << "MTP bootstrap fake token is only allowed with schedule "
             << "overlap";
@@ -519,8 +522,6 @@ void ForwardInputBuilder::extract_tokens_and_positions(Sequence* sequence,
         state.mtp_bootstrap_embeddings.emplace_back(std::move(mtp_bootstrap));
       }
     }
-  } else {
-    state.extra_token_ids.emplace_back(token_ids[seq_len]);
   }
 }
 
@@ -568,21 +569,6 @@ void ForwardInputBuilder::append_linear_state_row(Sequence* sequence,
     if (read_id == linear_state_id) {
       break;
     }
-  }
-}
-
-void ForwardInputBuilder::handle_sampling_parameters(Sequence* sequence,
-                                                     BuilderState& state) {
-  state.sampling.append(
-      *sequence, static_cast<int32_t>(state.flatten_tokens_vec.size() - 1));
-  state.sample_sequence_ids.emplace_back(sequence->sample_sequence_id());
-  const int32_t sampled_input_token = state.flatten_tokens_vec.back();
-  state.sample_prior_output_rows.emplace_back(
-      sampled_input_token < 0 ? -sampled_input_token - 1 : -1);
-  if (options_.enable_json_object_output) {
-    const JsonObjectGrammarState* json_state = sequence->json_object_state();
-    state.json_object_states.push_back(
-        json_state == nullptr ? JsonObjectGrammarState() : *json_state);
   }
 }
 
@@ -718,8 +704,6 @@ ForwardInput ForwardInputBuilder::build_forward_input() {
   auto& input_params = forward_input.input_params;
   input_params.meta.batch_forward_type = state_.batch_forward_type;
   input_params.meta.num_sequences = sequence_count;
-  input_params.meta.kv_max_seq_len = state_.max_seq_len;
-  input_params.meta.q_max_seq_len = state_.q_max_seq_len;
   input_params.meta.is_graph_warmup = std::all_of(
       sequences_.begin(), sequences_.end(), [](const Sequence* sequence) {
         return sequence->is_graph_warmup();

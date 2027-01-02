@@ -107,16 +107,15 @@ class DeepseekV4MtpModelImpl final : public torch::nn::Module {
     if (!modified_input_params.attn_metadata) {
       modified_input_params.attn_metadata =
           metadata_.build(modified_input_params, positions);
-      auto& dsa = *modified_input_params.attn_metadata->dsa_metadata;
-      metadata_.pack(dsa);
-      prepare_for_forward(dsa);
+      metadata_.pack(*modified_input_params.attn_metadata->dsa_metadata);
+      prepare_for_forward(*modified_input_params.attn_metadata);
     }
 
     auto& attn_metadata = *modified_input_params.attn_metadata;
     auto& dsa = *attn_metadata.dsa_metadata;
     if (acl_graph_forward && dsa.packed_metadata_buffer.defined() &&
         dsa.start_pos.defined()) {
-      prepare_for_forward(dsa);
+      prepare_for_forward(attn_metadata);
     }
 
     if (!modified_input_params.parallel.synchronize_layer(/*layer_idx=*/0)) {
@@ -135,7 +134,7 @@ class DeepseekV4MtpModelImpl final : public torch::nn::Module {
       if (dsa.c128_cos.defined()) {
         cp_ctx.global_rope_by_ratio_[128] = {dsa.c128_cos, dsa.c128_sin};
       }
-      prepare_for_forward(dsa);
+      prepare_for_forward(attn_metadata);
       hidden_states = cp_ctx.shard_rows(hidden_states);
       previous_hidden_states = cp_ctx.shard_rows(previous_hidden_states);
       positions = dsa.input_positions;
@@ -195,18 +194,17 @@ class DeepseekV4MtpModelImpl final : public torch::nn::Module {
                                       ModelParams& input_params) {
     input_params.attn_metadata =
         metadata_.build_graph(state, positions, input_params);
-    auto& dsa = *input_params.attn_metadata->dsa_metadata;
     layer::build_deepseek_v4_sparse_metadata(
-        dsa, model_args_, metadata_.local_heads_, dsa.max_query_len > 1);
+        *input_params.attn_metadata, model_args_, metadata_.local_heads_);
   }
 
  private:
-  void prepare_for_forward(layer::DSAMetadata& dsa) const {
+  void prepare_for_forward(layer::AttentionMetadata& metadata) const {
     if (metadata_.rotary_) {
-      build_dsa_rope_metadata(*metadata_.rotary_, dsa);
+      build_dsa_rope_metadata(*metadata_.rotary_, *metadata.dsa_metadata);
     }
     layer::build_deepseek_v4_sparse_metadata(
-        dsa, model_args_, metadata_.local_heads_, dsa.max_query_len > 1);
+        metadata, model_args_, metadata_.local_heads_);
   }
 
   DeepseekV4MetadataBuilder metadata_;

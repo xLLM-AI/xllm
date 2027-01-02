@@ -39,13 +39,11 @@ ModelParams make_params(BatchForwardType forward_type,
   params.meta.batch_forward_type = forward_type;
   params.meta.num_sequences = static_cast<int32_t>(q_cu_lens.size()) - 1;
   params.meta.actual_num_sequences = params.meta.num_sequences;
-  params.meta.kv_max_seq_len = 0;
   std::vector<int32_t> kv_lens;
   kv_lens.reserve(kv_cu_lens.size() - 1);
   for (int32_t idx = 1; idx < static_cast<int32_t>(q_cu_lens.size()); ++idx) {
     const int32_t kv_len = kv_cu_lens[idx] - kv_cu_lens[idx - 1];
     kv_lens.emplace_back(kv_len);
-    params.meta.kv_max_seq_len = std::max(params.meta.kv_max_seq_len, kv_len);
   }
   params.attention.host.kv_seq_lens = kv_lens;
   params.attention.host.q_cu_seq_lens.assign(q_cu_lens.begin(),
@@ -93,7 +91,6 @@ TEST(DSAMetadataBuilderMluTest, BuildsCanonicalSeqMetadataFromCuLens) {
   EXPECT_EQ(tensor_vec(dsa.kv_seq_lens), std::vector<int64_t>({5, 4}));
   EXPECT_EQ(dsa.query_start_offsets, std::vector<int64_t>({0, 2, 3}));
   EXPECT_EQ(dsa.start_pos_vec, std::vector<int64_t>({3, 3}));
-  EXPECT_TRUE(torch::equal(dsa.seq_lens, dsa.kv_seq_lens));
 }
 
 TEST(DSAMetadataBuilderMluTest, EmptyDpRankParamsBuildOneTokenDsaMetadata) {
@@ -102,7 +99,6 @@ TEST(DSAMetadataBuilderMluTest, EmptyDpRankParamsBuildOneTokenDsaMetadata) {
   params.meta.batch_forward_type = BatchForwardType::DECODE;
   params.meta.num_sequences = 0;
   params.meta.actual_num_sequences = 0;
-  params.meta.kv_max_seq_len = 0;
   params.parallel.dp_global_token_nums = {1, 0, 1, 0};
   std::vector<DSAGroupInfo> group_infos = {{DSACacheType::SLIDING_WINDOW, 1, 1},
                                            {DSACacheType::TOKEN, 4, 1},
@@ -112,7 +108,6 @@ TEST(DSAMetadataBuilderMluTest, EmptyDpRankParamsBuildOneTokenDsaMetadata) {
 
   ASSERT_EQ(params.meta.num_sequences, 1);
   ASSERT_EQ(params.meta.actual_num_sequences, 1);
-  ASSERT_GE(params.meta.kv_max_seq_len, 128);
   ASSERT_TRUE(params.attention.device.new_cache_slots.defined());
   ASSERT_TRUE(params.attention.device.kv_seq_lens.defined());
   ASSERT_EQ(params.multi_block_tables.size(), group_infos.size());

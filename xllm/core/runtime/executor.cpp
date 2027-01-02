@@ -44,6 +44,13 @@ Executor::Executor(CausalLM* model,
       executor_type);
 }
 
+void ExecutorImpl::bind_kv_caches(const std::vector<KVCache>& /*caches*/) {}
+
+void Executor::bind_kv_caches(const std::vector<KVCache>& caches) {
+  torch::NoGradGuard no_grad;
+  impl_->bind_kv_caches(caches);
+}
+
 void Executor::set_dp_process_group(ProcessGroup* group) {
   impl_->set_dp_process_group(group);
 }
@@ -55,24 +62,6 @@ ModelOutput Executor::forward(const torch::Tensor& tokens,
                               std::vector<KVCache>& kv_caches,
                               ModelParams& params) {
   return impl_->run(tokens, positions, kv_caches, params);
-}
-
-void ExecutorImpl::write_context_kv(const torch::Tensor& /*target_hidden*/,
-                                    const torch::Tensor& /*positions*/,
-                                    const torch::Tensor& /*slots*/,
-                                    const std::vector<KVCache>& /*kv_caches*/,
-                                    const ModelParams& /*params*/) {
-  TORCH_CHECK_NOT_IMPLEMENTED(
-      /*cond=*/false,
-      /*msg=*/"Executor does not support context KV writes");
-}
-
-void Executor::write_context_kv(const torch::Tensor& target_hidden,
-                                const torch::Tensor& positions,
-                                const torch::Tensor& slots,
-                                const std::vector<KVCache>& kv_caches,
-                                const ModelParams& params) {
-  impl_->write_context_kv(target_hidden, positions, slots, kv_caches, params);
 }
 
 void Executor::prepare_graph_input(const torch::Tensor& tokens,

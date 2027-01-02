@@ -54,7 +54,7 @@ from xllm.python.model_loader import (
     load_causal_lm_weights,
     load_gqa_fused_attention,
 )
-from xllm.python.models.aux_hidden_capture import AuxHiddenCapture
+from xllm.python.models.aux_hidden_capture import AuxHiddenCapture, parse_capture_layers
 from xllm.python.models.base import PyModelBase, pick_config_value
 
 if TYPE_CHECKING:
@@ -82,7 +82,7 @@ class Qwen3Config:
     dp_size: int = 1
     dp_rank: int = 0
     layers_to_capture: tuple[int, ...] = ()
-    mrope_section: Sequence[int] = ()
+    mrope_section: list[int] | None = None
     rope_scaling: dict[str, Any] = field(default_factory=dict)
     dtype: torch.dtype = torch.bfloat16
 
@@ -90,6 +90,9 @@ class Qwen3Config:
     def from_dict(cls, d: dict[str, Any], parallel_config: dict[str, Any]) -> Self:
         hidden = int(pick_config_value(d, "hidden_size", default=1024))
         n_heads = int(pick_config_value(d, "n_heads", "num_attention_heads", default=16))
+        n_kv_heads = int(pick_config_value(d, "n_kv_heads", "num_key_value_heads", default=n_heads))
+        if min(n_heads, n_kv_heads) <= 0:
+            raise ValueError("Attention head counts must be positive")
         rope_scaling = d.get("rope_scaling")
         if not isinstance(rope_scaling, dict):
             # ModelArgs also has an unrelated legacy integer rope_scaling
@@ -97,11 +100,12 @@ class Qwen3Config:
             rope_scaling = d.get("rope_parameters")
         if not isinstance(rope_scaling, dict):
             rope_scaling = {}
+        n_layers = int(pick_config_value(d, "n_layers", "num_hidden_layers", default=28))
         return cls(
             hidden_size=hidden,
-            n_layers=int(pick_config_value(d, "n_layers", "num_hidden_layers", default=28)),
+            n_layers=n_layers,
             n_heads=n_heads,
-            n_kv_heads=int(pick_config_value(d, "n_kv_heads", "num_key_value_heads", default=n_heads)),
+            n_kv_heads=n_kv_heads,
             head_dim=int(pick_config_value(d, "head_dim", default=hidden // n_heads)),
             intermediate_size=int(pick_config_value(d, "intermediate_size", default=3072)),
             rms_norm_eps=float(pick_config_value(d, "rms_norm_eps", default=1e-6)),
@@ -116,9 +120,7 @@ class Qwen3Config:
             tp_rank=int(pick_config_value(parallel_config, "tp_rank", default=0)),
             dp_size=int(pick_config_value(parallel_config, "dp_size", default=1)),
             dp_rank=int(pick_config_value(parallel_config, "dp_rank", default=0)),
-            layers_to_capture=tuple(
-                int(layer_id) for layer_id in pick_config_value(d, "layers_to_capture", default=[])
-            ),
+            layers_to_capture=parse_capture_layers(d.get("layers_to_capture"), n_layers),
             rope_scaling=dict(rope_scaling),
             dtype=PyModelBase.resolve_dtype(d),
         )
@@ -180,13 +182,10 @@ class Qwen3Attention(nn.Module):
         positions: torch.Tensor,
         hidden: torch.Tensor,
         cos_sin_cache: torch.Tensor,
-        cos: torch.Tensor | None,
-        sin: torch.Tensor | None,
-        mrope_section: list[int] | None = None,
     ) -> torch.Tensor:
         qkv = self.qkv_proj(hidden)
 
-        if mrope_section is not None and positions.dim() == 2:
+        if self.cfg.mrope_section and positions.dim() == 2:
             # mRoPE prefill: per-head Q/K RMSNorm (same math as the fused
             # kernel) then xllm_kernel.mrope, which does the time/height/width
             # section combination + rotation in one op.
@@ -210,7 +209,7 @@ class Qwen3Attention(nn.Module):
                 k,
                 cos_sin_cache,
                 self.head_dim,
-                mrope_section=list(mrope_section),
+                mrope_section=self.cfg.mrope_section,
                 rotary_mode="half",
                 cache_mode="interleave",
             )
@@ -240,6 +239,7 @@ class Qwen3DecoderLayer(nn.Module):
         cfg: Qwen3Config,
         layer_id: int,
         device: torch.device,
+        mlp: nn.Module | None = None,
     ) -> None:
         super().__init__()
         dtype = cfg.dtype
@@ -247,12 +247,8 @@ class Qwen3DecoderLayer(nn.Module):
         self.input_layernorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, dtype=dtype, device=device)
         self.self_attn = Qwen3Attention(cfg, layer_id, device)
         self.post_attention_layernorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, dtype=dtype, device=device)
-        self.mlp = GatedMLP(
-            cfg.hidden_size,
-            cfg.intermediate_size,
-            cfg.tp_size,
-            dtype,
-            device,
+        self.mlp = (
+            mlp if mlp is not None else GatedMLP(cfg.hidden_size, cfg.intermediate_size, cfg.tp_size, dtype, device)
         )
 
     def forward(
@@ -261,9 +257,6 @@ class Qwen3DecoderLayer(nn.Module):
         residual: torch.Tensor | None,
         positions: torch.Tensor,
         cos_sin_cache: torch.Tensor,
-        cos: torch.Tensor | None,
-        sin: torch.Tensor | None,
-        mrope_section: list[int] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         if residual is None:
             residual = hidden
@@ -271,7 +264,7 @@ class Qwen3DecoderLayer(nn.Module):
         else:
             hidden, residual = self.input_layernorm(hidden, residual)
 
-        hidden = self.self_attn(positions, hidden, cos_sin_cache, cos, sin, mrope_section)
+        hidden = self.self_attn(positions, hidden, cos_sin_cache)
 
         hidden, residual = self.post_attention_layernorm(hidden, residual)
         hidden = self.mlp(hidden)
@@ -328,7 +321,6 @@ class Qwen3Model(nn.Module):
         self,
         input_ids: torch.Tensor,
         positions: torch.Tensor,
-        mrope_section: list[int] | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         if self.embed_tokens is None:
             raise RuntimeError("input embedding has not been initialized")
@@ -354,15 +346,7 @@ class Qwen3Model(nn.Module):
         residual: torch.Tensor | None = None
         aux_hidden_buffer = self.aux_hidden_capture.create_buffer(hidden)
         for i, layer in enumerate(self.layers):
-            hidden, residual = layer(
-                hidden,
-                residual,
-                positions,
-                self.rotary.cos_sin_cache,
-                None,
-                None,
-                mrope_section,
-            )
+            hidden, residual = layer(hidden, residual, positions, self.rotary.cos_sin_cache)
             self.aux_hidden_capture.capture_layer(i, hidden, residual, aux_hidden_buffer)
             record_layer_event(i)
         hidden, _ = self.norm(hidden, residual)

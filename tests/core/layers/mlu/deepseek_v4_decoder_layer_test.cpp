@@ -303,7 +303,6 @@ class DeepseekV4DecoderLayerTest : public ::testing::Test {
     dsa->kv_cu_seq_lens = torch::tensor(kv_cu, int_options);
     dsa->q_seq_lens = torch::tensor(q_seq, int_options);
     dsa->kv_seq_lens = torch::tensor(kv_seq, int_options);
-    dsa->seq_lens = dsa->kv_seq_lens;
     dsa->input_positions = torch::tensor(input_positions, int_options);
     dsa->actual_seq_lengths_query = dsa->q_cu_seq_lens;
     dsa->actual_seq_lengths_kv = dsa->kv_seq_lens;

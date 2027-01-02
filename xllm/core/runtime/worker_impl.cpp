@@ -234,6 +234,8 @@ WorkerImpl::WorkerImpl(const ParallelArgs& parallel_args,
 #endif
 }
 
+Executor& WorkerImpl::model_executor() { return *model_executor_; }
+
 WorkerImpl::~WorkerImpl() {
   drain_pending_execution();
   if (hierarchy_kv_transfer_ != nullptr) {
@@ -295,16 +297,6 @@ bool WorkerImpl::has_request_state_cache() const {
       });
 }
 
-KVCacheCreateOptions WorkerImpl::shared_kv_cache_layout() const {
-  CHECK(static_kv_cache_allocator_ != nullptr);
-  KVCacheCreateOptions layout;
-  layout.tensor_allocator(static_kv_cache_allocator_)
-      .full_block_slot_table(static_full_block_slots_)
-      .static_layout(std::shared_ptr<const StaticKVLayout>(
-          static_kv_cache_allocator_, &static_kv_cache_allocator_->layout()));
-  return layout;
-}
-
 void WorkerImpl::configure_shared_kv_allocation(
     const KVCacheShape& kv_cache_shape,
     KVCacheCreateOptions& create_options,
@@ -348,7 +340,7 @@ std::shared_ptr<const ModelCacheLayout> WorkerImpl::resolve_cache_layout(
 
 void WorkerImpl::allocate_kv_cache_storage(const KVCacheAllocation& allocation,
                                            bool use_huge_page_allocator,
-                                           const KVCacheCreateOptions* layout) {
+                                           const WorkerImpl* shared_owner) {
   CHECK(model_ != nullptr) << "Model is not initialized.";
   CHECK(kv_caches_.empty()) << "KV caches are already initialized.";
 
@@ -372,62 +364,62 @@ void WorkerImpl::allocate_kv_cache_storage(const KVCacheAllocation& allocation,
     CHECK(!options_.enable_disagg_pd())
         << "KV Cache quantization is not supported in PD disaggregation mode.";
   }
-  auto tensor_allocator = layout ? layout->tensor_allocator() : nullptr;
   if (enable_vmm) {
-    CHECK(tensor_allocator == nullptr)
+    CHECK(shared_owner == nullptr)
         << "Virtual memory KV cache cannot use another tensor allocator.";
-    tensor_allocator = create_vmm_kv_tensor_allocator(
+    create_options.tensor_allocator(create_vmm_kv_tensor_allocator(
         WorkerMemoryResources::get_instance().kv_cache_memory(),
         options_.model_id(),
         options_.cache_namespace(),
-        allocation);
+        allocation));
   }
-  create_options.enable_vmm_kvcache(enable_vmm)
-      .tensor_allocator(std::move(tensor_allocator));
+  create_options.enable_vmm_kvcache(enable_vmm);
 #if defined(USE_NPU)
   create_options.enable_kv_cache_huge_page_allocator(use_huge_page_allocator);
 #endif
-  if (layout == nullptr) {
+  if (shared_owner) {
+    const auto& allocator = shared_owner->static_kv_cache_allocator_;
+    CHECK(allocator);
+    static_full_block_slots_ = shared_owner->static_full_block_slots_;
+    create_options
+        .static_layout(std::shared_ptr<const StaticKVLayout>(
+            allocator, &allocator->layout()))
+        .shared_draft_cache(/*value=*/true)
+        .full_block_slot_table(static_full_block_slots_)
+        .tensor_allocator(create_static_draft_kv_tensor_allocator(allocator));
+  } else {
     configure_shared_kv_allocation(
         kv_cache_shape, create_options, use_huge_page_allocator);
-  } else {
-    create_options.static_layout(layout->static_layout())
-        .shared_draft_cache(layout->shared_draft_cache())
-        .full_block_slot_table(layout->full_block_slot_table());
-    static_full_block_slots_ = create_options.full_block_slot_table();
   }
 
   allocate_kv_caches(kv_caches_, kv_cache_shape, create_options);
+  if (model_executor_ && !release_model_after_kv_init_) {
+    model_executor_->bind_kv_caches(kv_caches_);
+  }
   init_hierarchy_kv_transfer(kv_cache_shape, create_options);
   if (release_model_after_kv_init_) {
     release_model();
     release_model_after_kv_init_ = false;
   }
-}
-
-bool WorkerImpl::allocate_kv_cache(const KVCacheAllocation& allocation) {
-  allocate_kv_cache_storage(allocation);
-
-  status_ = Status::READY;
-  return true;
-}
-
-void WorkerImpl::allocate_kv_cache(const KVCacheAllocation& allocation,
-                                   const KVCacheCreateOptions& layout,
-                                   std::shared_ptr<KVTransfer> transfer) {
-  kv_transfer_ = std::move(transfer);
-  allocate_kv_cache_storage(allocation, kv_transfer_ != nullptr, &layout);
   if (kv_transfer_) {
-    register_kv_transfer(allocation.shape);
+    kv_transfer_->configure_cache_layout(
+        parallel_args_, *cache_layout_, cache_checkpoint_id(context_));
+    kv_transfer_->register_kv_cache(
+        kv_caches_, kv_cache_shape, dtype_, options_.cache_namespace());
   }
   status_ = Status::READY;
 }
 
-void WorkerImpl::register_kv_transfer(const KVCacheShape& kv_cache_shape) {
-  kv_transfer_->configure_cache_layout(
-      parallel_args_, *cache_layout_, cache_checkpoint_id(context_));
-  kv_transfer_->register_kv_cache(
-      kv_caches_, kv_cache_shape, dtype_, options_.cache_namespace());
+bool WorkerImpl::allocate_kv_cache(const KVCacheAllocation& allocation) {
+  allocate_kv_cache(allocation, /*transfer=*/nullptr);
+  return true;
+}
+
+void WorkerImpl::allocate_kv_cache(const KVCacheAllocation& allocation,
+                                   std::shared_ptr<KVTransfer> transfer,
+                                   const WorkerImpl* shared_owner) {
+  kv_transfer_ = std::move(transfer);
+  allocate_kv_cache_storage(allocation, kv_transfer_ != nullptr, shared_owner);
 }
 
 bool WorkerImpl::allocate_kv_cache_with_transfer(
@@ -459,9 +451,6 @@ bool WorkerImpl::allocate_kv_cache_with_transfer(
   constexpr bool use_huge_page_allocator = true;
 #endif
   allocate_kv_cache_storage(allocation, use_huge_page_allocator);
-  register_kv_transfer(allocation.shape);
-
-  status_ = Status::READY;
   return true;
 }
 
@@ -469,16 +458,7 @@ bool WorkerImpl::allocate_kv_cache_with_transfer(
 bool WorkerImpl::allocate_kv_cache_with_transfer(
     std::shared_ptr<KVTransfer> kv_transfer,
     const KVCacheAllocation& allocation) {
-  CHECK(model_ != nullptr) << "Model is not initialized.";
-  CHECK(kv_caches_.empty()) << "KV caches are already initialized.";
-
-  kv_transfer_ = kv_transfer;
-
-  allocate_kv_cache_storage(allocation, /*use_huge_page_allocator=*/true);
-
-  register_kv_transfer(allocation.shape);
-
-  status_ = Status::READY;
+  allocate_kv_cache(allocation, std::move(kv_transfer));
   return true;
 }
 #endif
@@ -545,10 +525,12 @@ void WorkerImpl::process_group_test() {
 }
 
 bool WorkerImpl::can_prepare_npu_graph_decode_input(
-    const BatchInputMeta& meta) const {
+    const ModelParams& params) const {
+  const auto& meta = params.meta;
   return can_prepare_without_compute_stream_wait() &&
          (meta.batch_forward_type.is_mixed() ||
-          (meta.batch_forward_type.is_decode() && meta.q_max_seq_len <= 1));
+          (meta.batch_forward_type.is_decode() &&
+           !util::has_multi_token_query(params.attention.host.q_cu_seq_lens)));
 }
 
 bool WorkerImpl::can_prepare_without_compute_stream_wait() const {
@@ -560,15 +542,11 @@ bool WorkerImpl::can_prepare_without_compute_stream_wait() const {
 }
 
 bool WorkerImpl::can_skip_npu_graph_decode_sync(
-    const BatchInputMeta& meta) const {
-#if defined(USE_NPU)
-  return meta.batch_forward_type.is_decode() &&
-         can_prepare_npu_graph_decode_input(meta) &&
-         options_.kv_cache_transfer_mode() != "PUSH";
-#else
-  (void)meta;
-  return false;
-#endif
+    const ModelParams& params) const {
+  return params.meta.batch_forward_type.is_decode() &&
+         can_prepare_without_compute_stream_wait() &&
+         options_.kv_cache_transfer_mode() != "PUSH" &&
+         !util::has_multi_token_query(params.attention.host.q_cu_seq_lens);
 }
 
 folly::SemiFuture<std::tuple<int64_t, int64_t>>
@@ -766,11 +744,13 @@ DpEpPaddingData WorkerImpl::build_dp_ep_padding_data(
 
 void WorkerImpl::prepare_dp_ep_padding(ModelParams& params) const {
   const auto& meta = params.meta;
-  params.parallel.dp_ep_padding_data = build_dp_ep_padding_data(
-      params.parallel.dp_global_token_nums,
-      params.parallel.raw_dp_global_token_nums,
+  auto& parallel = params.parallel;
+  parallel.dp_ep_padding_data = build_dp_ep_padding_data(
+      parallel.dp_global_token_nums,
+      parallel.raw_dp_global_token_nums,
       meta.batch_forward_type.no_decode() ||
-          (meta.batch_forward_type.is_decode() && meta.q_max_seq_len > 1));
+          (meta.batch_forward_type.is_decode() &&
+           util::has_multi_token_query(params.attention.host.q_cu_seq_lens)));
 }
 
 #endif
@@ -926,7 +906,6 @@ void WorkerImpl::prepare_work_before_execute(const ForwardInput& input,
       processed_input.sampling_params.logits_indices(), device_);
 
   auto& params = processed_input.input_params;
-  params.meta.num_speculative_tokens = options_.num_speculative_tokens();
   prepare_model_input(processed_input);
   if (expert_load_data_.defined()) {
     params.expert.expert_load_data = expert_load_data_;
@@ -956,7 +935,8 @@ void WorkerImpl::prepare_work_before_execute(const ForwardInput& input,
     const auto& meta = params.meta;
     if (context_.get_model_args().enable_mla() &&
         (meta.batch_forward_type.is_chunked_prefill() ||
-         (meta.batch_forward_type.is_decode() && meta.q_max_seq_len > 1))) {
+         (meta.batch_forward_type.is_decode() &&
+          util::has_multi_token_query(params.attention.host.q_cu_seq_lens)))) {
       prepare_mla_prefixcache_inputs(params);
     }
 
@@ -974,7 +954,7 @@ void WorkerImpl::prepare_work_before_execute(const ForwardInput& input,
       }
     }
 #if defined(USE_NPU)
-    if (can_prepare_npu_graph_decode_input(params.meta)) {
+    if (can_prepare_npu_graph_decode_input(params)) {
       model_executor_->prepare_graph_input(processed_input.token_ids,
                                            processed_input.positions,
                                            kv_caches_,
@@ -1212,14 +1192,14 @@ bool WorkerImpl::wakeup(const WakeupOptions& options) {
     }
     if (!options.remote_addrs.empty()) {
 #if defined(USE_NPU)
-      return wakeup_from_remote_weights(options);
+      if (!wakeup_from_remote_weights(options)) {
+        return false;
+      }
 #else
       LOG(ERROR) << "Remote weight wakeup only supports npu device.";
       return false;
 #endif
-    }
-
-    if (uses_tensor_weight_storage_) {
+    } else if (uses_tensor_weight_storage_) {
       load_model(sleeping_model_loader_ != nullptr
                      ? std::move(sleeping_model_loader_)
                      : ModelLoader::create(context_.get_model_path(),
@@ -1229,6 +1209,9 @@ bool WorkerImpl::wakeup(const WakeupOptions& options) {
     } else if (options.master_status == MasterStatus::DEEP_SLEEP) {
       load_model(ModelLoader::create(context_.get_model_path(),
                                      options_.multimodal()));
+    }
+    if (uses_tensor_weight_storage_ && model_executor_ && !kv_caches_.empty()) {
+      model_executor_->bind_kv_caches(kv_caches_);
     }
     return true;
   });
@@ -1344,7 +1327,9 @@ bool WorkerImpl::init_model_impl(const std::string& model_weights_path,
     apply_block_diffusion_target_config(args,
                                         options_.draft_model_path().value());
   }
-  if (embedding_mode && !args.layers_to_capture().empty()) {
+  if ((embedding_mode && !args.layers_to_capture().empty()) ||
+      (options_.num_speculative_tokens() > 0 &&
+       SpeculativeConfig::is_eagle_family(options_.speculative_algorithm()))) {
     options_.enable_graph_aux_hidden_states(/*value=*/true);
   }
   // create model context
@@ -1441,10 +1426,13 @@ torch::Tensor WorkerImpl::compute_logits(
     LmHeadOutput lm_head_output,
     torch::Tensor& indices,
     torch::Tensor& selected_hidden) {
+  const auto& hidden_states = model_output.hidden_states;
   if (sampling_params.num_sample_seqs() == 0) {
+    if (lm_head_output == LmHeadOutput::HIDDEN_ONLY) {
+      selected_hidden = hidden_states;
+    }
     return {};
   }
-  const auto& hidden_states = model_output.hidden_states;
   indices = remap_logits_indices(
       sampling_params.logits_indices(), parallel, hidden_states);
   if (indices.device() != hidden_states.device()) {
@@ -1458,8 +1446,7 @@ torch::Tensor WorkerImpl::compute_logits(
         hidden_states.index_select(/*dim=*/0, indices.to(torch::kLong));
     return {};
   }
-  if (lm_head_output == LmHeadOutput::LOGITS_AND_HIDDEN ||
-      reuse_lm_head_hidden) {
+  if (reuse_lm_head_hidden) {
     torch::Tensor logits =
         model_->logits(hidden_states, indices, selected_hidden);
     if (!selected_hidden.defined()) {
@@ -1478,10 +1465,12 @@ void WorkerImpl::set_hidden_states_for_drafter(
     const ModelOutput& model_output,
     const torch::Tensor& logits_indices,
     const torch::Tensor& lm_head_hidden,
-    const BatchInputMeta& meta) const {
+    const ModelParams& params) const {
+  const auto& meta = params.meta;
   const bool is_target_prefill_or_verify =
       !options_.is_draft_engine() &&
-      (!meta.batch_forward_type.is_decode() || meta.q_max_seq_len > 1);
+      (!meta.batch_forward_type.is_decode() ||
+       util::has_multi_token_query(params.attention.host.q_cu_seq_lens));
   const bool has_aux = model_output.aux_hidden_states.defined();
   if (is_target_prefill_or_verify &&
       SpeculativeConfig::requires_aux_hidden_capture(

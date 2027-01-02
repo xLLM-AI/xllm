@@ -54,7 +54,7 @@ from xllm.python.model_loader import (
     load_causal_lm_weights,
     load_gqa_fused_attention,
 )
-from xllm.python.models.aux_hidden_capture import AuxHiddenCapture
+from xllm.python.models.aux_hidden_capture import AuxHiddenCapture, parse_capture_layers
 from xllm.python.models.base import MultimodalEmbeddings, PyModelBase
 from xllm.python.models.deepseek_v32 import W8A8DynamicLinear
 
@@ -160,7 +160,7 @@ class MiniMaxM3Config:
             moe_layers=moe_layers,
             sparse_layers=sparse_layers,
             dtype=dtype,
-            layers_to_capture=tuple(config.get("layers_to_capture") or ()),
+            layers_to_capture=parse_capture_layers(config.get("layers_to_capture"), n_layers),
         )
 
 

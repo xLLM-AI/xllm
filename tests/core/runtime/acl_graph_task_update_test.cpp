@@ -154,8 +154,10 @@ class HybridConv1dMockLM final : public CausalLM {
     auto graph_context = params.graph.acl_graph_task_update_context;
     const bool register_graph_task =
         graph_context != nullptr && graph_context->capturing;
-    if (register_graph_task && params.meta.batch_forward_type.is_decode() &&
-        util::max_query_len(params.attention.host.q_cu_seq_lens) > 1) {
+    const auto& offsets = params.attention.host.q_cu_seq_lens;
+    const bool is_target_verify = params.meta.batch_forward_type.is_decode() &&
+                                  util::has_multi_token_query(offsets);
+    if (register_graph_task && is_target_verify) {
       captured_spec_verify_block_tables_ = params.attention.device.block_tables;
     }
 
@@ -167,14 +169,10 @@ class HybridConv1dMockLM final : public CausalLM {
       torch::Tensor conv_input =
           hidden.slice(/*dim=*/1, 0, kConvChannels).contiguous();
 
-      const bool is_target_verify =
-          params.meta.batch_forward_type.is_decode() &&
-          util::max_query_len(params.attention.host.q_cu_seq_lens) > 1;
       const std::vector<int64_t> empty_host_args;
       const std::vector<int64_t> cache_indices(
           params.embedding.linear_state_ids.begin(),
           params.embedding.linear_state_ids.end());
-      const auto& offsets = params.attention.host.q_cu_seq_lens;
       const std::vector<int64_t> q_cu_seq_lens(offsets.begin(), offsets.end());
       const auto& nat_ref =
           is_target_verify ? params.num_accepted_tokens_host : empty_host_args;
@@ -573,7 +571,6 @@ class AclGraphTaskUpdateTest : public ::testing::Test {
     int32_t total_tokens = num_sequences * num_spec_tokens;
 
     fi.input_params.meta.batch_forward_type = BatchForwardType::DECODE;
-    fi.input_params.meta.q_max_seq_len = num_spec_tokens;
     fi.input_params.meta.num_sequences = num_sequences;
 
     util::fill_query_start_loc(
@@ -633,8 +630,6 @@ class AclGraphTaskUpdateTest : public ::testing::Test {
     for (int32_t& length : fi.input_params.attention.host.kv_seq_lens) {
       length += num_spec_tokens;
     }
-    fi.input_params.meta.kv_max_seq_len =
-        std::ranges::max(fi.input_params.attention.host.kv_seq_lens);
 
     std::vector<int32_t> q_cu_vec;
     q_cu_vec.reserve(static_cast<size_t>(num_sequences + 1));
@@ -970,7 +965,8 @@ TEST_F(AclGraphTaskUpdateTest, SpecVerifyReplayWithAndWithoutFia) {
               forward_input.input_params.embedding.linear_state_ids.front(),
           .num_accepted_tokens =
               forward_input.input_params.num_accepted_tokens_host.front(),
-          .max_kv_seq_len = forward_input.input_params.meta.kv_max_seq_len,
+          .max_kv_seq_len = util::max_len(
+              forward_input.input_params.attention.host.kv_seq_lens),
       };
 
       Stream signal_stream(*device_);

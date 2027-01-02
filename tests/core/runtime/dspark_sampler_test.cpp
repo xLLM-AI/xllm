@@ -29,7 +29,7 @@ TEST(DraftVocabMappingTest, RemapsDifferentVocabulary) {
                                   torch::Device(torch::kCPU));
   auto token_ids = torch::tensor(/*values=*/{0, 1}, /*options=*/torch::kInt64);
   auto draft_logits = torch::tensor({{0.5f, -1.0f}, {1.0f, -0.5f}});
-  mapping.draft_id_to_target_id(token_ids, &draft_logits);
+  mapping.draft_id_to_target_id(token_ids, draft_logits);
   const float missing = -std::numeric_limits<float>::infinity();
   EXPECT_TRUE(torch::equal(
       token_ids, torch::tensor(/*values=*/{2, 0}, /*options=*/torch::kInt64)));

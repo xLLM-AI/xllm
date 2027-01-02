@@ -144,7 +144,7 @@ void AttentionImpl::decoder_forward(torch::Tensor& query,
       attn_metadata.kv_seq_lens,
       v_cache,
       scale_,
-      util::max_query_len(attn_metadata.q_cu_seq_lens_host_) > 1 &&
+      util::has_multi_token_query(attn_metadata.q_cu_seq_lens_host_) &&
           attn_metadata.is_causal,
       sliding_window_);
 }

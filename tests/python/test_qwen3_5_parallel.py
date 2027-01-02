@@ -20,9 +20,7 @@ import pytest
 import torch
 import xllm_kernel
 
-from tests.python.qwen3_5_test_utils import (
-    StateDict as _StateDict,
-)
+from tests.python.model_config_test_utils import StateDict
 from tests.python.qwen3_5_test_utils import (
     make_config as _config,
 )
@@ -149,7 +147,7 @@ def test_model_records_pd_layer_events_in_order() -> None:
 def test_scoped_loader_resolves_supported_model_roots() -> None:
     value = torch.arange(8).view(2, 4)
     for prefix in ("model.language_model.", "model.", ""):
-        state = _StateDict({prefix + "embed_tokens.weight": value})
+        state = StateDict({prefix + "embed_tokens.weight": value})
         loader = ScopedWeightLoader(
             [state],
             src_prefixes=("model.language_model.", "model.", ""),
