@@ -240,19 +240,19 @@ void SpeechToTextServiceImpl::process_http_request(
 
   auto* ctrl = guard.controller();
   api_service::ensure_http_x_request_id(ctrl);
-  if (service == nullptr) {
+  const auto invalid_request = [ctrl](const std::string& message) {
     api_service::write_openai_error(
-        ctrl,
-        StatusCode::INVALID_ARGUMENT,
-        std::string(service_name) + " service is not available on this server");
+        ctrl, /*code=*/StatusCode::INVALID_ARGUMENT, message);
+  };
+  if (service == nullptr) {
+    invalid_request(std::string(service_name) +
+                    " service is not available on this server");
     return;
   }
 
   const std::string& content_type = ctrl->http_request().content_type();
   if (content_type.rfind("multipart/form-data", 0) != 0) {
-    api_service::write_openai_error(
-        ctrl,
-        StatusCode::INVALID_ARGUMENT,
+    invalid_request(
         "Content-Type must be multipart/form-data for speech-to-text "
         "requests.");
     return;
@@ -277,10 +277,7 @@ void SpeechToTextServiceImpl::process_http_request(
         return !part.filename.empty() && part.name == "file";
       });
   if (file_iter == form.parts.end()) {
-    api_service::write_openai_error(
-        ctrl,
-        StatusCode::INVALID_ARGUMENT,
-        "Expected `file` to be a file-like object.");
+    invalid_request("Expected `file` to be a file-like object.");
     return;
   }
   api_service::MultipartPart& file_part = *file_iter;
@@ -340,7 +337,7 @@ void SpeechToTextServiceImpl::process_http_request(
       !set_typed_field(
           "max_completion_tokens",
           &proto::SpeechToTextRequest::set_max_completion_tokens)) {
-    api_service::write_openai_error(ctrl, StatusCode::INVALID_ARGUMENT, error);
+    invalid_request(error);
     LOG(ERROR) << "invalid speech-to-text form fields: " << error;
     return;
   }
