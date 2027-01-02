@@ -39,7 +39,8 @@ if current_platform.is_npu():
             padded = torch.nn.functional.pad(weight, (0, column_padding, 0, row_padding))
         # copy_memory_ truncates the physical byte count to signed int32.
         if padded.nbytes > torch.iinfo(torch.int32).max:
-            return torch_npu.npu_format_cast(weight, _FRACTAL_NZ)
+            result: torch.Tensor = torch.ops.npu.npu_format_cast(weight, _FRACTAL_NZ)
+            return result
         rank = len(batch)
         blocks = padded.reshape(
             *batch, (rows + row_padding) // 16, 16, (columns + column_padding) // column_block, column_block
