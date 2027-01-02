@@ -496,8 +496,6 @@ CompositeBlockManager::CompositeBlockManager(PartitionMap partitions,
     if (const auto& pool = entry.leaf->options().virtual_block_pool()) {
       virtual_block_pool_ = pool;
     }
-    const bool supports_prefix_cache =
-        entry.leaf->options().enable_prefix_cache();
     if (!entry.legacy_type.has_value()) {
       // Host and Store restore the encoder window. The decoder uses private
       // pages rebuilt from the prompt suffix and has no transfer slot.
@@ -509,15 +507,12 @@ CompositeBlockManager::CompositeBlockManager(PartitionMap partitions,
           << "Unbound partitions require partition-aware transfer protocols";
       continue;
     }
-    CHECK(leaves_
-              .emplace(*entry.legacy_type,
-                       LegacyLeafEntry{entry.leaf.get(), supports_prefix_cache})
-              .second)
+    CHECK(leaves_.emplace(*entry.legacy_type, entry.leaf.get()).second)
         << "A worker slot can bind only one partition";
   }
   growth_order_.reserve(partitions_.size());
-  for (const auto& [type, entry] : leaves_) {
-    growth_order_.emplace_back(entry.leaf);
+  for (const auto& [type, leaf] : leaves_) {
+    growth_order_.emplace_back(leaf);
   }
   for (const auto& [id, entry] : partitions_) {
     if (!entry.legacy_type.has_value()) {
@@ -538,7 +533,7 @@ CompositeBlockManager::CompositeBlockManager(PartitionMap partitions,
 
 BlockManager* CompositeBlockManager::leaf_of(BlockType type) const {
   auto it = leaves_.find(type);
-  return it == leaves_.end() ? nullptr : it->second.leaf;
+  return it == leaves_.end() ? nullptr : it->second;
 }
 
 void CompositeBlockManager::bind_sequence_state(KVCacheState& state) const {
