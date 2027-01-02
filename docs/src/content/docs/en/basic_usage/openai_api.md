@@ -9,6 +9,7 @@ xLLM exposes OpenAI-compatible HTTP endpoints for local models. You can send req
 | `/v1/models` | GET | List available model IDs. |
 | `/v1/chat/completions` | POST | Generate a reply from messages; supports streaming and image inputs with a VLM. |
 | `/v1/completions` | POST | Continue a text prompt or token IDs; supports streaming and batched prompts. |
+| `/v1/images`, `/v1/images/*` | POST, GET, DELETE | [Image generation and editing](/en/basic_usage/openai_api_images/) (xLLM-Omni) |
 | `/v1/embeddings` | POST | Encode text or token IDs with an embedding service. |
 
 Compatibility applies to the endpoints and options documented here. `/v1/responses` is not implemented.

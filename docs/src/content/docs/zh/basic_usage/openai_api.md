@@ -9,6 +9,7 @@ xLLM 为本地模型提供 OpenAI 兼容 HTTP 接口。将 OpenAI Python 客户�
 | `/v1/models` | GET | 列出可用的模型 ID。 |
 | `/v1/chat/completions` | POST | 根据消息生成回复；支持流式输出，VLM 服务还支持图像输入。 |
 | `/v1/completions` | POST | 续写文本或 token ID 输入；支持流式输出和批量 prompt。 |
+| `/v1/images`, `/v1/images/*` | POST, GET, DELETE | [图像生成与编辑](/zh/basic_usage/openai_api_images/) (xLLM-Omni) |
 | `/v1/embeddings` | POST | 使用 Embedding 服务编码文本或 token ID。 |
 
 兼容范围以本文介绍的接口和选项为准。目前未实现 `/v1/responses`。

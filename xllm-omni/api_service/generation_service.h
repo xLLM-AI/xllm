@@ -21,6 +21,7 @@ limitations under the License.
 #include <string>
 #include <vector>
 
+#include "xllm-omni/api_service/image_service.h"
 #include "xllm-omni/api_service/video_jobs_service.h"
 #include "xllm-omni/proto/image_generation.pb.h"
 #include "xllm-omni/proto/video_generation.pb.h"
@@ -41,12 +42,14 @@ class GenerationService final {
 
   void process_async(std::shared_ptr<ImageGenerationCall> call);
   void process_async(std::shared_ptr<VideoGenerationCall> call);
+  void process_images(brpc::Controller* ctrl, google::protobuf::Closure* done);
   void process_jobs(brpc::Controller* ctrl, google::protobuf::Closure* done);
   void prepare_for_shutdown();
 
  private:
   DiTMaster* master_;
   absl::flat_hash_set<std::string> models_;
+  std::unique_ptr<ImageService> image_service_;
   std::unique_ptr<VideoJobService> video_job_service_;
 };
 

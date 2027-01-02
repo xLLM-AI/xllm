@@ -25,6 +25,7 @@ import "video_generation.proto";
 
 service XllmOmniAPIService {
   rpc ImageGeneration(ImageGenerationRequest) returns (ImageGenerationResponse);
+  rpc ImagesHttp(HttpRequest) returns (HttpResponse);
   rpc ImageGenerationHttp(HttpRequest) returns (HttpResponse);
 
   rpc VideoGeneration(VideoGenerationRequest) returns (VideoGenerationResponse);

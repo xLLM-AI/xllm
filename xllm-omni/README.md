@@ -131,6 +131,7 @@ The request and response fields are unchanged.
 
 | HTTP path | Method on `xllm.proto.XllmOmniAPIService` |
 | --- | --- |
+| `/v1/images` and `/v1/images/*` | [Image generation and editing](../docs/src/content/docs/en/basic_usage/openai_api_images.md) via `ImagesHttp` |
 | `/v1/image/generation` | `ImageGenerationHttp` or the typed RPC `ImageGeneration` |
 | `/v1/video/generation` | `VideoGenerationHttp` or the typed RPC `VideoGeneration` |
 | `/v1/videos` and `/v1/videos/*` | `AsyncVideoGenerationHttp` |

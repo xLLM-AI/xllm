@@ -155,6 +155,10 @@ export default defineConfig({
 									attrs: { class: 'online-service-child' },
 								},
 								{
+									slug: 'basic_usage/openai_api_images',
+									attrs: { class: 'online-service-child' },
+								},
+								{
 									slug: 'basic_usage/openai_api_embeddings',
 									attrs: { class: 'online-service-child' },
 								},

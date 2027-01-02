@@ -127,6 +127,29 @@ void media_generation_http_impl(GenerationService& service,
   service.process_async(std::move(call));
 }
 
+google::protobuf::Closure* track_job(brpc::Controller* ctrl,
+                                     google::protobuf::Closure* done) {
+  xllm::api_service::ensure_http_x_request_id(ctrl);
+  xllm::request_in_metric(nullptr);
+  // POST parsing can finish after this handler returns.
+  return brpc::NewCallback(
+      +[](brpc::Controller* ctrl, google::protobuf::Closure* done) {
+        const int status = ctrl->http_response().status_code();
+        if (!ctrl->Failed() && status >= 400) {
+          COUNTER_INC(server_request_total_fail);
+          if (status == 429 &&
+              ctrl->http_request().uri().path().starts_with("/v1/videos")) {
+            COUNTER_INC(server_request_total_limit);
+          }
+        } else {
+          xllm::request_out_metric(ctrl);
+        }
+        done->Run();
+      },
+      ctrl,
+      done);
+}
+
 }  // namespace
 
 DiTAPIService::DiTAPIService(DiTMaster* master,
@@ -186,31 +209,21 @@ void DiTAPIService::VideoGeneration(
                                                         "VideoGeneration");
 }
 
+void DiTAPIService::ImagesHttp(::google::protobuf::RpcController* controller,
+                               const xllm::proto::HttpRequest*,
+                               xllm::proto::HttpResponse*,
+                               ::google::protobuf::Closure* done) {
+  auto* ctrl = static_cast<brpc::Controller*>(controller);
+  generation_service_->process_images(ctrl, track_job(ctrl, done));
+}
+
 void DiTAPIService::AsyncVideoGenerationHttp(
     ::google::protobuf::RpcController* controller,
     const xllm::proto::HttpRequest*,
     xllm::proto::HttpResponse*,
     ::google::protobuf::Closure* done) {
   auto* ctrl = static_cast<brpc::Controller*>(controller);
-  xllm::api_service::ensure_http_x_request_id(ctrl);
-  xllm::request_in_metric(nullptr);
-  // POST parsing can finish after this handler returns.
-  brpc::ClosureGuard guard(brpc::NewCallback(
-      +[](brpc::Controller* ctrl, google::protobuf::Closure* done) {
-        const int status = ctrl->http_response().status_code();
-        if (!ctrl->Failed() && status >= 400) {
-          COUNTER_INC(server_request_total_fail);
-          if (status == 429) {
-            COUNTER_INC(server_request_total_limit);
-          }
-        } else {
-          xllm::request_out_metric(ctrl);
-        }
-        done->Run();
-      },
-      ctrl,
-      done));
-  generation_service_->process_jobs(ctrl, guard.release());
+  generation_service_->process_jobs(ctrl, track_job(ctrl, done));
 }
 
 void DiTAPIService::VideoGenerationHttp(

@@ -20,11 +20,15 @@ cc_library(
   HDRS
     dit_api_service.h
     generation_service.h
+    image_request_adapter.h
+    image_service.h
     video_jobs_service.h
     video_request_adapter.h
   SRCS
     dit_api_service.cpp
     generation_service.cpp
+    image_request_adapter.cpp
+    image_service.cpp
     video_jobs_service.cpp
     video_request_adapter.cpp
   DEPS

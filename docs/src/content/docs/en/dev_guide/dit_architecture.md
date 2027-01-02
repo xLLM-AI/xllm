@@ -55,7 +55,8 @@ server. Language and vision-language models use the native `xllm` executable.
 on the host port. Native brpc clients must regenerate their stubs and call
 `ImageGeneration` and `VideoGeneration` on this service. HTTP clients keep
 `/v1/image/generation`, `/v1/video/generation`, `/v1/videos` and the video job
-paths. The host still serves `/v1/models` and management endpoints.
+paths. The `ImagesHttp` handler serves [Image generation and editing](/en/basic_usage/openai_api_images/) under `/v1/images`.
+The host still serves `/v1/models` and management endpoints.
 `xllm-service` builds against `XllmAPIService` using only the host schemas.
 
 The internal [DiT services](https://github.com/xLLM-AI/xllm/blob/main/xllm-omni/proto/dit.proto)
