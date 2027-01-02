@@ -36,6 +36,20 @@ namespace xllm {
 
 namespace {
 
+// Scratch storage has all roles. Omit its extra index buffers so buffer
+// IDs stay aligned with prefill on layers that reuse an earlier indexer.
+bool is_scratch_index(const std::optional<CacheRegistrationContext>& context,
+                      int64_t layer_id,
+                      KVCacheTensorRole role) {
+  if (!context || (role != KVCacheTensorRole::INDEX &&
+                   role != KVCacheTensorRole::INDEX_SCALE)) {
+    return false;
+  }
+  const auto& partition = context->partition;
+  return partition.layerwise_split_size > 1 &&
+         !partition.layers.at(layer_id).owns_index;
+}
+
 std::string get_merge_key(const uint64_t dst_cluster_id,
                           const std::string& dst_addr) {
   return std::to_string(dst_cluster_id) + "_" + dst_addr;
@@ -328,14 +342,9 @@ void MooncakeKVTransferDefault::register_kv_cache(
         layout[static_cast<size_t>(layer_id)];
     layer_buffers.reserve(transfer_tensors.size());
     for (const KVCacheTensor& cache_tensor : transfer_tensors) {
-      // Non-owners share a scratch cache with all roles. Keep buffer IDs
-      // aligned with prefill even when a layer reuses the previous indexer.
-      if (pending_registration_context_ &&
-          pending_registration_context_->partition.layerwise_split_size > 1 &&
-          !pending_registration_context_->partition.layers.at(layer_id)
-               .owns_index &&
-          (cache_tensor.role == KVCacheTensorRole::INDEX ||
-           cache_tensor.role == KVCacheTensorRole::INDEX_SCALE)) {
+      if (cache_namespace == CacheNamespace::MAIN &&
+          is_scratch_index(
+              pending_registration_context_, layer_id, cache_tensor.role)) {
         continue;
       }
       const torch::Tensor& tensor = cache_tensor.tensor;
@@ -496,7 +505,8 @@ bool MooncakeKVTransferDefault::pull_kv_blocks(
   for (const auto* layout : {&main_layout_, &spec_layout_}) {
     for (size_t layer_id = 0; layer_id < layout->size(); ++layer_id) {
       if (layout == &main_layout_ &&
-          !local_cache_layout_.owns_layer(CacheNamespace::MAIN, layer_id)) {
+          !local_cache_layout_.owns_layer(/*ns=*/CacheNamespace::MAIN,
+                                          layer_id)) {
         continue;
       }
       for (const auto& buffer : (*layout)[layer_id]) {

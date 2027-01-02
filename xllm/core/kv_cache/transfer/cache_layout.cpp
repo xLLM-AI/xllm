@@ -383,28 +383,33 @@ Status descriptor_from_proto(
   return Status();
 }
 
-bool matches_layerwise_decode(const WorkerCacheLayoutManifest& source,
-                              const WorkerCacheLayoutManifest& destination) {
-  const auto dst = destination.partitions.find(CacheNamespace::MAIN);
+bool compatible_partitions(const WorkerCacheLayoutManifest& source,
+                           const WorkerCacheLayoutManifest& destination) {
+  if (source.partitions == destination.partitions) {
+    return true;
+  }
+  constexpr auto kMain = CacheNamespace::MAIN;
+  const auto dst = destination.partitions.find(kMain);
   if (dst == destination.partitions.end() || !dst->second.mla ||
-      !source.partitions.contains(CacheNamespace::MAIN)) {
+      !source.partitions.contains(kMain)) {
     return false;
   }
-  // Only decode splits layers. Compare the entire binding after assigning
-  // the expected owners so checkpoints and indexer reuse must still match.
   const int32_t split = dst->second.layerwise_split_size;
-  auto expected = source.partitions;
-  auto& main = expected.at(CacheNamespace::MAIN);
   if (split <= 1 || destination.coordinates.tp_size % split != 0 ||
-      main.layerwise_split_size != 1) {
+      source.partitions.at(kMain).layerwise_split_size != 1) {
     return false;
   }
+  // Only decode splits layers. Keep checkpoint, indexer and draft bindings
+  // in the comparison when projecting prefill onto the decode owners.
+  auto expected = source.partitions;
+  auto& main = expected.at(kMain);
   main.layerwise_split_size = split;
-  for (size_t id = 0; id < main.layers.size(); ++id) {
-    if (main.layers[id].owner_rank) {
+  int32_t id = 0;
+  for (auto& layer : main.layers) {
+    if (layer.owner_rank) {
       return false;
     }
-    main.layers[id].owner_rank = id % split;
+    layer.owner_rank = id++ % split;
   }
   return expected == destination.partitions;
 }
@@ -496,14 +501,14 @@ bool WorkerCacheLayoutManifest::select_version(uint32_t version) {
 
 bool WorkerCacheLayoutManifest::owns_layer(CacheNamespace ns,
                                            size_t layer_id) const {
-  const auto it = partitions.find(ns);
-  if (it == partitions.end() || it->second.layerwise_split_size == 1) {
-    return true;
+  if (const auto it = partitions.find(ns);
+      it != partitions.end() && it->second.layerwise_split_size > 1) {
+    const auto& partition = it->second;
+    const auto owner = partition.layers.at(layer_id).owner_rank;
+    return !owner ||
+           *owner == coordinates.tp_rank % partition.layerwise_split_size;
   }
-  const auto& partition = it->second;
-  const auto owner = partition.layers.at(layer_id).owner_rank;
-  return !owner ||
-         *owner == coordinates.tp_rank % partition.layerwise_split_size;
+  return true;
 }
 
 Status WorkerCacheLayoutManifest::validate_peer(
@@ -517,8 +522,7 @@ Status WorkerCacheLayoutManifest::validate_peer(
     return {};
   }
   if (schema_version == peer.schema_version) {
-    if (partitions != peer.partitions &&
-        !matches_layerwise_decode(*this, peer)) {
+    if (!compatible_partitions(*this, peer)) {
       return invalid("cache partition checkpoints or layer bindings differ");
     }
   } else if (!supports_version(kLegacyCacheLayoutSchemaVersion) ||
