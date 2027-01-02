@@ -34,10 +34,14 @@ if current_platform.is_npu():
         *batch, rows, columns = weight.shape
         column_block = _COLUMN_BLOCK[weight.dtype]
         row_padding, column_padding = -rows % 16, -columns % column_block
+        padded = weight
         if row_padding or column_padding:
-            weight = torch.nn.functional.pad(weight, (0, column_padding, 0, row_padding))
+            padded = torch.nn.functional.pad(weight, (0, column_padding, 0, row_padding))
+        # copy_memory_ truncates the physical byte count to signed int32.
+        if padded.nbytes > torch.iinfo(torch.int32).max:
+            return torch_npu.npu_format_cast(weight, _FRACTAL_NZ)
         rank = len(batch)
-        blocks = weight.reshape(
+        blocks = padded.reshape(
             *batch, (rows + row_padding) // 16, 16, (columns + column_padding) // column_block, column_block
         )
         packed = blocks.permute(*range(rank), rank + 2, rank, rank + 1, rank + 3).contiguous()
