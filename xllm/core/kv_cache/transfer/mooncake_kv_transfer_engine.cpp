@@ -793,34 +793,45 @@ bool MooncakeKVTransferEngine::get_remote_virtual_offsets(
     if (peer == cache_peers_.end() || !peer_matches_snapshot(peer->second)) {
       return false;
     }
-    if (peer->second.holds_session) {
-      return publish_offsets();
-    }
   }
+  return ensure_pull_session_locked(remote_addr) && publish_offsets();
+}
 
-  if (!open_local_session(remote_addr)) {
-    return false;
-  }
-  bool retain_session = false;
+// PULL reads the matching rank even when PUSH selected a different replica.
+// peer_operation_mutex_ keeps the link stable while opening its data session.
+bool MooncakeKVTransferEngine::ensure_pull_session_locked(
+    const std::string& remote_addr) {
   {
     std::lock_guard<std::mutex> lock(peer_mutex_);
     const auto peer = cache_peers_.find(remote_addr);
-    if (peer == cache_peers_.end() || !peer_matches_snapshot(peer->second) ||
-        peer->second.holds_session) {
-      retain_session = false;
-    } else {
-      peer->second.holds_session = true;
-      retain_session = true;
+    if (peer == cache_peers_.end()) {
+      return false;
+    }
+    if (peer->second.holds_session) {
+      return true;
     }
   }
-  if (!retain_session) {
-    if (!close_local_session(remote_addr)) {
-      LOG(ERROR) << "Failed to close temporary cache session for "
-                 << remote_addr;
-    }
+  if (!open_local_session(remote_addr)) {
     return false;
   }
-  return publish_offsets();
+  std::lock_guard<std::mutex> lock(peer_mutex_);
+  cache_peers_.at(remote_addr).holds_session = true;
+  return true;
+}
+
+bool MooncakeKVTransferEngine::move_memory_groups(
+    const std::string& remote_addr,
+    const std::vector<BufferTransferMapping>& mappings,
+    MoveOpcode move_opcode) {
+  std::unique_lock<std::mutex> lock(peer_operation_mutex_, std::defer_lock);
+  if (move_opcode == MoveOpcode::READ && !mappings.empty()) {
+    lock.lock();
+    if (!ensure_pull_session_locked(remote_addr)) {
+      return false;
+    }
+  }
+  return MooncakeTransferEngine::move_memory_groups(
+      remote_addr, mappings, move_opcode);
 }
 
 bool MooncakeKVTransferEngine::set_remote_peer(
