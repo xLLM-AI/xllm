@@ -33,10 +33,22 @@ limitations under the License.
 #include "xllm-omni/core/transport/dit_worker_transport.h"
 #include "xllm-omni/proto/dit.pb.h"
 #include "xllm/core/framework/config/execution_config.h"
+#include "xllm/core/runtime/options.h"
 #include "xllm/core/transport/worker_transport.h"
+#include "xllm/proto/worker.pb.h"
 
 namespace xllm_omni {
 namespace {
+class ControlService final : public xllm::proto::DistributeWorker {
+ public:
+  void Hello(google::protobuf::RpcController*,
+             const xllm::proto::Status*,
+             xllm::proto::Status* response,
+             google::protobuf::Closure* done) override {
+    brpc::ClosureGuard guard(done);
+    response->set_ok(/*value=*/true);
+  }
+};
 class EchoDiTService final : public xllm::proto::DiTWorker {
  public:
   void ExecuteDITModel(google::protobuf::RpcController* controller,
@@ -72,6 +84,8 @@ class DiTTransportTest : public ::testing::Test {
     previous_contiguous_ =
         xllm::ExecutionConfig::get_instance().use_contiguous_input_buffer();
     xllm::ExecutionConfig::get_instance().use_contiguous_input_buffer(false);
+    ASSERT_EQ(server_.AddService(&control_, brpc::SERVER_DOESNT_OWN_SERVICE),
+              0);
     ASSERT_EQ(server_.AddService(&service_, brpc::SERVER_DOESNT_OWN_SERVICE),
               0);
     ASSERT_EQ(server_.Start("127.0.0.1:0", nullptr), 0);
@@ -83,6 +97,7 @@ class DiTTransportTest : public ::testing::Test {
     xllm::ExecutionConfig::get_instance().use_contiguous_input_buffer(
         previous_contiguous_);
   }
+  ControlService control_;
   EchoDiTService service_;
   brpc::Server server_;
   std::string address_;
@@ -92,7 +107,8 @@ class DiTTransportTest : public ::testing::Test {
 TEST_F(DiTTransportTest, ExecutesTypedRpcThroughTheSharedClientConnection) {
   xllm::runtime::Options options;
   options.enable_shm(false);
-  xllm::WorkerTransport control(address_, 0, 1, options);
+  xllm::WorkerTransport control(
+      address_, /*rank=*/0, options.world_size(/*world_size=*/1));
   DiTWorkerTransport execution(control, options);
   DiTForwardInput input;
   const torch::Tensor latent = torch::tensor({3.0f, 5.0f});
@@ -110,19 +126,15 @@ TEST_F(DiTTransportTest, SharedEncoderRpcKeepsSharedMemoryForGeneration) {
       .master_node_addr(address_)
       .input_shm_size(4096)
       .output_shm_size(4096);
-  xllm::WorkerTransport control(address_, 0, 1, options);
+  xllm::WorkerTransport control(
+      address_, /*rank=*/0, options.world_size(/*world_size=*/1));
   DiTWorkerTransport execution(control, options);
   ASSERT_NE(control.input_shared_memory(), nullptr);
   ASSERT_NE(control.output_shared_memory(), nullptr);
-  bool created = false;
   xllm::SharedMemoryTransport reader(control.input_shared_memory()->name(),
-                                     options.input_shm_size(),
-                                     created,
-                                     xllm::ForwardType::RAW_INPUT);
+                                     options.input_shm_size());
   xllm::SharedMemoryTransport writer(control.output_shared_memory()->name(),
-                                     options.output_shm_size(),
-                                     created,
-                                     xllm::ForwardType::RAW_OUTPUT);
+                                     options.output_shm_size());
 
   // Encoder requests target a subset of the ranks. They must leave the
   // broadcast buffer untouched and available to the next denoising request.
@@ -166,17 +178,14 @@ TEST_F(DiTTransportTest, GenerationReportsOnlyTheFailedTransport) {
       .input_shm_size(4096)
       .output_shm_size(4096);
   xllm::WorkerTransport driver(
-      address_, /*rank=*/0, /*dp_local_tp_size=*/2, options);
+      address_, /*rank=*/0, options.world_size(/*world_size=*/2));
   ASSERT_NE(driver.output_shared_memory(), nullptr);
-  bool created = false;
   xllm::SharedMemoryTransport writer(driver.output_shared_memory()->name(),
-                                     options.output_shm_size(),
-                                     created,
-                                     xllm::ForwardType::RAW_OUTPUT);
+                                     options.output_shm_size());
   xllm::runtime::Options rpc_options;
   rpc_options.enable_shm(false).master_node_addr(address_);
   xllm::WorkerTransport follower(
-      address_, /*rank=*/1, /*dp_local_tp_size=*/2, rpc_options);
+      address_, /*rank=*/1, rpc_options.world_size(/*world_size=*/2));
   const std::array workers{
       std::make_unique<DiTWorkerTransport>(driver, options),
       std::make_unique<DiTWorkerTransport>(follower, rpc_options)};
@@ -212,8 +221,10 @@ TEST_F(DiTTransportTest,
       .master_node_addr(address_)
       .input_shm_size(4096)
       .output_shm_size(4096);
-  xllm::WorkerTransport driver(address_, 0, 2, options);
-  xllm::WorkerTransport follower(address_, 1, 2, options);
+  xllm::WorkerTransport driver(
+      address_, /*rank=*/0, options.world_size(/*world_size=*/2));
+  xllm::WorkerTransport follower(
+      address_, /*rank=*/1, options.world_size(/*world_size=*/2));
   DiTWorkerTransport first(driver, options);
   DiTWorkerTransport second(follower, options);
   DiTForwardInput oversized;

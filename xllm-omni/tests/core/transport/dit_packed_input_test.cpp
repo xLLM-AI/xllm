@@ -113,13 +113,9 @@ uint64_t read_packed_uint64(const std::string& payload, size_t offset) {
 TEST(SharedMemoryShutdownTest, CancellationDoesNotPublishOrConsumeInput) {
   ScopedContiguousInputBuffer contiguous_input_buffer(/*enabled=*/false);
   const std::string name = "shm_input_local_stop_" + std::to_string(getpid());
-  bool is_creator = false;
-  xllm::SharedMemoryTransport writer(
-      name, /*size=*/1 << 20, is_creator, xllm::ForwardType::RAW_INPUT);
-  xllm::SharedMemoryTransport stopped_reader(
-      name, /*size=*/1 << 20, is_creator, xllm::ForwardType::RAW_INPUT);
-  xllm::SharedMemoryTransport active_reader(
-      name, /*size=*/1 << 20, is_creator, xllm::ForwardType::RAW_INPUT);
+  xllm::SharedMemoryTransport writer(name, /*size=*/1 << 20);
+  xllm::SharedMemoryTransport stopped_reader(name, /*size=*/1 << 20);
+  xllm::SharedMemoryTransport active_reader(name, /*size=*/1 << 20);
   stopped_reader.stop_input_read();
   DiTForwardInput source;
   source.model_params.batch_size = 1;
@@ -448,22 +444,11 @@ TEST(DiTPackedInputTest,
 
   DiTForwardInput round_trip;
   {
-    const std::string shm_name =
-        xllm::SharedMemoryTransport::create_unique_name(
-            "batch_test_native_dit",
-            /*dp_group=*/0,
-            xllm::ForwardType::RAW_INPUT,
-            /*rank=*/0);
-    bool is_creator = false;
+    const std::string shm_name = "batch_test_native_dit";
     xllm::SharedMemoryTransport writer_manager(shm_name,
-                                               /*size=*/1 << 20,
-                                               is_creator,
-                                               xllm::ForwardType::RAW_INPUT);
-    bool is_reader_creator = false;
+                                               /*size=*/1 << 20);
     xllm::SharedMemoryTransport reader_manager(shm_name,
-                                               /*size=*/1 << 20,
-                                               is_reader_creator,
-                                               xllm::ForwardType::RAW_INPUT);
+                                               /*size=*/1 << 20);
     ASSERT_TRUE(DiTSharedMemoryTransport(writer_manager).input_write(input));
     ASSERT_TRUE(
         DiTSharedMemoryTransport(reader_manager).input_read(round_trip));

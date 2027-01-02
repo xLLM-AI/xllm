@@ -36,15 +36,11 @@ limitations under the License.
 namespace xllm {
 class ForwardInputEncoding;
 
-class RemoteWorker : public WorkerClient {
+class RemoteWorker final : public WorkerClient {
  public:
   explicit RemoteWorker(int32_t global_rank,
                         const std::string& server_address,
-                        const torch::Device& d,
-                        std::unique_ptr<WorkerTransport> transport);
-  virtual ~RemoteWorker() = default;
-
-  bool wait_for_server_ready(const std::string& server_address);
+                        const runtime::Options& options);
 
   void get_store_key_layout(proto::StoreKeyLayout* layout) override;
 
@@ -99,25 +95,20 @@ class RemoteWorker : public WorkerClient {
   // Run the model and return the output.
   folly::SemiFuture<std::optional<RawForwardOutput>> step_remote_async(
       const ForwardInput& inputs,
-      std::shared_ptr<ForwardInputEncoding> encoding = nullptr) override;
+      std::shared_ptr<ForwardInputEncoding> encoding) override;
 
   folly::SemiFuture<folly::Unit> process_group_test_async() override;
-
-  const torch::Device& device() const override;
 
   folly::SemiFuture<std::optional<RawForwardOutput>>
   get_last_step_result_async() override;
 
   // Check if the connection to worker is healthy
   bool check_health();
-
-  // Get worker global rank
   int32_t global_rank() const { return global_rank_; }
-
-  WorkerTransport& transport() const { return *transport_; }
+  WorkerTransport& transport() { return transport_; }
 
   folly::SemiFuture<bool> sleep_async(MasterStatus master_status,
-                                      uint64_t transition_id = 0) override;
+                                      uint64_t transition_id) override;
 
   folly::SemiFuture<bool> wakeup_async(const WakeupOptions& options) override;
 
@@ -128,10 +119,11 @@ class RemoteWorker : public WorkerClient {
  private:
   DISALLOW_COPY_AND_ASSIGN(RemoteWorker);
 
- private:
+  template <typename Operation>
+  auto schedule_rpc(Operation operation);
+
   int32_t global_rank_;
-  // Own transport resources until both task pools have drained.
-  std::unique_ptr<WorkerTransport> transport_;
+  WorkerTransport transport_;
   // Request tasks can enqueue copy completion waits. Destroy and drain the
   // request pool before the copy pool, and keep the transport alive for both.
   ThreadPool copy_threadpool_{/*num_threads=*/4,
@@ -143,6 +135,5 @@ class RemoteWorker : public WorkerClient {
   ThreadPool threadpool_{/*num_threads=*/1,
                          /*cpu_binding=*/false,
                          /*pool_name=*/"RemoteWorker.request"};
-  const torch::Device device_;
 };
 }  // namespace xllm

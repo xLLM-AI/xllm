@@ -552,7 +552,7 @@ void WorkerService::poll_shm(
           : InputDeviceMaterializationPolicy::MATERIALIZE_ON_READ;
   while (true) {
     ForwardInput input;
-    if (!input_shm_manager_->input_read(input, device_, policy) ||
+    if (!input_shm_manager_->read_token_input(input, device_, policy) ||
         input.uses_vlm_transport() != options_.multimodal()) {
       break;
     }

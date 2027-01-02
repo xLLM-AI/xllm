@@ -148,7 +148,7 @@ class Worker {
   folly::SemiFuture<std::optional<ForwardOutput>> get_last_step_result_async();
 
  private:
-  WorkerImpl* impl_ = nullptr;
+  std::unique_ptr<WorkerImpl> impl_;
   ThreadPool threadpool_{/*num_threads=*/1,
                          /*cpu_binding=*/false,
                          /*pool_name=*/"Worker.async"};

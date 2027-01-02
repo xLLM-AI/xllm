@@ -38,6 +38,7 @@ limitations under the License.
 #include "core/framework/config/speculative_config.h"
 #include "core/framework/model/model_type.h"
 #include "core/framework/model_loader/model_loader.h"
+#include "core/framework/parallel_state/parallel_topology.h"
 #include "core/framework/speculative/draft_config.h"
 #include "core/kv_cache/layout/kv_cache_allocation.h"
 #include "core/kv_cache/manager/kv_cache_manager_factory.h"
@@ -70,7 +71,8 @@ LLMEngine::LLMEngine(const runtime::Options& options)
       std::make_shared<DistributedWorkerManager>(options);
   worker_clients_ = distributed_worker_manager_->get_worker_clients();
   worker_clients_num_ = static_cast<uint32_t>(worker_clients_.size());
-  dp_local_size_ = get_workers_per_dp_rank(worker_clients_num_, dp_size_);
+  dp_local_size_ =
+      parallel_state::get_workers_per_dp_rank(worker_clients_num_, dp_size_);
   dp_local_tp_size_ = dp_local_size_ / options_.cp_size();
   forward_input_factory_ =
       std::make_unique<ForwardInputFactory>(ForwardInputFactoryOptions{

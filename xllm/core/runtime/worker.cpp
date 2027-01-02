@@ -56,24 +56,30 @@ Worker::Worker(const ParallelArgs& parallel_args,
     const std::string& algorithm = options.speculative_algorithm();
     LOG(INFO) << "Speculative decode is enabled, algorithm: " << algorithm;
     if (SpeculativeConfig::is_eagle3_algorithm(algorithm)) {
-      impl_ = new Eagle3WorkerImpl(parallel_args, device, options);
+      impl_ =
+          std::make_unique<Eagle3WorkerImpl>(parallel_args, device, options);
     } else if (SpeculativeConfig::is_dflash_algorithm(algorithm)) {
-      impl_ = new DFlashWorkerImpl(parallel_args, device, options);
+      impl_ =
+          std::make_unique<DFlashWorkerImpl>(parallel_args, device, options);
     } else if (SpeculativeConfig::is_dflash2_algorithm(algorithm)) {
-      impl_ = new DFlash2WorkerImpl(parallel_args, device, options);
+      impl_ =
+          std::make_unique<DFlash2WorkerImpl>(parallel_args, device, options);
     } else if (SpeculativeConfig::is_dspark_algorithm(algorithm)) {
-      impl_ = new DSparkWorkerImpl(parallel_args, device, options);
+      impl_ =
+          std::make_unique<DSparkWorkerImpl>(parallel_args, device, options);
     } else if (SpeculativeConfig::is_suffix_algorithm(algorithm)) {
-      impl_ = new SuffixWorkerImpl(parallel_args, device, options);
+      impl_ =
+          std::make_unique<SuffixWorkerImpl>(parallel_args, device, options);
     } else if (SpeculativeConfig::is_mtp_algorithm(algorithm)) {
-      impl_ = new MTPWorkerImpl(parallel_args, device, options);
+      impl_ = std::make_unique<MTPWorkerImpl>(parallel_args, device, options);
     } else {
       LOG(FATAL) << "Unsupported speculative decoding algorithm: " << algorithm;
     }
   } else if (task == "generate") {
-    impl_ = new LLMWorkerImpl(parallel_args, device, options);
+    impl_ = std::make_unique<LLMWorkerImpl>(parallel_args, device, options);
   } else if (task == "embed" || task == "mm_embed") {
-    impl_ = new EmbedLLMWorkerImpl(parallel_args, device, options);
+    impl_ =
+        std::make_unique<EmbedLLMWorkerImpl>(parallel_args, device, options);
   } else {
     LOG(FATAL) << "Unsupported worker task: " << task;
   }
@@ -91,7 +97,6 @@ Worker::~Worker() {
   if (impl_ != nullptr) {
     impl_->drain_pending_execution();
   }
-  delete impl_;
 }
 
 void Worker::begin_shutdown() {
