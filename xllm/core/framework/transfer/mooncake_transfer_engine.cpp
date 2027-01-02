@@ -15,6 +15,10 @@ limitations under the License.
 
 #include "core/framework/transfer/mooncake_transfer_engine.h"
 
+#if defined(USE_NPU)
+#include <acl/acl_rt.h>
+#endif
+
 #include <brpc/controller.h>
 #include <c10/core/DeviceGuard.h>
 #include <glog/logging.h>
@@ -32,6 +36,17 @@ limitations under the License.
 namespace xllm {
 using namespace mooncake;
 namespace {
+
+// A fresh RPC thread can select the default device in PyTorch without
+// binding its ACL context. Mooncake needs that context for both operations.
+bool bind_page_context(const torch::Device& device) {
+#if defined(USE_NPU)
+  return !device.is_privateuseone() ||
+         aclrtSetDevice(device.index()) == ACL_SUCCESS;
+#else
+  return true;
+#endif
+}
 
 bool close_remote_session(MooncakeTransferEngineCore* core,
                           const std::string& control_endpoint) {
@@ -384,10 +399,9 @@ std::shared_ptr<void> MooncakeTransferEngineCore::register_pages(
   }
 
   if (!missing.empty()) {
-    // The peer can request registration from a BRPC thread without a device
-    // context. Install it for the backend call on either endpoint.
     const torch::DeviceGuard device_guard(registration_device_);
-    if (engine_->registerLocalMemoryBatch(missing, kWildcardLocation) != 0) {
+    if (!bind_page_context(registration_device_) ||
+        engine_->registerLocalMemoryBatch(missing, kWildcardLocation) != 0) {
       LOG(ERROR) << "Failed to register Mooncake transfer pages";
       return nullptr;
     }
@@ -424,7 +438,8 @@ void MooncakeTransferEngineCore::release_pages(std::vector<void*> pages,
     return;
   }
   const torch::DeviceGuard device_guard(registration_device_);
-  if (engine_->unregisterLocalMemoryBatch(pages) != 0) {
+  if (!bind_page_context(registration_device_) ||
+      engine_->unregisterLocalMemoryBatch(pages) != 0) {
     // A partial failure does not identify which registrations are still live.
     // Keep their backing until shutdown has destroyed the transport.
     LOG(ERROR) << "Cannot confirm Mooncake page deregistration";
