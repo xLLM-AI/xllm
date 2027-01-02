@@ -1,5 +1,5 @@
 # Copyright 2026 The xLLM Authors. Licensed under Apache-2.0.
-"""Device primitives for verification; scheduling remains with the caller."""
+"""Device primitives for speculative sampling."""
 
 from __future__ import annotations
 
@@ -12,20 +12,22 @@ from xllm_kernel.registry import OpContract
 if TYPE_CHECKING:
     import torch
 
-GREEDY_PREFIX_VERIFY = Operation(
-    OpContract("greedy_prefix_verify", 1, (), False, "greedy_prefix_verify"),
+GREEDY_REJECTION_SAMPLE = Operation(
+    OpContract("greedy_rejection_sample", 1, (), False, "greedy_rejection_sample"),
     (
         BackendModule(
-            module="xllm_kernel.ops.speculative.tilelang",
+            module="xllm_kernel.ops.speculative.ascendc",
             platform=PlatformEnum.NPU,
-            requires=("torch_npu", "tilelang", "triton"),
-            implementations=("npu.tilelang.greedy_prefix_verify",),
+            requires=("torch_npu",),
+            implementations=("npu.ascendc.greedy_rejection_sample",),
         ),
     ),
 )
-OPERATIONS = (GREEDY_PREFIX_VERIFY,)
+OPERATIONS = (GREEDY_REJECTION_SAMPLE,)
 
 
-def greedy_prefix_verify(draft: torch.Tensor, target: torch.Tensor, bonus: torch.Tensor) -> torch.Tensor:
+def greedy_rejection_sample(
+    draft_token_ids: torch.Tensor, target_token_ids: torch.Tensor, bonus_token_ids: torch.Tensor
+) -> torch.Tensor:
     """Return accepted target tokens through the first rejection, padded with -1."""
-    return GREEDY_PREFIX_VERIFY.get_prepared().function(draft, target, bonus)
+    return GREEDY_REJECTION_SAMPLE.get_prepared().function(draft_token_ids, target_token_ids, bonus_token_ids)

@@ -125,11 +125,6 @@ tilelang_register_runtime_kernel(
 )
 
 tilelang_register_runtime_kernel(
-  NAME greedy_prefix_verify
-  WRAPPER_SRCS greedy_prefix_verify_wrapper.cpp
-)
-
-tilelang_register_runtime_kernel(
   NAME decode_paged_attention_tiling_update
   WRAPPER_SRCS decode_paged_attention_tiling_update_wrapper.cpp
 )

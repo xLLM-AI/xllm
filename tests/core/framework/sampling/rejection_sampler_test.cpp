@@ -102,6 +102,29 @@ TEST(RejectionSamplerTest, Greedy) {
       torch::allclose(output.next_tokens, full_logits.argmax(/*dim=*/-1)));
 }
 
+#if defined(USE_NPU)
+TEST(RejectionSamplerTest, NpuGreedyPreservesReplacementAndBonus) {
+  const torch::Device device(torch::kPrivateUse1, /*index=*/0);
+  const auto draft =
+      torch::tensor({{1, 2, 3}, {1, 2, 3}, {1, 2, 3}}, torch::kInt32)
+          .to(device);
+  const auto target_ids =
+      torch::tensor({{4, 2, 3, 5}, {1, 4, 3, 5}, {1, 2, 3, 5}}, torch::kInt64);
+  const auto logits =
+      torch::one_hot(target_ids, /*num_classes=*/6).to(device, torch::kFloat32);
+
+  const auto output = rejection_sample(
+      make_rejection_params(), draft, {}, flatten_rows(logits));
+
+  EXPECT_EQ(output.next_tokens.device(), device);
+  EXPECT_EQ(output.next_tokens.scalar_type(), torch::kInt32);
+  EXPECT_TRUE(torch::equal(
+      output.next_tokens.cpu(),
+      torch::tensor({{4, -1, -1, -1}, {1, 4, -1, -1}, {1, 2, 3, 5}},
+                    torch::kInt32)));
+}
+#endif
+
 TEST(RejectionSamplerTest, GreedyFromTokenIds) {
   const auto device = get_test_device();
   const auto options = torch::dtype(torch::kFloat32).device(device);

@@ -288,6 +288,16 @@ class Platform:
         return None
 
     @classmethod
+    def get_ascendc_arch(cls, *compute_units: str) -> str:
+        """Resolve one AscendC compiler architecture for the build targets or the local SoC."""
+        targets = set(compute_units) if compute_units else {cls.get_ascend_soc_generation()}
+        if targets <= {"a2", "a3", "ascend910b", "ascend910_93"}:
+            return "dav-2201"
+        if targets <= {"a5", "ascend950"}:
+            return "dav-3510"
+        raise ValueError(f"Cannot select a single AscendC architecture for {targets}")
+
+    @classmethod
     def get_device_count(cls) -> int | None:
         """Number of usable devices from the framework runtime, or None.
 
