@@ -257,7 +257,8 @@ REGISTER_MODEL_ARGS(qwen3_moe, [&] {
   LOAD_ARG_OR(moe_intermediate_size, "moe_intermediate_size", 768);
   LOAD_ARG_OR(norm_topk_prob, "norm_topk_prob", true);
   LOAD_ARG_OR(n_heads, "num_attention_heads", 32);
-  LOAD_ARG_OR(num_experts, "num_experts", 128);
+  LOAD_ARG_OR(num_experts, "num_local_experts", 128);
+  LOAD_ARG(num_experts, "num_experts");
   LOAD_ARG_OR(num_experts_per_tok, "num_experts_per_tok", 8);
   LOAD_ARG_OR(n_layers, "num_hidden_layers", 48);
   LOAD_ARG_OR(n_kv_heads, "num_key_value_heads", 4);

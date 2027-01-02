@@ -334,6 +334,25 @@ TEST(HFModelLoaderTest, DisplayNameDoesNotOverrideNestedModelType) {
   EXPECT_EQ(get_model_type(reader, "/tmp/draft-checkpoint"), "qwen3");
 }
 
+TEST(HFModelLoaderTest, Qwen3MoeExpertCount) {
+  auto loader = ModelRegistry::get_model_args_loader("qwen3_moe");
+  ASSERT_NE(loader, nullptr);
+  const auto check = [&](const std::string& config, int32_t expected) {
+    SCOPED_TRACE(config);
+    JsonReader reader;
+    ASSERT_TRUE(reader.parse_text(config));
+    ModelArgs args;
+    ASSERT_TRUE(loader(reader, &args));
+    EXPECT_EQ(args.num_experts(), expected);
+    EXPECT_EQ(args.n_routed_experts(), expected);
+  };
+
+  check(R"({"num_local_experts":8})", 8);
+  check(R"({"num_experts":16})", 16);
+  check(R"({"num_experts":16,"num_local_experts":8})", 16);
+  check("{}", 128);
+}
+
 TEST(HFModelLoaderTest, Qwen35DenseModelTypeSelection) {
   JsonReader reader;
   ASSERT_TRUE(reader.parse_text(R"json(
