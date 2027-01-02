@@ -34,6 +34,7 @@ limitations under the License.
 #include "api_service/anthropic_json.h"
 #include "api_service/call.h"
 #include "api_service/openai_http.h"
+#include "audio_transcription.pb.h"
 #include "core/common/types.h"
 #include "core/util/verbose_trace_logger.h"
 
@@ -59,7 +60,8 @@ class StreamCall : public Call {
         use_arena_(use_arena) {
     openai_http_ = is_http_request &&
                    (std::is_same_v<Response, proto::ChatResponse> ||
-                    std::is_same_v<Response, proto::CompletionResponse>);
+                    std::is_same_v<Response, proto::CompletionResponse> ||
+                    std::is_same_v<Response, proto::SpeechToTextResponse>);
     stream_ = request_->stream();
     if (stream_ && !openai_http_ && !defer_stream_start) {
       start_stream();

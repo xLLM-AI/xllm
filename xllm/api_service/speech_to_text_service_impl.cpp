@@ -277,7 +277,7 @@ void SpeechToTextServiceImpl::process_http_request(
         return !part.filename.empty() && part.name == "file";
       });
   if (file_iter == form.parts.end()) {
-    invalid_request("Expected `file` to be a file-like object.");
+    invalid_request(/*message=*/"Expected `file` to be a file-like object.");
     return;
   }
   api_service::MultipartPart& file_part = *file_iter;
@@ -358,8 +358,7 @@ void SpeechToTextServiceImpl::process_http_request(
                                                  req_pb.release(),
                                                  resp_pb.release(),
                                                  /*use_arena=*/false,
-                                                 /*is_http_request=*/true,
-                                                 /*defer_stream_start=*/true);
+                                                 /*is_http_request=*/true);
   call->set_request_payload(std::move(file_part.value));
   service->process_async(std::move(call));
 }
@@ -373,7 +372,7 @@ void SpeechToTextServiceImpl::process_async(
     model = master_->options().model_id();
   }
   if (model != master_->options().model_id()) {
-    call->finish_with_error(StatusCode::UNKNOWN, "Model not supported");
+    call->finish_with_error(StatusCode::NOT_FOUND, "Model not supported");
     return;
   }
 
