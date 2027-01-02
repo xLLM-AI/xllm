@@ -50,7 +50,7 @@ BaseExecutorImpl::BaseExecutorImpl(CausalLM* model,
   // consume embeddings prepared here and may run only during prefill.
   if (enable_decode_graph_ || options.enable_prefill_piecewise_graph()) {
     graph_executor_ = ExecutorImplFactory::get_instance().create_executor_impl(
-        model, args, device, options, Platform::type_str());
+        &model->language_model(), args, device, options, Platform::type_str());
   }
 }
 

@@ -122,7 +122,6 @@ class Glm52Config:
     rope_beta_slow: int = 1
     rope_mscale: float = 1.0
     rope_mscale_all_dim: float = 1.0
-    tie_word_embeddings: bool = False
     q_lora_rank: int = 2048
     kv_lora_rank: int = 512
     qk_nope_head_dim: int = 192
@@ -226,7 +225,6 @@ class Glm52Config:
             rope_beta_slow=int(rpick_nz("beta_slow", default=1)),
             rope_mscale=float(rpick_nz("mscale", default=1.0)),
             rope_mscale_all_dim=float(rpick_nz("mscale_all_dim", default=1.0)),
-            tie_word_embeddings=bool(pick_config_value(d, "tie_word_embeddings", default=False)),
             q_lora_rank=int(pick_config_value(d, "q_lora_rank", default=2048)),
             kv_lora_rank=int(pick_config_value(d, "kv_lora_rank", default=512)),
             index_n_heads=int(pick_config_value(d, "index_n_heads", default=32)),

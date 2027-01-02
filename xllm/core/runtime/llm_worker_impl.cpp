@@ -124,7 +124,7 @@ bool LLMWorkerImpl::init_model(ModelContext& context) {
   CHECK(model_ != nullptr) << "Failed to create model.";
   // Only the target consumes expert migration commands.
   if (options_.eplb_worker_config().enabled && !options_.is_draft_engine()) {
-    CHECK(model_->supports_eplb())
+    CHECK(model_->language_model().supports_eplb())
         << "Model does not support EPLB expert weight migration: "
         << context.get_model_args().model_type();
   }

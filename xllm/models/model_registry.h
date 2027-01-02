@@ -183,15 +183,24 @@ void resolve_npu_kernel_backend(Options* options);
 
 std::unique_ptr<CausalLM> create_llm_model(const ModelContext& context);
 
+template <typename ModelType>
+bool register_causal_model_with_deferred_head(const char* name) {
+  return ModelRegistry::register_causal_factory(
+      name,
+      /*implementation=*/"native",
+      /*multimodal=*/false,
+      [](const ModelContext& context) {
+        return std::make_unique<CausalLMImpl<ModelType>>(
+            context, /*defer_lm_head=*/true);
+      });
+}
+
 namespace detail {
 
 template <typename ModelClass>
 std::unique_ptr<CausalLM> make_native_causal_model(
     const ModelContext& context) {
-  ModelClass model(context);
-  model->eval();
-  return std::make_unique<CausalLMImpl<ModelClass>>(
-      std::move(model), context.get_tensor_options());
+  return std::make_unique<CausalLMImpl<ModelClass>>(context);
 }
 
 template <typename ModelClass>

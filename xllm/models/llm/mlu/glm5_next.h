@@ -196,15 +196,7 @@ class Glm5NextForCausalLMImpl final
     graph_state->prepare(positions, params);
   }
 
-  void load_model(std::unique_ptr<ModelLoader> loader,
-                  std::string prefix = "model.") override {
-    LlmForCausalLMImplBase<Glm5NextModel>::load_model(std::move(loader),
-                                                      std::move(prefix));
-    model_->verify_loaded_weights();
-    if (!embedding_mode_) {
-      CHECK(lm_head_->is_weight_loaded()) << "Missing lm_head.weight";
-    }
-  }
+  static constexpr const char* kMissingLmHeadError = "Missing lm_head.weight";
 };
 TORCH_MODULE(Glm5NextForCausalLM);
 

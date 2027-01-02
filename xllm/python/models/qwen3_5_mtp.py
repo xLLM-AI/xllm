@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from typing import Any
 
 import torch
 import torch.nn as nn
@@ -71,30 +72,40 @@ class Qwen3_5MtpForCausalLM(Qwen3_5ForCausalLM):
     model_cls = Qwen3_5MtpModel
     model: Qwen3_5MtpModel
 
+    def __init__(self, config: dict[str, Any], parallel_config: dict[str, Any], device: torch.device) -> None:
+        super().__init__(config, parallel_config, device)
+        self._is_draft_engine = config.get("is_draft_engine", False)
+
     def load_weights(self, state_dicts: Sequence[StateDictLike]) -> None:
         context = ParallelLoadContext.from_config(self.cfg)
         shared = ScopedWeightLoader(
             state_dicts,
             src_prefixes=("model.language_model.", "language_model.model.", "model.", ""),
-        ).bind_source_root("embed_tokens.weight")
-        shared.load_tensor(
-            self.model.embed_tokens.weight,
-            "embed_tokens.weight",
-            dim=1,
-            rank=context.tp_rank,
-            world_size=context.tp_size,
         )
-        if self.cfg.tie_word_embeddings:
+        if not self._is_draft_engine or shared.has("embed_tokens.weight"):
             shared.load_tensor(
-                self.lm_head.weight, "embed_tokens.weight", dim=0, rank=context.tp_rank, world_size=context.tp_size
+                self.model.embed_tokens.weight,
+                "embed_tokens.weight",
+                dim=1,
+                rank=context.tp_rank,
+                world_size=context.tp_size,
             )
         else:
-            ScopedWeightLoader(
+            self.model.add_module("embed_tokens", None)
+        if self.cfg.tie_word_embeddings:
+            head_weights, head_key = shared, "embed_tokens.weight"
+        else:
+            head_weights = ScopedWeightLoader(
                 state_dicts,
                 src_prefixes=("", "model.", "language_model.", "model.language_model."),
-            ).load_tensor(
-                self.lm_head.weight, "lm_head.weight", dim=0, rank=context.tp_rank, world_size=context.tp_size
             )
+            head_key = "lm_head.weight"
+        if not self._is_draft_engine or head_weights.has(head_key):
+            head_weights.load_tensor(
+                self.lm_head.weight, head_key, dim=0, rank=context.tp_rank, world_size=context.tp_size
+            )
+        else:
+            self.add_module("lm_head", None)
         mtp = load_causal_lm_weights(
             self.model,
             None,
