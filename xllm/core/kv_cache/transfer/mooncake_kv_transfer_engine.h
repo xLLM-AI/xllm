@@ -57,8 +57,9 @@ struct VirtualKVTransfer {
   uint64_t local_base = 0;
   uint64_t remote_base = 0;
   std::vector<std::vector<ByteRegion>> layers;
-  std::shared_ptr<void> local_pages;
+  // Release local pages first to disconnect before peer deregistration.
   std::shared_ptr<void> remote_pages;
+  std::shared_ptr<void> local_pages;
 };
 
 struct PinnedTransferPages {
