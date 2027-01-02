@@ -43,16 +43,12 @@ class MasterManager final {
   Status fork_master(Options options);
   Status sleep(const std::string& model_id, MasterStatus master_status);
   Status wakeup(const std::string& model_id, WakeupOptions options);
-  Status link_p2p(const std::string& model_id,
-                  const std::vector<std::string>& remote_addrs);
-  Status unlink_p2p(const std::string& model_id,
-                    const std::vector<std::string>& remote_addrs);
-  Status start_profile();
-  Status stop_profile();
+  Status set_p2p_link(const std::string& model_id,
+                      const std::vector<std::string>& remote_addrs,
+                      bool connect);
+  Status set_profiling(bool enable);
 
  private:
-  Status p2p_lookup_error(const std::string& model_id) const;
-
   const std::unique_ptr<Master> primary_master_;
   std::mutex lifecycle_mutex_;
   mutable std::shared_mutex mutex_;

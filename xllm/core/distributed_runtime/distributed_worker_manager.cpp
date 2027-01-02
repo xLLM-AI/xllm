@@ -217,8 +217,8 @@ void DistributedWorkerManager::get_cache_info(
 }
 
 bool DistributedWorkerManager::apply_link_operation(
-    folly::FunctionRef<bool(size_t)> task,
-    std::source_location caller) {
+    const char* operation,
+    folly::FunctionRef<bool(size_t)> task) {
   std::lock_guard<std::mutex> lock(link_mutex_);
   if (worker_clients_.empty()) {
     LOG(ERROR) << "Only the leader node can update worker links.";
@@ -233,8 +233,7 @@ bool DistributedWorkerManager::apply_link_operation(
   for (size_t worker_rank = 0; worker_rank < num_workers(); ++worker_rank) {
     link_threadpool_->schedule(group.wrap([&, worker_rank] {
       if (!task(worker_rank)) {
-        LOG(ERROR) << caller.function_name() << " failed on worker "
-                   << worker_rank;
+        LOG(ERROR) << operation << " failed on worker " << worker_rank;
         success.store(false, std::memory_order_relaxed);
       }
     }));
@@ -243,22 +242,17 @@ bool DistributedWorkerManager::apply_link_operation(
   return success.load(std::memory_order_relaxed);
 }
 
-bool DistributedWorkerManager::link_cluster(
+bool DistributedWorkerManager::set_cluster_link(
     const std::vector<uint64_t>& cluster_ids,
     const std::vector<std::string>& addrs,
-    const std::vector<uint16_t>& ports) {
-  return apply_link_operation([&](size_t rank) {
-    return worker_clients_[rank]->link_cluster(cluster_ids, addrs, ports);
-  });
-}
-
-bool DistributedWorkerManager::unlink_cluster(
-    const std::vector<uint64_t>& cluster_ids,
-    const std::vector<std::string>& addrs,
-    const std::vector<uint16_t>& ports) {
-  return apply_link_operation([&](size_t rank) {
-    return worker_clients_[rank]->unlink_cluster(cluster_ids, addrs, ports);
-  });
+    const std::vector<uint16_t>& ports,
+    bool connect) {
+  return apply_link_operation(
+      connect ? "link_cluster" : "unlink_cluster", [&](size_t rank) {
+        auto& worker = *worker_clients_[rank];
+        return connect ? worker.link_cluster(cluster_ids, addrs, ports)
+                       : worker.unlink_cluster(cluster_ids, addrs, ports);
+      });
 }
 
 bool DistributedWorkerManager::link_p2p(
@@ -268,7 +262,7 @@ bool DistributedWorkerManager::link_p2p(
                << " != worker_clients_num " << worker_clients_.size();
     return false;
   }
-  return apply_link_operation([&](size_t rank) {
+  return apply_link_operation(__func__, [&](size_t rank) {
     return worker_clients_[rank]->link_p2p(remote_addrs[rank]);
   });
 }
@@ -280,7 +274,7 @@ bool DistributedWorkerManager::unlink_p2p(
                << " != worker_clients_num " << worker_clients_.size();
     return false;
   }
-  return apply_link_operation([&](size_t rank) {
+  return apply_link_operation(__func__, [&](size_t rank) {
     return worker_clients_[rank]->unlink_p2p(remote_addrs[rank]);
   });
 }

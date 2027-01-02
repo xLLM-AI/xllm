@@ -77,15 +77,17 @@ Status ControlServiceImpl::wakeup(const proto::MasterInfos& request) {
 }
 
 Status ControlServiceImpl::link_p2p(const proto::P2PLinkRequest& request) {
-  return master_manager_.link_p2p(
+  return master_manager_.set_p2p_link(
       request.model_id(),
-      {request.remote_addrs().begin(), request.remote_addrs().end()});
+      {request.remote_addrs().begin(), request.remote_addrs().end()},
+      /*connect=*/true);
 }
 
 Status ControlServiceImpl::unlink_p2p(const proto::P2PLinkRequest& request) {
-  return master_manager_.unlink_p2p(
+  return master_manager_.set_p2p_link(
       request.model_id(),
-      {request.remote_addrs().begin(), request.remote_addrs().end()});
+      {request.remote_addrs().begin(), request.remote_addrs().end()},
+      /*connect=*/false);
 }
 
 }  // namespace xllm

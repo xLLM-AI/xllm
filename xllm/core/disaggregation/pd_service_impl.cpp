@@ -42,17 +42,23 @@ limitations under the License.
 namespace xllm {
 namespace {
 
-bool validate_cluster_info(const proto::InstanceClusterInfo& request) {
+bool set_cluster_link(DistributedWorkerManager* workers,
+                      const proto::InstanceClusterInfo& request,
+                      bool connect) {
   const int32_t size = request.cluster_ids_size();
   const int64_t dp_size = request.dp_size();
   const int32_t kv_split_size = request.kv_split_size();
-  if (dp_size <= 0 || kv_split_size <= 0 || size == 0 ||
+  if (!workers || dp_size <= 0 || kv_split_size <= 0 || size == 0 ||
       size % (dp_size * kv_split_size) != 0 || request.addrs_size() != size ||
       request.ports_size() != size) {
     LOG(ERROR) << "Invalid source topology for " << request.instance_name();
     return false;
   }
-  return true;
+  return workers->set_cluster_link(
+      {request.cluster_ids().begin(), request.cluster_ids().end()},
+      {request.addrs().begin(), request.addrs().end()},
+      {request.ports().begin(), request.ports().end()},
+      connect);
 }
 
 }  // namespace
@@ -345,11 +351,9 @@ void PDServiceImpl::decode_recv_first_generation(
 void PDServiceImpl::link_instance(const proto::InstanceClusterInfo* request,
                                   proto::Status* response) {
   response->set_ok(
-      validate_cluster_info(*request) &&
-      scheduler_.distributed_worker_manager_->link_cluster(
-          {request->cluster_ids().begin(), request->cluster_ids().end()},
-          {request->addrs().begin(), request->addrs().end()},
-          {request->ports().begin(), request->ports().end()}));
+      set_cluster_link(scheduler_.distributed_worker_manager_.get(),
+                       *request,
+                       /*connect=*/true));
 }
 
 void PDServiceImpl::unlink_instance(const proto::InstanceClusterInfo* request,
@@ -359,11 +363,9 @@ void PDServiceImpl::unlink_instance(const proto::InstanceClusterInfo* request,
     scheduler_.pd_connector_->retire(std::move(pending), false).get();
   }
   response->set_ok(
-      validate_cluster_info(*request) &&
-      scheduler_.distributed_worker_manager_->unlink_cluster(
-          {request->cluster_ids().begin(), request->cluster_ids().end()},
-          {request->addrs().begin(), request->addrs().end()},
-          {request->ports().begin(), request->ports().end()}));
+      set_cluster_link(scheduler_.distributed_worker_manager_.get(),
+                       *request,
+                       /*connect=*/false));
 }
 
 }  // namespace xllm

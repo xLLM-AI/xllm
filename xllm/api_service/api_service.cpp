@@ -811,7 +811,7 @@ void APIService::StartProfileHttp(::google::protobuf::RpcController* controller,
                                   ::google::protobuf::Closure* done) {
   brpc::ClosureGuard done_guard(done);
   auto* ctrl = static_cast<brpc::Controller*>(controller);
-  const Status status = master_manager_.start_profile();
+  const Status status = master_manager_.set_profiling(/*enable=*/true);
   if (!status.ok()) {
     ctrl->SetFailed(status.message());
   }
@@ -823,7 +823,7 @@ void APIService::StopProfileHttp(::google::protobuf::RpcController* controller,
                                  ::google::protobuf::Closure* done) {
   brpc::ClosureGuard done_guard(done);
   auto* ctrl = static_cast<brpc::Controller*>(controller);
-  const Status status = master_manager_.stop_profile();
+  const Status status = master_manager_.set_profiling(/*enable=*/false);
   if (!status.ok()) {
     ctrl->SetFailed(status.message());
   }

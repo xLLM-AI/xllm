@@ -57,8 +57,8 @@ TEST(ControlProfileTest, GateFollowsDefaultInstanceInsteadOfGlobalConfig) {
         options.enable_online_profile(instance_enabled)));
     const auto expected =
         instance_enabled ? StatusCode::UNKNOWN : StatusCode::UNAVAILABLE;
-    EXPECT_EQ(manager.start_profile().code(), expected);
-    EXPECT_EQ(manager.stop_profile().code(), expected);
+    EXPECT_EQ(manager.set_profiling(/*enable=*/true).code(), expected);
+    EXPECT_EQ(manager.set_profiling(/*enable=*/false).code(), expected);
   }
 }
 

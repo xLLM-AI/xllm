@@ -31,11 +31,6 @@ limitations under the License.
 #include "core/framework/model_loader/hf_model_config.h"
 
 namespace xllm {
-namespace {
-constexpr char kProfilingDisabled[] =
-    "Profiling is disabled. Start the server with "
-    "--enable_online_profile=true.";
-}  // namespace
 
 MasterManager::MasterManager(std::unique_ptr<Master> primary_master)
     : primary_master_(std::move(primary_master)) {
@@ -140,55 +135,38 @@ Status MasterManager::wakeup(const std::string& model_id,
   return {StatusCode::UNKNOWN, "Text generation master not found"};
 }
 
-Status MasterManager::p2p_lookup_error(const std::string& model_id) const {
-  if (model_id == primary_master_->options().model_id()) {
-    return {StatusCode::UNKNOWN, "P2P requires a text generation master"};
-  }
-  return {StatusCode::NOT_FOUND, "Master for model not found"};
-}
-
-Status MasterManager::link_p2p(const std::string& model_id,
-                               const std::vector<std::string>& remote_addrs) {
+Status MasterManager::set_p2p_link(const std::string& model_id,
+                                   const std::vector<std::string>& remote_addrs,
+                                   bool connect) {
   std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
-  if (auto* master = find_llm_master(model_id)) {
-    return master->link_p2p(remote_addrs)
-               ? Status{}
-               : Status{StatusCode::UNKNOWN, "Failed to link P2P peers"};
+  auto* master = find_llm_master(model_id);
+  if (!master) {
+    if (model_id == primary_master_->options().model_id()) {
+      return {StatusCode::UNKNOWN, "P2P requires a text generation master"};
+    }
+    return {StatusCode::NOT_FOUND, "Master for model not found"};
   }
-  return p2p_lookup_error(model_id);
+  if (connect ? master->link_p2p(remote_addrs)
+              : master->unlink_p2p(remote_addrs)) {
+    return {};
+  }
+  return {StatusCode::UNKNOWN,
+          connect ? "Failed to link P2P peers" : "Failed to unlink P2P peers"};
 }
 
-Status MasterManager::unlink_p2p(const std::string& model_id,
-                                 const std::vector<std::string>& remote_addrs) {
-  std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
-  if (auto* master = find_llm_master(model_id)) {
-    return master->unlink_p2p(remote_addrs)
-               ? Status{}
-               : Status{StatusCode::UNKNOWN, "Failed to unlink P2P peers"};
-  }
-  return p2p_lookup_error(model_id);
-}
-
-Status MasterManager::start_profile() {
+Status MasterManager::set_profiling(bool enable) {
   std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
   if (!primary_master_->options().enable_online_profile()) {
-    return {StatusCode::UNAVAILABLE, kProfilingDisabled};
+    return {StatusCode::UNAVAILABLE,
+            "Profiling is disabled. Start the server with "
+            "--enable_online_profile=true."};
   }
-  if (!primary_master_->start_profile()) {
-    return {StatusCode::UNKNOWN, "Failed to start profiler"};
+  if (enable ? primary_master_->start_profile()
+             : primary_master_->stop_profile()) {
+    return {};
   }
-  return {};
-}
-
-Status MasterManager::stop_profile() {
-  std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
-  if (!primary_master_->options().enable_online_profile()) {
-    return {StatusCode::UNAVAILABLE, kProfilingDisabled};
-  }
-  if (!primary_master_->stop_profile()) {
-    return {StatusCode::UNKNOWN, "Failed to stop profiler"};
-  }
-  return {};
+  return {StatusCode::UNKNOWN,
+          enable ? "Failed to start profiler" : "Failed to stop profiler"};
 }
 
 }  // namespace xllm

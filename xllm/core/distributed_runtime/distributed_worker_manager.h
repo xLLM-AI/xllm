@@ -88,12 +88,10 @@ class DistributedWorkerManager final {
                       std::vector<std::string>& addrs,
                       std::vector<uint16_t>& ports) const;
 
-  bool link_cluster(const std::vector<uint64_t>& cluster_ids,
-                    const std::vector<std::string>& addrs,
-                    const std::vector<uint16_t>& ports);
-  bool unlink_cluster(const std::vector<uint64_t>& cluster_ids,
-                      const std::vector<std::string>& addrs,
-                      const std::vector<uint16_t>& ports);
+  bool set_cluster_link(const std::vector<uint64_t>& cluster_ids,
+                        const std::vector<std::string>& addrs,
+                        const std::vector<uint16_t>& ports,
+                        bool connect);
 
   // Each worker links to the remote weight-transfer address at its global rank.
   bool link_p2p(const std::vector<std::string>& remote_addrs);
@@ -107,9 +105,8 @@ class DistributedWorkerManager final {
       Method method,
       std::source_location caller = std::source_location::current()) const;
 
-  bool apply_link_operation(
-      folly::FunctionRef<bool(size_t)> task,
-      std::source_location caller = std::source_location::current());
+  bool apply_link_operation(const char* operation,
+                            folly::FunctionRef<bool(size_t)> task);
   void start_worker_servers(const runtime::Options& options,
                             const WorkerEndpointFactory& factory);
   void connect_worker_clients(
