@@ -71,6 +71,7 @@ class DistributedVmmCoordinator final : public KVCachePageBudget,
   // Stable KV address capacity when this model is resident on its own.
   size_t kv_cache_page_capacity(const std::string& model_id) const;
   VmmKVPageAllocatorImpl& vmm_kv_page_allocator();
+  void stop_distributed_kv_cache();
 
   bool reserve_weight_pages(const std::string& model_id, size_t num_pages);
   void set_weight_page_count(const std::string& model_id, size_t num_pages);

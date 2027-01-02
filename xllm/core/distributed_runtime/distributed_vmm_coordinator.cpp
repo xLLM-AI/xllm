@@ -135,14 +135,16 @@ void DistributedVmmCoordinator::init_model_memory(
   set_model_parallel_strategy(model_id, dp_size, worker_count / dp_size);
 }
 
-void DistributedVmmCoordinator::destroy() {
-  stop_worker_capacity_refresh();
-  // Join executing maps and cancel queued preallocation while the backend and
-  // its RPCs are still alive. Cache users must already have stopped; this is
-  // whole-process teardown, not an online model unload operation.
-  if (kv_cache_pages_) {
+void DistributedVmmCoordinator::stop_distributed_kv_cache() {
+  // Remote workers may exit before the master's block managers are destroyed.
+  if (world_size_ > 1 && node_rank_ == 0) {
     kv_cache_pages_->shutdown();
   }
+}
+
+void DistributedVmmCoordinator::destroy() {
+  stop_worker_capacity_refresh();
+  // The allocator destructor drains pending maps while RPCs are still alive.
   kv_cache_pages_.reset();
   // Server destruction stops RPC handling and joins each serving thread before
   // worker-local resources or clients are released.
