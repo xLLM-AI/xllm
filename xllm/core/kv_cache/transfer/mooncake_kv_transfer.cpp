@@ -36,20 +36,6 @@ namespace xllm {
 
 namespace {
 
-// Scratch storage has all roles. Omit its extra index buffers so buffer
-// IDs stay aligned with prefill on layers that reuse an earlier indexer.
-bool is_scratch_index(const std::optional<CacheRegistrationContext>& context,
-                      int64_t layer_id,
-                      KVCacheTensorRole role) {
-  if (!context || (role != KVCacheTensorRole::INDEX &&
-                   role != KVCacheTensorRole::INDEX_SCALE)) {
-    return false;
-  }
-  const auto& partition = context->partition;
-  return partition.layerwise_split_size > 1 &&
-         !partition.layers.at(layer_id).owns_index;
-}
-
 std::string get_merge_key(const uint64_t dst_cluster_id,
                           const std::string& dst_addr) {
   return std::to_string(dst_cluster_id) + "_" + dst_addr;
@@ -337,6 +323,22 @@ void MooncakeKVTransferDefault::register_kv_cache(
   auto tensor_lifetime = std::make_shared<std::vector<torch::Tensor>>();
   tensor_lifetime->reserve(kv_caches.size() * 4);
 
+  // Mooncake assigns one ID per address. Unowned layers share scratch.
+  const auto register_buffer = [&](const torch::Tensor& tensor, int64_t rows) {
+    if (split_layers) {
+      const auto [it, inserted] =
+          shared_buffers.try_emplace(tensor.data_ptr(), registered_buffers_);
+      if (!inserted) {
+        return it->second;
+      }
+    }
+    addrs.emplace_back(tensor.data_ptr());
+    lens.emplace_back(tensor.nbytes());
+    buf_bytes.emplace_back(tensor.nbytes() / rows);
+    tensor_lifetime->emplace_back(tensor);
+    return registered_buffers_++;
+  };
+
   std::vector<CacheTensorManifest> tensor_manifests;
   for (int64_t layer_id = 0; layer_id < num_layers; ++layer_id) {
     const std::vector<KVCacheTensor> transfer_tensors =
@@ -345,9 +347,12 @@ void MooncakeKVTransferDefault::register_kv_cache(
         layout[static_cast<size_t>(layer_id)];
     layer_buffers.reserve(transfer_tensors.size());
     for (const KVCacheTensor& cache_tensor : transfer_tensors) {
-      if (cache_namespace == CacheNamespace::MAIN &&
-          is_scratch_index(
-              pending_registration_context_, layer_id, cache_tensor.role)) {
+      // Scratch includes an index even for layers reusing an earlier indexer.
+      if (split_layers &&
+          !pending_registration_context_->partition.layers.at(layer_id)
+               .owns_index &&
+          (cache_tensor.role == KVCacheTensorRole::INDEX ||
+           cache_tensor.role == KVCacheTensorRole::INDEX_SCALE)) {
         continue;
       }
       const torch::Tensor& tensor = cache_tensor.tensor;
@@ -376,22 +381,13 @@ void MooncakeKVTransferDefault::register_kv_cache(
                (storage_bytes - logical_bytes) / element_size)
           << "Mooncake registration exceeds tensor storage capacity";
 
-      // Unowned layers alias one scratch allocation. Mooncake assigns a
-      // single segment buffer ID to each distinct address.
-      int64_t buffer_id = registered_buffers_;
-      if (split_layers) {
-        buffer_id = shared_buffers.try_emplace(tensor.data_ptr(), buffer_id)
-                        .first->second;
-      }
-      if (buffer_id == registered_buffers_) {
-        addrs.emplace_back(tensor.data_ptr());
-        lens.emplace_back(logical_bytes);
-        buf_bytes.emplace_back(logical_bytes / resource_count);
-        tensor_lifetime->emplace_back(tensor);
-        ++registered_buffers_;
-      }
+      const auto buffer_id = register_buffer(tensor, resource_count);
+      const auto prefill_id =
+          pending_registration_context_
+              ? local_cache_layout_.tensors.size() + tensor_manifests.size()
+              : static_cast<uint64_t>(buffer_id);
       layer_buffers.emplace_back(RegisteredBufferDesc{
-          buffer_id, cache_tensor.role, cache_tensor.group_id});
+          buffer_id, cache_tensor.role, cache_tensor.group_id, prefill_id});
       if (pending_registration_context_.has_value()) {
         KVCacheTensor described_tensor = cache_tensor;
         std::string descriptor_error;
@@ -514,14 +510,11 @@ bool MooncakeKVTransferDefault::pull_kv_blocks(
   }
 
   std::vector<MooncakeTransferEngine::BufferTransferMapping> buffer_mappings;
-  // Prefill registers each layer in full, including layers skipped here.
-  uint64_t prefill_buffer_id = 0;
   for (const auto* layout : {&main_layout_, &spec_layout_}) {
     for (size_t layer_id = 0; layer_id < layout->size(); ++layer_id) {
       if (layout == &main_layout_ &&
           !local_cache_layout_.owns_layer(/*ns=*/CacheNamespace::MAIN,
                                           layer_id)) {
-        prefill_buffer_id += (*layout)[layer_id].size();
         continue;
       }
       for (const auto& buffer : (*layout)[layer_id]) {
@@ -538,9 +531,8 @@ bool MooncakeKVTransferDefault::pull_kv_blocks(
           buffer_mappings.push_back({buffer.buf_id,
                                      mapping.local_ids,
                                      mapping.remote_ids,
-                                     prefill_buffer_id});
+                                     buffer.prefill_id_});
         }
-        ++prefill_buffer_id;
       }
     }
   }

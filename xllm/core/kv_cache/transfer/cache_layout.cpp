@@ -538,12 +538,23 @@ Status WorkerCacheLayoutManifest::validate_peer(
   for (const auto& tensor : tensors) {
     formats.emplace(tensor_key(tensor), &tensor);
   }
+  // With layer splitting, PULL uses the decode descriptor ordinal to
+  // address the full prefill layout. VMM uses explicit offsets instead.
+  const auto main = peer.partitions.find(CacheNamespace::MAIN);
+  const bool split_decode =
+      main != peer.partitions.end() && main->second.layerwise_split_size > 1;
+  int64_t ordinal = 0;
   for (const auto& tensor : peer.tensors) {
     const auto it = formats.find(tensor_key(tensor));
     if (it == formats.end()) {
       return invalid("cache partition tensor bindings differ");
     }
     const auto& local = *it->second;
+    if (split_decode && !local.explicit_resource_offsets &&
+        local.mooncake_buffer_id != ordinal) {
+      return invalid("prefill buffer order differs from split decode layout");
+    }
+    ++ordinal;
     if (local.packing != tensor.packing ||
         local.scalar_type != tensor.scalar_type ||
         local.element_bytes != tensor.element_bytes ||

@@ -135,7 +135,7 @@ class MooncakeTransferEngine {
     int64_t buf_id = 0;
     std::vector<uint64_t> local_ids;
     std::vector<uint64_t> remote_ids;
-    std::optional<uint64_t> remote_buf_id = std::nullopt;
+    std::optional<uint64_t> remote_buf_id_ = std::nullopt;
   };
 
   MooncakeTransferEngine(const uint16_t listen_port,
