@@ -90,7 +90,7 @@ if current_platform.is_npu():
         binding="python",
     )
     @torch.library.custom_op("xllm_python::fused_sigmoid_mul", mutates_args=())
-    def fused_sigmoid_mul(input: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+    def fused_sigmoid_mul(input: torch.Tensor, gate: torch.Tensor, scale: float = 1.0) -> torch.Tensor:
         """Apply a fused Triton gate, adapting an optional head dimension."""
         torch._check(input.ndim == 2)
         torch._check(gate.ndim in (2, 3))
@@ -110,5 +110,5 @@ if current_platform.is_npu():
                 value = torch_npu.npu_format_cast(value, torch_npu.Format.ND)
             if torch_npu.get_npu_format(gate) != torch_npu.Format.ND:
                 gate = torch_npu.npu_format_cast(gate, torch_npu.Format.ND)
-            output = sigmoid_kernel.fused_sigmoid_mul(value.reshape(gate.shape), gate)
+            output = sigmoid_kernel.fused_sigmoid_mul(value.reshape(gate.shape), gate, scale)
         return output.reshape(input.shape)

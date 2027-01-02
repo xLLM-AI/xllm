@@ -64,6 +64,9 @@ std::string checkpoint_model_type(const JsonReader& reader) {
 
 std::string text_model_type(const JsonReader& reader,
                             const std::string& model_type) {
+  if (model_type == "qwen4_moe") {
+    return "qwen4_moe_text";
+  }
   const bool is_qwen35_root_type =
       model_type == "qwen3_5" || model_type == "qwen3_5_moe";
   if (!is_qwen35_root_type) {
@@ -118,9 +121,9 @@ ResolvedModel resolve_checkpoint_model(const std::filesystem::path& model_path,
   const std::string name = canonical_model_registration_name(model_type);
   // These families share a model type across text and vision checkpoints.
   // Dedicated image models such as DeepSeek-OCR can omit vision_config.
-  const bool optional_vision = name == "qwen3_5" || name == "qwen3_5_moe" ||
-                               name == "glm5_next" || name == "deepseek_v41" ||
-                               name == "minimax_m3_vl";
+  const bool optional_vision =
+      name == "qwen4_moe" || name == "qwen3_5" || name == "qwen3_5_moe" ||
+      name == "glm5_next" || name == "deepseek_v41" || name == "minimax_m3_vl";
   const auto* vision = reader.resolve("vision_config");
   if (!language_model_only &&
       (!optional_vision || (vision && vision->is_object())) &&

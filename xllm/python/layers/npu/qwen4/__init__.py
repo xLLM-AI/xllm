@@ -11,12 +11,3 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-
-"""CUDA-specific Qwen3.5 full-attention weight preparation."""
-
-from xllm.python.layers.qwen3_5.attention import Qwen3_5Attention
-
-
-class CudaQwen3_5Attention(Qwen3_5Attention):
-    def _finish_loading(self) -> None:
-        self.o_proj.process_weights_after_loading()

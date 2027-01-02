@@ -157,6 +157,13 @@ bool LLMEngine::init_model(MasterStatus master_status,
   CHECK(tokenizer_ != nullptr);
 
   args_ = model_loader->model_args();
+  if (is_qwen4_moe_family(args_.model_type())) {
+    CHECK(!options_.enable_disagg_pd() &&
+          options_.instance_role() == InstanceRole::DEFAULT &&
+          options_.host_blocks_factor() <= 1.0 &&
+          !options_.enable_fabric_host_kv() && !options_.enable_kvcache_store())
+        << "Qwen4 QSA and PLE state requires device-local KV cache";
+  }
   args_.encoder_embedding_mode(options_.task_type() == "mm_embed");
   tokenizer_args_ = model_loader->tokenizer_args();
 

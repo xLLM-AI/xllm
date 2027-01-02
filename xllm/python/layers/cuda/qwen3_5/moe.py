@@ -29,10 +29,9 @@ class CudaQwen3_5SparseMoEBlock(Qwen3_5SparseMoEBlockBase):
     def __init__(
         self,
         cfg: Qwen3_5MoEConfig,
-        dtype: torch.dtype,
         device: torch.device,
     ) -> None:
-        super().__init__(cfg, dtype, device)
+        super().__init__(cfg, device)
         self.experts = FusedMoE(
             hidden_size=cfg.hidden_size,
             intermediate_size=cfg.moe_intermediate_size,
@@ -45,7 +44,7 @@ class CudaQwen3_5SparseMoEBlock(Qwen3_5SparseMoEBlockBase):
             ep_rank=cfg.ep_rank,
             dp_size=cfg.dp_size,
             dp_rank=cfg.dp_rank,
-            dtype=dtype,
+            dtype=cfg.dtype,
             device=device,
             reduce_results=not self.fuse_reductions,
         )

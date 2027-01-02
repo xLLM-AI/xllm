@@ -117,8 +117,7 @@ def test_qwen_prefill_waits_before_reading_restored_state(layer_type: str) -> No
     layer.post_attention_layernorm = _IdentityNorm()
     layer.mlp = nn.Identity()
     state = torch.zeros(1)
-    layer.self_attn = lambda positions, hidden, rotary: hidden + state
-    layer.linear_attn = lambda hidden: hidden + state
+    layer.self_attn = layer.linear_attn = MagicMock(side_effect=lambda hidden, *_: hidden + state)
 
     def restore(group: int) -> bool:
         assert group == 0

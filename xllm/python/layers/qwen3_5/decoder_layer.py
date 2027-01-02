@@ -16,7 +16,7 @@
 
 from __future__ import annotations
 
-from typing import Protocol, cast
+from typing import TYPE_CHECKING, cast
 
 import torch
 import torch.nn as nn
@@ -27,46 +27,33 @@ from xllm.python.layers.qwen3_5.attention import Qwen3_5Attention
 from xllm.python.layers.qwen3_5.common import (
     PartialRotaryEmbedding,
     Qwen3_5DecoderConfig,
+    RotaryInput,
 )
 from xllm.python.model_executor.forward_context import wait_for_kv_layer
 from xllm.python.model_loader import ParallelLoadContext, ScopedWeightLoader
 
-
-class _WeightLoadable(Protocol):
-    def load_weights(self, state: ScopedWeightLoader, context: ParallelLoadContext, /) -> None: ...
+if TYPE_CHECKING:
+    from xllm.python.layers.npu.layernorm import NpuGemmaRMSNorm
+    from xllm.python.layers.qwen3_5.gated_delta_net import Qwen3_5GatedDeltaNetBase
+    from xllm.python.layers.qwen3_5.moe import Qwen3_5SparseMoEBlockBase
 
 
 class Qwen3_5DecoderLayer(nn.Module):
-    """Backend-neutral Qwen3.5 decoder orchestration.
-
-    Concrete backend layers supply the attention, gated-delta-net, and sparse
-    MoE implementations. Runtime sequencing and checkpoint traversal remain
-    shared.
-    """
-
-    attention_cls: type[Qwen3_5Attention]
-    gated_delta_net_cls: type[nn.Module]
-    sparse_moe_cls: type[nn.Module]
-    normalization_cls: type[nn.Module] = GemmaRMSNorm
+    attention_cls: type[Qwen3_5Attention] = Qwen3_5Attention
+    gated_delta_net_cls: type[Qwen3_5GatedDeltaNetBase]
+    sparse_moe_cls: type[Qwen3_5SparseMoEBlockBase]
+    mlp: GatedMLP | Qwen3_5SparseMoEBlockBase
+    normalization_cls: type[GemmaRMSNorm | NpuGemmaRMSNorm] = GemmaRMSNorm
     dense_mlp_cls: type[GatedMLP] = GatedMLP
-
-    def __init_subclass__(cls, **kwargs: object) -> None:
-        super().__init_subclass__(**kwargs)
-        missing = [
-            name for name in ("attention_cls", "gated_delta_net_cls", "sparse_moe_cls") if not hasattr(cls, name)
-        ]
-        if missing:
-            raise TypeError(f"{cls.__name__} must set backend class vars: {', '.join(missing)}")
 
     def __init__(
         self,
         cfg: Qwen3_5DecoderConfig,
         layer_id: int,
         device: torch.device,
-        rotary: PartialRotaryEmbedding,
+        rotary: PartialRotaryEmbedding | nn.Identity,
     ) -> None:
         super().__init__()
-        self.cfg = cfg
         dtype = cfg.dtype
         self.layer_id = layer_id
         self.layer_type = cfg.layer_types[layer_id]
@@ -77,22 +64,9 @@ class Qwen3_5DecoderLayer(nn.Module):
             device=device,
         )
         if self.layer_type == "full_attention":
-            self.self_attn = self.attention_cls(
-                cfg,
-                layer_id,
-                dtype,
-                device,
-                rotary,
-            )
-        elif self.layer_type == "linear_attention":
-            self.linear_attn = self.gated_delta_net_cls(
-                cfg,
-                layer_id,
-                dtype,
-                device,
-            )
+            self.self_attn = self.attention_cls(cfg, layer_id, device, cast(PartialRotaryEmbedding, rotary))
         else:
-            raise ValueError(f"unsupported Qwen3.5 layer type: {self.layer_type}")
+            self.linear_attn = self.gated_delta_net_cls(cfg, layer_id, device)
         self.post_attention_layernorm = self.normalization_cls(
             cfg.hidden_size,
             cfg.rms_norm_eps,
@@ -100,7 +74,7 @@ class Qwen3_5DecoderLayer(nn.Module):
             device=device,
         )
         if cfg.is_moe_layer(layer_id):
-            self.mlp = self.sparse_moe_cls(cfg, dtype, device)
+            self.mlp = self.sparse_moe_cls(cfg, device)
         else:
             self.mlp = self.dense_mlp_cls(
                 cfg.hidden_size,
@@ -112,35 +86,22 @@ class Qwen3_5DecoderLayer(nn.Module):
 
     def load_weights(
         self,
-        state: ScopedWeightLoader,
+        weights: ScopedWeightLoader,
         context: ParallelLoadContext,
     ) -> None:
-        state.load_tensor(
-            self.input_layernorm.weight,
-            "input_layernorm.weight",
-        )
-        state.load_tensor(
-            self.post_attention_layernorm.weight,
-            "post_attention_layernorm.weight",
-        )
+        weights.load_tensor(self.input_layernorm.weight, "input_layernorm.weight")
+        weights.load_tensor(self.post_attention_layernorm.weight, "post_attention_layernorm.weight")
         if self.layer_type == "full_attention":
-            self.self_attn.load_weights(
-                state.with_prefix("self_attn."),
-                context,
-            )
+            self.self_attn.load_weights(weights.with_prefix("self_attn."), context)
         else:
-            cast(_WeightLoadable, self.linear_attn).load_weights(
-                state.with_prefix("linear_attn."),
-                context,
-            )
-        cast(_WeightLoadable, self.mlp).load_weights(state.with_prefix("mlp."), context)
+            self.linear_attn.load_weights(weights.with_prefix("linear_attn."), context)
+        self.mlp.load_weights(weights.with_prefix("mlp."), context)
 
     def forward(
         self,
         hidden: torch.Tensor,
         residual: torch.Tensor | None,
-        positions: torch.Tensor,
-        mrope_cos_sin: torch.Tensor | None = None,
+        rotary: RotaryInput,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         if residual is None:
             residual = hidden
@@ -149,7 +110,7 @@ class Qwen3_5DecoderLayer(nn.Module):
             hidden, residual = self.input_layernorm(hidden, residual)
         wait_for_kv_layer(self.layer_id)
         if self.layer_type == "full_attention":
-            hidden = self.self_attn(positions, hidden, mrope_cos_sin)
+            hidden = self.self_attn(hidden, rotary)
         else:
             hidden = self.linear_attn(hidden)
         hidden, residual = self.post_attention_layernorm(hidden, residual)
@@ -157,9 +118,9 @@ class Qwen3_5DecoderLayer(nn.Module):
 
 
 def get_qwen3_5_decoder_layer_class(
-    device: torch.device | str,
+    device: torch.device,
 ) -> type[Qwen3_5DecoderLayer]:
-    device_type = torch.device(device).type
+    device_type = device.type
     if device_type == "cuda":
         from xllm.python.layers.cuda.qwen3_5.decoder_layer import (
             CudaQwen3_5DecoderLayer,
