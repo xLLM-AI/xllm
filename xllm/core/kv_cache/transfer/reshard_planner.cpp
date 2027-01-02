@@ -206,6 +206,9 @@ void expand_manifest(const WorkerCacheLayoutManifest& manifest,
                      bool only_static_owner,
                      std::vector<AtomicLogicalRegion>* regions) {
   for (const CacheTensorManifest& tensor : manifest.tensors) {
+    if (!manifest.owns_layer(tensor.cache_namespace, tensor.layer_id)) {
+      continue;
+    }
     for (const LogicalSpan& span : tensor.shard.spans) {
       if (only_static_owner &&
           manifest.coordinates.tp_rank != span.owner_tp_rank) {

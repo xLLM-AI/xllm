@@ -383,6 +383,32 @@ Status descriptor_from_proto(
   return Status();
 }
 
+bool matches_layerwise_decode(const WorkerCacheLayoutManifest& source,
+                              const WorkerCacheLayoutManifest& destination) {
+  const auto dst = destination.partitions.find(CacheNamespace::MAIN);
+  if (dst == destination.partitions.end() || !dst->second.mla ||
+      !source.partitions.contains(CacheNamespace::MAIN)) {
+    return false;
+  }
+  // Only decode splits layers. Compare the entire binding after assigning
+  // the expected owners so checkpoints and indexer reuse must still match.
+  const int32_t split = dst->second.layerwise_split_size;
+  auto expected = source.partitions;
+  auto& main = expected.at(CacheNamespace::MAIN);
+  if (split <= 1 || destination.coordinates.tp_size % split != 0 ||
+      main.layerwise_split_size != 1) {
+    return false;
+  }
+  main.layerwise_split_size = split;
+  for (size_t id = 0; id < main.layers.size(); ++id) {
+    if (main.layers[id].owner_rank) {
+      return false;
+    }
+    main.layers[id].owner_rank = id % split;
+  }
+  return expected == destination.partitions;
+}
+
 }  // namespace
 
 void cache_partition_to_proto(const CachePartitionManifest& partition,
@@ -468,6 +494,18 @@ bool WorkerCacheLayoutManifest::select_version(uint32_t version) {
   return true;
 }
 
+bool WorkerCacheLayoutManifest::owns_layer(CacheNamespace ns,
+                                           size_t layer_id) const {
+  const auto it = partitions.find(ns);
+  if (it == partitions.end() || it->second.layerwise_split_size == 1) {
+    return true;
+  }
+  const auto& partition = it->second;
+  const auto owner = partition.layers.at(layer_id).owner_rank;
+  return !owner ||
+         *owner == coordinates.tp_rank % partition.layerwise_split_size;
+}
+
 Status WorkerCacheLayoutManifest::validate_peer(
     const WorkerCacheLayoutManifest& peer) const {
   if (fingerprint != peer.fingerprint || backend != peer.backend ||
@@ -479,7 +517,8 @@ Status WorkerCacheLayoutManifest::validate_peer(
     return {};
   }
   if (schema_version == peer.schema_version) {
-    if (partitions != peer.partitions) {
+    if (partitions != peer.partitions &&
+        !matches_layerwise_decode(*this, peer)) {
       return invalid("cache partition checkpoints or layer bindings differ");
     }
   } else if (!supports_version(kLegacyCacheLayoutSchemaVersion) ||

@@ -328,6 +328,16 @@ void MooncakeKVTransferDefault::register_kv_cache(
         layout[static_cast<size_t>(layer_id)];
     layer_buffers.reserve(transfer_tensors.size());
     for (const KVCacheTensor& cache_tensor : transfer_tensors) {
+      // Non-owners share a scratch cache with all roles. Keep buffer IDs
+      // aligned with prefill even when a layer reuses the previous indexer.
+      if (pending_registration_context_ &&
+          pending_registration_context_->partition.layerwise_split_size > 1 &&
+          !pending_registration_context_->partition.layers.at(layer_id)
+               .owns_index &&
+          (cache_tensor.role == KVCacheTensorRole::INDEX ||
+           cache_tensor.role == KVCacheTensorRole::INDEX_SCALE)) {
+        continue;
+      }
       const torch::Tensor& tensor = cache_tensor.tensor;
       CHECK(tensor.defined() && tensor.numel() > 0)
           << "Mooncake cache tensor must be allocated, layer=" << layer_id
@@ -485,6 +495,10 @@ bool MooncakeKVTransferDefault::pull_kv_blocks(
   std::vector<MooncakeTransferEngine::BufferTransferMapping> buffer_mappings;
   for (const auto* layout : {&main_layout_, &spec_layout_}) {
     for (size_t layer_id = 0; layer_id < layout->size(); ++layer_id) {
+      if (layout == &main_layout_ &&
+          !local_cache_layout_.owns_layer(CacheNamespace::MAIN, layer_id)) {
+        continue;
+      }
       for (const auto& buffer : (*layout)[layer_id]) {
         const auto mapping_it = mappings_by_group.find(buffer.group_id);
         if (mapping_it == mappings_by_group.end()) {
