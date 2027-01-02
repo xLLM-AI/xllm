@@ -145,13 +145,7 @@ CudaGraphPersistentParam::CudaGraphPersistentParam(
                    torch::dtype(torch::kInt).device(device));
 
   // Output tensor for hidden states
-  torch::ScalarType dtype = util::parse_dtype(args.dtype(), device);
-  if (args.dtype() == "float" || args.dtype() == "float32") {
-    LOG(WARNING)
-        << "Cuda graph executor init hidden_states compatible with float32 "
-           "dtype: float32. This should not happen in production but for test.";
-    dtype = torch::kFloat32;
-  }
+  const torch::ScalarType dtype = util::parse_dtype(args.dtype(), device);
   hidden_states_ = torch::zeros({max_tokens_per_batch, args.hidden_size()},
                                 torch::dtype(dtype).device(device));
 
@@ -241,30 +235,11 @@ void CudaGraphPersistentParam::update_llm_decode_metadata_fast_path(
 
 void CudaGraphPersistentParam::set_aux_hidden_states(
     const torch::Tensor& value) {
-  if (!value.defined()) {
-    return;
-  }
-  const uint32_t result_tokens = value.size(0);
-  if (aux_hidden_states_.numel() == 0) {
-    // Lazy initialization: create aux_hidden_states tensor if not already
-    // created
-    const int64_t max_tokens_per_batch = options_.max_tokens_per_batch();
-    auto shape = value.sizes().vec();
-    shape[0] = max_tokens_per_batch;
-    torch::ScalarType dtype = util::parse_dtype(args_.dtype(), device_);
-    if (args_.dtype() == "float" || args_.dtype() == "float32") {
-      dtype = torch::kFloat32;
-    }
-    aux_hidden_states_ =
-        torch::zeros(shape, torch::dtype(dtype).device(device_));
-  }
-  // Slice to match the actual shape
-  auto slice =
-      aux_hidden_states_.slice(/*dim=*/0, /*start=*/0, /*end=*/result_tokens);
-  // Reshape slice if needed to match value shape
-  if (slice.sizes() == value.sizes()) {
-    slice.copy_(value, /*non_blocking=*/true);
-  }
+  copy_graph_aux_hidden_states(aux_hidden_states_,
+                               value,
+                               options_.max_tokens_per_batch(),
+                               args_,
+                               device_);
 }
 
 size_t CudaGraphPersistentParam::get_persistent_tensor_bytes() const {
@@ -298,6 +273,10 @@ std::shared_ptr<layer::AttentionMetadata> CudaGraphPersistentParam::update(
     const ModelParams& params,
     uint32_t padded_num_tokens,
     ModelParams* capture_params) {
+  if (capture_params != nullptr) {
+    CHECK_GT(padded_num_tokens, 0)
+        << "padded_num_tokens must be > 0 when capture params are requested";
+  }
   const int64_t actual_batch_size = params.meta.num_sequences;
   CHECK_GE(actual_batch_size, 0);
   const auto& device_metadata = params.attention.device;
@@ -567,7 +546,7 @@ std::shared_ptr<layer::AttentionMetadata> CudaGraphPersistentParam::update(
 }
 
 // CudaGraph implementation
-bool CudaGraph::capture(CausalLM* model,
+bool CudaGraph::capture(DecoderModel* model,
                         const ModelArgs& args,
                         const runtime::Options& options,
                         const torch::Tensor& tokens,
@@ -765,7 +744,7 @@ CudaGraphExecutorImpl::CudaGraphExecutorImpl(CausalLM* model,
                                              const ModelArgs& args,
                                              const torch::Device& device,
                                              const runtime::Options& options)
-    : model_(model), args_(args), device_(device), options_(options) {
+    : model_(&model->model()), args_(args), device_(device), options_(options) {
   initialize();
 }
 

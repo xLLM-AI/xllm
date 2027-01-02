@@ -109,7 +109,9 @@ std::string get_model_type(const std::filesystem::path& model_path,
 }
 
 ResolvedModel resolve_checkpoint_model(const std::filesystem::path& model_path,
-                                       bool language_model_only) {
+                                       bool language_model_only,
+                                       const std::string& extension_impl,
+                                       const std::string& model_impl) {
   JsonReader reader;
   if (!reader.parse((model_path / "config.json").string())) {
     return {};
@@ -124,7 +126,8 @@ ResolvedModel resolve_checkpoint_model(const std::filesystem::path& model_path,
   const auto* vision = reader.resolve("vision_config");
   if (!language_model_only &&
       (!optional_vision || (vision && vision->is_object())) &&
-      ModelRegistry::get_multimodal_processor_factory(name)) {
+      ModelRegistry::get_multimodal_processor_factory(
+          name, extension_impl, model_impl)) {
     return {std::move(model_type), /*multimodal=*/true};
   }
   return {text_model_type(reader, model_type), /*multimodal=*/false};

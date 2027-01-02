@@ -91,6 +91,8 @@ The macro detects multimodal extensions at compile time by their public
 overrides of `encode` and `get_input_embeddings`. Text extensions inherit
 both defaults. Overriding only one of these methods is a compile error.
 
+Each extension returns its decoder through `DecoderModel& model()`. The decoder implements `forward` and optional graph and expert migration hooks.
+
 A checkpoint can register both modes under the same model name and
 extension family. `ModelArgs::supports_multimodal()` selects the
 loading mode, and each mode has independent priorities. If an extension family

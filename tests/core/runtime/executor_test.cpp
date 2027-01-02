@@ -37,8 +37,9 @@ limitations under the License.
 namespace xllm {
 namespace {
 
-class RoutingTestModel final : public CausalLM {
+class RoutingTestModel final : public CausalLM, public DecoderModel {
  public:
+  DecoderModel& model() override { return *this; }
   std::string executor_type() const override { return executor_hint; }
 
   ModelOutput forward(const torch::Tensor& tokens,

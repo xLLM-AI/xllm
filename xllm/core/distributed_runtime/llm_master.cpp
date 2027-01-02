@@ -261,7 +261,10 @@ LLMMaster::LLMMaster(const Options& options)
                                         model_args_,
                                         tokenizer_,
                                         options_.max_processor_cache_items(),
-                                        engine->tokenizer_args());
+                                        engine->tokenizer_args(),
+                                        /*max_sequence_length=*/0,
+                                        options_.extension_impl(),
+                                        options_.model_impl());
       },
       llm_engine_.get(),
       speculative_engine_.get());

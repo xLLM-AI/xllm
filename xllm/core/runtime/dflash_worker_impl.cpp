@@ -335,7 +335,7 @@ void DFlashWorkerImpl::prepare_decode_input(ForwardInput& input) const {
       params.embedding.embedding_ids, params.embedding.request_ids);
   update_decode_step_input(input, last_states);
   if (!params.embedding.linear_state_ids.empty() ||
-      impl_->get_causal_lm()->is_hybrid_linear_attention()) {
+      impl_->get_causal_lm()->model().is_hybrid_linear_attention()) {
     correct_target_decode_positions(input);
   }
   if (input.sampling_params.min_token_positions().defined()) {

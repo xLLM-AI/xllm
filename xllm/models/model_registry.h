@@ -64,6 +64,7 @@ using TokenizerArgsLoader =
 
 struct CausalLMRegistration {
   CausalLMFactory factory;
+  MultimodalProcessorFactory processor_factory_;
   int32_t priority = 0;
 };
 
@@ -101,11 +102,27 @@ class ModelRegistry {
  public:
   static ModelRegistry* get_instance();
 
-  static bool register_causal_factory(std::string name,
-                                      std::string implementation,
-                                      bool multimodal,
-                                      CausalLMFactory factory,
-                                      int32_t priority = 0);
+  template <typename ProcessorClass>
+  static std::unique_ptr<MultimodalProcessorBase> make_multimodal_processor(
+      const std::string& model_path,
+      const ModelArgs& model_args,
+      std::shared_ptr<Tokenizer> tokenizer,
+      const TokenizerArgs& tokenizer_args,
+      int32_t max_sequence_length) {
+    return std::make_unique<ProcessorClass>(model_args,
+                                            std::move(tokenizer),
+                                            tokenizer_args,
+                                            max_sequence_length,
+                                            model_path);
+  }
+
+  static bool register_causal_factory(
+      std::string name,
+      std::string implementation,
+      bool multimodal,
+      CausalLMFactory factory,
+      int32_t priority = 0,
+      MultimodalProcessorFactory processor_factory = {});
 
   static void register_model_args_loader(const std::string& name,
                                          ModelArgsLoader loader);
@@ -139,7 +156,9 @@ class ModelRegistry {
   static TokenizerArgsLoader get_tokenizer_args_loader(const std::string& name);
 
   static MultimodalProcessorFactory get_multimodal_processor_factory(
-      const std::string& name);
+      const std::string& name,
+      const std::string& extension_impl = {},
+      const std::string& model_impl = {});
 
   static SpeechModelFactory get_speech_model_factory(const std::string& name);
 

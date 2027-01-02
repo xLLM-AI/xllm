@@ -19,9 +19,33 @@ limitations under the License.
 
 #include "core/framework/config/model_config.h"
 #include "core/runtime/executor_impl_factory.h"
+#include "core/util/tensor_options.h"
 #include "platform/platform.h"
 
 namespace xllm {
+
+#if defined(USE_CUDA) || defined(USE_MUSA)
+void copy_graph_aux_hidden_states(torch::Tensor& storage,
+                                  const torch::Tensor& value,
+                                  int64_t capacity,
+                                  const ModelArgs& args,
+                                  const torch::Device& device) {
+  if (!value.defined()) {
+    return;
+  }
+  if (!storage.defined() || storage.numel() == 0) {
+    auto shape = value.sizes().vec();
+    shape[0] = capacity;
+    storage = torch::zeros(
+        shape,
+        torch::dtype(util::parse_dtype(args.dtype(), device)).device(device));
+  }
+  auto slice = storage.slice(/*dim=*/0, /*start=*/0, value.size(/*dim=*/0));
+  if (slice.sizes() == value.sizes()) {
+    slice.copy_(value, /*non_blocking=*/true);
+  }
+}
+#endif
 
 Executor::Executor(CausalLM* model,
                    const ModelContext& context,

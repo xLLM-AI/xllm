@@ -21,6 +21,7 @@ limitations under the License.
 
 #include "core/framework/model_context/model_context.h"
 #include "core/kv_cache/storage/kv_cache.h"
+#include "core/runtime/executor_impl_factory.h"
 #include "framework/model/causal_lm.h"
 #include "framework/model/model_output.h"
 #include "framework/model/model_params.h"

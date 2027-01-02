@@ -36,6 +36,8 @@ struct ResolvedModel {
 };
 
 ResolvedModel resolve_checkpoint_model(const std::filesystem::path& model_path,
-                                       bool language_model_only);
+                                       bool language_model_only,
+                                       const std::string& extension_impl = {},
+                                       const std::string& model_impl = {});
 
 }  // namespace xllm

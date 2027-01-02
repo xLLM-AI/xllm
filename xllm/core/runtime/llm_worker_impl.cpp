@@ -119,16 +119,7 @@ bool LLMWorkerImpl::init_model(ModelContext& context) {
 #endif
 
   context.set_encoder_embedding_mode(false);
-  CHECK(model_ == nullptr) << "Model is already initialized.";
-  model_ = create_llm_model(context);
-  CHECK(model_ != nullptr) << "Failed to create model.";
-  // Only the target consumes expert migration commands.
-  if (options_.eplb_worker_config().enabled && !options_.is_draft_engine()) {
-    CHECK(model_->supports_eplb())
-        << "Model does not support EPLB expert weight migration: "
-        << context.get_model_args().model_type();
-  }
-  model_executor_ = std::make_unique<Executor>(model_.get(), context, options_);
+  WorkerImpl::init_model(context);
   model_executor_->set_dp_process_group(
       context.get_parallel_args().dp_local_process_group_);
   initialize_eplb(context);
@@ -197,7 +188,8 @@ std::optional<ForwardOutput> LLMWorkerImpl::step_internal(
   if (empty_shard) {
     ForwardOutput output;
     if (eplb_executor_ != nullptr) {
-      eplb_executor_->eplb_execute(input.input_params.expert.eplb_info);
+      eplb_executor_->start_eplb_step(input.input_params.expert.eplb_info);
+      eplb_executor_->finish_eplb_step();
       expert_load_data_.zero_();
       output.expert_load_data = expert_load_data_;
       output.prepared_token = eplb_executor_->consume_ready_prepare_token();

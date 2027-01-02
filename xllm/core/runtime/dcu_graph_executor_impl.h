@@ -172,7 +172,7 @@ class DcuGraph final {
         device_index_(device_index),
         capture_stream_(capture_stream) {}
 
-  void capture(CausalLM* model,
+  void capture(DecoderModel* model,
                const runtime::Options& options,
                const torch::Tensor& tokens,
                const torch::Tensor& positions,
@@ -223,7 +223,7 @@ class DcuGraphExecutorImpl final : public ExecutorImpl {
   static DcuStream get_capture_stream(c10::DeviceIndex device_index);
 
  private:
-  CausalLM* model_;  // not owned
+  DecoderModel* model_;  // not owned
   // not owned
 
   ModelArgs args_;
