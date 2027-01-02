@@ -1942,7 +1942,6 @@ TEST(CompositeBlockManagerTest, RecurrentShortageCancelsVirtualHistoryGrowth) {
   options.num_blocks(12)
       .block_size(4)
       .enable_vmm_kvcache(true)
-      .draft_partitions({0, 1})
       .model_id(kInjectedCacheModel)
       .enable_prefix_cache(false)
       .enable_linear_state(true)
@@ -1955,7 +1954,7 @@ TEST(CompositeBlockManagerTest, RecurrentShortageCancelsVirtualHistoryGrowth) {
   ASSERT_TRUE(manager.allocate_sequence(&active, 4));
   const int32_t live_id = active.kv_state().blocks(BlockType::KV).front().id();
 
-  // The only writable slot is busy. Neither model may map partial history.
+  // The only writable slot is busy. History must not be mapped on its own.
   const auto original = allocator.mapped;
   Sequence waiting = MakeTestSequence(1, std::vector<int32_t>(32, 2));
   EXPECT_FALSE(manager.allocate_sequence(&waiting, 32));
@@ -1975,16 +1974,14 @@ TEST(CompositeBlockManagerTest, RecurrentShortageCancelsVirtualHistoryGrowth) {
   waiting.kv_state().start_pd_receive(/*target_tokens=*/32);
   auto receive = waiting.kv_state().pd_transfer();
   manager.deallocate_for_sequence(&waiting, /*cache_prefix=*/false);
-  for (auto ns : {CacheNamespace::MAIN, CacheNamespace::SPEC_DRAFT}) {
-    EXPECT_EQ(allocator.mapped.at(ns).at(0).size(), 9u);
-    EXPECT_EQ(allocator.mapped.at(ns).at(1).size(), 2u);
-  }
+  ASSERT_EQ(allocator.mapped.size(), 1u);
+  const auto& partitions = allocator.mapped.at(CacheNamespace::MAIN);
+  EXPECT_EQ(partitions.at(0).size(), 9u);
+  EXPECT_EQ(partitions.at(1).size(), 2u);
   EXPECT_FALSE(receive->prepare_pull({}));
   receive.reset();
-  for (auto ns : {CacheNamespace::MAIN, CacheNamespace::SPEC_DRAFT}) {
-    EXPECT_EQ(allocator.mapped.at(ns).at(0), (std::unordered_set<int32_t>{0}));
-    EXPECT_EQ(allocator.mapped.at(ns).at(1), (std::unordered_set<int32_t>{0}));
-  }
+  EXPECT_EQ(partitions.at(0), (std::unordered_set<int32_t>{0}));
+  EXPECT_EQ(partitions.at(1), (std::unordered_set<int32_t>{0}));
 }
 
 TEST(CompositeBlockManagerTest, VirtualForwardPinsPrivateStateUntilCompletion) {

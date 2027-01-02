@@ -108,7 +108,6 @@ TEST(VmmKVLayoutTest, CountsHybridTargetAndFullAttentionDraftLayers) {
   VmmKVLayout draft_layout(draft_capacity);
   layout.append(std::move(draft_layout));
 
-  EXPECT_EQ(layout.draft_partitions(), (std::vector<uint32_t>{0}));
   EXPECT_EQ(layout.partition_pages(0, 63, kPageSize), 18U);
   EXPECT_EQ(layout.partition_pages(1, 1, kPageSize), 12U);
   EXPECT_EQ(layout.block_capacity(17, kPageSize), 0U);

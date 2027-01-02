@@ -168,6 +168,7 @@ bool VmmKVRegistry::bind_mapping_group(const std::string& group_id,
       std::ranges::any_of(target->second, [](const auto& entry) {
         return entry.regions->conv_.owners != 0 || entry.regions->packed_mla_;
       });
+  std::unordered_map<CacheNamespace, std::string> owners;
   for (const std::string& member_id : member_ids) {
     const auto member = regions_.find(member_id);
     if (member == regions_.end() || member_groups_.contains(member_id) ||
@@ -179,16 +180,26 @@ bool VmmKVRegistry::bind_mapping_group(const std::string& group_id,
       if (regions->mapping_started()) {
         return false;
       }
-      if (!partitioned && regions->mapping_block_bytes() == 0) {
-        return false;
-      }
-      if (partitioned) {
-        const auto [it, inserted] = mapping.partition_owners.try_emplace(
-            partition.cache_namespace, member_id);
-        if (!inserted && it->second != member_id) {
+      if (!partitioned) {
+        if (regions->mapping_block_bytes() == 0) {
           return false;
         }
+        continue;
       }
+      const auto [it, inserted] =
+          owners.try_emplace(partition.cache_namespace, member_id);
+      if (!inserted && it->second != member_id) {
+        return false;
+      }
+      // A history-only member has no recurrent storage to bind. Every
+      // partition it does own must cover the group's logical ID space.
+      const auto* logical =
+          find_regions(group_id, VmmKVPartition{.ordinal = partition.ordinal});
+      if (!logical || logical->num_blocks_ != regions->num_blocks_ ||
+          (logical->conv_.owners != 0) != (regions->conv_.owners != 0)) {
+        return false;
+      }
+      mapping.block_partitions[partition.ordinal].push_back(regions.get());
     }
   }
   for (const std::string& member_id : member_ids) {
@@ -216,7 +227,7 @@ bool VmmKVRegistry::collect_page_targets(
         offsets, regions->mapping_block_bytes(), targets);
   }
   const auto& group = mapping_groups_.at(membership->second);
-  if (!group.partition_owners.empty()) {
+  if (!group.block_partitions.empty()) {
     return false;
   }
   const auto& members = group.members;
@@ -352,27 +363,15 @@ std::optional<VmmKVRegistry::BlockBatch> VmmKVRegistry::prepare_block_batch(
   const auto group = mapping_groups_.find(model_id);
   if (member_groups_.contains(model_id) &&
       (!require_change || group == mapping_groups_.end() ||
-       group->second.partition_owners.empty())) {
+       group->second.block_partitions.empty())) {
     return std::nullopt;
   }
   BlockBatch batch;
-  batch.partitions.reserve(blocks.size());
-  for (auto& [partition, ids] : blocks) {
-    const std::string* owner = &model_id;
-    if (group != mapping_groups_.end()) {
-      const auto& owners = group->second.partition_owners;
-      const auto it = owners.find(partition.cache_namespace);
-      if (it == owners.end()) {
-        return std::nullopt;
-      }
-      owner = &it->second;
-    }
-    auto* regions = find_regions(*owner, partition);
-    if (!regions) {
-      return std::nullopt;
-    }
-    // Plan each partition once. Separate entries can touch the same page
-    // even when the block IDs are disjoint.
+  const bool grouped = group != mapping_groups_.end();
+  batch.partitions.reserve(blocks.size() *
+                           (grouped ? group->second.members.size() : 1));
+  const auto append = [&](VmmKVRegions* regions, std::vector<int32_t> ids) {
+    // Repeated entries can touch the same physical page. Plan each owner once.
     const auto it =
         std::ranges::find(batch.partitions, regions, &PartitionUpdate::regions);
     if (it == batch.partitions.end()) {
@@ -383,6 +382,27 @@ std::optional<VmmKVRegistry::BlockBatch> VmmKVRegistry::prepare_block_batch(
       auto& merged = it->changes.block_ids;
       merged.insert(merged.end(), ids.begin(), ids.end());
     }
+  };
+  for (auto& [partition, ids] : blocks) {
+    if (!grouped) {
+      auto* regions = find_regions(model_id, partition);
+      if (!regions) {
+        return std::nullopt;
+      }
+      append(regions, std::move(ids));
+      continue;
+    }
+    const auto& bindings = group->second.block_partitions;
+    const auto it = bindings.find(partition.ordinal);
+    if (partition.cache_namespace != CacheNamespace::MAIN ||
+        it == bindings.end()) {
+      return std::nullopt;
+    }
+    const auto& owners = it->second;
+    for (size_t i = 1; i < owners.size(); ++i) {
+      append(owners[i], ids);
+    }
+    append(owners.front(), std::move(ids));
   }
   for (auto& [regions, changes] : batch.partitions) {
     if (!regions->prepare_blocks(changes, operation, require_change)) {

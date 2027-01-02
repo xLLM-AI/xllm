@@ -590,7 +590,9 @@ TEST_F(VmmMLAKVCacheRegistryTest, HybridGroupMapsDraftHistoryByNamespace) {
   EXPECT_FALSE(registry_.map("draft", {0}));
   EXPECT_FALSE(registry_.map_blocks("target", history, {1}));
   EXPECT_FALSE(registry_.map_blocks("draft", draft, {1}));
-  const VmmKVBlocks batch{{history, {1}}, {draft, {1}}, {state, {1}}};
+  EXPECT_FALSE(registry_.count_missing_pages("draft", {{draft, {1}}}));
+  EXPECT_FALSE(registry_.count_missing_pages("target", {{draft, {1}}}));
+  const VmmKVBlocks batch{{history, {1}}, {state, {1}}};
   EXPECT_EQ(registry_.count_missing_pages("target", batch), 6u);
   EXPECT_FALSE(registry_.map_block_batch("target", batch, 5));
   ASSERT_TRUE(registry_.map_block_batch("target", batch, 6));
@@ -599,12 +601,39 @@ TEST_F(VmmMLAKVCacheRegistryTest, HybridGroupMapsDraftHistoryByNamespace) {
   fill_block_pattern(conv, 1, 30);
   expect_block_pattern(target_key, 1, 10);
   expect_block_pattern(draft_key, 1, 20);
-  EXPECT_EQ(
-      registry_.unmap_block_batch("target", {{history, {1}}, {draft, {1}}}),
-      4u);
+  EXPECT_EQ(registry_.unmap_block_batch("target", {{history, {1}}}), 4u);
+  EXPECT_FALSE(registry_.get_global_offsets_for_block("draft", 0, 1, draft));
   expect_block_pattern(conv, 1, 30);
   registry_.erase("draft");
   EXPECT_EQ(PhysicalPagePool::get_instance().num_available(), pool_pages());
+}
+
+TEST_F(VmmKVRegistryTest, RejectsIncompatibleBlockGroupBeforeBinding) {
+  const VmmKVPartition state{CacheNamespace::MAIN, 1};
+  const VmmKVPartition other{CacheNamespace::SPEC_DRAFT, 1};
+  const auto create = [&](const std::string& model_id,
+                          VmmKVPartition partition,
+                          Role role,
+                          int64_t slots) {
+    registry_.create_tensors(model_id,
+                             partition,
+                             role,
+                             {slots, static_cast<int64_t>(page_size_)},
+                             torch::kUInt8,
+                             /*num_layers=*/1,
+                             /*layer_owned=*/{});
+  };
+  create("target", state, Role::CONV, 2);
+  create("target", state, Role::SSM, 2);
+  create("draft", other, Role::KEY, 2);
+  EXPECT_FALSE(registry_.bind_mapping_group("target", {"target", "draft"}));
+  registry_.erase("draft");
+  create("draft", other, Role::CONV, 1);
+  create("draft", other, Role::SSM, 1);
+  EXPECT_FALSE(registry_.bind_mapping_group("target", {"target", "draft"}));
+  // Neither rejection should have attached the original model to a group.
+  ASSERT_TRUE(registry_.map_blocks("target", state, {1}));
+  EXPECT_TRUE(registry_.unmap_blocks("target", state, {1}));
 }
 
 TEST_F(VmmMLAKVCacheRegistryTest, PackedMlaGroupSharesPagesAcrossBlocks) {
@@ -643,7 +672,7 @@ TEST_F(VmmMLAKVCacheRegistryTest, PackedMlaGroupSharesPagesAcrossBlocks) {
 
   // Each model owns one packed K/V page, one index and one scale page.
   const auto& pool = PhysicalPagePool::get_instance();
-  const VmmKVBlocks first{{main, {1}}, {draft, {1}}};
+  const VmmKVBlocks first{{main, {1}}};
   EXPECT_EQ(registry_.count_missing_pages("target", first), 6u);
   ASSERT_TRUE(registry_.map_block_batch("target", first, 6));
   EXPECT_EQ(pool.num_available(), pool_pages() - 6);
@@ -652,7 +681,7 @@ TEST_F(VmmMLAKVCacheRegistryTest, PackedMlaGroupSharesPagesAcrossBlocks) {
   fill_block_pattern(target_scale, 1, 11);
   fill_block_pattern(draft_scale, 1, 22);
 
-  const VmmKVBlocks second{{main, {2}}, {draft, {2}}};
+  const VmmKVBlocks second{{main, {2}}};
   EXPECT_EQ(registry_.count_missing_pages("target", second), 0u);
   ASSERT_TRUE(registry_.map_block_batch("target", second, 0));
   expect_block_pattern(target_scale, 1, 11);

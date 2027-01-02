@@ -33,12 +33,10 @@ class VmmKVBlockPool final {
  public:
   VmmKVBlockPool(VmmKVPageAllocator& allocator,
                  std::string model_id,
-                 int32_t dp_rank,
-                 std::vector<uint32_t> draft_partitions)
+                 int32_t dp_rank)
       : allocator_(allocator),
         model_id_(std::move(model_id)),
-        dp_rank_(dp_rank),
-        draft_partitions_(std::move(draft_partitions)) {}
+        dp_rank_(dp_rank) {}
   ~VmmKVBlockPool();
   VmmKVBlockPool(const VmmKVBlockPool&) = delete;
   VmmKVBlockPool& operator=(const VmmKVBlockPool&) = delete;
@@ -57,13 +55,11 @@ class VmmKVBlockPool final {
   void release(VmmKVBlocks blocks);
 
  private:
-  void append_draft_blocks(VmmKVBlocks& blocks) const;
   bool reserve(VmmKVBlocks blocks);
 
   VmmKVPageAllocator& allocator_;
   const std::string model_id_;
   const int32_t dp_rank_;
-  const std::vector<uint32_t> draft_partitions_;
   VmmKVBlocks padding_;
 };
 

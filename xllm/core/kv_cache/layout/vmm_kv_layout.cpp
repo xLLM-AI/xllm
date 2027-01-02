@@ -166,7 +166,6 @@ void VmmKVLayout::append(VmmKVLayout layout) {
   CHECK(!layout.has_recurrent_state() || has_recurrent_state())
       << "A recurrent draft requires target state slots";
   if (uses_block_mapping()) {
-    draft_partitions_.push_back(layout.history_ordinal_);
     history_.insert(
         history_.end(), layout.history_.begin(), layout.history_.end());
     for (size_t i = 0; i < layout.tensor_block_bytes_.size(); ++i) {
@@ -175,7 +174,6 @@ void VmmKVLayout::append(VmmKVLayout layout) {
                           layout.tensor_counts_[i]});
     }
     if (layout.has_recurrent_state()) {
-      draft_partitions_.push_back(layout.recurrent_.front().ordinal);
       recurrent_.insert(
           recurrent_.end(), layout.recurrent_.begin(), layout.recurrent_.end());
     }

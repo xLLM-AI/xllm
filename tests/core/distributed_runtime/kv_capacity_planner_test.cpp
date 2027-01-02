@@ -153,7 +153,6 @@ TEST_F(KVCapacityPlannerTest, PackedMlaDraftSharesIdsButOwnsItsPages) {
   const auto layout = KVCapacityPlanner::prepare_virtual_memory(
       options_, target, &draft, [](int64_t) -> size_t { return 7; });
   ASSERT_TRUE(layout);
-  EXPECT_EQ(layout->draft_partitions(), (std::vector<uint32_t>{0}));
   EXPECT_EQ(target.n_blocks(), 24);
   EXPECT_EQ(layout->partition_pages(0, 23, kPageSize), 7u);
   EXPECT_EQ(layout->partition_pages(0, 24, kPageSize), 10u);
@@ -442,7 +441,6 @@ TEST_F(KVCapacityPlannerTest, SharesSlotIdsAcrossTargetAndDraftState) {
         return 12;
       });
   ASSERT_TRUE(layout);
-  EXPECT_EQ(layout->draft_partitions(), (std::vector<uint32_t>{0, 1}));
   EXPECT_EQ(layout->partition_pages(0, 15, kPageSize), 6u);
   EXPECT_EQ(layout->partition_pages(1, 1, kPageSize), 6u);
   // With 512-byte pages two slots span three SSM pages per target

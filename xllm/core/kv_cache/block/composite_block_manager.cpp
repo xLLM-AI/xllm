@@ -325,8 +325,8 @@ CompositeBlockManager::PartitionMap build_composite_partitions(
   // history partition also needs per-tensor byte ranges.
   if (options.enable_vmm_kvcache() && options.virtual_block_bytes() == 0) {
     CHECK(page_allocator);
-    virtual_pool = std::make_shared<VmmKVBlockPool>(
-        *page_allocator, model_id, dp_rank, options.draft_partitions());
+    virtual_pool =
+        std::make_shared<VmmKVBlockPool>(*page_allocator, model_id, dp_rank);
     cache_options.virtual_block_pool(virtual_pool);
   }
   const bool prefill_prefix_cache = prefix_cache_on && !is_decode;
@@ -1459,7 +1459,7 @@ void CompositeBlockManager::reserve_virtual_memory_padding_blocks() {
     padding.reserve(partitions_.size());
     for (const auto& [id, entry] : partitions_) {
       if (entry.leaf->options().virtual_block_pool()) {
-        padding.push_back({{CacheNamespace::MAIN, id.ordinal}, {0}});
+        padding.push_back({{.ordinal = id.ordinal}, {0}});
       }
     }
     virtual_block_pool_->reserve_padding(std::move(padding));

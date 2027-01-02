@@ -67,6 +67,7 @@ if(USE_NPU)
   )
   # Isolate runtime initialization and the device-0 page pool from other cases.
   set_tests_properties(
+    WorkerMemoryResourcesTest.BlockAbortReleasesAllBoundStatePartitions
     WorkerMemoryResourcesTest.KvShortageLeavesEveryLayerUnmapped
     WorkerMemoryResourcesTest.CommittedMappingRemainsReversibleUntilRetired
     WorkerMemoryResourcesTest.AbortBeforePrepareBlocksDelayedRpc
