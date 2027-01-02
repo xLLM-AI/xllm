@@ -23,10 +23,13 @@ limitations under the License.
 #include <utility>
 
 #include "api_service/stream_output_parser.h"
+#include "core/distributed_runtime/distributed_vmm_coordinator.h"
 #include "core/distributed_runtime/llm_master.h"
 #include "core/distributed_runtime/master.h"
+#include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/load_config.h"
 #include "core/framework/model_loader/hf_model_config.h"
+#include "core/kv_cache/storage/vmm_kv_page_allocator_impl.h"
 
 namespace xllm {
 namespace {
@@ -46,6 +49,14 @@ MasterManager::~MasterManager() {
     master->shutdown();
   }
   primary_master_->shutdown();
+  const auto& options = primary_master_->options();
+  if (options.node_rank() == 0 && options.nnodes() > 1 &&
+      KVCacheConfig::get_instance().enable_vmm_kvcache()) {
+    // Workers can exit concurrently. Leave final mappings to device teardown.
+    DistributedVmmCoordinator::get_instance()
+        .vmm_kv_page_allocator()
+        .shutdown();
+  }
 }
 
 LLMMaster* MasterManager::find_llm_master(const std::string& model_id) const {
