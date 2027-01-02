@@ -97,12 +97,10 @@ bool DistributedWorkerManager::stop_profile() const {
 bool DistributedWorkerManager::allocate_kv_cache(
     const KVCacheAllocation& allocation,
     InstanceRole instance_role) const {
-  const auto allocate =
-      instance_role == InstanceRole::DEFAULT
-          ? &WorkerClient::allocate_kv_cache_async
-          : &WorkerClient::allocate_kv_cache_with_transfer_async;
   return collective_rpc([&](WorkerClient& worker) {
-    return std::invoke(allocate, worker, allocation);
+    return instance_role == InstanceRole::DEFAULT
+               ? worker.allocate_kv_cache_async(allocation)
+               : worker.allocate_kv_cache_with_transfer_async(allocation);
   });
 }
 
@@ -430,19 +428,16 @@ void DistributedWorkerManager::connect_worker_clients(
                                        it->second,
                                        devices[rank % each_node_ranks],
                                        std::move(transport));
-    health_checks.emplace_back(
-        [remote = std::weak_ptr<RemoteWorker>(worker)]() {
-          const auto active_worker = remote.lock();
-          return !active_worker || active_worker->check_health();
-        });
+    health_checks.emplace_back([remote = std::weak_ptr(worker)] {
+      const auto active = remote.lock();
+      return !active || active->check_health();
+    });
     worker_clients_.push_back(std::move(worker));
   }
   HealthCheckManager::instance().register_health_checks(
       collective_server_name_,
       std::move(health_checks),
       ServiceConfig::get_instance().health_check_interval_ms());
-  LOG(INFO) << "Registered worker health checks for "
-            << collective_server_name_;
 }
 
 }  // namespace xllm

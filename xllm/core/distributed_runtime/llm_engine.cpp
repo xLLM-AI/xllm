@@ -45,8 +45,7 @@ LLMEngine::LLMEngine(const runtime::Options& options,
                      DistributedWorkerManager& distributed_worker_manager)
     : options_(options),
       distributed_worker_manager_(distributed_worker_manager),
-      dp_local_size_(distributed_worker_manager.num_workers() /
-                     distributed_worker_manager.dp_size()) {
+      dp_local_size_(distributed_worker_manager.get_dp_workers(0).size()) {
   forward_input_factory_ =
       std::make_unique<ForwardInputFactory>(ForwardInputFactoryOptions{
           .dp_size = static_cast<uint32_t>(options_.dp_size()),
@@ -197,7 +196,9 @@ bool LLMEngine::init(
 void LLMEngine::attach_embedding_output_metadata(
     const Batch& batch,
     RawForwardOutput& output) const {
-  if (output.outputs.size() != batch.size()) {
+  if (!options_.enable_return_embedding_modality_tags() ||
+      !options_.enable_return_mm_full_embeddings() ||
+      output.outputs.size() != batch.size()) {
     return;
   }
 
@@ -206,27 +207,24 @@ void LLMEngine::attach_embedding_output_metadata(
     auto& sample_output = output.outputs[output_index];
     const auto& embeddings = sample_output.mm_embeddings;
     const auto& sequence = *batch[output_index];
-    const auto prompt_tokens = sequence.num_prompt_tokens();
-    const auto per_token = [prompt_tokens](const torch::Tensor& embedding) {
+    const int64_t count = sequence.num_prompt_tokens();
+    const auto per_token = [count](const torch::Tensor& embedding) {
       return embedding.defined() && embedding.dim() > 0 &&
-             embedding.size(0) == static_cast<int64_t>(prompt_tokens);
+             embedding.size(0) == count;
     };
     if (sequence.embedding_output_layout() == EmbeddingOutputLayout::PER_ITEM ||
         embeddings.empty() || !std::ranges::all_of(embeddings, per_token)) {
       continue;
     }
 
-    auto tags =
-        torch::empty({static_cast<int64_t>(prompt_tokens)}, torch::kInt64);
+    auto tags = torch::empty({count}, torch::kInt64);
     auto* data = tags.data_ptr<int64_t>();
-    const auto tokens = sequence.tokens();
-    for (size_t index = 0; index < prompt_tokens; ++index) {
-      const int32_t token_id = tokens[index];
+    for (const int32_t token_id : sequence.tokens().slice(0, count)) {
       const bool is_vision_token = token_id == args_.vision_start_token_id() ||
                                    token_id == args_.vision_end_token_id() ||
                                    token_id == args_.image_token_id() ||
                                    token_id == args_.video_token_id();
-      data[index] = !is_vision_token;
+      *data++ = !is_vision_token;
     }
     sample_output.mm_embeddings_metadata["token_tags"] = std::move(tags);
   }
@@ -277,14 +275,11 @@ std::vector<RawForwardOutput> LLMEngine::take_batch_outputs(
     const BatchGroup& batch,
     WorkerStepResults& results) const {
   const auto stride = results.size() == batch.size() ? 1 : dp_local_size_;
-  const bool attach_tags = options_.multimodal() &&
-                           options_.enable_return_embedding_modality_tags() &&
-                           options_.enable_return_mm_full_embeddings();
   std::vector<RawForwardOutput> outputs;
   outputs.reserve(batch.size());
   for (size_t i = 0; i < results.size(); i += stride) {
     auto& output = results[i].value().value();
-    if (attach_tags) {
+    if (options_.multimodal()) {
       attach_embedding_output_metadata(batch[outputs.size()], output);
     }
     outputs.emplace_back(std::move(output));
