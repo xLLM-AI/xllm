@@ -16,17 +16,16 @@ limitations under the License.
 #pragma once
 
 #include <memory>
-#include <utility>
 
 #include "core/framework/transfer/mooncake_transfer_engine.h"
 
 namespace xllm {
 
-class MooncakeTransferEngineTestPeer final {
+class TestableMooncakeTransferEngineCore final
+    : public MooncakeTransferEngineCore {
  public:
-  static void set_engine(std::unique_ptr<TransferEngine> engine) {
-    MooncakeTransferEngineCore::get_instance().engine_ = std::move(engine);
-  }
+  TestableMooncakeTransferEngineCore()
+      : MooncakeTransferEngineCore(std::make_unique<TransferEngine>()) {}
 
   static bool start_loopback(TransferEngine& engine) {
     return engine.init("P2PHANDSHAKE", "127.0.0.1:0", "", 0, "tcp") == 0 &&

@@ -28,7 +28,7 @@ namespace xllm {
 // Page ID type for physical page identification
 using page_id_t = int64_t;
 
-class PhysicalPage final {
+class PhysicalPage {
  public:
   // Constructor with page_id (-1 means unassigned)
   PhysicalPage(torch::Device device, size_t page_size, page_id_t page_id = -1);
@@ -52,9 +52,12 @@ class PhysicalPage final {
   // Get the page ID
   page_id_t page_id() const { return page_id_; }
 
- private:
-  friend class PhysicalPagePoolTestPeer;
+ protected:
+  static std::unique_ptr<PhysicalPage> create_unbacked(torch::Device device,
+                                                       size_t page_size,
+                                                       page_id_t page_id);
 
+ private:
   PhysicalPage(torch::Device device,
                size_t page_size,
                page_id_t page_id,

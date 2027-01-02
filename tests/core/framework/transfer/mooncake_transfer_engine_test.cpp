@@ -26,7 +26,7 @@ limitations under the License.
 
 #include "core/framework/transfer/mooncake_session_service.h"
 #include "core/util/scope_guard.h"
-#include "tests/core/framework/transfer/mooncake_transfer_engine_test_peer.h"
+#include "tests/core/framework/transfer/testable_mooncake_transfer_engine_core.h"
 
 namespace xllm {
 
@@ -224,15 +224,11 @@ TEST(MooncakeTransferEngineTest, SharedPageLeasesAndSparseLoopbackTransfers) {
   constexpr size_t kPage = 4096;
   alignas(kPage) std::array<uint8_t, 3 * kPage> source{};
   alignas(kPage) std::array<uint8_t, 3 * kPage> destination{};
-  auto local = std::make_unique<TransferEngine>();
+  TestableMooncakeTransferEngineCore core;
   TransferEngine remote;
-  ASSERT_TRUE(MooncakeTransferEngineTestPeer::start_loopback(*local));
-  ASSERT_TRUE(MooncakeTransferEngineTestPeer::start_loopback(remote));
-  auto& core = MooncakeTransferEngineCore::get_instance();
-  ASSERT_EQ(core.engine(), nullptr);
-  MooncakeTransferEngineTestPeer::set_engine(std::move(local));
-  ScopeGuard reset([] { MooncakeTransferEngineTestPeer::set_engine(nullptr); });
-  MooncakeTransferEngine transfer(/*listen_port=*/0, torch::kCPU);
+  ASSERT_TRUE(core.start_loopback(*core.engine()));
+  ASSERT_TRUE(core.start_loopback(remote));
+  MooncakeTransferEngine transfer(/*listen_port=*/0, torch::kCPU, core);
   const std::string address = remote.getLocalIpAndPort();
   ASSERT_TRUE(transfer.open_session("", address));
   ScopeGuard close([&] { transfer.close_session("", address); });
@@ -294,7 +290,7 @@ TEST(MooncakeTransferEngineTest, SharedPageLeasesAndSparseLoopbackTransfers) {
 TEST(MooncakeTransferEngineTest, FailedRegistrationDoesNotRetainMappingLease) {
   auto lifetime = std::make_shared<uint8_t>(0);
   std::weak_ptr<uint8_t> weak_lifetime = lifetime;
-  MooncakeTransferEngineCore& core = MooncakeTransferEngineCore::get_instance();
+  TestableMooncakeTransferEngineCore core;
 
   EXPECT_FALSE(core.register_memory(nullptr, /*bytes=*/1, std::move(lifetime)));
 
@@ -305,7 +301,7 @@ TEST(MooncakeTransferEngineTest, FailedRegistrationDoesNotRetainMappingLease) {
 
 TEST(MooncakeTransferEngineTest,
      ShutdownReleasesRpcExtensionsAndAllowsRepeatedCleanup) {
-  MooncakeTransferEngineCore& core = MooncakeTransferEngineCore::get_instance();
+  TestableMooncakeTransferEngineCore core;
   auto extension = std::make_shared<RecordingExtension>();
   const std::weak_ptr<RecordingExtension> weak_extension = extension;
   core.register_rpc_service(std::move(extension));

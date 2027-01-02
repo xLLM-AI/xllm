@@ -65,7 +65,10 @@ class MooncakeKVTransferState final {
  public:
   static MooncakeKVTransferState& get_instance();
   static std::shared_ptr<MooncakeKVTransferState> shared_instance();
+  explicit MooncakeKVTransferState(MooncakeTransferEngineCore& transport);
   ~MooncakeKVTransferState();
+
+  MooncakeTransferEngineCore& transport() const { return transport_; }
 
   Status set_local_cache_layout(const WorkerCacheLayoutManifest& manifest);
   Status set_vmm_provider(std::string model_id,
@@ -104,7 +107,6 @@ class MooncakeKVTransferState final {
       std::vector<ByteRegion>* regions) const;
 
  private:
-  MooncakeKVTransferState();
   mutable std::mutex mutex_;
   MooncakeTransferEngineCore& transport_;
   std::unordered_map<std::string, std::shared_ptr<void>> remote_pages_;
@@ -168,6 +170,9 @@ class MooncakeKVTransferEngine : public MooncakeTransferEngine {
       MoveOpcode move_opcode);
 
  protected:
+  MooncakeKVTransferEngine(uint16_t listen_port,
+                           const torch::Device& device,
+                           MooncakeKVTransferState& state);
   virtual bool fetch_cache_layout(const proto::CacheLayoutRequest& request,
                                   uint64_t cluster_id,
                                   const std::string& remote_addr,

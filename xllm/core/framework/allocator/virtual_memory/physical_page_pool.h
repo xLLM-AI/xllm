@@ -59,7 +59,7 @@ struct PhysicalPageBatchResult {
 // Owns stable logical page slots and their optional physical backing. Eager
 // initialization preserves fixed-pool callers; lazy initialization commits
 // backing atomically when KV pages or weight reservations need it.
-class PhysicalPagePool final {
+class PhysicalPagePool {
  public:
   // Get the global singleton instance
   static PhysicalPagePool& get_instance() {
@@ -182,7 +182,6 @@ class PhysicalPagePool final {
   std::shared_ptr<void> pin_shared_pages(std::vector<page_id_t> page_ids);
 
  private:
-  friend class PhysicalPagePoolTestPeer;
   class SharedPageLease;
 
   void return_page_locked(page_id_t page_id);
@@ -205,8 +204,6 @@ class PhysicalPagePool final {
     std::chrono::steady_clock::time_point retry_after;
   };
 
-  PhysicalPagePool() = default;
-  ~PhysicalPagePool() = default;
   PhysicalPagePool(const PhysicalPagePool&) = delete;
   PhysicalPagePool& operator=(const PhysicalPagePool&) = delete;
 
@@ -244,8 +241,11 @@ class PhysicalPagePool final {
   std::weak_ptr<SharedPhysicalPageMapping> shared_mapping_;
   std::unordered_map<page_id_t, size_t> page_pins_;
 
-  // Only the slow physical-growth path uses these boundaries. Tests can inject
-  // deterministic memory snapshots and partial allocation failures.
+ protected:
+  PhysicalPagePool() = default;
+  ~PhysicalPagePool() = default;
+
+  // Configure growth callbacks after initialization, before sharing the pool.
   std::function<std::optional<int64_t>()> free_memory_query_;
   std::function<std::optional<AllocatorMemoryStats>()> allocator_memory_query_;
   std::function<std::unique_ptr<PhysicalPage>(page_id_t)> page_factory_;

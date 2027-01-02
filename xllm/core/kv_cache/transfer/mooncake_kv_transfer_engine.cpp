@@ -172,16 +172,17 @@ Status validate_virtual_region(const WorkerCacheLayoutManifest& manifest,
 
 }  // namespace
 
-MooncakeKVTransferState::MooncakeKVTransferState()
-    : transport_(MooncakeTransferEngineCore::get_instance()) {}
+MooncakeKVTransferState::MooncakeKVTransferState(
+    MooncakeTransferEngineCore& transport)
+    : transport_(transport) {}
 
 std::shared_ptr<MooncakeKVTransferState>
 MooncakeKVTransferState::shared_instance() {
   static const std::shared_ptr<MooncakeKVTransferState> instance = [] {
-    auto state =
-        std::shared_ptr<MooncakeKVTransferState>(new MooncakeKVTransferState());
+    auto& transport = MooncakeTransferEngineCore::get_instance();
+    auto state = std::make_shared<MooncakeKVTransferState>(transport);
     // The RPC server retains state until it has stopped and joined callbacks.
-    MooncakeTransferEngineCore::get_instance().register_rpc_service(
+    transport.register_rpc_service(
         std::make_shared<MooncakeKVTransferService>(state));
     return state;
   }();
@@ -547,8 +548,16 @@ Status MooncakeKVTransferState::bind_outgoing_regions_explicit(
 
 MooncakeKVTransferEngine::MooncakeKVTransferEngine(uint16_t listen_port,
                                                    const torch::Device& device)
-    : MooncakeTransferEngine(listen_port, device),
-      cache_state_(MooncakeKVTransferState::get_instance()) {}
+    : MooncakeKVTransferEngine(listen_port,
+                               device,
+                               MooncakeKVTransferState::get_instance()) {}
+
+MooncakeKVTransferEngine::MooncakeKVTransferEngine(
+    uint16_t listen_port,
+    const torch::Device& device,
+    MooncakeKVTransferState& state)
+    : MooncakeTransferEngine(listen_port, device, state.transport()),
+      cache_state_(state) {}
 
 std::string MooncakeKVTransferEngine::initialize() {
   const char* tcp_protocol = std::getenv("MC_TCP_PROTO");
@@ -566,8 +575,7 @@ bool MooncakeKVTransferEngine::fetch_cache_layout(
     const std::string& remote_addr,
     WorkerCacheLayoutManifest* manifest) {
   const auto channel =
-      MooncakeTransferEngineCore::get_instance().get_or_create_channel(
-          control_endpoint(cluster_id));
+      transport().get_or_create_channel(control_endpoint(cluster_id));
   if (channel == nullptr) {
     LOG(ERROR) << "Failed to create cache layout RPC channel, cluster_id="
                << cluster_id;
@@ -602,8 +610,7 @@ bool MooncakeKVTransferEngine::fetch_virtual_offsets(
     const proto::VirtualKVCacheOffsetsRequest& request,
     proto::VirtualKVCacheOffsetsResponse* response) {
   const auto channel =
-      MooncakeTransferEngineCore::get_instance().get_or_create_channel(
-          control_endpoint(cluster_id));
+      transport().get_or_create_channel(control_endpoint(cluster_id));
   if (channel == nullptr) {
     LOG(ERROR) << "Failed to create virtual offsets RPC channel, cluster_id="
                << cluster_id;
@@ -824,23 +831,18 @@ bool MooncakeKVTransferEngine::set_remote_peer(
   } else if (mode == CachePeerMode::PLAN_ONLY) {
     proto_mode = proto::CACHE_PEER_MODE_PLAN_ONLY;
   }
-  return set_remote_cache_peer(&MooncakeTransferEngineCore::get_instance(),
-                               cluster_id,
-                               manifest,
-                               proto_mode,
-                               remote_addr);
+  return set_remote_cache_peer(
+      &transport(), cluster_id, manifest, proto_mode, remote_addr);
 }
 
 bool MooncakeKVTransferEngine::open_local_session(
     const std::string& remote_addr) {
-  return MooncakeTransferEngineCore::get_instance().open_session("",
-                                                                 remote_addr);
+  return transport().open_session("", remote_addr);
 }
 
 bool MooncakeKVTransferEngine::close_local_session(
     const std::string& remote_addr) {
-  return MooncakeTransferEngineCore::get_instance().close_session("",
-                                                                  remote_addr);
+  return transport().close_session("", remote_addr);
 }
 
 bool MooncakeKVTransferEngine::link_sessions(
@@ -1419,8 +1421,7 @@ std::shared_ptr<void> MooncakeKVTransferEngine::pin_peer_pages(
     const proto::PinVirtualKVPagesRequest& request,
     proto::PinVirtualKVPagesResponse* response) {
   auto channel =
-      MooncakeTransferEngineCore::get_instance().get_or_create_channel(
-          control_endpoint(cluster_id));
+      transport().get_or_create_channel(control_endpoint(cluster_id));
   if (!channel) {
     return nullptr;
   }

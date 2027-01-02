@@ -22,11 +22,15 @@ limitations under the License.
 
 namespace xllm {
 
+class MooncakeTransferEngineCore;
+
 // Preserve the existing service name and forward extension RPCs without
 // interpreting their domain-specific messages.
 class MooncakeTransferEngineService final
     : public proto::MooncakeTransferEngineService {
  public:
+  MooncakeTransferEngineService();
+  explicit MooncakeTransferEngineService(MooncakeTransferEngineCore& core);
   void register_rpc_service(std::shared_ptr<google::protobuf::Service> service);
   void CallMethod(const google::protobuf::MethodDescriptor* method,
                   google::protobuf::RpcController* controller,
@@ -43,6 +47,7 @@ class MooncakeTransferEngineService final
                     google::protobuf::Closure* done) override;
 
  private:
+  MooncakeTransferEngineCore& core_;
   std::mutex mutex_;
   std::shared_ptr<google::protobuf::Service> extension_;
 };
