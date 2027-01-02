@@ -372,7 +372,8 @@ void SpeechToTextServiceImpl::process_async(
     model = master_->options().model_id();
   }
   if (model != master_->options().model_id()) {
-    call->finish_with_error(StatusCode::NOT_FOUND, "Model not supported");
+    call->finish_with_error(/*code=*/StatusCode::NOT_FOUND,
+                            /*error_message=*/"Model not supported");
     return;
   }
 
