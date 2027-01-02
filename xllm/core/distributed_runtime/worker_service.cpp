@@ -24,7 +24,6 @@ limitations under the License.
 #include <cstdint>
 #include <memory>
 #include <mutex>
-#include <optional>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -415,15 +414,13 @@ void WorkerService::Hello(::google::protobuf::RpcController* controller,
                           proto::Status* response,
                           ::google::protobuf::Closure* done) {
   brpc::ClosureGuard done_guard(done);
-  auto ctrl = reinterpret_cast<brpc::Controller*>(controller);
   if (!initialized_) {
-    ctrl->SetFailed("Server is not initialized");
+    controller->SetFailed("Server is not initialized");
   } else {
     response->set_cache_allocation_version(KVCacheAllocationCodec::kVersion);
-    response->set_supports_draft_cache_allocation(true);
-    response->set_ok(true);
+    response->set_ok(request->cache_allocation_version() ==
+                     KVCacheAllocationCodec::kVersion);
   }
-  return;
 }
 
 void WorkerService::InitModel(::google::protobuf::RpcController* controller,
@@ -691,8 +688,7 @@ void WorkerService::AllocateKVCacheWithTransfer(
 Status WorkerService::prepare_kv_cache_allocation(
     const proto::AllocateKVCacheRequest& request,
     KVCacheAllocation* allocation) const {
-  if (request.has_allocation() &&
-      request.has_draft() != worker_->has_draft_cache()) {
+  if (request.has_draft() != worker_->has_draft_cache()) {
     return {StatusCode::INVALID_ARGUMENT,
             "Draft cache allocation disagrees with worker model"};
   }
@@ -704,20 +700,13 @@ Status WorkerService::prepare_kv_cache_allocation(
     if (!status.ok()) {
       return status;
     }
-    std::optional<bool> use_npu_nz_layout;
-    if (model.has_allocation()) {
-      use_npu_nz_layout = model.allocation().use_npu_nz_layout();
-    }
     result->layout = worker_->resolve_cache_layout(
-        result->shape, use_npu_nz_layout, cache_namespace);
+        result->shape, model.allocation().use_npu_nz_layout(), cache_namespace);
     if (!result->layout || !result->shape.matches_layout(*result->layout)) {
       return {StatusCode::INVALID_ARGUMENT,
               "KV cache shape disagrees with the worker allocation"};
     }
-    if (model.has_allocation()) {
-      return codec.validate(model.allocation(), *result->layout);
-    }
-    return {};
+    return codec.validate(model.allocation(), *result->layout);
   };
 
   const Status status = bind(request, CacheNamespace::MAIN, allocation);
@@ -730,7 +719,7 @@ Status WorkerService::prepare_kv_cache_allocation(
         shape.has_index_cache_shape() ||
         shape.conv_cache_shape().front() != shape.key_cache_shape().front() ||
         KVCacheConfig::get_instance().enable_vmm_kvcache())) ||
-      (shape.shared_draft_layers() > 0 && !worker_->has_draft_cache())) {
+      (shape.shared_draft_layers() > 0 && !request.has_draft())) {
     return {StatusCode::INVALID_ARGUMENT,
             "Shared KV cache storage disagrees with worker model"};
   }
@@ -742,6 +731,9 @@ Status WorkerService::prepare_kv_cache_allocation(
       bind(request.draft(), CacheNamespace::SPEC_DRAFT, draft.get());
   if (!draft_status.ok()) {
     return draft_status;
+  }
+  if (!allocation->can_bind_draft(*draft)) {
+    return {StatusCode::INVALID_ARGUMENT, "Incompatible draft KV cache"};
   }
   allocation->draft = std::move(draft);
   return {};

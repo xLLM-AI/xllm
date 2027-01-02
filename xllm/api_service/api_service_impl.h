@@ -15,43 +15,16 @@ limitations under the License.
 
 #pragma once
 
-#include <absl/container/flat_hash_set.h>
-#include <glog/logging.h>
-
-#include <memory>
-#include <string>
-#include <vector>
-
-#include "api_service/call.h"
-#include "core/common/macros.h"
-
 namespace xllm {
 
-template <typename CallType>
+class MasterManager;
+
 class APIServiceImpl {
  public:
-  using RequestType = typename CallType::ReqType;
-  using ResponseType = typename CallType::ResType;
-  explicit APIServiceImpl(const std::vector<std::string>& models)
-      : models_(models.begin(), models.end()) {
-    CHECK(!models_.empty());
-  }
-  virtual ~APIServiceImpl() = default;
-
-  void process_async(std::shared_ptr<Call> call) {
-    std::shared_ptr<CallType> call_cast =
-        std::dynamic_pointer_cast<CallType>(call);
-    process_async_impl(call_cast);
-  }
-
-  virtual void process_async_impl(std::shared_ptr<CallType> call) = 0;
-
-  virtual void process_async_rpc_impl(const RequestType* request) {
-    NOT_IMPLEMENTED();
-  }
+  explicit APIServiceImpl(MasterManager& manager) : master_manager_(manager) {}
 
  protected:
-  absl::flat_hash_set<std::string> models_;
+  MasterManager& master_manager_;
 };
 
 }  // namespace xllm

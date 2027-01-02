@@ -83,6 +83,7 @@ void DiTWorkerService::Hello(google::protobuf::RpcController* controller,
     controller->SetFailed("Worker is not initialized");
     return;
   }
+  response->set_cache_allocation_version(0);
   response->set_ok(true);
 }
 

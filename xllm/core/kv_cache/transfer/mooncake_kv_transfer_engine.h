@@ -57,8 +57,9 @@ struct VirtualKVTransfer {
   uint64_t local_base = 0;
   uint64_t remote_base = 0;
   std::vector<std::vector<ByteRegion>> layers;
-  std::shared_ptr<void> local_pages;
+  // Release local pages first to disconnect before peer deregistration.
   std::shared_ptr<void> remote_pages;
+  std::shared_ptr<void> local_pages;
 };
 
 struct PinnedTransferPages {
@@ -172,6 +173,10 @@ class MooncakeKVTransferEngine : public MooncakeTransferEngine {
 
   bool close_session(uint64_t cluster_id, const std::string& remote_addr);
 
+  bool move_memory_groups(const std::string& remote_addr,
+                          const std::vector<BufferTransferMapping>& mappings,
+                          MoveOpcode move_opcode) override;
+
   // Validate the offsets' link and keep it alive for this complete READ.
   virtual bool move_memory_regions_with_session(
       const std::string& remote_addr,
@@ -207,6 +212,7 @@ class MooncakeKVTransferEngine : public MooncakeTransferEngine {
                          uint64_t cluster_id,
                          const std::string& remote_addr,
                          ReshardPlanTemplate* plan);
+  bool ensure_pull_session_locked(const std::string& remote_addr);
   void record_pending_remote_unlink(
       uint64_t cluster_id,
       const std::string& remote_addr,

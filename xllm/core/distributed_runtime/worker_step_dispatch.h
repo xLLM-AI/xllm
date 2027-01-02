@@ -33,40 +33,24 @@ namespace xllm {
 using WorkerStepResults =
     std::vector<folly::Try<std::optional<RawForwardOutput>>>;
 
-// Validate the fixed worker grouping once, during engine initialization.
-// Non-driver engines have no worker clients and therefore a group width of 0.
-inline uint32_t get_workers_per_dp_rank(uint32_t worker_count,
-                                        uint32_t dp_size) {
-  CHECK_GT(dp_size, 0);
-  CHECK_EQ(worker_count % dp_size, 0);
-  return worker_count / dp_size;
-}
-
 // Inputs and their borrowed tensor storage stay alive until every RPC
 // completes. A successful empty shard still returns a RawForwardOutput.
 // RPC and shared-memory read failures must stop the step before the engine
 // acknowledges the shared KV mappings or submits EPLB results.
 inline WorkerStepResults dispatch_worker_step(
     const std::vector<std::shared_ptr<WorkerClient>>& workers,
-    const std::vector<ForwardInput>& inputs,
-    uint32_t workers_per_dp_rank) {
-  CHECK_EQ(workers.size(), inputs.size() * workers_per_dp_rank);
-
-  std::vector<std::shared_ptr<ForwardInputEncoding>> encodings;
-  encodings.reserve(inputs.size());
-  for (size_t dp_rank = 0; dp_rank < inputs.size(); ++dp_rank) {
-    encodings.emplace_back(workers_per_dp_rank > 1
-                               ? std::make_shared<ForwardInputEncoding>()
-                               : nullptr);
-  }
-
+    const std::vector<ForwardInput>& inputs) {
+  CHECK(!inputs.empty() && workers.size() % inputs.size() == 0);
+  const size_t workers_per_dp = workers.size() / inputs.size();
   std::vector<folly::SemiFuture<std::optional<RawForwardOutput>>> futures;
   futures.reserve(workers.size());
-  // Model-side CP consumes the full DP input, just like the other TP workers.
-  for (size_t worker_rank = 0; worker_rank < workers.size(); ++worker_rank) {
-    const size_t dp_rank = worker_rank / workers_per_dp_rank;
-    futures.emplace_back(workers[worker_rank]->step_remote_async(
-        inputs[dp_rank], encodings[dp_rank]));
+  auto worker = workers.begin();
+  for (const auto& input : inputs) {
+    auto encoding =
+        workers_per_dp > 1 ? std::make_shared<ForwardInputEncoding>() : nullptr;
+    for (size_t i = 0; i < workers_per_dp; ++i, ++worker) {
+      futures.emplace_back((*worker)->step_remote_async(input, encoding));
+    }
   }
 
   auto results = folly::collectAll(futures).get();

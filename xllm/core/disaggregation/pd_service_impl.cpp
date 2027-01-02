@@ -25,7 +25,6 @@ limitations under the License.
 
 #include "api_service/openai_json.h"
 #include "common/options.h"
-#include "common/types.h"
 #include "core/common/types.h"
 #include "core/disaggregation/pd_kv_response.h"
 #include "core/disaggregation/pd_request_converter.h"
@@ -41,6 +40,28 @@ limitations under the License.
 #include "util/utils.h"
 
 namespace xllm {
+namespace {
+
+bool set_cluster_link(DistributedWorkerManager* workers,
+                      const proto::InstanceClusterInfo& request,
+                      bool connect) {
+  const int32_t size = request.cluster_ids_size();
+  const int64_t dp_size = request.dp_size();
+  const int32_t kv_split_size = request.kv_split_size();
+  if (!workers || dp_size <= 0 || kv_split_size <= 0 || size == 0 ||
+      size % (dp_size * kv_split_size) != 0 || request.addrs_size() != size ||
+      request.ports_size() != size) {
+    LOG(ERROR) << "Invalid source topology for " << request.instance_name();
+    return false;
+  }
+  return workers->set_cluster_link(
+      {request.cluster_ids().begin(), request.cluster_ids().end()},
+      {request.addrs().begin(), request.addrs().end()},
+      {request.ports().begin(), request.ports().end()},
+      connect);
+}
+
+}  // namespace
 
 PDServiceOptions make_pd_service_options(const Options& options,
                                          const ModelArgs& model_args) {
@@ -329,32 +350,22 @@ void PDServiceImpl::decode_recv_first_generation(
 
 void PDServiceImpl::link_instance(const proto::InstanceClusterInfo* request,
                                   proto::Status* response) {
-  const bool success = scheduler_.link_instance(
-      request->instance_name(),
-      {request->cluster_ids().begin(), request->cluster_ids().end()},
-      {request->addrs().begin(), request->addrs().end()},
-      {request->ports().begin(), request->ports().end()},
-      request->dp_size(),
-      request->kv_split_size());
-  if (!success) {
-    LOG(ERROR) << "Failed to link instance: " << request->instance_name();
-  }
-  response->set_ok(success);
+  response->set_ok(
+      set_cluster_link(scheduler_.distributed_worker_manager_.get(),
+                       *request,
+                       /*connect=*/true));
 }
 
 void PDServiceImpl::unlink_instance(const proto::InstanceClusterInfo* request,
                                     proto::Status* response) {
-  const bool success = scheduler_.unlink_instance(
-      request->instance_name(),
-      {request->cluster_ids().begin(), request->cluster_ids().end()},
-      {request->addrs().begin(), request->addrs().end()},
-      {request->ports().begin(), request->ports().end()},
-      request->dp_size(),
-      request->kv_split_size());
-  if (!success) {
-    LOG(ERROR) << "Failed to unlink instance: " << request->instance_name();
+  for (auto& pending :
+       scheduler_.pd_connector_->detach(request->instance_name())) {
+    scheduler_.pd_connector_->retire(std::move(pending), false).get();
   }
-  response->set_ok(success);
+  response->set_ok(
+      set_cluster_link(scheduler_.distributed_worker_manager_.get(),
+                       *request,
+                       /*connect=*/false));
 }
 
 }  // namespace xllm

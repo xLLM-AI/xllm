@@ -15,9 +15,6 @@ limitations under the License.
 
 #include "core/kv_cache/layout/cache_partition_builder.h"
 
-#include <algorithm>
-#include <limits>
-
 #include "core/kv_cache/layout/model_cache_layout.h"
 
 namespace xllm {
@@ -25,14 +22,13 @@ namespace xllm {
 std::optional<PagedCachePartition> build_paged_cache_partition(
     const std::string& model_id,
     const ModelCacheLayout& layout,
-    int32_t token_stride,
     bool enable_prefix_cache) {
   if (!layout.paged_partition()) {
     return std::nullopt;
   }
   const auto& partition = *layout.paged_partition();
   return PagedCachePartition(CachePartitionId{model_id, partition.id().ordinal},
-                             token_stride,
+                             partition.token_stride(),
                              enable_prefix_cache,
                              partition.components(),
                              partition.compression_ratio(),
@@ -41,16 +37,12 @@ std::optional<PagedCachePartition> build_paged_cache_partition(
 
 std::vector<PagedCachePartition> build_grouped_cache_partitions(
     const std::string& model_id,
-    const ModelCacheLayout& layout,
-    int32_t token_stride) {
+    const ModelCacheLayout& layout) {
   std::vector<PagedCachePartition> partitions;
   partitions.reserve(layout.grouped_partitions().size());
   for (const auto& partition : layout.grouped_partitions()) {
-    const int64_t stride =
-        static_cast<int64_t>(token_stride) * partition.compression_ratio();
-    CHECK_LE(stride, std::numeric_limits<int32_t>::max());
     partitions.emplace_back(CachePartitionId{model_id, partition.id().ordinal},
-                            static_cast<int32_t>(stride),
+                            partition.token_stride(),
                             partition.enable_prefix_cache(),
                             partition.components(),
                             partition.compression_ratio(),
@@ -68,11 +60,9 @@ std::optional<RecurrentCachePartition> build_recurrent_cache_partition(
     return std::nullopt;
   }
   const auto& partition = *layout.recurrent_partition();
-  const int32_t effective_stride =
-      enable_prefix_cache ? checkpoint_stride : std::max(checkpoint_stride, 1);
   return RecurrentCachePartition(
       CachePartitionId{model_id, partition.id().ordinal},
-      effective_stride,
+      checkpoint_stride,
       partition.ssm_snapshots_per_slot(),
       enable_prefix_cache,
       partition.components(),

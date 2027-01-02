@@ -17,22 +17,19 @@ limitations under the License.
 
 #include <glog/logging.h>
 
-#include <algorithm>
 #include <cstddef>
 #include <utility>
 
 #include "core/distributed_runtime/distributed_worker_manager.h"
-#include "core/distributed_runtime/kv_transfer_topology.h"
 #include "core/runtime/worker_client.h"
 
 namespace xllm {
 
 KVTransferCoordinator::KVTransferCoordinator(
     Options options,
-    std::shared_ptr<DistributedWorkerManager> distributed_worker_manager)
+    std::shared_ptr<const DistributedWorkerManager> distributed_worker_manager)
     : options_(std::move(options)),
       distributed_worker_manager_(std::move(distributed_worker_manager)) {
-  CHECK_GT(options_.dp_size, 0);
   CHECK(distributed_worker_manager_ != nullptr);
 }
 
@@ -47,47 +44,36 @@ bool KVTransferCoordinator::pull_kv_blocks(
     LOG(ERROR) << "Source cache endpoint counts do not match.";
     return false;
   }
-  const auto& worker_clients =
-      distributed_worker_manager_->get_worker_clients();
-  const auto routes =
-      KVTransferTopology::get_pull_worker_routes(src_cluster_ids.size(),
-                                                 src_dp_size,
-                                                 src_dp_rank,
-                                                 worker_clients.size(),
-                                                 options_.dp_size,
-                                                 dst_dp_rank);
-  if (!routes.has_value()) {
+  if (src_dp_size != distributed_worker_manager_->dp_size() ||
+      src_cluster_ids.size() != distributed_worker_manager_->num_workers() ||
+      src_cluster_ids.empty() || src_dp_rank < 0 ||
+      src_dp_rank >= src_dp_size || dst_dp_rank < 0 ||
+      dst_dp_rank >= src_dp_size) {
     LOG(ERROR) << "Invalid or heterogeneous topology for KV cache PULL.";
     return false;
   }
 
-  std::vector<bool> results;
-  results.reserve(routes->size());
-  // Complete every selected worker call before reporting a failed PULL.
-  for (const KVWorkerRoute& route : *routes) {
-    results.emplace_back(worker_clients[route.dst_rank]->pull_kv_blocks(
-        src_cluster_ids[route.src_rank], src_addrs[route.src_rank], mappings));
+  bool success = true;
+  const auto workers = distributed_worker_manager_->get_dp_workers(dst_dp_rank);
+  const size_t begin = src_dp_rank * workers.size();
+  for (size_t i = 0; i < workers.size(); ++i) {
+    const auto rank = begin + i;
+    success &= workers[i]->pull_kv_blocks(
+        src_cluster_ids[rank], src_addrs[rank], mappings);
   }
-  return std::all_of(
-      results.begin(), results.end(), [](bool result) { return result; });
+  return success;
 }
 
 std::vector<folly::SemiFuture<uint32_t>>
 KVTransferCoordinator::transfer_kv_blocks(
     uint32_t dp_rank,
     const std::vector<BlockTransferInfo>& block_transfer_info) {
-  const auto& worker_clients =
-      distributed_worker_manager_->get_worker_clients();
-  const auto workers = KVTransferTopology::get_dp_worker_range(
-      worker_clients.size(), options_.dp_size, static_cast<int32_t>(dp_rank));
-  CHECK(workers.has_value()) << "Invalid DP topology for KV cache transfer.";
+  const auto workers = distributed_worker_manager_->get_dp_workers(dp_rank);
 
   std::vector<folly::SemiFuture<uint32_t>> futures;
-  futures.reserve(workers->count);
-  for (size_t local_rank = 0; local_rank < workers->count; ++local_rank) {
-    futures.emplace_back(
-        worker_clients[workers->begin + local_rank]->transfer_kv_blocks(
-            block_transfer_info));
+  futures.reserve(workers.size());
+  for (const auto& worker : workers) {
+    futures.emplace_back(worker->transfer_kv_blocks(block_transfer_info));
   }
   return futures;
 }
@@ -97,19 +83,13 @@ KVTransferCoordinator::transfer_kv_blocks(
     uint32_t dp_rank,
     uint64_t batch_id,
     const std::vector<BlockTransferInfo>& block_transfer_info) {
-  const auto& worker_clients =
-      distributed_worker_manager_->get_worker_clients();
-  const auto workers = KVTransferTopology::get_dp_worker_range(
-      worker_clients.size(), options_.dp_size, static_cast<int32_t>(dp_rank));
-  CHECK(workers.has_value()) << "Invalid DP topology for KV cache transfer.";
+  const auto workers = distributed_worker_manager_->get_dp_workers(dp_rank);
   std::vector<folly::SemiFuture<folly::Unit>> registrations;
   std::vector<folly::SemiFuture<uint32_t>> futures;
-  registrations.reserve(workers->count);
-  futures.reserve(workers->count);
-  for (size_t local_rank = 0; local_rank < workers->count; ++local_rank) {
-    auto receipt =
-        worker_clients[workers->begin + local_rank]->transfer_kv_blocks(
-            batch_id, block_transfer_info);
+  registrations.reserve(workers.size());
+  futures.reserve(workers.size());
+  for (const auto& worker : workers) {
+    auto receipt = worker->transfer_kv_blocks(batch_id, block_transfer_info);
     registrations.emplace_back(std::move(receipt.accepted));
     futures.emplace_back(std::move(receipt.completed));
   }
@@ -124,17 +104,11 @@ KVTransferCoordinator::transfer_kv_blocks(
 std::vector<folly::SemiFuture<bool>>
 KVTransferCoordinator::wait_for_host_writeback(uint32_t dp_rank,
                                                uint64_t batch_id) {
-  const auto& worker_clients =
-      distributed_worker_manager_->get_worker_clients();
-  const auto workers = KVTransferTopology::get_dp_worker_range(
-      worker_clients.size(), options_.dp_size, static_cast<int32_t>(dp_rank));
-  CHECK(workers.has_value()) << "Invalid DP topology for Host KV writeback.";
+  const auto workers = distributed_worker_manager_->get_dp_workers(dp_rank);
   std::vector<folly::SemiFuture<bool>> futures;
-  futures.reserve(workers->count);
-  for (size_t rank = workers->begin; rank < workers->begin + workers->count;
-       ++rank) {
-    futures.emplace_back(
-        worker_clients[rank]->wait_for_host_writeback(batch_id));
+  futures.reserve(workers.size());
+  for (const auto& worker : workers) {
+    futures.emplace_back(worker->wait_for_host_writeback(batch_id));
   }
   return futures;
 }
@@ -145,11 +119,7 @@ void KVTransferCoordinator::prefetch_from_storage(
     PrefetchResult::StopPredicate stop_requested,
     PrefetchResult::DoneCallback done) {
   CHECK(request != nullptr);
-  const auto& worker_clients =
-      distributed_worker_manager_->get_worker_clients();
-  const auto workers = KVTransferTopology::get_dp_worker_range(
-      worker_clients.size(), options_.dp_size, static_cast<int32_t>(dp_rank));
-  CHECK(workers.has_value()) << "Invalid DP topology for storage prefetch.";
+  const auto workers = distributed_worker_manager_->get_dp_workers(dp_rank);
   const int64_t timeout_ms =
       options_.prefetch_timeout_ms == 0
           ? -1
@@ -159,15 +129,14 @@ void KVTransferCoordinator::prefetch_from_storage(
   const size_t batch_size = request->transfer_infos.front().store_prefix
                                 ? request->unit_count()
                                 : options_.prefetch_batch_size;
-  auto result = std::make_shared<PrefetchResult>(workers->count,
+  auto result = std::make_shared<PrefetchResult>(workers.size(),
                                                  *request,
                                                  batch_size,
                                                  timeout_ms,
                                                  std::move(stop_requested),
                                                  std::move(done));
-  for (size_t local_rank = 0; local_rank < workers->count; ++local_rank) {
-    worker_clients[workers->begin + local_rank]->prefetch_from_storage(
-        request, result, local_rank);
+  for (size_t local_rank = 0; local_rank < workers.size(); ++local_rank) {
+    workers[local_rank]->prefetch_from_storage(request, result, local_rank);
   }
 }
 

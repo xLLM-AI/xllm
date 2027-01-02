@@ -107,10 +107,10 @@ class ContinuousSchedulerBase : public Scheduler {
   void incr_pending_requests(size_t count) override {
     pending_requests_.fetch_add(count, std::memory_order_relaxed);
   }
-  void decr_pending_requests() override {
+  void decr_pending_requests(size_t count = 1) override {
     const auto old_value =
-        pending_requests_.fetch_sub(1, std::memory_order_relaxed);
-    CHECK_GT(old_value, 0) << "pending requests underflow";
+        pending_requests_.fetch_sub(count, std::memory_order_relaxed);
+    CHECK_GE(old_value, count) << "pending requests underflow";
   }
 
   size_t num_pending_requests() override {
@@ -173,7 +173,6 @@ class ContinuousSchedulerBase : public Scheduler {
   // Policy object that encapsulates all batch-assembly logic.
   std::unique_ptr<SchedulerPolicy> policy_;
 
-  // the engine to run the batch
   Engine* resource_engine_;
   std::shared_ptr<DistributedWorkerManager> distributed_worker_manager_;
   std::shared_ptr<ModelResidencyCoordinator> model_residency_coordinator_;
@@ -291,19 +290,14 @@ class ContinuousScheduler : public ContinuousSchedulerBase {
  public:
   using Options = SchedulerOptions;
 
+  template <std::derived_from<EngineT> TargetEngine>
   ContinuousScheduler(
-      EngineT* engine,
+      TargetEngine* engine,
       const Options& options,
       std::shared_ptr<ModelResidencyCoordinator> model_residency_coordinator =
           nullptr,
       std::shared_ptr<DistributedWorkerManager> distributed_worker_manager =
           nullptr)
-    requires requires(EngineT* typed_engine, BatchGroup& batch) {
-      { typed_engine->step(batch) } -> std::same_as<ForwardOutput>;
-      {
-        typed_engine->collect_step_outputs(batch)
-      } -> std::same_as<std::vector<RawForwardOutput>>;
-    }
       : ContinuousSchedulerBase(
             engine,
             options,
@@ -315,36 +309,6 @@ class ContinuousScheduler : public ContinuousSchedulerBase {
             std::move(model_residency_coordinator),
             std::move(distributed_worker_manager)),
         engine_(engine) {}
-
-  template <typename TargetEngine>
-    requires std::same_as<EngineT, Engine> &&
-                 requires(TargetEngine* typed_engine, BatchGroup& batch) {
-                   static_cast<Engine*>(typed_engine);
-                   { typed_engine->step(batch) } -> std::same_as<ForwardOutput>;
-                   {
-                     typed_engine->collect_step_outputs(batch)
-                   } -> std::same_as<std::vector<RawForwardOutput>>;
-                 }
-  ContinuousScheduler(
-      TargetEngine* engine,
-      const Options& options,
-      std::shared_ptr<ModelResidencyCoordinator> model_residency_coordinator =
-          nullptr,
-      std::shared_ptr<DistributedWorkerManager> distributed_worker_manager =
-          nullptr)
-      : ContinuousSchedulerBase(
-            static_cast<Engine*>(engine),
-            options,
-            [engine](BatchGroup& batch) { return engine->step(batch); },
-            [engine](BatchGroup& batch) {
-              batch.apply_outputs(engine->collect_step_outputs(batch),
-                                  BatchOutputAction::COMMIT_PENDING);
-            },
-            std::move(model_residency_coordinator),
-            std::move(distributed_worker_manager)),
-        engine_(static_cast<Engine*>(engine)) {}
-
-  ~ContinuousScheduler() override = default;
 
  protected:
   EngineT* engine_;

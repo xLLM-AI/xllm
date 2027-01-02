@@ -33,14 +33,10 @@ limitations under the License.
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/model_config.h"
 #include "core/framework/model/model_args.h"
-#include "core/framework/model/model_type.h"
 #include "core/framework/multimodal/content_hash.h"
 #include "core/framework/parallel_state/process_group.h"
 #include "core/framework/sampling/sampling_params.h"
 #include "core/framework/speculative/embedding_cache.h"
-#include "core/kv_cache/layout/kv_cache_capacity.h"
-#include "core/kv_cache/layout/kv_cache_estimation.h"
-#include "core/kv_cache/layout/kv_cache_layout_policy.h"
 #include "core/kv_cache/layout/kv_cache_shape.h"
 #include "core/kv_cache/storage/static_kv_tensor_allocator.h"
 #include "core/kv_cache/transfer/hierarchy_kv_transfer.h"
@@ -108,89 +104,13 @@ void DraftModelSpecWorkerImpl::prepare_draft_padding(
 
 #endif
 
-namespace {
-
-int64_t get_dp_local_tp_size(const ParallelArgs& parallel_args) {
-  const int64_t dp_size = std::max<int64_t>(parallel_args.dp_size(), 1);
-  const int64_t cp_size = std::max<int64_t>(parallel_args.cp_size(), 1);
-  return std::max<int64_t>(parallel_args.world_size() / dp_size / cp_size, 1);
-}
-
-KVCacheEstimateOptions make_kv_cache_estimate_options(
-    const ModelContext& context,
-    const runtime::Options& options,
-    int64_t cache_size_in_bytes) {
-  const ModelArgs& model_args = context.get_model_args();
-  const int64_t dp_local_tp_size =
-      get_dp_local_tp_size(context.get_parallel_args());
-  const int64_t n_heads = model_args.n_heads();
-  const int64_t n_kv_heads = model_args.n_kv_heads().value_or(n_heads);
-
-  KVCacheEstimateOptions estimate_options;
-  estimate_options.cache_namespace = options.cache_namespace();
-  estimate_options.dtype = context.get_tensor_options().dtype().toScalarType();
-  estimate_options.kv_cache_dtype = options.kv_cache_dtype();
-  estimate_options.indexer_cache_dtype = options.indexer_cache_dtype();
-  estimate_options.use_npu_nz_layout = use_npu_nz_kv_cache_layout(
-      model_args.model_type(), options.enable_prefix_cache());
-  estimate_options.cache_size_in_bytes = cache_size_in_bytes;
-  estimate_options.block_size = options.block_size();
-  estimate_options.kv_split_size =
-      context.get_parallel_args().kv_split_size_effective();
-  estimate_options.world_size = dp_local_tp_size;
-  estimate_options.n_local_kv_heads =
-      std::max<int64_t>(n_kv_heads / dp_local_tp_size, 1);
-  if (has_linear_attention_layers(model_args)) {
-    estimate_options.n_local_linear_k_heads = std::max<int64_t>(
-        model_args.linear_num_key_heads() / dp_local_tp_size, 1);
-    estimate_options.n_local_linear_v_heads = std::max<int64_t>(
-        model_args.linear_num_value_heads() / dp_local_tp_size, 1);
-  }
-  estimate_options.max_seqs_per_batch =
-      static_cast<int64_t>(options.max_seqs_per_batch());
-  estimate_options.num_speculative_tokens = options.num_speculative_tokens();
-  estimate_options.max_tokens_per_batch =
-      static_cast<int64_t>(options.max_tokens_per_batch());
-  estimate_options.max_tokens_per_chunk_for_prefill =
-      static_cast<int64_t>(options.max_tokens_per_chunk_for_prefill());
-  estimate_options.max_linear_state_cache_slots =
-      options.max_linear_state_cache_slots();
-  estimate_options.linear_state_cache_block_limit =
-      get_npu_linear_state_cache_block_limit(model_args.model_type());
-  estimate_options.enable_chunked_prefill = options.enable_chunked_prefill();
-  estimate_options.enable_schedule_overlap = options.enable_schedule_overlap();
-  estimate_options.enable_prefix_cache =
-      options.enable_prefix_cache() &&
-      !KVCacheConfig::get_instance().enable_vmm_kvcache();
-  estimate_options.enable_disagg_pd = options.enable_disagg_pd();
-  estimate_options.instance_role = options.instance_role();
-  estimate_options.dp_size = options.dp_size();
-  estimate_options.enable_dp_fair_token_budget =
-      options.enable_dp_fair_token_budget();
-  return estimate_options;
-}
-
-}  // namespace
-
 DraftModelSpecWorkerImpl::DraftModelSpecWorkerImpl(
     const ParallelArgs& parallel_args,
     const torch::Device& device,
     const runtime::Options& options,
     ParallelArgs draft_parallel_args,
     const runtime::Options& draft_opts)
-    : SpeculativeWorkerImpl(
-          parallel_args,
-          device,
-          options,
-          [&options] {
-            runtime::Options target_opts = options;
-            target_opts
-                .cache_namespace(/*cache_namespace=*/CacheNamespace::MAIN)
-                .enable_graph_aux_hidden_states(
-                    /*enable_graph_aux_hidden_states=*/true);
-            return target_opts;
-          }()),
-      draft_impl_([&] {
+    : SpeculativeWorkerImpl(parallel_args, device, options), draft_impl_([&] {
         draft_parallel_args.layerwise_split_size(/*value=*/1);
         auto& mapping = draft_parallel_args.mapping_data();
         if (mapping.contains(/*key=*/"attnLayerwiseSplit")) {
@@ -266,7 +186,7 @@ bool DraftModelSpecWorkerImpl::init_model(const std::string& model_weights_path,
 std::shared_ptr<const ModelCacheLayout>
 DraftModelSpecWorkerImpl::resolve_cache_layout(
     const KVCacheShape& shape,
-    std::optional<bool> use_npu_nz_layout,
+    bool use_npu_nz_layout,
     CacheNamespace cache_namespace) const {
   if (cache_namespace == CacheNamespace::SPEC_DRAFT) {
     return draft_impl_->resolve_cache_layout(
@@ -275,58 +195,14 @@ DraftModelSpecWorkerImpl::resolve_cache_layout(
   return impl_->resolve_cache_layout(shape, use_npu_nz_layout, cache_namespace);
 }
 
-KVCacheShape DraftModelSpecWorkerImpl::draft_kv_cache_shape(
-    const KVCacheShape& target_kv_cache_shape) const {
-  const ParallelArgs& draft_parallel_args =
-      draft_impl_->context_.get_parallel_args();
-  const int64_t draft_world_size =
-      target_kv_cache_shape.has_grouped_cache_layout()
-          ? -1
-          : get_dp_local_tp_size(draft_parallel_args);
-  KVCacheCapacity draft_capacity;
-  draft_capacity.kv_split_size(draft_parallel_args.kv_split_size_effective())
-      .enable_indexer_cache_quant(
-          draft_impl_->options().indexer_cache_dtype() == "int8");
-  const ModelArgs& draft_model_args = draft_impl_->context_.get_model_args();
-  return build_speculative_draft_kv_cache_shape(
-      target_kv_cache_shape,
-      draft_capacity,
-      draft_model_args,
-      options_.block_size(),
-      draft_world_size,
-      options_.kv_cache_dtype(),
-      use_npu_nz_kv_cache_layout(draft_model_args.model_type(),
-                                 draft_impl_->options().enable_prefix_cache()));
-}
-
 std::tuple<int64_t, int64_t>
 DraftModelSpecWorkerImpl::estimate_kv_cache_capacity() {
   const auto [target_cache_bytes, target_total_bytes] =
       impl_->estimate_kv_cache_capacity();
   const auto [draft_cache_bytes, draft_total_bytes] =
       draft_impl_->estimate_kv_cache_capacity();
-  const int64_t cache_size_in_bytes =
-      std::min(target_cache_bytes, draft_cache_bytes);
-  const int64_t total_memory = std::min(target_total_bytes, draft_total_bytes);
-
-  const ModelArgs& target_model_args = impl_->context_.get_model_args();
-  if (!is_deepseek_v4_family(target_model_args.model_type())) {
-    return {cache_size_in_bytes, total_memory};
-  }
-
-  const ModelArgs& draft_model_args = draft_impl_->context_.get_model_args();
-  KVCacheEstimateOptions target_estimate_options =
-      make_kv_cache_estimate_options(
-          impl_->context_, impl_->options(), cache_size_in_bytes);
-  const KVCacheEstimateOptions draft_estimate_options =
-      make_kv_cache_estimate_options(
-          draft_impl_->context_, draft_impl_->options(), cache_size_in_bytes);
-  target_estimate_options.draft_model_args = &draft_model_args;
-  target_estimate_options.draft_options = &draft_estimate_options;
-
-  const KVCacheCapacity capacity = ::xllm::estimate_kv_cache_capacity(
-      target_model_args, target_estimate_options);
-  return {capacity.cache_size_in_bytes(), total_memory};
+  return {std::min(target_cache_bytes, draft_cache_bytes),
+          std::min(target_total_bytes, draft_total_bytes)};
 }
 
 void DraftModelSpecWorkerImpl::prepare_hierarchy_kv_transfers() {
@@ -398,17 +274,6 @@ void DraftModelSpecWorkerImpl::allocate_draft_kv_cache(
   draft_impl_->allocate_kv_cache(allocation, layout, transfer);
 }
 
-void DraftModelSpecWorkerImpl::prepare_shared_pd_kv_transfer() {
-#if defined(USE_NPU) || defined(USE_MLU)
-  if (!kv_transfer_) {
-    auto transfer =
-        KVTransferFactory::create(options_.transfer_listen_port(), device_);
-    transfer->initialize();
-    kv_transfer_ = std::move(transfer);
-  }
-#endif
-}
-
 void DraftModelSpecWorkerImpl::finish_kv_cache_allocation(int64_t blocks) {
   if (KVCacheConfig::get_instance().enable_vmm_kvcache()) {
     const auto& target_model_id = impl_->context_.get_model_id();
@@ -434,6 +299,10 @@ bool DraftModelSpecWorkerImpl::allocate_pools(
     return true;
   }
 
+  const auto& draft = allocation.draft;
+  if (!draft) {
+    return false;
+  }
   const Status target_status = impl_->get_status();
   const Status draft_status = draft_impl_->get_status();
   CHECK(target_status == Status::LOADED || target_status == Status::READY);
@@ -443,27 +312,18 @@ bool DraftModelSpecWorkerImpl::allocate_pools(
     CHECK(kv_transfer_)
         << "Target KV cache must be registered on the draft transfer.";
   }
-  auto draft = allocation.draft;
-  if (!draft && draft_status == Status::LOADED) {
-    // Shape-only peers predate explicit draft allocations.
-    auto shape = draft_kv_cache_shape(allocation.shape);
-    auto layout = draft_impl_->resolve_cache_layout(
-        shape, std::nullopt, CacheNamespace::SPEC_DRAFT);
-    if (!layout || !shape.matches_layout(*layout)) {
-      LOG(ERROR) << "Cannot reproduce the legacy draft cache layout";
+  prepare_hierarchy_kv_transfers();
+#if defined(USE_NPU) || defined(USE_MLU)
+  if (with_transfer && !kv_transfer_) {
+    auto transfer =
+        KVTransferFactory::create(options_.transfer_listen_port(), device_);
+    if (!transfer || !transfer->initialize()) {
+      LOG(ERROR) << "Failed to initialize shared KV cache transfer backend.";
       return false;
     }
-    draft = std::make_shared<KVCacheAllocation>(
-        KVCacheAllocation{std::move(shape), std::move(layout)});
+    kv_transfer_ = std::move(transfer);
   }
-  if (draft && !allocation.can_bind_draft(*draft)) {
-    LOG(ERROR) << "Draft KV cache cannot use the target's cache pages";
-    return false;
-  }
-  prepare_hierarchy_kv_transfers();
-  if (with_transfer) {
-    prepare_shared_pd_kv_transfer();
-  }
+#endif
 
   if (target_status == Status::LOADED &&
       !(with_transfer

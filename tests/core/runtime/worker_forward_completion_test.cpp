@@ -48,9 +48,9 @@ limitations under the License.
 #include "core/platform/device.h"
 #include "core/platform/npu/npu_layer_synchronizer.h"
 #include "core/runtime/dflash_worker_impl.h"
+#include "core/runtime/embed_llm_worker_impl.h"
 #include "core/runtime/llm_worker_impl.h"
 #include "core/runtime/speculative_worker_impl.h"
-#include "core/runtime/worker.h"
 #include "models/model_registry.h"
 
 namespace xllm {
@@ -170,8 +170,7 @@ TEST(EmbeddingWorkerTest, GroupsEncoderOutputsBySequenceWithoutDecoding) {
   options.task_type("mm_embed")
       .multimodal(/*value=*/true)
       .enable_schedule_overlap(/*value=*/false);
-  Worker worker(parallel_args, device, options);
-  auto& impl = worker.implementation();
+  EmbedLLMWorkerImpl impl(parallel_args, device, options);
 
   const std::string model_name = "worker_image_embeddings";
   ASSERT_TRUE(ModelRegistry::register_causal_factory(
@@ -288,8 +287,8 @@ class PushTestWorker final : public LLMWorkerImpl {
   bool allocate_registered_cache(const KVCacheShape& shape,
                                  std::shared_ptr<KVTransfer> transfer) {
     this->dtype_ = torch::kFloat32;
-    auto layout =
-        this->resolve_cache_layout(shape, std::nullopt, CacheNamespace::MAIN);
+    auto layout = this->resolve_cache_layout(
+        shape, /*use_npu_nz_layout=*/false, CacheNamespace::MAIN);
     return layout && this->allocate_kv_cache_with_transfer(std::move(transfer),
                                                            {shape, layout});
   }

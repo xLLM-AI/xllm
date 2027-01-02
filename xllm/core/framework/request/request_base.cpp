@@ -31,13 +31,7 @@ RequestBase::RequestBase(const std::string& request_id,
       source_xservice_addr_(source_xservice_addr),
       x_request_id_(x_request_id),
       x_request_time_(x_request_time),
-      rate_limiter_(rate_limiter) {
-  // The caller (a service_impl entry) already incremented the counter via
-  // RateLimiter::is_limited() returning false. This constructor takes over
-  // ownership of that slot; the destructor releases it. Pass nullptr for
-  // requests that don't count against the concurrency budget (profile /
-  // warmup requests, PD-decode-side forwarded requests).
-}
+      rate_limiter_(rate_limiter) {}
 
 RequestBase::~RequestBase() {
   if (rate_limiter_ != nullptr) {

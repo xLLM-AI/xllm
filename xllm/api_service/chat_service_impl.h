@@ -27,29 +27,20 @@ limitations under the License.
 namespace xllm {
 
 class LLMMaster;
-class MasterManager;
 
 using ChatCall = StreamCall<proto::ChatRequest, proto::ChatResponse>;
 using MMChatCall = StreamCall<proto::MMChatRequest, proto::ChatResponse>;
 
 class ChatServiceImpl final {
  public:
-  explicit ChatServiceImpl(std::shared_ptr<MasterManager> master_manager);
-
   void process_http(std::shared_ptr<ChatCall> call,
-                    std::shared_ptr<LLMMaster> master,
+                    LLMMaster* master,
                     std::string_view raw_body = {});
-  void process_http(std::shared_ptr<MMChatCall> call,
-                    std::shared_ptr<LLMMaster> master);
-  void process_async_rpc_impl(const proto::ChatRequest* request);
-
- private:
+  void process_http(std::shared_ptr<MMChatCall> call, LLMMaster* master);
   void process_request_from_service(const proto::ChatRequest& request,
-                                    std::shared_ptr<LLMMaster> master,
+                                    LLMMaster* master,
                                     const std::string& x_request_id = "",
                                     const std::string& x_request_time = "");
-
-  std::shared_ptr<MasterManager> master_manager_;
 };
 
 }  // namespace xllm

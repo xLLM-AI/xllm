@@ -68,8 +68,7 @@ BlockManager::Options MakeCompositeOptions(uint32_t base_num_blocks,
                                            uint32_t max_seqs_per_batch) {
   const uint32_t swa_blocks_per_seq =
       static_cast<uint32_t>(util::ceil_div<int64_t>(window_size, block_size));
-  const uint32_t burst_blocks =
-      (kMaxTokensPerBatch + block_size - 1) / block_size;
+  const uint32_t burst_blocks = util::ceil_div(kMaxTokensPerBatch, block_size);
   const uint32_t swa_num_blocks = swa_blocks_per_seq * max_seqs_per_batch +
                                   burst_blocks + max_seqs_per_batch + 2;
   BlockManager::Options opts;
@@ -77,8 +76,6 @@ BlockManager::Options MakeCompositeOptions(uint32_t base_num_blocks,
       .block_size(block_size)
       .swa_blocks_per_seq(swa_blocks_per_seq)
       .swa_num_blocks(swa_num_blocks)
-      .max_tokens_per_batch(kMaxTokensPerBatch)
-      .max_seqs_per_batch(max_seqs_per_batch)
       .grouped_partitions(
           test::grouped_cache_partitions(block_size, window_size));
   return opts;
@@ -97,14 +94,10 @@ BlockManager::Options window_only_options(uint32_t num_blocks) {
 
 void set_swa_capacity_for_token_budget(BlockManager::Options* options,
                                        uint32_t max_tokens_per_batch) {
-  const uint32_t block_size = options->block_size();
-  const uint32_t burst_blocks =
-      (max_tokens_per_batch + block_size - 1) / block_size;
-  const uint32_t max_seqs = std::max(options->max_seqs_per_batch(), 1u);
-  const uint32_t swa_num_blocks =
-      options->swa_blocks_per_seq() * max_seqs + burst_blocks + max_seqs + 2;
-  options->max_tokens_per_batch(max_tokens_per_batch)
-      .swa_num_blocks(swa_num_blocks);
+  const auto block_size = static_cast<uint32_t>(options->block_size());
+  options->swa_num_blocks(options->swa_num_blocks() -
+                          util::ceil_div(kMaxTokensPerBatch, block_size) +
+                          util::ceil_div(max_tokens_per_batch, block_size));
 }
 
 constexpr uint32_t kBaseBlockSize = 128;
@@ -2382,8 +2375,6 @@ TEST(CompositeBlockManagerTest,
       .block_size(composite_options.block_size())
       .swa_blocks_per_seq(composite_options.swa_blocks_per_seq())
       .swa_num_blocks(composite_options.swa_num_blocks())
-      .max_tokens_per_batch(composite_options.max_tokens_per_batch())
-      .max_seqs_per_batch(composite_options.max_seqs_per_batch())
       .grouped_partitions(composite_options.grouped_partitions())
       .enable_prefix_cache(false);
   KVCacheManager pool(options);
@@ -4390,8 +4381,9 @@ TEST_F(SharedSlabKVCacheBlockTest,
         {sequence.kv_state().blocks(BlockType::KV).front()});
     auto other = full.allocate(/*num_blocks=*/3);
     ASSERT_EQ(other.size(), 3u);
-    const int32_t first_page = pool->final_full_page(other.front().id());
-    const int32_t second_page = pool->final_full_page(other.back().id());
+    std::vector<int32_t> pages;
+    pool->append_final_full_pages(other, &pages);
+    const auto expected = reset ? pages.back() : pages.front();
     if (reset) {
       manager.deallocate_for_sequence(&sequence);
     }
@@ -4401,9 +4393,10 @@ TEST_F(SharedSlabKVCacheBlockTest,
     other.front() = Block();
     other.pop_back();
     ASSERT_TRUE(manager.allocate_sequence(&sequence, reset ? 2 : 4));
-    const auto& block = sequence.kv_state().blocks(BlockType::KV).back();
-    EXPECT_EQ(pool->final_full_page(block.id()),
-              reset ? second_page : first_page);
+    pages.clear();
+    pool->append_final_full_pages(sequence.kv_state().blocks(BlockType::KV),
+                                  &pages);
+    EXPECT_EQ(pages.back(), expected);
     manager.deallocate_for_sequence(&sequence);
   }
 }
@@ -5631,8 +5624,7 @@ TEST(CompositeBlockManagerTest, CacheSnapshotsIncludeSequenceResources) {
       .block_size(4)
       .enable_prefix_cache(false)
       .num_speculative_tokens(2)
-      .num_embedding_blocks(3)
-      .max_seqs_per_batch(2);
+      .num_embedding_blocks(3);
   KVCacheManager pool(options);
   Sequence sequence = MakeTestSequence(0, std::vector<int32_t>(32, 7));
   const auto requirements = pool.cache_growth_requirements(sequence,

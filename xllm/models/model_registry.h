@@ -158,8 +158,6 @@ bool resolve_model_registration_name(const std::string& model_type,
 // Return whether a native NPU model owns context-parallel sharding.
 bool is_npu_model_cp_capable(const std::string& resolved_name);
 
-int64_t get_npu_linear_state_cache_block_limit(const std::string& model_type);
-
 bool is_mlu_model_cp_capable(const std::string& resolved_name);
 
 bool resolve_model_registration(const std::string& model_type,

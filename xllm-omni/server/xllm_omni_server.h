@@ -15,8 +15,7 @@ limitations under the License.
 
 #pragma once
 
-#include "xllm-omni/api_service/dit_api_service.h"
-#include "xllm/server/xllm_server.h"
+#include <memory>
 
 namespace xllm_omni {
 
@@ -24,14 +23,7 @@ class DiTMaster;
 
 class XllmOmniServer final {
  public:
-  explicit XllmOmniServer(DiTMaster& master);
-
-  bool run();
-
- private:
-  DiTMaster& master_;
-  DiTAPIService generation_service_;
-  xllm::XllmServer server_;
+  static bool run(std::unique_ptr<DiTMaster> master);
 };
 
 }  // namespace xllm_omni

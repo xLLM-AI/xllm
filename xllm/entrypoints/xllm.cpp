@@ -17,15 +17,15 @@ limitations under the License.
 
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <string>
+#include <utility>
 
 #include "core/distributed_runtime/llm_master.h"
 #include "core/framework/config/config_utils.h"
 #include "core/framework/config/load_config.h"
 #include "core/framework/config/model_config.h"
 #include "core/framework/model_loader/hf_model_config.h"
-#include "function_call/function_call_parser.h"
-#include "parser/reasoning_parser.h"
 #include "server/server_startup.h"
 #include "server/xllm_server.h"
 
@@ -39,11 +39,6 @@ int32_t serve_language_model() {
       resolve_checkpoint_model(model_path, model_config.language_model_only());
   CHECK(!model.model_type.empty())
       << "Missing config.json or model_type in " << model_path;
-  model_config.tool_call_parser(
-      function_call::FunctionCallParser::get_parser_auto(
-          model_config.tool_call_parser(), model.model_type));
-  model_config.reasoning_parser(ReasoningParser::get_parser_auto(
-      model_config.reasoning_parser(), model.model_type));
 
   auto options = prepare_server_options(model);
   if (!options) {
@@ -52,16 +47,16 @@ int32_t serve_language_model() {
   if (options->node_rank() == 0) {
     config::dump_startup_config();
   }
-  LLMMaster master(*options);
-  master.run();
+  auto master = std::make_unique<LLMMaster>(*options);
+  master->run();
   if (options->node_rank() != 0 &&
       !LoadConfig::get_instance().enable_vmm_weights()) {
-    master.wait();
+    master->wait();
     return 0;
   }
 
   XllmServer server;
-  return server.start(master) ? 0 : 1;
+  return server.start(std::move(master)) ? 0 : 1;
 }
 
 }  // namespace

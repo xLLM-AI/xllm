@@ -524,34 +524,6 @@ TEST_F(ElasticPoolInitializationTest,
 }
 
 TEST_F(ElasticPoolInitializationTest,
-       ResidentStatesDoNotIncreaseEncoderGrowthReserve) {
-  const int64_t page_size =
-      KVCacheConfig::get_instance().phy_page_granularity_size();
-  TransactionTestServer first(
-      MappingFailure::NONE, 10, 28 * page_size, 80 * page_size);
-  TransactionTestServer second(
-      MappingFailure::NONE, 10, 36 * page_size, 40 * page_size);
-  ASSERT_EQ(first.start(), 0);
-  ASSERT_EQ(second.start(), 0);
-  auto coordinator = DistributedVmmCoordinatorTestPeer::create();
-  DistributedVmmCoordinatorTestPeer::connect(
-      *coordinator, {first.address(), second.address()});
-
-  EXPECT_EQ(coordinator->init_physical_page_pools(
-                /*max_memory_utilization=*/0.8,
-                /*max_cache_size=*/0,
-                /*reserved_memory_bytes=*/2 * page_size,
-                /*resident_memory_bytes=*/4 * page_size),
-            34);
-  EXPECT_EQ(first.service().initialized_pages(), 34);
-  EXPECT_EQ(second.service().initialized_pages(), 34);
-  EXPECT_EQ(first.service().initial_pages(), 22);
-  EXPECT_EQ(second.service().initial_pages(), 22);
-  EXPECT_EQ(first.service().growth_memory_reserve_bytes(), 2 * page_size);
-  EXPECT_EQ(second.service().growth_memory_reserve_bytes(), 2 * page_size);
-}
-
-TEST_F(ElasticPoolInitializationTest,
        ZeroRatioAllowsFullDeviceAddressCapacity) {
   const int64_t page_size =
       KVCacheConfig::get_instance().phy_page_granularity_size();
@@ -699,7 +671,6 @@ TEST(DistributedVmmCoordinatorTest, ReservesKvAndWeightsOnEveryTargetWorker) {
   EXPECT_TRUE(coordinator->try_reserve_model_memory("model", plan));
   EXPECT_EQ(coordinator->get_worker_free_page_counts(),
             std::vector<size_t>({5, 5, 3, 3}));
-  EXPECT_EQ(coordinator->get_free_pages_for_model("model"), 3);
 }
 
 TEST(DistributedVmmCoordinatorTest,

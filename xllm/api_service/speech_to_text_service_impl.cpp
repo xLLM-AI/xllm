@@ -36,6 +36,8 @@ limitations under the License.
 #include <vector>
 
 #include "api_service/multipart_form_data.h"
+#include "api_service/openai_http.h"
+#include "api_service/request_dispatch.h"
 #include "api_service/request_id.h"
 #include "api_service/rpc_request_metrics.h"
 #include "core/common/instance_name.h"
@@ -46,7 +48,6 @@ limitations under the License.
 #include "core/framework/multimodal/mm_input.h"
 #include "core/framework/request/request_output.h"
 #include "core/framework/request/request_params.h"
-#include "core/util/closure_guard.h"
 #include "core/util/scope_guard.h"
 #include "core/util/uuid.h"
 #include "models/model_registry.h"
@@ -209,11 +210,9 @@ Status load_speech_audio(const proto::SpeechToTextRequest& request,
 
 }  // namespace
 
-SpeechToTextServiceImpl::SpeechToTextServiceImpl(
-    LLMMaster* master,
-    const std::vector<std::string>& models,
-    SpeechToTextTask task)
-    : APIServiceImpl(models), master_{master}, task_{task} {
+SpeechToTextServiceImpl::SpeechToTextServiceImpl(LLMMaster* master,
+                                                 SpeechToTextTask task)
+    : master_{master}, task_{task} {
   CHECK(master_ != nullptr);
   const Options& options = master_->options();
   CHECK_GT(options.audio_max_upload_file_mb(), 0)
@@ -238,31 +237,27 @@ void SpeechToTextServiceImpl::process_http_request(
     google::protobuf::RpcController* controller,
     google::protobuf::Closure* done,
     std::string_view service_name) {
-  ClosureGuard guard(
-      done,
-      [](void* /*unused*/) { request_in_metric(nullptr); },
-      [controller](void* /*unused*/) {
-        request_out_metric(static_cast<void*>(controller));
-      });
+  RpcRequestGuard guard(controller, done);
 
-  auto* ctrl = static_cast<brpc::Controller*>(controller);
+  auto* ctrl = guard.controller();
   api_service::ensure_http_x_request_id(ctrl);
+  const auto invalid_request = [ctrl](const std::string& message) {
+    api_service::write_openai_error(
+        ctrl, /*code=*/StatusCode::INVALID_ARGUMENT, message);
+  };
   if (service == nullptr) {
-    ctrl->SetFailed(std::string(service_name) +
+    invalid_request(std::string(service_name) +
                     " service is not available on this server");
     return;
   }
 
   const std::string& content_type = ctrl->http_request().content_type();
   if (content_type.rfind("multipart/form-data", 0) != 0) {
-    ctrl->SetFailed(
+    invalid_request(
         "Content-Type must be multipart/form-data for speech-to-text "
         "requests.");
     return;
   }
-
-  auto req_pb = std::make_unique<proto::SpeechToTextRequest>();
-  auto resp_pb = std::make_unique<proto::SpeechToTextResponse>();
 
   api_service::MultipartFormData form;
   Status parse_status =
@@ -271,7 +266,8 @@ void SpeechToTextServiceImpl::process_http_request(
                                              service->max_audio_upload_bytes_,
                                              form);
   if (!parse_status.ok()) {
-    ctrl->SetFailed(parse_status.message());
+    api_service::write_openai_error(
+        ctrl, parse_status.code(), parse_status.message());
     LOG(ERROR) << "parse multipart form data failed: "
                << parse_status.message();
     return;
@@ -282,12 +278,13 @@ void SpeechToTextServiceImpl::process_http_request(
         return !part.filename.empty() && part.name == "file";
       });
   if (file_iter == form.parts.end()) {
-    ctrl->SetFailed("Expected `file` to be a file-like object.");
+    invalid_request(/*message=*/"Expected `file` to be a file-like object.");
     return;
   }
   api_service::MultipartPart& file_part = *file_iter;
 
   std::string error;
+  auto req_pb = std::make_unique<proto::SpeechToTextRequest>();
   auto& request = *req_pb;
   auto set_string_field =
       [&form, &request](
@@ -341,14 +338,12 @@ void SpeechToTextServiceImpl::process_http_request(
       !set_typed_field(
           "max_completion_tokens",
           &proto::SpeechToTextRequest::set_max_completion_tokens)) {
-    ctrl->SetFailed(error);
+    invalid_request(error);
     LOG(ERROR) << "invalid speech-to-text form fields: " << error;
     return;
   }
 
-  if (!file_part.filename.empty()) {
-    request.set_filename(file_part.filename);
-  }
+  request.set_filename(file_part.filename);
   if (!file_part.content_type.empty()) {
     request.set_file_content_type(file_part.content_type);
   }
@@ -358,27 +353,22 @@ void SpeechToTextServiceImpl::process_http_request(
   file->mutable_binary()->set_offset(0);
   file->mutable_binary()->set_length(file_part.value.size());
 
-  auto call = std::make_shared<SpeechToTextCall>(ctrl,
-                                                 guard.release(),
-                                                 req_pb.release(),
-                                                 resp_pb.release(),
-                                                 /*use_arena=*/false,
-                                                 /*is_http_request=*/true,
-                                                 /*defer_stream_start=*/true);
+  auto call = make_http_call<SpeechToTextCall>(guard, req_pb.release());
   call->set_request_payload(std::move(file_part.value));
-  service->process_async_impl(std::move(call));
+  service->process_async(std::move(call));
 }
 
-void SpeechToTextServiceImpl::process_async_impl(
+void SpeechToTextServiceImpl::process_async(
     std::shared_ptr<SpeechToTextCall> call) {
   const auto& rpc_request = call->request();
 
   std::string model = rpc_request.model();
   if (model.empty()) {
-    model = *models_.begin();
+    model = master_->options().model_id();
   }
-  if (!models_.contains(model)) {
-    call->finish_with_error(StatusCode::UNKNOWN, "Model not supported");
+  if (model != master_->options().model_id()) {
+    call->finish_with_error(/*code=*/StatusCode::NOT_FOUND,
+                            /*error_message=*/"Model not supported");
     return;
   }
 

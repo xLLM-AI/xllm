@@ -383,6 +383,37 @@ Status descriptor_from_proto(
   return Status();
 }
 
+bool compatible_partitions(const WorkerCacheLayoutManifest& source,
+                           const WorkerCacheLayoutManifest& destination) {
+  if (source.partitions == destination.partitions) {
+    return true;
+  }
+  constexpr auto kMain = CacheNamespace::MAIN;
+  const auto dst = destination.partitions.find(kMain);
+  if (dst == destination.partitions.end() || !dst->second.mla ||
+      !source.partitions.contains(kMain)) {
+    return false;
+  }
+  const int32_t split = dst->second.layerwise_split_size;
+  if (split <= 1 || destination.coordinates.tp_size % split != 0 ||
+      source.partitions.at(kMain).layerwise_split_size != 1) {
+    return false;
+  }
+  // Only decode splits layers. Keep checkpoint, indexer and draft bindings
+  // in the comparison when projecting prefill onto the decode owners.
+  auto expected = source.partitions;
+  auto& main = expected.at(kMain);
+  main.layerwise_split_size = split;
+  int32_t id = 0;
+  for (auto& layer : main.layers) {
+    if (layer.owner_rank) {
+      return false;
+    }
+    layer.owner_rank = id++ % split;
+  }
+  return expected == destination.partitions;
+}
+
 }  // namespace
 
 void cache_partition_to_proto(const CachePartitionManifest& partition,
@@ -468,6 +499,18 @@ bool WorkerCacheLayoutManifest::select_version(uint32_t version) {
   return true;
 }
 
+bool WorkerCacheLayoutManifest::owns_layer(CacheNamespace ns,
+                                           size_t layer_id) const {
+  if (const auto it = partitions.find(ns);
+      it != partitions.end() && it->second.layerwise_split_size > 1) {
+    const auto& partition = it->second;
+    const auto owner = partition.layers.at(layer_id).owner_rank;
+    return !owner ||
+           *owner == coordinates.tp_rank % partition.layerwise_split_size;
+  }
+  return true;
+}
+
 Status WorkerCacheLayoutManifest::validate_peer(
     const WorkerCacheLayoutManifest& peer) const {
   if (fingerprint != peer.fingerprint || backend != peer.backend ||
@@ -479,7 +522,7 @@ Status WorkerCacheLayoutManifest::validate_peer(
     return {};
   }
   if (schema_version == peer.schema_version) {
-    if (partitions != peer.partitions) {
+    if (!compatible_partitions(*this, peer)) {
       return invalid("cache partition checkpoints or layer bindings differ");
     }
   } else if (!supports_version(kLegacyCacheLayoutSchemaVersion) ||
@@ -495,12 +538,25 @@ Status WorkerCacheLayoutManifest::validate_peer(
   for (const auto& tensor : tensors) {
     formats.emplace(tensor_key(tensor), &tensor);
   }
+  // With layer splitting, PULL uses the decode descriptor ordinal to
+  // address the full prefill layout. VMM uses explicit offsets instead.
+  constexpr auto kMain = CacheNamespace::MAIN;
+  const auto main = peer.partitions.find(kMain);
+  const bool split_decode =
+      main != peer.partitions.end() && main->second.layerwise_split_size > 1;
+  int64_t ordinal = 0;
   for (const auto& tensor : peer.tensors) {
     const auto it = formats.find(tensor_key(tensor));
     if (it == formats.end()) {
       return invalid("cache partition tensor bindings differ");
     }
     const auto& local = *it->second;
+    if (split_decode && !local.explicit_resource_offsets &&
+        local.mooncake_buffer_id != ordinal) {
+      return invalid(
+          /*message=*/"prefill buffer order differs from split decode layout");
+    }
+    ++ordinal;
     if (local.packing != tensor.packing ||
         local.scalar_type != tensor.scalar_type ||
         local.element_bytes != tensor.element_bytes ||

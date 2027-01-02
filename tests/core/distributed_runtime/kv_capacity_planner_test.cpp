@@ -71,7 +71,7 @@ class KVCapacityPlannerTest : public ::testing::Test {
   }
 
   KVCacheCapacity capacity() const {
-    return KVCacheEstimator(args_).estimate(estimate_);
+    return estimate_kv_cache_capacity(args_, estimate_);
   }
 
   void expect_rejection(KVCacheCapacity target,
@@ -82,7 +82,7 @@ class KVCapacityPlannerTest : public ::testing::Test {
                      options_,
                      target,
                      draft,
-                     [](int64_t) -> size_t { std::_Exit(EXIT_SUCCESS); }),
+                     []() -> size_t { std::_Exit(EXIT_SUCCESS); }),
                  reason);
   }
 
@@ -98,11 +98,10 @@ class KVCapacityPlannerTest : public ::testing::Test {
 
 TEST_F(KVCapacityPlannerTest, PhysicalCacheSkipsVirtualPoolAndRestrictions) {
   config_.enable_vmm_kvcache(false);
-  options_.layerwise_split_size(2);
   KVCacheCapacity target = capacity();
   const int64_t blocks = target.n_blocks();
-  const auto layout = KVCapacityPlanner::prepare_virtual_memory(
-      options_, target, nullptr, [](int64_t) -> size_t {
+  const auto layout =
+      KVCapacityPlanner::prepare_virtual_memory(options_, target, nullptr, [] {
         ADD_FAILURE() << "Unexpected virtual pool initialization";
         return 0;
       });
@@ -121,10 +120,7 @@ TEST_F(KVCapacityPlannerTest,
   configure_packed_mla();
   auto target = capacity();
   const auto layout = KVCapacityPlanner::prepare_virtual_memory(
-      options_, target, nullptr, [](int64_t reserved) -> size_t {
-        EXPECT_EQ(reserved, 0);
-        return 6;
-      });
+      options_, target, nullptr, [] { return 6; });
   ASSERT_TRUE(layout);
   // 24 blocks of 128 packed 656-byte rows fit each 2 MiB KEY page.
   // The shared layer has no index or scale and VALUE aliases KEY.
@@ -149,9 +145,8 @@ TEST_F(KVCapacityPlannerTest, PackedMlaDraftSharesIdsButOwnsItsPages) {
   args_.model_type("glm_moe_dsa_mtp").n_layers(1).index_topk_pattern("F");
   estimate_.cache_namespace = CacheNamespace::SPEC_DRAFT;
   const auto draft = capacity();
-  options_.speculative_algorithm("mtp");
   const auto layout = KVCapacityPlanner::prepare_virtual_memory(
-      options_, target, &draft, [](int64_t) -> size_t { return 7; });
+      options_, target, &draft, [] { return 7; });
   ASSERT_TRUE(layout);
   EXPECT_EQ(target.n_blocks(), 24);
   EXPECT_EQ(layout->partition_pages(0, 23, kPageSize), 7u);
@@ -203,7 +198,7 @@ TEST_F(KVCapacityPlannerTest, RejectsKPoolAndGroupedDraftBeforePool) {
       .index_head_dim(8)
       .sliding_window(128)
       .compress_ratios({1, 4, 128});
-  const auto grouped_draft = KVCacheEstimator(grouped).estimate(estimate_);
+  const auto grouped_draft = estimate_kv_cache_capacity(grouped, estimate_);
   expect_rejection(target, "grouped draft", &grouped_draft);
 }
 
@@ -229,10 +224,7 @@ TEST_F(KVCapacityPlannerTest, BudgetsDeepSeekV4ProWindowAndHistoryPages) {
   constexpr size_t kPages = kWindowPages + 30 * 8 + 31;
   LoadConfig::get_instance().enable_vmm_weights(true);
   const auto layout = KVCapacityPlanner::prepare_virtual_memory(
-      options_, target, nullptr, [&](int64_t reserved) -> size_t {
-        EXPECT_EQ(reserved, 0);
-        return kPages;
-      });
+      options_, target, nullptr, [] { return kPages; });
   ASSERT_TRUE(layout);
   EXPECT_EQ(target.swa_count(), 8);
   EXPECT_EQ(target.c4_count(), 96);
@@ -262,10 +254,7 @@ TEST_F(KVCapacityPlannerTest, BudgetsDeepSeekV41SourceLayersOnly) {
   // Three KEY pages cover 32 C1 and 16 C2 blocks. Each source also
   // pays for its own INT8 index and FP16 scale, including padding.
   const auto layout = KVCapacityPlanner::prepare_virtual_memory(
-      options_, target, nullptr, [&](int64_t reserved) -> size_t {
-        EXPECT_EQ(reserved, 0);
-        return kWindowPages + 7;
-      });
+      options_, target, nullptr, [] { return kWindowPages + 7; });
   ASSERT_TRUE(layout);
   EXPECT_EQ(target.n_blocks(), 32);
   EXPECT_EQ(target.c1_count(), 32);
@@ -328,9 +317,7 @@ TEST_F(KVCapacityPlannerTest, SupportsSingleSourceHistoryWithoutPrefix) {
     auto target = capacity();
     const size_t window_pages = ratio == 1 ? 2 : 4;
     const auto layout = KVCapacityPlanner::prepare_virtual_memory(
-        options_, target, nullptr, [window_pages](int64_t) -> size_t {
-          return window_pages + 3;
-        });
+        options_, target, nullptr, [window_pages] { return window_pages + 3; });
     ASSERT_TRUE(layout);
     const int64_t blocks = target.enable_indexer_cache_quant() ? 16 : 32;
     EXPECT_EQ(target.n_blocks(), blocks * ratio);
@@ -390,30 +377,15 @@ TEST_F(KVCapacityPlannerTest, RejectsInvalidIndexerBlocksBeforePool) {
   expect_rejection(capacity(), "sharded indexer");
 }
 
-TEST_F(KVCapacityPlannerTest, RejectsIncompatiblePlacementBeforePool) {
-  const auto target = capacity();
-  options_.layerwise_split_size(2);
-  expect_rejection(target, "layerwise split");
-  options_.layerwise_split_size(1);
-  config_.enable_shared_kv_cache(true);
-  expect_rejection(target, "static shared");
-}
-
 TEST_F(KVCapacityPlannerTest, ChecksPageAlignmentAfterCombiningDraft) {
   args_.n_kv_heads(3);
   auto target = capacity();
   expect_rejection(target, "common block size");
   args_.n_layers(1).n_kv_heads(1);
   const auto draft = capacity();
-  int32_t calls = 0;
   const auto layout = KVCapacityPlanner::prepare_virtual_memory(
-      options_, target, &draft, [&](int64_t reserved) -> size_t {
-        ++calls;
-        EXPECT_EQ(reserved, 0);
-        return 27;
-      });
+      options_, target, &draft, [] { return 27; });
   ASSERT_TRUE(layout);
-  EXPECT_EQ(calls, 1);
   EXPECT_EQ(layout->physical_pages(kPageSize), 14u);
   EXPECT_EQ(target.n_blocks(), 64);
   EXPECT_EQ(target.cache_size_in_bytes(), 27 * kPageSize);
@@ -428,10 +400,7 @@ TEST_F(KVCapacityPlannerTest, ChargesHybridStateInsideThePageBudget) {
       .linear_value_head_dim(8)
       .linear_conv_kernel_dim(3);
   auto target = capacity();
-  const int64_t state = target.linear_cache_size_in_bytes();
-  ASSERT_GT(state, 0);
   LoadConfig::get_instance().enable_vmm_weights(true);
-  expect_rejection(target, "without virtual weights", &target);
   options_.host_blocks_factor(2.0);
   expect_rejection(target, "device-only main cache");
   options_.host_blocks_factor(0.0).enable_kvcache_store(true);
@@ -442,10 +411,7 @@ TEST_F(KVCapacityPlannerTest, ChargesHybridStateInsideThePageBudget) {
   expect_rejection(target, "only K/V/INDEX");
   options_.enable_disagg_pd(false);
   const auto layout = KVCapacityPlanner::prepare_virtual_memory(
-      options_, target, nullptr, [](int64_t reserved) -> size_t {
-        EXPECT_EQ(reserved, 0);
-        return 16;
-      });
+      options_, target, nullptr, [] { return 16; });
   ASSERT_TRUE(layout);
   EXPECT_EQ(target.cache_size_in_bytes(), 16 * kPageSize);
   // One Conv and one SSM page leave seven K/V pairs of 16 blocks.
@@ -472,10 +438,7 @@ TEST_F(KVCapacityPlannerTest, SharesSlotIdsAcrossTargetAndDraftState) {
   const auto draft = capacity();
 
   const auto layout = KVCapacityPlanner::prepare_virtual_memory(
-      options_, target, &draft, [](int64_t reserved) -> size_t {
-        EXPECT_EQ(reserved, 0);
-        return 12;
-      });
+      options_, target, &draft, [] { return 12; });
   ASSERT_TRUE(layout);
   EXPECT_EQ(layout->partition_pages(0, 15, kPageSize), 6u);
   EXPECT_EQ(layout->partition_pages(1, 1, kPageSize), 6u);
@@ -491,7 +454,7 @@ TEST_F(KVCapacityPlannerTest, RequiresMainCacheForTransfer) {
   options_.instance_role(InstanceRole::PREFILL);
   expect_rejection(target, "main cache namespace", &target);
   const auto layout = KVCapacityPlanner::prepare_virtual_memory(
-      options_, target, nullptr, [](int64_t) -> size_t { return 16; });
+      options_, target, nullptr, [] { return 16; });
   ASSERT_TRUE(layout);
   EXPECT_EQ(target.n_blocks(), 64);
 }
@@ -504,7 +467,7 @@ TEST_F(KVCapacityPlannerTest, OnlyFixedPDRequiresEachTensorToDivideThePage) {
   expect_rejection(target, "tensor blocks must divide");
   config_.vmm_elastic(true);
   const auto layout = KVCapacityPlanner::prepare_virtual_memory(
-      options_, target, nullptr, [](int64_t) -> size_t { return 14; });
+      options_, target, nullptr, [] { return 14; });
   ASSERT_TRUE(layout);
   EXPECT_EQ(target.n_blocks(), 128);
 }

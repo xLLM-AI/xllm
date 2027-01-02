@@ -106,10 +106,8 @@ int32_t SpeculativeConfig::num_decode_tokens_per_req(
 
 std::size_t SpeculativeConfig::num_lookahead_tokens(
     int32_t num_speculative_tokens,
-    std::string_view algorithm,
-    bool is_draft_engine) {
-  if (!is_draft_engine && num_speculative_tokens > 0 &&
-      is_eagle_family(algorithm)) {
+    std::string_view algorithm) {
+  if (num_speculative_tokens > 0 && is_eagle_family(algorithm)) {
     return 1;
   }
   return 0;

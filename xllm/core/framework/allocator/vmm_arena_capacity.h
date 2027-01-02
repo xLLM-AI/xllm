@@ -24,7 +24,6 @@ namespace xllm {
 struct VmmArenaCapacity {
   int64_t maximum_bytes = 0;
   int64_t initial_bytes = 0;
-  int64_t growth_memory_reserve_bytes = 0;
 };
 
 // Inputs are validated by the coordinator before any worker is initialized.
@@ -34,8 +33,7 @@ inline VmmArenaCapacity calculate_vmm_arena_capacity(
     double max_memory_utilization,
     bool lazy,
     int64_t max_cache_size,
-    int64_t reserved_memory_bytes = 0,
-    int64_t resident_memory_bytes = 0) {
+    int64_t reserved_memory_bytes = 0) {
   VmmArenaCapacity capacity;
   int64_t startup_buffer_bytes = 0;
   if (!lazy && max_memory_utilization < 1.0) {
@@ -53,18 +51,11 @@ inline VmmArenaCapacity calculate_vmm_arena_capacity(
   // Keep non-pool allocations, such as the VLM encoder cache, outside both
   // the startup pool and future elastic growth.
   capacity.maximum_bytes -= reserved_memory_bytes;
-  capacity.growth_memory_reserve_bytes = reserved_memory_bytes;
-  // Persistent states are allocated before KV pages are mapped. They reduce
-  // the arena and startup budget, but their resident bytes already reduce
-  // live free memory and must not remain a physical-growth reserve.
-  capacity.maximum_bytes -= resident_memory_bytes;
   capacity.maximum_bytes = std::max<int64_t>(capacity.maximum_bytes, 0);
-  capacity.initial_bytes =
-      std::min(capacity.maximum_bytes,
-               std::max<int64_t>(available_memory - startup_buffer_bytes -
-                                     capacity.growth_memory_reserve_bytes -
-                                     resident_memory_bytes,
-                                 0));
+  capacity.initial_bytes = std::min(
+      capacity.maximum_bytes,
+      std::max<int64_t>(
+          available_memory - startup_buffer_bytes - reserved_memory_bytes, 0));
   return capacity;
 }
 

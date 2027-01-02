@@ -1021,26 +1021,24 @@ TEST(PropertyReflectTest,
                            .vision_token_id(/*value=*/103)
                            .image_token_id(/*value=*/104)
                            .video_token_id(/*value=*/105)
-                           .audio_token_id(/*value=*/106)
                            .image_start_token_id(/*value=*/107)
                            .image_end_token_id(/*value=*/108)
                            .video_start_token_id(/*value=*/109)
                            .video_end_token_id(/*value=*/110);
   EXPECT_EQ(&chained, &args);
 
-  const std::array<std::pair<const char*, int32_t>, 10> fields = {{
+  const std::array<std::pair<const char*, int32_t>, 9> fields = {{
       {"vision_start_token_id", 101},
       {"vision_end_token_id", 102},
       {"vision_token_id", 103},
       {"image_token_id", 104},
       {"video_token_id", 105},
-      {"audio_token_id", 106},
       {"image_start_token_id", 107},
       {"image_end_token_id", 108},
       {"video_start_token_id", 109},
       {"video_end_token_id", 110},
   }};
-  const std::array<std::pair<const int32_t*, const int32_t*>, 10> storage = {{
+  const std::array<std::pair<const int32_t*, const int32_t*>, 9> storage = {{
       {&args.vision_start_token_id(),
        &args.multimodal_token_args().vision_start_token_id()},
       {&args.vision_end_token_id(),
@@ -1049,7 +1047,6 @@ TEST(PropertyReflectTest,
        &args.multimodal_token_args().vision_token_id()},
       {&args.image_token_id(), &args.multimodal_token_args().image_token_id()},
       {&args.video_token_id(), &args.multimodal_token_args().video_token_id()},
-      {&args.audio_token_id(), &args.multimodal_token_args().audio_token_id()},
       {&args.image_start_token_id(),
        &args.multimodal_token_args().image_start_token_id()},
       {&args.image_end_token_id(),
@@ -1077,26 +1074,6 @@ TEST(PropertyReflectTest,
         << name;
   }
   EXPECT_EQ(visitor.visit_counts_.count("multimodal_token_args"), 0);
-}
-
-TEST(PropertyReflectTest, OwnsIndependentMultimodalTokensAfterCopy) {
-  ModelArgs original{};
-  original.vision_start_token_id(/*value=*/101)
-      .image_token_id(/*value=*/104)
-      .audio_token_id(/*value=*/106);
-
-  ModelArgs copied = original;
-  copied.multimodal_token_args()
-      .vision_start_token_id(/*value=*/201)
-      .image_token_id(/*value=*/204)
-      .audio_token_id(/*value=*/206);
-
-  EXPECT_EQ(original.vision_start_token_id(), 101);
-  EXPECT_EQ(original.image_token_id(), 104);
-  EXPECT_EQ(original.audio_token_id(), 106);
-  EXPECT_EQ(copied.vision_start_token_id(), 201);
-  EXPECT_EQ(copied.image_token_id(), 204);
-  EXPECT_EQ(copied.audio_token_id(), 206);
 }
 
 TEST(PropertyReflectTest,
@@ -1390,9 +1367,6 @@ TEST(PropertyReflectTest,
       "first_k_dense_replace",
       "moe_layer_freq",
       "use_moe",
-      "moe_score_func",
-      "moe_route_scale",
-      "moe_use_shared_experts",
       "swiglu_limit",
       "decoder_sparse_step",
       "mlp_only_layers",

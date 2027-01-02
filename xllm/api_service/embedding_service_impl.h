@@ -27,34 +27,25 @@ limitations under the License.
 
 namespace xllm {
 
-class MasterManager;
-
 using EmbeddingCall =
     NonStreamCall<proto::EmbeddingRequest, proto::EmbeddingResponse>;
 
-// a class to handle completion requests
-class EmbeddingServiceImpl final : public APIServiceImpl<EmbeddingCall> {
+class EmbeddingServiceImpl final : public APIServiceImpl {
  public:
-  EmbeddingServiceImpl(Master* master,
-                       const std::vector<std::string>& models,
-                       std::shared_ptr<MasterManager> master_manager);
+  using APIServiceImpl::APIServiceImpl;
 
-  // brpc call_data needs to use shared_ptr
-  void process_async_impl(std::shared_ptr<EmbeddingCall> call);
+  void process_async(std::shared_ptr<EmbeddingCall> call);
 
  private:
   DISALLOW_COPY_AND_ASSIGN(EmbeddingServiceImpl);
-  std::shared_ptr<MasterManager> master_manager_;
 };
 
 using MMEmbeddingCall =
     NonStreamCall<proto::MMEmbeddingRequest, proto::EmbeddingResponse>;
-class MMEmbeddingServiceImpl : public APIServiceImpl<MMEmbeddingCall> {
+class MMEmbeddingServiceImpl {
  public:
-  MMEmbeddingServiceImpl(LLMMaster* master,
-                         const std::vector<std::string>& models);
-  // brpc call_data needs to use shared_ptr
-  void process_async_impl(std::shared_ptr<MMEmbeddingCall> call);
+  explicit MMEmbeddingServiceImpl(LLMMaster* master) : master_(master) {}
+  void process_async(std::shared_ptr<MMEmbeddingCall> call);
 
  private:
   DISALLOW_COPY_AND_ASSIGN(MMEmbeddingServiceImpl);

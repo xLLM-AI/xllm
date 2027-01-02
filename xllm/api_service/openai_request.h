@@ -28,12 +28,14 @@ enum class OpenAIEndpoint { CHAT, COMPLETION, EMBEDDING, MM_EMBEDDING };
 // When provided, error_param is cleared and set for attributed validation
 // errors. schema_error distinguishes request-schema errors from engine errors.
 // On success, model receives the resolved name, including the default if used.
+// For a dual embedding service, select the route from the original input.
 std::pair<Status, std::string> normalize_openai_request(
     std::string body,
     OpenAIEndpoint endpoint,
     const std::string& default_model,
     std::string* error_param = nullptr,
     bool* schema_error = nullptr,
-    std::string* model = nullptr);
+    std::string* model = nullptr,
+    bool* multimodal_embedding = nullptr);
 
 }  // namespace xllm::api_service

@@ -300,11 +300,10 @@ TEST(NativeKVCacheTest, FP8PagesMatchBudgetAndKeepLinearStateDtypes) {
   estimate.block_size = 16;
   estimate.cache_size_in_bytes = 1024 * 1024;
   estimate.max_seqs_per_batch = 4;
-  const KVCacheCapacity capacity = KVCacheEstimator(args).estimate(estimate);
+  const KVCacheCapacity capacity = estimate_kv_cache_capacity(args, estimate);
   const KVCacheShape shape(capacity, args, /*world_size=*/1);
   const auto paged = build_paged_cache_partition("",
                                                  *capacity.model_layout(),
-                                                 estimate.block_size,
                                                  /*enable_prefix_cache=*/true);
   ASSERT_TRUE(paged.has_value());
   ASSERT_EQ(paged->components().size(), 2U);
@@ -350,9 +349,9 @@ TEST(NativeKVCacheTest, FP8PagesMatchBudgetAndKeepLinearStateDtypes) {
     EXPECT_FALSE(caches[layer].get_k_cache_scale().has_value());
     EXPECT_EQ(value.scalar_type(), torch::kFloat8_e4m3fn);
     EXPECT_FALSE(caches[layer].get_v_cache_scale().has_value());
-    EXPECT_EQ(
-        key.nbytes() + value.nbytes(),
-        capacity.n_blocks() * capacity.block_size() * capacity.slot_size());
+    EXPECT_EQ(key.nbytes() + value.nbytes(),
+              capacity.n_blocks() * capacity.block_size() *
+                  capacity.model_layout()->slot_size());
     EXPECT_EQ(key.view(torch::kByte).count_nonzero().item<int64_t>(), 0);
     EXPECT_EQ(value.view(torch::kByte).count_nonzero().item<int64_t>(), 0);
   }
@@ -825,11 +824,6 @@ TEST(KVCacheTest, VirtualMemoryRejectsQuantizedIndexerCache) {
 }
 #endif
 
-class HostKVCacheConfigTest : public ::testing::Test {
- protected:
-  void SetUp() override { GTEST_FLAG_SET(death_test_style, "threadsafe"); }
-};
-
 TEST(KVCacheTest, DeepSeekV4FourDimCachesUseDeviceLayout) {
   constexpr int64_t kSwaCount = 10;
   constexpr int64_t kC4Count = 32;
@@ -1175,7 +1169,8 @@ TEST(KVCacheTest, DeepSeekV41IndexScaleMatchesHistoryBudget) {
   const KVCacheCreateOptions storage(layout);
   ASSERT_EQ(layout.grouped_partitions().size(), 3u);
   for (const auto& partition : layout.grouped_partitions()) {
-    if (partition.is_sliding_window()) {
+    const auto pool = layout.cache_tables().pool(partition.id());
+    if (pool == BlockType::SWA) {
       continue;
     }
     const auto& owners =
@@ -1189,9 +1184,8 @@ TEST(KVCacheTest, DeepSeekV41IndexScaleMatchesHistoryBudget) {
     const int64_t bytes = tensors.key_cache.nbytes() +
                           tensors.index_cache.nbytes() +
                           tensors.indexer_cache_scale.nbytes();
-    EXPECT_EQ(
-        bytes,
-        layout.grouped_block_bytes(partition) * tensors.key_cache.size(0));
+    EXPECT_EQ(bytes,
+              layout.bytes_per_unit(pool) * tensors.key_cache.size(/*dim=*/0));
   }
 }
 
@@ -1229,7 +1223,8 @@ TEST(KVCacheTest, SharedArenaDraftCapabilitySurvivesProtoRoundTrip) {
   KVCacheCapacity capacity;
   capacity.block_size(16)
       .n_blocks(100)
-      .shared_slab_count(7)
+      .shared_slot_bytes(64)
+      .cache_size_in_bytes(7 * 64)
       .shared_draft_layers(1);
   ModelArgs args;
   args.n_layers(4).n_heads(4).n_kv_heads(2).head_dim(16);
@@ -1292,34 +1287,6 @@ TEST(KVCacheTest, SharedDraftUsesTargetFinalPagesWithLocalLayerIds) {
   EXPECT_TRUE(draft.get_k_cache().is_alias_of(draft.get_v_cache()));
   EXPECT_NE(draft.get_k_cache()[8].data_ptr(),
             draft.get_v_cache()[8].data_ptr());
-}
-
-TEST(KVCacheTest, DraftShapeBorrowsSharedArenaCapabilityAndLogicalCapacity) {
-  KVCacheCapacity target_capacity;
-  target_capacity.block_size(16)
-      .n_blocks(100)
-      .shared_slab_count(7)
-      .shared_draft_layers(1);
-  ModelArgs target_args;
-  target_args.n_layers(4).n_heads(4).n_kv_heads(2).head_dim(16);
-  const KVCacheShape target(target_capacity, target_args, /*world_size=*/1);
-  ModelArgs draft_args;
-  draft_args.n_layers(1).n_heads(4).n_kv_heads(2).head_dim(16);
-
-  const KVCacheShape draft =
-      build_speculative_draft_kv_cache_shape(target,
-                                             KVCacheCapacity{},
-                                             draft_args,
-                                             /*block_size=*/16,
-                                             /*draft_world_size=*/1,
-                                             /*kv_cache_dtype=*/"auto",
-                                             /*use_npu_nz_layout=*/false);
-
-  EXPECT_EQ(draft.shared_draft_layers(), 1);
-  EXPECT_EQ(draft.shared_slab_count(), 0);
-  EXPECT_EQ(draft.key_cache_shape(), target.key_cache_shape());
-  EXPECT_FALSE(draft.has_conv_cache_shape());
-  EXPECT_FALSE(draft.has_ssm_cache_shape());
 }
 
 TEST(KVCacheTest, DeepSeekV4KVCacheExposesIndexerScaleThroughSharedContract) {
@@ -1594,7 +1561,6 @@ TEST(KVCacheTest, IndexerInt8ShapeUsesCapacityDecisionWhenGlobalIsAuto) {
   options.indexer_cache_dtype = "int8";
   options.cache_size_in_bytes = 1024 * 1024;
   options.block_size = 16;
-  options.n_local_kv_heads = 2;
 
   const KVCacheCapacity capacity =
       estimate_kv_cache_capacity(model_args, options);
@@ -1621,7 +1587,6 @@ TEST(KVCacheTest, IndexerAutoShapeUsesCapacityDecisionWhenGlobalIsInt8) {
   options.indexer_cache_dtype = "auto";
   options.cache_size_in_bytes = 1024 * 1024;
   options.block_size = 16;
-  options.n_local_kv_heads = 2;
 
   const KVCacheCapacity capacity =
       estimate_kv_cache_capacity(model_args, options);
@@ -1999,10 +1964,9 @@ TEST_F(HostKVCacheTest, HostLinearKPoolOnlyPreservesTailRoleAndAllowsStore) {
       .index_kpool_compress(true)
       .index_kpool_always_select_tail(true);
   KVCacheEstimateOptions estimate_options;
-  estimate_options.kpool_layout = KPoolCacheLayout::COMPRESSED_WITH_TAIL;
+  estimate_options.shared_kpool_tail_len = Platform::is_npu() ? 9 : 16;
   estimate_options.cache_size_in_bytes = 1024 * 1024;
   estimate_options.block_size = 16;
-  estimate_options.n_local_kv_heads = 1;
   estimate_options.max_seqs_per_batch = 3;
   estimate_options.num_speculative_tokens = 5;
   const KVCacheCapacity capacity =
@@ -2037,163 +2001,6 @@ TEST_F(HostKVCacheTest, HostLinearKPoolOnlyPreservesTailRoleAndAllowsStore) {
   for (size_t i = 1; i < device_tail_shape.size(); ++i) {
     EXPECT_EQ(tail.size(static_cast<int64_t>(i) + 1), device_tail_shape[i]);
   }
-
-  HostCacheValidationOptions validation;
-  validation.host_blocks_factor = 2.0;
-  validation.device_block_count = 128;
-  validation.supports_host_kv_offload = true;
-  validation.enable_kvcache_store = true;
-  validation.has_kpool_tail_shape = true;
-  validation.model_type = "glm5_next";
-  EXPECT_FALSE(validate_host_cache_options(validation).has_value());
-  validation.enable_kvcache_store = false;
-  EXPECT_FALSE(validate_host_cache_options(validation).has_value());
-}
-
-TEST_F(HostKVCacheConfigTest, AcceptsQuantizedIndexerCache) {
-  HostCacheValidationOptions options;
-  options.host_blocks_factor = 2.0;
-  options.device_block_count = 128;
-  options.supports_host_kv_offload = true;
-  options.indexer_cache_dtype = "int8";
-
-  EXPECT_FALSE(validate_host_cache_options(options).has_value());
-}
-
-TEST_F(HostKVCacheConfigTest, AcceptsDisaggregatedPrefillInstance) {
-  HostCacheValidationOptions options;
-  options.host_blocks_factor = 2.0;
-  options.device_block_count = 128;
-  options.supports_host_kv_offload = true;
-  options.enable_disagg_pd = true;
-  options.instance_role = InstanceRole::PREFILL;
-
-  EXPECT_FALSE(validate_host_cache_options(options).has_value());
-}
-
-TEST_F(HostKVCacheConfigTest, AcceptsKVCacheStore) {
-  HostCacheValidationOptions options;
-  options.host_blocks_factor = 2.0;
-  options.device_block_count = 128;
-  options.supports_host_kv_offload = true;
-  options.enable_kvcache_store = true;
-
-  EXPECT_FALSE(validate_host_cache_options(options).has_value());
-}
-
-TEST_F(HostKVCacheConfigTest, AcceptsKVCacheStoreOnDisaggregatedDecode) {
-  HostCacheValidationOptions options;
-  options.host_blocks_factor = 2.0;
-  options.device_block_count = 128;
-  options.supports_host_kv_offload = true;
-  options.enable_disagg_pd = true;
-  options.enable_kvcache_store = true;
-  options.enable_prefix_cache = false;
-  options.instance_role = InstanceRole::DECODE;
-
-  EXPECT_FALSE(validate_host_cache_options(options).has_value());
-}
-
-TEST_F(HostKVCacheConfigTest,
-       RejectsKVCacheStoreOnDisaggregatedLinearDecodeWithoutPrefixCache) {
-  HostCacheValidationOptions options;
-  options.host_blocks_factor = 2.0;
-  options.device_block_count = 128;
-  options.supports_host_kv_offload = true;
-  options.enable_disagg_pd = true;
-  options.enable_kvcache_store = true;
-  options.enable_prefix_cache = false;
-  options.instance_role = InstanceRole::DECODE;
-  options.has_conv_cache_shape = true;
-  options.has_ssm_cache_shape = true;
-
-  const std::optional<std::string> error = validate_host_cache_options(options);
-
-  ASSERT_TRUE(error.has_value());
-  EXPECT_NE(error->find("prefix caching is disabled"), std::string::npos);
-}
-
-TEST_F(HostKVCacheConfigTest,
-       RejectsDisabledPrefixCacheOnDisaggregatedDecodeWithoutStore) {
-  HostCacheValidationOptions options;
-  options.host_blocks_factor = 2.0;
-  options.device_block_count = 128;
-  options.supports_host_kv_offload = true;
-  options.enable_disagg_pd = true;
-  options.enable_prefix_cache = false;
-  options.instance_role = InstanceRole::DECODE;
-
-  const std::optional<std::string> error = validate_host_cache_options(options);
-
-  ASSERT_TRUE(error.has_value());
-  EXPECT_NE(error->find("prefix caching is disabled"), std::string::npos);
-}
-
-TEST_F(HostKVCacheConfigTest,
-       RejectsDisabledPrefixCacheOutsideDisaggregatedDecode) {
-  HostCacheValidationOptions options;
-  options.host_blocks_factor = 2.0;
-  options.device_block_count = 128;
-  options.supports_host_kv_offload = true;
-  options.enable_kvcache_store = true;
-  options.enable_prefix_cache = false;
-
-  const std::optional<std::string> error = validate_host_cache_options(options);
-
-  ASSERT_TRUE(error.has_value());
-  EXPECT_NE(error->find("prefix caching is disabled"), std::string::npos);
-}
-
-TEST_F(HostKVCacheConfigTest, AcceptsDisaggregatedDecodeInstance) {
-  HostCacheValidationOptions options;
-  options.host_blocks_factor = 2.0;
-  options.device_block_count = 128;
-  options.supports_host_kv_offload = true;
-  options.enable_disagg_pd = true;
-  options.instance_role = InstanceRole::DECODE;
-
-  EXPECT_FALSE(validate_host_cache_options(options).has_value());
-}
-
-TEST_F(HostKVCacheConfigTest, RejectsQuantizedKVCache) {
-  HostCacheValidationOptions options;
-  options.host_blocks_factor = 2.0;
-  options.device_block_count = 128;
-  options.supports_host_kv_offload = true;
-  options.kv_cache_dtype = "int8";
-
-  const std::optional<std::string> error = validate_host_cache_options(options);
-
-  ASSERT_TRUE(error.has_value());
-  EXPECT_NE(error->find("--kv_cache_dtype=auto"), std::string::npos);
-}
-
-TEST_F(HostKVCacheConfigTest, RejectsUnsupportedGroupedCacheLayout) {
-  HostCacheValidationOptions options;
-  options.host_blocks_factor = 2.0;
-  options.device_block_count = 128;
-  options.supports_host_kv_offload = true;
-  options.enable_kvcache_store = true;
-  options.has_grouped_cache_layout = true;
-  options.model_type = "unknown_grouped_model";
-
-  const std::optional<std::string> error = validate_host_cache_options(options);
-
-  ASSERT_TRUE(error.has_value());
-  EXPECT_NE(error->find("grouped cache layout"), std::string::npos);
-}
-
-TEST_F(HostKVCacheConfigTest, AcceptsSupportedGroupedCacheLayout) {
-  HostCacheValidationOptions options;
-  options.host_blocks_factor = 2.0;
-  options.device_block_count = 128;
-  options.supports_host_kv_offload = true;
-  options.enable_kvcache_store = true;
-  options.has_grouped_cache_layout = true;
-  options.supports_grouped_cache_offload = true;
-  options.model_type = "deepseek_v4";
-
-  EXPECT_FALSE(validate_host_cache_options(options).has_value());
 }
 
 #if !defined(USE_NPU)
@@ -2247,72 +2054,6 @@ TEST(KVCacheTest, HostLinearCacheUsesCommittedCheckpointShape) {
 }
 #endif
 
-TEST_F(HostKVCacheConfigTest, AcceptsLinearAttentionCachesForAnyModel) {
-  for (const std::string& model_type :
-       {"qwen3_5", "glm5_next", "unknown_linear_model"}) {
-    HostCacheValidationOptions options;
-    options.host_blocks_factor = 2.0;
-    options.device_block_count = 128;
-    options.supports_host_kv_offload = true;
-    options.has_conv_cache_shape = true;
-    options.has_ssm_cache_shape = true;
-    options.model_type = model_type;
-
-    EXPECT_FALSE(validate_host_cache_options(options).has_value())
-        << model_type;
-  }
-}
-
-TEST_F(HostKVCacheConfigTest, AcceptsLinearAttentionKVCacheStore) {
-  HostCacheValidationOptions options;
-  options.host_blocks_factor = 2.0;
-  options.device_block_count = 128;
-  options.supports_host_kv_offload = true;
-  options.enable_kvcache_store = true;
-  options.has_conv_cache_shape = true;
-  options.has_ssm_cache_shape = true;
-  options.model_type = "qwen3_5";
-
-  EXPECT_FALSE(validate_host_cache_options(options).has_value());
-}
-
-#if defined(USE_NPU)
-TEST_F(HostKVCacheConfigTest, SplitIndexerUsesSelectedNzFormat) {
-  HostCacheValidationOptions options;
-  options.host_blocks_factor = 2.0;
-  options.device_block_count = 128;
-  options.supports_host_kv_offload = true;
-  options.requires_indexer_row_folding = true;
-  options.model_type = "deepseek_v3";
-  for (const bool use_nz : {false, true}) {
-    SCOPED_TRACE(use_nz);
-    PrefixCacheConfigGuard guard(!use_nz);
-    options.use_npu_nz_layout = use_nz;
-    const std::optional<std::string> error =
-        validate_host_cache_options(options);
-    EXPECT_EQ(error.has_value(), use_nz);
-    if (error.has_value()) {
-      EXPECT_NE(error->find("split indexer host offload requires ND"),
-                std::string::npos);
-    }
-  }
-}
-#endif
-
-TEST_F(HostKVCacheConfigTest, RejectsPartialLinearAttentionCache) {
-  HostCacheValidationOptions options;
-  options.host_blocks_factor = 2.0;
-  options.device_block_count = 128;
-  options.supports_host_kv_offload = true;
-  options.has_conv_cache_shape = true;
-  options.model_type = "qwen3_5";
-
-  const std::optional<std::string> error = validate_host_cache_options(options);
-
-  ASSERT_TRUE(error.has_value());
-  EXPECT_NE(error->find("requires both conv and SSM"), std::string::npos);
-}
-
 TEST(KVCacheTest, KPoolShapeRoundTripKeepsRequestTailSeparateFromPages) {
   ModelArgs args;
   args.model_type("glm5_next")
@@ -2324,10 +2065,9 @@ TEST(KVCacheTest, KPoolShapeRoundTripKeepsRequestTailSeparateFromPages) {
       .index_kpool_compress(true)
       .index_kpool_always_select_tail(true);
   KVCacheEstimateOptions options;
-  options.kpool_layout = KPoolCacheLayout::COMPRESSED_WITH_TAIL;
+  options.shared_kpool_tail_len = Platform::is_npu() ? 9 : 16;
   options.cache_size_in_bytes = 1024 * 1024;
   options.block_size = 16;
-  options.n_local_kv_heads = 1;
   options.max_seqs_per_batch = 3;
   options.num_speculative_tokens = 5;
   const KVCacheCapacity capacity = estimate_kv_cache_capacity(args, options);
@@ -2374,14 +2114,6 @@ TEST(KVCacheTest, KPoolShapeRoundTripKeepsRequestTailSeparateFromPages) {
 
   EXPECT_EQ(cache.get_shapes().back(), restored.kpool_tail_shape());
 #endif
-
-  args.index_kpool_always_select_tail(false);
-  options.kpool_layout = KPoolCacheLayout::PACKED;
-  const KVCacheCapacity packed = estimate_kv_cache_capacity(args, options);
-  const KVCacheShape packed_shape(packed, args, 1);
-  EXPECT_FALSE(packed_shape.has_kpool_tail_shape());
-  EXPECT_EQ(packed.index_slot_size(), 66);
-  EXPECT_EQ(packed_shape.index_cache_shape().back(), 33);
 }
 
 #if defined(USE_MLU)
@@ -2394,10 +2126,8 @@ TEST(KVCacheTest, SharedKPoolBudgetCoversBothModelsWithoutDoubleCounting) {
       .index_kpool(4)
       .index_kpool_compress(true);
   KVCacheEstimateOptions options;
-  options.kpool_layout = KPoolCacheLayout::COMPRESSED_WITH_TAIL;
   options.cache_size_in_bytes = 64 * 1024;
   options.block_size = 32;
-  options.n_local_kv_heads = 1;
   options.max_seqs_per_batch = 2;
   options.num_speculative_tokens = 5;
   KVCacheEstimateOptions draft_options = options;
@@ -2415,25 +2145,20 @@ TEST(KVCacheTest, SharedKPoolBudgetCoversBothModelsWithoutDoubleCounting) {
       draft_args.n_layers(1).index_head_dim(64).index_kpool(draft_kpool);
       const KVCacheCapacity target_cap =
           estimate_kv_cache_capacity(target_args, options);
+      draft_options.shared_kpool_tail_len = target_cap.kpool_tail_len();
       const KVCacheCapacity draft_cap =
           estimate_kv_cache_capacity(draft_args, draft_options);
       ASSERT_NE(target_cap.num_linear_state_blocks(),
                 draft_cap.num_linear_state_blocks());
       const KVCacheCapacity plan =
-          plan_shared_kpool(target_cap, draft_cap, draft_args);
+          estimate_speculative_kv_cache_capacity(target_cap, draft_cap);
       const int64_t budget = std::min(target_cap.cache_size_in_bytes(),
                                       draft_cap.cache_size_in_bytes());
       const auto measure = [&](const KVCacheCapacity& target_capacity) {
-        const KVCacheShape target_shape(
-            target_capacity, target_args, /*world_size=*/1);
-        const KVCacheShape draft_shape =
-            build_speculative_draft_kv_cache_shape(target_shape,
-                                                   draft_cap,
-                                                   draft_args,
-                                                   options.block_size,
-                                                   /*draft_world_size=*/1,
-                                                   draft_options.kv_cache_dtype,
-                                                   /*use_npu_nz_layout=*/false);
+        const KVCacheShape target_shape(target_capacity,
+                                        *target_capacity.model_layout());
+        const KVCacheShape draft_shape(target_capacity,
+                                       *draft_cap.model_layout());
         int64_t total_bytes = 0;
         KVCacheCreateOptions create_options;
         create_options.enable_indexer_cache(true).dtype(torch::kBFloat16);
@@ -2474,7 +2199,6 @@ TEST_P(DcpIndexerShapeTest, MatchesCapacityBudget) {
   options.cache_size_in_bytes = 1024 * 1024;
   options.block_size = 16;
   options.world_size = 1;
-  options.n_local_kv_heads = 2;
   options.kv_split_size = effective_kv_split_size();
 
   const auto element_count = [](const std::vector<int64_t>& dims) {
@@ -2493,19 +2217,21 @@ TEST_P(DcpIndexerShapeTest, MatchesCapacityBudget) {
     EXPECT_EQ(shape.value_cache_shape()[0], capacity.n_blocks());
     EXPECT_EQ(shape.index_cache_shape()[0],
               capacity.n_blocks() * expected_factor());
-    EXPECT_EQ(shape.has_index_cache_scale_shape(), quantized);
+    ASSERT_EQ(shape.has_index_cache_scale_shape(), quantized);
     int64_t index_bytes =
         element_count(shape.index_cache_shape()) * (quantized ? 1 : 2);
     if (quantized) {
-      ASSERT_TRUE(shape.has_index_cache_scale_shape());
       EXPECT_EQ(shape.index_cache_scale_shape()[0],
                 shape.index_cache_shape()[0]);
-      const auto scale = torch::empty(
-          shape.index_cache_scale_shape(),
-          KVCacheCreateOptions(*capacity.model_layout()).index_scale_dtype());
-      index_bytes += scale.nbytes();
+      index_bytes +=
+          element_count(shape.index_cache_scale_shape()) *
+          torch::elementSize(capacity.model_layout()->index_scale_dtype());
     }
-    EXPECT_EQ(index_bytes, capacity.n_blocks() * capacity.index_block_bytes());
+    const int64_t kv_bytes = 2 * (element_count(shape.key_cache_shape()) +
+                                  element_count(shape.value_cache_shape()));
+    EXPECT_EQ((kv_bytes + index_bytes) * model_args.n_layers(),
+              capacity.n_blocks() *
+                  capacity.model_layout()->bytes_per_unit(BlockType::KV));
   }
 
   model_args.index_n_heads(0);
@@ -2514,39 +2240,6 @@ TEST_P(DcpIndexerShapeTest, MatchesCapacityBudget) {
   const KVCacheShape shape(capacity, model_args, /*world_size=*/1);
   EXPECT_FALSE(shape.has_index_cache_shape());
   EXPECT_FALSE(shape.has_index_cache_scale_shape());
-}
-
-TEST_P(DcpIndexerShapeTest, DraftUsesItsOwnSplitWithTargetBlockCount) {
-  ModelArgs model_args;
-  model_args.n_layers(1)
-      .n_heads(2)
-      .n_kv_heads(2)
-      .head_dim(16)
-      .index_n_heads(1)
-      .index_head_dim(16);
-  KVCacheCapacity target_capacity;
-  target_capacity.n_blocks(3).block_size(16).kv_split_size(8);
-  const KVCacheShape target_shape(
-      target_capacity, model_args, /*world_size=*/1);
-  KVCacheCapacity draft_capacity;
-  draft_capacity.kv_split_size(effective_kv_split_size())
-      .enable_indexer_cache_quant(true);
-
-  const KVCacheShape draft_shape =
-      build_speculative_draft_kv_cache_shape(target_shape,
-                                             draft_capacity,
-                                             model_args,
-                                             /*block_size=*/16,
-                                             /*draft_world_size=*/1,
-                                             /*kv_cache_dtype=*/"auto",
-                                             /*use_npu_nz_layout=*/false);
-
-  EXPECT_EQ(draft_shape.key_cache_shape(), target_shape.key_cache_shape());
-  ASSERT_TRUE(draft_shape.has_index_cache_shape());
-  EXPECT_EQ(draft_shape.index_cache_shape().front(), 3 * expected_factor());
-  ASSERT_TRUE(draft_shape.has_index_cache_scale_shape());
-  EXPECT_EQ(draft_shape.index_cache_scale_shape().front(),
-            draft_shape.index_cache_shape().front());
 }
 
 INSTANTIATE_TEST_SUITE_P(KvSplits,

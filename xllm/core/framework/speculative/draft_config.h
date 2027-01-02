@@ -16,24 +16,21 @@ limitations under the License.
 
 #pragma once
 
-#include <optional>
 #include <string>
-#include <string_view>
 
 #include "core/framework/model_loader/hf_model_args.h"
 
 namespace xllm {
 
-ModelArgsAdapter build_draft_model_args_adapter(
-    std::string_view algorithm,
-    std::string_view model_impl,
+namespace runtime {
+class Options;
+}
+
+ModelArgsAdapter build_model_args_adapter(
+    const runtime::Options& options,
     const ModelArgs* target_args = nullptr);
 
 void apply_block_diffusion_target_config(ModelArgs& args,
                                          const std::string& draft_model_path);
-
-ModelArgsAdapter build_target_model_args_adapter(
-    std::string_view algorithm,
-    const std::optional<std::string>& draft_model_path);
 
 }  // namespace xllm

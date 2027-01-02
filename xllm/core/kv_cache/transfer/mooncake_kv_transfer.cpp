@@ -157,8 +157,9 @@ MooncakeKVTransferBase::MooncakeKVTransferBase(
   incarnation_id_ = uuid.random();
 }
 
-void MooncakeKVTransferBase::initialize() {
+bool MooncakeKVTransferBase::initialize() {
   addr_ = mooncake_te_->initialize();
+  return !addr_.empty();
 }
 
 void MooncakeKVTransferBase::configure_cache_layout(
@@ -266,11 +267,9 @@ void MooncakeKVTransferDefault::register_kv_cache(
       cache_namespace == CacheNamespace::MAIN ? main_layout_ : spec_layout_;
   CHECK(registered_layout.empty())
       << "KV cache namespace is already registered.";
-  int64_t offset = 0;
   if (cache_namespace == CacheNamespace::SPEC_DRAFT) {
     CHECK(!main_layout_.empty())
         << "Main KV cache must be registered before spec draft KV cache.";
-    offset = main_layout_.back().back().buf_id + 1;
     if (pending_registration_context_) {
       CHECK(!local_cache_layout_.tensors.empty())
           << "Main cache layout must be published before SPEC_DRAFT.";
@@ -309,6 +308,11 @@ void MooncakeKVTransferDefault::register_kv_cache(
     }
   }
 
+  const bool split_layers =
+      cache_namespace == CacheNamespace::MAIN &&
+      pending_registration_context_ &&
+      pending_registration_context_->partition.layerwise_split_size > 1;
+  std::unordered_map<void*, int64_t> shared_buffers;
   BufLayout layout(kv_caches.size());
   std::vector<void*> addrs;
   std::vector<size_t> lens;
@@ -319,6 +323,26 @@ void MooncakeKVTransferDefault::register_kv_cache(
   auto tensor_lifetime = std::make_shared<std::vector<torch::Tensor>>();
   tensor_lifetime->reserve(kv_caches.size() * 4);
 
+  // Mooncake assigns one ID per address. Unowned layers share scratch.
+  const auto register_buffer = [&](const torch::Tensor& tensor,
+                                   int64_t resource_count) {
+    if (split_layers) {
+      const auto [it, inserted] =
+          shared_buffers.try_emplace(tensor.data_ptr(), registered_buffers_);
+      if (!inserted) {
+        return it->second;
+      }
+    }
+    addrs.emplace_back(tensor.data_ptr());
+    lens.emplace_back(tensor.nbytes());
+    buf_bytes.emplace_back(tensor.nbytes() / resource_count);
+    tensor_lifetime->emplace_back(tensor);
+    return registered_buffers_++;
+  };
+
+  const auto prefill_base = cache_namespace == CacheNamespace::MAIN
+                                ? 0
+                                : local_cache_layout_.tensors.size();
   std::vector<CacheTensorManifest> tensor_manifests;
   for (int64_t layer_id = 0; layer_id < num_layers; ++layer_id) {
     const std::vector<KVCacheTensor> transfer_tensors =
@@ -327,6 +351,14 @@ void MooncakeKVTransferDefault::register_kv_cache(
         layout[static_cast<size_t>(layer_id)];
     layer_buffers.reserve(transfer_tensors.size());
     for (const KVCacheTensor& cache_tensor : transfer_tensors) {
+      // Scratch includes an index even for layers reusing an earlier indexer.
+      if (split_layers &&
+          !pending_registration_context_->partition.layers.at(layer_id)
+               .owns_index &&
+          (cache_tensor.role == KVCacheTensorRole::INDEX ||
+           cache_tensor.role == KVCacheTensorRole::INDEX_SCALE)) {
+        continue;
+      }
       const torch::Tensor& tensor = cache_tensor.tensor;
       CHECK(tensor.defined() && tensor.numel() > 0)
           << "Mooncake cache tensor must be allocated, layer=" << layer_id
@@ -353,13 +385,12 @@ void MooncakeKVTransferDefault::register_kv_cache(
                (storage_bytes - logical_bytes) / element_size)
           << "Mooncake registration exceeds tensor storage capacity";
 
-      const int64_t buffer_id = offset + static_cast<int64_t>(addrs.size());
+      const auto buffer_id = register_buffer(tensor, resource_count);
+      const auto prefill_id = pending_registration_context_
+                                  ? prefill_base + tensor_manifests.size()
+                                  : static_cast<uint64_t>(buffer_id);
       layer_buffers.emplace_back(RegisteredBufferDesc{
-          buffer_id, cache_tensor.role, cache_tensor.group_id});
-      addrs.emplace_back(tensor.data_ptr());
-      lens.emplace_back(logical_bytes);
-      buf_bytes.emplace_back(logical_bytes / resource_count);
-      tensor_lifetime->emplace_back(tensor);
+          buffer_id, cache_tensor.role, cache_tensor.group_id, prefill_id});
       if (pending_registration_context_.has_value()) {
         KVCacheTensor described_tensor = cache_tensor;
         std::string descriptor_error;
@@ -484,6 +515,11 @@ bool MooncakeKVTransferDefault::pull_kv_blocks(
   std::vector<MooncakeTransferEngine::BufferTransferMapping> buffer_mappings;
   for (const auto* layout : {&main_layout_, &spec_layout_}) {
     for (size_t layer_id = 0; layer_id < layout->size(); ++layer_id) {
+      if (layout == &main_layout_ &&
+          !local_cache_layout_.owns_layer(/*ns=*/CacheNamespace::MAIN,
+                                          layer_id)) {
+        continue;
+      }
       for (const auto& buffer : (*layout)[layer_id]) {
         const auto mapping_it = mappings_by_group.find(buffer.group_id);
         if (mapping_it == mappings_by_group.end()) {
@@ -495,8 +531,10 @@ bool MooncakeKVTransferDefault::pull_kv_blocks(
         }
         const KVTransferMapping& mapping = *mapping_it->second;
         if (!mapping.local_ids.empty()) {
-          buffer_mappings.push_back(
-              {buffer.buf_id, mapping.local_ids, mapping.remote_ids});
+          buffer_mappings.push_back({buffer.buf_id,
+                                     mapping.local_ids,
+                                     mapping.remote_ids,
+                                     buffer.prefill_id_});
         }
       }
     }

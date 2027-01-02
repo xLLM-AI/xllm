@@ -31,7 +31,6 @@ limitations under the License.
 #include "core/common/message.h"
 #include "core/common/prompt_text.h"
 #include "core/disaggregation/pd_service_impl.h"
-#include "core/distributed_runtime/engine_dispatch.h"
 #include "core/distributed_runtime/kv_transfer_coordinator.h"
 #include "core/distributed_runtime/model_residency_coordinator.h"
 #include "core/distributed_runtime/runtime_options_creator.h"
@@ -41,12 +40,10 @@ limitations under the License.
 #include "core/framework/config/parallel_config.h"
 #include "core/framework/config/parallel_config_validation.h"
 #include "core/framework/config/service_config.h"
-#include "core/framework/config/speculative_config.h"
 #include "core/framework/model/model_type.h"
 #include "core/framework/model_loader/hf_model_config.h"
 #include "core/framework/multimodal/mm_codec.h"
 #include "core/framework/multimodal/mm_data.h"
-#include "core/platform/platform.h"
 #include "framework/chat_template/chat_template_factory.h"
 #include "framework/model/model_args.h"
 #include "framework/request/request.h"
@@ -84,8 +81,10 @@ std::vector<Message> build_user_messages_from_image_urls(
 
 }  // namespace
 
-LLMMaster::LLMMaster(const Options& options)
-    : Master(options), master_status_(options.master_status()) {
+LLMMaster::LLMMaster(const Options& options) : Master(options) {
+  if (options.master_status() != MasterStatus::WAKEUP) {
+    CHECK(rate_limiter_.try_set_sleeping());
+  }
   const bool multimodal = options_.multimodal();
   const std::string model_type =
       get_model_type(options_.model_path(), multimodal);
@@ -105,79 +104,57 @@ LLMMaster::LLMMaster(const Options& options)
   CHECK(!cp_error.has_value()) << cp_error.value();
 
   runtime::Options engine_options = create_runtime_options(options_, devices_);
-  engine_options.max_encoder_cache_size(options_.max_encoder_cache_size())
-      .max_processor_cache_items(options_.max_processor_cache_items());
-
-  if (engine_options.draft_model_path() && multimodal) {
-    CHECK(
-        !options_.enable_disagg_pd() ||
-        (Platform::is_npu() && is_python_model &&
-         SpeculativeConfig::is_mtp_algorithm(options_.speculative_algorithm())))
-        << "Disaggregated speculative VLM requires Python NPU MTP.";
-    CHECK(!options_.enable_service_routing() || options_.enable_disagg_pd() ||
-          is_python_model)
-        << "Co-located speculative VLM routing requires a Python model.";
-  }
-  auto target = std::make_unique<LLMEngine>(engine_options);
-  distributed_worker_manager_ = target->get_distributed_worker_manager();
-  if (engine_options.draft_model_path()) {
-    speculative_engine_ =
-        std::make_unique<SpeculativeEngine>(std::move(target));
-  } else {
-    llm_engine_ = std::move(target);
-  }
-  model_residency_coordinator_ = std::make_shared<ModelResidencyCoordinator>(
-      ModelResidencyCoordinator::Options{
-          .enabled = KVCacheConfig::get_instance().enable_vmm_kvcache() ||
-                     LoadConfig::get_instance().enable_vmm_weights(),
-          .model_id = engine_options.model_id()},
-      distributed_worker_manager_);
+  distributed_worker_manager_ =
+      std::make_shared<DistributedWorkerManager>(engine_options);
   if (!is_leader()) {
     return;
   }
+  engine_ =
+      std::make_unique<LLMEngine>(engine_options, *distributed_worker_manager_);
+  const auto& kv_config = KVCacheConfig::get_instance();
+  const bool virtual_weights = LoadConfig::get_instance().enable_vmm_weights();
+  if (virtual_weights ||
+      (kv_config.enable_vmm_kvcache() && !engine_options.draft_model_path())) {
+    model_residency_coordinator_ = std::make_shared<ModelResidencyCoordinator>(
+        engine_options.model_id(), *distributed_worker_manager_);
+  }
 
-  kv_transfer_coordinator_ = std::make_shared<KVTransferCoordinator>(
+  auto kv_transfer_coordinator = std::make_shared<KVTransferCoordinator>(
       KVTransferCoordinator::Options{
-          .dp_size = options_.dp_size(),
           .prefetch_timeout_ms = options_.prefetch_timeout(),
           .prefetch_batch_size = options_.prefetch_batch_size()},
       distributed_worker_manager_);
 
-  const LLMEngine::ModelInitCallback prepare_model =
-      [this](const ModelLoader& model_loader,
-             int64_t num_layers,
-             int32_t dp_size,
-             int32_t tp_size,
-             MasterStatus master_status) {
-        return model_residency_coordinator_->initialize_model(
-            model_loader, num_layers, dp_size, tp_size, master_status);
-      };
-  if (speculative_engine_) {
-    CHECK(speculative_engine_->init(master_status_,
-                                    prepare_model,
-                                    prepare_model,
-                                    kv_transfer_coordinator_));
-  } else {
-    CHECK(llm_engine_->init(
-        master_status_, prepare_model, kv_transfer_coordinator_));
-    CHECK(model_residency_coordinator_->finish_initialization(master_status_));
+  CHECK(engine_->init(
+      options_.master_status(),
+      virtual_weights ? model_residency_coordinator_.get() : nullptr,
+      kv_transfer_coordinator));
+  if (auto* manager = engine_->kv_cache_manager();
+      manager->has_storage_prefetch()) {
+    distributed_worker_manager_->connect_global_kv_store(*manager,
+                                                         engine_options);
   }
-  dispatch_engine(
-      [this, &engine_options](const Engine* engine) {
-        if (auto* manager = engine->kv_cache_manager();
-            manager && manager->has_storage_prefetch()) {
-          distributed_worker_manager_->connect_global_kv_store(*manager,
-                                                               engine_options);
-        }
-        model_args_ = engine->model_args();
-      },
-      llm_engine_.get(),
-      speculative_engine_.get());
+  model_args_ = engine_->model_args();
+
+  model_args_.vision_args().enable_python_image_processor(multimodal &&
+                                                          is_python_model);
+  chat_template_ = ChatTemplateFactory::create(engine_->tokenizer_args(),
+                                               model_args_.model_type());
+  tokenizer_ = engine_->tokenizer()->clone();
+  CHECK(tokenizer_);
+  processor_ = create_multimodal_processor(options_.model_path(),
+                                           model_args_,
+                                           tokenizer_,
+                                           options_.max_processor_cache_items(),
+                                           engine_->tokenizer_args());
+  CHECK(processor_);
+
+  XServiceClient* xservice_client = nullptr;
   if (options_.enable_service_routing()) {
-    xservice_client_ = XServiceClient::get_instance();
-    CHECK(xservice_client_->init(options_.etcd_addr().value_or(""),
-                                 options_.instance_name().value_or(""),
-                                 options_.etcd_namespace().value_or("")))
+    xservice_client = XServiceClient::get_instance();
+    CHECK(xservice_client->init(options_.etcd_addr().value_or(""),
+                                options_.instance_name().value_or(""),
+                                options_.etcd_namespace().value_or("")))
         << "XServiceClient init fail!";
   }
 
@@ -188,8 +165,7 @@ LLMMaster::LLMMaster(const Options& options)
       .disable_graph_warmup(options_.disable_graph_warmup())
       .enable_fia_decode(engine_options.enable_fia_decode())
       .enable_prefix_cache(options_.enable_prefix_cache())
-      .enable_in_batch_prefix_cache(
-          KVCacheConfig::get_instance().enable_in_batch_prefix_cache())
+      .enable_in_batch_prefix_cache(kv_config.enable_in_batch_prefix_cache())
       .max_tokens_per_batch(options_.max_tokens_per_batch())
       .max_seqs_per_batch(options_.max_seqs_per_batch())
       .max_concurrent_requests(options_.max_concurrent_requests())
@@ -233,38 +209,18 @@ LLMMaster::LLMMaster(const Options& options)
       .max_global_tpot_ms(options_.max_global_tpot_ms())
       .enable_schedule_overlap(options_.enable_schedule_overlap())
       .server_idx(options_.server_idx());
-  dispatch_engine(
-      [&](auto* engine) {
-        scheduler_ = create_continuous_scheduler(
-            engine,
-            scheduler_options,
-            distributed_worker_manager_,
-            speculative_engine_ ? nullptr : model_residency_coordinator_,
-            kv_transfer_coordinator_,
-            make_pd_service_options(options_, model_args_));
-      },
-      llm_engine_.get(),
-      speculative_engine_.get());
 
-  if (options_.enable_service_routing()) {
-    auto& instance_info = scheduler_->get_instance_info();
-    XServiceClient::get_instance()->register_instance(instance_info);
+  scheduler_ = create_continuous_scheduler(
+      engine_.get(),
+      std::move(scheduler_options),
+      distributed_worker_manager_,
+      model_residency_coordinator_,
+      std::move(kv_transfer_coordinator),
+      make_pd_service_options(options_, model_args_));
+
+  if (xservice_client) {
+    xservice_client->register_instance(scheduler_->get_instance_info());
   }
-
-  dispatch_engine(
-      [this](auto* engine) {
-        chat_template_ = ChatTemplateFactory::create(engine->tokenizer_args(),
-                                                     model_args_.model_type());
-        tokenizer_ = engine->tokenizer()->clone();
-        processor_ =
-            create_multimodal_processor(options_.model_path(),
-                                        model_args_,
-                                        tokenizer_,
-                                        options_.max_processor_cache_items(),
-                                        engine->tokenizer_args());
-      },
-      llm_engine_.get(),
-      speculative_engine_.get());
 
   request_factory_ = std::make_unique<LLMRequestFactory>(
       processor_.get(),
@@ -273,32 +229,18 @@ LLMMaster::LLMMaster(const Options& options)
       &model_args_,
       &options_,
       get_rate_limiter(),
-      [this](const std::vector<RequestOutput>& outputs) {
-        return handle_rpc_responses(outputs);
+      [xservice_client](const std::vector<RequestOutput>& outputs) {
+        return xservice_client->generations(outputs);
       });
 
-  Tokenizer* request_tokenizer = tokenizer_.get();
   threadpool_ = std::make_unique<ThreadPool>(
       /*num_threads=*/options_.num_request_handling_threads(),
-      [request_tokenizer]() { request_tokenizer->warmup(); },
+      [tokenizer = tokenizer_.get()] { tokenizer->warmup(); },
       /*cpu_binding=*/false,
       /*pool_name=*/"LLMMaster.request");
 }
 
-LLMMaster::~LLMMaster() {
-  // Keep the scheduler alive while the admission pool drains.
-  threadpool_.reset();
-  stoped_.store(true, std::memory_order_release);
-  if (loop_thread_.joinable()) {
-    loop_thread_.join();
-  }
-  // Offline run() can still have accepted requests when finish() releases
-  // the last Python reference. Drain them after the scheduling loop exits.
-  if (options_.enable_offline_inference() &&
-      get_rate_limiter()->get_num_concurrent_requests() > 0) {
-    generate();
-  }
-}
+LLMMaster::~LLMMaster() { LLMMaster::shutdown(); }
 
 void LLMMaster::handle_request(
     std::string prompt,
@@ -350,15 +292,11 @@ void LLMMaster::schedule_completion(
                          callback = std::move(cb)]() mutable {
     AUTO_COUNTER(request_handling_latency_seconds_completion);
 
-    // remove the pending request after scheduling
     SCOPE_GUARD([this] { scheduler_->decr_pending_requests(); });
 
-    // Guard the rate-limit slot acquired at the service entry.
     xllm::ScopeGuard rate_limit_guard(
         [this] { get_rate_limiter()->decrease_one_request(); });
 
-    Timer timer;
-    // verify the prompt
     if (!sp.verify_params(callback)) {
       return;
     }
@@ -372,17 +310,7 @@ void LLMMaster::schedule_completion(
                                             std::move(callback),
                                             std::nullopt,
                                             arrival_time);
-    if (!request) {
-      return;
-    }
-
-    if (!scheduler_->add_request(request)) {
-      request->state().output_func(
-          RequestOutput{Status{StatusCode::RESOURCE_EXHAUSTED,
-                               "No available resources to schedule request"},
-                        request->service_request_id(),
-                        request->source_xservice_addr()});
-    }
+    enqueue_request(request);
   });
 }
 
@@ -447,14 +375,11 @@ void LLMMaster::handle_request(
                          callback = std::move(cb)]() mutable {
     AUTO_COUNTER(request_handling_latency_seconds_chat);
 
-    // remove the pending request after scheduling
     SCOPE_GUARD([this] { scheduler_->decr_pending_requests(); });
 
-    // Guard the rate-limit slot acquired at the service entry.
     xllm::ScopeGuard rate_limit_guard(
         [this] { get_rate_limiter()->decrease_one_request(); });
 
-    // verify the prompt
     if (!sp.verify_params(callback)) {
       return;
     }
@@ -468,18 +393,18 @@ void LLMMaster::handle_request(
                                             std::move(callback),
                                             std::move(offline_prompt),
                                             arrival_time);
-    if (!request) {
-      return;
-    }
-
-    if (!scheduler_->add_request(request)) {
-      request->state().output_func(
-          RequestOutput{Status{StatusCode::RESOURCE_EXHAUSTED,
-                               "No available resources to schedule request"},
-                        request->service_request_id(),
-                        request->source_xservice_addr()});
-    }
+    enqueue_request(request);
   });
+}
+
+void LLMMaster::enqueue_request(std::shared_ptr<Request>& request) {
+  if (request && !scheduler_->add_request(request)) {
+    request->state().output_func(
+        RequestOutput{Status{StatusCode::RESOURCE_EXHAUSTED,
+                             "No available resources to schedule request"},
+                      request->service_request_id(),
+                      request->source_xservice_addr()});
+  }
 }
 
 template <typename Input>
@@ -555,9 +480,7 @@ void LLMMaster::schedule_batch_request(Input inputs,
         kIsCompletionBatch ? COUNTER_request_handling_latency_seconds_completion
                            : COUNTER_request_handling_latency_seconds_chat);
     SCOPE_GUARD([this, num_requests] {
-      for (size_t i = 0; i < num_requests; ++i) {
-        scheduler_->decr_pending_requests();
-      }
+      scheduler_->decr_pending_requests(num_requests);
     });
     std::vector<std::shared_ptr<Request>> requests;
     if constexpr (kIsCompletionBatch) {
@@ -571,16 +494,7 @@ void LLMMaster::schedule_batch_request(Input inputs,
           inputs, params, callback, arrival_time);
     }
     for (auto& request : requests) {
-      if (request == nullptr) {
-        continue;
-      }
-      if (!scheduler_->add_request(request)) {
-        request->state().output_func(
-            RequestOutput{Status{StatusCode::RESOURCE_EXHAUSTED,
-                                 "No available resources to schedule request"},
-                          request->service_request_id(),
-                          request->source_xservice_addr()});
-      }
+      enqueue_request(request);
     }
   });
 }
@@ -629,21 +543,10 @@ void LLMMaster::handle_batch_request_with_image_urls(
   }
 
   const size_t num_requests = prompts.size();
-  std::vector<std::vector<Message>> conversations;
-  conversations.reserve(num_requests);
   for (size_t i = 0; i < num_requests; ++i) {
-    conversations.push_back(build_user_messages_from_image_urls(
-        std::move(prompts[i]), image_urls[i]));
-  }
-
-  for (size_t i = 0; i < num_requests; ++i) {
-    // Offline vLLM-style requests hand in a final prompt. The text-only
-    // offline path never applies the chat template either, so use the
-    // prompt as-is instead of re-assembling it (double assembly duplicates
-    // the vision placeholders and crashes prompt processing).
     handle_request(
-        std::move(conversations[i]),
-        // the sampling parameter may be shared
+        build_user_messages_from_image_urls(std::move(prompts[i]),
+                                            image_urls[i]),
         sps.size() == 1 ? sps[0] : std::move(sps[i]),
         MMInput{},
         [i, callback](const RequestOutput& output) {
@@ -679,45 +582,55 @@ void LLMMaster::count_chat_tokens(
   });
 }
 
-bool LLMMaster::handle_rpc_response(const RequestOutput& output) {
-  if (xservice_client_ == nullptr) {
-    return false;
+void LLMMaster::shutdown() {
+  Master::shutdown();
+  if (options_.enable_offline_inference() &&
+      rate_limiter_.get_num_concurrent_requests() > 0) {
+    generate();
   }
-  auto accepted = xservice_client_->generations({output});
-  CHECK_EQ(accepted.size(), 1);
-  return accepted.front();
 }
 
-std::vector<bool> LLMMaster::handle_rpc_responses(
-    const std::vector<RequestOutput>& outputs) {
-  if (xservice_client_ == nullptr) {
-    return std::vector<bool>(outputs.size(), false);
+Status LLMMaster::sleep(MasterStatus status) {
+  if (!model_residency_coordinator_ ||
+      !LoadConfig::get_instance().enable_vmm_weights()) {
+    return {StatusCode::UNKNOWN, "Sleep requires virtual model weights"};
   }
-  return xservice_client_->generations(outputs);
+  if (!rate_limiter_.try_set_sleeping()) {
+    return {StatusCode::UNKNOWN,
+            rate_limiter_.is_sleeping()
+                ? "Master for model is already sleeping"
+                : "Cannot sleep model with in-flight requests"};
+  }
+  if (model_residency_coordinator_->sleep(status,
+                                          *engine_->kv_cache_manager())) {
+    return {};
+  }
+  if (model_residency_coordinator_->is_suspended()) {
+    return {StatusCode::UNKNOWN,
+            "Failed to sleep model; memory remains suspended, retry wakeup"};
+  }
+  if (!rate_limiter_.try_wakeup()) {
+    LOG(ERROR) << "Failed to restore rate limiter for model "
+               << options_.model_id();
+  }
+  return {StatusCode::UNKNOWN, "Failed to sleep model"};
 }
 
-bool LLMMaster::sleep() {
-  if (speculative_engine_) {
-    LOG(ERROR) << "Sleep is not supported with a separate draft engine.";
-    return false;
+Status LLMMaster::wakeup(WakeupOptions options) {
+  if (!rate_limiter_.is_sleeping()) {
+    return {StatusCode::UNKNOWN, "Master for model is already awake"};
   }
-  return model_residency_coordinator_->sleep(master_status_,
-                                             *llm_engine_->kv_cache_manager());
-}
-
-bool LLMMaster::requires_wakeup() const {
-  return model_residency_coordinator_ != nullptr &&
-         model_residency_coordinator_->is_suspended();
-}
-
-bool LLMMaster::wakeup(const WakeupOptions& options) {
-  if (speculative_engine_) {
-    LOG(ERROR) << "Wakeup is not supported with a separate draft engine.";
-    return false;
+  const bool local = options.remote_addrs.empty();
+  if (!model_residency_coordinator_ ||
+      !model_residency_coordinator_->wakeup(std::move(options))) {
+    return {StatusCode::UNKNOWN,
+            local ? "Failed to wakeup model"
+                  : "Failed to wakeup model with remote weight transfer"};
   }
-  WakeupOptions restore_options = options;
-  restore_options.master_status = master_status_;
-  return model_residency_coordinator_->wakeup(restore_options);
+  if (!rate_limiter_.try_wakeup()) {
+    return {StatusCode::UNKNOWN, "Failed to restore rate limiter"};
+  }
+  return {};
 }
 
 bool LLMMaster::link_p2p(const std::vector<std::string>& remote_addrs) {
@@ -734,26 +647,23 @@ void LLMMaster::run() {
     return;
   }
 
-  const bool already_running = running_.load(std::memory_order_relaxed);
-  if (already_running) {
-    LOG(WARNING) << "LLMMaster is already running.";
+  if (running_.exchange(true, std::memory_order_relaxed)) {
+    LOG(WARNING) << "Scheduler is already running.";
     return;
   }
 
-  running_.store(true, std::memory_order_relaxed);
   loop_thread_ = std::thread([this]() {
     const auto timeout = absl::Milliseconds(500);
-    while (!stoped_.load(std::memory_order_acquire) ||
+    while (!stopped_.load(std::memory_order_acquire) ||
            scheduler_->has_pending_prefetch()) {
       scheduler_->step(timeout);
     }
     running_.store(false, std::memory_order_relaxed);
   });
 
-  if (!is_sleeping() && !requires_wakeup() &&
-      !options_.enable_offline_inference() && !options_.enable_disagg_pd() &&
-      !options_.disable_graph_warmup() && options_.task_type() == "generate" &&
-      supports_multimodal() && model_args_.image_token_id() != 0) {
+  if (!rate_limiter_.is_sleeping() && !options_.enable_offline_inference() &&
+      !options_.enable_disagg_pd() && !options_.disable_graph_warmup() &&
+      options_.task_type() == "generate" && supports_image_input()) {
     warmup_multimodal();
   }
 }
@@ -805,13 +715,11 @@ void LLMMaster::warmup_multimodal() {
 }
 
 void LLMMaster::generate() {
-  const bool already_running = running_.load(std::memory_order_relaxed);
-  if (already_running) {
+  if (running_.exchange(true, std::memory_order_relaxed)) {
     LOG(WARNING) << "Generate is already running.";
     return;
   }
 
-  running_.store(true, std::memory_order_relaxed);
   if (options_.enable_schedule_overlap()) {
     scheduler_->generate_with_schedule_overlap();
   } else {
@@ -821,15 +729,11 @@ void LLMMaster::generate() {
 }
 
 bool LLMMaster::start_profile() {
-  return dispatch_engine([](auto* engine) { return engine->start_profile(); },
-                         llm_engine_.get(),
-                         speculative_engine_.get());
+  return is_leader() && distributed_worker_manager_->start_profile();
 }
 
 bool LLMMaster::stop_profile() {
-  return dispatch_engine([](auto* engine) { return engine->stop_profile(); },
-                         llm_engine_.get(),
-                         speculative_engine_.get());
+  return is_leader() && distributed_worker_manager_->stop_profile();
 }
 
 }  // namespace xllm

@@ -25,6 +25,7 @@ limitations under the License.
 #include "core/framework/model/model_args.h"
 #include "core/framework/model/model_type.h"
 #include "core/framework/parallel_state/parallel_args.h"
+#include "core/platform/platform.h"
 #if defined(USE_NPU)
 #include "core/framework/config/kernel_config.h"
 #include "core/util/env_var.h"
@@ -37,7 +38,7 @@ Options Options::for_draft() const {
   draft.model_path(draft_model_path().value())
       .multimodal(/*value=*/false)
       .enable_schedule_overlap(/*value=*/false)
-      .cache_namespace(CacheNamespace::SPEC_DRAFT);
+      .is_draft_engine(/*value=*/true);
   return draft;
 }
 
@@ -45,12 +46,8 @@ CacheNamespace Options::cache_namespace() const {
   return is_draft_engine() ? CacheNamespace::SPEC_DRAFT : CacheNamespace::MAIN;
 }
 
-Options& Options::cache_namespace(CacheNamespace cache_namespace) {
-  return is_draft_engine(cache_namespace == CacheNamespace::SPEC_DRAFT);
-}
-
 int64_t Options::encoder_cache_size_bytes(const ModelArgs& args) const {
-  return args.supports_multimodal() && cache_namespace() == CacheNamespace::MAIN
+  return args.supports_multimodal() && !is_draft_engine()
              ? max_encoder_cache_size() * 1024 * 1024
              : 0;
 }
@@ -80,6 +77,8 @@ void Options::validate_startup() const {
       num_speculative_tokens(), speculative_algorithm(), model_impl());
   CHECK_LT(num_speculative_tokens(), std::numeric_limits<int32_t>::max())
       << "num_speculative_tokens must leave room for the target token";
+  CHECK(host_blocks_factor() <= 1.0 || Platform::supports_host_kv_offload())
+      << "This platform does not support host KV offload.";
   CHECK(!enable_kvcache_store() || host_blocks_factor() > 1.0)
       << "KV cache Store requires Host cache blocks.";
 #if defined(USE_NPU)
@@ -96,8 +95,6 @@ void Options::validate_startup() const {
 }
 
 void Options::validate(std::string_view model_type) const {
-  SpeculativeConfig::validate_model_impl(
-      num_speculative_tokens(), speculative_algorithm(), model_impl());
   if (model_type == "deepseek_v41_dspark") {
     CHECK(ModelConfig::is_python_model_impl(model_impl()))
         << "DeepSeek-V4.1 DSpark requires the Python model implementation.";

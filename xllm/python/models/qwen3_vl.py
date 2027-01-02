@@ -42,6 +42,7 @@ from xllm.python.layers import (
     RotaryEmbedding,
     RowParallelLinear,
 )
+from xllm.python.model_executor.forward_context import record_layer_event
 from xllm.python.model_executor.runners.vision_acl_graph import (
     VisionAclGraphRunner,
     build_vision_graph_runner,
@@ -714,6 +715,7 @@ class Qwen3VLModel(nn.Module):
             # N layers.
             if i < len(deepstack_input_embeds):
                 hidden = hidden + deepstack_input_embeds[i]
+            record_layer_event(i)
 
         hidden, _ = self.norm(hidden, residual)
         return hidden

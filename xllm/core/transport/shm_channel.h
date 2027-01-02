@@ -40,7 +40,7 @@ class ShmChannel final : public CommChannel {
     return output_shm_manager_.get();
   }
 
-  bool hello() override;
+  HelloResult hello() override;
 
   bool allocate_kv_cache(const KVCacheAllocation& allocation) override;
 

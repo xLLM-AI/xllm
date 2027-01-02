@@ -98,21 +98,6 @@ bool send_completion_result_to_client(
 }
 }  // namespace
 
-CompletionServiceImpl::CompletionServiceImpl(
-    Master* master,
-    const std::vector<std::string>& models,
-    std::shared_ptr<MasterManager> master_manager)
-    : APIServiceImpl(models), master_manager_(std::move(master_manager)) {
-  CHECK(master != nullptr);
-  CHECK(master_manager_ != nullptr);
-}
-
-// complete_async for brpc from xllm_service
-void CompletionServiceImpl::process_async_rpc_impl(
-    const proto::CompletionRequest* request) {
-  process_request_from_service(*request);
-}
-
 void CompletionServiceImpl::process_request_from_service(
     const proto::CompletionRequest& rpc_request,
     const std::string& x_request_id,
@@ -132,7 +117,7 @@ void CompletionServiceImpl::process_request_from_service(
     return results.size() == 1 && results.front();
   };
   const auto& model = rpc_request.model();
-  auto master = master_manager_->find_llm_master(model);
+  auto* master = master_manager_.find_llm_master(model);
   if (unlikely(!master)) {
     CALLBACK_WITH_ERROR(StatusCode::UNKNOWN,
                         "Model not supported",
@@ -197,8 +182,7 @@ void CompletionServiceImpl::process_request_from_service(
                          std::move(callback));
 }
 
-// complete_async for brpc
-void CompletionServiceImpl::process_async_impl(
+void CompletionServiceImpl::process_async(
     std::shared_ptr<CompletionCall> call) {
   const auto& rpc_request = call->request();
   if (!rpc_request.source_xservice_addr().empty() &&
@@ -215,7 +199,7 @@ void CompletionServiceImpl::process_async_impl(
     return;
   }
   const auto& model = rpc_request.model();
-  auto master = master_manager_->find_llm_master(model);
+  auto* master = master_manager_.find_llm_master(model);
   if (unlikely(!master)) {
     call->finish_with_error(StatusCode::NOT_FOUND,
                             "The model `" + model + "` does not exist.",

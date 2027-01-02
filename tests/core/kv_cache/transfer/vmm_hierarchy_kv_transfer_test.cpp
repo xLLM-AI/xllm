@@ -65,7 +65,7 @@ class VmmHierarchyKVTransferTest : public ::testing::Test {
     constexpr uint64_t kBatchId = 17;
 
     KVCacheCapacity capacity;
-    capacity.n_blocks(1).block_size(kBlockSize).n_layers(kLayerCount);
+    capacity.n_blocks(1).block_size(kBlockSize);
     CacheLayoutOptions layout_options;
     layout_options.block_size = kBlockSize;
     capacity.model_layout(

@@ -15,8 +15,6 @@ limitations under the License.
 
 #pragma once
 
-#include <torch/types.h>
-
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -25,15 +23,18 @@ limitations under the License.
 #include "core/kv_cache/layout/kv_cache_shape.h"
 #include "core/kv_cache/manager/kv_cache_manager.h"
 #include "core/kv_cache/manager/kv_cache_manager_options.h"
-#include "core/kv_cache/storage/host_cache_layout.h"
 
 namespace xllm {
 
 class KVTransferCoordinatorBase;
-class ModelArgs;
 class PrefillPolicy;
 class VmmKVLayout;
 class VmmKVPageAllocatorImpl;
+
+struct VmmKVCacheResources final {
+  const VmmKVLayout& layout_;
+  VmmKVPageAllocatorImpl& allocator_;
+};
 
 struct KVCacheManagerFactoryResult final {
   std::unique_ptr<KVCacheManager> manager;
@@ -44,17 +45,11 @@ class KVCacheManagerFactory final {
  public:
   static KVCacheManagerFactoryResult create(
       const KVCacheCapacity& kv_cache_capacity,
-      const ModelArgs& model_args,
-      int64_t world_size,
-      torch::ScalarType dtype,
       KVCacheManagerOptions options,
       const PrefillPolicy& prefill_policy,
       std::shared_ptr<KVTransferCoordinatorBase> transfer_coordinator,
       int32_t dp_size = 1,
-      std::optional<HostCacheValidationOptions> host_validation_options =
-          std::nullopt,
-      const VmmKVLayout* shared_vmm_layout = nullptr,
-      VmmKVPageAllocatorImpl* page_allocator = nullptr);
+      std::optional<VmmKVCacheResources> vmm = std::nullopt);
 };
 
 }  // namespace xllm

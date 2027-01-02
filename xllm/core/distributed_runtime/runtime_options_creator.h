@@ -21,13 +21,10 @@ limitations under the License.
 #include <vector>
 
 #include "core/common/options.h"
-#include "core/framework/config/speculative_config.h"
 #include "core/runtime/options.h"
 
 namespace xllm {
 
-// Build shared generation settings after the master resolves model options.
-// Engine-specific capabilities remain with their owning master.
 inline runtime::Options create_runtime_options(
     const Options& options,
     std::vector<torch::Device> devices) {
@@ -41,6 +38,7 @@ inline runtime::Options create_runtime_options(
       .multimodal(options.multimodal())
       .max_memory_utilization(options.max_memory_utilization())
       .enable_prefix_cache(options.enable_prefix_cache())
+      .max_encoder_cache_size(options.max_encoder_cache_size())
       .indexer_cache_dtype(options.indexer_cache_dtype())
       .task_type(options.task_type())
       .enable_return_mm_full_embeddings(
@@ -130,11 +128,9 @@ inline runtime::Options create_runtime_options(
             options.speculative_suffix_cache_max_depth())
         .speculative_suffix_max_cached_requests(
             options.speculative_suffix_max_cached_requests());
-    // Suffix proposes tokens from its cache and only loads the target.
-    if (!SpeculativeConfig::is_suffix_algorithm(
-            options.speculative_algorithm())) {
-      engine_options.draft_model_path(options.draft_model_path());
-    }
+  }
+  if (options.requires_draft_model()) {
+    engine_options.draft_model_path(options.draft_model_path());
   }
   const EplbControllerConfig& controller_config =
       options.eplb_controller_config();

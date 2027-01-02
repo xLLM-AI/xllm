@@ -88,22 +88,11 @@ bool send_result_to_client_brpc(std::shared_ptr<EmbeddingCall> call,
 
 }  // namespace
 
-EmbeddingServiceImpl::EmbeddingServiceImpl(
-    Master* master,
-    const std::vector<std::string>& models,
-    std::shared_ptr<MasterManager> master_manager)
-    : APIServiceImpl(models), master_manager_(std::move(master_manager)) {
-  CHECK(master != nullptr);
-  CHECK(master_manager_ != nullptr);
-}
-
-// embedding_async for brpc
-void EmbeddingServiceImpl::process_async_impl(
-    std::shared_ptr<EmbeddingCall> call) {
+void EmbeddingServiceImpl::process_async(std::shared_ptr<EmbeddingCall> call) {
   const auto& rpc_request = call->request();
   // check if model is supported
   const auto& model = rpc_request.model();
-  auto master = master_manager_->find_llm_master(model);
+  auto* master = master_manager_.find_llm_master(model);
   if (!master) {
     call->finish_with_error(StatusCode::NOT_FOUND,
                             "The model `" + model + "` does not exist.",
@@ -193,19 +182,12 @@ void EmbeddingServiceImpl::process_async_impl(
   }
 }
 
-MMEmbeddingServiceImpl::MMEmbeddingServiceImpl(
-    LLMMaster* master,
-    const std::vector<std::string>& models)
-    : APIServiceImpl(models), master_(master) {
-  CHECK(master_ != nullptr);
-}
-
-void MMEmbeddingServiceImpl::process_async_impl(
+void MMEmbeddingServiceImpl::process_async(
     std::shared_ptr<MMEmbeddingCall> call) {
   const auto& rpc_request = call->request();
   // check if model is supported
   const auto& model = rpc_request.model();
-  if (!models_.contains(model)) {
+  if (model != master_->options().model_id()) {
     call->finish_with_error(StatusCode::NOT_FOUND,
                             "The model `" + model + "` does not exist.",
                             "model");

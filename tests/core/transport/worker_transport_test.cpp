@@ -35,6 +35,7 @@ limitations under the License.
 #include <vector>
 
 #include "core/framework/config/execution_config.h"
+#include "core/transport/comm_channel.h"
 #include "core/transport/shared_memory_transport.h"
 #include "runtime/forward_params.h"
 #include "util/net.h"
@@ -50,6 +51,7 @@ class ShmFallbackService final : public proto::DistributeWorker {
              proto::Status* response,
              google::protobuf::Closure* done) override {
     brpc::ClosureGuard guard(done);
+    response->set_cache_allocation_version(0);
     response->set_ok(true);
   }
 
@@ -198,7 +200,7 @@ class WorkerTransportTest : public ::testing::Test {
 };
 
 TEST_F(WorkerTransportTest, SharedMemoryChannelUsesRpcForControlMessages) {
-  EXPECT_TRUE(channel_->hello());
+  EXPECT_EQ(channel_->hello(), HelloResult::kReady);
   EXPECT_TRUE(channel_->check_health());
   EXPECT_EQ(service_.execution_count(), 0);
 }

@@ -34,7 +34,6 @@ limitations under the License.
 #include "core/framework/config/service_config.h"
 #include "util/env_var.h"
 #include "util/hash_util.h"
-#include "util/net.h"
 #include "util/uuid.h"
 
 namespace xllm {
@@ -55,18 +54,6 @@ static std::unordered_map<xllm_service::proto::InstanceType, std::string>
         {xllm_service::proto::InstanceType::DECODE, "XLLM:DECODE:"},
         {xllm_service::proto::InstanceType::MIX, "XLLM:MIX:"},
 };
-
-std::string parse_instance_name(const std::string& name) {
-  if (name.empty()) return "";
-  // Validate the format of instance name
-  // The format is `ip:port` currently.
-  auto pos = name.find(':');
-  if (pos == std::string::npos) {
-    // only offer the port, we need to fill the ip address
-    return xllm::net::get_local_ip_addr() + ":" + name;
-  }
-  return name;
-}
 
 bool check_instance_name(const std::string& name) {
   std::vector<std::string> addr = absl::StrSplit(name, ':');
@@ -645,9 +632,7 @@ bool XServiceClient::generation(const RequestOutput& output) {
   const std::string& protocol =
       DistributedConfig::get_instance().xservice_rpc_protocol();
   if (protocol == "http" || output.response_formatter) {
-    auto results = send_generations(std::span<const RequestOutput>(&output, 1));
-    CHECK_EQ(results.size(), 1);
-    return results.front();
+    return send_generations({&output, 1}).front();
   }
   CHECK_EQ(protocol, "baidu_std");
   std::string master_addr;
@@ -692,9 +677,7 @@ bool XServiceClient::generation(const RequestOutput& output) {
                << target_service << ", error text: " << cntl.ErrorText();
     return false;
   }
-  CHECK_EQ(response.all_status_size(), 1)
-      << "The size of status set is not equal to the size of outputs";
-  return response.all_status(0).ok();
+  return response.all_status_size() == 1 && response.all_status(0).ok();
 }
 
 std::vector<bool> XServiceClient::generations(

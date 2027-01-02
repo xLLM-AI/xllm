@@ -112,13 +112,13 @@ class _SfaPageLayout:
     block_table: torch.Tensor
 
 
-@dataclass(slots=True)
+@dataclass(frozen=True, slots=True)
 class _KvShardLayout:
     cp_size: int
-    gather_indices: torch.Tensor
+    gather_indices: torch.Tensor | None
     local_blocks: torch.Tensor
     block_table: torch.Tensor
-    layout: _SfaPageLayout
+    sfa_layout: _SfaPageLayout | None
 
 
 def _is_compact_kpool_cache_compatible(cache: LayerCache) -> bool:
@@ -523,6 +523,7 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
             self._block_table_i32 = None
         self._prepare_shared_full_tables()
 
+        self._prepare_kv_shard_materialization()
         if paged_graph:
             self._prepare_paged_graph()
 
@@ -537,8 +538,6 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
             self._bind_mla_lengths(q_cu_seq_lens, kv_seq_lens, graph_mode=graph_mode)
         else:
             self._mla_q_cu_seq_lens = self._mla_kv_seq_lens = None
-
-        self._prepare_kv_shard_materialization()
 
     def _bind_mla_lengths(self, query: torch.Tensor, kv: torch.Tensor, *, graph_mode: bool) -> None:
         metadata = cast("AttentionMetadata | _PreparedMlaAttention", self._metadata)
@@ -651,26 +650,36 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
     def _prepare_kv_shard_materialization(self) -> None:
         self._kv_shard = None
         metadata = cast("AttentionMetadata", self._metadata)
-        if not self._is_mla or (split_size := getattr(metadata, "kv_split_size", 1)) <= 1:
+        split_size = getattr(metadata, "kv_split_size", 1)
+        if split_size <= 1:
             return
         context = get_forward_context_or_none()
-        if context is None or context.cp_context is None:
+        cp_context = context.cp_context if context is not None else None
+        # MLA needs global pages for CP prefill, dense attention only for decode.
+        if self._is_mla != (cp_context is not None):
             return
         block_table = self._block_table_i32
         if block_table is None:
-            raise RuntimeError("sharded MLA prefill requires a block table")
-        cp_size = context.cp_context.cp_size
+            if self._is_mla:
+                msg = "sharded MLA prefill requires a block table"
+                raise RuntimeError(msg)
+            return
+        cp_size = cp_context.cp_size if cp_context is not None else distributed.cp_world_size(self.device)
         if cp_size % split_size:
             raise RuntimeError("KV split must be a positive divisor of the active CP group")
+
+        if not self._is_mla:
+            self._prepare_dense_cp_pages(block_table, cp_size, split_size)
+            return
 
         local_owner = torch.tensor([metadata.kv_split_rank], dtype=torch.int64, device=self.device)
         owner_by_cp_rank = distributed.all_gather(local_owner, 0, cp_size, "cp")
         owners = torch.arange(split_size, device=self.device)
         matches = (owners[:, None] == owner_by_cp_rank).long()
         if (matches.sum(1) != cp_size // split_size).any().item():
-            raise RuntimeError("KV owner distribution does not match the active CP/KV topology")
+            msg = "KV owner distribution does not match the active CP/KV topology"
+            raise RuntimeError(msg)
         representatives = matches.argmax(1)
-
         count = block_table.numel()
         local = torch.arange(count, device=self.device)
         indices = (local[:, None] + representatives * count).flatten()
@@ -682,8 +691,30 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
         sfa_table[:, :2] = table[:, :2].flip(1)
         valid = table >= 0
         sources = indices.masked_select(valid.flatten())
-        layout = _SfaPageLayout(sources, sfa_table.masked_select(valid).long(), sfa_table)
-        self._kv_shard = _KvShardLayout(cp_size, indices, block_table.flatten().clamp_min(0).long(), table, layout)
+        sfa_layout = _SfaPageLayout(sources, sfa_table.masked_select(valid).long(), sfa_table)
+        local_blocks = block_table.flatten().clamp_min(0).long()
+        self._kv_shard = _KvShardLayout(cp_size, indices, local_blocks, table, sfa_layout)
+
+    def _prepare_dense_cp_pages(self, blocks: torch.Tensor, cp_size: int, split_size: int) -> None:
+        if not any(self._kv_seq_lens):
+            return
+        tokens_per_block = self.page_size * split_size
+        counts = [(length + tokens_per_block - 1) // tokens_per_block for length in self._kv_seq_lens]
+        blocks = blocks[:, : max(counts)]
+        valid = torch.arange(blocks.size(1), device=self.device) < blocks.new_tensor(counts)[:, None]
+        valid &= blocks >= 0
+        unique, inverse = cast("tuple[torch.Tensor, torch.Tensor]", torch.unique(blocks[valid], return_inverse=True))
+        # Replicas of the same KV owner send disjoint, equally sized chunks.
+        replicas = cp_size // split_size
+        chunk = (unique.numel() + replicas - 1) // replicas
+        stride = chunk * replicas
+        rank = distributed.cp_rank(self.device) % replicas
+        local = torch.nn.functional.pad(unique, (0, stride - unique.numel())).view(replicas, chunk)[rank]
+        offsets = torch.arange(split_size, dtype=blocks.dtype, device=self.device) * stride
+        table = blocks.new_full((*blocks.shape, split_size), -1)
+        table[valid] = inverse.int()[:, None] + offsets
+        self._block_table_i32 = table.flatten(1)
+        self._kv_shard = _KvShardLayout(cp_size, None, local.long(), self._block_table_i32, None)
 
     def execute(
         self,
@@ -738,6 +769,9 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
 
         if self._block_table_i32 is None:
             return self._paged_attention(q_3d, k_3d, v_3d)
+        if self._kv_shard is not None:
+            k_cache, _ = self._materialize_cp_cache(k_cache)
+            v_cache, _ = self._materialize_cp_cache(v_cache)
         return self._paged_attention(q_3d, k_cache, v_cache)
 
     def execute_mla(
@@ -1009,9 +1043,14 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
             return cache, self._block_table_i32
         local = cache.index_select(0, shard.local_blocks)
         gathered = distributed.all_gather(local, 0, shard.cp_size, "cp")
+        if shard.gather_indices is None:
+            return gathered, shard.block_table
         if not sfa:
             return gathered.index_select(0, shard.gather_indices), shard.block_table
-        layout = shard.layout
+        layout = shard.sfa_layout
+        if layout is None:
+            msg = "SFA cache materialization requires an MLA page layout"
+            raise RuntimeError(msg)
         pages = gathered.index_select(0, layout.source_page_ids)
         target = cache.new_zeros((layout.block_table.numel(), *cache.shape[1:]))
         return target.index_copy_(0, layout.target_page_ids, pages), layout.block_table
@@ -1167,8 +1206,8 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
 
         q/k/v hold this rank's ``total_local`` rows (two owned chunks per
         sequence, padding rows zeroed). We all-gather K/V back to the full
-        global-order sequence, write the complete KV into the paged cache (so a
-        later non-CP decode sees every position), then run one FIA over this
+        global-order sequence, write the locally owned cache slots, then
+        run one FIA over this
         rank's real queries. Each owned (sequence, half) segment is a packed
         sub-sequence: its ``real_count`` queries attend the causal prefix
         ``[0, segment_start + real_count)`` selected by ``kv_gather_index``.
@@ -1178,7 +1217,6 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
         kv_global_k = cp_gather_kv(k_3d, cp_context)
         kv_global_v = cp_gather_kv(v_3d, cp_context)
 
-        # Persist the full global-order KV into this rank's paged cache.
         reshape_paged_cache(
             self._full_slot_mapping(metadata),
             kv_global_k.contiguous(),
@@ -1191,7 +1229,7 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
         # is shorter than the zigzag chunk grid (e.g. a 1-token prompt with
         # cp_size > 1). It then has no real queries. The KV all-gather above
         # already ran (collectives must stay in lockstep across ranks) and the
-        # full global KV is now in this rank's paged cache, so skip the FIA:
+        # local cache is now up to date, so skip the FIA:
         # calling it with a 0-row query and empty actual_seq_lengths is rejected
         # by npu_fused_infer_attention. Return the all-zero shard directly.
         if cp_context.query_index.numel() == 0:

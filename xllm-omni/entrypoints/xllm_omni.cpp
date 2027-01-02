@@ -18,7 +18,9 @@ limitations under the License.
 #include <pybind11/stl.h>
 
 #include <cstdint>
+#include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "xllm-omni/core/distributed_runtime/dit_master.h"
@@ -75,14 +77,13 @@ int32_t serve_diffusion_model() {
     xllm::config::dump_startup_config(config::append_config_json);
   }
 
-  DiTMaster master(*options);
-  master.run();
+  auto master = std::make_unique<DiTMaster>(*options);
+  master->run();
   if (options->node_rank() != 0) {
-    master.wait();
+    master->wait();
     return 0;
   }
-  XllmOmniServer server(master);
-  return server.run() ? 0 : 1;
+  return XllmOmniServer::run(std::move(master)) ? 0 : 1;
 }
 
 int32_t serve(std::vector<std::string> args) {

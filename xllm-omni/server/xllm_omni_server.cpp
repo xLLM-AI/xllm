@@ -15,30 +15,34 @@ limitations under the License.
 
 #include "xllm-omni/server/xllm_omni_server.h"
 
+#include <utility>
+
+#include "xllm-omni/api_service/dit_api_service.h"
 #include "xllm-omni/core/distributed_runtime/dit_master.h"
+#include "xllm/server/xllm_server.h"
 
 namespace xllm_omni {
 
-XllmOmniServer::XllmOmniServer(DiTMaster& master)
-    : master_(master),
-      generation_service_(&master, {master.options().model_id()}) {}
-
-bool XllmOmniServer::run() {
+bool XllmOmniServer::run(std::unique_ptr<DiTMaster> master) {
   constexpr const char* kRoutes =
       "v1/image/generation => ImageGenerationHttp,"
       "v1/video/generation => VideoGenerationHttp,"
       "v1/videos => AsyncVideoGenerationHttp,"
       "v1/videos/* => AsyncVideoGenerationHttp";
-  if (!server_.add_control_service(master_) ||
-      !server_.add_http_service(generation_service_, kRoutes) ||
-      !server_.start_http()) {
-    return false;
+  // Video job pools must join before the server releases their DiTMaster.
+  xllm::XllmServer server;
+  DiTAPIService generation_service(master.get(),
+                                   {master->options().model_id()});
+  const bool started = server.add_api_service(std::move(master)) &&
+                       server.add_http_service(generation_service, kRoutes) &&
+                       server.start_http();
+  if (started) {
+    server.wait_for_shutdown();
+    // Wake pending video jobs before brpc joins their RPC closures.
+    generation_service.prepare_for_shutdown();
   }
-  server_.wait_for_shutdown();
-  // Wake pending video jobs before brpc joins their RPC closures.
-  generation_service_.prepare_for_shutdown();
-  server_.stop_http();
-  return true;
+  server.stop_http();
+  return started;
 }
 
 }  // namespace xllm_omni

@@ -21,15 +21,11 @@ limitations under the License.
 
 namespace xllm {
 
-class MasterManager;
-
 class Qwen3RerankServiceImpl final : public RerankServiceImpl {
  public:
-  Qwen3RerankServiceImpl(Master* master,
-                         const std::vector<std::string>& models,
-                         std::shared_ptr<MasterManager> master_manager);
+  using RerankServiceImpl::RerankServiceImpl;
 
-  void process_async_impl(std::shared_ptr<RerankCall> call) override;
+  void process_async(std::shared_ptr<RerankCall> call) override;
 
  private:
   DISALLOW_COPY_AND_ASSIGN(Qwen3RerankServiceImpl);

@@ -79,30 +79,14 @@ TEST_F(KVCacheAllocationCodecTest, RejectsPartialAndNestedDraftAllocations) {
   EXPECT_TRUE(codec_.decode(request_, &decoded_).ok());
   draft->mutable_draft();
   EXPECT_FALSE(codec_.decode(request_, &decoded_).ok());
-  draft->clear_draft();
-  request_.clear_allocation();
-  EXPECT_FALSE(codec_.decode(request_, &decoded_).ok());
-}
-
-TEST_F(KVCacheAllocationCodecTest, ReadsLegacyShape) {
-  const ModelCacheLayout layout(args_, options_);
-  const KVCacheShape shape(capacity_, layout);
-  proto::AllocateKVCacheRequest legacy;
-  shape.to_proto(legacy.mutable_kv_cache_shape());
-  ASSERT_TRUE(request_.ParseFromString(legacy.SerializeAsString()));
-  ASSERT_TRUE(codec_.decode(request_, &decoded_).ok());
-  EXPECT_EQ(decoded_.key_cache_shape(), shape.key_cache_shape());
 }
 
 TEST_F(KVCacheAllocationCodecTest, RejectsMissingAndUnknownVersions) {
   ASSERT_NO_FATAL_FAILURE(encode());
-  auto* allocation = request_.mutable_allocation();
-  allocation->clear_version();
+  request_.mutable_allocation()->set_version(3);
   EXPECT_FALSE(codec_.decode(request_, &decoded_).ok());
-  for (const uint32_t version : {0u, 2u}) {
-    allocation->set_version(version);
-    EXPECT_FALSE(codec_.decode(request_, &decoded_).ok());
-  }
+  request_.clear_allocation();
+  EXPECT_FALSE(codec_.decode(request_, &decoded_).ok());
   EXPECT_FALSE(decoded_.has_key_cache_shape());
 }
 
@@ -148,7 +132,9 @@ TEST_F(KVCacheAllocationCodecTest,
        RejectsInconsistentIndexRowsWithSharedSlabs) {
   args_.index_n_heads(1).index_head_dim(8);
   options_.kv_split_size = 2;
-  capacity_.shared_slab_count(7).shared_draft_layers(2);
+  capacity_.shared_slot_bytes(64)
+      .cache_size_in_bytes(7 * 64)
+      .shared_draft_layers(2);
   ASSERT_NO_FATAL_FAILURE(encode());
   auto* shape = request_.mutable_kv_cache_shape();
   shape->set_shared_fabric_host_storage(true);
@@ -166,15 +152,12 @@ TEST_F(KVCacheAllocationCodecTest,
   EXPECT_FALSE(encoded.has_kv_cache_shape());
 }
 
-TEST_F(KVCacheAllocationCodecTest,
-       ChecksUnknownShapeFieldsOnlyForVersionedRequests) {
+TEST_F(KVCacheAllocationCodecTest, RejectsUnknownShapeFields) {
   ASSERT_NO_FATAL_FAILURE(encode());
   auto* shape = request_.mutable_kv_cache_shape();
   shape->GetReflection()->MutableUnknownFields(shape)->AddVarint(
       /*number=*/1000, /*value=*/1);
   EXPECT_FALSE(codec_.decode(request_, &decoded_).ok());
-  request_.clear_allocation();
-  EXPECT_TRUE(codec_.decode(request_, &decoded_).ok());
 }
 
 TEST_F(KVCacheAllocationCodecTest, ChecksGroupedHistoryOwnersAndSources) {

@@ -15,13 +15,11 @@ limitations under the License.
 
 #pragma once
 
-#include <torch/types.h>
-
 #include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
-#include <vector>
+#include <span>
 
 #include "core/kv_cache/layout/kv_cache_allocation.h"
 #include "core/kv_cache/layout/kv_cache_estimation.h"
@@ -29,8 +27,9 @@ limitations under the License.
 
 namespace xllm {
 
+class MasterStatus;
 class ModelArgs;
-class WorkerClient;
+class DistributedWorkerManager;
 namespace runtime {
 class Options;
 }
@@ -44,38 +43,24 @@ class KVCachePlan final {
   std::optional<VmmKVLayout> vmm_layout;
 };
 
-// Plans one engine's cache against its workers' memory. Model capacity rules
-// stay in KVCacheEstimator; this runtime boundary supplies memory observations
-// and prepares the shared VMM resources before manager construction.
 class KVCapacityPlanner final {
  public:
-  KVCapacityPlanner(
-      const ModelArgs& model_args,
-      const runtime::Options& options,
-      torch::ScalarType dtype,
-      int64_t world_size,
-      const std::vector<std::shared_ptr<WorkerClient>>& worker_clients,
-      int64_t reserved_memory_bytes = 0);
+  struct Model {
+    const runtime::Options& options_;
+    ModelArgs& args_;
+  };
 
-  KVCachePlan plan(const KVCapacityPlanner* draft_planner = nullptr) const;
+  static KVCachePlan plan(
+      const DistributedWorkerManager& distributed_worker_manager,
+      MasterStatus status,
+      std::span<const Model> models);
 
   // The pool returns the shared page budget for all virtual partitions.
   static std::optional<VmmKVLayout> prepare_virtual_memory(
       const runtime::Options& options,
       KVCacheCapacity& target,
       const KVCacheCapacity* draft,
-      const std::function<size_t(int64_t)>& prepare_pool);
-
- private:
-  KVCacheEstimateContext observe_memory() const;
-  KVCacheCapacity estimate(int64_t shared_kpool_tail_len = 0) const;
-
-  const ModelArgs& model_args_;
-  const runtime::Options& options_;
-  const std::vector<std::shared_ptr<WorkerClient>>& worker_clients_;
-  torch::ScalarType dtype_;
-  int64_t world_size_;
-  int64_t reserved_memory_bytes_;
+      const std::function<size_t()>& prepare_pool);
 };
 
 }  // namespace xllm

@@ -70,8 +70,8 @@ class VmmKVPageAllocatorImpl final : public VmmKVPageAllocator {
   // Drains preallocation, releases resident reserves, then forgets the model.
   bool unregister_model(const std::string& model_id);
   // Stops and joins background allocation before budget and mapping resources
-  // disappear. No caller may start further allocator operations after shutdown
-  // begins.
+  // disappear. Stop all model operations first. Late page returns from block
+  // destructors leave the final mappings to backend teardown.
   void shutdown();
   void start_prealloc_thread(const std::string& model_id) override;
 

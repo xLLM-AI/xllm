@@ -384,6 +384,9 @@ void VmmKVPageAllocatorImpl::return_kv_cache_pages(
     const std::vector<int64_t>& virtual_page_ids,
     std::optional<size_t> num_preallocated) {
   std::unique_lock<std::mutex> lock(mtx_);
+  if (shutting_down_) {
+    return;
+  }
   validate_dp_rank(dp_rank);
   ModelState& state = get_model_state(model_id);
   wait_for_model_transition(state, lock);
@@ -536,6 +539,9 @@ bool VmmKVPageAllocatorImpl::update_blocks(const std::string& model_id,
                                            std::vector<VmmKVBlocks> dp_blocks,
                                            BlockOperation operation) {
   std::unique_lock<std::mutex> lock(mtx_);
+  if (shutting_down_) {
+    return operation == BlockOperation::RELEASE;
+  }
   ModelState& state = get_model_state(model_id);
   wait_for_model_transition(state, lock);
   if ((state.suspended && operation == BlockOperation::RESERVE) ||

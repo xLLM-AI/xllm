@@ -88,7 +88,7 @@ google::protobuf::RpcChannel& ShmChannel::rpc_channel() {
   return rpc_->rpc_channel();
 }
 
-bool ShmChannel::hello() { return rpc_->hello(); }
+HelloResult ShmChannel::hello() { return rpc_->hello(); }
 
 bool ShmChannel::allocate_kv_cache(const KVCacheAllocation& allocation) {
   return rpc_->allocate_kv_cache(allocation);

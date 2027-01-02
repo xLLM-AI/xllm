@@ -152,8 +152,6 @@ KVCacheManager::Options typed_hierarchy_options() {
       .grouped_partitions(test::grouped_cache_partitions(16, 16))
       .swa_num_blocks(256)
       .swa_blocks_per_seq(2)
-      .max_tokens_per_batch(4096)
-      .max_seqs_per_batch(1)
       .host_num_blocks_by_type(
           {{BlockType::SWA, 512}, {BlockType::C4, 128}, {BlockType::C128, 16}});
   return options;
@@ -443,8 +441,6 @@ TEST(TypedMtpPrefixCacheTest, CompressedCheckpointRequiresNextToken) {
       .grouped_partitions(test::grouped_cache_partitions(16, 16))
       .swa_num_blocks(256)
       .swa_blocks_per_seq(2)
-      .max_tokens_per_batch(4096)
-      .max_seqs_per_batch(1)
       .num_speculative_tokens(1);
   CompositeBlockManager manager(build_composite_partitions(options), options);
   const std::vector<int32_t> tokens(2048, 7);

@@ -49,8 +49,6 @@ class WorkerServer {
 
   virtual ~WorkerServer();
 
-  void stop();
-
  private:
   DISALLOW_COPY_AND_ASSIGN(WorkerServer);
 
@@ -58,7 +56,6 @@ class WorkerServer {
                      std::atomic<bool>& done,
                      const torch::Device& d,
                      ParallelArgs startup_parallel_args,
-                     int32_t local_rank,
                      WorkerEndpointFactory factory);
 
   void create_spawn_server(int32_t local_rank,
@@ -66,10 +63,6 @@ class WorkerServer {
                            const ParallelArgs& parallel_args,
                            const torch::Device& d,
                            const runtime::Options& options);
-
-  void create_shared_memory_polling(
-      std::unique_ptr<SharedMemoryTransport> input_shm_manager,
-      std::unique_ptr<SharedMemoryTransport> output_shm_manager);
 
   void stop_spawn_worker();
 
@@ -86,9 +79,7 @@ class WorkerServer {
   std::unique_ptr<std::thread> worker_thread_;
 
   // for offline inference spawn process worker.
-  bool use_spwan_worker_ = false;
   pid_t spawned_worker_pid_ = -1;
-  std::atomic<bool> stopped_{false};
   std::string server_name_;
 };
 

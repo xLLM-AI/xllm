@@ -30,8 +30,8 @@ limitations under the License.
 #include "xllm-omni/core/framework/model_policy/dit_model_policy.h"
 #include "xllm-omni/core/framework/request/dit_request.h"
 #include "xllm/core/common/metrics.h"
+#include "xllm/core/framework/config/parallel_config_validation.h"
 #include "xllm/core/framework/config/service_config.h"
-#include "xllm/core/platform/platform.h"
 #include "xllm/core/runtime/options.h"
 #include "xllm/core/util/scope_guard.h"
 #include "xllm/core/util/timer.h"
@@ -107,13 +107,7 @@ DiTMaster::DiTMaster(const xllm::Options& options) : xllm::Master(options) {
             << " threads created in DiTMaster.";
 }
 
-DiTMaster::~DiTMaster() {
-  stopped_.store(true, std::memory_order_relaxed);
-  // wait for the loop thread to finish
-  if (loop_thread_.joinable()) {
-    loop_thread_.join();
-  }
-}
+DiTMaster::~DiTMaster() { shutdown(); }
 
 void DiTMaster::handle_request(DiTRequestParams params,
                                std::optional<xllm::Call*> call,
@@ -195,13 +189,9 @@ void DiTMaster::run() {
     return;
   }
 
-  const bool already_running = running_.load(std::memory_order_relaxed);
-  if (already_running) {
-    LOG(WARNING) << "DiTMaster is already running.";
+  if (running_.exchange(/*value=*/true, std::memory_order_relaxed)) {
     return;
   }
-
-  running_.store(true, std::memory_order_relaxed);
   loop_thread_ = std::thread([this]() {
     const auto timeout = absl::Milliseconds(500);
     while (!stopped_.load(std::memory_order_relaxed)) {

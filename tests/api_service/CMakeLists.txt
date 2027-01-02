@@ -97,17 +97,6 @@ cc_test(
     GTest::gtest_main
 )
 
-cc_test(
-  NAME
-    control_service_impl_test
-  NO_NPU_RUNTIME
-  SRCS
-    control_service_impl_test.cpp
-  DEPS
-    api_service
-    GTest::gtest_main
-)
-
 # Master construction needs a visible device and the normal NPU test runtime.
 cc_test(
   NAME

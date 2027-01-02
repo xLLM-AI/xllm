@@ -16,39 +16,26 @@ limitations under the License.
 
 #pragma once
 
-#include <memory>
+#include <cstdint>
 #include <string>
 
+#include "api_service/api_service_impl.h"
 #include "core/common/macros.h"
 #include "models.pb.h"
 
 namespace xllm {
 
-class MasterManager;
-
-class ModelsServiceImpl final {
+class ModelsServiceImpl final : public APIServiceImpl {
  public:
-  ModelsServiceImpl(std::vector<std::string> model_names,
-                    std::vector<std::string> model_repository_names,
-                    std::vector<std::string> model_versions,
-                    std::string model_path = "",
-                    int64_t max_model_len = 0,
-                    std::shared_ptr<MasterManager> master_manager = nullptr);
+  explicit ModelsServiceImpl(MasterManager& master_manager);
 
-  bool list_models(const proto::ModelListRequest* request,
-                   proto::ModelListResponse* response);
-  std::string list_model_versions();
+  void list_models(proto::ModelListResponse* response) const;
+  std::string list_model_versions() const;
 
  private:
   DISALLOW_COPY_AND_ASSIGN(ModelsServiceImpl);
 
-  std::vector<std::string> model_names_;
-  std::vector<std::string> model_repository_names_;
-  std::vector<std::string> model_versions_;
   uint32_t created_;
-  std::string model_path_;
-  int64_t max_model_len_;
-  std::shared_ptr<MasterManager> master_manager_;
 };
 
 }  // namespace xllm

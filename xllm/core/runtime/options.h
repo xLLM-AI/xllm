@@ -83,9 +83,6 @@ class Options {
 
   PROPERTY(bool, enable_return_embedding_modality_tags) = false;
 
-  // maximum processor cache item count (default 256; 0 disables)
-  PROPERTY(int64_t, max_processor_cache_items) = 256;
-
   // active linear-state slots. 0 derives capacity from the KV cache budget.
   PROPERTY(int64_t, max_linear_state_cache_slots) = 0;
 
@@ -106,7 +103,6 @@ class Options {
 
   Options for_draft() const;
   CacheNamespace cache_namespace() const;
-  Options& cache_namespace(CacheNamespace cache_namespace);
   void validate_shared_python_kv_cache(const ModelArgs& args) const;
   bool uses_single_rank_draft() const;
 

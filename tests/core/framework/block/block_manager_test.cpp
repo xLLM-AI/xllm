@@ -143,10 +143,7 @@ KVCacheManager::Options make_linear_state_pool_options(
   KVCacheManager::Options options;
   options.num_blocks(8).host_num_blocks(0).block_size(4).enable_prefix_cache(
       true);
-  // The EMBEDDING pool is sized directly by num_embedding_blocks and is only
-  // built under spec decode, so opt in here.
-  options.max_seqs_per_batch(0)
-      .num_embedding_blocks(4)
+  options.num_embedding_blocks(4)
       .num_speculative_tokens(1)
       .enable_linear_state(true)
       .linear_state_chunk_stride(4)
@@ -173,29 +170,26 @@ ModelArgs make_shared_cache_model_args() {
 
 void attach_model_layout(KVCacheCapacity& capacity,
                          const ModelArgs& args,
-                         int64_t block_size,
                          CacheLayoutOptions options = {}) {
-  options.block_size = block_size;
+  options.block_size = capacity.block_size();
+  options.kv_split_size = capacity.kv_split_size();
   capacity.model_layout(
       std::make_shared<const ModelCacheLayout>(args, options));
 }
 
-KVCacheCapacity make_shared_cache_capacity() {
+KVCacheCapacity make_shared_cache_capacity(int32_t kv_split_size = 1) {
   // Two banks mirror 32-byte Full slices: global group = 64 bytes.
   // Logical IDs and physical slabs have independent capacities.
   KVCacheCapacity capacity;
   capacity.n_blocks(53)
+      .kv_split_size(kv_split_size)
       .block_size(8)
       .num_linear_state_blocks(53)
       .linear_conv_state_len(1)
       .linear_ssm_checkpoint_stride(1)
       .shared_slot_bytes(64)
-      .shared_slab_count(12)
-      .shared_min_slab_count(5)
-      .shared_reserved_slab_count(2)
-      .shared_linear_state_slots(4);
-  attach_model_layout(
-      capacity, make_shared_cache_model_args(), /*block_size=*/8);
+      .cache_size_in_bytes(12 * 64);
+  attach_model_layout(capacity, make_shared_cache_model_args());
   return capacity;
 }
 
@@ -209,23 +203,19 @@ TEST_F(KVCacheManagerTest, GroupedFactoryBindsHistoryAndWindowGeometry) {
       .max_seq_len(64)
       .compress_ratios({1, 4, 128, 4});
   KVCacheCapacity capacity;
-  capacity.n_blocks(256).block_size(8).swa_count(32).c4_count(64).c128_count(2);
+  capacity.block_size(8).kv_split_size(2).swa_count(32);
   KVCacheManager::Options options;
-  // Logical stride includes KV split; the SWA ring uses physical rows.
-  options.num_blocks(256).block_size(16).model_id("grouped");
-  attach_model_layout(capacity, args, /*block_size=*/8);
+  attach_model_layout(capacity, args);
+  capacity.update_history_block_counts(256);
   auto result = KVCacheManagerFactory::create(
       capacity,
-      args,
-      /*world_size=*/1,
-      torch::kBFloat16,
       options,
       PrefillPolicy(/*max_batch_tokens=*/512,
                     /*chunk_tokens=*/512,
                     /*enable_chunked_prefill=*/false,
                     /*enable_fair_budget=*/false),
       /*transfer_coordinator=*/nullptr);
-  auto& pool = static_cast<KVCacheManager&>(*result.manager);
+  auto& pool = *result.manager;
   EXPECT_EQ(result.shape.key_cache_shape(), (std::vector<int64_t>{32, 64, 2}));
 
   Sequence sequence = make_sequence(/*index=*/0, std::vector<int32_t>(64, 7));
@@ -246,24 +236,20 @@ TEST_F(KVCacheManagerTest, GroupedFactoryKeepsV41SourceOwnershipAndPrefixGate) {
   KVCacheCapacity capacity;
   capacity.n_blocks(32).block_size(8).swa_count(32).c1_count(32).c2_count(16);
   KVCacheManager::Options options;
-  options.num_blocks(32).block_size(8).enable_prefix_cache(true);
   CacheLayoutOptions layout_options;
   layout_options.indexer_cache_dtype = "int8";
-  attach_model_layout(capacity, args, /*block_size=*/8, layout_options);
+  attach_model_layout(capacity, args, layout_options);
   auto result = KVCacheManagerFactory::create(
       capacity,
-      args,
-      /*world_size=*/1,
-      torch::kBFloat16,
       options,
       PrefillPolicy(/*max_batch_tokens=*/512,
                     /*chunk_tokens=*/512,
                     /*enable_chunked_prefill=*/false,
                     /*enable_fair_budget=*/false),
       /*transfer_coordinator=*/nullptr);
-  auto& pool = static_cast<KVCacheManager&>(*result.manager);
+  auto& pool = *result.manager;
   const auto partitions = build_grouped_cache_partitions(
-      options.model_id(), *capacity.model_layout(), options.block_size());
+      options.model_id(), *capacity.model_layout());
   ASSERT_EQ(partitions.size(), 3u);
   const auto* c1 = partitions[1].find_component(CacheComponentRole::KEY);
   const auto* c2 = partitions[2].find_component(CacheComponentRole::INDEX);
@@ -300,20 +286,17 @@ TEST_F(KVCacheManagerTest, GroupedFactoryPreservesWindowOnlyDraft) {
   KVCacheCapacity capacity;
   capacity.n_blocks(1).block_size(8).swa_count(16);
   KVCacheManager::Options options;
-  options.num_blocks(1).block_size(8).enable_prefix_cache(false);
-  attach_model_layout(capacity, args, /*block_size=*/8);
+  options.enable_prefix_cache(false);
+  attach_model_layout(capacity, args);
   auto result = KVCacheManagerFactory::create(
       capacity,
-      args,
-      /*world_size=*/1,
-      torch::kBFloat16,
       options,
       PrefillPolicy(/*max_batch_tokens=*/64,
                     /*chunk_tokens=*/64,
                     /*enable_chunked_prefill=*/false,
                     /*enable_fair_budget=*/false),
       /*transfer_coordinator=*/nullptr);
-  auto& pool = static_cast<KVCacheManager&>(*result.manager);
+  auto& pool = *result.manager;
   Sequence sequence = make_sequence(/*index=*/0, std::vector<int32_t>(16, 7));
   ASSERT_TRUE(pool.allocate(&sequence, /*num_tokens=*/16));
   EXPECT_EQ(sequence.kv_state().num_blocks(BlockType::SWA), 2u);
@@ -325,88 +308,29 @@ TEST_F(KVCacheManagerTest, GroupedFactoryPreservesWindowOnlyDraft) {
 TEST_F(KVCacheManagerTest,
        SharedFactoryRequiresChunkingAndAlignedStateCheckpoints) {
   KVCacheManager::Options options;
-  // A chunk may align to the capacity block without filling a KV-split block.
-  options.block_size(16)
-      .enable_linear_state(true)
-      .linear_state_chunk_stride(8)
-      .enable_prefix_cache(true);
-  const auto create_manager = [&options](bool enable_chunked_prefill) {
+  const auto capacity = make_shared_cache_capacity(/*kv_split_size=*/2);
+  const auto create_manager = [&](int64_t chunk, bool enable_chunked_prefill) {
     return KVCacheManagerFactory::create(
-        make_shared_cache_capacity(),
-        make_shared_cache_model_args(),
-        /*world_size=*/1,
-        torch::kBFloat16,
+        capacity,
         options,
         PrefillPolicy(/*max_batch_tokens=*/512,
-                      options.linear_state_chunk_stride(),
+                      chunk,
                       enable_chunked_prefill,
                       /*enable_fair_budget=*/false),
         /*transfer_coordinator=*/nullptr);
   };
-  auto result = create_manager(/*enable_chunked_prefill=*/true);
-  ASSERT_NE(result.manager, nullptr);
-  auto& pool = static_cast<KVCacheManager&>(*result.manager);
-  EXPECT_EQ(test::recurrent_capacity(pool).value().token_stride, 8u);
-  EXPECT_DEATH(create_manager(/*enable_chunked_prefill=*/false),
-               "requires block-aligned chunked");
-  options.linear_state_chunk_stride(12);
-  EXPECT_DEATH(create_manager(/*enable_chunked_prefill=*/true),
-               "must be a multiple of block_size");
-  options.linear_state_chunk_stride(-1);
-  auto automatic = create_manager(/*enable_chunked_prefill=*/true);
-  ASSERT_NE(automatic.manager, nullptr);
-  auto& automatic_pool = static_cast<KVCacheManager&>(*automatic.manager);
-  EXPECT_EQ(test::recurrent_capacity(automatic_pool).value().token_stride,
+  auto result = create_manager(8, true);
+  EXPECT_EQ(test::recurrent_capacity(*result.manager).value().token_stride, 8u);
+  EXPECT_DEATH(create_manager(8, false), "requires block-aligned chunked");
+  EXPECT_DEATH(create_manager(12, true), "must be a multiple of block_size");
+  auto automatic = create_manager(-1, true);
+  EXPECT_EQ(test::recurrent_capacity(*automatic.manager).value().token_stride,
             512u);
-}
 
-TEST_F(KVCacheManagerTest,
-       SharedFactoryAllowsUnusedPrefillSettingsWithoutStatePrefixes) {
   for (const bool is_decode : {false, true}) {
-    KVCacheManager::Options options;
-    options.block_size(8)
-        .enable_linear_state(true)
-        .enable_prefix_cache(is_decode)
-        .instance_is_decode(is_decode);
-    auto result = KVCacheManagerFactory::create(
-        make_shared_cache_capacity(),
-        make_shared_cache_model_args(),
-        /*world_size=*/1,
-        torch::kBFloat16,
-        options,
-        PrefillPolicy(/*max_batch_tokens=*/512,
-                      options.linear_state_chunk_stride(),
-                      /*enable_chunked_prefill=*/false,
-                      /*enable_fair_budget=*/false),
-        /*transfer_coordinator=*/nullptr);
-    ASSERT_NE(result.manager, nullptr);
+    options.enable_prefix_cache(is_decode).instance_is_decode(is_decode);
+    EXPECT_TRUE(create_manager(4, false).manager);
   }
-}
-
-TEST_F(KVCacheManagerTest, FactoryAllowsNonChunkedPrefillWithoutLinearState) {
-  KVCacheCapacity capacity;
-  capacity.n_blocks(64).block_size(4);
-  ModelArgs model_args;
-  model_args.model_type("test_model")
-      .n_layers(2)
-      .n_heads(1)
-      .n_kv_heads(1)
-      .head_dim(8);
-  KVCacheManager::Options options;
-  options.num_blocks(64).block_size(4).enable_prefix_cache(true);
-  attach_model_layout(capacity, model_args, /*block_size=*/4);
-  auto result = KVCacheManagerFactory::create(
-      capacity,
-      model_args,
-      /*world_size=*/1,
-      torch::kBFloat16,
-      options,
-      PrefillPolicy(/*max_batch_tokens=*/512,
-                    options.linear_state_chunk_stride(),
-                    /*enable_chunked_prefill=*/false,
-                    /*enable_fair_budget=*/false),
-      /*transfer_coordinator=*/nullptr);
-  ASSERT_NE(result.manager, nullptr);
 }
 
 TEST_F(KVCacheManagerTest,
@@ -414,7 +338,6 @@ TEST_F(KVCacheManagerTest,
   KVCacheCapacity capacity;
   capacity.n_blocks(16)
       .block_size(4)
-      .n_layers(4)
       .num_linear_state_blocks(8)
       .linear_ssm_checkpoint_stride(3)
       .linear_conv_state_len(5);
@@ -426,29 +349,21 @@ TEST_F(KVCacheManagerTest,
                     "linear_attention",
                     "linear_attention"});
   KVCacheManager::Options options;
-  options.num_blocks(16)
-      .block_size(4)
-      .model_id("target")
-      .enable_prefix_cache(false)
-      .enable_linear_state(true)
-      .num_speculative_tokens(2);
+  options.enable_prefix_cache(false).num_speculative_tokens(2);
   CacheLayoutOptions layout_options;
   layout_options.num_speculative_tokens = 2;
   layout_options.linear_ssm_checkpoint_stride =
       capacity.linear_ssm_checkpoint_stride();
-  attach_model_layout(capacity, args, /*block_size=*/4, layout_options);
+  attach_model_layout(capacity, args, layout_options);
   auto result = KVCacheManagerFactory::create(
       capacity,
-      args,
-      /*world_size=*/1,
-      torch::kBFloat16,
       options,
       PrefillPolicy(/*max_batch_tokens=*/128,
                     /*chunk_tokens=*/8,
                     /*enable_chunked_prefill=*/true,
                     /*enable_fair_budget=*/false),
       /*transfer_coordinator=*/nullptr);
-  auto& pool = static_cast<KVCacheManager&>(*result.manager);
+  auto& pool = *result.manager;
   EXPECT_EQ(test::recurrent_capacity(pool).value().token_stride, 8u);
   EXPECT_EQ(result.shape.conv_cache_shape().front(), 8);
   EXPECT_EQ(result.shape.ssm_cache_shape().front(), 24);
@@ -476,27 +391,24 @@ TEST_F(KVCacheManagerTest,
 
 TEST_F(KVCacheManagerTest, QwenDraftFullLayerOverridesTargetInterval) {
   KVCacheCapacity capacity;
-  capacity.n_blocks(16).block_size(4).n_layers(1);
+  capacity.n_blocks(16).block_size(4);
   ModelArgs args = make_shared_cache_model_args();
   args.model_type("qwen3_5_mtp")
       .n_layers(1)
       .full_attention_interval(4)
       .layer_types({"full_attention"});
   KVCacheManager::Options options;
-  options.num_blocks(16).block_size(4).model_id("target::mtp_draft");
-  attach_model_layout(capacity, args, /*block_size=*/4);
+  options.model_id("target::mtp_draft");
+  attach_model_layout(capacity, args);
   auto result = KVCacheManagerFactory::create(
       capacity,
-      args,
-      /*world_size=*/1,
-      torch::kBFloat16,
       options,
       PrefillPolicy(/*max_batch_tokens=*/128,
                     /*chunk_tokens=*/8,
                     /*enable_chunked_prefill=*/false,
                     /*enable_fair_budget=*/false),
       /*transfer_coordinator=*/nullptr);
-  auto& pool = static_cast<KVCacheManager&>(*result.manager);
+  auto& pool = *result.manager;
   const auto snapshot = pool.capacity_snapshot(/*dp_rank=*/0);
   ASSERT_TRUE(snapshot.has_value());
   ASSERT_EQ(snapshot->partitions.size(), 1u);
@@ -512,17 +424,14 @@ TEST_F(KVCacheManagerTest, QwenDraftFullLayerOverridesTargetInterval) {
 
 TEST_F(KVCacheManagerTest, PagedPartitionKeepsSplitStrideAndPoolAccounting) {
   KVCacheCapacity capacity;
-  capacity.n_blocks(16).block_size(4).n_layers(2);
+  capacity.n_blocks(16).block_size(4).kv_split_size(2);
   ModelArgs args;
   args.n_layers(2).n_heads(2).n_kv_heads(2).head_dim(16);
   KVCacheManager::Options options;
-  options.num_blocks(16).block_size(8).model_id("target");
-  attach_model_layout(capacity, args, /*block_size=*/4);
+  options.model_id("target");
+  attach_model_layout(capacity, args);
   auto result = KVCacheManagerFactory::create(
       capacity,
-      args,
-      /*world_size=*/1,
-      torch::kBFloat16,
       options,
       PrefillPolicy(/*max_batch_tokens=*/512,
                     /*chunk_tokens=*/128,
@@ -530,7 +439,7 @@ TEST_F(KVCacheManagerTest, PagedPartitionKeepsSplitStrideAndPoolAccounting) {
                     /*enable_fair_budget=*/false),
       /*transfer_coordinator=*/nullptr,
       /*dp_size=*/2);
-  auto& pool = static_cast<KVCacheManager&>(*result.manager);
+  auto& pool = *result.manager;
   EXPECT_EQ(pool.model_id(), "target");
   EXPECT_EQ(pool.block_size(), 8);
   const KVCacheShape expected_shape(capacity, args, /*world_size=*/1);
@@ -578,11 +487,7 @@ TEST_F(KVCacheManagerTest, MlaKeepsComponentsInOneHistoryPartition) {
   for (const bool packed_mla : {false, true}) {
     SCOPED_TRACE(packed_mla);
     KVCacheCapacity capacity;
-    capacity.n_blocks(16)
-        .block_size(128)
-        .n_layers(4)
-        .enable_mla_kv_cache_quant(packed_mla)
-        .enable_indexer_cache_quant(true);
+    capacity.n_blocks(16).block_size(128);
     ModelArgs args;
     args.model_type("glm_moe_dsa")
         .n_layers(4)
@@ -594,23 +499,19 @@ TEST_F(KVCacheManagerTest, MlaKeepsComponentsInOneHistoryPartition) {
         .index_topk(8)
         .index_topk_pattern("FSFS");
     KVCacheManager::Options options;
-    options.num_blocks(16).block_size(128).model_id("target");
     CacheLayoutOptions layout_options;
     layout_options.kv_cache_dtype = packed_mla ? "int8" : "auto";
     layout_options.indexer_cache_dtype = "int8";
-    attach_model_layout(capacity, args, /*block_size=*/128, layout_options);
+    attach_model_layout(capacity, args, layout_options);
     auto result = KVCacheManagerFactory::create(
         capacity,
-        args,
-        /*world_size=*/1,
-        torch::kBFloat16,
         options,
         PrefillPolicy(/*max_batch_tokens=*/512,
                       /*chunk_tokens=*/128,
                       /*enable_chunked_prefill=*/false,
                       /*enable_fair_budget=*/false),
         /*transfer_coordinator=*/nullptr);
-    auto& pool = static_cast<KVCacheManager&>(*result.manager);
+    auto& pool = *result.manager;
     const auto snapshot = pool.capacity_snapshot(/*dp_rank=*/0);
     ASSERT_TRUE(snapshot.has_value());
     ASSERT_EQ(snapshot->partitions.size(), 1u);
@@ -648,17 +549,12 @@ TEST_F(KVCacheManagerTest, GlmMtpTailOnlyUsesCheckpointStateWithoutSsmRows) {
   KVCacheCapacity capacity;
   capacity.n_blocks(16)
       .block_size(8)
-      .n_layers(1)
       .num_linear_state_blocks(8)
       .linear_ssm_checkpoint_stride(5)
       .kpool_layout(KPoolCacheLayout::COMPRESSED_WITH_TAIL)
       .kpool_tail_len(9);
   KVCacheManager::Options options;
-  options.num_blocks(16)
-      .block_size(8)
-      .model_id("target::mtp_draft")
-      .enable_prefix_cache(true)
-      .enable_linear_state(true);
+  options.model_id("target::mtp_draft");
   CacheLayoutOptions layout_options;
   layout_options.block_size = 8;
   layout_options.kpool_layout = KPoolCacheLayout::COMPRESSED_WITH_TAIL;
@@ -668,16 +564,13 @@ TEST_F(KVCacheManagerTest, GlmMtpTailOnlyUsesCheckpointStateWithoutSsmRows) {
       std::make_shared<const ModelCacheLayout>(std::move(model_layout)));
   auto result = KVCacheManagerFactory::create(
       capacity,
-      args,
-      /*world_size=*/1,
-      torch::kBFloat16,
       options,
       PrefillPolicy(/*max_batch_tokens=*/128,
                     /*chunk_tokens=*/16,
                     /*enable_chunked_prefill=*/true,
                     /*enable_fair_budget=*/false),
       /*transfer_coordinator=*/nullptr);
-  auto& pool = static_cast<KVCacheManager&>(*result.manager);
+  auto& pool = *result.manager;
   const auto recurrent = test::recurrent_capacity(pool);
   ASSERT_TRUE(recurrent.has_value());
   EXPECT_EQ(recurrent->partition_id.model_id, "target::mtp_draft");
@@ -702,86 +595,14 @@ TEST_F(KVCacheManagerTest, GlmMtpTailOnlyUsesCheckpointStateWithoutSsmRows) {
 
 #endif
 
-TEST(KVCacheManagerFactoryTest,
-     ValidatesVirtualMemoryHostOffloadProviderBeforeAllocation) {
-  KVCacheCapacity capacity;
-  capacity.n_blocks(64).block_size(4);
-  ModelArgs model_args;
-  model_args.model_type("test_model")
-      .n_layers(2)
-      .n_heads(1)
-      .n_kv_heads(1)
-      .head_dim(8);
-  KVCacheManager::Options options;
-  options.enable_vmm_kvcache(true).enable_host_offload(true);
-  HostCacheValidationOptions host_options;
-  host_options.host_blocks_factor = 2.0;
-
-  attach_model_layout(capacity, model_args, /*block_size=*/4);
-  EXPECT_DEATH(KVCacheManagerFactory::create(
-                   capacity,
-                   model_args,
-                   /*world_size=*/1,
-                   torch::kBFloat16,
-                   options,
-                   PrefillPolicy(/*max_batch_tokens=*/512,
-                                 options.linear_state_chunk_stride(),
-                                 /*enable_chunked_prefill=*/true,
-                                 /*enable_fair_budget=*/false),
-                   /*transfer_coordinator=*/nullptr,
-                   /*dp_size=*/1,
-                   host_options),
-               "current platform has no host KV offload");
-}
-
-TEST(KVCacheManagerFactoryTest,
-     ValidatesVirtualMemoryHostOffloadPrefixCacheBeforeAllocation) {
-  KVCacheCapacity capacity;
-  capacity.n_blocks(64).block_size(4);
-  ModelArgs model_args;
-  model_args.model_type("test_model")
-      .n_layers(2)
-      .n_heads(1)
-      .n_kv_heads(1)
-      .head_dim(8);
-  KVCacheManager::Options options;
-  options.enable_vmm_kvcache(true).enable_host_offload(true);
-  HostCacheValidationOptions host_options;
-  host_options.host_blocks_factor = 2.0;
-  host_options.supports_host_kv_offload = true;
-  host_options.enable_prefix_cache = false;
-
-  attach_model_layout(capacity, model_args, /*block_size=*/4);
-  EXPECT_DEATH(KVCacheManagerFactory::create(
-                   capacity,
-                   model_args,
-                   /*world_size=*/1,
-                   torch::kBFloat16,
-                   options,
-                   PrefillPolicy(/*max_batch_tokens=*/512,
-                                 options.linear_state_chunk_stride(),
-                                 /*enable_chunked_prefill=*/true,
-                                 /*enable_fair_budget=*/false),
-                   /*transfer_coordinator=*/nullptr,
-                   /*dp_size=*/1,
-                   host_options),
-               "prefix caching is disabled");
-}
-
 TEST_F(KVCacheManagerTest, SharedFactorySeparatesLogicalIdsAndPhysicalBudget) {
   KVCacheManager::Options options;
-  options.block_size(8)
-      .enable_linear_state(true)
-      .linear_state_chunk_stride(4)
-      .enable_prefix_cache(false);
+  options.enable_prefix_cache() = false;
   auto result = KVCacheManagerFactory::create(
       make_shared_cache_capacity(),
-      make_shared_cache_model_args(),
-      /*world_size=*/1,
-      torch::kBFloat16,
       options,
       PrefillPolicy(/*max_batch_tokens=*/512,
-                    options.linear_state_chunk_stride(),
+                    /*requested_chunk_tokens=*/4,
                     /*enable_chunked_prefill=*/true,
                     /*enable_fair_budget=*/false),
       /*transfer_coordinator=*/nullptr);
@@ -801,20 +622,14 @@ TEST_F(KVCacheManagerTest, SharedFactorySeparatesLogicalIdsAndPhysicalBudget) {
 
 TEST_F(KVCacheManagerTest, SharedFactoryAccountsForTypedSlabFragmentation) {
   KVCacheManager::Options options;
-  options.block_size(8)
-      .enable_linear_state(true)
-      .linear_state_chunk_stride(4)
-      .enable_prefix_cache(false);
+  options.enable_prefix_cache() = false;
   KVCacheCapacity capacity = make_shared_cache_capacity();
-  capacity.shared_slab_count(5);
+  capacity.cache_size_in_bytes(5 * 64);
   auto result = KVCacheManagerFactory::create(
       capacity,
-      make_shared_cache_model_args(),
-      /*world_size=*/1,
-      torch::kBFloat16,
       options,
       PrefillPolicy(/*max_batch_tokens=*/512,
-                    options.linear_state_chunk_stride(),
+                    /*requested_chunk_tokens=*/4,
                     /*enable_chunked_prefill=*/true,
                     /*enable_fair_budget=*/false),
       /*transfer_coordinator=*/nullptr);
@@ -840,24 +655,18 @@ TEST_F(KVCacheManagerTest, SharedFactoryAccountsForTypedSlabFragmentation) {
 
 TEST(KVCacheManagerFactoryTest, RejectsSharedStorageCostMismatch) {
   KVCacheManager::Options options;
-  options.block_size(8)
-      .enable_linear_state(true)
-      .linear_state_chunk_stride(4)
-      .enable_prefix_cache(false);
+  options.enable_prefix_cache() = false;
   auto capacity = make_shared_cache_capacity();
-  capacity.shared_linear_state_slots(3);
+  capacity.cache_size_in_bytes(capacity.cache_size_in_bytes() + 1);
   EXPECT_DEATH(KVCacheManagerFactory::create(
                    capacity,
-                   make_shared_cache_model_args(),
-                   /*world_size=*/1,
-                   torch::kBFloat16,
                    options,
                    PrefillPolicy(/*max_batch_tokens=*/512,
-                                 options.linear_state_chunk_stride(),
+                                 /*requested_chunk_tokens=*/4,
                                  /*enable_chunked_prefill=*/true,
                                  /*enable_fair_budget=*/false),
                    /*transfer_coordinator=*/nullptr),
-               "num_linear_groups");
+               "bytes_used");
 }
 
 TEST(BlockManagerTest, Basic) {
@@ -1082,44 +891,11 @@ TEST_F(KVCacheManagerTest, DeallocateReleasesSingleBlockId) {
   EXPECT_EQ(seq2.get_embedding_block_id(), id1);
 }
 
-TEST_F(KVCacheManagerTest, EmbeddingBlockCapacityUsesNumEmbeddingBlocks) {
-  KVCacheManager::Options options;
-  // The EMBEDDING pool is sized directly by num_embedding_blocks (id 0 is
-  // reserved for padding, so 5 exposes 4 usable ids for the 4 sequences).
-  options.num_blocks(16)
-      .host_num_blocks(0)
-      .block_size(1)
-      .enable_prefix_cache(false)
-      .max_seqs_per_batch(4);
-  options.num_embedding_blocks(5)
-      .num_speculative_tokens(1)
-      .enable_linear_state(true)
-      .linear_state_chunk_stride(4)
-      .linear_state_num_slots(64);
-  KVCacheManager pool(options, /*dp_size=*/1);
-
-  constexpr size_t kSequenceCount = 4;
-  std::vector<std::unique_ptr<Sequence>> sequences;
-  sequences.reserve(kSequenceCount);
-  for (size_t i = 0; i < kSequenceCount; ++i) {
-    auto sequence = std::unique_ptr<Sequence>(
-        new Sequence(make_sequence(i, /*prompt_tokens=*/{1})));
-    EXPECT_TRUE(pool.allocate(sequence.get()));
-    EXPECT_TRUE(sequence->get_embedding_block_id() >= 0);
-    sequences.push_back(std::move(sequence));
-  }
-}
-
 TEST_F(KVCacheManagerTest, AllocateKvFailureRollsBackSingleBlock) {
   KVCacheManager::Options options;
   options.num_blocks(3).host_num_blocks(0).block_size(1).enable_prefix_cache(
       false);
-  // id 0 is reserved for padding, so capacity 3 exposes 2 usable single-block
-  // ids, enough for the two sequences allocated after the rollback. Zero out
-  // max_seqs_per_batch so num_embedding_blocks alone drives the EMBEDDING pool
-  // size.
-  options.max_seqs_per_batch(0)
-      .num_embedding_blocks(3)
+  options.num_embedding_blocks(3)
       .num_speculative_tokens(1)
       .enable_linear_state(true)
       .linear_state_chunk_stride(4)
@@ -1141,15 +917,11 @@ TEST_F(KVCacheManagerTest, AllocateKvFailureRollsBackSingleBlock) {
   EXPECT_TRUE(seq2.get_embedding_block_id() >= 0);
 }
 
-TEST_F(KVCacheManagerTest, SingleBlockCapacityCanBeLowerThanMaxSeqs) {
+TEST_F(KVCacheManagerTest, EmbeddingBlockCapacityUsesNumEmbeddingBlocks) {
   KVCacheManager::Options options;
-  // The EMBEDDING pool is sized directly by num_embedding_blocks, independent
-  // of max_seqs_per_batch. id 0 is reserved for padding, so 4 exposes 3 usable
-  // ids -- a deliberately smaller pool than the scheduler's max_seqs view.
   options.num_blocks(16)
       .host_num_blocks(0)
       .block_size(1)
-      .max_seqs_per_batch(0)
       .num_embedding_blocks(4)
       .enable_prefix_cache(false);
   options.num_speculative_tokens(1)
@@ -1176,13 +948,9 @@ TEST_F(KVCacheManagerTest, SingleBlockCapacityCanBeLowerThanMaxSeqs) {
 
 TEST_F(KVCacheManagerTest, DpRankSelectionSkipsExhaustedSingleBlockPool) {
   KVCacheManager::Options options;
-  // id 0 is reserved for padding, so capacity 2 exposes 1 usable block per
-  // rank. Zero out max_seqs_per_batch so num_embedding_blocks alone drives the
-  // EMBEDDING pool size.
   options.num_blocks(16)
       .host_num_blocks(0)
       .block_size(1)
-      .max_seqs_per_batch(0)
       .num_embedding_blocks(2)
       .enable_prefix_cache(false);
   options.num_speculative_tokens(1)
@@ -1198,30 +966,6 @@ TEST_F(KVCacheManagerTest, DpRankSelectionSkipsExhaustedSingleBlockPool) {
   Sequence seq1 = make_sequence(1, /*prompt_tokens=*/{2});
   ASSERT_TRUE(pool.allocate(&seq1));
   EXPECT_EQ(seq1.dp_rank(), 1);
-}
-
-TEST_F(KVCacheManagerTest, SingleBlockExhaustionBehavesLikeKvBlockExhaustion) {
-  KVCacheManager::Options options;
-  // id 0 is reserved for padding, so capacity 2 exposes 1 usable block per
-  // rank. Zero out max_seqs_per_batch so num_embedding_blocks alone drives the
-  // EMBEDDING pool size.
-  options.num_blocks(16)
-      .host_num_blocks(0)
-      .block_size(1)
-      .max_seqs_per_batch(0)
-      .num_embedding_blocks(2)
-      .enable_prefix_cache(false);
-  options.num_speculative_tokens(1)
-      .enable_linear_state(true)
-      .linear_state_chunk_stride(4)
-      .linear_state_num_slots(64);
-  KVCacheManager pool(options, /*dp_size=*/2);
-
-  Sequence seq0 = make_sequence(0, /*prompt_tokens=*/{1});
-  Sequence seq1 = make_sequence(1, /*prompt_tokens=*/{2});
-  ASSERT_TRUE(pool.allocate(&seq0));
-  ASSERT_TRUE(pool.allocate(&seq1));
-
   Sequence retry = make_sequence(2, /*prompt_tokens=*/{3});
   EXPECT_FALSE(pool.allocate(&retry));
   const int32_t retry_dp_rank = retry.dp_rank();

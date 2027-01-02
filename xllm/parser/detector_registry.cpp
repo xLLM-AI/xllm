@@ -116,7 +116,7 @@ std::string DetectorRegistry::get_parser_name_by_model_type(
   if (it != auto_paser_map.end()) {
     return it->second;
   }
-  LOG(FATAL) << "Unsupported model type for reasoning parser: " << model_type
+  LOG(ERROR) << "Unsupported model type for reasoning parser: " << model_type
              << ". Supported model types are: "
              << get_auto_paser_map_supported();
   return "";

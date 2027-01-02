@@ -457,7 +457,8 @@ std::pair<Status, std::string> normalize_openai_request(
     const std::string& default_model,
     std::string* error_param,
     bool* schema_error,
-    std::string* model) {
+    std::string* model,
+    bool* multimodal_embedding) {
   bool local_schema_error = true;
   bool& is_schema_error =
       schema_error != nullptr ? *schema_error : local_schema_error;
@@ -467,6 +468,13 @@ std::pair<Status, std::string> normalize_openai_request(
   }
   try {
     auto json = nlohmann::json::parse(body);
+    if (endpoint == OpenAIEndpoint::EMBEDDING && multimodal_embedding) {
+      *multimodal_embedding =
+          json.contains(/*key=*/"messages") && !json.contains(/*key=*/"input");
+      if (*multimodal_embedding) {
+        endpoint = OpenAIEndpoint::MM_EMBEDDING;
+      }
+    }
     if (!json.is_object()) {
       return {invalid("Request body must be a JSON object."), ""};
     }

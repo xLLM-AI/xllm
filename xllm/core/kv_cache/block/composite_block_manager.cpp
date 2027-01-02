@@ -727,7 +727,8 @@ bool CompositeBlockManager::allocate_sequence(Sequence* seq,
       auto& leaf = *partitions_.at(id).leaf;
       if (growth.optional_output) {
         optional_output = &growth;
-      } else if (growth.reservation.size()) {
+      } else if (leaf.options().virtual_block_pool() &&
+                 growth.reservation.size()) {
         mappings.emplace_back(leaf, growth.reservation, growth.expired);
       }
     }

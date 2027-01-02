@@ -159,24 +159,19 @@ class RecordingProfileEngine final : public Engine {
     options.num_blocks(/*num_blocks=*/64)
         .block_size(/*block_size=*/4)
         .enable_prefix_cache(enable_prefix_cache)
-        .max_seqs_per_batch(/*max_seqs_per_batch=*/8)
         .enable_linear_state(linear_attention)
         .linear_state_chunk_stride(4)
         .linear_state_num_slots(16)
         .num_embedding_blocks(16)
         .num_speculative_tokens(num_speculative_tokens)
         .instance_is_decode(role == InstanceRole::DECODE);
-    block_manager_ = std::make_unique<KVCacheManager>(options, dp_size);
-    observed_batches_.reserve(options.max_seqs_per_batch());
-    observed_token_lengths_.reserve(options.max_seqs_per_batch());
-    observed_kv_capacities_.reserve(options.max_seqs_per_batch());
-    observed_bootstrap_embeddings_.reserve(options.max_seqs_per_batch());
-    model_args_.vocab_size(128)
+    kv_cache_manager_ = std::make_unique<KVCacheManager>(options, dp_size);
+    args_.vocab_size(128)
         .eos_token_id(2)
         .max_position_embeddings(16)
         .hidden_size(8);
     if (linear_attention) {
-      model_args_.model_type("qwen3_5_moe_text")
+      args_.model_type("qwen3_5_moe_text")
           .layer_types({"linear_attention"})
           .max_position_embeddings(64);
     }
@@ -219,7 +214,8 @@ class RecordingProfileEngine final : public Engine {
   std::vector<RawForwardOutput> collect_step_outputs(
       const BatchGroup& batches) {
     EXPECT_EQ(pending_steps_, 1);
-    const std::vector<size_t> used_blocks = block_manager_->num_used_blocks();
+    const std::vector<size_t> used_blocks =
+        kv_cache_manager_->num_used_blocks();
     for (const Batch& batch : batches) {
       for (const Sequence* sequence : batch.get_sequences()) {
         EXPECT_GT(used_blocks[sequence->dp_rank()], 0);
@@ -229,18 +225,10 @@ class RecordingProfileEngine final : public Engine {
     return std::vector<RawForwardOutput>(batches.size());
   }
 
-  KVCacheManager* kv_cache_manager() const override {
-    return block_manager_.get();
-  }
-
-  const ModelArgs& model_args() const override { return model_args_; }
-
-  void set_encoder_embedding_mode() {
-    model_args_.encoder_embedding_mode(true);
-  }
+  void set_encoder_embedding_mode() { args_.encoder_embedding_mode(true); }
 
   void set_max_context_len(int32_t max_context_len) {
-    model_args_.max_position_embeddings(max_context_len);
+    args_.max_position_embeddings(max_context_len);
   }
 
   void reset_profile_markers() { all_requests_marked_ = true; }
@@ -266,8 +254,6 @@ class RecordingProfileEngine final : public Engine {
   int32_t decode_sequences() const { return decode_sequences_; }
 
  private:
-  std::unique_ptr<KVCacheManager> block_manager_;
-  ModelArgs model_args_;
   bool all_requests_marked_ = true;
   bool overlap_ = false;
   bool linear_attention_ = false;
@@ -888,8 +874,7 @@ TEST(GraphWarmupTest, PresetDpRankControlsBlockAllocation) {
   KVCacheManager::Options options;
   options.num_blocks(/*num_blocks=*/8)
       .block_size(/*block_size=*/2)
-      .enable_prefix_cache(/*enable_prefix_cache=*/false)
-      .max_seqs_per_batch(/*max_seqs_per_batch=*/4);
+      .enable_prefix_cache(/*enable_prefix_cache=*/false);
   KVCacheManager pool(options, /*dp_size=*/2);
   Sequence sequence = make_sequence(/*index=*/0, /*tokens=*/{1, 2, 3});
   sequence.set_dp_rank(/*dp_rank=*/1);

@@ -32,6 +32,7 @@ namespace py = pybind11;
 #include <span>
 #include <string>
 
+#include "api_service/stream_output_parser.h"
 #include "core/common/instance_name.h"
 #include "core/common/native_library.h"
 #include "core/common/prefill_policy.h"
@@ -201,8 +202,6 @@ Options create_options(const std::string& instance_name, bool is_local) {
       .etcd_namespace(distributed_config.etcd_namespace())
       .enable_service_routing(distributed_config.enable_service_routing() ||
                               disagg_pd_config.enable_disagg_pd())
-      .tool_call_parser(model_config.tool_call_parser())
-      .reasoning_parser(model_config.reasoning_parser())
       .priority_strategy(scheduler_config.priority_strategy())
       .host_blocks_factor(kv_cache_store_config.host_blocks_factor())
       .enable_fabric_host_kv(kv_cache_store_config.enable_fabric_host_kv())
@@ -362,10 +361,9 @@ std::optional<Options> prepare_server_options(const ResolvedModel& model) {
   ServiceConfig& service_config = ServiceConfig::get_instance();
   ExecutionConfig& execution_config = ExecutionConfig::get_instance();
 
-  const std::string local_ip = net::get_local_ip_addr();
   if (service_config.host().empty()) {
     // set the host to the local IP when the host is empty
-    service_config.host(local_ip);
+    service_config.host(net::get_local_ip_addr());
   }
 
   const std::string master_ip =
@@ -387,15 +385,6 @@ std::optional<Options> prepare_server_options(const ResolvedModel& model) {
   // validate config before creating master
   validate_config(model);
 
-#if defined(USE_NPU)
-  {
-    py::gil_scoped_acquire gil;
-    if (!initialize_npu_startup()) {
-      return std::nullopt;
-    }
-  }
-#endif
-
   if (distributed_config.node_rank() == 0 &&
       execution_config.random_seed() < 0) {
     execution_config.random_seed(std::random_device{}() % (1 << 30));
@@ -405,6 +394,20 @@ std::optional<Options> prepare_server_options(const ResolvedModel& model) {
       service_config.host() + ":" + std::to_string(service_config.port()),
       is_local);
   options.multimodal(model.multimodal);
+
+  if (!model.model_type.empty() &&
+      !resolve_model_parsers(model.model_type, options)) {
+    return std::nullopt;
+  }
+
+#if defined(USE_NPU)
+  {
+    py::gil_scoped_acquire gil;
+    if (!initialize_npu_startup()) {
+      return std::nullopt;
+    }
+  }
+#endif
 
   InstanceName::name()->set_name(options.instance_name().value_or(""));
 

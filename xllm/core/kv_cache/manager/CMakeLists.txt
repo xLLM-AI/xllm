@@ -84,5 +84,5 @@ cc_library(
     :kv_cache_manager
     :kv_cache
     :static_kv_tensor_allocator
-    :distributed_vmm_coordinator
+    :vmm_kv_page_allocator_impl
 )

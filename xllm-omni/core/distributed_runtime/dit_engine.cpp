@@ -93,8 +93,8 @@ DiTEngine::DiTEngine(const xllm::runtime::Options& options,
               << ", replicas=" << encoder_replicas_;
   }
 
-  CHECK(workers_->init_model(
-      options.model_path(), options.random_seed(), xllm::MasterStatus::WAKEUP))
+  CHECK(workers_->init_model(options,
+                             /*master_status=*/xllm::MasterStatus::WAKEUP))
       << "Failed to initialize DiT model from " << options.model_path();
 }
 

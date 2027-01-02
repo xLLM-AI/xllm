@@ -19,8 +19,6 @@ limitations under the License.
 
 namespace xllm {
 
-Status RateLimiter::acquire() { return acquire(1); }
-
 Status RateLimiter::acquire(int32_t num_requests) {
   if (num_requests <= 0) {
     return Status(StatusCode::INVALID_ARGUMENT,

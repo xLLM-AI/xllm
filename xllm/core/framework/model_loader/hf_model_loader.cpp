@@ -27,6 +27,7 @@ limitations under the License.
 
 #include <algorithm>
 #include <boost/algorithm/string.hpp>
+#include <boost/endian/conversion.hpp>
 #include <charconv>
 #include <filesystem>
 #include <fstream>
@@ -196,34 +197,47 @@ std::vector<std::unique_ptr<StateDict>>& HFModelLoader::get_state_dicts() {
 }
 
 int64_t HFModelLoader::get_total_weight_size() const {
-  // find the index json file
   std::string index_json_path;
   for (const auto& entry :
        std::filesystem::directory_iterator(model_weights_path_)) {
-    if (absl::EndsWith(entry.path().string(), ".index.json")) {
+    if (absl::EndsWith(entry.path().string(), /*suffix=*/".index.json")) {
       index_json_path = entry.path().string();
       break;
     }
   }
 
+  int64_t result;
   if (index_json_path.empty()) {
-    LOG(ERROR) << "Failed to find .index.json file in " << model_weights_path_;
-    return -1;
+    if (model_weights_files_.size() != 1) {
+      LOG(ERROR) << "Missing shard index in " << model_weights_path_;
+      return -1;
+    }
+    const auto& path = model_weights_files_.front();
+    ScopedMmap file;
+    if (!file.map_read_only(path)) {
+      return -1;
+    }
+    // Safetensors prefixes its JSON header with a little-endian uint64.
+    const auto header = file.size() >= sizeof(uint64_t)
+                            ? boost::endian::load_little_u64(file.data())
+                            : 0;
+    if (header == 0 || header >= file.size() - sizeof(uint64_t)) {
+      LOG(ERROR) << "Invalid safetensors header size in " << path;
+      return -1;
+    }
+    result = file.size() - sizeof(uint64_t) - header;
+  } else {
+    JsonReader reader;
+    if (!reader.parse(index_json_path)) {
+      LOG(ERROR) << "Failed to parse shard index " << index_json_path;
+      return -1;
+    }
+    result = reader.value<int64_t>(/*key=*/"metadata.total_size").value_or(0);
+    if (result <= 0) {
+      LOG(ERROR) << "Invalid metadata.total_size in " << index_json_path;
+      return -1;
+    }
   }
-
-  JsonReader reader;
-  if (!reader.parse(index_json_path)) {
-    LOG(ERROR) << "Failed to parse json file " << index_json_path;
-    return -1;
-  }
-
-  auto total_size = reader.value<int64_t>("metadata.total_size");
-  if (!total_size.has_value()) {
-    LOG(ERROR) << "Failed to find metadata.total_size in " << index_json_path;
-    return -1;
-  }
-
-  int64_t result = total_size.value();
 
   // When tie_word_embeddings is true, lm_head shares weight with word_embedding
   // in the checkpoint, but we need to allocate memory for both during

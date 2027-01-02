@@ -32,7 +32,7 @@ class MooncakeKVTransferBase : public KVTransfer {
       std::unique_ptr<MooncakeKVTransferEngine> engine);
   ~MooncakeKVTransferBase() override = default;
 
-  void initialize() override;
+  bool initialize() override;
 
   void configure_cache_layout(const ParallelArgs& parallel_args,
                               const ModelCacheLayout& model_layout,
@@ -96,10 +96,12 @@ class MooncakeKVTransferDefault final : public MooncakeKVTransferBase {
     int64_t buf_id;
     KVCacheTensorRole role;
     int32_t group_id;
+    uint64_t prefill_id_ = 0;
   };
 
   using BufLayout = std::vector<std::vector<RegisteredBufferDesc>>;
 
+  int64_t registered_buffers_ = 0;
   BufLayout main_layout_;
   BufLayout spec_layout_;
 };

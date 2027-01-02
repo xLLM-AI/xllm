@@ -15,6 +15,7 @@ limitations under the License.
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <map>
 #include <string>
@@ -101,6 +102,7 @@ class WorkerCacheLayoutManifest final {
     return layout_family.ends_with(kVirtualPageRangeSuffix);
   }
   bool supports_version(uint32_t version) const;
+  bool owns_layer(CacheNamespace ns, size_t layer_id) const;
   Status validate_peer(const WorkerCacheLayoutManifest& peer) const;
   // Only project a private handshake snapshot, never the registered layout.
   bool select_version(uint32_t version);

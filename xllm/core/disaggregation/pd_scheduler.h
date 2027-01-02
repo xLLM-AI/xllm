@@ -23,7 +23,6 @@ limitations under the License.
 #include <optional>
 #include <string>
 #include <thread>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -48,13 +47,6 @@ inline constexpr int32_t kDecodeAddNewPromptTooLongStatusCode = 413;
 class PDScheduler : public ContinuousScheduler<> {
  public:
   template <typename TargetEngine>
-    requires requires(TargetEngine* engine, BatchGroup& batch) {
-      static_cast<Engine*>(engine);
-      { engine->step(batch) } -> std::same_as<ForwardOutput>;
-      {
-        engine->collect_step_outputs(batch)
-      } -> std::same_as<std::vector<RawForwardOutput>>;
-    }
   PDScheduler(
       TargetEngine* engine,
       const Options& options,
@@ -122,31 +114,10 @@ class PDScheduler : public ContinuousScheduler<> {
   void get_latency_metrics(std::vector<int64_t>& ttft,
                            std::vector<int64_t>& tbt) override;
 
-  bool link_instance(const std::string& instance_name,
-                     const std::vector<uint64_t>& cluster_ids,
-                     const std::vector<std::string>& addrs,
-                     const std::vector<uint16_t>& ports,
-                     const int32_t dp_size,
-                     const int32_t src_kv_split_size);
-
-  bool unlink_instance(const std::string& instance_name,
-                       const std::vector<uint64_t>& cluster_ids,
-                       const std::vector<std::string>& addrs,
-                       const std::vector<uint16_t>& ports,
-                       const int32_t dp_size,
-                       const int32_t src_kv_split_size);
-
  protected:
   friend class PDServiceImpl;
 
   template <typename TargetEngine>
-    requires requires(TargetEngine* engine, BatchGroup& batch) {
-      static_cast<Engine*>(engine);
-      { engine->step(batch) } -> std::same_as<ForwardOutput>;
-      {
-        engine->collect_step_outputs(batch)
-      } -> std::same_as<std::vector<RawForwardOutput>>;
-    }
   PDScheduler(
       TargetEngine* engine,
       const Options& options,
@@ -212,10 +183,6 @@ class PDScheduler : public ContinuousScheduler<> {
   ThreadPool prefill_threadpool_{/*num_threads=*/1,
                                  /*cpu_binding=*/false,
                                  /*pool_name=*/"PDScheduler.prefill"};
-
-  // Lock for multi-threaded read-write linked instances
-  std::mutex linked_instances_mutex_;
-  std::unordered_set<std::string> linked_instance_;
 
   std::string server_name_;
 };

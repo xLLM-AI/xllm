@@ -1677,7 +1677,6 @@ TEST(BatchTest, JsonObjectErrorDiscardsFailedMmEmbeddingWithoutRowShift) {
 TEST(BatchTest, DecodeForwardInputConsumesMtpBootstrap) {
   KVCacheManager::Options options;
   options.num_blocks(8).block_size(4).enable_disagg_pd(true);
-  options.max_seqs_per_batch(1024);
   options.num_speculative_tokens(1);
   options.num_embedding_blocks(8);
   KVCacheManager manager(options, /*dp_size=*/1);
@@ -1728,7 +1727,6 @@ TEST(BatchTest, MtpBootstrapPlaceholderUsesSequenceOverlapOption) {
 TEST(BatchTest, DecodeForwardInputMapsSparseMtpBootstrapRows) {
   KVCacheManager::Options options;
   options.num_blocks(8).block_size(4).enable_disagg_pd(true);
-  options.max_seqs_per_batch(1024);
   options.num_speculative_tokens(1);
   options.num_embedding_blocks(8);
   KVCacheManager manager(options, /*dp_size=*/1);
@@ -4705,7 +4703,6 @@ TEST(BatchTest, OverlapMTPReplacementKeepsCompositeKvBlocks) {
   const uint32_t base_block_size = 128;
   const uint32_t base_num_blocks = 4096;
   const uint32_t window_size = 128;
-  const uint32_t max_seqs_per_batch = 4;
 
   BlockManager::Options options;
   options.num_blocks(base_num_blocks)
@@ -4713,8 +4710,6 @@ TEST(BatchTest, OverlapMTPReplacementKeepsCompositeKvBlocks) {
       .swa_blocks_per_seq(static_cast<uint32_t>(
           util::ceil_div<int64_t>(window_size, base_block_size)))
       .swa_num_blocks(20)
-      .max_tokens_per_batch(1280)
-      .max_seqs_per_batch(max_seqs_per_batch)
       .grouped_partitions(
           test::grouped_cache_partitions(base_block_size, window_size));
   CompositeBlockManager manager(build_composite_partitions(options), options);

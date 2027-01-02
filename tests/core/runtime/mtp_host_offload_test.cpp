@@ -40,7 +40,6 @@ limitations under the License.
 #include "core/runtime/options.h"
 #include "core/runtime/speculative_worker_impl.h"
 #include "core/runtime/suffix_worker_impl.h"
-#include "core/runtime/worker_cache_layout_creator.h"
 #include "core/util/slice.h"
 
 namespace xllm {
@@ -142,11 +141,8 @@ class HierarchyTransferTestWorker : public LLMWorkerImpl {
   }
 
   void initialize_hierarchy_cache(const KVCacheShape& cache_shape) {
-    cache_layout_ = try_create_worker_cache_layout(context_.get_model_args(),
-                                                   options_,
-                                                   parallel_args_,
-                                                   cache_shape,
-                                                   dtype_);
+    cache_layout_ = resolve_cache_layout(
+        cache_shape, /*use_npu_nz_layout=*/false, options_.cache_namespace());
     KVCacheCreateOptions create_options(*cache_layout_);
     create_options.device(device_.unwrap());
     allocate_kv_caches(kv_caches_, cache_shape, create_options);
@@ -222,14 +218,7 @@ class HierarchyTransferTestWorker : public LLMWorkerImpl {
 class ImmediateHierarchyTransferTestWorker final
     : public HierarchyTransferTestWorker {
  public:
-  ImmediateHierarchyTransferTestWorker(const ParallelArgs& parallel_args,
-                                       const torch::Device& device,
-                                       const runtime::Options& options,
-                                       const ModelArgs& model_args)
-      : HierarchyTransferTestWorker(parallel_args,
-                                    device,
-                                    options,
-                                    model_args) {}
+  using HierarchyTransferTestWorker::HierarchyTransferTestWorker;
 
   uint32_t transfer_kv_blocks(
       uint64_t /*batch_id*/,
@@ -246,10 +235,7 @@ class ImmediateHierarchyTransferTestWorker final
 
 class TestMTPWorker final : public MTPWorkerImpl {
  public:
-  TestMTPWorker(const ParallelArgs& parallel_args,
-                const torch::Device& device,
-                const runtime::Options& options)
-      : MTPWorkerImpl(parallel_args, device, options) {}
+  using MTPWorkerImpl::MTPWorkerImpl;
 
   void replace_transfer_workers(std::unique_ptr<LLMWorkerImpl> target,
                                 std::unique_ptr<LLMWorkerImpl> draft) {
@@ -260,18 +246,6 @@ class TestMTPWorker final : public MTPWorkerImpl {
   void prepare_hierarchy_transfers() { prepare_hierarchy_kv_transfers(); }
 
   void finalize_hierarchy_transfers() { finalize_hierarchy_kv_transfers(); }
-
-  std::shared_ptr<HierarchyKVTransfer> target_transfer_owner() const {
-    return get_hierarchy_kv_transfer();
-  }
-
-  std::shared_ptr<HierarchyKVTransfer> target_worker_transfer() const {
-    return impl_->get_hierarchy_kv_transfer();
-  }
-
-  std::shared_ptr<HierarchyKVTransfer> draft_worker_transfer() const {
-    return draft_impl_->get_hierarchy_kv_transfer();
-  }
 
   void block_outer_executor(std::promise<void>* started,
                             std::shared_future<void> release) {
@@ -285,27 +259,12 @@ class TestMTPWorker final : public MTPWorkerImpl {
 
 class TestDFlashWorker final : public DFlashWorkerImpl {
  public:
-  TestDFlashWorker(const ParallelArgs& parallel_args,
-                   const torch::Device& device,
-                   const runtime::Options& options)
-      : DFlashWorkerImpl(parallel_args, device, options) {}
+  using DFlashWorkerImpl::DFlashWorkerImpl;
 
   void replace_transfer_workers(std::unique_ptr<LLMWorkerImpl> target,
                                 std::unique_ptr<LLMWorkerImpl> draft) {
     impl_ = std::move(target);
     draft_impl_ = std::move(draft);
-  }
-
-  std::shared_ptr<HierarchyKVTransfer> transfer_owner() const {
-    return get_hierarchy_kv_transfer();
-  }
-
-  std::shared_ptr<HierarchyKVTransfer> target_worker_transfer() const {
-    return impl_->get_hierarchy_kv_transfer();
-  }
-
-  std::shared_ptr<HierarchyKVTransfer> draft_worker_transfer() const {
-    return draft_impl_->get_hierarchy_kv_transfer();
   }
 };
 
@@ -317,93 +276,6 @@ class MTPHostOffloadTest : public ::testing::Test {
     }
   }
 };
-
-TEST(SpeculativeDraftKVCacheShapeTest, ReusesGroupedTargetPoolCounts) {
-  ModelArgs target_model_args =
-      make_model_args("deepseek_v4", /*layer_count=*/3, /*head_dim=*/8);
-  target_model_args.compress_ratios({1, 4, 128});
-  ModelArgs draft_model_args =
-      make_model_args("deepseek_v4_mtp", /*layer_count=*/3, /*head_dim=*/8);
-  draft_model_args.compress_ratios({1, 4, 128});
-
-  KVCacheCapacity target_capacity;
-  target_capacity.block_size(kBlockSize).swa_count(2).c4_count(3).c128_count(5);
-  const KVCacheShape target_shape(
-      target_capacity, target_model_args, /*world_size=*/8);
-
-  const KVCacheShape draft_shape =
-      build_speculative_draft_kv_cache_shape(target_shape,
-                                             KVCacheCapacity(),
-                                             draft_model_args,
-                                             kBlockSize,
-                                             /*draft_world_size=*/1,
-                                             /*kv_cache_dtype=*/"auto",
-                                             /*use_npu_nz_layout=*/false);
-
-  EXPECT_TRUE(draft_shape.has_grouped_cache_layout());
-  EXPECT_EQ(draft_shape.key_cache_shape(), (std::vector<int64_t>{2, 3, 5}));
-}
-
-TEST_F(MTPHostOffloadTest, BindsAndReleasesUnifiedTransferOwner) {
-  Device device(/*device_index=*/0);
-  device.set_device();
-  device.init_device_context();
-  const ParallelArgs parallel_args(
-      /*rank=*/0, /*world_size=*/1, /*process_group=*/nullptr);
-  const runtime::Options options = make_runtime_options(2.0);
-  const ModelArgs target_model_args =
-      make_model_args("test_target", /*layer_count=*/2, /*head_dim=*/8);
-  const ModelArgs draft_model_args =
-      make_model_args("test_draft", /*layer_count=*/1, /*head_dim=*/4);
-  const KVCacheShape target_shape = make_cache_shape(target_model_args);
-  const KVCacheShape draft_shape = make_cache_shape(draft_model_args);
-  std::weak_ptr<HierarchyKVTransfer> transfer_lifetime;
-
-  {
-    auto worker = std::make_unique<TestMTPWorker>(
-        parallel_args, device.unwrap(), options);
-    auto target = std::make_unique<HierarchyTransferTestWorker>(
-        parallel_args, device.unwrap(), options, target_model_args);
-    auto draft = std::make_unique<HierarchyTransferTestWorker>(
-        parallel_args, device.unwrap(), options, draft_model_args);
-    HierarchyTransferTestWorker* target_ptr = target.get();
-    HierarchyTransferTestWorker* draft_ptr = draft.get();
-
-    worker->replace_transfer_workers(std::move(target), std::move(draft));
-    worker->prepare_hierarchy_transfers();
-    worker->prepare_hierarchy_transfers();
-
-    ASSERT_NE(target_ptr->get_hierarchy_kv_transfer(), nullptr);
-    ASSERT_NE(draft_ptr->get_hierarchy_kv_transfer(), nullptr);
-    EXPECT_FALSE(
-        target_ptr->get_hierarchy_kv_transfer()->registration_finalized());
-    EXPECT_FALSE(
-        draft_ptr->get_hierarchy_kv_transfer()->registration_finalized());
-
-    target_ptr->initialize_hierarchy_cache(target_shape);
-    draft_ptr->initialize_hierarchy_cache(draft_shape);
-    EXPECT_FALSE(
-        target_ptr->get_hierarchy_kv_transfer()->registration_finalized());
-    EXPECT_FALSE(
-        draft_ptr->get_hierarchy_kv_transfer()->registration_finalized());
-    worker->finalize_hierarchy_transfers();
-    worker->finalize_hierarchy_transfers();
-
-    std::shared_ptr<HierarchyKVTransfer> target_owner =
-        worker->target_transfer_owner();
-    std::shared_ptr<HierarchyKVTransfer> target_worker_transfer =
-        worker->target_worker_transfer();
-    std::shared_ptr<HierarchyKVTransfer> draft_worker_transfer =
-        worker->draft_worker_transfer();
-    ASSERT_NE(target_owner, nullptr);
-    EXPECT_EQ(target_owner.get(), target_worker_transfer.get());
-    EXPECT_EQ(target_owner.get(), draft_worker_transfer.get());
-    EXPECT_TRUE(target_owner->registration_finalized());
-    transfer_lifetime = target_owner;
-  }
-
-  EXPECT_TRUE(transfer_lifetime.expired());
-}
 
 TEST_F(MTPHostOffloadTest, DFlashUsesSpeculativeHierarchyTransferLifecycle) {
   Device device(/*device_index=*/0);
@@ -425,20 +297,17 @@ TEST_F(MTPHostOffloadTest, DFlashUsesSpeculativeHierarchyTransferLifecycle) {
         parallel_args, device.unwrap(), options, model_args);
     auto draft = std::make_unique<HierarchyTransferTestWorker>(
         parallel_args, device.unwrap(), options, model_args);
+    const auto layout = target->resolve_cache_layout(
+        cache_shape, /*use_npu_nz_layout=*/false, CacheNamespace::MAIN);
+    ASSERT_TRUE(layout);
     target->mark_loaded();
     draft->mark_loaded();
     worker->replace_transfer_workers(std::move(target), std::move(draft));
-
-    const auto layout = try_create_worker_cache_layout(
-        model_args, options, parallel_args, cache_shape, torch::kFloat32);
-    ASSERT_TRUE(layout);
     const auto draft_cache = std::make_shared<KVCacheAllocation>(
         KVCacheAllocation{cache_shape, layout});
     ASSERT_TRUE(worker->allocate_kv_cache({cache_shape, layout, draft_cache}));
-    std::shared_ptr<HierarchyKVTransfer> transfer = worker->transfer_owner();
+    auto transfer = worker->get_hierarchy_kv_transfer();
     ASSERT_NE(transfer, nullptr);
-    EXPECT_EQ(transfer.get(), worker->target_worker_transfer().get());
-    EXPECT_EQ(transfer.get(), worker->draft_worker_transfer().get());
     EXPECT_TRUE(transfer->registration_finalized());
     transfer_lifetime = transfer;
   }
@@ -467,13 +336,12 @@ TEST_F(MTPHostOffloadTest, SuffixRestoresTheTargetWithoutADraftCache) {
   const auto args =
       make_model_args("test_target", /*layer_count=*/2, /*head_dim=*/8);
   const auto shape = make_cache_shape(args);
-  const auto layout = try_create_worker_cache_layout(
-      args, options, parallel_args, shape, torch::kFloat32);
-  ASSERT_TRUE(layout);
-
   TestSuffixWorker worker(parallel_args, device.unwrap(), options);
   auto target = std::make_unique<HierarchyTransferTestWorker>(
       parallel_args, device.unwrap(), options, args);
+  const auto layout = target->resolve_cache_layout(
+      shape, /*use_npu_nz_layout=*/false, CacheNamespace::MAIN);
+  ASSERT_TRUE(layout);
   auto* cache = target.get();
   target->mark_loaded();
   worker.replace_target(std::move(target));
@@ -529,9 +397,17 @@ TEST_F(MTPHostOffloadTest, UnifiedTransferRoundTripUsesSharedSynchronizer) {
   HierarchyTransferTestWorker* draft_ptr = draft.get();
   worker.replace_transfer_workers(std::move(target), std::move(draft));
   worker.prepare_hierarchy_transfers();
+  worker.prepare_hierarchy_transfers();
   target_ptr->initialize_hierarchy_cache(target_shape);
   draft_ptr->initialize_hierarchy_cache(draft_shape);
+  const auto& transfer = worker.get_hierarchy_kv_transfer();
+  ASSERT_NE(transfer, nullptr);
+  EXPECT_EQ(transfer, target_ptr->get_hierarchy_kv_transfer());
+  EXPECT_EQ(transfer, draft_ptr->get_hierarchy_kv_transfer());
+  EXPECT_FALSE(transfer->registration_finalized());
   worker.finalize_hierarchy_transfers();
+  worker.finalize_hierarchy_transfers();
+  EXPECT_TRUE(transfer->registration_finalized());
 
   target_ptr->fill_block(kSourceBlockId, /*value=*/3.0);
   draft_ptr->fill_block(kSourceBlockId, /*value=*/13.0);
@@ -709,100 +585,6 @@ TEST_F(MTPHostOffloadTest, Dsv4DraftSkipsUnsupportedCompressedBlockTypes) {
   EXPECT_TRUE(draft_ptr->blocks_equal(
       BlockType::SWA, kSourceBlockId, kDestinationBlockId));
 }
-
-#if defined(USE_NPU)
-// util::enable_mla_packed_c8 propagates packed layout only on NPU builds.
-// These shape checks do not allocate device tensors.
-constexpr int64_t kMtpTestBlockCount = 8;
-constexpr int64_t kMtpTestBlockSize = 16;
-constexpr int64_t kMtpTestKvLoraRank = 512;
-constexpr int64_t kMtpTestQkRopeHeadDim = 64;
-constexpr int64_t kMtpTestIndexHeadDim = 128;
-// Packed C8 layout: kv_lora + 2 * rope_dim + 4 * (kv_lora / tile=128).
-constexpr int64_t kMtpTestExpectedPackedHeadDim =
-    kMtpTestKvLoraRank + 2 * kMtpTestQkRopeHeadDim +
-    4 * (kMtpTestKvLoraRank / 128);
-
-ModelArgs make_glm_dsa_target_args() {
-  ModelArgs args;
-  args.model_type("glm_moe_dsa")
-      .enable_mla(true)
-      .n_heads(64)
-      .n_kv_heads(1)
-      .head_dim(kMtpTestKvLoraRank + kMtpTestQkRopeHeadDim)
-      .kv_lora_rank(kMtpTestKvLoraRank)
-      .qk_rope_head_dim(kMtpTestQkRopeHeadDim)
-      .index_n_heads(1)
-      .index_head_dim(kMtpTestIndexHeadDim);
-  return args;
-}
-
-KVCacheCapacity make_glm_dsa_target_capacity(bool enable_packed_c8) {
-  KVCacheCapacity capacity;
-  capacity.n_blocks(kMtpTestBlockCount)
-      .block_size(kMtpTestBlockSize)
-      .enable_mla_kv_cache_quant(enable_packed_c8);
-  return capacity;
-}
-
-TEST(SpeculativeDraftKVCacheShapeTest,
-     PropagatesPackedC8LayoutOnGlmMoeDsaMtpDraft) {
-  const ModelArgs target_args = make_glm_dsa_target_args();
-  const KVCacheCapacity target_capacity =
-      make_glm_dsa_target_capacity(/*enable_packed_c8=*/true);
-  const KVCacheShape target_shape(
-      target_capacity, target_args, /*world_size=*/1);
-  ASSERT_TRUE(target_shape.has_key_cache_shape());
-  ASSERT_EQ(target_shape.key_cache_shape().back(),
-            kMtpTestExpectedPackedHeadDim);
-
-  ModelArgs draft_args = target_args;
-  draft_args.model_type("glm_moe_dsa_mtp");
-
-  const KVCacheShape draft_shape =
-      build_speculative_draft_kv_cache_shape(target_shape,
-                                             KVCacheCapacity(),
-                                             draft_args,
-                                             kMtpTestBlockSize,
-                                             /*draft_world_size=*/1,
-                                             /*kv_cache_dtype=*/"int8",
-                                             /*use_npu_nz_layout=*/false);
-  ASSERT_TRUE(draft_shape.has_key_cache_shape());
-  EXPECT_EQ(draft_shape.key_cache_shape(), target_shape.key_cache_shape());
-  ASSERT_TRUE(draft_shape.has_value_cache_shape());
-  EXPECT_EQ(draft_shape.value_cache_shape(), target_shape.value_cache_shape());
-  EXPECT_EQ(draft_shape.key_cache_shape().back(),
-            kMtpTestExpectedPackedHeadDim);
-}
-
-TEST(SpeculativeDraftKVCacheShapeTest, KeepsBf16LayoutWhenKvCacheDtypeIsAuto) {
-  const ModelArgs target_args = make_glm_dsa_target_args();
-  // enable_mla_kv_cache_quant defaults to false; kv_cache_dtype auto keeps
-  // the legacy BF16 [nope][rope] split (trailing dim is kv_lora, not the
-  // 656B packed row).
-  const KVCacheCapacity target_capacity =
-      make_glm_dsa_target_capacity(/*enable_packed_c8=*/false);
-  const KVCacheShape target_shape(
-      target_capacity, target_args, /*world_size=*/1);
-  ASSERT_TRUE(target_shape.has_key_cache_shape());
-  EXPECT_EQ(target_shape.key_cache_shape().back(), kMtpTestKvLoraRank);
-
-  ModelArgs draft_args = target_args;
-  draft_args.model_type("glm_moe_dsa_mtp");
-
-  const KVCacheShape draft_shape =
-      build_speculative_draft_kv_cache_shape(target_shape,
-                                             KVCacheCapacity(),
-                                             draft_args,
-                                             kMtpTestBlockSize,
-                                             /*draft_world_size=*/1,
-                                             /*kv_cache_dtype=*/"auto",
-                                             /*use_npu_nz_layout=*/false);
-  ASSERT_TRUE(draft_shape.has_key_cache_shape());
-  EXPECT_EQ(draft_shape.key_cache_shape(), target_shape.key_cache_shape());
-  EXPECT_EQ(draft_shape.key_cache_shape().back(), kMtpTestKvLoraRank);
-}
-#endif  // USE_NPU
 
 }  // namespace
 }  // namespace xllm

@@ -62,12 +62,9 @@ class BlockManager {
     PROPERTY(uint32_t, swa_blocks_per_seq) = 0;
     // Total physical SWA rows computed by the KV cache estimator.
     PROPERTY(uint32_t, swa_num_blocks) = 0;
-    // Scheduler token budget used to size the shared SWA burst pool.
-    PROPERTY(uint32_t, max_tokens_per_batch) = 0;
     // For CompositeBlockManager (passed from upstream).
     PROPERTY(std::vector<PagedCachePartition>, grouped_partitions) = {};
     PROPERTY(std::shared_ptr<const CacheTableLayout>, cache_tables);
-    PROPERTY(uint32_t, max_seqs_per_batch) = 0;
     PROPERTY(size_t, num_lookahead_tokens) = 0;
     // Physical pool/protocol category; never the runtime partition identity.
     PROPERTY(BlockType, block_type) = BlockType::KV;

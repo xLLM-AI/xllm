@@ -43,7 +43,7 @@ class RpcChannel final : public CommChannel {
 
   google::protobuf::RpcChannel& rpc_channel() override { return channel_; }
 
-  bool hello() override;
+  HelloResult hello() override;
 
   bool allocate_kv_cache(const KVCacheAllocation& allocation) override;
 
@@ -121,7 +121,6 @@ class RpcChannel final : public CommChannel {
                              bool with_transfer);
 
   std::optional<uint32_t> cache_allocation_version_;
-  bool supports_draft_cache_allocation_ = false;
   brpc::Channel channel_;
   brpc::ChannelOptions options_;
   std::unique_ptr<proto::DistributeWorker_Stub> stub_;

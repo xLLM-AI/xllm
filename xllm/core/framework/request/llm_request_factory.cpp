@@ -231,6 +231,15 @@ std::shared_ptr<Request> LLMRequestFactory::build_request(
   xllm::ScopeGuard rate_limit_guard(
       [this] { rate_limiter_->decrease_one_request(); });
 
+  if (sp.sample_slots.size() > 1 && options_->requires_draft_model()) {
+    CALLBACK_WITH_ERROR(
+        StatusCode::INVALID_ARGUMENT,
+        "Draft models support only one sample position per prompt",
+        sp.service_request_id,
+        sp.source_xservice_addr);
+    return nullptr;
+  }
+
   const int32_t max_context_len = model_args_->max_position_embeddings();
   int32_t prompt_token_limit = max_context_len;
   if (!options_->enable_chunked_prefill()) {

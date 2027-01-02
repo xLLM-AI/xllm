@@ -20,17 +20,15 @@ limitations under the License.
 
 #include <csignal>
 #include <cstdint>
-#include <filesystem>
 #include <memory>
 #include <string>
-#include <vector>
+#include <utility>
 
 #include "api_service/api_service.h"
 #include "core/distributed_runtime/master.h"
 #include "core/framework/config/distributed_config.h"
 #include "core/framework/config/load_config.h"
 #include "core/framework/config/service_config.h"
-#include "core/framework/model/model_path.h"
 #include "server/health_reporter.h"
 #include "server/xllm_server.h"
 
@@ -91,8 +89,8 @@ void wait_for_quit_signal() {
 }
 }  // namespace
 
-bool XllmServer::start(Master& master) {
-  if (!add_api_service(master, get_model_routes()) || !start_http()) {
+bool XllmServer::start(std::unique_ptr<Master> master) {
+  if (!add_api_service(std::move(master)) || !start_http()) {
     return false;
   }
   wait_for_shutdown();
@@ -100,19 +98,10 @@ bool XllmServer::start(Master& master) {
   return true;
 }
 
-bool XllmServer::add_control_service(Master& master) {
-  return add_api_service(master, kSharedRoutes);
-}
-
-bool XllmServer::add_api_service(Master& master, const std::string& routes) {
-  const auto& options = master.options();
-  const auto path =
-      std::filesystem::path(options.model_path()).lexically_normal();
-  api_service_ = std::make_unique<APIService>(
-      &master,
-      std::vector<std::string>{options.model_id()},
-      std::vector<std::string>{util::get_model_repository_name(path)},
-      std::vector<std::string>{util::get_model_name(path)});
+bool XllmServer::add_api_service(std::unique_ptr<Master> master) {
+  const auto routes =
+      !master->model_args() ? std::string(kSharedRoutes) : get_model_routes();
+  api_service_ = std::make_unique<APIService>(std::move(master));
   return add_http_service(*api_service_, routes);
 }
 
@@ -166,7 +155,6 @@ void XllmServer::wait_for_shutdown() {
 void XllmServer::stop_http() {
   stop();
   server_.reset();
-  api_service_.reset();
 
   LOG(INFO) << "     Application shutdown complete.";
   LOG(INFO) << "     Finished server process [" << getpid() << "]";

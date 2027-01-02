@@ -16,7 +16,30 @@ limitations under the License.
 
 #include "stream_output_parser.h"
 
+#include <utility>
+
+#include "core/common/options.h"
+#include "core/framework/config/model_config.h"
+
 namespace xllm {
+
+bool resolve_model_parsers(const std::string& model_type, Options& options) {
+  const auto& config = ModelConfig::get_instance();
+  auto tool = function_call::FunctionCallParser::get_parser_auto(
+      config.tool_call_parser(), model_type);
+  if (tool.empty() && !config.tool_call_parser().empty()) {
+    return false;
+  }
+  const auto& parser = config.reasoning_parser();
+  auto reasoning = ReasoningParser::get_parser_auto(parser, model_type);
+  if (reasoning.empty() && !parser.empty()) {
+    return false;
+  }
+  options.tool_call_parser(std::move(tool))
+      .reasoning_parser(std::move(reasoning));
+  return true;
+}
+
 StreamOutputParser::StreamOutputParser(
     const std::vector<function_call::JsonTool>& tools,
     const std::string& tool_call_parser_format,

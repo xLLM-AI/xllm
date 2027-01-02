@@ -34,22 +34,21 @@ constexpr size_t kPageSize = 2 * 1024 * 1024;
 void attach_model_layout(KVCacheCapacity& capacity, const ModelArgs& args) {
   CacheLayoutOptions options;
   options.block_size = 128;
-  capacity.model_layout(
-      std::make_shared<const ModelCacheLayout>(args, options));
+  capacity.n_blocks(128)
+      .block_size(options.block_size)
+      .model_layout(std::make_shared<const ModelCacheLayout>(args, options));
 }
 
 TEST(VmmKVLayoutTest, CombinesDifferentTargetAndDraftTensorWidths) {
   ModelArgs target_args;
   target_args.n_layers(8).head_dim(128).n_heads(4).n_kv_heads(4);
   KVCacheCapacity target_capacity;
-  target_capacity.n_blocks(128).block_size(128).n_layers(8);
   attach_model_layout(target_capacity, target_args);
   VmmKVLayout layout(target_capacity);
 
   ModelArgs draft_args;
   draft_args.n_layers(1).head_dim(128).n_heads(1).n_kv_heads(1);
   KVCacheCapacity draft_capacity;
-  draft_capacity.n_blocks(128).block_size(128).n_layers(1);
   attach_model_layout(draft_capacity, draft_args);
   VmmKVLayout draft_layout(draft_capacity);
   layout.append(std::move(draft_layout));
@@ -77,10 +76,7 @@ TEST(VmmKVLayoutTest, CountsHybridTargetAndFullAttentionDraftLayers) {
       .linear_value_head_dim(128)
       .linear_conv_kernel_dim(4);
   KVCacheCapacity target_capacity;
-  target_capacity.n_blocks(128)
-      .block_size(128)
-      .n_layers(8)
-      .num_linear_state_blocks(8);
+  target_capacity.num_linear_state_blocks(8);
   attach_model_layout(target_capacity, target_args);
   VmmKVLayout layout(target_capacity);
   EXPECT_EQ(layout.partition_pages(0, 15, kPageSize), 4U);
@@ -103,7 +99,6 @@ TEST(VmmKVLayoutTest, CountsHybridTargetAndFullAttentionDraftLayers) {
   draft_args.n_layers(1).n_heads(1).n_kv_heads(1).layer_types(
       {"full_attention"});
   KVCacheCapacity draft_capacity;
-  draft_capacity.n_blocks(128).block_size(128).n_layers(1);
   attach_model_layout(draft_capacity, draft_args);
   VmmKVLayout draft_layout(draft_capacity);
   layout.append(std::move(draft_layout));
@@ -125,7 +120,7 @@ TEST(VmmKVLayoutTest, CompressedHistoryPaysForEveryTensorPageAndPadding) {
       .sliding_window(128)
       .compress_ratios({4, 128});
   KVCacheCapacity capacity;
-  capacity.n_blocks(128).block_size(128).swa_count(8);
+  capacity.swa_count(8);
   attach_model_layout(capacity, args);
   const VmmKVLayout layout(capacity);
 
@@ -183,7 +178,6 @@ TEST(VmmKVLayoutTest, UnownedIndexerDoesNotChangePageAlignment) {
       .index_head_dim(64)
       .indexer_enabled_layers({false, false});
   KVCacheCapacity capacity;
-  capacity.n_blocks(128).block_size(128).n_layers(2);
   attach_model_layout(capacity, args);
   const VmmKVLayout layout(capacity);
 
@@ -208,7 +202,6 @@ TEST(VmmKVLayoutTest, SparseIndexerOwnershipChangesPagesWithoutChangingBlocks) {
       .index_topk(8)
       .index_topk_pattern("FSFS");
   KVCacheCapacity capacity;
-  capacity.n_blocks(128).block_size(128).n_layers(4);
   attach_model_layout(capacity, args);
   VmmKVLayout sparse(capacity);
   // 128 blocks per group: 32 key pages + 4 rotary + 4 index pages.

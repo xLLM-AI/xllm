@@ -257,11 +257,6 @@ ModelCacheLayout::ModelCacheLayout(const ModelArgs& args,
       dtype_(options.dtype),
       kv_dtype_(options.dtype),
       index_dtype_(options.dtype),
-#if defined(USE_NPU)
-      index_scale_dtype_(torch::kFloat16),
-#else
-      index_scale_dtype_(torch::kFloat32),
-#endif
       ssm_dtype_(args.linear_num_value_heads() > 0
                      ? resolve_ssm_dtype(args.mamba_ssm_dtype(), options.dtype)
                      : options.dtype),
@@ -270,7 +265,6 @@ ModelCacheLayout::ModelCacheLayout(const ModelArgs& args,
       linear_value_head_dim_(args.linear_value_head_dim()),
       block_size_(options.block_size),
       kv_split_size_(options.kv_split_size),
-      n_local_kv_heads_(0),
       n_local_linear_k_heads_(0),
       n_local_linear_v_heads_(0),
       index_head_dim_(args.index_head_dim()),
@@ -289,20 +283,15 @@ ModelCacheLayout::ModelCacheLayout(const ModelArgs& args,
 #if defined(USE_NPU)
   use_npu_nz_layout_ = options.use_npu_nz_layout;
 #endif
-  n_local_kv_heads_ = options.n_local_kv_heads.value_or(std::max<int64_t>(
-      1, args.n_kv_heads().value_or(args.n_heads()) / options.world_size));
-  const bool has_linear_heads =
-      enable_linear_attention_ && args.linear_num_value_heads() > 0;
-  n_local_linear_k_heads_ = options.n_local_linear_k_heads.value_or(
-      has_linear_heads
-          ? std::max<int64_t>(1,
-                              args.linear_num_key_heads() / options.world_size)
-          : 0);
-  n_local_linear_v_heads_ = options.n_local_linear_v_heads.value_or(
-      has_linear_heads
-          ? std::max<int64_t>(
-                1, args.linear_num_value_heads() / options.world_size)
-          : 0);
+  const auto local_heads = [&options](int64_t heads) {
+    return std::max<int64_t>(/*minimum=*/1, heads / options.world_size);
+  };
+  n_local_kv_heads_ = local_heads(args.n_kv_heads().value_or(args.n_heads()));
+  if (geometry_only ||
+      (enable_linear_attention_ && args.linear_num_value_heads() > 0)) {
+    n_local_linear_k_heads_ = local_heads(args.linear_num_key_heads());
+    n_local_linear_v_heads_ = local_heads(args.linear_num_value_heads());
+  }
   tensor_layout_context_.block_token_capacity =
       std::max(block_size_, int64_t{0});
   tensor_layout_context_.kv_head_count =
@@ -328,9 +317,6 @@ ModelCacheLayout::ModelCacheLayout(const ModelArgs& args,
   enable_mla_kv_cache_quant_ =
       args.enable_mla() &&
       util::enable_mla_packed_c8(enable_kv_cache_quant_, args.model_type());
-  if (geometry_only && options.mla_packed_c8) {
-    enable_mla_kv_cache_quant_ = *options.mla_packed_c8;
-  }
   enable_indexer_cache_quant_ =
       options.indexer_cache_dtype == "int8" ||
       (options.indexer_cache_dtype == "auto" &&
@@ -338,10 +324,9 @@ ModelCacheLayout::ModelCacheLayout(const ModelArgs& args,
   if (enable_indexer_cache_quant_) {
     index_dtype_ = torch::kChar;
   }
-  if (grouped_kv_reuse_) {
-    // C1/C2 indices carry FP16 scales on every backend.
-    index_scale_dtype_ = torch::kFloat16;
-  }
+  index_scale_dtype_ = Platform::is_npu() || grouped_kv_reuse_
+                           ? torch::kFloat16
+                           : torch::kFloat32;
   if (options.kv_cache_dtype == "fp8_e4m3") {
     full_kv_dtype_ = CacheScalarType::FLOAT8_E4M3FN;
 #if defined(USE_CUDA)
@@ -354,7 +339,7 @@ ModelCacheLayout::ModelCacheLayout(const ModelArgs& args,
     CHECK(args.head_dim() == 128 || args.head_dim() == 256);
 #endif
   }
-  if (enable_kv_cache_quant_ || enable_mla_kv_cache_quant_) {
+  if (enable_kv_cache_quant_) {
     kv_dtype_ = torch::kChar;
   } else if (full_kv_dtype_) {
     kv_dtype_ = torch::kFloat8_e4m3fn;
@@ -376,12 +361,6 @@ ModelCacheLayout::ModelCacheLayout(const ModelArgs& args,
         args.linear_conv_kernel_dim() - 1);
     kpool_tail_len_ = std::max<int64_t>(args.index_kpool(),
                                         options.kpool_tail_len.value_or(0));
-    // Storage shapes historically resolve state heads from topology even when
-    // no typed recurrent partition has been introduced for the model.
-    n_local_linear_k_heads_ =
-        std::max<int64_t>(1, args.linear_num_key_heads() / options.world_size);
-    n_local_linear_v_heads_ = std::max<int64_t>(
-        1, args.linear_num_value_heads() / options.world_size);
   } else {
     initialize_state_lengths(args, options);
   }
@@ -696,17 +675,11 @@ void ModelCacheLayout::initialize_costs() {
       case Role::VALUE_SCALE:
         scale_slot_size_ += bytes;
         break;
-      case Role::INDEX:
-      case Role::INDEX_SCALE:
-        index_block_bytes_ += bytes;
-        break;
       case Role::CONV:
         conv_row_bytes_ = row.row_stride_bytes();
-        linear_slot_size_ += bytes;
         break;
       case Role::SSM:
         ssm_row_bytes_ = row.row_stride_bytes();
-        linear_slot_size_ += bytes;
         break;
       case Role::KPOOL_TAIL:
         kpool_tail_slot_size_ = bytes;
@@ -718,7 +691,6 @@ void ModelCacheLayout::initialize_costs() {
   if (block_size_ > 0) {
     slot_size_ /= block_size_;
     scale_slot_size_ /= block_size_;
-    index_slot_size_ = util::ceil_div<int64_t>(index_block_bytes_, block_size_);
   }
 }
 
@@ -769,11 +741,6 @@ CacheTensorLayoutContext ModelCacheLayout::tensor_layout_context(
   result.tp_rank = tp_rank;
   result.tp_size = tp_size;
   return result;
-}
-
-int64_t ModelCacheLayout::grouped_block_bytes(
-    const PagedCachePartition& partition) const {
-  return bytes_per_unit(cache_tables_.pool(partition.id()));
 }
 
 }  // namespace xllm

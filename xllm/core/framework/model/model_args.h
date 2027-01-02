@@ -16,6 +16,8 @@ limitations under the License.
 
 #pragma once
 
+#include <glog/logging.h>
+
 #include <algorithm>
 #include <cstdint>
 #include <optional>
@@ -34,6 +36,16 @@ namespace xllm {
 class TokenEmbeddingArgs final {
  public:
   REFLECT_PROPERTIES(TokenEmbeddingArgs);
+
+  void resolve_vocab_size(int64_t tokenizer_size) {
+    if (vocab_size_ <= 0) {
+      LOG(WARNING) << "Missing model vocab size, using " << tokenizer_size;
+      vocab_size_ = tokenizer_size;
+    } else if (tokenizer_size > vocab_size_) {
+      LOG(WARNING) << "Unsafe vocab mismatch: tokenizer: " << tokenizer_size
+                   << ", model: " << vocab_size_;
+    }
+  }
 
   PROPERTY(int64_t, vocab_size) = -1;
   PROPERTY(bool, tie_word_embeddings) = false;
@@ -71,9 +83,6 @@ class MoEArgs final {
   PROPERTY(int32_t, first_k_dense_replace) = 0;
   PROPERTY(int32_t, moe_layer_freq) = 0;
   PROPERTY(bool, use_moe) = false;
-  PROPERTY(std::string, moe_score_func);
-  PROPERTY(float, moe_route_scale) = 1.0f;
-  PROPERTY(bool, moe_use_shared_experts) = false;
   PROPERTY(float, swiglu_limit) = 0.0f;
   PROPERTY(int32_t, decoder_sparse_step) = 1;
   PROPERTY(std::vector<int32_t>, mlp_only_layers) = {};
@@ -190,7 +199,6 @@ class MultimodalTokenArgs final {
   PROPERTY(int32_t, vision_token_id) = 0;
   PROPERTY(int32_t, image_token_id) = 0;
   PROPERTY(int32_t, video_token_id) = 0;
-  PROPERTY(int32_t, audio_token_id) = 0;
   PROPERTY(int32_t, image_start_token_id) = 0;
   PROPERTY(int32_t, image_end_token_id) = 0;
   PROPERTY(int32_t, video_start_token_id) = 0;
@@ -386,6 +394,7 @@ class VisionArgs final {
   PROPERTY(std::string, mm_hidden_act);
   PROPERTY(float, mm_rope_theta) = 10000.0f;
   PROPERTY(int64_t, mm_hidden_size) = 0;
+  PROPERTY(bool, enable_python_image_processor) = false;
   PROPERTY(int64_t, mm_image_size) = 0;
   // DeepSeek-OCR dual-view recipe: global-view canvas (mm_image_base_size)
   // vs local crop tile (mm_image_size); see processors/deepseek_ocr_*.
@@ -603,9 +612,6 @@ struct ModelArgs {
   FORWARD_PROPERTY(int32_t, first_k_dense_replace, moe_args);
   FORWARD_PROPERTY(int32_t, moe_layer_freq, moe_args);
   FORWARD_PROPERTY(bool, use_moe, moe_args);
-  FORWARD_PROPERTY(std::string, moe_score_func, moe_args);
-  FORWARD_PROPERTY(float, moe_route_scale, moe_args);
-  FORWARD_PROPERTY(bool, moe_use_shared_experts, moe_args);
   FORWARD_PROPERTY(float, swiglu_limit, moe_args);
   FORWARD_PROPERTY(int32_t, decoder_sparse_step, moe_args);
   FORWARD_PROPERTY(std::vector<int32_t>, mlp_only_layers, moe_args);
@@ -704,7 +710,6 @@ struct ModelArgs {
   FORWARD_PROPERTY(int32_t, vision_token_id, multimodal_token_args);
   FORWARD_PROPERTY(int32_t, image_token_id, multimodal_token_args);
   FORWARD_PROPERTY(int32_t, video_token_id, multimodal_token_args);
-  FORWARD_PROPERTY(int32_t, audio_token_id, multimodal_token_args);
   FORWARD_PROPERTY(int32_t, image_start_token_id, multimodal_token_args);
   FORWARD_PROPERTY(int32_t, image_end_token_id, multimodal_token_args);
   FORWARD_PROPERTY(int32_t, video_start_token_id, multimodal_token_args);

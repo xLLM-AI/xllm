@@ -55,28 +55,26 @@ inline int64_t mla_packed_c8_row_bytes(int64_t kv_lora_rank,
 }
 
 // Model and placement choices available before any cache capacity is selected.
-struct CacheLayoutOptions {
+struct CacheLayoutConfig {
   torch::ScalarType dtype = torch::kBFloat16;
   std::string kv_cache_dtype = "auto";
   std::string indexer_cache_dtype = "auto";
-  std::optional<KPoolCacheLayout> kpool_layout;
   int64_t block_size = 0;
   int32_t kv_split_size = 1;
   CacheNamespace cache_namespace = CacheNamespace::MAIN;
   int32_t layerwise_split_size = 1;
   int64_t world_size = 1;
-  std::optional<int64_t> n_local_kv_heads;
-  std::optional<int64_t> n_local_linear_k_heads;
-  std::optional<int64_t> n_local_linear_v_heads;
   int64_t num_speculative_tokens = 0;
   bool enable_prefix_cache = false;
   // Physical format is independent of draft prefix-reuse eligibility.
   bool use_npu_nz_layout = false;
-  // Explicit storage metadata used by shape-only boundary callers.
-  std::optional<bool> mla_packed_c8;
-  std::optional<int64_t> linear_conv_state_len;
-  std::optional<int64_t> linear_ssm_checkpoint_stride;
-  std::optional<int64_t> kpool_tail_len;
+};
+
+struct CacheLayoutOptions : CacheLayoutConfig {
+  std::optional<KPoolCacheLayout> kpool_layout{};
+  std::optional<int64_t> linear_conv_state_len{};
+  std::optional<int64_t> linear_ssm_checkpoint_stride{};
+  std::optional<int64_t> kpool_tail_len{};
 };
 
 // Validated model cache contents and physical costs per logical unit. Capacity
@@ -97,7 +95,6 @@ class ModelCacheLayout final {
   CachePartitionManifest partition_manifest(std::string checkpoint_id) const;
   const std::string& fingerprint() const { return fingerprint_; }
 
-  int64_t grouped_block_bytes(const PagedCachePartition& partition) const;
   int32_t prefix_checkpoint_ratio() const {
     return layer_table_.prefix_checkpoint_ratio();
   }
@@ -129,7 +126,6 @@ class ModelCacheLayout final {
 
   // Empty masks preserve the allocator's unsplit or all-layers convention.
   std::vector<bool> layer_mask_for_rank(int32_t rank) const;
-  std::vector<bool> full_layer_mask() const;
   std::vector<bool> indexer_layer_mask() const;
   std::vector<int32_t> history_ratios() const;
 
@@ -168,9 +164,6 @@ class ModelCacheLayout final {
   }
   int64_t slot_size() const { return slot_size_; }
   int64_t scale_slot_size() const { return scale_slot_size_; }
-  int64_t index_slot_size() const { return index_slot_size_; }
-  int64_t index_block_bytes() const { return index_block_bytes_; }
-  int64_t linear_slot_size() const { return linear_slot_size_; }
   int64_t linear_conv_state_len() const { return linear_conv_state_len_; }
   int64_t linear_ssm_checkpoint_stride() const {
     return linear_ssm_checkpoint_stride_;
@@ -256,9 +249,6 @@ class ModelCacheLayout final {
   std::optional<RecurrentCachePartition> recurrent_partition_;
   int64_t slot_size_ = 0;
   int64_t scale_slot_size_ = 0;
-  int64_t index_slot_size_ = 0;
-  int64_t index_block_bytes_ = 0;
-  int64_t linear_slot_size_ = 0;
   int64_t linear_conv_state_len_ = 0;
   int64_t linear_ssm_checkpoint_stride_ = 1;
   int64_t kpool_tail_len_ = 0;

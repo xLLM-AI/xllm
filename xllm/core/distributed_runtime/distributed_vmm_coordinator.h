@@ -35,12 +35,10 @@ limitations under the License.
 
 namespace xllm {
 
+class DistributedWorkerManager;
 class WorkerMemoryClient;
 class WorkerMemoryServer;
 class VmmKVPageAllocatorImpl;
-namespace runtime {
-class Options;
-}
 
 // Coordinates the virtual-memory subsystem across workers, including shared
 // physical-page capacity for KV caches and weights and their mapping commands.
@@ -56,27 +54,24 @@ class DistributedVmmCoordinator final : public KVCachePageBudget,
                                int32_t dp_size);
   int64_t init_physical_page_pools(double max_memory_utilization = 0.9,
                                    int64_t max_cache_size = 0,
-                                   int64_t reserved_memory_bytes = 0,
-                                   int64_t resident_memory_bytes = 0);
+                                   int64_t reserved_memory_bytes = 0);
 
-  // Prepare the shared KV page pool after persistent target/draft state
-  // budgets are known, then register the model's parallel strategy.
-  void prepare_kv_cache_pool(const runtime::Options& options,
-                             int64_t world_size,
-                             size_t worker_count,
-                             int64_t reserved_state_bytes,
-                             int64_t encoder_cache_reserved_bytes);
+  void init_model_memory(
+      const std::string& model_id,
+      const DistributedWorkerManager& distributed_worker_manager,
+      int64_t encoder_cache_reserved_bytes = 0);
 
   void init_page_budget(size_t total_pages,
                         int32_t dp_size,
                         int32_t worker_count,
                         size_t page_size,
-                        bool enable_prealloc = true);
+                        bool enable_prealloc);
   bool is_initialized() const;
   size_t get_num_total_phy_pages() const;
   // Stable KV address capacity when this model is resident on its own.
   size_t kv_cache_page_capacity(const std::string& model_id) const;
   VmmKVPageAllocatorImpl& vmm_kv_page_allocator();
+  void stop_distributed_kv_cache();
 
   bool reserve_weight_pages(const std::string& model_id, size_t num_pages);
   void set_weight_page_count(const std::string& model_id, size_t num_pages);
@@ -96,7 +91,6 @@ class DistributedVmmCoordinator final : public KVCachePageBudget,
   void release_kv_mapping_budget(const std::string& model_id,
                                  const KVCacheMappingPlan& plan) override;
   std::vector<size_t> get_worker_free_page_counts() const;
-  size_t get_free_pages_for_model(const std::string& model_id) const;
 
   bool try_reserve_pages(const std::string& model_id,
                          int32_t dp_rank,

@@ -67,16 +67,6 @@ class DiTMaster final : public xllm::Master {
   // Scheduler must be destroyed before the engine it references.
   std::unique_ptr<DiTScheduler> scheduler_;
 
-  // thread pool for handling requests
-  std::unique_ptr<xllm::ThreadPool> threadpool_;
-
-  // thread for moving forward the scheduler
-  std::thread loop_thread_;
-
-  // flag to stop the loop
-  std::atomic_bool stopped_{false};
-
-  // flag to indicate if the handler is running
   std::atomic_bool running_{false};
 };
 

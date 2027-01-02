@@ -37,7 +37,7 @@ struct DecodeGraphWarmupConfig;
 class Options {
  public:
   Options() = default;
-  ~Options() = default;
+  bool requires_draft_model() const;
 
   std::string to_string() const;
 
