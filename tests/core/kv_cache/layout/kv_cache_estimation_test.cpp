@@ -689,7 +689,7 @@ TEST(KVCacheEstimationTest, SharedStaticCapacityUsesTheWholeArenaBudget) {
       estimate_kv_cache_capacity(model_args, options);
 
   EXPECT_EQ(capacity.shared_slot_bytes(), kSlabBytes);
-  EXPECT_EQ(capacity.num_shared_slabs(), 25);
+  EXPECT_EQ(capacity.shared_slab_count(), 25);
   EXPECT_EQ(capacity.n_blocks(), 211);
   EXPECT_EQ(capacity.num_linear_state_blocks(), 211);
   EXPECT_EQ(capacity.cache_size_in_bytes(), 25 * kSlabBytes);
@@ -739,8 +739,8 @@ TEST_F(SharedStaticRuntimeEstimationTest, VlmTp4UsesOnlyDecoderCacheGeometry) {
   const KVCacheShape text_shape(text, args, /*world_size=*/4);
 
   EXPECT_EQ(vlm.linear_ssm_checkpoint_stride(), 5);
-  EXPECT_EQ(vlm.num_shared_slabs(), text.num_shared_slabs());
-  EXPECT_EQ(vlm_shape.shared_slab_count(), vlm.num_shared_slabs());
+  EXPECT_EQ(vlm.shared_slab_count(), text.shared_slab_count());
+  EXPECT_EQ(vlm_shape.shared_slab_count(), vlm.shared_slab_count());
   EXPECT_EQ(vlm.n_blocks(), text.n_blocks());
   EXPECT_EQ(vlm_shape.key_cache_shape(), text_shape.key_cache_shape());
   EXPECT_EQ(vlm_shape.value_cache_shape(), text_shape.value_cache_shape());
@@ -759,7 +759,7 @@ TEST(KVCacheEstimationTest, SharedStaticIgnoresSeparateMegaGdnSlotLimit) {
   const KVCacheCapacity capacity =
       estimate_kv_cache_capacity(model_args, options);
 
-  EXPECT_EQ(capacity.num_shared_slabs(), 4096);
+  EXPECT_EQ(capacity.shared_slab_count(), 4096);
   EXPECT_EQ(capacity.n_blocks(), 37431);
   EXPECT_EQ(capacity.num_linear_state_blocks(), 37431);
   EXPECT_EQ(capacity.cache_size_in_bytes(), options.cache_size_in_bytes);
@@ -782,7 +782,7 @@ TEST(KVCacheEstimationTest,
   options.cache_size_in_bytes = 5 * kSlabBytes;
   const KVCacheCapacity capacity =
       estimate_kv_cache_capacity(model_args, options);
-  EXPECT_EQ(capacity.num_shared_slabs(), 5);
+  EXPECT_EQ(capacity.shared_slab_count(), 5);
   // Three groups hold 12 KiB; each two-layer Linear state consumes 768 bytes.
   EXPECT_EQ(capacity.n_blocks(), 17);
   EXPECT_EQ(capacity.num_linear_state_blocks(), 17);
@@ -814,9 +814,9 @@ TEST(KVCacheEstimationTest, SharedStaticBoundsDenseInt32TokenSlots) {
   const int64_t tokens_per_slab = 8 * options.block_size;
   const int64_t max_index = std::numeric_limits<int32_t>::max();
   const int64_t expected_slabs = max_index / tokens_per_slab;
-  EXPECT_EQ(capacity.num_shared_slabs(), expected_slabs);
+  EXPECT_EQ(capacity.shared_slab_count(), expected_slabs);
   EXPECT_EQ(capacity.cache_size_in_bytes(), expected_slabs * kSlabBytes);
-  EXPECT_GT(capacity.n_blocks(), capacity.num_shared_slabs());
+  EXPECT_GT(capacity.n_blocks(), capacity.shared_slab_count());
 }
 
 TEST(KVCacheEstimationTest, SharedStaticBoundsFullBankFiaElements) {
@@ -834,7 +834,7 @@ TEST(KVCacheEstimationTest, SharedStaticBoundsFullBankFiaElements) {
   constexpr int64_t kSlabBytes = 4096;
   const int64_t expected_slabs =
       kFiaElementSpan / kElementsPerFullRow / kFullRowsPerSlice;
-  EXPECT_EQ(capacity.num_shared_slabs(), expected_slabs);
+  EXPECT_EQ(capacity.shared_slab_count(), expected_slabs);
   EXPECT_EQ(capacity.cache_size_in_bytes(), expected_slabs * kSlabBytes);
 }
 
@@ -858,7 +858,7 @@ TEST(KVCacheEstimationTest, SharedStaticBoundsDenseConvIndices) {
   constexpr int64_t kConvRowsPerSlab = 5462;
   const int64_t max_index = std::numeric_limits<int32_t>::max();
   const int64_t expected_slabs = max_index / kConvRowsPerSlab;
-  EXPECT_EQ(capacity.num_shared_slabs(), expected_slabs);
+  EXPECT_EQ(capacity.shared_slab_count(), expected_slabs);
   EXPECT_EQ(capacity.cache_size_in_bytes(), expected_slabs * kSlabBytes);
 }
 
@@ -888,7 +888,7 @@ TEST(KVCacheEstimationTest, SharedStaticQwen38MtpSubdividesTypedSlabs) {
   const KVCacheCapacity capacity =
       estimate_kv_cache_capacity(model_args, options);
 
-  EXPECT_EQ(capacity.num_shared_slabs(), 25);
+  EXPECT_EQ(capacity.shared_slab_count(), 25);
   EXPECT_EQ(capacity.linear_conv_state_len(), 7);
   EXPECT_EQ(capacity.linear_ssm_checkpoint_stride(), 5);
   EXPECT_EQ(capacity.n_blocks(), 691);
@@ -926,7 +926,7 @@ TEST(KVCacheEstimationTest, SharedStaticQwen38MtpBoundsFiaBankAddressSpan) {
   const KVCacheCapacity capacity =
       estimate_kv_cache_capacity(model_args, options);
 
-  EXPECT_EQ(capacity.num_shared_slabs(), kExpectedSlabs);
+  EXPECT_EQ(capacity.shared_slab_count(), kExpectedSlabs);
   EXPECT_EQ(capacity.cache_size_in_bytes(), kExpectedSlabs * kSlabBytes);
 }
 
@@ -974,7 +974,7 @@ TEST_F(SharedStaticRuntimeEstimationTest, FullOnlyDraftKeepsDenseKvRows) {
   const KVCacheCapacity capacity =
       KVCacheEstimator(model_args).estimate(options, context);
 
-  EXPECT_EQ(capacity.num_shared_slabs(), 0);
+  EXPECT_EQ(capacity.shared_slab_count(), 0);
   EXPECT_EQ(capacity.linear_cache_size_in_bytes(), 0);
   EXPECT_EQ(capacity.n_blocks(), 256);
 }
@@ -993,7 +993,7 @@ TEST(KVCacheEstimationTest, SharedStaticPlanPlacesDraftInsideArenaBudget) {
   const KVCacheCapacity plan =
       estimate_speculative_kv_cache_capacity(target, draft);
   EXPECT_EQ(plan.shared_draft_layers(), 2);
-  EXPECT_EQ(plan.num_shared_slabs(), 128);
+  EXPECT_EQ(plan.shared_slab_count(), 128);
   EXPECT_EQ(plan.n_blocks(), plan.num_linear_state_blocks());
 
   target_options.cache_size_in_bytes = 5 * 4096;
@@ -1039,7 +1039,7 @@ TEST(KVCacheEstimationTest, SharedStaticQwen38DraftSharesAllBanksWithGdn) {
   const KVCacheCapacity plan =
       estimate_speculative_kv_cache_capacity(target, draft);
 
-  EXPECT_EQ(plan.num_shared_slabs(), 139);
+  EXPECT_EQ(plan.shared_slab_count(), 139);
   EXPECT_EQ(plan.shared_draft_layers(), 1);
   EXPECT_EQ(plan.cache_size_in_bytes(), int64_t{18583388160});
 }

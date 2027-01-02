@@ -33,7 +33,7 @@ class KVCacheCapacity final {
   PROPERTY(int64_t, n_blocks) = 0;
   // Logical IDs are independent of the shared arena's physical slabs.
   PROPERTY(int64_t, shared_slot_bytes) = 0;
-  int64_t num_shared_slabs() const {
+  int64_t shared_slab_count() const {
     return shared_slot_bytes_ ? cache_size_in_bytes_ / shared_slot_bytes_ : 0;
   }
   PROPERTY(int64_t, shared_draft_layers) = 0;

@@ -79,7 +79,7 @@ KVCacheShape::KVCacheShape(const KVCacheCapacity& capacity,
 
 KVCacheShape::KVCacheShape(const KVCacheCapacity& capacity,
                            const ModelCacheLayout& layout)
-    : shared_slab_count_(capacity.num_shared_slabs()),
+    : shared_slab_count_(capacity.shared_slab_count()),
       shared_draft_layers_(capacity.shared_draft_layers()) {
   CHECK_GE(shared_slab_count_, 0);
   CHECK_GE(shared_draft_layers_, 0);
