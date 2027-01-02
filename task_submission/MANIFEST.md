@@ -9,13 +9,14 @@ cb565d434b34b4943de60504bb2881e377eb083d fix(diffusion_accel): verify real sched
 9f0581b0375d5cf08e672f9b62868f08c7eb75fe fix(diffusion_accel): run consensus for world_size-1 passes to cover adverse group order
 d238a2f0abc7b1f17b60062cae97e8d3e4e677ab feat(dit): add training-free diffusion acceleration for MiniMax-H3 FL2VA
 docs materials commit: 本 MANIFEST 所在提交（最终 HEAD 以 git -C xllm rev-parse HEAD 为准）
-generated: 2027-01-02 18:32 CST
+pull request: https://github.com/xLLM-AI/xllm/pull/3323
+generated: 2027-01-02 18:36 CST
 files: 57
 note: 所有数据来自 macOS CPU 代理实验，不是昇腾 910C 验收结果；详见 docs/03 与 docs/05。
 
 ## SHA-256
 ```
-4c3fba7342b795cea00d906fa935bae141705d1fd86424c3cb4746514a6b8ff0  task_submission/README.md
+4d11564edd1ae41dd4331255602bbb4772c2f749f65440f8874130554e298aaa  task_submission/README.md
 c37c88539c665cfcd12737cf072121f7d84f4bb9af5ea1e2d697573b45b2b499  task_submission/appendix/vbench50_seed42.json
 c77dd3ebca44c51166ceb22764d823da9f09c95005dcb82076ed7d4768d641fa  task_submission/configs/surrogate_configs.json
 8b2112bcc2865624a38dc9b9755cf274bab7153ed12caf3e36ac36e0199f203b  task_submission/diffusion_accel/__init__.py

@@ -60,6 +60,8 @@ bash scripts/cpp_check/build_and_run.sh
 - 分支：`feat/diffusion-accel-h3`；算法实现提交：`d238a2f0abc7b1f17b60062cae97e8d3e4e677ab`；共识多轮传播修复：`9f0581b0375d5cf08e672f9b62868f08c7eb75fe`；scheduler 步号真实校验与 `local_reason` 修复：`cb565d4`；RAIC 丢弃原因、DCT 基缓存、fp32 共识标量与共识组校验修复：`70f76e8`；末步强制刷新、跨 rank 配置指纹校验与 pending 缓存重复计数修复：`3458d2b`；其后一个 docs 提交把 `task_submission/` 材料入仓，最终 HEAD 以 `git rev-parse HEAD` 为准
 - 算法目录：`xllm/core/framework/diffusion_accel/diffusion_accel.h`
 - 接入改动：`xllm/models/dit/pipelines/pipeline_minimax_h3.h`、`xllm/core/framework/config/dit_config.h/.cpp`、`xllm/core/common/global_flags.h`
+- 公开 Fork 分支：https://github.com/zyf2492313716-cloud/xllm/tree/feat/diffusion-accel-h3
+- 上游 Draft PR：https://github.com/xLLM-AI/xllm/pull/3323
 - 完整 patch：`task_submission/xllm_diffusion_accel.patch`
 - 说明：五个代码提交共含 6 个 xLLM 文件；自验材料先同步到工程根外的 `task_submission/`，再由 docs 提交复制到仓库 `task_submission/` 并注明路径，PR_BODY 和 docs/04 均同时列出算法提交与材料提交
 
