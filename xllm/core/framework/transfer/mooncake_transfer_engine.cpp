@@ -74,6 +74,24 @@ bool multiply_overflows(uint64_t lhs, uint64_t rhs) {
   return lhs != 0 && rhs > std::numeric_limits<uint64_t>::max() / lhs;
 }
 
+void record_transfer(MooncakeTransferEngine::MoveOpcode move_opcode,
+                     uint64_t total_bytes,
+                     const Timer& transfer_timer) {
+  const int64_t latency_microseconds = static_cast<int64_t>(
+      transfer_timer.elapsed_seconds() * static_cast<double>(1000000));
+  if (move_opcode == MooncakeTransferEngine::MoveOpcode::READ) {
+    COUNTER_INC(mooncake_transfer_completed_total_read);
+    COUNTER_ADD(mooncake_transfer_bytes_total_read, total_bytes);
+    HISTOGRAM_OBSERVE(mooncake_transfer_latency_microseconds_read,
+                      latency_microseconds);
+  } else {
+    COUNTER_INC(mooncake_transfer_completed_total_write);
+    COUNTER_ADD(mooncake_transfer_bytes_total_write, total_bytes);
+    HISTOGRAM_OBSERVE(mooncake_transfer_latency_microseconds_write,
+                      latency_microseconds);
+  }
+}
+
 bool wait_batch(TransferEngine* engine, BatchID batch_id) {
   while (true) {
     TransferStatus status;
@@ -839,19 +857,7 @@ bool MooncakeTransferEngine::move_memory_regions(
     }
   }
 
-  const int64_t latency_microseconds = static_cast<int64_t>(
-      transfer_timer.elapsed_seconds() * static_cast<double>(1000000));
-  if (move_opcode == MoveOpcode::READ) {
-    COUNTER_INC(mooncake_transfer_completed_total_read);
-    COUNTER_ADD(mooncake_transfer_bytes_total_read, total_bytes);
-    HISTOGRAM_OBSERVE(mooncake_transfer_latency_microseconds_read,
-                      latency_microseconds);
-  } else {
-    COUNTER_INC(mooncake_transfer_completed_total_write);
-    COUNTER_ADD(mooncake_transfer_bytes_total_write, total_bytes);
-    HISTOGRAM_OBSERVE(mooncake_transfer_latency_microseconds_write,
-                      latency_microseconds);
-  }
+  record_transfer(move_opcode, total_bytes, transfer_timer);
   return true;
 }
 
@@ -890,10 +896,12 @@ bool MooncakeTransferEngine::move_page_ranges(
   local_offsets.reserve(regions.size());
   remote_offsets.reserve(regions.size());
   lengths.reserve(regions.size());
+  uint64_t total_bytes = 0;
   size_t local_capacity = 0;
   size_t remote_capacity = 0;
   for (const auto& region : regions) {
-    if (region.length == 0 || region.local_offset > UINT64_MAX - local_base ||
+    if (region.length == 0 || region.length > UINT64_MAX - total_bytes ||
+        region.local_offset > UINT64_MAX - local_base ||
         region.remote_offset > UINT64_MAX - remote_base ||
         region.length > UINT64_MAX - local_base - region.local_offset ||
         region.length > UINT64_MAX - remote_base - region.remote_offset ||
@@ -906,6 +914,7 @@ bool MooncakeTransferEngine::move_page_ranges(
     }
     local_offsets.emplace_back(region.local_offset);
     remote_offsets.emplace_back(region.remote_offset);
+    total_bytes += region.length;
     lengths.emplace_back(region.length);
     local_capacity =
         std::max(local_capacity, local_offsets.back() + lengths.back());
@@ -915,6 +924,7 @@ bool MooncakeTransferEngine::move_page_ranges(
 
   // Scatter drains all submitted fragments, including on timeout or partial
   // submission failure. A batch status alone can fail with DMA still in flight.
+  Timer transfer_timer;
   const auto result = engine->transferScatter({{
       .opcode = move_opcode == MoveOpcode::READ ? TransferRequest::READ
                                                 : TransferRequest::WRITE,
@@ -928,7 +938,10 @@ bool MooncakeTransferEngine::move_page_ranges(
       .lengths = lengths,
       .on_fragment_complete = {},
   }});
-  if (!result.ok()) {
+  if (result.ok()) {
+    record_transfer(move_opcode, total_bytes, transfer_timer);
+  } else {
+    COUNTER_INC(mooncake_transfer_failed_total);
     LOG(ERROR) << "Mooncake page transfer failed: " << result.ToString();
   }
   return result.ok();
