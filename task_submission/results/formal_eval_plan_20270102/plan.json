@@ -1,0 +1,1521 @@
+{
+  "schema": "diffusion_accel_formal_plan_v1",
+  "generated_at": "2027-01-02T10:10:27.421864+00:00",
+  "dataset": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/task_submission/appendix/vbench50_seed42.json",
+  "dataset_sha256": "c37c88539c665cfcd12737cf072121f7d84f4bb9af5ea1e2d697573b45b2b499",
+  "dataset_count": 50,
+  "spec": {
+    "width": 960,
+    "height": 544,
+    "frames": 124,
+    "fps": 24,
+    "steps": 50,
+    "denoise_calls": 49
+  },
+  "configs": [
+    "native",
+    "accel"
+  ],
+  "runs": [
+    {
+      "config": "native",
+      "id": 654,
+      "index": 0,
+      "seed": 696,
+      "prompt": "A couple in formal evening wear going home get caught in a heavy downpour with umbrellas, zoom in",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0654",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0654/request.json",
+      "flags": {
+        "enabled": false,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "native",
+      "id": 114,
+      "index": 1,
+      "seed": 156,
+      "prompt": "an airplane and a train",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0114",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0114/request.json",
+      "flags": {
+        "enabled": false,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "native",
+      "id": 25,
+      "index": 2,
+      "seed": 67,
+      "prompt": "A tranquil tableau of a cup",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0025",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0025/request.json",
+      "flags": {
+        "enabled": false,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "native",
+      "id": 759,
+      "index": 3,
+      "seed": 801,
+      "prompt": "A panda cooking in the kitchen",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0759",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0759/request.json",
+      "flags": {
+        "enabled": false,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "native",
+      "id": 281,
+      "index": 4,
+      "seed": 323,
+      "prompt": "a bus turning a corner",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0281",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0281/request.json",
+      "flags": {
+        "enabled": false,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "native",
+      "id": 250,
+      "index": 5,
+      "seed": 292,
+      "prompt": "A person is counting money",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0250",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0250/request.json",
+      "flags": {
+        "enabled": false,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "native",
+      "id": 228,
+      "index": 6,
+      "seed": 270,
+      "prompt": "A person is motorcycling",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0228",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0228/request.json",
+      "flags": {
+        "enabled": false,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "native",
+      "id": 142,
+      "index": 7,
+      "seed": 184,
+      "prompt": "a hot dog and a handbag",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0142",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0142/request.json",
+      "flags": {
+        "enabled": false,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "native",
+      "id": 754,
+      "index": 8,
+      "seed": 796,
+      "prompt": "A cute happy Corgi playing in park, sunset",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0754",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0754/request.json",
+      "flags": {
+        "enabled": false,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "native",
+      "id": 104,
+      "index": 9,
+      "seed": 146,
+      "prompt": "skis and a snowboard",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0104",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0104/request.json",
+      "flags": {
+        "enabled": false,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "native",
+      "id": 692,
+      "index": 10,
+      "seed": 734,
+      "prompt": "An astronaut flying in space.",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0692",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0692/request.json",
+      "flags": {
+        "enabled": false,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "native",
+      "id": 758,
+      "index": 11,
+      "seed": 800,
+      "prompt": "A modern art museum, with colorful paintings",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0758",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0758/request.json",
+      "flags": {
+        "enabled": false,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "native",
+      "id": 913,
+      "index": 12,
+      "seed": 955,
+      "prompt": "a toaster on the bottom of a microwave, front view",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0913",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0913/request.json",
+      "flags": {
+        "enabled": false,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "native",
+      "id": 558,
+      "index": 13,
+      "seed": 600,
+      "prompt": "A couple in formal evening wear going home get caught in a heavy downpour with umbrellas by Hokusai, in the style of Ukiyo",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0558",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0558/request.json",
+      "flags": {
+        "enabled": false,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "native",
+      "id": 89,
+      "index": 14,
+      "seed": 131,
+      "prompt": "a laptop and a remote",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0089",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0089/request.json",
+      "flags": {
+        "enabled": false,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "native",
+      "id": 604,
+      "index": 15,
+      "seed": 646,
+      "prompt": "a shark is swimming in the ocean, zoom in",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0604",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0604/request.json",
+      "flags": {
+        "enabled": false,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "native",
+      "id": 432,
+      "index": 16,
+      "seed": 474,
+      "prompt": "a pink bird",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0432",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0432/request.json",
+      "flags": {
+        "enabled": false,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "native",
+      "id": 32,
+      "index": 17,
+      "seed": 74,
+      "prompt": "A tranquil tableau of an exquisite mahogany dining table",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0032",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0032/request.json",
+      "flags": {
+        "enabled": false,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "native",
+      "id": 30,
+      "index": 18,
+      "seed": 72,
+      "prompt": "A tranquil tableau of a beautiful, handcrafted ceramic bowl",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0030",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0030/request.json",
+      "flags": {
+        "enabled": false,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "native",
+      "id": 95,
+      "index": 19,
+      "seed": 137,
+      "prompt": "a backpack and an umbrella",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0095",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0095/request.json",
+      "flags": {
+        "enabled": false,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "native",
+      "id": 223,
+      "index": 20,
+      "seed": 265,
+      "prompt": "A person is reading book",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0223",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0223/request.json",
+      "flags": {
+        "enabled": false,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "native",
+      "id": 238,
+      "index": 21,
+      "seed": 280,
+      "prompt": "A person is playing chess",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0238",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0238/request.json",
+      "flags": {
+        "enabled": false,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "native",
+      "id": 517,
+      "index": 22,
+      "seed": 559,
+      "prompt": "a shark is swimming in the ocean, animated style",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0517",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0517/request.json",
+      "flags": {
+        "enabled": false,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "native",
+      "id": 616,
+      "index": 23,
+      "seed": 658,
+      "prompt": "A panda drinking coffee in a cafe in Paris, pan left",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0616",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0616/request.json",
+      "flags": {
+        "enabled": false,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "native",
+      "id": 27,
+      "index": 24,
+      "seed": 69,
+      "prompt": "In a still frame, a pear",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0027",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0027/request.json",
+      "flags": {
+        "enabled": false,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "native",
+      "id": 574,
+      "index": 25,
+      "seed": 616,
+      "prompt": "Snow rocky mountains peaks canyon. snow blanketed rocky mountains surround and shadow deep canyons. the canyons twist and bend through the high elevated mountain peaks, Van Gogh style",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0574",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0574/request.json",
+      "flags": {
+        "enabled": false,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "native",
+      "id": 203,
+      "index": 26,
+      "seed": 245,
+      "prompt": "A person is robot dancing",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0203",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0203/request.json",
+      "flags": {
+        "enabled": false,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "native",
+      "id": 733,
+      "index": 27,
+      "seed": 775,
+      "prompt": "A corgi's head depicted as an explosion of a nebula",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0733",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0733/request.json",
+      "flags": {
+        "enabled": false,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "native",
+      "id": 665,
+      "index": 28,
+      "seed": 707,
+      "prompt": "An astronaut flying in space, zoom out",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0665",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0665/request.json",
+      "flags": {
+        "enabled": false,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "native",
+      "id": 718,
+      "index": 29,
+      "seed": 760,
+      "prompt": "Busy freeway at night.",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0718",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0718/request.json",
+      "flags": {
+        "enabled": false,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "native",
+      "id": 429,
+      "index": 30,
+      "seed": 471,
+      "prompt": "a yellow bird",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0429",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0429/request.json",
+      "flags": {
+        "enabled": false,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "native",
+      "id": 225,
+      "index": 31,
+      "seed": 267,
+      "prompt": "A person is massaging legs",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0225",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0225/request.json",
+      "flags": {
+        "enabled": false,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "native",
+      "id": 459,
+      "index": 32,
+      "seed": 501,
+      "prompt": "a blue bowl",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0459",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0459/request.json",
+      "flags": {
+        "enabled": false,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "native",
+      "id": 603,
+      "index": 33,
+      "seed": 645,
+      "prompt": "a shark is swimming in the ocean, in super slow motion",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0603",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0603/request.json",
+      "flags": {
+        "enabled": false,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "native",
+      "id": 284,
+      "index": 34,
+      "seed": 326,
+      "prompt": "a train speeding down the tracks",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0284",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0284/request.json",
+      "flags": {
+        "enabled": false,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "native",
+      "id": 828,
+      "index": 35,
+      "seed": 870,
+      "prompt": "indoor movie theater",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0828",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0828/request.json",
+      "flags": {
+        "enabled": false,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "native",
+      "id": 890,
+      "index": 36,
+      "seed": 932,
+      "prompt": "a vase on the right of scissors, front view",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0890",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0890/request.json",
+      "flags": {
+        "enabled": false,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "native",
+      "id": 6,
+      "index": 37,
+      "seed": 48,
+      "prompt": "A tranquil tableau of bathroom",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0006",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0006/request.json",
+      "flags": {
+        "enabled": false,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "native",
+      "id": 777,
+      "index": 38,
+      "seed": 819,
+      "prompt": "arch",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0777",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0777/request.json",
+      "flags": {
+        "enabled": false,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "native",
+      "id": 825,
+      "index": 39,
+      "seed": 867,
+      "prompt": "mansion",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0825",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0825/request.json",
+      "flags": {
+        "enabled": false,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "native",
+      "id": 163,
+      "index": 40,
+      "seed": 205,
+      "prompt": "A person is petting animal (not cat)",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0163",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0163/request.json",
+      "flags": {
+        "enabled": false,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "native",
+      "id": 714,
+      "index": 41,
+      "seed": 756,
+      "prompt": "A 3D model of a 1800s victorian house.",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0714",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0714/request.json",
+      "flags": {
+        "enabled": false,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "native",
+      "id": 348,
+      "index": 42,
+      "seed": 390,
+      "prompt": "a cow",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0348",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0348/request.json",
+      "flags": {
+        "enabled": false,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "native",
+      "id": 159,
+      "index": 43,
+      "seed": 201,
+      "prompt": "A person is roller skating",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0159",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0159/request.json",
+      "flags": {
+        "enabled": false,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "native",
+      "id": 220,
+      "index": 44,
+      "seed": 262,
+      "prompt": "A person is grooming dog",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0220",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0220/request.json",
+      "flags": {
+        "enabled": false,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "native",
+      "id": 781,
+      "index": 45,
+      "seed": 823,
+      "prompt": "ballroom",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0781",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0781/request.json",
+      "flags": {
+        "enabled": false,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "native",
+      "id": 344,
+      "index": 46,
+      "seed": 386,
+      "prompt": "a cat",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0344",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0344/request.json",
+      "flags": {
+        "enabled": false,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "native",
+      "id": 94,
+      "index": 47,
+      "seed": 136,
+      "prompt": "a clock and a backpack",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0094",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0094/request.json",
+      "flags": {
+        "enabled": false,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "native",
+      "id": 389,
+      "index": 48,
+      "seed": 431,
+      "prompt": "a dining table",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0389",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0389/request.json",
+      "flags": {
+        "enabled": false,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "native",
+      "id": 99,
+      "index": 49,
+      "seed": 141,
+      "prompt": "a suitcase and a vase",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0099",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/native/sample_0099/request.json",
+      "flags": {
+        "enabled": false,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "accel",
+      "id": 654,
+      "index": 0,
+      "seed": 696,
+      "prompt": "A couple in formal evening wear going home get caught in a heavy downpour with umbrellas, zoom in",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0654",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0654/request.json",
+      "flags": {
+        "enabled": true,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "accel",
+      "id": 114,
+      "index": 1,
+      "seed": 156,
+      "prompt": "an airplane and a train",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0114",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0114/request.json",
+      "flags": {
+        "enabled": true,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "accel",
+      "id": 25,
+      "index": 2,
+      "seed": 67,
+      "prompt": "A tranquil tableau of a cup",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0025",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0025/request.json",
+      "flags": {
+        "enabled": true,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "accel",
+      "id": 759,
+      "index": 3,
+      "seed": 801,
+      "prompt": "A panda cooking in the kitchen",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0759",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0759/request.json",
+      "flags": {
+        "enabled": true,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "accel",
+      "id": 281,
+      "index": 4,
+      "seed": 323,
+      "prompt": "a bus turning a corner",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0281",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0281/request.json",
+      "flags": {
+        "enabled": true,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "accel",
+      "id": 250,
+      "index": 5,
+      "seed": 292,
+      "prompt": "A person is counting money",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0250",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0250/request.json",
+      "flags": {
+        "enabled": true,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "accel",
+      "id": 228,
+      "index": 6,
+      "seed": 270,
+      "prompt": "A person is motorcycling",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0228",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0228/request.json",
+      "flags": {
+        "enabled": true,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "accel",
+      "id": 142,
+      "index": 7,
+      "seed": 184,
+      "prompt": "a hot dog and a handbag",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0142",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0142/request.json",
+      "flags": {
+        "enabled": true,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "accel",
+      "id": 754,
+      "index": 8,
+      "seed": 796,
+      "prompt": "A cute happy Corgi playing in park, sunset",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0754",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0754/request.json",
+      "flags": {
+        "enabled": true,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "accel",
+      "id": 104,
+      "index": 9,
+      "seed": 146,
+      "prompt": "skis and a snowboard",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0104",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0104/request.json",
+      "flags": {
+        "enabled": true,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "accel",
+      "id": 692,
+      "index": 10,
+      "seed": 734,
+      "prompt": "An astronaut flying in space.",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0692",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0692/request.json",
+      "flags": {
+        "enabled": true,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "accel",
+      "id": 758,
+      "index": 11,
+      "seed": 800,
+      "prompt": "A modern art museum, with colorful paintings",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0758",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0758/request.json",
+      "flags": {
+        "enabled": true,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "accel",
+      "id": 913,
+      "index": 12,
+      "seed": 955,
+      "prompt": "a toaster on the bottom of a microwave, front view",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0913",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0913/request.json",
+      "flags": {
+        "enabled": true,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "accel",
+      "id": 558,
+      "index": 13,
+      "seed": 600,
+      "prompt": "A couple in formal evening wear going home get caught in a heavy downpour with umbrellas by Hokusai, in the style of Ukiyo",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0558",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0558/request.json",
+      "flags": {
+        "enabled": true,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "accel",
+      "id": 89,
+      "index": 14,
+      "seed": 131,
+      "prompt": "a laptop and a remote",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0089",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0089/request.json",
+      "flags": {
+        "enabled": true,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "accel",
+      "id": 604,
+      "index": 15,
+      "seed": 646,
+      "prompt": "a shark is swimming in the ocean, zoom in",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0604",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0604/request.json",
+      "flags": {
+        "enabled": true,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "accel",
+      "id": 432,
+      "index": 16,
+      "seed": 474,
+      "prompt": "a pink bird",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0432",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0432/request.json",
+      "flags": {
+        "enabled": true,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "accel",
+      "id": 32,
+      "index": 17,
+      "seed": 74,
+      "prompt": "A tranquil tableau of an exquisite mahogany dining table",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0032",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0032/request.json",
+      "flags": {
+        "enabled": true,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "accel",
+      "id": 30,
+      "index": 18,
+      "seed": 72,
+      "prompt": "A tranquil tableau of a beautiful, handcrafted ceramic bowl",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0030",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0030/request.json",
+      "flags": {
+        "enabled": true,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "accel",
+      "id": 95,
+      "index": 19,
+      "seed": 137,
+      "prompt": "a backpack and an umbrella",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0095",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0095/request.json",
+      "flags": {
+        "enabled": true,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "accel",
+      "id": 223,
+      "index": 20,
+      "seed": 265,
+      "prompt": "A person is reading book",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0223",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0223/request.json",
+      "flags": {
+        "enabled": true,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "accel",
+      "id": 238,
+      "index": 21,
+      "seed": 280,
+      "prompt": "A person is playing chess",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0238",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0238/request.json",
+      "flags": {
+        "enabled": true,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "accel",
+      "id": 517,
+      "index": 22,
+      "seed": 559,
+      "prompt": "a shark is swimming in the ocean, animated style",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0517",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0517/request.json",
+      "flags": {
+        "enabled": true,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "accel",
+      "id": 616,
+      "index": 23,
+      "seed": 658,
+      "prompt": "A panda drinking coffee in a cafe in Paris, pan left",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0616",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0616/request.json",
+      "flags": {
+        "enabled": true,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "accel",
+      "id": 27,
+      "index": 24,
+      "seed": 69,
+      "prompt": "In a still frame, a pear",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0027",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0027/request.json",
+      "flags": {
+        "enabled": true,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "accel",
+      "id": 574,
+      "index": 25,
+      "seed": 616,
+      "prompt": "Snow rocky mountains peaks canyon. snow blanketed rocky mountains surround and shadow deep canyons. the canyons twist and bend through the high elevated mountain peaks, Van Gogh style",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0574",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0574/request.json",
+      "flags": {
+        "enabled": true,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "accel",
+      "id": 203,
+      "index": 26,
+      "seed": 245,
+      "prompt": "A person is robot dancing",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0203",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0203/request.json",
+      "flags": {
+        "enabled": true,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "accel",
+      "id": 733,
+      "index": 27,
+      "seed": 775,
+      "prompt": "A corgi's head depicted as an explosion of a nebula",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0733",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0733/request.json",
+      "flags": {
+        "enabled": true,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "accel",
+      "id": 665,
+      "index": 28,
+      "seed": 707,
+      "prompt": "An astronaut flying in space, zoom out",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0665",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0665/request.json",
+      "flags": {
+        "enabled": true,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "accel",
+      "id": 718,
+      "index": 29,
+      "seed": 760,
+      "prompt": "Busy freeway at night.",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0718",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0718/request.json",
+      "flags": {
+        "enabled": true,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "accel",
+      "id": 429,
+      "index": 30,
+      "seed": 471,
+      "prompt": "a yellow bird",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0429",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0429/request.json",
+      "flags": {
+        "enabled": true,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "accel",
+      "id": 225,
+      "index": 31,
+      "seed": 267,
+      "prompt": "A person is massaging legs",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0225",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0225/request.json",
+      "flags": {
+        "enabled": true,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "accel",
+      "id": 459,
+      "index": 32,
+      "seed": 501,
+      "prompt": "a blue bowl",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0459",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0459/request.json",
+      "flags": {
+        "enabled": true,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "accel",
+      "id": 603,
+      "index": 33,
+      "seed": 645,
+      "prompt": "a shark is swimming in the ocean, in super slow motion",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0603",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0603/request.json",
+      "flags": {
+        "enabled": true,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "accel",
+      "id": 284,
+      "index": 34,
+      "seed": 326,
+      "prompt": "a train speeding down the tracks",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0284",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0284/request.json",
+      "flags": {
+        "enabled": true,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "accel",
+      "id": 828,
+      "index": 35,
+      "seed": 870,
+      "prompt": "indoor movie theater",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0828",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0828/request.json",
+      "flags": {
+        "enabled": true,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "accel",
+      "id": 890,
+      "index": 36,
+      "seed": 932,
+      "prompt": "a vase on the right of scissors, front view",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0890",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0890/request.json",
+      "flags": {
+        "enabled": true,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "accel",
+      "id": 6,
+      "index": 37,
+      "seed": 48,
+      "prompt": "A tranquil tableau of bathroom",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0006",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0006/request.json",
+      "flags": {
+        "enabled": true,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "accel",
+      "id": 777,
+      "index": 38,
+      "seed": 819,
+      "prompt": "arch",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0777",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0777/request.json",
+      "flags": {
+        "enabled": true,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "accel",
+      "id": 825,
+      "index": 39,
+      "seed": 867,
+      "prompt": "mansion",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0825",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0825/request.json",
+      "flags": {
+        "enabled": true,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "accel",
+      "id": 163,
+      "index": 40,
+      "seed": 205,
+      "prompt": "A person is petting animal (not cat)",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0163",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0163/request.json",
+      "flags": {
+        "enabled": true,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "accel",
+      "id": 714,
+      "index": 41,
+      "seed": 756,
+      "prompt": "A 3D model of a 1800s victorian house.",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0714",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0714/request.json",
+      "flags": {
+        "enabled": true,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "accel",
+      "id": 348,
+      "index": 42,
+      "seed": 390,
+      "prompt": "a cow",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0348",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0348/request.json",
+      "flags": {
+        "enabled": true,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "accel",
+      "id": 159,
+      "index": 43,
+      "seed": 201,
+      "prompt": "A person is roller skating",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0159",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0159/request.json",
+      "flags": {
+        "enabled": true,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "accel",
+      "id": 220,
+      "index": 44,
+      "seed": 262,
+      "prompt": "A person is grooming dog",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0220",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0220/request.json",
+      "flags": {
+        "enabled": true,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "accel",
+      "id": 781,
+      "index": 45,
+      "seed": 823,
+      "prompt": "ballroom",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0781",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0781/request.json",
+      "flags": {
+        "enabled": true,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "accel",
+      "id": 344,
+      "index": 46,
+      "seed": 386,
+      "prompt": "a cat",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0344",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0344/request.json",
+      "flags": {
+        "enabled": true,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "accel",
+      "id": 94,
+      "index": 47,
+      "seed": 136,
+      "prompt": "a clock and a backpack",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0094",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0094/request.json",
+      "flags": {
+        "enabled": true,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "accel",
+      "id": 389,
+      "index": 48,
+      "seed": 431,
+      "prompt": "a dining table",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0389",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0389/request.json",
+      "flags": {
+        "enabled": true,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    },
+    {
+      "config": "accel",
+      "id": 99,
+      "index": 49,
+      "seed": 141,
+      "prompt": "a suitcase and a vase",
+      "out_dir": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0099",
+      "request_json": "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel/results/formal_eval_plan_20270102/accel/sample_0099/request.json",
+      "flags": {
+        "enabled": true,
+        "threshold": 0.3,
+        "power": 3.0,
+        "raic_gain": 1.0
+      }
+    }
+  ]
+}

@@ -43,7 +43,7 @@
 
 ### 已做
 
-- Python 参考实现：52 条 pytest 全绿（配置与频谱探针、策略阶段状态机与三部件、2/3/4 rank 模拟通信组刷新传播（含反序反例）、指标与 runner；新增真实 H3 非线性 shift=12/3 的半精度 49 步全流程，以及 DiT 抛异常后 reset 重入与含引号反斜杠换行的 request_id 日志转义回读）。
+- Python 参考实现与正式评测入口：57 条 pytest 全绿（含 5 条 `formal_eval` 清单/日志解析/配对评分/CLI 测试）（配置与频谱探针、策略阶段状态机与三部件、2/3/4 rank 模拟通信组刷新传播（含反序反例）、指标与 runner；新增真实 H3 非线性 shift=12/3 的半精度 49 步全流程，以及 DiT 抛异常后 reset 重入与含引号反斜杠换行的 request_id 日志转义回读）。
 - C++ 策略头：libtorch 独立编译运行通过；enabled 路径 49 步 `dit_calls=7 refresh=7 reuse=42 raic=5 cache_bytes=41984`，disabled 与手写原生循环逐位一致，reset 后 `cache_bytes=0`。
 - 50 条 `vbench50_seed42.json` **CPU 代理实验**（macOS arm64，代理 DiT，非真实 H3，非 910C）：50/50 完成、0 异常；默认配置每条 49 步调用 8 次 DiT（5 个已闭合复用段共 2050 步 reuse，末步由 `final_refresh` 强制真实前向，无未闭合尾段），CPU 时间加速比 4.17×（总和比），视频/音频 latent PSNR 68.20 / 62.64 dB，最大绝对误差 0.01172 / 0.01237；`raic_gain=0` 消融 4.48× / 63.20 / 56.90 dB；阈值 1e-12 时 50 条合计 2450 步全部 refresh（每条首步 `cache_not_ready`，其余 2400 步 `spectral_change`），与代理 native 50/50 逐位一致。
 - OpenDev `gpt-6.3-astra` 六路评审与独立子智能体盲审，记录见自验材料 `docs/05_盲审记录.md`。评审最终结论为「算法原型与 xLLM 接入代码开发完成、CPU 代理自验完成，可作为 Draft PR；工程集成与正式验收未完成，不主张满足正式性能、精度及资源验收标准」。
@@ -53,10 +53,10 @@
 - **未在昇腾 910C 上编译、运行或计时**；未使用真实 MiniMax-H3 FL2VA 权重。
 - **真实模型的 PSNR / SSIM / LPIPS、联合去噪加速比、显存、音频时长/采样率/完整性/音质均未验证。** 代理实验的 4.17× 是 CPU 时间加速比，不是任务书第 3.3 节 910C 联合去噪加速比；解码 PSNR/SSIM/LPIPS 受代理解码器口径影响虚高，不能与任务书阈值比较。
 - **xLLM 完整工程未整编**：本机缺 vcpkg 依赖，pipeline 接入只做了单头文件编译与代码审查。
-- **50 条正式批跑、导出、配对评分与逐 rank 计时/显存采集入口尚未实现**；`docs/04` 第 6 节列出必须补的入口。
+- **正式评测入口已实现但未在 910C 上实际跑过**：`scripts/formal_eval.py` 的 `plan`/`run`/`score` 与 `diffusion_accel/formal_eval.py` 能生成 50 条 × 2 组清单、驱动外部 xLLM 生成命令、校验 124 帧与音频、解析各 rank `[diffusion_accel]` 日志并按任务书口径计算配对指标与加速比；`results/formal_eval_plan_20270102/plan.json` 已生成 100 个 run 的清单。真机运行、真实权重、8 die 并行与 msprof 计时仍缺。
 - **8 die 并行、多请求并发、NPU 峰值显存统计未实测**；Python 侧只做了 2、3、4 rank 模拟共识测试，正式接入优先改为覆盖全部联合推理 rank 的单一全局共识组。
 - **SGVE 与任务书 §2.1 的符合性待任务方确认**：当前 SGVE 只用两个刷新锚点的时间与速度做线性外推，锚点状态仅保存并校验，未显式进入速度估计公式；若要求状态参与，需改算法并重跑 50 条。
-- 真机验证计划、编译前最可能出问题的 8 处接口核对点、待实现的正式评测入口与 50 条评测流程见 `task_submission/docs/04_昇腾910C实测手册.md`。
+- 真机验证计划、编译前最可能出问题的 8 处接口核对点、正式评测入口用法与 50 条评测流程见 `task_submission/docs/04_昇腾910C实测手册.md`。
 
 ## 自验材料路径（task_submission/）
 
@@ -72,7 +72,8 @@
 
 ## 测试计划（已执行/待在 910C 执行）
 
-- [x] `pytest tests -q`（52 passed）
+- [x] `pytest tests -q`（57 passed，含 `tests/test_formal_eval.py` 5 条）
+- [x] `scripts/formal_eval.py plan --root results/formal_eval_plan_20270102`（生成 50 条 × 2 组共 100 个 run 清单）
 - [x] C++ 独立编译与行为检查 `CPP_SYNTAX_AND_BEHAVIOR_OK`
 - [x] 50 条代理实验（仅作为代理证据）
 - [ ] 910C 完整编译 xLLM v0.12.0 + 本 PR

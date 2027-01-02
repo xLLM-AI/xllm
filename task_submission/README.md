@@ -4,20 +4,21 @@
 
 ## 当前状态（先看这段）
 
-**已完成**：Python 参考实现（52 条 pytest 全绿）、C++ header-only 策略（独立 libtorch 编译运行通过，`CPP_SYNTAX_AND_BEHAVIOR_OK`）与 xLLM pipeline/配置接入代码（已编写，未整编）、50 条 vbench50 CPU 代理实验（50/50 完成，0 异常）、OpenDev `gpt-6.3-astra` 六路评审与子智能体盲审、交付文档与提交材料包。
+**已完成**：Python 参考实现与正式评测入口（57 条 pytest 全绿，含 5 条评测入口测试）、C++ header-only 策略（独立 libtorch 编译运行通过，`CPP_SYNTAX_AND_BEHAVIOR_OK`）与 xLLM pipeline/配置接入代码（已编写，未整编）、50 条 vbench50 CPU 代理实验（50/50 完成，0 异常）、OpenDev `gpt-6.3-astra` 六路评审与子智能体盲审、交付文档与提交材料包。
 
-**未完成、不能宣称**：本机是 macOS arm64，没有昇腾 910C、CANN/torch_npu、MiniMax-H3 FL2VA 权重，xLLM 缺 vcpkg 依赖未整编。**910C 上的编译、真实模型精度（PSNR/SSIM/LPIPS）、联合去噪加速比、显存、音频完整性全部未验证。** 本工程的 CPU 代理数据（默认配置 CPU 时间加速 4.17×、每条 49 步调用 8 次 DiT、latent 视频 PSNR 68.2 dB 等）只证明策略逻辑和离线流程可运行，**不是任务书第 3.2、3.3、3.4 节的验收结果**。正式验收还缺 50 条批跑、导出、配对评分与逐 rank 计时显存采集入口，验证计划与待实现项见 `docs/04_昇腾910C实测手册.md`。
+**未完成、不能宣称**：本机是 macOS arm64，没有昇腾 910C、CANN/torch_npu、MiniMax-H3 FL2VA 权重，xLLM 缺 vcpkg 依赖未整编。**910C 上的编译、真实模型精度（PSNR/SSIM/LPIPS）、联合去噪加速比、显存、音频完整性全部未验证。** 本工程的 CPU 代理数据（默认配置 CPU 时间加速 4.17×、每条 49 步调用 8 次 DiT、latent 视频 PSNR 68.2 dB 等）只证明策略逻辑和离线流程可运行，**不是任务书第 3.2、3.3、3.4 节的验收结果**。正式评测入口已补齐（`scripts/formal_eval.py` 的 `plan`/`run`/`score` 与 `diffusion_accel/formal_eval.py`），可生成 50 条 × 2 组的运行清单、调用外部 xLLM 生成命令、校验 124 帧与音频、解析各 rank 的 `[diffusion_accel]` 日志并按任务书口径计算配对指标和加速比；入口未在 910C 上实际跑过，真机验证仍按 `docs/04_昇腾910C实测手册.md` 执行。
 
 ## 目录结构
 
 ```
 diffusion_accel/
   diffusion_accel/                 Python 参考实现包（策略、频谱探针、调度器、并行模拟、指标、代理模型、runner）
-  tests/                           52 条 pytest 单元测试
+  tests/                           57 条 pytest 单元测试
   requirements.txt                 本机复现所需 Python 依赖版本
   configs/surrogate_configs.json   代理实验三组配置与代理尺寸
   scripts/
     run_surrogate_vbench50.py      50 条 vbench50 CPU 代理实验脚本
+    formal_eval.py                 正式评测入口：plan/run/score（外部命令驱动 + 配对评分）
     opendev_review.py              OpenDev gpt-6.3-astra 并行评审脚本（6 个 lane）
     cpp_check/                     C++ 策略模块独立编译检查（含 stub、检查程序与 build_and_run.sh）
   results/surrogate_50/            代理实验原始数据：逐样本评分、逐步日志、计时、内存、汇总、manifest
@@ -26,7 +27,7 @@ diffusion_accel/
     01_算法设计文档.md
     02_自验方案与用例清单.md
     03_自验数据与分析报告.md        （CPU 代理实验，含限制声明）
-    04_昇腾910C实测手册.md          （验证计划与待实现项，尚未在真机执行）
+    04_昇腾910C实测手册.md          （验证计划与正式评测入口用法，尚未在真机执行）
     05_盲审记录.md                  （汇总 astra 六路评审与子智能体盲审）
     PR_BODY.md                      PR 说明草稿
   reviews/                         astra 原始评审与盲审记录
@@ -42,7 +43,7 @@ cd "/Users/zyfz/Desktop/比赛/25_昇腾任务广场/diffusion_accel"
 python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 
-# Python 单测，预期 52 passed
+# Python 单测，预期 57 passed
 .venv/bin/python -m pytest tests -q
 
 # C++ 策略模块独立编译检查（自动探测本地 venv 的 torch 路径）
@@ -72,7 +73,7 @@ bash scripts/cpp_check/build_and_run.sh
 | `dit_diffusion_accel_raic_gain` | `1.0` | RAIC 校正增益，0 等价关闭校正 |
 | `dit_diffusion_accel_log_steps` | `false` | 逐步 JSON 日志与 `[diffusion_accel_summary]`；验收运行必须显式传 `--dit_diffusion_accel_log_steps=true` |
 
-启用示例（真机以 `--help` 确认前缀）：`--dit_h3_task_type=fl2va --dit_diffusion_accel_enabled=true --dit_diffusion_accel_log_steps=true`。关闭和回退即置 `dit_diffusion_accel_enabled=false`。910C 安装、编译前检查、待补的正式评测入口、验证计划与调参流程见 `docs/04_昇腾910C实测手册.md`（尚未在真机执行）。
+启用示例（真机以 `--help` 确认前缀）：`--dit_h3_task_type=fl2va --dit_diffusion_accel_enabled=true --dit_diffusion_accel_log_steps=true`。关闭和回退即置 `dit_diffusion_accel_enabled=false`。910C 安装、编译前检查、正式评测入口用法、验证计划与调参流程见 `docs/04_昇腾910C实测手册.md`（尚未在真机执行）。
 
 ## 自验数据摘要（CPU 代理，非 910C）
 
@@ -91,8 +92,9 @@ bash scripts/cpp_check/build_and_run.sh
 ## 文档与评审索引
 
 - `docs/01_算法设计文档.md`：三部件公式、状态机、阶段顺序、并行同步、xLLM 接入、配置与回退。
-- `docs/02_自验方案与用例清单.md`：52 条 pytest 映射、C++ 独立检查、代理实验口径、910C 对应表。
+- `docs/02_自验方案与用例清单.md`：57 条 pytest 映射、C++ 独立检查、代理实验口径、910C 对应表。
 - `docs/03_自验数据与分析报告.md`：50 条代理实验完整数据、消融、分支原因、不能支持的结论。
-- `docs/04_昇腾910C实测手册.md`：真机编译前检查、启停、尚缺的正式评测入口、50 条评测步骤、汇总表模板、调参流程。
+- `docs/04_昇腾910C实测手册.md`：真机编译前检查、启停、正式评测入口用法、50 条评测步骤、汇总表模板、调参流程。
 - `docs/05_盲审记录.md`：astra 六路评审与子智能体盲审的发现、已修项、未修项与证据边界。
+- `docs/06_免费昇腾910C算力渠道调研.md`：CANNLab 免费 100 卡时、A3 910C 1/8 卡规格、HiDevLab 和积分补时路径。
 - `reviews/raw/`：astra 原始评审全文；`reviews/subagent_*.md`：子智能体盲审报告。
