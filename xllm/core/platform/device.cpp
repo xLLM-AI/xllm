@@ -118,10 +118,10 @@ void Device::init_device_context() const {
     // binaries without a live interpreter keep the legacy behavior.
     if (Py_IsInitialized()) {
       PyGILState_STATE gil_state = PyGILState_Ensure();
-      torch_npu::init_npu(index());
+      c10_npu::SetDevice(index());
       PyGILState_Release(gil_state);
     } else {
-      torch_npu::init_npu(index());
+      c10_npu::SetDevice(index());
     }
   }
 #endif

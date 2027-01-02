@@ -382,7 +382,7 @@ bool AclGraph::capture(CausalLM* model,
 
   auto& tensor_options = model->options();
 
-  torch::npu::synchronize();
+  c10_npu::device_synchronize();
 
   // Begin graph capture using NPUGraph mempool for temporary tensor management
   // Get current NPU stream from libtorch NPU API
@@ -588,7 +588,7 @@ bool AclGraph::capture(RecModel* model,
                        c10_npu::MempoolId_t graph_pool) {
   num_tokens_ = bucket_num_tokens;
   CHECK_LE(tokens.size(0), num_tokens_);
-  torch::npu::synchronize();
+  c10_npu::device_synchronize();
   const c10::DeviceIndex device_idx = model->options().device().index();
   const c10_npu::NPUStream producer_stream =
       c10_npu::getCurrentNPUStream(device_idx);

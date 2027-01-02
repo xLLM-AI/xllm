@@ -48,7 +48,7 @@ at::Tensor apply_int4_quantize(const at::Tensor& self,
   at::Tensor result;
   const int64_t npu_format = get_tensor_npu_format(self);
   if (npu_format == ACL_FORMAT_FRACTAL_NZ) {
-    result = at_npu::native::OpPreparation::apply_tensor_with_format(
+    result = at_npu::native::empty_with_format(
         output_shape, output_options, ACL_FORMAT_FRACTAL_NZ, true);
   } else {
     result = at_npu::native::OpPreparation::apply_tensor_without_format(

@@ -1,0 +1,36 @@
+Task: Diffusion Acceleration (MiniMax-H3 FL2VA) self-test environment record
+Host: Atlas 800T A3, 16x Ascend 910 (910C) die, 8 die used for this task
+Device visibility during runs: baseline server ASCEND_RT_VISIBLE_DEVICES=0..7;
+accel server ASCEND_RT_VISIBLE_DEVICES=8..15, each server separately 8 die.
+OS: openEuler 22.03 SP4 aarch64, kernel 5.10.0-216.0.0.115.oe2203sp4.aarch64
+Driver: 25.5.0 (npu-smi 25.5.0)
+CANN: 9.1.0 (/usr/local/Ascend/cann-9.1.0), NNAL/ATB loaded
+Python: 3.11.15 (GCC 12.3.1)
+PyTorch: 2.10.0+cpu, torch_npu 2.10.0.post4 (26.1.0, CANN 9.1.0)
+  Installed from local wheels into /work/env210 (PYTHONPATH via /work/env210.sh);
+  wheel sha256 (cross-checked against the installed dist-info records and the
+  wheel files themselves):
+    torch-2.10.0-cp311-cp311-manylinux_2_28_aarch64.whl
+      3282d9febd1e4e476630a099692b44fdc214ee9bf8ee5377732d9d9dfe5712e4
+    torch_npu-2.10.0.post4-cp311-cp311-manylinux_2_28_aarch64.whl
+      624ba08fb0259fcb8315a4b5bb5d7edd2d2ca927ba368c800b7f18771564e153
+  Runtime proof: /work/buildfix2.log ("[build210] torch 2.10.0+cpu",
+  "torch_npu 2.10.0.post4", done rc=0) and the rerun server/client logs; the
+  server binary, the request clients and the metric scripts all run inside
+  this env210 environment (source /work/env210.sh).
+  A pre-task system image had PyTorch 2.9.0/torch_npu 2.9.0.post2; it was NOT
+  used for any formal run of this task.
+xLLM: GitHub v0.12.0 (base commit a5576fca9227af24f145190bf9e5adc8568b2814)
+  + task patch (12 files; PR branch rebases the same patch on the
+  release/v0.12.0 head 79e603f3, which carries one unrelated paged-attention
+  commit; see ../04_code/README.md).
+  Review-fix builds: /work/buildfix2.log (full build of the review-fix
+  source) and /work/buildfix3.log (final delivered source, includes the
+  clang-format 20.1.6 pass and the da_instrument gating of the denoise_ms
+  stage log), both build210.sh rc=0 on 2027-01-02. The delivered build log
+  is build210_fix3.log in this directory.
+Model: MiniMax-H3 FL2VA component layout (/models/MiniMax-H3)
+Container image: quay.nju.edu.cn/jd_xllm/xllm-ai:xllm-dev-a3-arm-cann9-20260911
+Note: task book lists PyTorch 2.10.0 / torch_npu 2.10.0; the measured
+environment matches the task book (CANN 9.1.0, Python 3.11.15, xLLM v0.12.0,
+910C 8-die).

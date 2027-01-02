@@ -1,0 +1,2171 @@
+{
+  "n_expected": 50,
+  "n_samples": 50,
+  "missing_ids": [],
+  "complete": true,
+  "expected_duration_s": 5.166666666666667,
+  "sample_rate_expected": 32000,
+  "sample_rate_source": "ffprobe(audio track of encoded mp4)",
+  "sample_rate_verified": true,
+  "encoded_files_missing": [],
+  "all_finite": true,
+  "all_duration_ok": true,
+  "all_sample_rate_32000": true,
+  "min_waveform_corr": 0.5669855173880923,
+  "mean_snr_db": 6.140788745455279,
+  "mean_logmag_spectrum_cosine": 0.9466039478778839,
+  "per_sample_rates": {
+    "6": {
+      "base": 32000,
+      "accel": 32000
+    },
+    "25": {
+      "base": 32000,
+      "accel": 32000
+    },
+    "27": {
+      "base": 32000,
+      "accel": 32000
+    },
+    "30": {
+      "base": 32000,
+      "accel": 32000
+    },
+    "32": {
+      "base": 32000,
+      "accel": 32000
+    },
+    "89": {
+      "base": 32000,
+      "accel": 32000
+    },
+    "94": {
+      "base": 32000,
+      "accel": 32000
+    },
+    "95": {
+      "base": 32000,
+      "accel": 32000
+    },
+    "99": {
+      "base": 32000,
+      "accel": 32000
+    },
+    "104": {
+      "base": 32000,
+      "accel": 32000
+    },
+    "114": {
+      "base": 32000,
+      "accel": 32000
+    },
+    "142": {
+      "base": 32000,
+      "accel": 32000
+    },
+    "159": {
+      "base": 32000,
+      "accel": 32000
+    },
+    "163": {
+      "base": 32000,
+      "accel": 32000
+    },
+    "203": {
+      "base": 32000,
+      "accel": 32000
+    },
+    "220": {
+      "base": 32000,
+      "accel": 32000
+    },
+    "223": {
+      "base": 32000,
+      "accel": 32000
+    },
+    "225": {
+      "base": 32000,
+      "accel": 32000
+    },
+    "228": {
+      "base": 32000,
+      "accel": 32000
+    },
+    "238": {
+      "base": 32000,
+      "accel": 32000
+    },
+    "250": {
+      "base": 32000,
+      "accel": 32000
+    },
+    "281": {
+      "base": 32000,
+      "accel": 32000
+    },
+    "284": {
+      "base": 32000,
+      "accel": 32000
+    },
+    "344": {
+      "base": 32000,
+      "accel": 32000
+    },
+    "348": {
+      "base": 32000,
+      "accel": 32000
+    },
+    "389": {
+      "base": 32000,
+      "accel": 32000
+    },
+    "429": {
+      "base": 32000,
+      "accel": 32000
+    },
+    "432": {
+      "base": 32000,
+      "accel": 32000
+    },
+    "459": {
+      "base": 32000,
+      "accel": 32000
+    },
+    "517": {
+      "base": 32000,
+      "accel": 32000
+    },
+    "558": {
+      "base": 32000,
+      "accel": 32000
+    },
+    "574": {
+      "base": 32000,
+      "accel": 32000
+    },
+    "603": {
+      "base": 32000,
+      "accel": 32000
+    },
+    "604": {
+      "base": 32000,
+      "accel": 32000
+    },
+    "616": {
+      "base": 32000,
+      "accel": 32000
+    },
+    "654": {
+      "base": 32000,
+      "accel": 32000
+    },
+    "665": {
+      "base": 32000,
+      "accel": 32000
+    },
+    "692": {
+      "base": 32000,
+      "accel": 32000
+    },
+    "714": {
+      "base": 32000,
+      "accel": 32000
+    },
+    "718": {
+      "base": 32000,
+      "accel": 32000
+    },
+    "733": {
+      "base": 32000,
+      "accel": 32000
+    },
+    "754": {
+      "base": 32000,
+      "accel": 32000
+    },
+    "758": {
+      "base": 32000,
+      "accel": 32000
+    },
+    "759": {
+      "base": 32000,
+      "accel": 32000
+    },
+    "777": {
+      "base": 32000,
+      "accel": 32000
+    },
+    "781": {
+      "base": 32000,
+      "accel": 32000
+    },
+    "825": {
+      "base": 32000,
+      "accel": 32000
+    },
+    "828": {
+      "base": 32000,
+      "accel": 32000
+    },
+    "890": {
+      "base": 32000,
+      "accel": 32000
+    },
+    "913": {
+      "base": 32000,
+      "accel": 32000
+    }
+  },
+  "per_sample": [
+    {
+      "id": 654,
+      "base": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 0.13972477614879608,
+        "rms": 0.012212828594276099,
+        "dc": 1.2128554106964915e-05,
+        "clip_fraction": 0.0,
+        "sample_rate_from_raw_dump": 0
+      },
+      "accel": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 0.11857162415981293,
+        "rms": 0.009316966580852416,
+        "dc": 4.465431752456148e-06,
+        "clip_fraction": 0.0,
+        "sample_rate_from_raw_dump": 0
+      },
+      "paired": {
+        "snr_db": 1.4453943288766922,
+        "waveform_corr": 0.5669855173880923,
+        "logmag_spectrum_cosine": 0.8945698142051697,
+        "logmag_l1": 0.052085231989622116
+      }
+    },
+    {
+      "id": 114,
+      "base": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 0.46031180024147034,
+        "rms": 0.07505340386902905,
+        "dc": -7.502030474471913e-05,
+        "clip_fraction": 0.0,
+        "sample_rate_from_raw_dump": 0
+      },
+      "accel": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 0.43895745277404785,
+        "rms": 0.06585507202709028,
+        "dc": -5.501642009450861e-05,
+        "clip_fraction": 0.0,
+        "sample_rate_from_raw_dump": 0
+      },
+      "paired": {
+        "snr_db": 5.4488447826950726,
+        "waveform_corr": 0.846054005352605,
+        "logmag_spectrum_cosine": 0.9614721536636353,
+        "logmag_l1": 0.09183046221733093
+      }
+    },
+    {
+      "id": 25,
+      "base": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 0.021803131327033043,
+        "rms": 0.004846900411077423,
+        "dc": 3.5870985060281615e-06,
+        "clip_fraction": 0.0,
+        "sample_rate_from_raw_dump": 0
+      },
+      "accel": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 0.015142225660383701,
+        "rms": 0.0034943195727583664,
+        "dc": -1.6966407985527582e-06,
+        "clip_fraction": 0.0,
+        "sample_rate_from_raw_dump": 0
+      },
+      "paired": {
+        "snr_db": 8.358738820061673,
+        "waveform_corr": 0.9528062004473051,
+        "logmag_spectrum_cosine": 0.9767487645149231,
+        "logmag_l1": 0.007825394161045551
+      }
+    },
+    {
+      "id": 759,
+      "base": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 0.2580831050872803,
+        "rms": 0.010435594040315714,
+        "dc": 2.0479821808707184e-05,
+        "clip_fraction": 0.0,
+        "sample_rate_from_raw_dump": 0
+      },
+      "accel": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 0.12692706286907196,
+        "rms": 0.006392972293625939,
+        "dc": 1.990871015945561e-05,
+        "clip_fraction": 0.0,
+        "sample_rate_from_raw_dump": 0
+      },
+      "paired": {
+        "snr_db": 4.653253036977322,
+        "waveform_corr": 0.8429329983859604,
+        "logmag_spectrum_cosine": 0.9338817000389099,
+        "logmag_l1": 0.02673051878809929
+      }
+    },
+    {
+      "id": 281,
+      "base": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 0.9705285429954529,
+        "rms": 0.12059826298366262,
+        "dc": -0.00021401927747920595,
+        "clip_fraction": 0.0,
+        "sample_rate_from_raw_dump": 0
+      },
+      "accel": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 0.8064997792243958,
+        "rms": 0.10967560329940888,
+        "dc": -0.00016383072832460756,
+        "clip_fraction": 0.0,
+        "sample_rate_from_raw_dump": 0
+      },
+      "paired": {
+        "snr_db": 6.53219559939256,
+        "waveform_corr": 0.8823349627391347,
+        "logmag_spectrum_cosine": 0.9739489555358887,
+        "logmag_l1": 0.0786256492137909
+      }
+    },
+    {
+      "id": 250,
+      "base": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 0.02974070981144905,
+        "rms": 0.0006829734910401071,
+        "dc": 9.970556967251065e-06,
+        "clip_fraction": 0.0,
+        "sample_rate_from_raw_dump": 0
+      },
+      "accel": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 0.022151291370391846,
+        "rms": 0.0005188609653702142,
+        "dc": 8.305704676094158e-06,
+        "clip_fraction": 0.0,
+        "sample_rate_from_raw_dump": 0
+      },
+      "paired": {
+        "snr_db": 2.45760766697773,
+        "waveform_corr": 0.6641899483768487,
+        "logmag_spectrum_cosine": 0.8896108865737915,
+        "logmag_l1": 0.004613530356436968
+      }
+    },
+    {
+      "id": 228,
+      "base": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 1.0,
+        "rms": 0.38456300303874413,
+        "dc": -0.0003008550113748618,
+        "clip_fraction": 0.00011189538688586065,
+        "sample_rate_from_raw_dump": 0
+      },
+      "accel": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 1.0,
+        "rms": 0.3575363359118778,
+        "dc": -8.281594473583652e-05,
+        "clip_fraction": 6.0483992911276034e-06,
+        "sample_rate_from_raw_dump": 0
+      },
+      "paired": {
+        "snr_db": 10.994632385621836,
+        "waveform_corr": 0.959884917634531,
+        "logmag_spectrum_cosine": 0.976051390171051,
+        "logmag_l1": 0.11309465765953064
+      }
+    },
+    {
+      "id": 142,
+      "base": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 1.0,
+        "rms": 0.14998368081732794,
+        "dc": 6.487573292652914e-05,
+        "clip_fraction": 0.0001572583815693177,
+        "sample_rate_from_raw_dump": 0
+      },
+      "accel": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 1.0,
+        "rms": 0.13673336789803156,
+        "dc": 2.9134572221373027e-05,
+        "clip_fraction": 8.467759007578644e-05,
+        "sample_rate_from_raw_dump": 0
+      },
+      "paired": {
+        "snr_db": 6.898631533403732,
+        "waveform_corr": 0.8922655603916158,
+        "logmag_spectrum_cosine": 0.9734781980514526,
+        "logmag_l1": 0.163871169090271
+      }
+    },
+    {
+      "id": 754,
+      "base": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 0.993709921836853,
+        "rms": 0.09715509078436768,
+        "dc": 0.0002560740920529747,
+        "clip_fraction": 0.0,
+        "sample_rate_from_raw_dump": 0
+      },
+      "accel": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 0.9982497096061707,
+        "rms": 0.08392066813902697,
+        "dc": 0.00014043111187934105,
+        "clip_fraction": 0.0,
+        "sample_rate_from_raw_dump": 0
+      },
+      "paired": {
+        "snr_db": 6.704708559005107,
+        "waveform_corr": 0.8871189290991941,
+        "logmag_spectrum_cosine": 0.9528961181640625,
+        "logmag_l1": 0.07221130281686783
+      }
+    },
+    {
+      "id": 104,
+      "base": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 0.9566866159439087,
+        "rms": 0.04851624293393674,
+        "dc": 0.0001706964468082441,
+        "clip_fraction": 0.0,
+        "sample_rate_from_raw_dump": 0
+      },
+      "accel": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 0.4483892023563385,
+        "rms": 0.04721059895321924,
+        "dc": 0.00015813166217392452,
+        "clip_fraction": 0.0,
+        "sample_rate_from_raw_dump": 0
+      },
+      "paired": {
+        "snr_db": 2.1389256438417052,
+        "waveform_corr": 0.6863717365438401,
+        "logmag_spectrum_cosine": 0.9487926363945007,
+        "logmag_l1": 0.16468997299671173
+      }
+    },
+    {
+      "id": 692,
+      "base": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 0.023666851222515106,
+        "rms": 0.0057277627650802595,
+        "dc": 1.6716608833623464e-05,
+        "clip_fraction": 0.0,
+        "sample_rate_from_raw_dump": 0
+      },
+      "accel": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 0.01688859425485134,
+        "rms": 0.004065450195860716,
+        "dc": 1.8350621204926134e-06,
+        "clip_fraction": 0.0,
+        "sample_rate_from_raw_dump": 0
+      },
+      "paired": {
+        "snr_db": 6.46265790281806,
+        "waveform_corr": 0.9002691639079785,
+        "logmag_spectrum_cosine": 0.9433917999267578,
+        "logmag_l1": 0.010114306584000587
+      }
+    },
+    {
+      "id": 758,
+      "base": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 0.5819892287254333,
+        "rms": 0.15596322667461662,
+        "dc": 5.514020816553973e-05,
+        "clip_fraction": 0.0,
+        "sample_rate_from_raw_dump": 0
+      },
+      "accel": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 0.55623859167099,
+        "rms": 0.1396743562630842,
+        "dc": 4.267279364485075e-05,
+        "clip_fraction": 0.0,
+        "sample_rate_from_raw_dump": 0
+      },
+      "paired": {
+        "snr_db": 13.566307373564449,
+        "waveform_corr": 0.9815290100626386,
+        "logmag_spectrum_cosine": 0.9925949573516846,
+        "logmag_l1": 0.03564342111349106
+      }
+    },
+    {
+      "id": 913,
+      "base": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 1.0,
+        "rms": 0.3679038490863765,
+        "dc": -5.421328915973253e-05,
+        "clip_fraction": 0.0009223808918969595,
+        "sample_rate_from_raw_dump": 0
+      },
+      "accel": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 1.0,
+        "rms": 0.3512006920553022,
+        "dc": -0.00037141538875486613,
+        "clip_fraction": 0.0008618968989856834,
+        "sample_rate_from_raw_dump": 0
+      },
+      "paired": {
+        "snr_db": 7.7651921005584335,
+        "waveform_corr": 0.9134546516788413,
+        "logmag_spectrum_cosine": 0.9691599607467651,
+        "logmag_l1": 0.21470928192138672
+      }
+    },
+    {
+      "id": 558,
+      "base": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 0.11904752999544144,
+        "rms": 0.022268761667910697,
+        "dc": 3.809946740429528e-05,
+        "clip_fraction": 0.0,
+        "sample_rate_from_raw_dump": 0
+      },
+      "accel": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 0.08712934702634811,
+        "rms": 0.017971422961787113,
+        "dc": 1.739605115900829e-05,
+        "clip_fraction": 0.0,
+        "sample_rate_from_raw_dump": 0
+      },
+      "paired": {
+        "snr_db": 4.466730143169093,
+        "waveform_corr": 0.8015533785240471,
+        "logmag_spectrum_cosine": 0.9307734966278076,
+        "logmag_l1": 0.06493820250034332
+      }
+    },
+    {
+      "id": 89,
+      "base": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 1.0,
+        "rms": 0.3906428824922054,
+        "dc": 0.0015136443135992206,
+        "clip_fraction": 0.0013911318369593487,
+        "sample_rate_from_raw_dump": 0
+      },
+      "accel": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 1.0,
+        "rms": 0.3681113284468778,
+        "dc": -0.00023443737130836027,
+        "clip_fraction": 0.0009314534908336509,
+        "sample_rate_from_raw_dump": 0
+      },
+      "paired": {
+        "snr_db": 7.969379768227744,
+        "waveform_corr": 0.9170846127982102,
+        "logmag_spectrum_cosine": 0.9631451368331909,
+        "logmag_l1": 0.3137039244174957
+      }
+    },
+    {
+      "id": 604,
+      "base": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 0.07623280584812164,
+        "rms": 0.016215881642616618,
+        "dc": 4.032823232882383e-06,
+        "clip_fraction": 0.0,
+        "sample_rate_from_raw_dump": 0
+      },
+      "accel": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 0.05723075196146965,
+        "rms": 0.011459016793305956,
+        "dc": -2.1270297065613737e-06,
+        "clip_fraction": 0.0,
+        "sample_rate_from_raw_dump": 0
+      },
+      "paired": {
+        "snr_db": 5.823079626213653,
+        "waveform_corr": 0.875766152396996,
+        "logmag_spectrum_cosine": 0.9297533631324768,
+        "logmag_l1": 0.029243815690279007
+      }
+    },
+    {
+      "id": 432,
+      "base": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 0.1536688208580017,
+        "rms": 0.013825396302356775,
+        "dc": 3.211901488440305e-05,
+        "clip_fraction": 0.0,
+        "sample_rate_from_raw_dump": 0
+      },
+      "accel": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 0.0998246818780899,
+        "rms": 0.014217567176841637,
+        "dc": 3.0498549819971437e-05,
+        "clip_fraction": 0.0,
+        "sample_rate_from_raw_dump": 0
+      },
+      "paired": {
+        "snr_db": 3.743955338596824,
+        "waveform_corr": 0.7950723287220375,
+        "logmag_spectrum_cosine": 0.9438570141792297,
+        "logmag_l1": 0.05197959393262863
+      }
+    },
+    {
+      "id": 32,
+      "base": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 1.0,
+        "rms": 0.17340448630884914,
+        "dc": 2.643441879847118e-05,
+        "clip_fraction": 9.072598936691405e-06,
+        "sample_rate_from_raw_dump": 0
+      },
+      "accel": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 0.8111335039138794,
+        "rms": 0.1586015939246683,
+        "dc": 5.6052306434697385e-05,
+        "clip_fraction": 0.0,
+        "sample_rate_from_raw_dump": 0
+      },
+      "paired": {
+        "snr_db": 5.844187637303698,
+        "waveform_corr": 0.861651307547952,
+        "logmag_spectrum_cosine": 0.9687740802764893,
+        "logmag_l1": 0.07022416591644287
+      }
+    },
+    {
+      "id": 30,
+      "base": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 0.5698688626289368,
+        "rms": 0.09476826008120225,
+        "dc": 3.870038798890907e-05,
+        "clip_fraction": 0.0,
+        "sample_rate_from_raw_dump": 0
+      },
+      "accel": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 0.3956599533557892,
+        "rms": 0.08124871664350734,
+        "dc": 1.527883540321917e-05,
+        "clip_fraction": 0.0,
+        "sample_rate_from_raw_dump": 0
+      },
+      "paired": {
+        "snr_db": 9.111385279623324,
+        "waveform_corr": 0.9403077894370249,
+        "logmag_spectrum_cosine": 0.9819163680076599,
+        "logmag_l1": 0.04576793313026428
+      }
+    },
+    {
+      "id": 95,
+      "base": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 1.0,
+        "rms": 0.2215010311335095,
+        "dc": 0.0003032378469186,
+        "clip_fraction": 1.2096798582255207e-05,
+        "sample_rate_from_raw_dump": 0
+      },
+      "accel": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 1.0,
+        "rms": 0.1920682078452916,
+        "dc": 0.00015824890174342594,
+        "clip_fraction": 1.2096798582255207e-05,
+        "sample_rate_from_raw_dump": 0
+      },
+      "paired": {
+        "snr_db": 7.9775676154267074,
+        "waveform_corr": 0.9183198343364635,
+        "logmag_spectrum_cosine": 0.9722566604614258,
+        "logmag_l1": 0.08442956209182739
+      }
+    },
+    {
+      "id": 223,
+      "base": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 0.16206134855747223,
+        "rms": 0.013074632124277534,
+        "dc": -7.948873631907881e-07,
+        "clip_fraction": 0.0,
+        "sample_rate_from_raw_dump": 0
+      },
+      "accel": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 0.09516792744398117,
+        "rms": 0.008111252100460613,
+        "dc": -6.236223746002735e-06,
+        "clip_fraction": 0.0,
+        "sample_rate_from_raw_dump": 0
+      },
+      "paired": {
+        "snr_db": 4.551724858341054,
+        "waveform_corr": 0.8335686293824383,
+        "logmag_spectrum_cosine": 0.9433876872062683,
+        "logmag_l1": 0.013349669054150581
+      }
+    },
+    {
+      "id": 238,
+      "base": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 0.13062892854213715,
+        "rms": 0.0033888686752191373,
+        "dc": 2.1020245813428896e-05,
+        "clip_fraction": 0.0,
+        "sample_rate_from_raw_dump": 0
+      },
+      "accel": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 0.08805488795042038,
+        "rms": 0.002484127359819792,
+        "dc": 9.115789092104362e-06,
+        "clip_fraction": 0.0,
+        "sample_rate_from_raw_dump": 0
+      },
+      "paired": {
+        "snr_db": 5.5296746499360285,
+        "waveform_corr": 0.8576826812841524,
+        "logmag_spectrum_cosine": 0.9469341039657593,
+        "logmag_l1": 0.004638948477804661
+      }
+    },
+    {
+      "id": 517,
+      "base": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 0.4069886803627014,
+        "rms": 0.04496107905995583,
+        "dc": -1.0995042965982643e-05,
+        "clip_fraction": 0.0,
+        "sample_rate_from_raw_dump": 0
+      },
+      "accel": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 0.20834669470787048,
+        "rms": 0.029879665027084865,
+        "dc": -3.0303608412160934e-07,
+        "clip_fraction": 0.0,
+        "sample_rate_from_raw_dump": 0
+      },
+      "paired": {
+        "snr_db": 3.97592365236732,
+        "waveform_corr": 0.7834642129803192,
+        "logmag_spectrum_cosine": 0.9409800171852112,
+        "logmag_l1": 0.06036462262272835
+      }
+    },
+    {
+      "id": 616,
+      "base": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 0.055818382650613785,
+        "rms": 0.0019839477028789658,
+        "dc": 3.1749813291816365e-06,
+        "clip_fraction": 0.0,
+        "sample_rate_from_raw_dump": 0
+      },
+      "accel": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 0.03311321139335632,
+        "rms": 0.0014575464876655764,
+        "dc": -2.4203024945293082e-06,
+        "clip_fraction": 0.0,
+        "sample_rate_from_raw_dump": 0
+      },
+      "paired": {
+        "snr_db": 3.112248186030463,
+        "waveform_corr": 0.71552345613967,
+        "logmag_spectrum_cosine": 0.8842233419418335,
+        "logmag_l1": 0.007576948497444391
+      }
+    },
+    {
+      "id": 27,
+      "base": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 0.7830662131309509,
+        "rms": 0.00870929328242641,
+        "dc": 2.105904469424605e-05,
+        "clip_fraction": 0.0,
+        "sample_rate_from_raw_dump": 0
+      },
+      "accel": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 0.7726070880889893,
+        "rms": 0.00953971362258835,
+        "dc": 1.6221747991309556e-05,
+        "clip_fraction": 0.0,
+        "sample_rate_from_raw_dump": 0
+      },
+      "paired": {
+        "snr_db": 3.055435432826263,
+        "waveform_corr": 0.7782712302110291,
+        "logmag_spectrum_cosine": 0.9270573854446411,
+        "logmag_l1": 0.015015047043561935
+      }
+    },
+    {
+      "id": 574,
+      "base": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 1.0,
+        "rms": 0.3832793797498159,
+        "dc": -0.0009928615849400379,
+        "clip_fraction": 0.0007318563142264399,
+        "sample_rate_from_raw_dump": 0
+      },
+      "accel": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 1.0,
+        "rms": 0.35767207407498286,
+        "dc": -0.0022279412559057616,
+        "clip_fraction": 0.0003780249556954752,
+        "sample_rate_from_raw_dump": 0
+      },
+      "paired": {
+        "snr_db": 8.138758651616794,
+        "waveform_corr": 0.9201485994671166,
+        "logmag_spectrum_cosine": 0.9718459248542786,
+        "logmag_l1": 0.1694612056016922
+      }
+    },
+    {
+      "id": 203,
+      "base": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 1.0,
+        "rms": 0.36977221670852295,
+        "dc": -0.0023062885538440623,
+        "clip_fraction": 0.0014455674305794972,
+        "sample_rate_from_raw_dump": 0
+      },
+      "accel": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 1.0,
+        "rms": 0.3294113489803438,
+        "dc": -0.001361668091148063,
+        "clip_fraction": 0.0008618968989856834,
+        "sample_rate_from_raw_dump": 0
+      },
+      "paired": {
+        "snr_db": 5.308155443880488,
+        "waveform_corr": 0.8413551343489507,
+        "logmag_spectrum_cosine": 0.9474554657936096,
+        "logmag_l1": 0.3287498354911804
+      }
+    },
+    {
+      "id": 733,
+      "base": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 1.0,
+        "rms": 0.24310237499695472,
+        "dc": 2.9307806622393207e-05,
+        "clip_fraction": 8.467759007578644e-05,
+        "sample_rate_from_raw_dump": 0
+      },
+      "accel": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 1.0,
+        "rms": 0.23548988331774626,
+        "dc": -0.00041517871483682975,
+        "clip_fraction": 4.838719432902083e-05,
+        "sample_rate_from_raw_dump": 0
+      },
+      "paired": {
+        "snr_db": 11.577333475408185,
+        "waveform_corr": 0.9646112250382891,
+        "logmag_spectrum_cosine": 0.969294011592865,
+        "logmag_l1": 0.10011997073888779
+      }
+    },
+    {
+      "id": 665,
+      "base": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 0.2187395840883255,
+        "rms": 0.04146941331481408,
+        "dc": 0.00042317011625275016,
+        "clip_fraction": 0.0,
+        "sample_rate_from_raw_dump": 0
+      },
+      "accel": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 0.13126961886882782,
+        "rms": 0.026866982735289584,
+        "dc": 0.00010512206596420727,
+        "clip_fraction": 0.0,
+        "sample_rate_from_raw_dump": 0
+      },
+      "paired": {
+        "snr_db": 6.630401587708451,
+        "waveform_corr": 0.928043409920673,
+        "logmag_spectrum_cosine": 0.966942310333252,
+        "logmag_l1": 0.03892470896244049
+      }
+    },
+    {
+      "id": 718,
+      "base": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 0.19468629360198975,
+        "rms": 0.03284962602273452,
+        "dc": 1.6483853751469394e-05,
+        "clip_fraction": 0.0,
+        "sample_rate_from_raw_dump": 0
+      },
+      "accel": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 0.1652006208896637,
+        "rms": 0.023701195594653588,
+        "dc": 1.0377397751162943e-05,
+        "clip_fraction": 0.0,
+        "sample_rate_from_raw_dump": 0
+      },
+      "paired": {
+        "snr_db": 3.629445585196636,
+        "waveform_corr": 0.7532886917072661,
+        "logmag_spectrum_cosine": 0.9300411939620972,
+        "logmag_l1": 0.041363876312971115
+      }
+    },
+    {
+      "id": 429,
+      "base": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 0.23775430023670197,
+        "rms": 0.017335256464248536,
+        "dc": 2.5396146880461893e-05,
+        "clip_fraction": 0.0,
+        "sample_rate_from_raw_dump": 0
+      },
+      "accel": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 0.23256194591522217,
+        "rms": 0.01542403374714376,
+        "dc": 2.2329554793858778e-05,
+        "clip_fraction": 0.0,
+        "sample_rate_from_raw_dump": 0
+      },
+      "paired": {
+        "snr_db": 7.8610481039886535,
+        "waveform_corr": 0.9148708163092505,
+        "logmag_spectrum_cosine": 0.9579249620437622,
+        "logmag_l1": 0.022093432024121284
+      }
+    },
+    {
+      "id": 225,
+      "base": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 0.08427780121564865,
+        "rms": 0.008274679397349292,
+        "dc": 1.3793329044424144e-05,
+        "clip_fraction": 0.0,
+        "sample_rate_from_raw_dump": 0
+      },
+      "accel": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 0.0698196068406105,
+        "rms": 0.0057587568301307275,
+        "dc": 9.580516103059594e-06,
+        "clip_fraction": 0.0,
+        "sample_rate_from_raw_dump": 0
+      },
+      "paired": {
+        "snr_db": 4.281089896771779,
+        "waveform_corr": 0.7983255121878415,
+        "logmag_spectrum_cosine": 0.9171040058135986,
+        "logmag_l1": 0.013107993640005589
+      }
+    },
+    {
+      "id": 459,
+      "base": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 0.05974990501999855,
+        "rms": 0.013786995813268317,
+        "dc": 1.703662528012814e-05,
+        "clip_fraction": 0.0,
+        "sample_rate_from_raw_dump": 0
+      },
+      "accel": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 0.05131610110402107,
+        "rms": 0.01192283164468898,
+        "dc": 6.4251898307341816e-06,
+        "clip_fraction": 0.0,
+        "sample_rate_from_raw_dump": 0
+      },
+      "paired": {
+        "snr_db": 7.667338598467898,
+        "waveform_corr": 0.9116408817514692,
+        "logmag_spectrum_cosine": 0.9604147672653198,
+        "logmag_l1": 0.022414889186620712
+      }
+    },
+    {
+      "id": 603,
+      "base": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 0.16579386591911316,
+        "rms": 0.03429680239654059,
+        "dc": 0.00011842970076068501,
+        "clip_fraction": 0.0,
+        "sample_rate_from_raw_dump": 0
+      },
+      "accel": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 0.13222643733024597,
+        "rms": 0.026218818106717886,
+        "dc": 2.789369025065293e-05,
+        "clip_fraction": 0.0,
+        "sample_rate_from_raw_dump": 0
+      },
+      "paired": {
+        "snr_db": 7.505510454400457,
+        "waveform_corr": 0.9201250716040849,
+        "logmag_spectrum_cosine": 0.9594461917877197,
+        "logmag_l1": 0.044571395963430405
+      }
+    },
+    {
+      "id": 284,
+      "base": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 0.969196617603302,
+        "rms": 0.19285679049429696,
+        "dc": 5.518123246689479e-05,
+        "clip_fraction": 0.0,
+        "sample_rate_from_raw_dump": 0
+      },
+      "accel": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 0.9586285948753357,
+        "rms": 0.1745214707943753,
+        "dc": 5.2585646239873164e-05,
+        "clip_fraction": 0.0,
+        "sample_rate_from_raw_dump": 0
+      },
+      "paired": {
+        "snr_db": 5.09934471823203,
+        "waveform_corr": 0.8342202122770781,
+        "logmag_spectrum_cosine": 0.9667508602142334,
+        "logmag_l1": 0.11525353789329529
+      }
+    },
+    {
+      "id": 828,
+      "base": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 0.21256664395332336,
+        "rms": 0.05182671313925573,
+        "dc": 5.4780766875548606e-05,
+        "clip_fraction": 0.0,
+        "sample_rate_from_raw_dump": 0
+      },
+      "accel": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 0.18807841837406158,
+        "rms": 0.04868130916594617,
+        "dc": 4.211313897539157e-05,
+        "clip_fraction": 0.0,
+        "sample_rate_from_raw_dump": 0
+      },
+      "paired": {
+        "snr_db": 10.998721008471744,
+        "waveform_corr": 0.9596656334174698,
+        "logmag_spectrum_cosine": 0.985197901725769,
+        "logmag_l1": 0.022777844220399857
+      }
+    },
+    {
+      "id": 890,
+      "base": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 0.05686626955866814,
+        "rms": 0.004595509645294967,
+        "dc": -5.087842403758542e-06,
+        "clip_fraction": 0.0,
+        "sample_rate_from_raw_dump": 0
+      },
+      "accel": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 0.05236890912055969,
+        "rms": 0.003915273416361057,
+        "dc": -7.734695435965844e-06,
+        "clip_fraction": 0.0,
+        "sample_rate_from_raw_dump": 0
+      },
+      "paired": {
+        "snr_db": 3.9331123600100732,
+        "waveform_corr": 0.7755952190762686,
+        "logmag_spectrum_cosine": 0.9092288613319397,
+        "logmag_l1": 0.007343394216150045
+      }
+    },
+    {
+      "id": 6,
+      "base": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 0.04809616506099701,
+        "rms": 0.0017724483409064342,
+        "dc": 2.0690368266482166e-05,
+        "clip_fraction": 0.0,
+        "sample_rate_from_raw_dump": 0
+      },
+      "accel": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 0.0245857834815979,
+        "rms": 0.0011340053585858236,
+        "dc": 1.5009713209894864e-05,
+        "clip_fraction": 0.0,
+        "sample_rate_from_raw_dump": 0
+      },
+      "paired": {
+        "snr_db": 4.02011368091343,
+        "waveform_corr": 0.7916830610646833,
+        "logmag_spectrum_cosine": 0.9166021943092346,
+        "logmag_l1": 0.004064213018864393
+      }
+    },
+    {
+      "id": 777,
+      "base": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 0.08624028414487839,
+        "rms": 0.007173369659503842,
+        "dc": 1.0585646503115883e-05,
+        "clip_fraction": 0.0,
+        "sample_rate_from_raw_dump": 0
+      },
+      "accel": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 0.0637282058596611,
+        "rms": 0.004912114170924808,
+        "dc": 8.688948235465354e-06,
+        "clip_fraction": 0.0,
+        "sample_rate_from_raw_dump": 0
+      },
+      "paired": {
+        "snr_db": 6.317823096200844,
+        "waveform_corr": 0.9020886593342983,
+        "logmag_spectrum_cosine": 0.9399445056915283,
+        "logmag_l1": 0.00890748668462038
+      }
+    },
+    {
+      "id": 825,
+      "base": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 0.03412027657032013,
+        "rms": 0.0027457450400281145,
+        "dc": -2.342972520961418e-06,
+        "clip_fraction": 0.0,
+        "sample_rate_from_raw_dump": 0
+      },
+      "accel": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 0.028448060154914856,
+        "rms": 0.001721825352010717,
+        "dc": -4.339659773571458e-06,
+        "clip_fraction": 0.0,
+        "sample_rate_from_raw_dump": 0
+      },
+      "paired": {
+        "snr_db": 3.4151012220712564,
+        "waveform_corr": 0.7476927268028084,
+        "logmag_spectrum_cosine": 0.9018096327781677,
+        "logmag_l1": 0.0049385675229132175
+      }
+    },
+    {
+      "id": 163,
+      "base": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 0.09138980507850647,
+        "rms": 0.010561774153424902,
+        "dc": 9.666001604352986e-06,
+        "clip_fraction": 0.0,
+        "sample_rate_from_raw_dump": 0
+      },
+      "accel": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 0.06853805482387543,
+        "rms": 0.00628214626631928,
+        "dc": 3.2669934794487885e-06,
+        "clip_fraction": 0.0,
+        "sample_rate_from_raw_dump": 0
+      },
+      "paired": {
+        "snr_db": 3.407096148463731,
+        "waveform_corr": 0.7544089941939037,
+        "logmag_spectrum_cosine": 0.8970847129821777,
+        "logmag_l1": 0.020655078813433647
+      }
+    },
+    {
+      "id": 714,
+      "base": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 0.8488208055496216,
+        "rms": 0.210920157890123,
+        "dc": -0.00021205668191124377,
+        "clip_fraction": 0.0,
+        "sample_rate_from_raw_dump": 0
+      },
+      "accel": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 0.7548177242279053,
+        "rms": 0.19357619307003712,
+        "dc": 0.0001125956482927265,
+        "clip_fraction": 0.0,
+        "sample_rate_from_raw_dump": 0
+      },
+      "paired": {
+        "snr_db": 10.094490098147626,
+        "waveform_corr": 0.9503776763803035,
+        "logmag_spectrum_cosine": 0.9743038415908813,
+        "logmag_l1": 0.10726948082447052
+      }
+    },
+    {
+      "id": 348,
+      "base": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 0.033371180295944214,
+        "rms": 0.009659490928009613,
+        "dc": 3.546009395962493e-05,
+        "clip_fraction": 0.0,
+        "sample_rate_from_raw_dump": 0
+      },
+      "accel": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 0.03157198429107666,
+        "rms": 0.008242167601371716,
+        "dc": 2.8875928965329676e-05,
+        "clip_fraction": 0.0,
+        "sample_rate_from_raw_dump": 0
+      },
+      "paired": {
+        "snr_db": 12.95238312024128,
+        "waveform_corr": 0.9829231741615244,
+        "logmag_spectrum_cosine": 0.9879535436630249,
+        "logmag_l1": 0.0042159161530435085
+      }
+    },
+    {
+      "id": 159,
+      "base": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 0.07304778695106506,
+        "rms": 0.007708087338604247,
+        "dc": 5.417429316836647e-05,
+        "clip_fraction": 0.0,
+        "sample_rate_from_raw_dump": 0
+      },
+      "accel": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 0.04573879390954971,
+        "rms": 0.00603811381360773,
+        "dc": 5.5664988543121365e-05,
+        "clip_fraction": 0.0,
+        "sample_rate_from_raw_dump": 0
+      },
+      "paired": {
+        "snr_db": 4.098435003893787,
+        "waveform_corr": 0.7815361029847179,
+        "logmag_spectrum_cosine": 0.9250850081443787,
+        "logmag_l1": 0.03520376235246658
+      }
+    },
+    {
+      "id": 220,
+      "base": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 0.15577584505081177,
+        "rms": 0.012727298098164445,
+        "dc": 1.6257686817284276e-05,
+        "clip_fraction": 0.0,
+        "sample_rate_from_raw_dump": 0
+      },
+      "accel": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 0.10500358790159225,
+        "rms": 0.007879758385526273,
+        "dc": 8.813063866907899e-06,
+        "clip_fraction": 0.0,
+        "sample_rate_from_raw_dump": 0
+      },
+      "paired": {
+        "snr_db": 3.0202995228419343,
+        "waveform_corr": 0.714286807169951,
+        "logmag_spectrum_cosine": 0.9052721261978149,
+        "logmag_l1": 0.019141729921102524
+      }
+    },
+    {
+      "id": 781,
+      "base": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 1.0,
+        "rms": 0.3441046051789706,
+        "dc": -1.7799231436497486e-05,
+        "clip_fraction": 0.0015030272238452094,
+        "sample_rate_from_raw_dump": 0
+      },
+      "accel": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 1.0,
+        "rms": 0.3215301628393105,
+        "dc": -0.00035122264414951714,
+        "clip_fraction": 0.0010373004784283838,
+        "sample_rate_from_raw_dump": 0
+      },
+      "paired": {
+        "snr_db": 4.172446439449304,
+        "waveform_corr": 0.7975674514754193,
+        "logmag_spectrum_cosine": 0.9540297985076904,
+        "logmag_l1": 0.33304479718208313
+      }
+    },
+    {
+      "id": 344,
+      "base": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 0.2720859944820404,
+        "rms": 0.01915376085231858,
+        "dc": 3.5835417750117603e-06,
+        "clip_fraction": 0.0,
+        "sample_rate_from_raw_dump": 0
+      },
+      "accel": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 0.22288328409194946,
+        "rms": 0.01587464640116763,
+        "dc": -3.444736304953693e-07,
+        "clip_fraction": 0.0,
+        "sample_rate_from_raw_dump": 0
+      },
+      "paired": {
+        "snr_db": 6.346116818808066,
+        "waveform_corr": 0.8777525701670976,
+        "logmag_spectrum_cosine": 0.952312707901001,
+        "logmag_l1": 0.011084548197686672
+      }
+    },
+    {
+      "id": 94,
+      "base": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 0.08467096835374832,
+        "rms": 0.010832480412023742,
+        "dc": 1.0175246004140766e-05,
+        "clip_fraction": 0.0,
+        "sample_rate_from_raw_dump": 0
+      },
+      "accel": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 0.06479497998952866,
+        "rms": 0.007750305700495085,
+        "dc": 7.75549276784842e-06,
+        "clip_fraction": 0.0,
+        "sample_rate_from_raw_dump": 0
+      },
+      "paired": {
+        "snr_db": 2.8024747836444397,
+        "waveform_corr": 0.6900277957989875,
+        "logmag_spectrum_cosine": 0.901537299156189,
+        "logmag_l1": 0.020157670602202415
+      }
+    },
+    {
+      "id": 389,
+      "base": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 0.41950008273124695,
+        "rms": 0.028914373924810773,
+        "dc": 7.170297713595008e-06,
+        "clip_fraction": 0.0,
+        "sample_rate_from_raw_dump": 0
+      },
+      "accel": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 0.3211771249771118,
+        "rms": 0.02008929249343616,
+        "dc": 9.689682511190104e-08,
+        "clip_fraction": 0.0,
+        "sample_rate_from_raw_dump": 0
+      },
+      "paired": {
+        "snr_db": 3.129287257119564,
+        "waveform_corr": 0.7169406051931524,
+        "logmag_spectrum_cosine": 0.9285414218902588,
+        "logmag_l1": 0.04364696517586708
+      }
+    },
+    {
+      "id": 99,
+      "base": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 1.0,
+        "rms": 0.419742296515656,
+        "dc": 0.00026779542447792637,
+        "clip_fraction": 0.0013639140401492745,
+        "sample_rate_from_raw_dump": 0
+      },
+      "accel": {
+        "shape": [
+          2,
+          165333
+        ],
+        "samples": 165333,
+        "duration_s_at_32k": 5.16665625,
+        "channels": 2,
+        "finite": true,
+        "peak": 1.0,
+        "rms": 0.4068131071178187,
+        "dc": 9.685326570331989e-05,
+        "clip_fraction": 0.0010584698759473305,
+        "sample_rate_from_raw_dump": 0
+      },
+      "paired": {
+        "snr_db": 12.044728274958953,
+        "waveform_corr": 0.968272561706481,
+        "logmag_spectrum_cosine": 0.9844181537628174,
+        "logmag_l1": 0.11677702516317368
+      }
+    }
+  ]
+}

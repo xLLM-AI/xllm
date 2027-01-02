@@ -60,6 +60,13 @@ class MiniMaxH3Scheduler final {
 
   const torch::Tensor& timesteps() const { return timesteps_; }
 
+  // Full sigma grid (num_inference_steps + 1 points); the solver time grid is
+  // t = 1 - sigma, matching H3 semantics.
+  const torch::Tensor& sigmas() const { return sigmas_; }
+
+  // Number of completed scheduler steps (0 before the first step).
+  int64_t step_index() const { return step_index_ < 0 ? 0 : step_index_; }
+
   torch::Tensor scale_noise(const torch::Tensor& sample,
                             const torch::Tensor& timestep,
                             const torch::Tensor& noise) const {

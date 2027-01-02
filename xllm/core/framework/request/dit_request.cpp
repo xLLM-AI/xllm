@@ -21,7 +21,9 @@ limitations under the License.
 #include <glog/logging.h>
 
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <string>
 #include <utility>
 #include <vector>
@@ -221,12 +223,57 @@ std::vector<DiTGenerationOutput> DiTRequest::generate_video_outputs() const {
     output.width = static_cast<int32_t>(tensor.size(3));
     output.num_frames = static_cast<int32_t>(tensor.size(0));
     output.video_fps = params.video_fps;
+    if (const char* dump_dir = std::getenv("DA_RAW_DUMP_DIR");
+        dump_dir != nullptr && dump_dir[0] != '\0') {
+      torch::Tensor u8 = torch::clamp(tensor, 0.0f, 1.0f)
+                             .mul(255.0f)
+                             .to(torch::kUInt8)
+                             .permute({0, 2, 3, 1})
+                             .contiguous();
+      std::string dump_path = std::string(dump_dir) + "/" + request_id_;
+      if (output_.tensors.size() > 1) {
+        dump_path += "_" + std::to_string(index);
+      }
+      dump_path += ".rgb";
+      std::ofstream dump_file(dump_path, std::ios::binary);
+      if (dump_file) {
+        dump_file.write(reinterpret_cast<const char*>(u8.data_ptr<uint8_t>()),
+                        static_cast<std::streamsize>(u8.numel()));
+        LOG(INFO) << "[DA-RAW] dumped " << dump_path << " frames=" << u8.size(0)
+                  << " height=" << u8.size(1) << " width=" << u8.size(2);
+      } else {
+        LOG(ERROR) << "[DA-RAW] failed to open " << dump_path;
+      }
+    }
     FFmpegVideoEncoder encoder;
     if (output_.audio_tensors.empty()) {
       CHECK(encoder.encode(tensor, params.video_fps, "mp4", output.video));
     } else {
       torch::Tensor audio =
           to_audio_encoder_tensor(output_.audio_tensors[index]);
+      if (const char* dump_dir = std::getenv("DA_RAW_DUMP_DIR");
+          dump_dir != nullptr && dump_dir[0] != '\0') {
+        torch::Tensor audio_f32 = audio.to(torch::kFloat32).contiguous();
+        std::string audio_path = std::string(dump_dir) + "/" + request_id_;
+        if (output_.tensors.size() > 1) {
+          audio_path += "_" + std::to_string(index);
+        }
+        audio_path += "_audio.f32";
+        std::ofstream audio_file(audio_path, std::ios::binary);
+        if (audio_file) {
+          audio_file.write(
+              reinterpret_cast<const char*>(audio_f32.data_ptr<float>()),
+              static_cast<std::streamsize>(audio_f32.numel() * sizeof(float)));
+          LOG(INFO) << "[DA-RAW] dumped " << audio_path
+                    << " shape=" << audio_f32.sizes()
+                    << " sample_rate=" << params.audio_sampling_rate
+                    << " seconds="
+                    << (static_cast<double>(audio_f32.size(-1)) /
+                        static_cast<double>(params.audio_sampling_rate));
+        } else {
+          LOG(ERROR) << "[DA-RAW] failed to open " << audio_path;
+        }
+      }
       CHECK(encoder.encode(tensor,
                            audio,
                            params.video_fps,
