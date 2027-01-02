@@ -153,10 +153,16 @@ class Flux2T2IPipeline:
         guidance = torch.full([1], generation["guidance_scale"], device=self._device, dtype=transformer_dtype)
         condition = pipeline.transformer.prepare_condition(prompt_embed, text_ids, latent_ids)
         steps = pipeline.transformer.step_conditions(scheduler.timesteps, guidance)
-        for timestep, step in zip(scheduler.timesteps, steps, strict=True):
+        progress = batch.get("progress_callback")
+        total = len(scheduler.timesteps)
+        for index, (timestep, step) in enumerate(zip(scheduler.timesteps, steps, strict=True)):
+            if progress and progress(index, total):
+                return [], []
             noise = pipeline.transformer(latents, condition, step)
             latents = scheduler.step(noise, timestep, latents, return_dict=False)[0]
 
+        if progress and progress(total, total):
+            return [], []
         if not self._is_driver:
             return [], []
         return [self._decode(latents, height, width)], []
