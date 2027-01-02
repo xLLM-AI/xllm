@@ -75,7 +75,7 @@ def test_chunk_prefill_output_and_readonly_state(tokens: int, dim: int, fused_ga
         beta.unsqueeze(0),
         dim**-0.5,
         initial_state=initial,
-        cu_seqlens=[0, tokens],
+        q_cu_seq_lens=[0, tokens],
         a_log=a_log if fused_gate else None,
         dt_bias=dt_bias if fused_gate else None,
         use_gate_in_kernel=fused_gate,
@@ -109,7 +109,7 @@ def test_recurrent_varlen_preserves_initial_state(graph: bool, fused_gate: bool)
             raw if fused_gate else gate,
             beta,
             initial_state=initial,
-            cu_seqlens=cu,
+            q_cu_seq_lens=cu,
             a_log=a_log if fused_gate else None,
             dt_bias=dt_bias if fused_gate else None,
             use_gate_in_kernel=fused_gate,
@@ -151,7 +151,7 @@ def test_verify_replays_changed_slots_lengths_and_accepted_counts(graph: bool) -
             gate,
             beta,
             initial_state=pool,
-            cu_seqlens=cu,
+            q_cu_seq_lens=cu,
             ssm_state_indices=slots,
             num_accepted_tokens=accepted,
             inplace_final_state=True,
@@ -217,7 +217,7 @@ def test_large_prefill_three_stage_output_and_state(graph: bool, gate_mode: str)
             beta,
             dim**-0.5,
             initial_state=initial,
-            cu_seqlens=[0, tokens],
+            q_cu_seq_lens=[0, tokens],
             a_log=a_log,
             dt_bias=dt_bias,
             use_gate_in_kernel=gate_mode != "materialized",
@@ -255,7 +255,7 @@ def test_prefill_aclgraph_replays_changed_inputs() -> None:
             beta.unsqueeze(0),
             128**-0.5,
             initial_state=initial,
-            cu_seqlens=[0, 65],
+            q_cu_seq_lens=[0, 65],
         )
 
     _run()
@@ -282,7 +282,7 @@ def test_recurrent_rebinds_fresh_final_state_on_repeated_calls() -> None:
     for _ in range(3):
         initial = (torch.randn(2, 2, 128, 128) * 0.1).npu()
         expected, expected_state, _ = _reference(q, k, v, gate, beta, initial, [1, 1], True)
-        output, state = recurrent_kda(q, k, v, gate, beta, initial_state=initial, cu_seqlens=cu)
+        output, state = recurrent_kda(q, k, v, gate, beta, initial_state=initial, q_cu_seq_lens=cu)
         torch.npu.synchronize()
         torch.testing.assert_close(output.cpu().float(), expected, rtol=0.02, atol=0.003)
         torch.testing.assert_close(state.cpu(), expected_state, rtol=0.02, atol=0.003)

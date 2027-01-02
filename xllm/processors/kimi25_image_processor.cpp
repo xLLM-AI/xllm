@@ -619,6 +619,7 @@ bool KimiK25VideoProcessor::process_video_chunk(torch::Tensor video_chunk,
 }
 
 KimiK25PromptProcessor::KimiK25PromptProcessor(const ModelArgs& args) {
+  pool_video_time_ = args.model_type() == "kimi_k3";
   merge_size_ = args.mm_image_merge_size() > 0
                     ? args.mm_image_merge_size()
                     : std::max<int32_t>(args.mm_spatial_merge_size(), 2);
@@ -634,19 +635,28 @@ bool KimiK25PromptProcessor::process(std::string& prompt,
     image_grid_thw = res.value();
   }
 
-  torch::Tensor video_grid_thw;
-  if (auto res = mm_data.get<torch::Tensor>("video_grid_thw")) {
-    video_grid_thw = res.value();
+  const auto image_token_counts = get_media_token_counts(image_grid_thw);
+  std::vector<int32_t> video_token_counts;
+  if (pool_video_time_) {
+    std::vector<torch::Tensor> videos;
+    mm_data.get(/*key=*/"video_grid_thw", videos);
+    video_token_counts.reserve(videos.size());
+    for (const auto& grids : videos) {
+      int32_t tokens = 0;
+      for (int64_t i = 0; i < grids.size(/*dim=*/0); ++i) {
+        const auto grid = grids[i];
+        tokens += (grid[1].item<int32_t>() / merge_size_) *
+                  (grid[2].item<int32_t>() / merge_size_);
+      }
+      video_token_counts.emplace_back(tokens);
+    }
+  } else if (auto grids =
+                 mm_data.get<torch::Tensor>(/*key=*/"video_grid_thw")) {
+    video_token_counts = get_media_token_counts(*grids);
   }
-
-  if (!image_grid_thw.defined() && !video_grid_thw.defined()) {
+  if (image_token_counts.empty() && video_token_counts.empty()) {
     return true;
   }
-
-  std::vector<int32_t> image_token_counts =
-      get_media_token_counts(image_grid_thw);
-  std::vector<int32_t> video_token_counts =
-      get_media_token_counts(video_grid_thw);
 
   int32_t total_token = 0;
   for (int32_t token_count : image_token_counts) {

@@ -30,9 +30,9 @@ class KdaForgetGate(nn.Module):
         super().__init__()
         self.head_dim = head_dim
         self.num_heads = num_heads
-        self.qkv_dim = self.head_dim * self.num_heads
-        self.f_b_proj = nn.Linear(self.head_dim, self.qkv_dim, bias=False)
-        self.dt_bias = nn.Parameter(torch.zeros(self.qkv_dim, dtype=torch.float32))
+        qkv_dim = self.head_dim * self.num_heads
+        self.f_b_proj = nn.Linear(self.head_dim, qkv_dim, bias=False)
+        self.dt_bias = nn.Parameter(torch.zeros(qkv_dim, dtype=torch.float32))
         self.A_log = nn.Parameter(torch.zeros(self.num_heads, dtype=torch.float32))
         self.safe_gate_lower_bound = lower_bound
 
@@ -47,8 +47,7 @@ class KdaForgetGate(nn.Module):
 
     def raw_projection(self, forget_latent: torch.Tensor) -> torch.Tensor:
         """Project the replicated latent into per-head forget logits."""
-        hidden_shape = (*forget_latent.shape[:2], -1, self.head_dim)
-        return self.f_b_proj(forget_latent).view(hidden_shape)
+        return self.f_b_proj(forget_latent).unflatten(-1, (self.num_heads, self.head_dim))
 
     def gate_from_raw(self, raw: torch.Tensor) -> torch.Tensor:
         """Apply bounded sigmoid decay, or unbounded softplus when no bound is set."""

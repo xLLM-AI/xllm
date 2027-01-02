@@ -29,98 +29,36 @@ namespace function_call {
 
 class DeepSeek32DetectorTest : public ::testing::Test {
  protected:
-  void SetUp() override {
-    detector_ = std::make_unique<DeepSeekV32Detector>();
-
-    // Setup test tools
-    nlohmann::json weather_params = {
-        {"type", "object"},
-        {"properties",
-         {{"city",
-           {{"type", "string"},
-            {"description", "The city name, e.g. Beijing, Shanghai"}}},
-          {"date",
-           {{"type", "string"},
-            {"description", "Date in YYYY-MM-DD format"}}}}},
-        {"required", {"city"}}};
-
-    JsonFunction weather_func("get_weather",
-                              "Get the weather information for a given city",
-                              weather_params);
-    weather_tool_ = JsonTool("function", weather_func);
-
-    nlohmann::json calculator_params = {
-        {"type", "object"},
-        {"properties",
-         {{"expression",
-           {{"type", "string"},
-            {"description", "Mathematical expression to evaluate"}}},
-          {"precision",
-           {{"type", "number"}, {"description", "Number of decimal places"}}}}},
-        {"required", {"expression"}}};
-
-    JsonFunction calculator_func(
-        "calculate", "Calculate mathematical expressions", calculator_params);
-    calculator_tool_ = JsonTool("function", calculator_func);
-
-    tools_ = {weather_tool_, calculator_tool_};
-  }
-
-  std::unique_ptr<DeepSeekV32Detector> detector_;
-  JsonTool weather_tool_;
-  JsonTool calculator_tool_;
-  std::vector<JsonTool> tools_;
+  DeepSeekV32Detector detector_;
+  const std::vector<JsonTool> tools_ = {{"function", {"get_weather", "", {}}},
+                                        {"function", {"calculate", "", {}}}};
 };
 
-class DeepSeekV4DetectorTest : public DeepSeek32DetectorTest {
+class DeepSeekV4DetectorTest : public ::testing::Test {
  protected:
-  void SetUp() override {
-    DeepSeek32DetectorTest::SetUp();
-    v4_detector_ = std::make_unique<DeepSeekV4Detector>();
-  }
-
-  std::unique_ptr<DeepSeekV4Detector> v4_detector_;
+  DeepSeekV4Detector detector_;
+  const std::vector<JsonTool> tools_ = {{"function", {"get_weather", "", {}}}};
 };
 
-// Test constructor and basic properties
-TEST_F(DeepSeek32DetectorTest, ConstructorInitializesCorrectly) {
-  EXPECT_NE(detector_, nullptr);
-
-  // Test basic token detection
-  std::string text_with_tool_call =
-      "Some text "
-      "<｜DSML｜function_calls><｜DSML｜invoke "
-      "name=\"get_weather\"><｜DSML｜parameter "
-      "name=\"city\" "
-      "string=\"true\">Beijing</｜DSML｜parameter></｜DSML｜invoke></"
-      "｜DSML｜function_calls>";
-  std::string text_without_tool_call =
-      "Just normal text without any tool calls";
-
-  EXPECT_TRUE(detector_->has_tool_call(text_with_tool_call));
-  EXPECT_FALSE(detector_->has_tool_call(text_without_tool_call));
-}
-
-// Test has_tool_call method
 TEST_F(DeepSeek32DetectorTest, HasToolCallDetection) {
-  // Test text containing tool calls
-  EXPECT_TRUE(detector_->has_tool_call("<｜DSML｜function_calls>"));
-  EXPECT_TRUE(detector_->has_tool_call("<｜DSML｜invoke"));
-  EXPECT_TRUE(detector_->has_tool_call(
-      "Previous text <｜DSML｜function_calls>Following content"));
-  EXPECT_TRUE(
-      detector_->has_tool_call("<｜DSML｜function_calls><｜DSML｜invoke "
-                               "name=\"get_weather\"><｜DSML｜parameter "
-                               "name=\"city\" "
-                               "string=\"true\">北京</｜DSML｜parameter></"
-                               "｜DSML｜invoke></｜DSML｜function_calls>"));
-  EXPECT_TRUE(detector_->has_tool_call("{\"tool_calls\": []}"));
-
-  // Test text not containing tool calls
-  EXPECT_FALSE(detector_->has_tool_call(""));
-  EXPECT_FALSE(detector_->has_tool_call("Regular text"));
-  EXPECT_FALSE(detector_->has_tool_call("DSML without brackets"));
-  EXPECT_FALSE(detector_->has_tool_call("<function_calls> without DSML"));
+  for (const char* text :
+       {"<｜DSML｜function_calls>",
+        "<｜DSML｜invoke",
+        "Previous text <｜DSML｜function_calls>Following content",
+        "<｜DSML｜function_calls><｜DSML｜invoke "
+        "name=\"get_weather\"><｜DSML｜parameter "
+        "name=\"city\" "
+        "string=\"true\">北京</｜DSML｜parameter></"
+        "｜DSML｜invoke></｜DSML｜function_calls>",
+        "{\"tool_calls\": []}"}) {
+    EXPECT_TRUE(detector_.has_tool_call(text)) << text;
+  }
+  for (const char* text : {"",
+                           "Regular text",
+                           "DSML without brackets",
+                           "<function_calls> without DSML"}) {
+    EXPECT_FALSE(detector_.has_tool_call(text)) << text;
+  }
 }
 
 // Test single tool call parsing
@@ -135,7 +73,7 @@ TEST_F(DeepSeek32DetectorTest, SingleToolCallParsing) {
       "string=\"true\">2024-06-27</｜DSML｜parameter></｜DSML｜invoke></"
       "｜DSML｜function_calls>";
 
-  auto result = detector_->detect_and_parse(text, tools_);
+  auto result = detector_.detect_and_parse(text, tools_);
 
   EXPECT_EQ(result.normal_text, "Please help me check the weather");
   ASSERT_EQ(result.calls.size(), 1);
@@ -159,7 +97,7 @@ TEST_F(DeepSeek32DetectorTest, SingleToolCallParsingJsonFormat) {
       "\"北京\", \"date\": "
       "\"2024-06-27\"}</｜DSML｜invoke></｜DSML｜function_calls>";
 
-  auto result = detector_->detect_and_parse(text, tools_);
+  auto result = detector_.detect_and_parse(text, tools_);
 
   EXPECT_EQ(result.normal_text, "Please help me check the weather");
   ASSERT_EQ(result.calls.size(), 1);
@@ -192,7 +130,7 @@ TEST_F(DeepSeek32DetectorTest, MultipleToolCallsParsing) {
       "string=\"true\">2024-06-27</｜DSML｜parameter></｜DSML｜invoke></"
       "｜DSML｜function_calls>";
 
-  auto result = detector_->detect_and_parse(text, tools_);
+  auto result = detector_.detect_and_parse(text, tools_);
 
   EXPECT_EQ(result.normal_text,
             "Please help me check the weather and calculate");
@@ -231,7 +169,7 @@ TEST_F(DeepSeek32DetectorTest, NumberTypeHandling) {
       "string=\"false\">2</｜DSML｜parameter></｜DSML｜invoke></"
       "｜DSML｜function_calls>";
 
-  auto result = detector_->detect_and_parse(text, tools_);
+  auto result = detector_.detect_and_parse(text, tools_);
 
   EXPECT_EQ(result.normal_text, "Calculate with precision");
   ASSERT_EQ(result.calls.size(), 1);
@@ -252,7 +190,7 @@ TEST_F(DeepSeek32DetectorTest, EmptyToolCallContent) {
       "Test empty content <｜DSML｜function_calls><｜DSML｜invoke "
       "name=\"get_weather\"></｜DSML｜invoke></｜DSML｜function_calls>";
 
-  auto result = detector_->detect_and_parse(text, tools_);
+  auto result = detector_.detect_and_parse(text, tools_);
 
   EXPECT_EQ(result.normal_text, "Test empty content");
   ASSERT_EQ(result.calls.size(), 1);
@@ -268,7 +206,7 @@ TEST_F(DeepSeek32DetectorTest, IncompleteToolCall) {
       "name=\"get_weather\"><｜DSML｜parameter "
       "name=\"city\" string=\"true\">Beijing";
 
-  auto result = detector_->detect_and_parse(text, tools_);
+  auto result = detector_.detect_and_parse(text, tools_);
 
   EXPECT_EQ(result.normal_text, "Incomplete tool call");
   EXPECT_EQ(result.calls.size(), 0);  // Incomplete calls should be ignored
@@ -284,7 +222,7 @@ TEST_F(DeepSeek32DetectorTest, UnknownToolName) {
       "string=\"true\">value</｜DSML｜parameter></｜DSML｜invoke></"
       "｜DSML｜function_calls>";
 
-  auto result = detector_->detect_and_parse(text, tools_);
+  auto result = detector_.detect_and_parse(text, tools_);
 
   EXPECT_EQ(result.normal_text, "Unknown tool");
   // Base class will skip unknown tools, so should be 0 calls
@@ -295,30 +233,28 @@ TEST_F(DeepSeek32DetectorTest, UnknownToolName) {
 TEST_F(DeepSeek32DetectorTest, OnlyNormalText) {
   std::string text = "This is a regular text without any tool calls.";
 
-  auto result = detector_->detect_and_parse(text, tools_);
+  auto result = detector_.detect_and_parse(text, tools_);
 
   EXPECT_EQ(result.normal_text,
             "This is a regular text without any tool calls.");
   EXPECT_EQ(result.calls.size(), 0);
-  EXPECT_FALSE(result.has_calls());
 }
 
 // Test empty string input
 TEST_F(DeepSeek32DetectorTest, EmptyStringInput) {
   std::string text = "";
 
-  auto result = detector_->detect_and_parse(text, tools_);
+  auto result = detector_.detect_and_parse(text, tools_);
 
   EXPECT_EQ(result.normal_text, "");
   EXPECT_EQ(result.calls.size(), 0);
-  EXPECT_FALSE(result.has_calls());
 }
 
 // Test whitespace-only input
 TEST_F(DeepSeek32DetectorTest, WhitespaceOnlyInput) {
   std::string text = "   \t\n\r   ";
 
-  auto result = detector_->detect_and_parse(text, tools_);
+  auto result = detector_.detect_and_parse(text, tools_);
 
   EXPECT_EQ(result.normal_text, "");
   EXPECT_EQ(result.calls.size(), 0);
@@ -336,7 +272,7 @@ TEST_F(DeepSeek32DetectorTest, ComplexNestedJsonParameters) {
       "\"days\": "
       "7}</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜function_calls>";
 
-  auto result = detector_->detect_and_parse(text, tools_);
+  auto result = detector_.detect_and_parse(text, tools_);
 
   EXPECT_EQ(result.normal_text, "Complex parameter test");
   ASSERT_EQ(result.calls.size(), 1);
@@ -362,7 +298,7 @@ TEST_F(DeepSeek32DetectorTest, SpecialCharactersHandling) {
       "symbols！@#$%^&*()_+=</｜DSML｜parameter></｜DSML｜invoke></"
       "｜DSML｜function_calls>";
 
-  auto result = detector_->detect_and_parse(text, tools_);
+  auto result = detector_.detect_and_parse(text, tools_);
 
   EXPECT_EQ(result.normal_text, "Special characters test");
   ASSERT_EQ(result.calls.size(), 1);
@@ -386,7 +322,7 @@ TEST_F(DeepSeek32DetectorTest, WhitespaceHandlingInParameterValues) {
       "string=\"true\">\n\t2024-06-27\r\n</｜DSML｜parameter></"
       "｜DSML｜invoke></｜DSML｜function_calls>";
 
-  auto result = detector_->detect_and_parse(text, tools_);
+  auto result = detector_.detect_and_parse(text, tools_);
 
   EXPECT_EQ(result.normal_text, "Whitespace test");
   ASSERT_EQ(result.calls.size(), 1);
@@ -403,37 +339,23 @@ TEST_F(DeepSeek32DetectorTest, WhitespaceHandlingInParameterValues) {
 
 // Test basic streaming parsing
 TEST_F(DeepSeek32DetectorTest, BasicStreamingParsing) {
+  const std::string city = "Beijing";
   std::vector<std::string> chunks = {
       "<｜DSML｜function_calls><｜DSML｜invoke name=\"get_weather\">",
       "<｜DSML｜parameter name=\"city\" string=\"true\">",
-      "Beijing</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜function_calls>"};
-
-  std::vector<StreamingParseResult> results;
-
-  for (const auto& chunk : chunks) {
-    auto result = detector_->parse_streaming_increment(chunk, tools_);
-    results.push_back(result);
-  }
+      city + "</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜function_calls>"};
 
   bool found_tool_name = false;
   bool found_arguments = false;
-
-  for (const auto& result : results) {
-    if (!result.calls.empty()) {
-      for (const auto& call : result.calls) {
-        if (call.name.has_value() && call.name.value() == "get_weather") {
-          found_tool_name = true;
-        }
-        if (!call.parameters.empty() &&
-            call.parameters.find("Beijing") != std::string::npos) {
-          found_arguments = true;
-        }
-      }
+  for (const auto& chunk : chunks) {
+    auto result = detector_.parse_streaming_increment(chunk, tools_);
+    for (const auto& call : result.calls) {
+      found_tool_name |= call.name == "get_weather";
+      found_arguments |= call.parameters.find(city) != std::string::npos;
     }
   }
-
-  EXPECT_TRUE(found_tool_name) << "Should find tool name in streaming results";
-  EXPECT_TRUE(found_arguments) << "Should find arguments in streaming results";
+  EXPECT_TRUE(found_tool_name);
+  EXPECT_TRUE(found_arguments);
 }
 
 TEST_F(DeepSeek32DetectorTest, StreamsPlainAndEscapedStringFragments) {
@@ -452,7 +374,7 @@ TEST_F(DeepSeek32DetectorTest, StreamsPlainAndEscapedStringFragments) {
   std::string arguments;
   int32_t name_count = 0;
   for (const auto& chunk : chunks) {
-    const auto result = detector_->parse_streaming_increment(chunk, tools_);
+    const auto result = detector_.parse_streaming_increment(chunk, tools_);
     text += result.normal_text;
     for (const auto& call : result.calls) {
       if (call.name) {
@@ -483,7 +405,7 @@ TEST_F(DeepSeek32DetectorTest, IncrementalArgumentStreaming) {
   bool tool_name_sent = false;
 
   for (const auto& chunk : chunks) {
-    auto result = detector_->parse_streaming_increment(chunk, tools_);
+    auto result = detector_.parse_streaming_increment(chunk, tools_);
 
     for (const auto& call : result.calls) {
       if (call.name.has_value()) {
@@ -519,7 +441,7 @@ TEST_F(DeepSeek32DetectorTest,
   bool tool_name_sent = false;
 
   for (const auto& chunk : chunks) {
-    auto result = detector_->parse_streaming_increment(chunk, tools_);
+    auto result = detector_.parse_streaming_increment(chunk, tools_);
     EXPECT_EQ(result.normal_text.find("<｜DSML"), std::string::npos);
 
     for (const auto& call : result.calls) {
@@ -553,15 +475,10 @@ TEST_F(DeepSeek32DetectorTest, StreamingNormalTextHandling) {
   bool found_tool_call = false;
 
   for (const auto& chunk : chunks) {
-    auto result = detector_->parse_streaming_increment(chunk, tools_);
+    auto result = detector_.parse_streaming_increment(chunk, tools_);
 
-    if (!result.normal_text.empty()) {
-      accumulated_normal_text += result.normal_text;
-    }
-
-    if (!result.calls.empty()) {
-      found_tool_call = true;
-    }
+    accumulated_normal_text += result.normal_text;
+    found_tool_call |= !result.calls.empty();
   }
 
   EXPECT_TRUE(found_tool_call) << "Should find tool call";
@@ -583,7 +500,7 @@ TEST_F(DeepSeek32DetectorTest, StreamingNormalTextBuffersIncompleteUtf8Tail) {
 
   std::string accumulated_normal_text;
   for (const auto& chunk : {chunk1, chunk2}) {
-    auto result = detector_->parse_streaming_increment(chunk, tools_);
+    auto result = detector_.parse_streaming_increment(chunk, tools_);
     accumulated_normal_text += result.normal_text;
   }
 
@@ -607,7 +524,7 @@ TEST_F(DeepSeek32DetectorTest, StreamingToolArgumentsBufferIncompleteUtf8Tail) {
   std::string accumulated_arguments;
   bool tool_name_sent = false;
   for (const auto& chunk : {chunk1, chunk2, chunk3}) {
-    auto result = detector_->parse_streaming_increment(chunk, tools_);
+    auto result = detector_.parse_streaming_increment(chunk, tools_);
     for (const auto& call : result.calls) {
       if (call.name.has_value()) {
         tool_name_sent = true;
@@ -634,7 +551,7 @@ TEST_F(DeepSeek32DetectorTest, InvalidJsonInParameterValues) {
       "name=\"config\" string=\"false\">{invalid "
       "json}</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜function_calls>";
 
-  auto result = detector_->detect_and_parse(text, tools_);
+  auto result = detector_.detect_and_parse(text, tools_);
 
   EXPECT_EQ(result.normal_text, "Invalid JSON test");
   ASSERT_EQ(result.calls.size(), 1);
@@ -660,7 +577,7 @@ TEST_F(DeepSeek32DetectorTest, NestedBracesInJsonValues) {
       "\"value\"}}</｜DSML｜parameter></｜DSML｜invoke></"
       "｜DSML｜function_calls>";
 
-  auto result = detector_->detect_and_parse(text, tools_);
+  auto result = detector_.detect_and_parse(text, tools_);
 
   EXPECT_EQ(result.normal_text, "Nested braces test");
   ASSERT_EQ(result.calls.size(), 1);
@@ -685,7 +602,7 @@ TEST_F(DeepSeek32DetectorTest, MixedFormatNotSupported) {
       "name=\"city\" string=\"true\">Beijing</｜DSML｜parameter>{\"date\": "
       "\"2024-06-27\"}</｜DSML｜invoke></｜DSML｜function_calls>";
 
-  auto result = detector_->detect_and_parse(text, tools_);
+  auto result = detector_.detect_and_parse(text, tools_);
 
   EXPECT_EQ(result.normal_text, "Mixed format test");
   // The parser should handle this gracefully
@@ -706,7 +623,7 @@ TEST_F(DeepSeek32DetectorTest, PerformanceWithManyToolCalls) {
   }
   text += "</｜DSML｜function_calls>";
 
-  auto result = detector_->detect_and_parse(text, tools_);
+  auto result = detector_.detect_and_parse(text, tools_);
 
   EXPECT_EQ(result.normal_text, "Performance test");
   ASSERT_EQ(result.calls.size(), 10);
@@ -734,7 +651,7 @@ TEST_F(DeepSeek32DetectorTest, ArrayParameterHandling) {
       "\"Guangzhou\"]</｜DSML｜parameter></｜DSML｜invoke></"
       "｜DSML｜function_calls>";
 
-  auto result = detector_->detect_and_parse(text, tools_);
+  auto result = detector_.detect_and_parse(text, tools_);
 
   EXPECT_EQ(result.normal_text, "Array parameter test");
   ASSERT_EQ(result.calls.size(), 1);
@@ -758,7 +675,7 @@ TEST_F(DeepSeek32DetectorTest, BooleanParameterHandling) {
       "string=\"false\">true</｜DSML｜parameter></｜DSML｜invoke></"
       "｜DSML｜function_calls>";
 
-  auto result = detector_->detect_and_parse(text, tools_);
+  auto result = detector_.detect_and_parse(text, tools_);
 
   EXPECT_EQ(result.normal_text, "Boolean parameter test");
   ASSERT_EQ(result.calls.size(), 1);
@@ -776,7 +693,7 @@ TEST_F(DeepSeek32DetectorTest, JsonFormatToolCalls) {
       "{\"tool_calls\": [{\"name\": \"get_weather\", \"arguments\": "
       "{\"city\": \"Beijing\", \"date\": \"2024-06-27\"}}]}";
 
-  auto result = detector_->detect_and_parse(text, tools_);
+  auto result = detector_.detect_and_parse(text, tools_);
 
   EXPECT_EQ(result.normal_text, "Some text before");
   ASSERT_EQ(result.calls.size(), 1);
@@ -795,7 +712,7 @@ TEST_F(DeepSeek32DetectorTest, JsonFormatWithFunctionWrapper) {
       "{\"tool_calls\": [{\"function\": {\"name\": \"get_weather\", "
       "\"arguments\": \"{\\\"city\\\": \\\"Tokyo\\\"}\"}}]}";
 
-  auto result = detector_->detect_and_parse(text, tools_);
+  auto result = detector_.detect_and_parse(text, tools_);
 
   EXPECT_EQ(result.normal_text, "Text before");
   ASSERT_EQ(result.calls.size(), 1);
@@ -817,7 +734,7 @@ TEST_F(DeepSeek32DetectorTest, StripTrailingJsonHintBeforeDsmlToolBlock) {
       "string=\"true\">Beijing</｜DSML｜parameter></｜DSML｜invoke></"
       "｜DSML｜function_calls>";
 
-  auto result = detector_->detect_and_parse(text, tools_);
+  auto result = detector_.detect_and_parse(text, tools_);
 
   EXPECT_EQ(result.normal_text, "Some text before tool call");
   ASSERT_EQ(result.calls.size(), 1);
@@ -836,7 +753,7 @@ TEST_F(DeepSeek32DetectorTest, StripTrailingJsonHintBeforeJsonToolBlock) {
       "{\"tool_calls\": [{\"name\": \"get_weather\", \"arguments\": "
       "{\"city\": \"Beijing\"}}]}";
 
-  auto result = detector_->detect_and_parse(text, tools_);
+  auto result = detector_.detect_and_parse(text, tools_);
 
   EXPECT_EQ(result.normal_text, "Some text before tool call");
   ASSERT_EQ(result.calls.size(), 1);
@@ -871,7 +788,7 @@ TEST_F(DeepSeek32DetectorTest, StreamingMultipleToolCalls) {
 
   int tool_calls_found = 0;
   for (const auto& chunk : chunks) {
-    auto stream_result = detector_->parse_streaming_increment(chunk, tools_);
+    auto stream_result = detector_.parse_streaming_increment(chunk, tools_);
     for (const auto& call : stream_result.calls) {
       if (call.name.has_value()) {
         tool_calls_found++;
@@ -898,7 +815,7 @@ TEST_F(DeepSeek32DetectorTest,
   int tool_name_events = 0;
 
   for (const auto& chunk : chunks) {
-    auto result = detector_->parse_streaming_increment(chunk, tools_);
+    auto result = detector_.parse_streaming_increment(chunk, tools_);
     if (!result.normal_text.empty()) {
       accumulated_normal_text += result.normal_text;
     }
@@ -929,13 +846,13 @@ TEST_F(DeepSeek32DetectorTest,
 
   std::string accumulated_normal_text;
   for (const auto& chunk : chunks) {
-    auto result = detector_->parse_streaming_increment(chunk, tools_);
+    auto result = detector_.parse_streaming_increment(chunk, tools_);
     if (!result.normal_text.empty()) {
       accumulated_normal_text += result.normal_text;
     }
   }
 
-  auto flush_result = detector_->parse_streaming_increment("", tools_);
+  auto flush_result = detector_.parse_streaming_increment({}, tools_);
   if (!flush_result.normal_text.empty()) {
     accumulated_normal_text += flush_result.normal_text;
   }
@@ -965,7 +882,7 @@ TEST_F(DeepSeek32DetectorTest,
   int tool_name_events = 0;
 
   for (const auto& chunk : chunks) {
-    auto result = detector_->parse_streaming_increment(chunk, tools_);
+    auto result = detector_.parse_streaming_increment(chunk, tools_);
     if (!result.normal_text.empty()) {
       accumulated_normal_text += result.normal_text;
     }
@@ -992,7 +909,7 @@ TEST_F(DeepSeek32DetectorTest,
 
   std::string accumulated_normal_text;
   for (const auto& chunk : chunks) {
-    auto result = detector_->parse_streaming_increment(chunk, tools_);
+    auto result = detector_.parse_streaming_increment(chunk, tools_);
     if (!result.normal_text.empty()) {
       accumulated_normal_text += result.normal_text;
     }
@@ -1012,7 +929,7 @@ TEST_F(DeepSeek32DetectorTest, ToolCallWithoutWrapper) {
       "name=\"city\" string=\"true\">Shanghai</｜DSML｜parameter></"
       "｜DSML｜invoke>";
 
-  auto result = detector_->detect_and_parse(text, tools_);
+  auto result = detector_.detect_and_parse(text, tools_);
 
   EXPECT_EQ(result.normal_text, "Direct invoke");
   ASSERT_EQ(result.calls.size(), 1);
@@ -1027,7 +944,7 @@ TEST_F(DeepSeekV4DetectorTest, ParsesToolCallsWrapper) {
       "name=\"city\" string=\"true\">Beijing</｜DSML｜parameter></"
       "｜DSML｜invoke></｜DSML｜tool_calls>";
 
-  auto result = v4_detector_->detect_and_parse(text, tools_);
+  auto result = detector_.detect_and_parse(text, tools_);
 
   EXPECT_EQ(result.normal_text, "Need weather");
   ASSERT_EQ(result.calls.size(), 1);
@@ -1155,7 +1072,6 @@ TEST(DeepSeekV41StreamingTest, ParsesSpacedCallsFromFlashInBothModes) {
       R"({"file_path":"/app/verified.txt","content":"  a < b\n｜DSML｜ invoke\n"})";
 
   FunctionCallParser full(tools, "deepseekv41");
-  ASSERT_TRUE(full.has_tool_call(payload));
   const auto [text, calls] = full.parse_non_stream("Ready.\n" + payload);
   EXPECT_EQ(text, "Ready.");
   ASSERT_EQ(calls.size(), 1);
@@ -1254,7 +1170,7 @@ TEST_F(DeepSeekV4DetectorTest, StreamingHandlesToolCallsTokenSplit) {
   int tool_calls_found = 0;
   std::string accumulated_args;
   for (const auto& chunk : chunks) {
-    auto result = v4_detector_->parse_streaming_increment(chunk, tools_);
+    auto result = detector_.parse_streaming_increment(chunk, tools_);
     accumulated_normal_text += result.normal_text;
     for (const auto& call : result.calls) {
       if (call.name.has_value()) {

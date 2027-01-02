@@ -18,25 +18,55 @@ from typing import Any
 import pytest
 import torch
 
-from xllm.python.attention import kda_linear_attention as kda
+from xllm.python.attention.backend import LayerCache
 from xllm.python.attention.npu_paged_attention import NpuPagedAttentionBackend
-from xllm.python.layers.kda import KdaForgetGate
+from xllm.python.layers.attention import Attention, KdaAttention
+from xllm.python.model_executor.forward_context import ForwardContext, forward_context
 
 
-def _backend_for_linear_cache(
-    conv_cache: torch.Tensor,
-    ssm_cache: torch.Tensor,
-) -> Any:
-    backend = object.__new__(NpuPagedAttentionBackend)
-    backend._kv_caches = [SimpleNamespace(conv=conv_cache, ssm=ssm_cache)]
-    backend._shared_kv_layout = None
-    backend._kda_checkpoint_stride = ssm_cache.shape[0] // conv_cache.shape[0]
-    backend._kda_checkpoint_offsets = {}
+def _backend_for_linear_cache(conv: torch.Tensor, ssm: torch.Tensor) -> NpuPagedAttentionBackend:
+    backend = NpuPagedAttentionBackend(Attention(1, 1, 2, 0, 1), conv.device, conv.dtype, is_mla=True)
+    cache = torch.empty(4, 16, 1, 2)
+    backend.bind_kv_caches([LayerCache(None, None, conv=conv, ssm=ssm), LayerCache(cache, cache)])
     return backend
 
 
-def _kda_inputs(lower_bound: float = -5.0) -> tuple[int, torch.Tensor, KdaForgetGate, str]:
-    return 0, torch.ones(3, 6, dtype=torch.bfloat16), KdaForgetGate(2, 1, lower_bound), "silu"
+def _step(
+    backend: NpuPagedAttentionBackend,
+    offsets: list[int],
+    slots: list[int] | torch.Tensor,
+    *,
+    lower_bound: float = -5.0,
+    **kwargs: Any,
+) -> None:
+    from xllm.python.layers.kda import KdaForgetGate
+
+    tokens = offsets[-1]
+    query = torch.tensor(offsets, dtype=torch.int32)
+    lengths = query.diff()
+    metadata = SimpleNamespace(
+        slot_mapping=torch.arange(tokens, dtype=torch.int32),
+        block_table=torch.zeros(len(slots), 1, dtype=torch.int32),
+        linear_state_indices=torch.as_tensor(slots, dtype=torch.int32),
+        q_cu_seq_lens=query,
+        q_cu_seq_lens_host_values=offsets,
+        kv_seq_lens=lengths,
+        kv_seq_lens_host_values=lengths.tolist(),
+        **kwargs,
+    )
+    metadata.prepared_attention_state = backend.prepare_metadata(metadata)
+    backend.prepare(metadata)
+    layer = KdaAttention(1, 2, 0)
+    layer.conv_weight_t = torch.ones(3, 6, dtype=torch.bfloat16)
+    layer.forget_gate = KdaForgetGate(layer.head_dim, layer.num_heads, lower_bound)
+    layer.activation = "silu"
+    with forward_context(ForwardContext(backend, backend.device, metadata, backend._kv_caches)):
+        backend.execute_linear(
+            torch.ones(1, 6, tokens, dtype=torch.bfloat16),
+            torch.ones(1, tokens, 1),
+            torch.full((1, tokens, 1, 2), 0.5),
+            layer,
+        )
 
 
 @pytest.fixture
@@ -46,55 +76,53 @@ def kda_test_environment(
     kernel_calls: list[dict[str, Any]] = []
 
     def chunk_kda_fwd(
-        *args: torch.Tensor, initial_state: torch.Tensor, **kwargs: object
+        query: torch.Tensor,
+        *_args: Any,
+        initial_state: torch.Tensor,
+        **kwargs: Any,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        kernel_calls.append({"gate": args[3], **kwargs})
-        return torch.zeros_like(args[0]), initial_state + 200
+        gate_arg = _args[2]
+        kernel_calls.append({"op": "chunk", "gate": gate_arg, **kwargs})
+        output = torch.zeros(1, query.shape[1], 1, 2, dtype=query.dtype)
+        return output, initial_state + 200
 
-    def recurrent_kda(
-        *args: torch.Tensor, initial_state: torch.Tensor, **kwargs: object
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        kernel_calls.append({"gate": args[3], "beta": args[4], **kwargs})
-        return torch.zeros_like(args[0]), initial_state
+    def recurrent_kda(*args: Any, **kwargs: Any) -> tuple[torch.Tensor, torch.Tensor]:
+        gate_arg = args[3]
+        kernel_calls.append({"op": "recurrent", "gate": gate_arg, "beta": args[4], **kwargs})
+        return torch.zeros_like(args[0]), kwargs["initial_state"] + 100
 
-    monkeypatch.setattr(kda, "chunk_kda_fwd", chunk_kda_fwd)
-    monkeypatch.setattr(kda, "recurrent_kda", recurrent_kda)
-    monkeypatch.setattr(kda, "causal_conv1d_update_v2", lambda value, *_args, **_kwargs: value)
-    monkeypatch.setattr(kda, "l2_norm", lambda value: value)
+    monkeypatch.setattr("xllm.python.attention.kda_linear_attention.chunk_kda_fwd", chunk_kda_fwd)
+    monkeypatch.setattr("xllm.python.attention.kda_linear_attention.recurrent_kda", recurrent_kda)
+
+    monkeypatch.setattr(
+        "xllm.python.attention.kda_linear_attention.causal_conv1d_update_v2",
+        lambda value, *args, **kwargs: value,
+    )
+
+    monkeypatch.setattr("xllm.python.attention.kda_linear_attention.l2_norm", lambda value: value)
+
     return kernel_calls
 
 
-def test_merged_spec_verify_uses_remapped_state_indices(
+def test_prepared_mla_preserves_kda_checkpoint_slots(
     kda_test_environment: list[dict[str, Any]],
 ) -> None:
-    backend = _backend_for_linear_cache(torch.zeros(4, 3, 6, dtype=torch.bfloat16), torch.zeros(16, 1, 2, 2))
-    backend._metadata = SimpleNamespace(
-        has_initial_state=None,
-        linear_state_indices=torch.tensor([1, 3], dtype=torch.int32),
-        q_cu_seq_lens=torch.tensor([0, 2, 4], dtype=torch.int32),
-        q_cu_seq_lens_host_values=[0, 2, 4],
-        num_accepted_tokens=None,
-        num_accepted_tokens_host_values=(),
-    )
+    conv_cache = torch.arange(4 * 3 * 6, dtype=torch.bfloat16).reshape(4, 3, 6)
+    ssm_cache = torch.arange(16 * 1 * 2 * 2, dtype=torch.float32).reshape(16, 1, 2, 2)
+    backend = _backend_for_linear_cache(conv_cache, ssm_cache)
+    _step(backend, [0, 2, 4], [1, 3], num_accepted_tokens=torch.ones(2, dtype=torch.int32))
 
-    output = backend.execute_linear(
-        torch.ones(1, 6, 4, dtype=torch.bfloat16),
-        torch.ones(1, 4, 1, dtype=torch.float32),
-        *_kda_inputs(),
-        raw_gate_proj=torch.zeros(1, 4, 1, 2, dtype=torch.float32),
-    )
-
-    assert output.shape == (1, 4, 1, 2)
-    (verify_call,) = kda_test_environment
-    assert verify_call["inplace_final_state"] is True
-    assert torch.equal(verify_call["gate"], torch.full((4, 1, 2), -2.5))
-    assert torch.equal(verify_call["beta"], torch.ones(4, 1))
-    assert verify_call["ssm_state_indices"].tolist() == [
+    (call,) = kda_test_environment
+    assert call["op"] == "recurrent"
+    assert call["inplace_final_state"] is True
+    torch.testing.assert_close(call["gate"], -5.0 * torch.full((4, 1, 2), 0.5).sigmoid())
+    assert torch.equal(call["beta"], torch.ones(4, 1))
+    assert call["ssm_state_indices"].tolist() == [
         [4, 5, 6, 7],
         [12, 13, 14, 15],
     ]
-    assert verify_call["cu_seqlens"].tolist() == [0, 2, 4]
-    assert verify_call["num_accepted_tokens"].tolist() == [1, 1]
+    assert call["q_cu_seq_lens"].tolist() == [0, 2, 4]
+    assert call["num_accepted_tokens"].tolist() == [1, 1]
 
 
 @pytest.mark.usefixtures("kda_test_environment")
@@ -104,17 +132,12 @@ def test_execute_linear_prefill_reads_source_and_writes_live() -> None:
     original_conv = conv_cache.clone()
     original_ssm = ssm_cache.clone()
     backend = _backend_for_linear_cache(conv_cache, ssm_cache)
-    backend._metadata = SimpleNamespace(
-        linear_state_indices=torch.tensor([3], dtype=torch.int32),
+    _step(
+        backend,
+        [0, 1],
+        [3],
         linear_state_read_indices=torch.tensor([1], dtype=torch.int32),
-        has_initial_state=torch.tensor([1], dtype=torch.int64),
-    )
-
-    backend.execute_linear(
-        torch.ones(1, 6, 1, dtype=torch.bfloat16),
-        torch.ones(1, 1, 1, dtype=torch.float32),
-        *_kda_inputs(),
-        raw_gate_proj=torch.zeros(1, 1, 1, 2, dtype=torch.float32),
+        has_initial_state=torch.tensor([1]),
     )
 
     assert torch.equal(conv_cache[:3], original_conv[:3])
@@ -128,18 +151,10 @@ def test_prefill_gate_fusion_boundary(
     kda_test_environment: list[dict[str, Any]], lower_bound: float, fused: bool
 ) -> None:
     backend = _backend_for_linear_cache(torch.zeros(4, 2, 6, dtype=torch.bfloat16), torch.zeros(4, 1, 2, 2))
-    backend._metadata = SimpleNamespace(
-        linear_state_indices=torch.tensor([0], dtype=torch.int32),
-        has_initial_state=torch.tensor([False]),
-    )
     raw = torch.full((1, 1, 1, 2), 0.5)
-    backend.execute_linear(
-        torch.ones(1, 6, 1, dtype=torch.bfloat16),
-        torch.ones(1, 1, 1),
-        *_kda_inputs(lower_bound),
-        raw_gate_proj=raw,
-    )
+    _step(backend, [0, 1], [0], lower_bound=lower_bound, has_initial_state=torch.tensor([False]))
     (call,) = kda_test_environment
+    assert call.get("use_gate_in_kernel", False) is fused
     assert call.get("lower_bound") == (lower_bound if fused else None)
     torch.testing.assert_close(call["gate"], raw if fused else lower_bound * raw.sigmoid())
 
@@ -148,83 +163,49 @@ def test_prefill_gate_fusion_boundary(
     ("offsets", "error", "message"),
     [([0, 1, 4], ValueError, "fixed-width"), ([0, 5, 10], RuntimeError, "conv checkpoint capacity")],
 )
-def test_verify_rejects_invalid_layout_before_mutation(
+def test_checkpoint_rejects_invalid_layout_before_mutation(
     kda_test_environment: list[dict[str, Any]], offsets: list[int], error: type[Exception], message: str
 ) -> None:
     conv_cache = torch.ones(4, 2, 6, dtype=torch.bfloat16)
     ssm_cache = torch.ones(20, 1, 2, 2)
     backend = _backend_for_linear_cache(conv_cache, ssm_cache)
-    backend._metadata = SimpleNamespace(
-        has_initial_state=None,
-        linear_state_indices=torch.tensor([1, 3], dtype=torch.int32),
-        q_cu_seq_lens=torch.tensor(offsets, dtype=torch.int32),
-        q_cu_seq_lens_host_values=offsets,
-        num_accepted_tokens_host_values=(),
-    )
-    tokens = offsets[-1]
     with pytest.raises(error, match=message):
-        backend.execute_linear(
-            torch.ones(1, 6, tokens, dtype=torch.bfloat16),
-            torch.ones(1, tokens, 1),
-            *_kda_inputs(),
-            raw_gate_proj=torch.zeros(1, tokens, 1, 2),
-        )
+        _step(backend, offsets, [1, 3])
 
     assert not kda_test_environment
     assert torch.equal(conv_cache, torch.ones_like(conv_cache))
     assert torch.equal(ssm_cache, torch.ones_like(ssm_cache))
 
 
-def test_plain_decode_keeps_fused_gate_without_verify_state(kda_test_environment: list[dict[str, Any]]) -> None:
+def test_plain_decode_keeps_fused_gate(kda_test_environment: list[dict[str, Any]]) -> None:
     backend = _backend_for_linear_cache(torch.zeros(4, 2, 6, dtype=torch.bfloat16), torch.zeros(4, 1, 2, 2))
-    backend._metadata = SimpleNamespace(
-        has_initial_state=None,
-        linear_state_indices=torch.tensor([1, 3], dtype=torch.int32),
-        q_cu_seq_lens=torch.arange(3, dtype=torch.int32),
-        q_cu_seq_lens_host_values=[0, 1, 2],
-    )
+    _step(backend, [0, 1, 2], [1, 3], has_initial_state=None)
 
-    output = backend.execute_linear(
-        torch.ones(1, 6, 2, dtype=torch.bfloat16),
-        torch.ones(1, 2, 1),
-        *_kda_inputs(),
-        raw_gate_proj=torch.zeros(1, 2, 1, 2),
-    )
-
-    assert output.shape == (1, 2, 1, 2)
     (call,) = kda_test_environment
+    assert call["op"] == "recurrent"
     assert call["use_gate_in_kernel"] is True
-    assert call["cu_seqlens"].tolist() == [0, 1, 2]
+    assert call["q_cu_seq_lens"].tolist() == [0, 1, 2]
 
 
 def test_varlen_prefill_uses_one_native_convolution(
     kda_test_environment: list[dict[str, Any]], causal_conv1d_reference: list[dict[str, Any]]
 ) -> None:
     backend = _backend_for_linear_cache(torch.zeros(4, 2, 6, dtype=torch.bfloat16), torch.zeros(4, 1, 2, 2))
-    backend._metadata = SimpleNamespace(
-        linear_state_indices=torch.tensor([0, 1, 3], dtype=torch.int32),
-        has_initial_state=torch.zeros(3, dtype=torch.bool),
-        q_cu_seq_lens_host_values=[0, 1, 3, 6],
-    )
+    _step(backend, [0, 1, 3, 6], [0, 1, 3], has_initial_state=torch.zeros(3, dtype=torch.bool))
 
-    output = backend.execute_linear(
-        torch.ones(1, 6, 6, dtype=torch.bfloat16),
-        torch.ones(1, 6, 1),
-        *_kda_inputs(),
-        raw_gate_proj=torch.zeros(1, 6, 1, 2),
-    )
-
-    assert output.shape == (1, 6, 1, 2)
-    (conv_call,) = causal_conv1d_reference
-    assert conv_call["query_start_loc"] == [0, 1, 3, 6]
-    assert conv_call["run_mode"] == 0
-    assert [call["cu_seqlens"] for call in kda_test_environment] == [[0, 1], [0, 2], [0, 3]]
+    assert len(causal_conv1d_reference) == 1
+    assert causal_conv1d_reference[0]["query_start_loc"] == [0, 1, 3, 6]
+    assert causal_conv1d_reference[0]["run_mode"] == 0
+    (chunk,) = kda_test_environment
+    assert chunk["q_cu_seq_lens"] == [0, 1, 3, 6]
 
 
 @pytest.mark.usefixtures("kda_test_environment")
-def test_consecutive_verify_widths_preserve_accepted_state(
+def test_consecutive_widths_preserve_accepted_state(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from xllm.python.attention import kda_linear_attention as kda
+
     conv_cache = torch.zeros(4, 5, 6, dtype=torch.bfloat16)
     ssm_cache = torch.zeros(16, 1, 2, 2)
     backend = _backend_for_linear_cache(conv_cache, ssm_cache)
@@ -251,18 +232,5 @@ def test_consecutive_verify_widths_preserve_accepted_state(
     monkeypatch.setattr(kda, "recurrent_kda", recurrent_kda)
     for width, count in ((2, 1), (4, 2), (4, 4)):
         offsets = [0, width, 2 * width]
-        backend._metadata = SimpleNamespace(
-            has_initial_state=None,
-            linear_state_indices=slots,
-            q_cu_seq_lens=torch.tensor(offsets, dtype=torch.int32),
-            q_cu_seq_lens_host_values=offsets,
-            num_accepted_tokens=torch.tensor([count, 1], dtype=torch.int32),
-            num_accepted_tokens_host_values=(count, 1),
-        )
-        backend.execute_linear(
-            torch.ones(1, 6, 2 * width, dtype=torch.bfloat16),
-            torch.ones(1, 2 * width, 1),
-            *_kda_inputs(),
-            raw_gate_proj=torch.zeros(1, 2 * width, 1, 2),
-        )
+        _step(backend, offsets, slots, num_accepted_tokens=torch.tensor([count, 1], dtype=torch.int32))
         expected_ssm += torch.tensor([width, 1]).view(2, 1, 1, 1)

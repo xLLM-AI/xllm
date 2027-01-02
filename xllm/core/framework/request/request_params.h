@@ -86,6 +86,8 @@ class RequestParams final {
     }
   }
 
+  void prepare_response_envelope();
+
   bool verify_params(OutputCallback callback) const;
 
   bool thinking_enabled(

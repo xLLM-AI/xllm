@@ -157,7 +157,6 @@ def _attend(slot: _Slot) -> torch.Tensor:
             None,
             SimpleNamespace(layer_id=0, qk_rope_head_dim=_ROPE),
             topk=slot.topk,
-            cache_is_preprocessed=True,
         )
 
 

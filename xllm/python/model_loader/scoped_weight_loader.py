@@ -58,6 +58,11 @@ class ScopedWeightLoader:
         scoped._prefix += prefix
         return scoped
 
+    def with_source_prefixes(self, *prefixes: str) -> ScopedWeightLoader:
+        scoped = copy(self)
+        scoped._src_prefixes = prefixes
+        return scoped
+
     @staticmethod
     def _build_state_dict_index(state_dicts: Sequence[StateDictLike]) -> dict[str, StateDictLike] | None:
         index: dict[str, StateDictLike] = {}
@@ -114,8 +119,7 @@ class ScopedWeightLoader:
         returned loader never strips prefixes, so all reads stay under the chosen root.
         """
         for prefix in self._src_prefixes:
-            candidate = copy(self)
-            candidate._src_prefixes = (prefix,)
+            candidate = self.with_source_prefixes(prefix)
             candidate._strip_src_prefixes = False
             if candidate.has(probe):
                 return candidate

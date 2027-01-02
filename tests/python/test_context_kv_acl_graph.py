@@ -20,7 +20,11 @@ import pytest
 import torch
 
 from tests.python.model_config_test_utils import split_parallel_config
-from xllm.python.attention.backend import AttentionBackend, AttentionMetadata, LayerCache
+from xllm.python.attention.backend import (
+    AttentionBackend,
+    AttentionMetadata,
+    LayerCache,
+)
 from xllm.python.model_executor.runners.decode_acl_graph import DecodeAclGraphRunner
 
 
@@ -51,7 +55,7 @@ def test_real_context_graph_matches_eager_and_preserves_masked_slots(
         torch.device("npu:0"),
     )
     with torch.no_grad():
-        model.model.fc.load_weight(torch.randn(64, 128), tp_rank=0)
+        model.model.fc.load_weight(torch.randn(64, 128))
         for parameter in model.parameters():
             parameter.normal_()
         model.model._build_context_kv_buffers()

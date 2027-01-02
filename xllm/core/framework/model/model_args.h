@@ -162,6 +162,7 @@ class RopeArgs final {
 
   PROPERTY(int64_t, rotary_dim) = 0;
   // The base period of the rotary position embeddings.
+  PROPERTY(bool, rope_interleave) = true;
   PROPERTY(float, rope_theta) = 10000.0f;
   PROPERTY(std::string, rope_scaling_rope_type);
   PROPERTY(float, rope_scaling_factor) = 0.0f;

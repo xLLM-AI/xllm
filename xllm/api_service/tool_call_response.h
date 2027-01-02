@@ -15,14 +15,10 @@ limitations under the License.
 
 #pragma once
 
-#include <google/protobuf/arena.h>
-#include <google/protobuf/repeated_ptr_field.h>
-
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
-#include <optional>
 #include <string>
 #include <vector>
 
@@ -35,26 +31,21 @@ class StreamOutputParser;
 
 namespace api_service {
 
+bool should_run_tool_call_parser(const std::vector<JsonTool>& tools,
+                                 const std::string& parser_format);
+
 using SendFunc = std::function<bool(const std::string&, int32_t)>;
 
 // Send any remaining tool arguments before the final stream response.
 // Shared by the Chat and Anthropic response adapters.
 bool check_for_unstreamed_tool_args(
-    std::shared_ptr<StreamOutputParser> stream_parser,
+    const std::shared_ptr<StreamOutputParser>& stream_parser,
     size_t index,
-    SendFunc send_func);
+    const SendFunc& send_func);
 
-struct ToolCallResult {
-  std::optional<google::protobuf::RepeatedPtrField<proto::ToolCall>> tool_calls;
-  std::string text;
-  std::string finish_reason;
-};
-
-ToolCallResult process_tool_calls(std::string text,
-                                  const std::vector<xllm::JsonTool>& tools,
-                                  const std::string& parser_format,
-                                  std::string finish_reason,
-                                  google::protobuf::Arena* arena = nullptr);
+void process_tool_calls(proto::ChatChoice& choice,
+                        const std::vector<JsonTool>& tools,
+                        const std::string& parser_format);
 
 }  // namespace api_service
 }  // namespace xllm

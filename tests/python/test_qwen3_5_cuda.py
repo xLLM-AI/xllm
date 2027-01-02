@@ -27,10 +27,8 @@ if torch.version.cuda is None:
 
 import xllm_kernel
 
+from tests.python.model_config_test_utils import StateDict as _StateDict
 from tests.python.model_config_test_utils import split_parallel_config
-from tests.python.qwen3_5_test_utils import (
-    StateDict as _StateDict,
-)
 from tests.python.qwen3_5_test_utils import (
     gemma_rms_norm as _gemma_rms_norm,
 )
@@ -53,6 +51,7 @@ from tests.python.qwen3_5_test_utils import (
     make_moe_checkpoint as _moe_checkpoint,
 )
 from xllm.python import distributed
+from xllm.python.kernels_cuda.moe import supports_cutlass_moe
 from xllm.python.layers.cuda.qwen3_5.attention import CudaQwen3_5Attention
 from xllm.python.layers.cuda.qwen3_5.decoder_layer import CudaQwen3_5DecoderLayer
 from xllm.python.layers.cuda.qwen3_5.gated_delta_net import CudaQwen3_5GatedDeltaNet
@@ -65,24 +64,22 @@ from xllm.python.model_loader import ParallelLoadContext, ScopedWeightLoader
 from xllm.python.models import qwen3_5 as qwen3_5_model
 from xllm.python.models.qwen3_5 import Qwen3_5Config, Qwen3_5ForCausalLM, Qwen3_5Model
 
+xllm_kernel.supports_cutlass_moe = supports_cutlass_moe
+xllm_kernel.gemma_rms_norm = _gemma_rms_norm
+xllm_kernel.moe_fused_topk = MagicMock()
+xllm_kernel.cutlass_fused_moe = MagicMock()
+xllm_kernel.fused_moe = MagicMock()
+xllm_kernel.prepare_row_parallel_weight = MagicMock(side_effect=lambda weight: (weight, False))
+distributed.all_gather_variable = MagicMock()
+distributed.all_gather = MagicMock()
+distributed.all_reduce_ = MagicMock()
+distributed.tp_all_reduce = MagicMock()
+distributed.moe_tp_all_reduce = MagicMock()
+distributed.moe_ep_all_reduce = MagicMock()
+
 
 @pytest.fixture(autouse=True)
 def _use_cuda_decoder_for_cpu_model_tests(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(xllm_kernel, "gemma_rms_norm", _gemma_rms_norm)
-    monkeypatch.setattr(
-        xllm_kernel, "prepare_row_parallel_weight", MagicMock(side_effect=lambda weight: (weight, False))
-    )
-    for name in ("moe_fused_topk", "cutlass_fused_moe", "fused_moe"):
-        monkeypatch.setattr(xllm_kernel, name, MagicMock())
-    for name in (
-        "all_gather_variable",
-        "all_gather",
-        "all_reduce_",
-        "tp_all_reduce",
-        "moe_tp_all_reduce",
-        "moe_ep_all_reduce",
-    ):
-        monkeypatch.setattr(distributed, name, MagicMock())
     monkeypatch.setattr(
         qwen3_5_model,
         "get_qwen3_5_decoder_layer_class",
@@ -454,7 +451,7 @@ def test_moe_capability_selects_cuda_backend(
 ) -> None:
     device = torch.device("cuda:1")
     query = MagicMock(return_value=capability)
-    check = MagicMock(wraps=xllm_kernel.supports_cutlass_moe)
+    check = MagicMock(wraps=supports_cutlass_moe)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "get_device_capability", query)
     monkeypatch.setattr(xllm_kernel, "supports_cutlass_moe", check)

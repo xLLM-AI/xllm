@@ -38,7 +38,7 @@ from xllm.python.attention.backend import (  # noqa: E402
     LayerCache,
     normalize_layer_caches,
 )
-from xllm.python.layers.attention import Attention  # noqa: E402
+from xllm.python.layers.attention import Attention, KdaAttention  # noqa: E402
 from xllm.python.model_executor.executor import (  # noqa: E402
     ModelExecutor,
     _create_attention_backend,
@@ -444,13 +444,12 @@ class TestModelExecutorConstruction:
         return_value=StubAttentionBackend(),
     )
     def test_glm_next_mixed_layers_build_backend_from_dsa(self, mock_backend: MagicMock) -> None:
-        model = _FakeModel(num_layers=1)
-        dsa = Attention(num_heads=8, num_kv_heads=1, head_dim=512, sliding_window=0, layer_id=3)
-        dsa.uses_kpool = True
-        model.layers.append(dsa)
-
+        model = nn.Module()
+        model.model = nn.Linear(1, 1)
+        model.kda = KdaAttention(16, 64, layer_id=0)
+        model.dsa = Attention(num_heads=8, num_kv_heads=1, head_dim=512, sliding_window=0, layer_id=3)
         ModelExecutor(model, {"max_seqs_per_batch": 4}, {})
-        assert mock_backend.call_args.args[0] is dsa
+        assert mock_backend.call_args.args[0] is model.dsa
 
 
 class TestDecodeAclGraphSpeculativeMetadata:

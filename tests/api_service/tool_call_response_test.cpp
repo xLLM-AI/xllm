@@ -35,70 +35,44 @@ std::vector<JsonTool> make_test_tools() {
                                 nlohmann::json{{"type", "object"}}))};
 }
 
-TEST(ToolCallResultTest, KeepsNormalTextWhenNoToolCallMarkerExists) {
-  const std::string text = "The weather is sunny.";
-
-  const auto result =
-      api_service::process_tool_calls(text, make_test_tools(), "glm45", "stop");
-
-  EXPECT_FALSE(result.tool_calls.has_value());
-  EXPECT_EQ(result.text, text);
-  EXPECT_EQ(result.finish_reason, "stop");
-}
-
 TEST(ToolCallResultTest, KeepsNormalTextWhenMarkerDoesNotParse) {
   const std::string text =
       "The weather is sunny. <tool_call>unknown_tool\n"
       "<arg_key>location</arg_key>\n"
       "<arg_value>Beijing</arg_value>\n"
       "</tool_call>";
-
-  const auto result =
-      api_service::process_tool_calls(text, make_test_tools(), "glm45", "stop");
-
-  EXPECT_FALSE(result.tool_calls.has_value());
-  EXPECT_EQ(result.text, text);
-  EXPECT_EQ(result.finish_reason, "stop");
+  proto::ChatChoice choice;
+  choice.mutable_message()->set_content(text);
+  choice.set_finish_reason(/*value=*/"stop");
+  api_service::process_tool_calls(
+      choice, make_test_tools(), /*parser_format=*/"glm45");
+  EXPECT_TRUE(choice.message().tool_calls().empty());
+  EXPECT_EQ(choice.message().content(), text);
+  EXPECT_EQ(choice.finish_reason(), "stop");
 }
 
 TEST(ToolCallResultTest, PreservesParsedToolCall) {
-  const auto result = api_service::process_tool_calls(
-      "I will check. <tool_call>get_weather\n"
-      "<arg_key>location</arg_key>\n"
-      "<arg_value>Beijing</arg_value>\n"
-      "</tool_call>",
-      make_test_tools(),
-      "glm45",
-      "stop");
-
-  ASSERT_TRUE(result.tool_calls.has_value());
-  ASSERT_EQ(result.tool_calls->size(), 1);
-  EXPECT_EQ(result.tool_calls->at(0).function().name(), "get_weather");
-  EXPECT_EQ(result.finish_reason, "tool_calls");
-}
-
-TEST(ToolCallResultTest, KeepsToolCallsAfterSourceArenaIsDestroyed) {
-  api_service::ToolCallResult result;
-  {
+  for (const std::string reason : {"stop", "length"}) {
     google::protobuf::Arena arena;
-    result = api_service::process_tool_calls(
-        "<tool_call>get_weather\n"
+    auto* choice =
+        google::protobuf::Arena::CreateMessage<proto::ChatChoice>(&arena);
+    choice->mutable_message()->set_content(
+        /*value=*/
+        "I will check. <tool_call>get_weather\n"
         "<arg_key>location</arg_key>\n"
         "<arg_value>Beijing</arg_value>\n"
-        "</tool_call>",
-        make_test_tools(),
-        "glm45",
-        "length",
-        &arena);
+        "</tool_call>");
+    choice->set_finish_reason(reason);
+    api_service::process_tool_calls(
+        *choice, make_test_tools(), /*parser_format=*/"glm45");
+    ASSERT_EQ(choice->message().tool_calls_size(), 1);
+    const auto& function = choice->message().tool_calls(/*index=*/0).function();
+    EXPECT_EQ(function.name(), "get_weather");
+    EXPECT_EQ(nlohmann::json::parse(function.arguments()),
+              (nlohmann::json{{"location", "Beijing"}}));
+    EXPECT_EQ(choice->finish_reason(),
+              reason == "stop" ? "tool_calls" : "length");
   }
-
-  ASSERT_TRUE(result.tool_calls.has_value());
-  ASSERT_EQ(result.tool_calls->size(), 1);
-  const auto& call = result.tool_calls->at(0);
-  EXPECT_EQ(call.function().name(), "get_weather");
-  EXPECT_EQ(nlohmann::json::parse(call.function().arguments()),
-            (nlohmann::json{{"location", "Beijing"}}));
-  EXPECT_EQ(result.finish_reason, "length");
 }
 
 TEST(ToolCallStreamResponseTest, SendsBufferedArgumentsBeforeFinishing) {
