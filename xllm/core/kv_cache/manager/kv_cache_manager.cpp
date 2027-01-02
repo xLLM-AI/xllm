@@ -290,7 +290,8 @@ KVCacheManager::KVCacheManager(
       dp_size,
       std::move(block_options),
       options_.num_embedding_blocks(),
-      page_allocator);
+      page_allocator,
+      options_.track_embedding_releases());
   if (options_.enable_host_offload()) {
     auto host = std::make_unique<HostKVConnector>(
         *scheduler_tasks_, *device_blocks_, options_, transfer_coordinator);
@@ -329,6 +330,10 @@ bool KVCacheManager::has_pending_async_block_release() const {
 
 int32_t KVCacheManager::select_dp_rank() const {
   return device_blocks_->select_rank();
+}
+
+std::vector<int32_t> KVCacheManager::take_released_embedding_ids(size_t rank) {
+  return device_blocks_->take_released_embedding_ids(rank);
 }
 
 void KVCacheManager::deallocate(Request* request) {

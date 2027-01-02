@@ -818,7 +818,7 @@ ModelOutput AclGraphExecutorImpl::run(const torch::Tensor& tokens,
   auto run_eager = [&]() {
     return forward_eager(model_, tokens, positions, kv_caches, params);
   };
-  if (!supports_graph_input(params)) {
+  if (positions.dim() != 1 || !supports_graph_input(params)) {
     VLOG(kGraphExecutorLogVerboseLevel)
         << "ACL graph does not support this input layout";
     COUNTER_INC(num_model_execution_total_eager);
@@ -1089,7 +1089,8 @@ void AclGraphExecutorImpl::prepare_graph_input(const torch::Tensor& tokens,
                                                const torch::Tensor& positions,
                                                std::vector<KVCache>& kv_caches,
                                                ModelParams& params) {
-  if (graph_slot_count_ <= 1 || model_->requires_graph_forward_metadata() ||
+  if (positions.dim() != 1 || graph_slot_count_ <= 1 ||
+      model_->requires_graph_forward_metadata() ||
       model_->is_hybrid_linear_attention() || !supports_graph_input(params)) {
     return;
   }

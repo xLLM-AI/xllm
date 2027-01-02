@@ -59,11 +59,13 @@ class LLMEngine final : public Engine {
 
   ForwardOutput step(BatchGroup& batch);
   std::vector<RawForwardOutput> collect_step_outputs(const BatchGroup& batch);
+  bool accepts_eagle_draft(const EagleDraftInput& input) const override;
   bool start_profile() override;
   bool stop_profile() override;
 
  private:
   friend class SpeculativeEngine;
+  bool uses_first_draft_cache() const;
 
   bool init_model(MasterStatus master_status,
                   const ModelInitCallback& prepare_model);

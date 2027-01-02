@@ -693,7 +693,7 @@ TEST(BatchPackedInputTest, NativeDomainsRejectUnsupportedPackedSchemas) {
 
   for (const auto& packed_input : packed_inputs) {
     ASSERT_GE(packed_input.payload().size(), 40u);
-    for (int32_t version : {0, 2, 4, 6, 16, 22, 23, 127}) {
+    for (int32_t version : {0, 2, 4, 6, 16, 22, 23, 24, 127}) {
       SCOPED_TRACE(version);
       std::string payload = packed_input.payload();
       payload[8] = static_cast<char>(version);
@@ -974,9 +974,9 @@ TEST(BatchPackedInputTest, SnapshotRetainsDomainAndIndependentHostMetadata) {
 TEST(BatchPackedInputTest, LlmModelInputTransferMovesSpecExecutionTensors) {
   ModelParams params;
   const torch::Tensor values = torch::tensor({1, 2}, torch::kInt32);
-  params.embedding.mtp_bootstrap_embeddings = values;
+  params.embedding.eagle_draft_input_.token_ids_ = values;
   params.embedding.extra_token_ids = {3};
-  params.embedding.mtp_bootstrap_row_idxes = {4};
+  params.embedding.eagle_draft_input_indices_ = {4};
   params.graph.input_tokens_override = values;
   params.multi_block_tables = {values};
   params.num_accepted_tokens = values;
@@ -987,7 +987,7 @@ TEST(BatchPackedInputTest, LlmModelInputTransferMovesSpecExecutionTensors) {
   ModelParams converted = params.to(target_device);
 
   const std::vector<torch::Tensor> transferred_tensors = {
-      converted.embedding.mtp_bootstrap_embeddings,
+      converted.embedding.eagle_draft_input_.token_ids_,
       converted.graph.input_tokens_override,
       converted.num_accepted_tokens};
   for (const auto& tensor : transferred_tensors) {
@@ -999,7 +999,7 @@ TEST(BatchPackedInputTest, LlmModelInputTransferMovesSpecExecutionTensors) {
   ASSERT_NE(converted.mtp_topk_state, nullptr);
   EXPECT_EQ(converted.mtp_topk_state->device(), target_device);
   EXPECT_EQ(converted.embedding.extra_token_ids, (std::vector<int32_t>{3}));
-  EXPECT_EQ(converted.embedding.mtp_bootstrap_row_idxes,
+  EXPECT_EQ(converted.embedding.eagle_draft_input_indices_,
             (std::vector<int32_t>{4}));
   EXPECT_EQ(converted.num_accepted_tokens_host, (std::vector<int64_t>{6}));
   ASSERT_EQ(converted.multi_block_tables.size(), 1u);

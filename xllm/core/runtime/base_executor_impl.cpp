@@ -122,7 +122,8 @@ void BaseExecutorImpl::prepare_graph_input(const torch::Tensor& tokens,
                                            std::vector<KVCache>& kv_caches,
                                            ModelParams& params) {
   // Prefill-only graphs have no decode slots to prewarm.
-  if (graph_executor_ && enable_decode_graph_) {
+  if (graph_executor_ && enable_decode_graph_ &&
+      (positions.dim() == 1 || params.meta.q_max_seq_len <= 1)) {
     graph_executor_->prepare_graph_input(
         tokens, decode_positions(positions), kv_caches, params);
   }

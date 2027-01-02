@@ -117,4 +117,5 @@ message ForwardResponse {
   repeated JsonObjectOutputError json_object_errors = 9;
   reserved 10, 11;
   repeated string failed_request_ids = 12;
+  EagleDraftInput eagle_draft_input = 13;
 }

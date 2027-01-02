@@ -15,13 +15,24 @@ limitations under the License.
 
 #pragma once
 
+#include <mutex>
+#include <vector>
+
 #include "core/kv_cache/block/block_manager_impl.h"
 
 namespace xllm {
 
 class EmbeddingBlockManager final : public BlockManagerImpl {
  public:
-  explicit EmbeddingBlockManager(uint32_t num_blocks);
+  explicit EmbeddingBlockManager(uint32_t num_blocks,
+                                 bool track_releases = true);
+  void free(int32_t block_id) override;
+  std::vector<int32_t> take_released_ids();
+
+ private:
+  std::mutex mutex_;
+  std::vector<char> pending_release_;
+  std::vector<int32_t> released_ids_;
 };
 
 }  // namespace xllm

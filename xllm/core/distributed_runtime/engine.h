@@ -28,6 +28,8 @@ limitations under the License.
 
 namespace xllm {
 
+class EagleDraftInput;
+
 class Engine {
  public:
   virtual ~Engine() = default;
@@ -46,6 +48,10 @@ class Engine {
 
   // return the model args
   virtual const ModelArgs& model_args() const { return args_; }
+
+  virtual bool accepts_eagle_draft(const EagleDraftInput&) const {
+    return false;
+  }
 
   // return the tokenizer args
   virtual const TokenizerArgs& tokenizer_args() const {

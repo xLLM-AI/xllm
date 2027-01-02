@@ -61,14 +61,15 @@ class PDConnector {
   virtual folly::Expected<int32_t, Status> reserve_decode(
       Request& request,
       const InstanceInfo& prefill,
-      const InstanceInfo& decode) = 0;
+      InstanceInfo decode,
+      bool uses_eagle_draft_input) = 0;
   virtual Allocation reserve_destination(
       const std::shared_ptr<Request>& request) = 0;
   virtual void bind_batch(BatchGroup& batches, uint32_t kv_split_size) = 0;
   virtual Status send_first_generation(Request& request,
                                        const InstanceInfo& prefill,
                                        bool include_linear,
-                                       bool requires_bootstrap_hidden) = 0;
+                                       bool requires_eagle_draft_input) = 0;
   virtual bool complete_receive(Request& request,
                                 std::optional<PDPullSource>&& pull_source) = 0;
 

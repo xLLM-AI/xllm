@@ -28,18 +28,6 @@ namespace {
 
 constexpr uint64_t kPackedInputMagic = 0x584c4c4d494e5032;
 
-size_t get_tensor_size(const torch::Tensor& tensor) {
-  uint64_t size = sizeof(uint64_t);  // ndim
-  if (!tensor.defined()) {
-    return size;
-  }
-  size += sizeof(uint64_t) * tensor.dim();         // shape
-  size += sizeof(int8_t);                          // dtype
-  size += sizeof(uint64_t);                        // databytes
-  size += tensor.numel() * tensor.element_size();  // data
-  return size;
-}
-
 template <typename Cursor>
 uint64_t write_tensor_metadata(Cursor& cursor, const torch::Tensor& tensor) {
   if (!tensor.defined()) {
@@ -62,6 +50,18 @@ bool supported_dtype(torch::ScalarType dtype) {
 }
 
 }  // namespace
+
+size_t get_tensor_size(const torch::Tensor& tensor) {
+  uint64_t size = sizeof(uint64_t);  // ndim
+  if (!tensor.defined()) {
+    return size;
+  }
+  size += sizeof(uint64_t) * tensor.dim();         // shape
+  size += sizeof(int8_t);                          // dtype
+  size += sizeof(uint64_t);                        // databytes
+  size += tensor.numel() * tensor.element_size();  // data
+  return size;
+}
 
 RawInputLayoutHeader make_input_layout(const RawInputSerializeContext& context,
                                        PackedInputDomain domain,

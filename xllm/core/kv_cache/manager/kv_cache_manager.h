@@ -111,6 +111,7 @@ class KVCacheManager {
     return true;
   }
 
+  std::vector<int32_t> take_released_embedding_ids(size_t rank);
   virtual void deallocate(Request* request);
   virtual void deallocate(std::vector<Sequence*>& sequences);
   virtual void deallocate(Sequence* sequence);

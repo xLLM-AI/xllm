@@ -21,7 +21,9 @@ limitations under the License.
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
 #include <utility>
+#include <vector>
 
 namespace xllm {
 
@@ -33,6 +35,22 @@ using MtpTopkStatePtr = std::shared_ptr<const MtpTopkState>;
 class MtpTopkState {
  public:
   virtual ~MtpTopkState() = default;
+  using TopkSource = std::pair<const MtpTopkState*, int64_t>;
+  virtual MtpTopkStatePtr gather_topk(
+      std::span<const TopkSource> sources) const {
+    std::vector<torch::Tensor> indices;
+    indices.reserve(sources.size());
+    for (const auto& [state, row] : sources) {
+      auto tensor = state->as_tensor();
+      if (!tensor || (!indices.empty() &&
+                      tensor->sizes().slice(/*start=*/1) !=
+                          indices.front().sizes().slice(/*start=*/1))) {
+        return nullptr;
+      }
+      indices.push_back(tensor->narrow(/*dim=*/0, row, /*length=*/1));
+    }
+    return from_tensor(torch::cat(indices));
+  }
 
   // Share the caller's tensor storage, including final graph inputs.
   static MtpTopkStatePtr from_tensor(torch::Tensor topk_indices);

@@ -81,6 +81,7 @@ class KVCacheManagerOptions final {
   PROPERTY(size_t, num_lookahead_tokens) = 0;
   PROPERTY(uint32_t, num_embedding_blocks) = 0;
   PROPERTY(uint32_t, num_speculative_tokens) = 0;
+  PROPERTY(bool, track_embedding_releases) = false;
   PROPERTY(bool, instance_is_decode) = false;
 };
 

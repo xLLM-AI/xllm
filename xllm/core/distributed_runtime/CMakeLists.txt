@@ -23,6 +23,7 @@ cc_library(
     :config
     :sampler
     :kv_cache_shape
+    :speculative
     :util
     glog::glog
     proto::xllm_proto

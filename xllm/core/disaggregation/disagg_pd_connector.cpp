@@ -31,6 +31,7 @@ limitations under the License.
 #include "core/framework/batch/batch_group.h"
 #include "core/framework/config/service_config.h"
 #include "core/framework/request/request.h"
+#include "core/framework/speculative/eagle_draft_input_codec.h"
 #include "core/kv_cache/manager/kv_cache_manager.h"
 #include "core/kv_cache/transfer/pd_cache_transfer.h"
 #include "core/util/tensor_codec.h"
@@ -134,7 +135,8 @@ proto::DisaggPDService_Stub* DisaggPDConnector::channel_for(
 folly::Expected<int32_t, Status> DisaggPDConnector::reserve_decode(
     Request& request,
     const InstanceInfo& prefill,
-    const InstanceInfo& decode) {
+    InstanceInfo decode,
+    bool uses_eagle_draft_input) {
   auto* stub = channel_for(decode.rpc_address);
   if (stub == nullptr) {
     return folly::makeUnexpected(
@@ -149,6 +151,7 @@ folly::Expected<int32_t, Status> DisaggPDConnector::reserve_decode(
   reqs.set_prefill_name(prefill.name);
   auto* proto_request = reqs.add_reqs();
   fill_pd_request(request, proto_request);
+  proto_request->set_uses_eagle_draft_input(uses_eagle_draft_input);
   reqs.mutable_cluster_infos()->mutable_cluster_ids()->Add(
       prefill.cluster_ids.begin(), prefill.cluster_ids.end());
   reqs.mutable_cluster_infos()->mutable_addrs()->Add(prefill.addrs.begin(),
@@ -186,6 +189,10 @@ folly::Expected<int32_t, Status> DisaggPDConnector::reserve_decode(
     return folly::makeUnexpected(
         Status{StatusCode::UNKNOWN, "Invalid Decode reservation response"});
   }
+  if (response->uses_eagle_draft_input() != uses_eagle_draft_input) {
+    return folly::makeUnexpected(
+        Status{StatusCode::UNAVAILABLE, "Incompatible Eagle draft handoff"});
+  }
   if (!proto_request->media_spans().empty() &&
       !response->supports_media_handoff()) {
     return folly::makeUnexpected(
@@ -200,7 +207,7 @@ folly::Expected<int32_t, Status> DisaggPDConnector::reserve_decode(
                                           "Invalid Decode cache mappings"});
     }
     destination->request_id = request.request_id();
-    destination->remote_instance_info = decode;
+    destination->remote_instance_info = std::move(decode);
     const auto& sequences = request.sequences();
     for (const auto& sequence : sequences) {
       sequence->kv_state().start_pd_send(&sequence == &sequences.back()
@@ -221,7 +228,7 @@ Status DisaggPDConnector::send_first_generation(
     Request& request,
     const InstanceInfo& prefill,
     bool include_linear,
-    bool requires_bootstrap_hidden) {
+    bool requires_eagle_draft_input) {
   auto& sequence = *request.sequences().front();
   const auto source_operation = sequence.kv_state().pd_transfer();
   bool push_succeeded = true;
@@ -242,14 +249,9 @@ Status DisaggPDConnector::send_first_generation(
   if (!first_token) {
     return {StatusCode::UNAVAILABLE, "Missing first token for decode handoff"};
   }
-  torch::Tensor embedding;
-  if (requires_bootstrap_hidden) {
-    embedding = sequence.get_mtp_bootstrap_embedding();
-    if (!embedding.defined()) {
-      LOG(ERROR) << "Missing MTP bootstrap embedding, request_id: "
-                 << request.request_id();
-      return {StatusCode::UNKNOWN, "Missing MTP bootstrap embedding"};
-    }
+  if (requires_eagle_draft_input &&
+      !sequence.eagle_draft_input().has_sequences(/*num_sequences=*/1)) {
+    return {StatusCode::UNKNOWN, "Missing or invalid Eagle draft input"};
   }
   Timer first_generation_timer;
   auto* stub = channel_for(request.state().decode_rpc_address);
@@ -298,25 +300,13 @@ Status DisaggPDConnector::send_first_generation(
     gen->set_dp_size(prefill.dp_size);
     gen->set_dp_rank(sequence.dp_rank());
   }
-  if (requires_bootstrap_hidden) {
-    torch::Tensor embedding_cpu = safe_to(embedding, torch::kCPU);
-    // Match the large-output attachment threshold; keep small bootstrap
-    // vectors inline to avoid extra IOBuf segments.
-    constexpr size_t kAttachmentThreshold = 64 * 1024;
-    auto* encoded_embedding = gen->mutable_mtp_bootstrap_embedding();
-    const bool use_attachment = embedding_cpu.nbytes() >= kAttachmentThreshold;
-    const bool encoded =
-        use_attachment
-            ? util::torch_to_proto(
-                  embedding_cpu, encoded_embedding, cntl.request_attachment())
-            : util::torch_to_proto(embedding_cpu, encoded_embedding);
-    if (!encoded) {
-      LOG(ERROR) << "Failed to serialize MTP bootstrap embedding, "
-                 << "request_id: " << request.request_id();
-      return {StatusCode::UNKNOWN,
-              "Failed to serialize MTP bootstrap embedding"};
+  if (requires_eagle_draft_input) {
+    const auto draft_input = sequence.take_eagle_draft_input();
+    if (!encode_eagle_draft_input(draft_input,
+                                  gen->mutable_eagle_draft_input(),
+                                  &cntl.request_attachment())) {
+      return {StatusCode::UNKNOWN, "Failed to serialize Eagle draft input"};
     }
-    sequence.clear_mtp_bootstrap_embedding();
   }
   const double prepare_seconds = first_generation_timer.elapsed_seconds();
   Timer rpc_timer;

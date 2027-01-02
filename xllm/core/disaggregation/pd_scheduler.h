@@ -30,6 +30,7 @@ limitations under the License.
 #include "core/disaggregation/pd_connector.h"
 #include "core/disaggregation/pd_service.h"
 #include "core/distributed_runtime/distributed_worker_manager.h"
+#include "core/framework/speculative/eagle_draft_input.h"
 #include "disagg_pd.pb.h"
 #include "distributed_runtime/xservice_client.h"
 #include "framework/request/request.h"
@@ -95,6 +96,7 @@ class PDScheduler : public ContinuousScheduler<> {
   void dispatch_requests();
   // prefill-2: for prefill send first token to decode
   void prefill_send_first_generation();
+  bool uses_eagle_draft_input() const;
 
   // decode-2: for decode receive first token from prefill
   bool decode_recv_first_generation(const std::string& req_id,
@@ -103,7 +105,7 @@ class PDScheduler : public ContinuousScheduler<> {
                                     double time_to_first_token_latency_seconds,
                                     double upstream_elapsed_seconds,
                                     std::optional<PDPullSource>&& pull_source,
-                                    torch::Tensor mtp_bootstrap_embedding,
+                                    EagleDraftInput eagle_draft_input,
                                     int32_t num_cached_tokens,
                                     int32_t mrope_position_delta);
 
