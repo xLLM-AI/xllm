@@ -21,6 +21,8 @@ limitations under the License.
 #include <cstdint>
 #include <optional>
 
+#include "core/kv_cache/layout/cache_restore.h"
+
 namespace xllm {
 
 enum class RecurrentLiveSlot : int8_t { ABSENT, PRIVATE, SHARED };
@@ -48,10 +50,10 @@ class RecurrentStateGrowthPlan final {
         live_slot_ == RecurrentLiveSlot::ABSENT) {
       return;
     }
-    const size_t index = progress.cached_tokens / checkpoint_stride;
-    if (progress.cached_tokens % checkpoint_stride == 0 &&
-        index > progress.published_checkpoint_index) {
-      checkpoint_index_ = index;
+    const auto checkpoint = CheckpointBlockRange::recurrent(
+        progress.cached_tokens, checkpoint_stride);
+    if (checkpoint.end > progress.published_checkpoint_index) {
+      checkpoint_index_ = checkpoint.end;
     }
   }
 

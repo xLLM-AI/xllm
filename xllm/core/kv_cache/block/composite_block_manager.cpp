@@ -265,17 +265,17 @@ void mount_prefix(KVCacheState& state,
                   size_t tokens) {
   BlockManager& leaf = *probe.leaf;
   auto& blocks = probe.blocks;
-  const size_t end = tokens / leaf.block_size();
-  if (end < blocks.size()) {
-    leaf.release(std::span<Block>(blocks).subspan(end));
-    blocks.resize(end);
+  const auto range = PrefixCacheDependencies::required_blocks(leaf, tokens);
+  if (range.end < blocks.size()) {
+    leaf.release(std::span<Block>(blocks).subspan(range.end));
+    blocks.resize(range.end);
   }
   if (leaf.cache_retention() == CacheRetention::HISTORY) {
     state.mount_shared_history(leaf.partition_id(), std::move(blocks));
     return;
   }
-  if (leaf.cache_retention() == CacheRetention::RECURRENT && end > 1) {
-    leaf.release(std::span<Block>(blocks).first(end - 1));
+  if (leaf.cache_retention() == CacheRetention::RECURRENT && range.begin > 0) {
+    leaf.release(std::span<Block>(blocks).first(range.begin));
   }
   state.mount_composite_shared(leaf.partition_id(), std::move(blocks));
 }
@@ -573,7 +573,7 @@ void CompositeBlockManager::publish_prefix_up_to(
   bind_sequence_state(kv);
 
   const size_t stride = prefix_dependencies_.history_stride();
-  size_t cacheable_tokens = token_limit;
+  size_t cacheable_tokens = seq->kv_cache_tokens_num();
   for (const auto* leaf : prefix_dependencies_.partitions()) {
     if (leaf->cache_retention() == CacheRetention::RECURRENT) {
       continue;
@@ -583,7 +583,8 @@ void CompositeBlockManager::publish_prefix_up_to(
                   publishable_tokens(*seq, *leaf),
                   kv.num_blocks(leaf->partition_id()) * leaf->block_size()});
   }
-  cacheable_tokens = cacheable_tokens / stride * stride;
+  cacheable_tokens =
+      DenseCacheRestore(stride).bounded_tokens(cacheable_tokens, token_limit);
   for (BlockManager* partition : prefix_dependencies_.partitions()) {
     BlockManager& leaf = *partition;
     if (leaf.cache_retention() == CacheRetention::RECURRENT) {
@@ -591,8 +592,9 @@ void CompositeBlockManager::publish_prefix_up_to(
     }
     const size_t block_size = leaf.block_size();
     size_t cached = kv.num_cached_blocks(leaf.partition_id());
-    const size_t end = cacheable_tokens / block_size;
-    if (end <= cached) {
+    const auto range =
+        PrefixCacheDependencies::required_blocks(leaf, cacheable_tokens);
+    if (range.end <= cached) {
       continue;
     }
     if (leaf.cache_retention() == CacheRetention::WINDOW) {
@@ -601,7 +603,6 @@ void CompositeBlockManager::publish_prefix_up_to(
         continue;
       }
       const size_t blocks_per_unit = stride / block_size;
-      const size_t blocks_per_window = leaf.options().swa_blocks_per_seq();
 
       // SWA only needs the window immediately preceding each restorable
       // checkpoint. Advance the cursor over earlier positions without
@@ -609,17 +610,16 @@ void CompositeBlockManager::publish_prefix_up_to(
       const size_t completed_units = cacheable_tokens / stride;
       for (size_t unit = cached / blocks_per_unit + 1; unit <= completed_units;
            ++unit) {
-        const size_t unit_end = unit * blocks_per_unit;
-        const size_t window_begin =
-            unit_end > blocks_per_window ? unit_end - blocks_per_window : 0;
-        const size_t publish_begin = std::max(cached, window_begin);
-        publish_blocks(*seq, leaf, publish_begin, unit_end, producer);
-        cached = unit_end;
+        const auto window = CheckpointBlockRange::window(
+            unit * stride, block_size, leaf.options().swa_blocks_per_seq());
+        publish_blocks(
+            *seq, leaf, std::max(cached, window.begin), window.end, producer);
+        cached = window.end;
       }
       continue;
     }
 
-    publish_blocks(*seq, leaf, cached, end, producer);
+    publish_blocks(*seq, leaf, cached, range.end, producer);
   }
 }
 
@@ -904,22 +904,22 @@ void CompositeBlockManager::allocate_shared_for_sequence(Sequence* seq) {
   const size_t previous_tokens = kv_state.kv_cache_tokens_num();
   auto probes = probe_prefix_cache(*seq);
   const bool bounded_replay = decoder_window(options_) != nullptr;
-  size_t limit = prefix_token_limit(num_tokens);
-  for (const auto& probe : probes) {
-    const auto& leaf = *probe.leaf;
-    if (leaf.cache_retention() == CacheRetention::HISTORY) {
-      limit = std::min(limit, probe.blocks.size() * leaf.block_size());
-    }
-  }
-  const size_t history = limit / stride * stride;
+  const auto blocks_for = [&](size_t slot) {
+    return Slice<Block>(probes[slot].blocks);
+  };
+  const size_t history = prefix_dependencies_.history_tokens(
+      prefix_token_limit(num_tokens),
+      [&](size_t slot) { return probes[slot].blocks.size(); });
+  // Replay can rebuild the latest encoder window. A normal restore must
+  // instead search for an earlier checkpoint with all dependencies present.
   const bool allow_replay = can_replay_encoder(options_);
-  const size_t floor = allow_replay && history > 0 ? history - stride : 0;
-  const size_t selected =
-      prefix_dependencies_.select_tokens(history, floor, [&](size_t slot) {
-        return Slice<Block>(probes[slot].blocks);
-      });
-  const bool replay_window = allow_replay && selected < history;
-  const size_t restored = replay_window ? history : selected;
+  const bool replay_window =
+      allow_replay && history > 0 &&
+      !prefix_dependencies_.has_checkpoint(history, blocks_for);
+  const size_t restored = allow_replay
+                              ? history
+                              : prefix_dependencies_.select_tokens(
+                                    history, /*resident=*/0, blocks_for);
   if (restored <= previous_tokens) {
     release_probes(probes);
     kv_state.set_prefix_cache_matched();
@@ -1040,7 +1040,6 @@ void CompositeBlockManager::finish_prefetch(Sequence& seq,
     const size_t published = state.num_cached_blocks(id);
     auto slots = state.take_blocks(id);
     size_t end = std::min(hit_tokens / stride, slots.size());
-    size_t begin = 0;
     if (retention == CacheRetention::RECURRENT && checkpoint.is_valid()) {
       // A completed Store read supplies the exact terminal checkpoint.
       leaf.release(slots);
@@ -1053,18 +1052,18 @@ void CompositeBlockManager::finish_prefetch(Sequence& seq,
             return slots[i].is_valid();
           });
       end = restored / stride;
-      begin = end > 0 ? end - 1 : 0;
     } else if (retention == CacheRetention::WINDOW) {
       while (end > 0 && !slots[end - 1].is_valid()) {
         --end;
       }
-      begin = end - std::min<size_t>(end, leaf.options().swa_blocks_per_seq());
     }
+    const auto range =
+        PrefixCacheDependencies::required_blocks(leaf, end * stride);
 
     // A sparse window or checkpoint keeps its absolute position. Release
     // aliases through the leaf while the transfer lease may still pin them.
-    if (begin > 0) {
-      leaf.release(std::span<Block>(slots).first(begin));
+    if (range.begin > 0) {
+      leaf.release(std::span<Block>(slots).first(range.begin));
     }
     if (end < slots.size()) {
       leaf.release(std::span<Block>(slots).subspan(end));
@@ -1080,7 +1079,7 @@ void CompositeBlockManager::finish_prefetch(Sequence& seq,
       seq.update_linear_state_hashes(static_cast<uint32_t>(stride));
       leaf.cache(seq.tokens(),
                  slots,
-                 end - 1,
+                 range.begin,
                  seq.mm_data(),
                  seq.linear_state_hashes());
     } else {

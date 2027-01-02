@@ -15,6 +15,7 @@ limitations under the License.
 
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <span>
 #include <vector>
@@ -38,6 +39,49 @@ class PrefixCacheDependencies final {
   size_t history_stride() const { return history_stride_; }
   const BlockManager* recurrent() const { return recurrent_; }
   bool has_window() const { return has_window_; }
+
+  // Ranges describe the contents of a checkpoint, independently of whether
+  // the producer has finished or replay can reconstruct a missing window.
+  static CheckpointBlockRange required_blocks(const BlockManager& leaf,
+                                              size_t tokens);
+
+  // History probes already stop at the first hole. Keep independent extents
+  // for leaves with the same stride, and align only after intersecting them.
+  template <typename HistoryBlocks>
+  size_t history_tokens(size_t limit, HistoryBlocks history_blocks) const {
+    if (empty()) {
+      return 0;
+    }
+    for (size_t slot = 0; slot < partitions_.size(); ++slot) {
+      const auto& leaf = *partitions_[slot];
+      if (leaf.cache_retention() == CacheRetention::HISTORY) {
+        limit = std::min(limit, history_blocks(slot) * leaf.block_size());
+      }
+    }
+    return limit / history_stride_ * history_stride_;
+  }
+
+  // Test only the requested boundary. Dense probes stop at the first miss,
+  // while sparse probes preserve holes at their logical block positions.
+  template <typename BlocksFor>
+  bool has_checkpoint(size_t tokens, BlocksFor blocks_for) const {
+    if (empty() || tokens == 0 || tokens % history_stride_ != 0) {
+      return false;
+    }
+    for (size_t slot = 0; slot < partitions_.size(); ++slot) {
+      const auto& leaf = *partitions_[slot];
+      const auto range = required_blocks(leaf, tokens);
+      const auto blocks = blocks_for(slot);
+      if (range.end > blocks.size()) {
+        return false;
+      }
+      if (leaf.cache_retention() != CacheRetention::HISTORY &&
+          !range.available([&](size_t i) { return blocks[i].is_valid(); })) {
+        return false;
+      }
+    }
+    return true;
+  }
 
   // Progress is bounded by the least advanced history, in complete units.
   size_t published_units(const KVCacheState& state) const;

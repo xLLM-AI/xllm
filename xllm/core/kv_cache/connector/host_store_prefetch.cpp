@@ -19,6 +19,7 @@ limitations under the License.
 #include <vector>
 
 #include "core/framework/request/sequence.h"
+#include "core/kv_cache/block/prefix_cache_dependencies.h"
 #include "core/kv_cache/connector/host_kv_connector.h"
 
 namespace xllm {
@@ -158,12 +159,11 @@ HostKVConnector::StoreProbe HostKVConnector::store_prefix_keys(
   auto append = [&](const StorePartition& source, size_t next) {
     auto* leaf = source.leaf;
     const auto& keys = source.hashes;
-    const size_t end = next / leaf->block_size();
-    size_t span = probe.unit_tokens / leaf->block_size();
-    if (leaf->cache_retention() == CacheRetention::WINDOW) {
-      span = std::min<size_t>(leaf->options().swa_blocks_per_seq(), span);
-    }
-    for (size_t i = end - span; i < end; ++i) {
+    const auto range = PrefixCacheDependencies::required_blocks(*leaf, next);
+    // Earlier units already supplied any overlapping part of this window.
+    const size_t unit_begin =
+        range.end - probe.unit_tokens / leaf->block_size();
+    for (size_t i = std::max(range.begin, unit_begin); i < range.end; ++i) {
       // A later page can still be cached when a sibling page or the
       // checkpoint is missing. Pin it across asynchronous Store lookup.
       auto cached = leaf->acquire_cached(keys[i]);

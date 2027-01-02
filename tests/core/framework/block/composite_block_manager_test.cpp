@@ -1333,6 +1333,48 @@ TEST(CompositeBlockManagerTest, Dsv4PrefixCacheSkipsPartialCacheUnitTail) {
   manager.deallocate_for_sequence(&seq);
 }
 
+TEST(CompositeBlockManagerTest, PublishedHistoryWaitsForExactRecurrentState) {
+  BlockManager::Options options;
+  options.num_blocks(32)
+      .block_size(2)
+      .enable_prefix_cache(true)
+      .enable_linear_state(true)
+      .linear_state_num_slots(8)
+      .linear_state_chunk_stride(4);
+  CompositeBlockManager manager(build_composite_partitions(options), options);
+  const std::vector<int32_t> tokens(11, 7);
+  Sequence source = MakeTestSequence(0, tokens);
+  ASSERT_TRUE(manager.allocate_sequence(&source, 4));
+  source.kv_state().set_kv_cache_tokens_num(4);
+  ASSERT_TRUE(manager.allocate_sequence(&source, 8));
+  source.kv_state().set_kv_cache_tokens_num(8);
+  manager.publish_prefix(&source);
+
+  // History reached eight tokens. The live state becomes a checkpoint only
+  // when growth preserves it before the following forward.
+  const auto& dependencies = manager.prefix_dependencies();
+  EXPECT_EQ(dependencies.published_units(source.kv_state()), 4u);
+  Sequence early = MakeTestSequence(1, tokens);
+  auto probes = manager.probe_prefix_cache(early);
+  const auto blocks_for = [&](size_t slot) {
+    return Slice<Block>(probes[slot].blocks);
+  };
+  EXPECT_TRUE(dependencies.has_checkpoint(4, blocks_for));
+  EXPECT_FALSE(dependencies.has_checkpoint(6, blocks_for));
+  EXPECT_FALSE(dependencies.has_checkpoint(8, blocks_for));
+  manager.release_probes(probes);
+  manager.allocate_shared_for_sequence(&early);
+  EXPECT_EQ(early.kv_cache_tokens_num(), 4u);
+
+  ASSERT_TRUE(manager.allocate_sequence(&source, 10));
+  Sequence late = MakeTestSequence(2, tokens);
+  probes = manager.probe_prefix_cache(late);
+  EXPECT_TRUE(dependencies.has_checkpoint(8, blocks_for));
+  manager.release_probes(probes);
+  manager.allocate_shared_for_sequence(&late);
+  EXPECT_EQ(late.kv_cache_tokens_num(), 8u);
+}
+
 TEST(CompositeBlockManagerTest,
      RecurrentCheckpointRetainsItsForwardDependency) {
   BlockManager::Options options;
@@ -1539,6 +1581,39 @@ TEST(CompositeBlockManagerTest, WindowOnlyDraftKeepsRequestLocalPages) {
   ASSERT_EQ(first_window.size(), 3u);
   ASSERT_EQ(second_window.size(), 3u);
   EXPECT_NE(first_window[2].id(), second_window[2].id());
+}
+
+TEST(CompositeBlockManagerTest,
+     CompletedPrefillPublishesDeferredEncoderWindow) {
+  const auto options = bounded_replay_options(/*window_size=*/128);
+  CompositeBlockManager manager(build_composite_partitions(options), options);
+  const std::vector<int32_t> prompt(769, 7);
+  Sequence producer = MakeTestSequence(/*index=*/0, prompt);
+  ASSERT_TRUE(manager.allocate_sequence(&producer, /*num_tokens=*/512));
+  producer.kv_state().set_kv_cache_tokens_num(512);
+  manager.publish_prefix(&producer);
+
+  Sequence early = MakeTestSequence(/*index=*/1, prompt);
+  manager.allocate_shared_for_sequence(&early);
+  ASSERT_EQ(early.kv_state().shared_tokens_num(), 512u);
+  EXPECT_EQ(early.kv_state().swa_replay_start(), std::optional<size_t>(384));
+  EXPECT_TRUE(early.kv_state().blocks(BlockType::SWA).empty());
+
+  // Finishing prefill must also publish the window at the already shared
+  // history boundary. The decoder suffix still limits both readers to 512.
+  ASSERT_TRUE(manager.allocate_sequence(&producer, prompt.size()));
+  producer.kv_state().set_kv_cache_tokens_num(prompt.size());
+  manager.publish_prefix(&producer);
+
+  Sequence late = MakeTestSequence(/*index=*/2, prompt);
+  manager.allocate_shared_for_sequence(&late);
+  EXPECT_EQ(late.kv_cache_tokens_num(), 512u);
+  EXPECT_FALSE(late.kv_state().swa_replay_start().has_value());
+  const auto window = late.kv_state().blocks(BlockType::SWA);
+  ASSERT_EQ(window.size(), 4u);
+  ASSERT_TRUE(window.back().is_valid());
+  EXPECT_EQ(window.back().id(),
+            producer.kv_state().blocks(BlockType::SWA)[3].id());
 }
 
 TEST(CompositeBlockManagerTest, RestoredPrefixKeepsDecoderWindowRequestLocal) {
@@ -4952,6 +5027,39 @@ TEST(CompositeBlockManagerTest, IdenticalHashesStayLocalToHistoryPartitions) {
   EXPECT_FALSE(miss.kv_state().has_any_blocks());
   EXPECT_EQ(left.num_used_blocks(), 0u);
   EXPECT_EQ(left.num_blocks_in_prefix_cache(), 1u);
+}
+
+TEST(CompositeBlockManagerTest,
+     MissingMiddleHistoryInvalidatesLaterCheckpoints) {
+  const CachePartitionId first{"history", 4};
+  const CachePartitionId second{"history", 9};
+  const auto options = history_prefix_options(first, second);
+  CompositeBlockManager manager(build_composite_partitions(options), options);
+  const std::vector<int32_t> tokens(13, 7);
+  Sequence source = MakeTestSequence(0, tokens);
+  ASSERT_TRUE(manager.allocate_sequence(&source, 12));
+  source.kv_state().set_kv_cache_tokens_num(12);
+  manager.deallocate_for_sequence(&source);
+
+  Sequence reader = MakeTestSequence(1, tokens);
+  const auto hashes = reader.block_hashes(/*block_size=*/4);
+  ASSERT_EQ(hashes.size(), 3u);
+  BlockManager& right = *manager.partition_entries().at(second).leaf;
+  ASSERT_TRUE(right.evict_cached_block(hashes[1]));
+  auto probes = manager.probe_prefix_cache(reader);
+  const auto blocks_for = [&](size_t slot) {
+    return Slice<Block>(probes[slot].blocks);
+  };
+  const auto& dependencies = manager.prefix_dependencies();
+  EXPECT_FALSE(dependencies.has_checkpoint(12, blocks_for));
+  EXPECT_FALSE(dependencies.has_checkpoint(8, blocks_for));
+  EXPECT_FALSE(dependencies.has_checkpoint(5, blocks_for));
+  EXPECT_TRUE(dependencies.has_checkpoint(4, blocks_for));
+  manager.release_probes(probes);
+  manager.allocate_shared_for_sequence(&reader);
+  EXPECT_EQ(reader.kv_cache_tokens_num(), 4u);
+  // The final block was present throughout, beyond the gap.
+  EXPECT_TRUE(right.evict_cached_block(hashes[2]));
 }
 
 TEST(CompositeBlockManagerTest, CommonHistoryBoundaryKeepsPreallocatedTails) {
