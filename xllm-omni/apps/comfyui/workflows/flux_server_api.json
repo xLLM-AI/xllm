@@ -1,0 +1,36 @@
+{
+  "1": {
+    "class_type": "XLLMServer",
+    "inputs": {
+      "base_url": "http://127.0.0.1:8000",
+      "model": "flux-dev",
+      "timeout_seconds": 3600
+    }
+  },
+  "2": {
+    "class_type": "XLLMFluxGenerate",
+    "inputs": {
+      "server": [
+        "1",
+        0
+      ],
+      "prompt": "A red fox sitting in a snowy pine forest at sunrise, soft light, detailed wildlife photograph",
+      "width": 1024,
+      "height": 1024,
+      "steps": 28,
+      "guidance": 3.5,
+      "max_sequence_length": 512,
+      "seed": 42
+    }
+  },
+  "3": {
+    "class_type": "SaveImage",
+    "inputs": {
+      "images": [
+        "2",
+        0
+      ],
+      "filename_prefix": "xLLM_FLUX_server"
+    }
+  }
+}

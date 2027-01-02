@@ -68,6 +68,27 @@ curl http://127.0.0.1:8000/v1/image/generation \
   }'
 ```
 
+## 在 ComfyUI 中生成图片
+
+将 [xllm_nodes](https://github.com/xLLM-AI/xllm/tree/main/xllm-omni/apps/comfyui/xllm_nodes)
+复制到 `ComfyUI/custom_nodes/`，重启 ComfyUI。两种模式都可以用 Save Image 保存图片。
+
+- **服务模式**使用上面启动的服务。在 **xLLM Server** 中填写 `http://127.0.0.1:8000`
+  和模型 ID `flux-dev`，接到 **xLLM FLUX.1-dev Generate**。只有服务端需要安装 xLLM 和准备权重。
+- **集成模式**使用本地单张昇腾 NPU。在 ComfyUI 的 Python 环境中安装 xLLM，将
+  `$MODEL_PATH/transformer` 链接到 `ComfyUI/models/diffusion_models/flux1-dev`。
+  将 CLIP-L 和 T5-XXL 放到 `models/text_encoders`，将 `ae.safetensors` 放到 `models/vae`。
+  把 **xLLM FLUX.1-dev DiT Loader** 接到 KSampler，批大小和 CFG 都设为 1，
+  用 FluxGuidance 调节引导强度。ComfyUI 负责文本编码、采样和解码，无需启动 HTTP 服务。
+
+按实际文件名或服务地址修改[示例工作流](https://github.com/xLLM-AI/xllm/tree/main/xllm-omni/apps/comfyui/workflows)，从仓库根目录向 ComfyUI 提交任务。使用服务模式时，将文件名换为 `flux_server_api.json`。
+
+```bash
+workflow=xllm-omni/apps/comfyui/workflows/flux_integrated_api.json
+jq '{prompt: .}' "$workflow" | curl -fsS http://127.0.0.1:8188/api/prompt \
+  -H 'Content-Type: application/json' --data-binary @-
+```
+
 ## 使用 FLUX.1 Fill 修补图片
 
 将 `MODEL_PATH` 改为完整的 `FLUX.1-Fill-dev` 目录，按上面的命令准备分词器并用 Python 后端重启服务。检查点中的 `_class_name` 应为 `FluxFillPipeline`。示例沿用服务名 `flux-dev`。

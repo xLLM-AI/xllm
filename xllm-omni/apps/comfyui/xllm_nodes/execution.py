@@ -27,7 +27,7 @@ from comfy_api.latest import InputImpl, io
 from server import PromptServer
 
 from .client import XLLMServer
-from .media import save_video
+from .media import decode_image, save_video
 
 _T = TypeVar("_T")
 
@@ -49,3 +49,8 @@ def generate_video(server: XLLMServer, *, inputs: dict[str, Any], parameters: di
     encoded, metadata = _run_request(server.generate_video(inputs=inputs, parameters=parameters))
     path = save_video(encoded, Path(folder_paths.get_temp_directory()))
     return io.NodeOutput(InputImpl.VideoFromFile(str(path)), json.dumps(metadata, ensure_ascii=False))
+
+
+def generate_image(server: XLLMServer, *, inputs: dict[str, Any], parameters: dict[str, Any]) -> io.NodeOutput:
+    encoded, metadata = _run_request(server.generate_image(inputs=inputs, parameters=parameters))
+    return io.NodeOutput(decode_image(encoded), json.dumps(metadata, ensure_ascii=False))
