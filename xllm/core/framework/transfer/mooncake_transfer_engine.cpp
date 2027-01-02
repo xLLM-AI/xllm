@@ -88,6 +88,10 @@ MooncakeTransferEngineCore& MooncakeTransferEngineCore::get_instance() {
   return instance;
 }
 
+MooncakeTransferEngineCore::MooncakeTransferEngineCore(
+    std::unique_ptr<TransferEngine> engine)
+    : engine_(std::move(engine)) {}
+
 MooncakeTransferEngineCore::~MooncakeTransferEngineCore() { shutdown(); }
 
 void MooncakeTransferEngineCore::shutdown() {
@@ -136,7 +140,7 @@ bool MooncakeTransferEngineCore::initialize(uint16_t listen_port,
             << "handshake_endpoint=" << hostname;
 
   if (service_ == nullptr) {
-    service_ = std::make_shared<MooncakeTransferEngineService>();
+    service_ = std::make_shared<MooncakeTransferEngineService>(*this);
   }
   if (server_.AddService(service_.get(), brpc::SERVER_DOESNT_OWN_SERVICE) !=
       0) {
@@ -459,7 +463,7 @@ void MooncakeTransferEngineCore::register_rpc_service(
     std::shared_ptr<google::protobuf::Service> service) {
   std::lock_guard<std::mutex> lock(mutex_);
   if (service_ == nullptr) {
-    service_ = std::make_shared<MooncakeTransferEngineService>();
+    service_ = std::make_shared<MooncakeTransferEngineService>(*this);
   }
   service_->register_rpc_service(std::move(service));
 }
@@ -491,9 +495,14 @@ MooncakeTransferEngineCore::get_or_create_channel_locked(
 
 MooncakeTransferEngine::MooncakeTransferEngine(const uint16_t listen_port,
                                                const torch::Device& device)
-    : listen_port_(listen_port),
-      device_(device),
-      core_(MooncakeTransferEngineCore::get_instance()) {}
+    : MooncakeTransferEngine(listen_port,
+                             device,
+                             MooncakeTransferEngineCore::get_instance()) {}
+
+MooncakeTransferEngine::MooncakeTransferEngine(uint16_t listen_port,
+                                               const torch::Device& device,
+                                               MooncakeTransferEngineCore& core)
+    : listen_port_(listen_port), device_(device), core_(core) {}
 
 std::string MooncakeTransferEngine::initialize() {
   if (!core_.initialize(listen_port_, device_)) {

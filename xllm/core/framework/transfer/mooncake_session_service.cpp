@@ -25,6 +25,14 @@ limitations under the License.
 
 namespace xllm {
 
+MooncakeTransferEngineService::MooncakeTransferEngineService()
+    : MooncakeTransferEngineService(
+          MooncakeTransferEngineCore::get_instance()) {}
+
+MooncakeTransferEngineService::MooncakeTransferEngineService(
+    MooncakeTransferEngineCore& core)
+    : core_(core) {}
+
 void MooncakeTransferEngineService::register_rpc_service(
     std::shared_ptr<google::protobuf::Service> service) {
   CHECK(service != nullptr);
@@ -93,8 +101,7 @@ void MooncakeTransferEngineService::OpenSession(
   }
 
   std::string remote_addr(request->addr());
-  MooncakeTransferEngineCore& core = MooncakeTransferEngineCore::get_instance();
-  const bool result = core.open_session(
+  const bool result = core_.open_session(
       /*control_endpoint=*/"", remote_addr, /*increment_existing=*/true);
 
   response->set_ok(result);
@@ -118,8 +125,7 @@ void MooncakeTransferEngineService::CloseSession(
   }
 
   std::string remote_addr(request->addr());
-  bool result =
-      MooncakeTransferEngineCore::get_instance().close_session("", remote_addr);
+  const bool result = core_.close_session("", remote_addr);
 
   response->set_ok(result);
 }

@@ -31,11 +31,18 @@ PhysicalPage::PhysicalPage(torch::Device device,
   owns_handle_ = true;
 }
 
+std::unique_ptr<PhysicalPage> PhysicalPage::create_unbacked(
+    torch::Device device,
+    size_t page_size,
+    page_id_t page_id) {
+  return std::unique_ptr<PhysicalPage>(
+      new PhysicalPage(device, page_size, page_id, nullptr));
+}
+
 std::unique_ptr<PhysicalPage> PhysicalPage::try_create(torch::Device device,
                                                        size_t page_size,
                                                        page_id_t page_id) {
-  auto page = std::unique_ptr<PhysicalPage>(
-      new PhysicalPage(device, page_size, page_id, nullptr));
+  auto page = create_unbacked(device, page_size, page_id);
   if (!vmm::try_create_phy_mem_handle(
           page->phy_handle_, device.index(), page_size)) {
     return nullptr;

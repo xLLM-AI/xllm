@@ -37,7 +37,7 @@ using mooncake::SegmentHandle;
 using mooncake::TransferEngine;
 class MooncakeTransferEngineService;
 
-class MooncakeTransferEngineCore final {
+class MooncakeTransferEngineCore {
  public:
   static MooncakeTransferEngineCore& get_instance();
 
@@ -53,7 +53,7 @@ class MooncakeTransferEngineCore final {
   const std::string& addr() const { return addr_; }
   const std::string& host_ip() const { return host_ip_; }
 
-  // Session state is shared across all MooncakeTransferEngine instances.
+  // Adapters bound to this core share session state.
   bool open_session(const std::string& control_endpoint,
                     const std::string& remote_addr,
                     bool increment_existing = true);
@@ -85,16 +85,17 @@ class MooncakeTransferEngineCore final {
 
   bool is_initialized() const { return initialized_; }
 
- private:
-  friend class MooncakeTransferEngineTestPeer;
+ protected:
+  explicit MooncakeTransferEngineCore(std::unique_ptr<TransferEngine> engine);
+  ~MooncakeTransferEngineCore();
 
+ private:
   void release_pages(std::vector<void*> pages, std::shared_ptr<void> lifetime);
   std::shared_ptr<brpc::Channel> get_or_create_channel_locked(
       const std::string& control_endpoint);
   bool acquire_session_locked(const std::string& remote_addr);
 
   MooncakeTransferEngineCore() = default;
-  ~MooncakeTransferEngineCore();
   MooncakeTransferEngineCore(const MooncakeTransferEngineCore&) = delete;
   MooncakeTransferEngineCore& operator=(const MooncakeTransferEngineCore&) =
       delete;
@@ -137,6 +138,9 @@ class MooncakeTransferEngine {
 
   MooncakeTransferEngine(const uint16_t listen_port,
                          const torch::Device& device);
+  MooncakeTransferEngine(uint16_t listen_port,
+                         const torch::Device& device,
+                         MooncakeTransferEngineCore& core);
   virtual ~MooncakeTransferEngine() = default;
 
   uint16_t listen_port() const { return listen_port_; }
@@ -195,6 +199,9 @@ class MooncakeTransferEngine {
 
   bool close_session(const std::string& control_endpoint,
                      const std::string& remote_addr);
+
+ protected:
+  MooncakeTransferEngineCore& transport() const { return core_; }
 
  private:
   uint16_t listen_port_;

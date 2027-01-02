@@ -47,7 +47,7 @@ limitations under the License.
 #include "core/util/scope_guard.h"
 #include "platform/device.h"
 #include "platform/platform.h"
-#include "tests/core/framework/transfer/mooncake_transfer_engine_test_peer.h"
+#include "tests/core/framework/transfer/testable_mooncake_transfer_engine_core.h"
 #include "util/net.h"
 #include "worker.pb.h"
 
@@ -207,6 +207,9 @@ class RecordingMooncakeTransferEngine final : public MooncakeKVTransferEngine {
   RecordingMooncakeTransferEngine(uint16_t listen_port,
                                   const torch::Device& device)
       : MooncakeKVTransferEngine(listen_port, device) {}
+
+  explicit RecordingMooncakeTransferEngine(MooncakeKVTransferState& state)
+      : MooncakeKVTransferEngine(/*listen_port=*/0, torch::kCPU, state) {}
 
   bool register_memory(std::vector<void*> addrs,
                        std::vector<size_t> lens,
@@ -464,16 +467,15 @@ void register_vmm_transfer_cache(MooncakeVmmKVTransfer& transfer) {
 class MooncakeVmmPageTransferTest : public testing::Test {
  protected:
   static constexpr size_t kPage = 4096;
-  MooncakeTransferEngineCore& core = MooncakeTransferEngineCore::get_instance();
+  TestableMooncakeTransferEngineCore core;
+  std::shared_ptr<MooncakeKVTransferState> cache =
+      std::make_shared<MooncakeKVTransferState>(core);
   std::shared_ptr<SharedTransferMemoryState> state =
       std::make_shared<SharedTransferMemoryState>();
   WorkerCacheLayoutManifest manifest;
 
   void SetUp() override {
-    auto engine = std::make_unique<TransferEngine>();
-    ASSERT_TRUE(MooncakeTransferEngineTestPeer::start_loopback(*engine));
-    ASSERT_EQ(core.engine(), nullptr);
-    MooncakeTransferEngineTestPeer::set_engine(std::move(engine));
+    ASSERT_TRUE(core.start_loopback(*core.engine()));
 
     state->elastic = true;
     state->fully_resident = false;
@@ -482,10 +484,7 @@ class MooncakeVmmPageTransferTest : public testing::Test {
     state->page_ranges.resize(2);
     state->page_ranges[1].key = {{kPage - 2, 2}, {2 * kPage, 2}};
     state->page_ranges[1].value = {{3 * kPage, 4}};
-    manifest = make_peer_manifest(
-        "range-peer",
-        testing::UnitTest::GetInstance()->current_test_info()->name(),
-        1);
+    manifest = make_peer_manifest("range-peer", "range-process", 1);
     add_main_partition(&manifest);
     manifest.layout_family += kVirtualPageRangeSuffix;
     auto& key = manifest.tensors.front();
@@ -499,22 +498,17 @@ class MooncakeVmmPageTransferTest : public testing::Test {
     value.role = KVCacheTensorRole::VALUE;
     value.shard.spans.front().logical_tensor = "value";
     manifest.tensors.emplace_back(std::move(value));
-    auto& cache = MooncakeKVTransferState::get_instance();
-    ASSERT_TRUE(cache.set_local_cache_layout(manifest).ok());
+    ASSERT_TRUE(cache->set_local_cache_layout(manifest).ok());
     ASSERT_TRUE(cache
-                    .set_vmm_provider(
+                    ->set_vmm_provider(
                         "model",
                         std::make_shared<RecordingVmmKVTransferProvider>(state))
                     .ok());
   }
-
-  void TearDown() override {
-    MooncakeTransferEngineTestPeer::set_engine(nullptr);
-  }
 };
 
 TEST_F(MooncakeVmmPageTransferTest, PinnedRangesAreRetiredByTheirOwnReceipt) {
-  MooncakeKVTransferService service;
+  MooncakeKVTransferService service(cache);
   brpc::Controller controller;
   proto::CacheLayoutRequest old_peer;
   proto::WorkerCacheLayoutManifest projected;
@@ -566,23 +560,22 @@ TEST_F(MooncakeVmmPageTransferTest, PinnedRangesAreRetiredByTheirOwnReceipt) {
 }
 
 TEST_F(MooncakeVmmPageTransferTest, TimeoutDuringRegistrationRetiresLatePin) {
-  auto& cache = MooncakeKVTransferState::get_instance();
   proto::PinVirtualKVPagesRequest request;
   request.set_incarnation_id(manifest.incarnation_id);
   request.set_layout_generation(manifest.layout_generation);
   request.set_transfer_id("timed-out");
   request.add_block_ids(1);
   // Deliver the caller's cancellation before the provider returns the pages.
-  state->on_pin = [&cache] { cache.release_remote_pages("timed-out"); };
+  state->on_pin = [this] { cache->release_remote_pages("timed-out"); };
   proto::PinVirtualKVPagesResponse response;
-  EXPECT_FALSE(cache.pin_remote_pages(request, &response));
+  EXPECT_FALSE(cache->pin_remote_pages(request, &response));
   EXPECT_TRUE(response.transfer_id().empty());
   EXPECT_TRUE(state->last_pin.expired());
   EXPECT_FALSE(core.is_memory_registered(state->backing.data(), kPage));
 }
 
 TEST_F(MooncakeVmmPageTransferTest, PullReleasesBothPinsOnBindingFailure) {
-  MooncakeKVTransferService service;
+  MooncakeKVTransferService service(cache);
   brpc::Server server;
   ASSERT_EQ(server.AddService(&service, brpc::SERVER_DOESNT_OWN_SERVICE), 0);
   ASSERT_EQ(server.Start("127.0.0.1:0", nullptr), 0);
@@ -594,7 +587,7 @@ TEST_F(MooncakeVmmPageTransferTest, PullReleasesBothPinsOnBindingFailure) {
   source.addr = "source";
   source.cluster_id =
       net::convert_ip_port_to_uint64("127.0.0.1", server.listen_address().port);
-  RecordingMooncakeTransferEngine engine(0, torch::Device(torch::kCPU));
+  RecordingMooncakeTransferEngine engine(*cache);
   engine.remote_layouts.emplace(source.addr, source);
   ASSERT_TRUE(engine.link_sessions({source.cluster_id}, {source.addr}));
   KVTransferMapping mapping;
