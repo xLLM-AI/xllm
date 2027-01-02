@@ -354,6 +354,9 @@ void cache_partition_to_proto(const CachePartitionManifest& partition,
 }
 
 bool WorkerCacheLayoutManifest::supports_version(uint32_t version) const {
+  if (uses_page_ranges() && version != kCacheLayoutSchemaVersion) {
+    return false;
+  }
   if (version == schema_version) {
     return version == kCacheLayoutSchemaVersion ||
            version == kLegacyCacheLayoutSchemaVersion;
@@ -449,7 +452,7 @@ Status WorkerCacheLayoutManifest::validate_peer(
 Status validate_worker_cache_layout(const WorkerCacheLayoutManifest& manifest) {
   const bool legacy =
       manifest.schema_version == kLegacyCacheLayoutSchemaVersion;
-  if (!legacy && manifest.schema_version != kCacheLayoutSchemaVersion) {
+  if (!manifest.supports_version(manifest.schema_version)) {
     return invalid("unsupported cache layout schema version");
   }
   if (manifest.incarnation_id.empty() || manifest.layout_generation == 0 ||

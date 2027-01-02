@@ -639,10 +639,9 @@ void MooncakeVmmKVTransfer::register_kv_cache(
       static_cast<uint64_t>(count_per_block * data_size);
 
   const VmmKVTransferRegion memory_region = memory_provider_->memory_region();
-  CHECK(memory_region.fully_resident)
+  CHECK(memory_region.fully_resident || memory_region.elastic)
       << "Mooncake KV transfer requires a fully resident global arena; "
-         "sparse elastic arenas need an extent-aware transfer protocol; use "
-         "--vmm_elastic=false for legacy dense VMM transfer";
+         "elastic providers must support pinned page ranges";
   CHECK(memory_region.base_address != nullptr);
   CHECK_GT(memory_region.size_bytes, 0);
 
@@ -672,10 +671,13 @@ void MooncakeVmmKVTransfer::register_kv_cache(
         CHECK_EQ(tensor_bytes % static_cast<uint64_t>(resource_count), 0);
         const uint64_t resource_stride =
             tensor_bytes / static_cast<uint64_t>(resource_count);
-        CHECK_LE(resource_stride, memory_region.page_size_bytes)
-            << "VirtualMemory transfer tensor blocks must fit one page";
-        CHECK_EQ(memory_region.page_size_bytes % resource_stride, 0)
-            << "VirtualMemory transfer tensor blocks must divide the page size";
+        if (!memory_region.elastic) {
+          CHECK_LE(resource_stride, memory_region.page_size_bytes)
+              << "VirtualMemory transfer tensor blocks must fit one page";
+          CHECK_EQ(memory_region.page_size_bytes % resource_stride, 0)
+              << "VirtualMemory transfer tensor blocks must divide the page "
+                 "size";
+        }
 
         KVCacheTensor described_tensor = cache_tensor;
         std::string descriptor_error;
@@ -708,23 +710,29 @@ void MooncakeVmmKVTransfer::register_kv_cache(
     }
   }
 
-  std::vector<void*> addrs = {memory_region.base_address};
-  std::vector<size_t> lens = {memory_region.size_bytes};
-  std::vector<uint64_t> buf_bytes = {size_per_block};
+  if (memory_region.elastic) {
+    CHECK(pending_registration_context_)
+        << "Elastic transfer requires a negotiated cache layout";
+  } else {
+    std::vector<void*> addrs = {memory_region.base_address};
+    std::vector<size_t> lens = {memory_region.size_bytes};
+    std::vector<uint64_t> buf_bytes = {size_per_block};
 
-  if (!mooncake_te_->register_memory(std::move(addrs),
-                                     std::move(lens),
-                                     std::move(buf_bytes),
-                                     memory_region.lifetime)) {
-    LOG(FATAL) << "register GlobalVirtualMemoryRegion failed";
+    if (!mooncake_te_->register_memory(std::move(addrs),
+                                       std::move(lens),
+                                       std::move(buf_bytes),
+                                       memory_region.lifetime)) {
+      LOG(FATAL) << "register GlobalVirtualMemoryRegion failed";
+    }
+
+    LOG(INFO) << "Registered VMM KV cache, total_size="
+              << memory_region.size_bytes
+              << ", size_per_block=" << size_per_block;
   }
-
-  LOG(INFO) << "Registered VMM KV cache, total_size="
-            << memory_region.size_bytes
-            << ", size_per_block=" << size_per_block;
   num_layers_ = num_layers;
   if (pending_registration_context_) {
-    pending_registration_context_->layout_family += "_virtual_memory_v2";
+    pending_registration_context_->layout_family +=
+        memory_region.elastic ? kVirtualPageRangeSuffix : "_virtual_memory_v2";
     publish_cache_layout(std::move(tensor_manifests));
     const Status provider_status =
         mooncake_te_->set_vmm_provider(model_id_, memory_provider_);
@@ -758,6 +766,26 @@ bool MooncakeVmmKVTransfer::pull_kv_blocks(
   }
   const KVTransferMapping& mapping = *kv_mapping;
   if (mapping.local_ids.empty()) {
+    return true;
+  }
+
+  if (local_cache_layout_.uses_page_ranges()) {
+    auto transfer = mooncake_te_->prepare_page_transfer(
+        local_cache_layout_, src_addr, mapping, src_cluster_id);
+    if (!transfer ||
+        transfer->layers.size() != static_cast<size_t>(num_layers_)) {
+      return false;
+    }
+    for (const auto& layer : transfer->layers) {
+      if (layer.empty() || !mooncake_te_->move_page_ranges(
+                               src_addr,
+                               transfer->local_base,
+                               transfer->remote_base,
+                               layer,
+                               MooncakeTransferEngine::MoveOpcode::READ)) {
+        return false;
+      }
+    }
     return true;
   }
 
@@ -900,6 +928,7 @@ std::vector<std::string> MooncakeVmmKVTransfer::push_kv_blocks(
     keys = rotate_dst_rank(keys, kv_split_rank);
   }
 
+  std::unordered_map<std::string, VirtualKVTransfer> page_transfers;
   std::unordered_set<std::string> failed_transfer_keys;
   for (int64_t layer_index = 0; layer_index < num_layers_; ++layer_index) {
     if (!layer_synchronizer->synchronize_layer(layer_index)) {
@@ -934,6 +963,31 @@ std::vector<std::string> MooncakeVmmKVTransfer::push_kv_blocks(
       }
       const std::vector<uint64_t>& src_blocks = mapping_it->local_ids;
       if (src_blocks.empty()) {
+        continue;
+      }
+
+      if (local_cache_layout_.uses_page_ranges()) {
+        if (layer_index == 0) {
+          auto transfer = mooncake_te_->prepare_page_transfer(
+              local_cache_layout_, kv_info.dst_addr, *mapping_it, std::nullopt);
+          if (!transfer ||
+              (!transfer->layers.empty() &&
+               transfer->layers.size() != static_cast<size_t>(num_layers_))) {
+            failed_transfer_keys.insert(key);
+            continue;
+          }
+          page_transfers.emplace(key, std::move(*transfer));
+        }
+        const auto& transfer = page_transfers.at(key);
+        if (!transfer.layers.empty() &&
+            !mooncake_te_->move_page_ranges(
+                kv_info.dst_addr,
+                transfer.local_base,
+                transfer.remote_base,
+                transfer.layers[layer_index],
+                MooncakeTransferEngine::MoveOpcode::WRITE)) {
+          failed_transfer_keys.insert(key);
+        }
         continue;
       }
 

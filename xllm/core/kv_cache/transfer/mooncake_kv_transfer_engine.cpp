@@ -26,6 +26,7 @@ limitations under the License.
 
 #include "core/kv_cache/layout/kv_cache_tensor_role.h"
 #include "core/util/net.h"
+#include "core/util/uuid.h"
 
 namespace xllm {
 namespace {
@@ -71,15 +72,12 @@ struct VirtualLayerManifest {
 
 Status virtual_layer_manifests(const WorkerCacheLayoutManifest& manifest,
                                std::vector<VirtualLayerManifest>* layers) {
-  const std::string family_suffix = "_virtual_memory_v2";
-  if (manifest.layout_family.size() < family_suffix.size() ||
-      manifest.layout_family.compare(
-          manifest.layout_family.size() - family_suffix.size(),
-          family_suffix.size(),
-          family_suffix) != 0 ||
+  if ((!manifest.layout_family.ends_with("_virtual_memory_v2") &&
+       !manifest.uses_page_ranges()) ||
       manifest.tensors.empty()) {
-    return Status(StatusCode::INVALID_ARGUMENT,
-                  "virtual offsets require a virtual-memory v2 layout");
+    return Status(
+        StatusCode::INVALID_ARGUMENT,
+        "virtual offsets require a virtual-memory v2 layout or pinned ranges");
   }
   const int32_t group_id = manifest.tensors.front().group_id;
   size_t layer_count = 0;
@@ -145,7 +143,11 @@ bool valid_virtual_offset(const CacheTensorManifest& tensor,
 
 Status validate_virtual_region(const WorkerCacheLayoutManifest& manifest,
                                const VmmKVTransferRegion& region) {
-  if (!region.fully_resident) {
+  if (region.elastic != manifest.uses_page_ranges()) {
+    return Status(StatusCode::INVALID_ARGUMENT,
+                  "virtual page protocol mismatch");
+  }
+  if (!region.elastic && !region.fully_resident) {
     return Status(
         StatusCode::UNAVAILABLE,
         "Mooncake virtual offsets require a fully resident global arena; "
@@ -159,7 +161,8 @@ Status validate_virtual_region(const WorkerCacheLayoutManifest& manifest,
   }
   for (const CacheTensorManifest& tensor : manifest.tensors) {
     if (tensor.buffer_bytes != region.size_bytes ||
-        !valid_virtual_geometry(tensor, region.page_size_bytes)) {
+        (!region.elastic &&
+         !valid_virtual_geometry(tensor, region.page_size_bytes))) {
       return Status(StatusCode::INVALID_ARGUMENT,
                     "virtual provider region does not match registered layout");
     }
@@ -204,7 +207,7 @@ Status MooncakeKVTransferState::set_local_cache_layout(
     return status;
   }
   std::lock_guard<std::mutex> lock(mutex_);
-  if (!cache_peer_links_.empty()) {
+  if (!cache_peer_links_.empty() || !remote_pages_.empty()) {
     return Status(StatusCode::UNAVAILABLE,
                   "cache layout cannot change while cache peers are linked");
   }
@@ -279,6 +282,7 @@ Status MooncakeKVTransferState::get_virtual_offsets(
   {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!local_cache_layout_.has_value() ||
+        local_cache_layout_->uses_page_ranges() ||
         local_cache_layout_->incarnation_id != incarnation_id ||
         local_cache_layout_->layout_generation != layout_generation ||
         vmm_provider_ == nullptr) {
@@ -471,6 +475,7 @@ Status MooncakeKVTransferState::set_cache_peer(
   }
 
   CachePeerLink link;
+  link.cluster_id = peer_manifest.cluster_id;
   link.destination_incarnation = peer_manifest.incarnation_id;
   link.destination_layout_generation = peer_manifest.layout_generation;
   link.mode = mode;
@@ -654,6 +659,9 @@ bool MooncakeKVTransferEngine::get_remote_virtual_offsets(
   }
   const WorkerCacheLayoutManifest& remote_manifest =
       peer_snapshot.source_manifest;
+  if (remote_manifest.uses_page_ranges()) {
+    return false;
+  }
   std::vector<VirtualLayerManifest> layers;
   const Status layout_status =
       virtual_layer_manifests(remote_manifest, &layers);
@@ -1200,6 +1208,352 @@ bool MooncakeKVTransferEngine::move_memory_regions_with_session(
     }
   }
   return move_memory_regions(remote_addr, regions, move_opcode);
+}
+
+namespace {
+
+// Bound control RPCs only. Submitted transfers must drain before either
+// endpoint can unpin memory, even if an upstream request has timed out.
+constexpr int32_t kPageControlTimeoutMs = 60000;
+
+bool collect_page_offsets(const PinnedKVBlocks& blocks,
+                          size_t count,
+                          const VmmKVTransferRegion& arena,
+                          std::vector<uint64_t>* pages) {
+  if (arena.page_size_bytes == 0 ||
+      arena.size_bytes % arena.page_size_bytes != 0) {
+    return false;
+  }
+  pages->reserve(blocks.layers.size() * count * 2);
+  for (const auto& layer : blocks.layers) {
+    if (layer.size() != count) {
+      return false;
+    }
+    for (const auto& block : layer) {
+      for (const auto* ranges : {&block.key, &block.value, &block.index}) {
+        for (const auto& range : *ranges) {
+          const uint64_t skip = range.offset % arena.page_size_bytes;
+          if (range.offset >= arena.size_bytes || range.bytes == 0 ||
+              range.bytes > arena.page_size_bytes - skip) {
+            return false;
+          }
+          pages->emplace_back(range.offset - skip);
+        }
+      }
+    }
+  }
+  return !pages->empty();
+}
+
+void encode_ranges(
+    const std::vector<VmmKVPageRange>& ranges,
+    google::protobuf::RepeatedPtrField<proto::VirtualKVPageRange>* output) {
+  output->Reserve(static_cast<int32_t>(ranges.size()));
+  for (const auto& range : ranges) {
+    auto* part = output->Add();
+    part->set_offset(range.offset);
+    part->set_bytes(range.bytes);
+  }
+}
+
+bool decode_ranges(
+    const google::protobuf::RepeatedPtrField<proto::VirtualKVPageRange>& ranges,
+    uint64_t page_bytes,
+    std::vector<VmmKVPageRange>* output) {
+  output->reserve(ranges.size());
+  for (const auto& range : ranges) {
+    if (range.bytes() == 0 ||
+        range.bytes() > page_bytes - range.offset() % page_bytes) {
+      return false;
+    }
+    output->emplace_back(VmmKVPageRange{range.offset(), range.bytes()});
+  }
+  return true;
+}
+
+class RemotePageLease final {
+ public:
+  RemotePageLease(std::shared_ptr<brpc::Channel> channel,
+                  const std::string& transfer_id)
+      : channel_(std::move(channel)) {
+    release_.set_transfer_id(transfer_id);
+  }
+
+  ~RemotePageLease() {
+    proto::MooncakeTransferEngineService_Stub stub(channel_.get());
+    brpc::Controller controller;
+    proto::Status response;
+    controller.set_timeout_ms(kPageControlTimeoutMs);
+    stub.ReleaseVirtualKVPages(&controller, &release_, &response, nullptr);
+    if (controller.Failed() || !response.ok()) {
+      LOG(ERROR) << "Unconfirmed remote page release for "
+                 << release_.transfer_id() << ": " << controller.ErrorText();
+    }
+  }
+
+ private:
+  std::shared_ptr<brpc::Channel> channel_;
+  proto::ReleaseVirtualKVPagesRequest release_;
+};
+
+}  // namespace
+
+std::optional<PinnedKVBlocks> MooncakeKVTransferState::pin_pages(
+    const std::string& incarnation_id,
+    uint64_t layout_generation,
+    const std::vector<uint64_t>& block_ids,
+    VmmKVTransferRegion* arena) const {
+  std::shared_ptr<VmmKVTransferProvider> provider;
+  std::string model_id;
+  {
+    std::lock_guard lock(mutex_);
+    if (!local_cache_layout_ || !local_cache_layout_->uses_page_ranges() ||
+        local_cache_layout_->incarnation_id != incarnation_id ||
+        local_cache_layout_->layout_generation != layout_generation ||
+        !vmm_provider_ || block_ids.empty()) {
+      return std::nullopt;
+    }
+    provider = vmm_provider_;
+    model_id = vmm_model_id_;
+  }
+  auto blocks = provider->pin_blocks(model_id, block_ids);
+  if (!blocks || !blocks->lifetime) {
+    return std::nullopt;
+  }
+  *arena = provider->memory_region();
+  std::vector<uint64_t> pages;
+  if (!collect_page_offsets(*blocks, block_ids.size(), *arena, &pages)) {
+    return std::nullopt;
+  }
+  blocks->lifetime = transport_.register_pages(arena->base_address,
+                                               arena->page_size_bytes,
+                                               std::move(pages),
+                                               std::move(blocks->lifetime));
+  std::lock_guard lock(mutex_);
+  if (!blocks->lifetime || provider != vmm_provider_ ||
+      local_cache_layout_->incarnation_id != incarnation_id ||
+      local_cache_layout_->layout_generation != layout_generation) {
+    return std::nullopt;
+  }
+  return blocks;
+}
+
+bool MooncakeKVTransferState::pin_remote_pages(
+    const proto::PinVirtualKVPagesRequest& request,
+    proto::PinVirtualKVPagesResponse* response) {
+  if (request.transfer_id().empty() || request.block_ids().empty()) {
+    return false;
+  }
+  {
+    std::lock_guard lock(mutex_);
+    if (!remote_pages_.try_emplace(request.transfer_id()).second) {
+      return false;
+    }
+  }
+  // A release can arrive while registration is still running after an RPC
+  // timeout. Never publish a new lease over a retired operation.
+  VmmKVTransferRegion arena;
+  auto pinned =
+      pin_pages(request.incarnation_id(),
+                request.layout_generation(),
+                {request.block_ids().begin(), request.block_ids().end()},
+                &arena);
+  if (!pinned) {
+    release_remote_pages(request.transfer_id());
+    return false;
+  }
+  for (const auto& layer : pinned->layers) {
+    auto* dst = response->add_layers();
+    dst->mutable_blocks()->Reserve(request.block_ids_size());
+    for (const auto& block : layer) {
+      auto* wire = dst->add_blocks();
+      encode_ranges(block.key, wire->mutable_key());
+      encode_ranges(block.value, wire->mutable_value());
+      encode_ranges(block.index, wire->mutable_index());
+    }
+  }
+  std::lock_guard lock(mutex_);
+  auto it = remote_pages_.find(request.transfer_id());
+  if (it == remote_pages_.end()) {
+    return false;
+  }
+  it->second = std::move(pinned->lifetime);
+  response->set_transfer_id(request.transfer_id());
+  response->set_arena_base(reinterpret_cast<uintptr_t>(arena.base_address));
+  response->set_page_bytes(arena.page_size_bytes);
+  return true;
+}
+
+void MooncakeKVTransferState::release_remote_pages(
+    const std::string& transfer_id) {
+  std::shared_ptr<void> lease;
+  {
+    std::lock_guard lock(mutex_);
+    const auto it = remote_pages_.find(transfer_id);
+    if (it != remote_pages_.end()) {
+      lease = std::move(it->second);
+      remote_pages_.erase(it);
+    }
+  }
+}
+
+Status MooncakeKVTransferState::outgoing_page_plan(
+    const std::string& addr,
+    uint64_t* cluster_id,
+    ReshardPlanTemplate* plan) const {
+  std::lock_guard lock(mutex_);
+  auto it = cache_peer_links_.find(addr);
+  if (it == cache_peer_links_.end() ||
+      !local_cache_layout_->uses_page_ranges()) {
+    return Status(StatusCode::UNAVAILABLE, "no negotiated page range peer");
+  }
+  *cluster_id = it->second.cluster_id;
+  if (it->second.plan) {
+    *plan = *it->second.plan;
+  }
+  return {};
+}
+
+std::shared_ptr<void> MooncakeKVTransferEngine::pin_peer_pages(
+    uint64_t cluster_id,
+    const proto::PinVirtualKVPagesRequest& request,
+    proto::PinVirtualKVPagesResponse* response) {
+  auto channel =
+      MooncakeTransferEngineCore::get_instance().get_or_create_channel(
+          control_endpoint(cluster_id));
+  if (!channel) {
+    return nullptr;
+  }
+  auto lease =
+      std::make_shared<RemotePageLease>(channel, request.transfer_id());
+  proto::MooncakeTransferEngineService_Stub stub(channel.get());
+  brpc::Controller controller;
+  controller.set_timeout_ms(kPageControlTimeoutMs);
+  controller.set_max_retry(0);
+  stub.PinVirtualKVPages(&controller, &request, response, nullptr);
+  if (controller.Failed()) {
+    LOG(ERROR) << "PinVirtualKVPages failed: " << controller.ErrorText();
+    return nullptr;
+  }
+  return lease;
+}
+
+std::optional<VirtualKVTransfer>
+MooncakeKVTransferEngine::prepare_page_transfer(
+    const WorkerCacheLayoutManifest& local,
+    const std::string& remote_addr,
+    const KVTransferMapping& mapping,
+    std::optional<uint64_t> pull_source) {
+  ReshardPlanTemplate plan;
+  uint64_t cluster_id = 0;
+  if (pull_source) {
+    std::lock_guard operation_lock(peer_operation_mutex_);
+    std::lock_guard lock(peer_mutex_);
+    auto peer = cache_peers_.find(remote_addr);
+    if (peer == cache_peers_.end() ||
+        peer->second.source_manifest.cluster_id != *pull_source ||
+        peer->second.destination_manifest.incarnation_id !=
+            local.incarnation_id ||
+        peer->second.destination_manifest.layout_generation !=
+            local.layout_generation ||
+        !ReshardPlanner()
+             .build_native_pull_plan(local, peer->second.source_manifest, &plan)
+             .ok()) {
+      return std::nullopt;
+    }
+    // A replicated PULL may use a rank that has no static PUSH plan.
+    if (!peer->second.holds_session) {
+      if (!open_local_session(remote_addr)) {
+        return std::nullopt;
+      }
+      peer->second.holds_session = true;
+    }
+    cluster_id = *pull_source;
+  } else if (!cache_state_.outgoing_page_plan(remote_addr, &cluster_id, &plan)
+                  .ok()) {
+    return std::nullopt;
+  }
+  VirtualKVTransfer transfer;
+  if (plan.regions.empty()) {
+    return transfer;
+  }
+  VmmKVTransferRegion arena;
+  auto local_blocks = cache_state_.pin_pages(
+      local.incarnation_id, local.layout_generation, mapping.local_ids, &arena);
+  if (!local_blocks) {
+    return std::nullopt;
+  }
+  proto::PinVirtualKVPagesRequest request;
+  request.set_incarnation_id(pull_source ? plan.source_incarnation
+                                         : plan.destination_incarnation);
+  request.set_layout_generation(pull_source
+                                    ? plan.source_layout_generation
+                                    : plan.destination_layout_generation);
+  request.set_transfer_id(ShortUUID().random());
+  request.mutable_block_ids()->Assign(mapping.remote_ids.begin(),
+                                      mapping.remote_ids.end());
+  proto::PinVirtualKVPagesResponse response;
+  transfer.remote_pages = pin_peer_pages(cluster_id, request, &response);
+  if (!transfer.remote_pages ||
+      response.transfer_id() != request.transfer_id() ||
+      !response.arena_base() || !response.page_bytes() ||
+      static_cast<size_t>(response.layers_size()) !=
+          local_blocks->layers.size()) {
+    return std::nullopt;
+  }
+
+  PinnedKVBlocks remote;
+  remote.layers.reserve(response.layers_size());
+  for (const auto& layer : response.layers()) {
+    if (layer.blocks_size() != request.block_ids_size()) {
+      return std::nullopt;
+    }
+    auto& blocks = remote.layers.emplace_back();
+    blocks.reserve(layer.blocks_size());
+    for (const auto& wire : layer.blocks()) {
+      auto& block = blocks.emplace_back();
+      if (!decode_ranges(wire.key(), response.page_bytes(), &block.key) ||
+          !decode_ranges(wire.value(), response.page_bytes(), &block.value) ||
+          !decode_ranges(wire.index(), response.page_bytes(), &block.index)) {
+        return std::nullopt;
+      }
+    }
+  }
+  transfer.layers.resize(remote.layers.size());
+  for (size_t layer = 0; layer < remote.layers.size(); ++layer) {
+    const Status status = RequestRegionBinder().bind_page_ranges(
+        plan, mapping, *local_blocks, remote, layer, &transfer.layers[layer]);
+    if (!status.ok()) {
+      LOG(ERROR) << "Invalid virtual cache ranges: " << status.message();
+      return std::nullopt;
+    }
+  }
+  transfer.local_base = reinterpret_cast<uintptr_t>(arena.base_address);
+  transfer.remote_base = response.arena_base();
+  transfer.local_pages = std::move(local_blocks->lifetime);
+  return transfer;
+}
+
+void MooncakeKVTransferService::PinVirtualKVPages(
+    google::protobuf::RpcController* controller,
+    const proto::PinVirtualKVPagesRequest* request,
+    proto::PinVirtualKVPagesResponse* response,
+    google::protobuf::Closure* done) {
+  brpc::ClosureGuard guard(done);
+  response->Clear();
+  if (!state_->pin_remote_pages(*request, response)) {
+    response->Clear();
+  }
+}
+
+void MooncakeKVTransferService::ReleaseVirtualKVPages(
+    google::protobuf::RpcController* controller,
+    const proto::ReleaseVirtualKVPagesRequest* request,
+    proto::Status* response,
+    google::protobuf::Closure* done) {
+  brpc::ClosureGuard guard(done);
+  state_->release_remote_pages(request->transfer_id());
+  response->set_ok(true);
 }
 
 MooncakeKVTransferService::MooncakeKVTransferService()

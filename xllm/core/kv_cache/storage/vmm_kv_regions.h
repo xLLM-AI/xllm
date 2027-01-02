@@ -119,6 +119,9 @@ class VmmKVRegions final {
   bool mapping_started() const { return mapping_unit_ != MappingUnit::NONE; }
   TensorRegions& tensor_regions(KVCacheTensorRole role);
 
+  std::optional<PinnedKVBlocks> pin_blocks(
+      const std::vector<uint64_t>& block_ids) const;
+
   bool collect_page_targets(const std::vector<offset_t>& offsets,
                             size_t common_block_bytes,
                             std::vector<PageTarget>& targets) const;

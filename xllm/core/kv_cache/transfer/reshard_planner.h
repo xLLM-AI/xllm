@@ -22,6 +22,7 @@ limitations under the License.
 
 #include "common/types.h"
 #include "core/framework/transfer/byte_region.h"
+#include "core/kv_cache/layout/vmm_kv_offsets.h"
 #include "core/kv_cache/transfer/cache_layout.h"
 
 namespace xllm {
@@ -110,6 +111,15 @@ class RequestRegionBinder final {
                        CacheNamespace cache_namespace,
                        int64_t layer_id,
                        std::vector<ByteRegion>* regions) const;
+
+  // A block spans independent sets of physical pages on the two workers.
+  // Each returned region stays inside a single pinned range on both sides.
+  Status bind_page_ranges(const ReshardPlanTemplate& plan,
+                          const KVTransferMapping& mapping,
+                          const PinnedKVBlocks& local,
+                          const PinnedKVBlocks& remote,
+                          int64_t layer_id,
+                          std::vector<ByteRegion>* regions) const;
 };
 
 }  // namespace xllm

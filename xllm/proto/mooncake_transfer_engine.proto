@@ -169,6 +169,41 @@ message VirtualKVCacheOffsetsResponse {
   repeated VirtualKVCacheLayerOffsets layer_offsets = 5;
 }
 
+// Each range names valid bytes within one physical page of the shared arena.
+// Layers and blocks follow the registered layer order and requested ID order.
+message VirtualKVPageRange {
+  uint64 offset = 1;
+  uint64 bytes = 2;
+}
+
+message VirtualKVBlockRanges {
+  repeated VirtualKVPageRange key = 1;
+  repeated VirtualKVPageRange value = 2;
+  repeated VirtualKVPageRange index = 3;
+}
+
+message VirtualKVLayerRanges {
+  repeated VirtualKVBlockRanges blocks = 1;
+}
+
+message PinVirtualKVPagesRequest {
+  string incarnation_id = 1;
+  uint64 layout_generation = 2;
+  string transfer_id = 3;
+  repeated uint64 block_ids = 4;
+}
+
+message PinVirtualKVPagesResponse {
+  string transfer_id = 1;
+  uint64 arena_base = 2;
+  uint64 page_bytes = 3;
+  repeated VirtualKVLayerRanges layers = 4;
+}
+
+message ReleaseVirtualKVPagesRequest {
+  string transfer_id = 1;
+}
+
 // Keep the legacy service and method names for wire compatibility. The common
 // transport serves session RPCs; the KV adapter supplies the cache RPCs through
 // an extension on the same listener.
@@ -180,4 +215,7 @@ service MooncakeTransferEngineService {
       returns (WorkerCacheLayoutManifest) {}
   rpc GetVirtualKVCacheOffsets(VirtualKVCacheOffsetsRequest)
       returns (VirtualKVCacheOffsetsResponse) {}
+  rpc PinVirtualKVPages(PinVirtualKVPagesRequest)
+      returns (PinVirtualKVPagesResponse) {}
+  rpc ReleaseVirtualKVPages(ReleaseVirtualKVPagesRequest) returns (Status) {}
 }

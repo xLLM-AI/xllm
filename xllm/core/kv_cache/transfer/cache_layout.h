@@ -29,6 +29,7 @@ namespace xllm {
 
 inline constexpr uint32_t kLegacyCacheLayoutSchemaVersion = 1;
 inline constexpr uint32_t kCacheLayoutSchemaVersion = 2;
+inline constexpr char kVirtualPageRangeSuffix[] = "_virtual_memory_ranges_v1";
 
 struct ParallelCoordinates {
   int32_t dp_rank = 0;
@@ -87,6 +88,9 @@ class WorkerCacheLayoutManifest final {
   std::vector<CacheTensorManifest> tensors;
   std::map<CacheNamespace, CachePartitionManifest> partitions;
 
+  bool uses_page_ranges() const {
+    return layout_family.ends_with(kVirtualPageRangeSuffix);
+  }
   bool supports_version(uint32_t version) const;
   Status validate_peer(const WorkerCacheLayoutManifest& peer) const;
   // Only project a private handshake snapshot, never the registered layout.

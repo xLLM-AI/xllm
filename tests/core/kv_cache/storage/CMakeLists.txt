@@ -117,6 +117,8 @@ if(USE_NPU)
     VmmMLAKVCacheRegistryTest.RecurrentSlotsMapAllCheckpointRows
     VmmMLAKVCacheRegistryTest.HybridGroupMapsDraftHistoryByNamespace
     VmmKVRegistryTest.CrossPageBlocksKeepSharedPagesUntilLastRelease
+    VmmKVRegistryTest.PinnedRangesSurviveModelUnmapAndConcurrentTrim
+    VmmIndexedKVCacheRegistryTest.PinRejectsHolesAndPreservesIndexOwners
     VmmKVRegistryTest.SparseKeyOnlyBlocksLeaveGapsUnmapped
     VmmKVRegistryTest.BlockMappingShortageDoesNotPublishReferences
     VmmKVRegistryTest.TransferOnlyExposesLiveBlocksOnSharedPages

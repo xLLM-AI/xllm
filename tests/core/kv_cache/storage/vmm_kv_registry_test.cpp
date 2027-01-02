@@ -26,6 +26,7 @@ limitations under the License.
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -828,6 +829,97 @@ TEST_F(VmmKVRegistryTest, CrossPageBlocksKeepSharedPagesUntilLastRelease) {
   expect_block_pattern(values[0], 2, 66);
   ASSERT_TRUE(registry_.unmap_blocks("model", {}, {2}));
   EXPECT_EQ(pool.num_available(), pool_pages());
+}
+
+TEST_F(VmmKVRegistryTest, PinnedRangesSurviveModelUnmapAndConcurrentTrim) {
+  auto& pool = PhysicalPagePool::get_instance();
+  ASSERT_TRUE(pool.reset());
+  pool.init(device_, pool_pages(), page_size_, /*lazy=*/true);
+  auto mapping = std::make_shared<SharedPhysicalPageMapping>();
+  pool.attach_shared_mapping(mapping);
+  const int64_t quarter = static_cast<int64_t>(page_size_ / 4);
+  const auto keys = registry_.create_k_tensors(
+      "model", {4, 3 * quarter}, torch::kUInt8, /*num_layers=*/1);
+  const auto values = registry_.create_v_tensors(
+      "model", {4, quarter}, torch::kUInt8, /*num_layers=*/1);
+  ASSERT_TRUE(registry_.map_blocks("model", {}, {1, 3}));
+  fill_block_pattern(keys.front(), /*block_id=*/1, /*pattern=*/41);
+  fill_block_pattern(values.front(), /*block_id=*/1, /*pattern=*/42);
+
+  // The first block shares mapped pages with block 1 but was never admitted.
+  EXPECT_FALSE(registry_.pin_blocks("model", {1, 0}));
+  auto source = registry_.pin_blocks("model", {1, 1});
+  auto destination = registry_.pin_blocks("model", {1});
+  ASSERT_TRUE(source);
+  ASSERT_TRUE(destination);
+  ASSERT_EQ(source->layers.size(), 1u);
+  ASSERT_EQ(source->layers.front().size(), 2u);
+  const auto& block = source->layers.front().front();
+  ASSERT_EQ(block.key.size(), 2u);
+  ASSERT_EQ(block.value.size(), 1u);
+  EXPECT_TRUE(block.index.empty());
+  EXPECT_EQ(block.key[0].offset % page_size_, 3 * quarter);
+  EXPECT_EQ(block.key[0].bytes, quarter);
+  EXPECT_EQ(block.key[1].offset % page_size_, 0u);
+  EXPECT_EQ(block.key[1].bytes, 2 * quarter);
+  EXPECT_EQ(block.value[0].offset % page_size_, quarter);
+  EXPECT_EQ(block.value[0].bytes, quarter);
+
+  ASSERT_TRUE(registry_.unmap_blocks("model", {}, {1, 3}));
+  EXPECT_FALSE(registry_.pin_blocks("model", {1}));
+  EXPECT_FALSE(pool.detach_shared_mapping(mapping.get()));
+  size_t trimmed = 0;
+  std::thread trim([&] {
+    CHECK_EQ(aclrtSetDevice(/*device_id=*/0), ACL_SUCCESS);
+    trimmed = pool.trim_idle();
+  });
+  destination.reset();
+  trim.join();
+  EXPECT_EQ(trimmed, 1u);
+  EXPECT_EQ(pool.num_available(), 1u);
+  EXPECT_TRUE(pool.batch_get(2).empty());
+  for (const auto& part : block.key) {
+    const auto* ptr =
+        static_cast<const uint8_t*>(mapping->base_vaddr()) + part.offset;
+    std::vector<uint8_t> actual(part.bytes);
+    ASSERT_EQ(aclrtMemcpy(actual.data(),
+                          actual.size(),
+                          ptr,
+                          part.bytes,
+                          ACL_MEMCPY_DEVICE_TO_HOST),
+              ACL_SUCCESS);
+    EXPECT_EQ(actual, std::vector<uint8_t>(part.bytes, 41));
+  }
+  expect_global_block_pattern(
+      *mapping, block.value.front().offset, values.front(), 42);
+  source.reset();
+  EXPECT_EQ(pool.trim_idle(), 3u);
+  EXPECT_EQ(pool.num_committed(), 0u);
+  EXPECT_TRUE(pool.detach_shared_mapping(mapping.get()));
+}
+
+TEST_F(VmmIndexedKVCacheRegistryTest, PinRejectsHolesAndPreservesIndexOwners) {
+  auto& pool = PhysicalPagePool::get_instance();
+  auto mapping = std::make_shared<SharedPhysicalPageMapping>();
+  pool.attach_shared_mapping(mapping);
+  const int64_t count = blocks_per_page();
+  auto [keys, values, indices] = create_indexed_model(
+      "indexed", 2 * count, /*num_layers=*/2, {false, true});
+  ASSERT_TRUE(registry_.map("indexed", {0}));
+  EXPECT_FALSE(
+      registry_.pin_blocks("indexed", {0, static_cast<uint64_t>(count)}));
+  auto pinned = registry_.pin_blocks("indexed", {1, 0});
+  ASSERT_TRUE(pinned);
+  ASSERT_EQ(pinned->layers.size(), 2u);
+  EXPECT_TRUE(pinned->layers[0][0].index.empty());
+  const auto& index = pinned->layers[1][0].index;
+  ASSERT_EQ(index.size(), 1u);
+  fill_block_pattern(indices[1], /*block_id=*/1, /*pattern=*/73);
+  expect_global_block_pattern(*mapping, index.front().offset, indices[1], 73);
+  pinned.reset();
+  ASSERT_TRUE(registry_.unmap("indexed", {0}));
+  EXPECT_EQ(pool.num_available(), pool_pages());
+  EXPECT_TRUE(pool.detach_shared_mapping(mapping.get()));
 }
 
 TEST_F(VmmKVRegistryTest, SparseKeyOnlyBlocksLeaveGapsUnmapped) {

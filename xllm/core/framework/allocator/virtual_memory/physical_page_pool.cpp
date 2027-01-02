@@ -524,11 +524,17 @@ void PhysicalPagePool::batch_put(
     }
     const page_id_t page_id = page->page_id();
     all_pages_[page_id] = std::move(page);
-    page_allocated_[page_id] = false;
-    --num_allocated_pages_;
-    free_page_ids_.emplace_front(page_id);
+    if (!page_pins_.contains(page_id)) {
+      return_page_locked(page_id);
+    }
   }
   pages.clear();
+}
+
+void PhysicalPagePool::return_page_locked(page_id_t page_id) {
+  page_allocated_[page_id] = false;
+  --num_allocated_pages_;
+  free_page_ids_.emplace_front(page_id);
 }
 
 void PhysicalPagePool::reserve_pages_locked(
@@ -662,7 +668,7 @@ void PhysicalPagePool::release_reserved_pages(
     if (!page_allocated_[page_id]) {
       continue;
     }
-    CHECK(all_pages_[page_id] != nullptr)
+    CHECK(all_pages_[page_id] != nullptr && !page_pins_.contains(page_id))
         << "Cannot release transferred KV ownership as a weight reservation";
     page_allocated_[page_id] = false;
     --num_allocated_pages_;
@@ -842,7 +848,7 @@ bool PhysicalPagePool::detach_shared_mapping(
   std::lock_guard<std::mutex> lock(mtx_);
   auto current = shared_mapping_.lock();
   CHECK(current.get() == mapping);
-  if (current.use_count() != 2) {
+  if (current.use_count() != 2 || !page_pins_.empty()) {
     return false;
   }
   shared_mapping_.reset();
@@ -859,6 +865,54 @@ std::shared_ptr<void> PhysicalPagePool::acquire_shared_mapping_lease(
     return nullptr;
   }
   return std::shared_ptr<void>(mapping, mapping->base_vaddr());
+}
+
+class PhysicalPagePool::SharedPageLease final {
+ public:
+  SharedPageLease(PhysicalPagePool& pool, std::vector<page_id_t> pages)
+      : pool_(pool), pages_(std::move(pages)) {
+    for (page_id_t id : pages_) {
+      ++pool_.page_pins_[id];
+    }
+  }
+
+  ~SharedPageLease() {
+    std::lock_guard<std::mutex> lock(pool_.mtx_);
+    for (page_id_t id : pages_) {
+      auto ref = pool_.page_pins_.find(id);
+      if (--ref->second == 0) {
+        pool_.page_pins_.erase(ref);
+        // A page still owned by a model will be released by batch_put.
+        if (pool_.all_pages_[id] != nullptr) {
+          pool_.return_page_locked(id);
+        }
+      }
+    }
+  }
+
+  SharedPageLease(const SharedPageLease&) = delete;
+  SharedPageLease& operator=(const SharedPageLease&) = delete;
+
+ private:
+  PhysicalPagePool& pool_;
+  std::vector<page_id_t> pages_;
+};
+
+std::shared_ptr<void> PhysicalPagePool::pin_shared_pages(
+    std::vector<page_id_t> page_ids) {
+  std::sort(page_ids.begin(), page_ids.end());
+  page_ids.erase(std::unique(page_ids.begin(), page_ids.end()), page_ids.end());
+  std::lock_guard<std::mutex> lock(mtx_);
+  if (page_ids.empty() || shared_mapping_.expired()) {
+    return nullptr;
+  }
+  for (page_id_t id : page_ids) {
+    if (id < 0 || static_cast<size_t>(id) >= num_total_pages_ ||
+        !page_allocated_[id] || all_pages_[id] != nullptr) {
+      return nullptr;
+    }
+  }
+  return std::make_shared<SharedPageLease>(*this, std::move(page_ids));
 }
 
 }  // namespace xllm

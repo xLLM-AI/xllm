@@ -20,6 +20,7 @@ limitations under the License.
 #include <brpc/server.h>
 #include <google/protobuf/service.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -59,11 +60,19 @@ class MooncakeTransferEngineCore final {
   bool close_session(const std::string& control_endpoint,
                      const std::string& remote_addr);
   SegmentHandle get_handle(const std::string& remote_addr);
+  // Retain only an existing link. Balance with close_session("", addr).
+  SegmentHandle retain_session(const std::string& remote_addr);
 
   // Retain a mapping lease for as long as the transport can access the region.
   bool register_memory(void* base,
                        size_t bytes,
                        std::shared_ptr<void> lifetime = {});
+  // Offsets identify full pages in the arena. Overlapping operations share
+  // registrations, but each lease retains its own mapping pins.
+  std::shared_ptr<void> register_pages(void* base,
+                                       size_t page_size,
+                                       std::vector<uint64_t> page_offsets,
+                                       std::shared_ptr<void> lifetime);
   bool is_memory_registered(void* base, size_t bytes) const;
   // Call only after every user has stopped transfers through this region.
   bool unregister_memory(void* base);
@@ -77,6 +86,9 @@ class MooncakeTransferEngineCore final {
   bool is_initialized() const { return initialized_; }
 
  private:
+  friend class MooncakeTransferEngineTestPeer;
+
+  void release_pages(std::vector<void*> pages, std::shared_ptr<void> lifetime);
   std::shared_ptr<brpc::Channel> get_or_create_channel_locked(
       const std::string& control_endpoint);
   bool acquire_session_locked(const std::string& remote_addr);
@@ -93,6 +105,7 @@ class MooncakeTransferEngineCore final {
   std::string host_ip_;
   int32_t rpc_port_ = 0;
   uint16_t listen_port_ = 0;
+  torch::Device registration_device_{torch::kCPU};
   std::unique_ptr<TransferEngine> engine_;
   brpc::Server server_;
   std::shared_ptr<MooncakeTransferEngineService> service_;
@@ -106,8 +119,10 @@ class MooncakeTransferEngineCore final {
   struct MemoryRegistration {
     size_t bytes = 0;
     std::shared_ptr<void> lifetime;
+    size_t page_users = 0;
   };
   std::unordered_map<void*, MemoryRegistration> memory_registrations_;
+  std::vector<std::shared_ptr<void>> failed_deregistrations_;
 };
 
 class MooncakeTransferEngine {
@@ -148,6 +163,15 @@ class MooncakeTransferEngine {
   virtual bool move_memory_regions(const std::string& remote_addr,
                                    const std::vector<ByteRegion>& regions,
                                    MoveOpcode move_opcode);
+
+  // Offsets are relative to each arena, independent of the order in which
+  // the two endpoints registered their pages. Both leases must outlive this
+  // call.
+  virtual bool move_page_ranges(const std::string& remote_addr,
+                                uint64_t local_base,
+                                uint64_t remote_base,
+                                const std::vector<ByteRegion>& regions,
+                                MoveOpcode move_opcode);
 
   virtual bool pull_memory_blocks(const std::string& remote_addr,
                                   const std::vector<uint64_t>& src_blocks,

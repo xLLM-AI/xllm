@@ -214,11 +214,11 @@ std::optional<VmmKVLayout> KVCapacityPlanner::prepare_virtual_memory(
   if (pd) {
     CHECK(draft == nullptr && options.cache_namespace() == CacheNamespace::MAIN)
         << "Virtual memory PD requires the main cache namespace only";
-    CHECK(!config.vmm_elastic())
-        << "Virtual memory PD requires a fixed pool (--vmm_elastic=false)";
     CHECK(!layout.has_recurrent_state())
         << "Virtual memory PD supports only K/V/INDEX tensors";
-    layout.validate_pd_page_size(page_size);
+    if (!config.vmm_elastic()) {
+      layout.validate_pd_page_size(page_size);
+    }
   }
 
   // Only flat caches require a common logical page boundary.

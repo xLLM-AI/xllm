@@ -23,6 +23,7 @@ limitations under the License.
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <unordered_map>
 #include <vector>
 
 #include "core/framework/allocator/virtual_memory/physical_page.h"
@@ -89,6 +90,7 @@ class PhysicalPagePool final {
 
   // Check if initialized
   bool is_initialized() const { return initialized_; }
+  bool is_elastic() const { return lazy_; }
 
   // Get a physical page from the pool
   // Returns nullptr if pool is empty
@@ -175,9 +177,15 @@ class PhysicalPagePool final {
   bool detach_shared_mapping(const SharedPhysicalPageMapping* mapping);
   std::shared_ptr<void> acquire_shared_mapping_lease(
       bool require_contiguous = false);
+  // Pin KV-owned pages in the shared arena. A model may return its local
+  // aliases early, but the pool cannot reuse these pages until the last pin.
+  std::shared_ptr<void> pin_shared_pages(std::vector<page_id_t> page_ids);
 
  private:
   friend class PhysicalPagePoolTestPeer;
+  class SharedPageLease;
+
+  void return_page_locked(page_id_t page_id);
 
   bool materialize_pages_locked(
       const std::vector<page_id_t>& page_ids,
@@ -234,6 +242,7 @@ class PhysicalPagePool final {
   // Track which pages are allocated (for segment management)
   std::vector<bool> page_allocated_;
   std::weak_ptr<SharedPhysicalPageMapping> shared_mapping_;
+  std::unordered_map<page_id_t, size_t> page_pins_;
 
   // Only the slow physical-growth path uses these boundaries. Tests can inject
   // deterministic memory snapshots and partial allocation failures.
