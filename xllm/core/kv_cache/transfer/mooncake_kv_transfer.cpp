@@ -191,6 +191,9 @@ void MooncakeKVTransferBase::configure_cache_layout(
                               ? "head_token_dim"
                               : "token_head_dim";
 
+  if (model_layout.grouped_kv_reuse()) {
+    context.layout_family = kSourcePartitionFamily;
+  }
 #if defined(USE_NPU)
   context.backend = "npu";
 #elif defined(USE_MLU)
@@ -457,6 +460,11 @@ bool MooncakeKVTransferDefault::pull_kv_blocks(
     const std::vector<KVTransferMapping>& mappings) {
   CHECK(!main_layout_.empty()) << "KV cache is not registered.";
 
+  if (local_cache_layout_.uses_source_partitions()) {
+    return mooncake_te_->pull_source_partitions(
+        local_cache_layout_, src_cluster_id, src_addr, mappings);
+  }
+
   std::unordered_map<int32_t, const KVTransferMapping*> mappings_by_group;
   mappings_by_group.reserve(mappings.size());
   for (const KVTransferMapping& mapping : mappings) {
@@ -621,23 +629,9 @@ void MooncakeVmmKVTransfer::register_kv_cache(
   CHECK(cache_namespace == CacheNamespace::MAIN)
       << "VMM transfer requires the main cache namespace.";
   const int64_t num_layers = static_cast<int64_t>(kv_caches.size());
-  const std::vector<int64_t>& key_cache_shape =
-      kv_cache_shape.key_cache_shape();
-
-  CHECK(!key_cache_shape.empty());
-  const int64_t data_size =
-      static_cast<int64_t>(torch::scalarTypeToTypeMeta(dtype).itemsize());
-  int64_t count_per_block = 1;
-  for (size_t i = 1; i < key_cache_shape.size(); ++i) {
-    CHECK_GT(key_cache_shape[i], 0);
-    CHECK_LE(count_per_block,
-             std::numeric_limits<int64_t>::max() / key_cache_shape[i]);
-    count_per_block *= key_cache_shape[i];
-  }
-  CHECK_LE(count_per_block, std::numeric_limits<int64_t>::max() / data_size);
-  const auto size_per_block =
-      static_cast<uint64_t>(count_per_block * data_size);
-
+  const bool source_partitions =
+      pending_registration_context_ &&
+      pending_registration_context_->layout_family == kSourcePartitionFamily;
   const VmmKVTransferRegion memory_region = memory_provider_->memory_region();
   CHECK(memory_region.fully_resident || memory_region.elastic)
       << "Mooncake KV transfer requires a fully resident global arena; "
@@ -645,6 +639,7 @@ void MooncakeVmmKVTransfer::register_kv_cache(
   CHECK(memory_region.base_address != nullptr);
   CHECK_GT(memory_region.size_bytes, 0);
 
+  const bool page_ranges = memory_region.elastic || source_partitions;
   std::vector<CacheTensorManifest> tensor_manifests;
   if (pending_registration_context_) {
     const auto& tensor_layout = pending_registration_context_->tensor_layout;
@@ -654,7 +649,8 @@ void MooncakeVmmKVTransfer::register_kv_cache(
       const std::vector<KVCacheTensor> transfer_tensors =
           kv_caches[static_cast<size_t>(layer_id)].get_cache_tensors();
       for (const KVCacheTensor& cache_tensor : transfer_tensors) {
-        CHECK(cache_tensor.role == KVCacheTensorRole::KEY ||
+        CHECK(source_partitions ||
+              cache_tensor.role == KVCacheTensorRole::KEY ||
               cache_tensor.role == KVCacheTensorRole::VALUE ||
               cache_tensor.role == KVCacheTensorRole::INDEX)
             << "VirtualMemory MoonCake transfer supports only K/V/INDEX "
@@ -671,7 +667,7 @@ void MooncakeVmmKVTransfer::register_kv_cache(
         CHECK_EQ(tensor_bytes % static_cast<uint64_t>(resource_count), 0);
         const uint64_t resource_stride =
             tensor_bytes / static_cast<uint64_t>(resource_count);
-        if (!memory_region.elastic) {
+        if (!page_ranges) {
           CHECK_LE(resource_stride, memory_region.page_size_bytes)
               << "VirtualMemory transfer tensor blocks must fit one page";
           CHECK_EQ(memory_region.page_size_bytes % resource_stride, 0)
@@ -710,10 +706,27 @@ void MooncakeVmmKVTransfer::register_kv_cache(
     }
   }
 
-  if (memory_region.elastic) {
+  if (page_ranges) {
     CHECK(pending_registration_context_)
         << "Elastic transfer requires a negotiated cache layout";
   } else {
+    const std::vector<int64_t>& key_cache_shape =
+        kv_cache_shape.key_cache_shape();
+
+    CHECK(!key_cache_shape.empty());
+    const int64_t data_size =
+        static_cast<int64_t>(torch::scalarTypeToTypeMeta(dtype).itemsize());
+    int64_t count_per_block = 1;
+    for (size_t i = 1; i < key_cache_shape.size(); ++i) {
+      CHECK_GT(key_cache_shape[i], 0);
+      CHECK_LE(count_per_block,
+               std::numeric_limits<int64_t>::max() / key_cache_shape[i]);
+      count_per_block *= key_cache_shape[i];
+    }
+    CHECK_LE(count_per_block, std::numeric_limits<int64_t>::max() / data_size);
+    const auto size_per_block =
+        static_cast<uint64_t>(count_per_block * data_size);
+
     std::vector<void*> addrs = {memory_region.base_address};
     std::vector<size_t> lens = {memory_region.size_bytes};
     std::vector<uint64_t> buf_bytes = {size_per_block};
@@ -732,7 +745,7 @@ void MooncakeVmmKVTransfer::register_kv_cache(
   num_layers_ = num_layers;
   if (pending_registration_context_) {
     pending_registration_context_->layout_family +=
-        memory_region.elastic ? kVirtualPageRangeSuffix : "_virtual_memory_v2";
+        page_ranges ? kVirtualPageRangeSuffix : "_virtual_memory_v2";
     publish_cache_layout(std::move(tensor_manifests));
     const Status provider_status =
         mooncake_te_->set_vmm_provider(model_id_, memory_provider_);
@@ -745,33 +758,34 @@ bool MooncakeVmmKVTransfer::pull_kv_blocks(
     const std::string& src_addr,
     const std::vector<KVTransferMapping>& mappings) {
   const KVTransferMapping* kv_mapping = nullptr;
-  for (const KVTransferMapping& candidate : mappings) {
-    if (candidate.group_id == cache_group_id(BlockType::KV)) {
-      if (kv_mapping != nullptr ||
-          candidate.local_ids.size() != candidate.remote_ids.size()) {
-        LOG(ERROR) << "Invalid VirtualMemory PULL KV mapping";
+  if (!local_cache_layout_.uses_source_partitions()) {
+    for (const KVTransferMapping& candidate : mappings) {
+      if (candidate.group_id == cache_group_id(BlockType::KV)) {
+        if (kv_mapping != nullptr ||
+            candidate.local_ids.size() != candidate.remote_ids.size()) {
+          LOG(ERROR) << "Invalid VirtualMemory PULL KV mapping";
+          return false;
+        }
+        kv_mapping = &candidate;
+        continue;
+      }
+      if (!candidate.local_ids.empty() || !candidate.remote_ids.empty()) {
+        LOG(ERROR)
+            << "VirtualMemory PULL only supports empty auxiliary mappings";
         return false;
       }
-      kv_mapping = &candidate;
-      continue;
     }
-    if (!candidate.local_ids.empty() || !candidate.remote_ids.empty()) {
-      LOG(ERROR) << "VirtualMemory PULL only supports empty auxiliary mappings";
+    if (kv_mapping == nullptr) {
+      LOG(ERROR) << "Invalid VirtualMemory PULL KV mapping";
       return false;
     }
+    if (kv_mapping->local_ids.empty()) {
+      return true;
+    }
   }
-  if (kv_mapping == nullptr) {
-    LOG(ERROR) << "Invalid VirtualMemory PULL KV mapping";
-    return false;
-  }
-  const KVTransferMapping& mapping = *kv_mapping;
-  if (mapping.local_ids.empty()) {
-    return true;
-  }
-
   if (local_cache_layout_.uses_page_ranges()) {
     auto transfer = mooncake_te_->prepare_page_transfer(
-        local_cache_layout_, src_addr, mapping, src_cluster_id);
+        local_cache_layout_, src_addr, mappings, src_cluster_id);
     if (!transfer ||
         transfer->layers.size() != static_cast<size_t>(num_layers_)) {
       return false;
@@ -788,6 +802,8 @@ bool MooncakeVmmKVTransfer::pull_kv_blocks(
     }
     return true;
   }
+
+  const KVTransferMapping& mapping = *kv_mapping;
 
   // Each source worker resolves its own physical mapping. Matching logical
   // block IDs on the two instances do not imply matching physical pages.
@@ -943,6 +959,34 @@ std::vector<std::string> MooncakeVmmKVTransfer::push_kv_blocks(
         continue;
       }
       const KVCacheInfo& kv_info = merged_kv_infos.at(key);
+      if (local_cache_layout_.uses_page_ranges()) {
+        if (layer_index == 0) {
+          auto transfer =
+              mooncake_te_->prepare_page_transfer(local_cache_layout_,
+                                                  kv_info.dst_addr,
+                                                  kv_info.mappings,
+                                                  std::nullopt);
+          if (!transfer ||
+              (!transfer->layers.empty() &&
+               transfer->layers.size() != static_cast<size_t>(num_layers_))) {
+            failed_transfer_keys.insert(key);
+            continue;
+          }
+          page_transfers.emplace(key, std::move(*transfer));
+        }
+        const auto& transfer = page_transfers.at(key);
+        if (!transfer.layers.empty() && !transfer.layers[layer_index].empty() &&
+            !mooncake_te_->move_page_ranges(
+                kv_info.dst_addr,
+                transfer.local_base,
+                transfer.remote_base,
+                transfer.layers[layer_index],
+                MooncakeTransferEngine::MoveOpcode::WRITE)) {
+          failed_transfer_keys.insert(key);
+        }
+        continue;
+      }
+
       const auto mapping_it = std::find_if(
           kv_info.mappings.begin(),
           kv_info.mappings.end(),
@@ -963,31 +1007,6 @@ std::vector<std::string> MooncakeVmmKVTransfer::push_kv_blocks(
       }
       const std::vector<uint64_t>& src_blocks = mapping_it->local_ids;
       if (src_blocks.empty()) {
-        continue;
-      }
-
-      if (local_cache_layout_.uses_page_ranges()) {
-        if (layer_index == 0) {
-          auto transfer = mooncake_te_->prepare_page_transfer(
-              local_cache_layout_, kv_info.dst_addr, *mapping_it, std::nullopt);
-          if (!transfer ||
-              (!transfer->layers.empty() &&
-               transfer->layers.size() != static_cast<size_t>(num_layers_))) {
-            failed_transfer_keys.insert(key);
-            continue;
-          }
-          page_transfers.emplace(key, std::move(*transfer));
-        }
-        const auto& transfer = page_transfers.at(key);
-        if (!transfer.layers.empty() &&
-            !mooncake_te_->move_page_ranges(
-                kv_info.dst_addr,
-                transfer.local_base,
-                transfer.remote_base,
-                transfer.layers[layer_index],
-                MooncakeTransferEngine::MoveOpcode::WRITE)) {
-          failed_transfer_keys.insert(key);
-        }
         continue;
       }
 

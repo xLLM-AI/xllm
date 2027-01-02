@@ -20,6 +20,8 @@ limitations under the License.
 #include <string>
 #include <utility>
 
+#include "core/kv_cache/block/block.h"
+
 namespace xllm {
 
 namespace {
@@ -403,7 +405,10 @@ bool describe_cache_tensor(const CacheTensorLayoutContext& context,
   // MLA caches are logical replicas even when physical cache formats differ
   // from ordinary K/V layouts. The deterministic TP owner prevents duplicate
   // writes while every destination replica is still populated.
-  if (context.enable_mla) {
+  // C1/C2 history and its index use one shared head on every TP rank.
+  if (context.enable_mla ||
+      cache_tensor->group_id == cache_group_id(BlockType::C1) ||
+      cache_tensor->group_id == cache_group_id(BlockType::C2)) {
     return describe_replicated_tensor(cache_tensor, error);
   }
   if (is_kv_head_role(cache_tensor->role) && context.kv_head_count > 0) {

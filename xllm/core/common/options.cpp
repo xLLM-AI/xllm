@@ -192,9 +192,16 @@ void Options::validate(std::string_view model_type) const {
       CHECK(is_python)
           << "DeepSeek-V4.1 SWA bounded replay requires the Python model.";
     }
-    CHECK(!enable_disagg_pd())
-        << "DeepSeek-V4.1 does not support disaggregated PD: the grouped "
-           "TOKEN KV (C1/C2) transfer path is not implemented.";
+    if (enable_disagg_pd() || instance_role() != InstanceRole::DEFAULT) {
+      CHECK(!KVCacheConfig::get_instance().enable_swa_bounded_replay())
+          << "DeepSeek-V4.1 PD requires --enable_swa_bounded_replay=false "
+             "to transfer one window table";
+      CHECK_EQ(num_speculative_tokens(), 0)
+          << "DeepSeek-V4.1 PD does not support DSpark";
+      CHECK(cp_size() == 1 && kv_split_size_effective() == 1 &&
+            layerwise_split_size() == 1)
+          << "DeepSeek-V4.1 PD requires unsplit source cache rows";
+    }
   }
   const auto& algorithm = speculative_algorithm();
   if (num_speculative_tokens() > 0) {

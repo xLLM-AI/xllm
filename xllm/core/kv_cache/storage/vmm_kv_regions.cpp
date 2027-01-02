@@ -188,6 +188,7 @@ std::vector<torch::Tensor> VmmKVRegions::create_tensors(
     ++storage.owners;
   }
   if (storage.owners != 0) {
+    storage.role = role;
     storage.block_bytes = block_bytes;
   }
   return tensors;
@@ -402,6 +403,56 @@ void VmmKVRegions::collect_block_pages(TensorRegions& storage,
       ranges.emplace_back(&storage, change.page, change.page + 1);
     }
   }
+}
+
+bool VmmKVRegions::append_partition_ranges(
+    int32_t group_id,
+    const std::vector<uint64_t>& block_ids,
+    std::vector<PinnedKVTensor>& tensors,
+    std::vector<page_id_t>& pages) const {
+  // An unmapped block may still share its physical pages with a live neighbor.
+  for (uint64_t id : block_ids) {
+    if (id >= num_blocks_ ||
+        !mapped_blocks_.contains(static_cast<int64_t>(id))) {
+      return false;
+    }
+  }
+  const auto append = [&](const TensorRegions& storage) {
+    for (size_t layer = 0; layer < storage.layers.size(); ++layer) {
+      const auto& region = storage.layers[layer];
+      if (!region) {
+        continue;
+      }
+      auto& tensor = tensors.emplace_back(
+          PinnedKVTensor{group_id,
+                         static_cast<int64_t>(layer),
+                         static_cast<int32_t>(storage.role),
+                         {}});
+      tensor.blocks.reserve(block_ids.size());
+      for (size_t block : block_ids) {
+        if (!append_block_ranges(*region,
+                                 block,
+                                 storage.block_bytes,
+                                 tensor.blocks.emplace_back(),
+                                 pages)) {
+          return false;
+        }
+      }
+    }
+    return true;
+  };
+  for (const auto* storage :
+       {&keys_, &values_, &indices_, &index_scales_, &window_, &conv_, &ssm_}) {
+    if (!append(*storage)) {
+      return false;
+    }
+  }
+  for (const auto& storage : compressor_states_) {
+    if (!append(storage)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 std::optional<PinnedKVBlocks> VmmKVRegions::pin_blocks(

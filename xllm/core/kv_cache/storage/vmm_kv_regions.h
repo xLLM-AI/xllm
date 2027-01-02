@@ -77,6 +77,7 @@ class VmmKVRegions final {
 
   using PageTarget = std::pair<MappedVirtualMemoryRegion*, offset_t>;
   struct TensorRegions {
+    KVCacheTensorRole role = KVCacheTensorRole::INVALID;
     size_t block_bytes = 0;
     std::vector<std::unique_ptr<MappedVirtualMemoryRegion>> layers;
     size_t owners = 0;
@@ -118,6 +119,11 @@ class VmmKVRegions final {
                     std::vector<PageTarget>& targets) const;
   bool mapping_started() const { return mapping_unit_ != MappingUnit::NONE; }
   TensorRegions& tensor_regions(KVCacheTensorRole role);
+
+  bool append_partition_ranges(int32_t group_id,
+                               const std::vector<uint64_t>& block_ids,
+                               std::vector<PinnedKVTensor>& tensors,
+                               std::vector<page_id_t>& pages) const;
 
   std::optional<PinnedKVBlocks> pin_blocks(
       const std::vector<uint64_t>& block_ids) const;

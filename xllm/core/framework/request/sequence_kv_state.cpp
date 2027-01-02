@@ -437,7 +437,17 @@ std::vector<PDCacheTransfer::Partition> KVCacheState::pd_partitions() const {
       partitions.push_back({id, type, table, shared_blocks_num(id)});
     }
   };
-  if (has_multi_block_export()) {
+  if (cache_tables_ && !cache_tables_->slots().empty()) {
+    // An empty producer table is a missing dependency. Keep its binding so
+    // neither side can silently agree to omit that partition.
+    for (const auto& slot : cache_tables_->slots()) {
+      if (&slot == cache_tables_->decoder_window()) {
+        continue;
+      }
+      const auto& id = slot.partition_id;
+      partitions.push_back({id, slot.pool, blocks(id), shared_blocks_num(id)});
+    }
+  } else if (has_multi_block_export()) {
     for (const BlockType type : kMultiBlockExportOrder) {
       append(type);
     }

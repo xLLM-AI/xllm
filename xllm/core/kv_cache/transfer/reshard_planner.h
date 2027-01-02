@@ -120,6 +120,15 @@ class RequestRegionBinder final {
                           const PinnedKVBlocks& remote,
                           int64_t layer_id,
                           std::vector<ByteRegion>* regions) const;
+
+  // The caller supplies one slot per execution layer. Publish the complete
+  // request only after both workers cover every active tensor.
+  Status bind_partition_ranges(
+      const ReshardPlanTemplate& plan,
+      const std::vector<KVTransferMapping>& mappings,
+      const PinnedKVPartitions& local,
+      const PinnedKVPartitions& remote,
+      std::vector<std::vector<ByteRegion>>* layers) const;
 };
 
 }  // namespace xllm

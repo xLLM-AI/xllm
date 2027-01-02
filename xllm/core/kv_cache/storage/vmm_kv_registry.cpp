@@ -21,6 +21,8 @@ limitations under the License.
 #include <numeric>
 #include <unordered_set>
 
+#include "core/common/types.h"
+#include "core/framework/allocator/virtual_memory/physical_page_pool.h"
 #include "core/platform/device.h"
 #include "core/util/scope_guard.h"
 
@@ -72,7 +74,8 @@ std::vector<torch::Tensor> VmmKVRegistry::create_tensors(
     torch::ScalarType dtype,
     int64_t num_layers,
     const std::vector<bool>& layer_owned,
-    CachePacking packing) {
+    CachePacking packing,
+    BlockType pool) {
   std::lock_guard<std::mutex> lock(mutex_);
   CHECK(initialized_) << "KV cache registry is not initialized";
   CHECK(!model_id.empty());
@@ -86,7 +89,8 @@ std::vector<torch::Tensor> VmmKVRegistry::create_tensors(
       std::ranges::find(partitions, partition, &PartitionRegions::partition);
   auto& regions =
       it == partitions.end()
-          ? partitions.emplace_back(partition, std::make_unique<VmmKVRegions>())
+          ? partitions
+                .emplace_back(partition, pool, std::make_unique<VmmKVRegions>())
                 .regions
           : it->regions;
   if (role == KVCacheTensorRole::KEY) {
@@ -193,7 +197,7 @@ bool VmmKVRegistry::bind_mapping_group(const std::string& group_id,
       LOG(ERROR) << "KV mapping group member is unavailable: " << member_id;
       return false;
     }
-    for (const auto& [partition, regions] : member->second) {
+    for (const auto& [partition, pool, regions] : member->second) {
       if (regions->mapping_started()) {
         return false;
       }
@@ -525,6 +529,46 @@ std::optional<PinnedKVBlocks> VmmKVRegistry::pin_blocks(
     return std::nullopt;
   }
   return it->second.front().regions->pin_blocks(block_ids);
+}
+
+std::optional<PinnedKVPartitions> VmmKVRegistry::pin_partitions(
+    const std::string& model_id,
+    const std::vector<KVTransferMapping>& mappings) const {
+  auto lock = lock_model(model_id);
+  const auto it = regions_.find(model_id);
+  if (it == regions_.end()) {
+    return std::nullopt;
+  }
+  PinnedKVPartitions result;
+  std::vector<page_id_t> pages;
+  for (const auto& mapping : mappings) {
+    if (mapping.local_ids.empty()) {
+      continue;
+    }
+    const VmmKVRegions* regions = nullptr;
+    for (const auto& entry : it->second) {
+      if (entry.partition.cache_namespace != CacheNamespace::MAIN ||
+          cache_group_id(entry.pool) != mapping.group_id) {
+        continue;
+      }
+      // Two independent window tables cannot share a single list of IDs.
+      if (regions) {
+        return std::nullopt;
+      }
+      regions = entry.regions.get();
+    }
+    if (!regions ||
+        !regions->append_partition_ranges(
+            mapping.group_id, mapping.local_ids, result.tensors, pages)) {
+      return std::nullopt;
+    }
+  }
+  result.lifetime =
+      PhysicalPagePool::get_instance().pin_shared_pages(std::move(pages));
+  if (!result.lifetime) {
+    return std::nullopt;
+  }
+  return result;
 }
 
 std::pair<uint64_t, uint64_t> VmmKVRegistry::get_global_offsets_for_block(

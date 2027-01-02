@@ -49,6 +49,7 @@ class PDCacheTransfer final {
     TransferKVInfo info;
     std::shared_ptr<KVCacheBlockLease> lease;
     std::map<CachePartitionId, size_t> next_block_indices;
+    uint32_t end_tokens = 0;
   };
 
   explicit PDCacheTransfer(TransferKVInfo info);
@@ -64,7 +65,7 @@ class PDCacheTransfer final {
                    uint32_t kv_split_size,
                    std::shared_ptr<KVCacheBlockLease> lease);
   void submit_push(const Chunk& chunk, std::shared_future<void> receipt);
-  bool wait_for_push() const;
+  bool wait_for_push(size_t prompt_tokens = 0) const;
   bool push_failed() const { return state_ == State::SEND_FAILED; }
   bool prepare_pull(std::vector<KVTransferMapping> mappings);
 
@@ -93,6 +94,7 @@ class PDCacheTransfer final {
   const size_t target_tokens_;
   TransferKVInfo info_;
   std::map<CachePartitionId, size_t> next_block_indices_;
+  size_t submitted_tokens_ = 0;
   std::vector<Destination> destinations_;
   std::shared_ptr<KVCacheBlockLease> lease_;
   std::vector<std::shared_future<void>> push_receipts_;

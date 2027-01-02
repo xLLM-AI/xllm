@@ -186,11 +186,29 @@ message VirtualKVLayerRanges {
   repeated VirtualKVBlockRanges blocks = 1;
 }
 
+// V4.1 histories and windows have independent block tables. A tensor's
+// blocks follow the requested order within its own group.
+message VirtualKVPartition {
+  optional BlockType group_id = 1;
+  repeated uint64 block_ids = 2;
+}
+
+message VirtualKVTensorRanges {
+  message Block {
+    repeated VirtualKVPageRange ranges = 1;
+  }
+  optional BlockType group_id = 1;
+  optional int64 layer_id = 2;
+  optional int32 role = 3;
+  repeated Block blocks = 4;
+}
+
 message PinVirtualKVPagesRequest {
   string incarnation_id = 1;
   uint64 layout_generation = 2;
   string transfer_id = 3;
   repeated uint64 block_ids = 4;
+  repeated VirtualKVPartition partitions = 5;
 }
 
 message PinVirtualKVPagesResponse {
@@ -198,6 +216,7 @@ message PinVirtualKVPagesResponse {
   uint64 arena_base = 2;
   uint64 page_bytes = 3;
   repeated VirtualKVLayerRanges layers = 4;
+  repeated VirtualKVTensorRanges tensors = 5;
 }
 
 message ReleaseVirtualKVPagesRequest {

@@ -61,6 +61,13 @@ struct VirtualKVTransfer {
   std::shared_ptr<void> remote_pages;
 };
 
+struct PinnedTransferPages {
+  VmmKVTransferRegion arena;
+  PinnedKVBlocks blocks;
+  PinnedKVPartitions partitions;
+  std::shared_ptr<void> registration;
+};
+
 class MooncakeKVTransferState final {
  public:
   static MooncakeKVTransferState& get_instance();
@@ -81,11 +88,10 @@ class MooncakeKVTransferState final {
       std::vector<VirtualKVCacheLayerGlobalOffsets>* layer_offsets,
       uint64_t* physical_page_size_bytes) const;
   std::optional<WorkerCacheLayoutManifest> local_cache_layout() const;
-  std::optional<PinnedKVBlocks> pin_pages(
+  std::optional<PinnedTransferPages> pin_pages(
       const std::string& incarnation_id,
       uint64_t layout_generation,
-      const std::vector<uint64_t>& block_ids,
-      VmmKVTransferRegion* arena) const;
+      const std::vector<KVTransferMapping>& mappings) const;
   bool pin_remote_pages(const proto::PinVirtualKVPagesRequest& request,
                         proto::PinVirtualKVPagesResponse* response);
   void release_remote_pages(const std::string& transfer_id);
@@ -135,10 +141,14 @@ class MooncakeKVTransferEngine : public MooncakeTransferEngine {
   Status set_local_cache_layout(const WorkerCacheLayoutManifest& manifest);
   Status set_vmm_provider(std::string model_id,
                           std::shared_ptr<VmmKVTransferProvider> provider);
+  bool pull_source_partitions(const WorkerCacheLayoutManifest& local,
+                              uint64_t cluster_id,
+                              const std::string& remote_addr,
+                              const std::vector<KVTransferMapping>& mappings);
   std::optional<VirtualKVTransfer> prepare_page_transfer(
       const WorkerCacheLayoutManifest& local,
       const std::string& remote_addr,
-      const KVTransferMapping& mapping,
+      const std::vector<KVTransferMapping>& mappings,
       std::optional<uint64_t> pull_source);
   virtual bool get_remote_virtual_offsets(
       uint64_t cluster_id,
@@ -193,6 +203,10 @@ class MooncakeKVTransferEngine : public MooncakeTransferEngine {
       proto::VirtualKVCacheOffsetsResponse* response);
 
  private:
+  bool prepare_pull_plan(const WorkerCacheLayoutManifest& local,
+                         uint64_t cluster_id,
+                         const std::string& remote_addr,
+                         ReshardPlanTemplate* plan);
   void record_pending_remote_unlink(
       uint64_t cluster_id,
       const std::string& remote_addr,

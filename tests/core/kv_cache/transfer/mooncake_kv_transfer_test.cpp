@@ -367,6 +367,7 @@ struct SharedTransferMemoryState {
   std::weak_ptr<void> last_pin;
   std::function<void()> on_pin;
   std::vector<VmmKVBlockRanges> page_ranges;
+  std::vector<PinnedKVTensor> partition_ranges;
   std::unordered_map<uint64_t, std::pair<uint64_t, uint64_t>> block_offsets;
   std::vector<MemoryProviderOffsetQuery> offset_queries;
   std::unordered_map<uint64_t, VmmKVBlockGlobalOffsets> role_offsets;
@@ -388,6 +389,31 @@ class RecordingVmmKVTransferProvider final : public VmmKVTransferProvider {
             state_->page_size,
             state_->fully_resident,
             state_->elastic};
+  }
+
+  std::optional<PinnedKVPartitions> pin_partitions(
+      const std::string& /*model_id*/,
+      const std::vector<KVTransferMapping>& mappings) const override {
+    PinnedKVPartitions pinned;
+    for (const auto& tensor : state_->partition_ranges) {
+      const auto it = std::ranges::find(
+          mappings, tensor.group_id, &KVTransferMapping::group_id);
+      if (it == mappings.end() || it->local_ids.empty()) {
+        continue;
+      }
+      PinnedKVTensor selected{
+          tensor.group_id, tensor.layer_id, tensor.role, {}};
+      for (uint64_t id : it->local_ids) {
+        if (id >= tensor.blocks.size()) {
+          return std::nullopt;
+        }
+        selected.blocks.push_back(tensor.blocks[id]);
+      }
+      pinned.tensors.emplace_back(std::move(selected));
+    }
+    pinned.lifetime = std::make_shared<uint8_t>(0);
+    state_->last_pin = pinned.lifetime;
+    return pinned;
   }
 
   std::optional<PinnedKVBlocks> pin_blocks(
@@ -574,6 +600,138 @@ TEST_F(MooncakeVmmPageTransferTest, TimeoutDuringRegistrationRetiresLatePin) {
   EXPECT_FALSE(core.is_memory_registered(state->backing.data(), kPage));
 }
 
+TEST_F(MooncakeVmmPageTransferTest, V41PullRequiresEverySourceAndWindowRole) {
+  using Role = KVCacheTensorRole;
+  ModelArgs args;
+  args.model_type("deepseek_v41")
+      .n_layers(3)
+      .head_dim(4)
+      .n_heads(8)
+      .index_head_dim(2)
+      .sliding_window(4)
+      .compress_ratios({1, 1, 2})
+      .kv_source_layer_ids({0, 2})
+      .index_source_layer_ids({0, 1, 2});
+  std::vector<KVCache> caches;
+  for (int layer = 0; layer < 3; ++layer) {
+    DeepSeekV4KVCacheTensors rows;
+    rows.swa_cache = torch::zeros({2, 2, 1, 4});
+    if (layer != 1) {
+      rows.compressed_block_type = layer == 0 ? BlockType::C1 : BlockType::C2;
+      rows.key_cache = torch::zeros({2, 2, 1, 4});
+      rows.index_cache = torch::zeros({2, 2, 1, 2}, torch::kChar);
+      rows.indexer_cache_scale = torch::zeros({2, 2, 1}, torch::kHalf);
+    }
+    if (layer == 2) {
+      rows.compress_kv_state = torch::zeros({2, 2, 4});
+      rows.compress_score_state = torch::zeros({2, 2, 4});
+    }
+    caches.emplace_back(std::move(rows));
+  }
+  // A fixed arena uses the same range protocol as an elastic one.
+  state->fully_resident = true;
+  state->elastic = false;
+  MooncakeVmmKVTransfer transfer(
+      /*listen_port=*/0,
+      torch::Device(torch::kCPU),
+      "v41",
+      std::make_unique<RecordingVmmKVTransferProvider>(state));
+  auto engine = std::make_unique<RecordingMooncakeTransferEngine>(*cache);
+  auto* observer = engine.get();
+  transfer.mooncake_te_ = std::move(engine);
+  transfer.addr_ = "decode";
+  transfer.configure_cache_layout(
+      make_args(0, 1, 1), transfer_model_layout(args, 2), "v41");
+  transfer.register_kv_cache(caches, KVCacheShape(), torch::kFloat32);
+  ASSERT_TRUE(observer->registered_addrs.empty());
+  const auto& local = transfer.local_cache_layout_;
+  ASSERT_TRUE(local.uses_page_ranges());
+  ASSERT_EQ(local.tensors.size(), 11u);
+  EXPECT_FALSE(local.supports_version(kLegacyCacheLayoutSchemaVersion));
+
+  proto::WorkerCacheLayoutManifest wire;
+  cache_layout_to_proto(local, &wire);
+  WorkerCacheLayoutManifest source;
+  ASSERT_TRUE(cache_layout_from_proto(wire, &source).ok());
+  ASSERT_EQ(source.tensors.back().role, Role::SCORE_STATE);
+  wire.mutable_tensors()->RemoveLast();
+  WorkerCacheLayoutManifest incomplete;
+  EXPECT_FALSE(cache_layout_from_proto(wire, &incomplete).ok());
+  auto missing_scale = source;
+  std::erase_if(missing_scale.tensors, [](const auto& tensor) {
+    return tensor.role == Role::INDEX_SCALE;
+  });
+  EXPECT_FALSE(validate_worker_cache_layout(missing_scale).ok());
+
+  MooncakeKVTransferService service(cache);
+  brpc::Server server;
+  ASSERT_EQ(server.AddService(&service, brpc::SERVER_DOESNT_OWN_SERVICE), 0);
+  ASSERT_EQ(server.Start("127.0.0.1:0", nullptr), 0);
+  ScopeGuard stop([&] {
+    server.Stop(0);
+    server.Join();
+  });
+  source.addr = "prefill";
+  source.cluster_id =
+      net::convert_ip_port_to_uint64("127.0.0.1", server.listen_address().port);
+  observer->remote_layouts.emplace(source.addr, source);
+  ASSERT_TRUE(observer->link_sessions({source.cluster_id}, {source.addr}));
+  // Put the two block IDs on distinct pages. C2 uses the opposite ID order.
+  for (size_t i = 0; i < local.tensors.size(); ++i) {
+    const auto& tensor = local.tensors[i];
+    const uint64_t offset = i * 64;
+    const auto bytes = tensor.resource_stride_bytes;
+    state->partition_ranges.push_back(
+        {tensor.group_id,
+         tensor.layer_id,
+         tensor.role,
+         {{{offset, bytes}}, {{kPage + offset, bytes}}}});
+  }
+  const std::vector<KVTransferMapping> mappings = {
+      {proto::C2, {0}, {1}}, {proto::SWA, {1}, {0}}, {proto::C1, {1}, {0}}};
+  auto prepare = [&] {
+    return observer->prepare_page_transfer(
+        local, source.addr, mappings, source.cluster_id);
+  };
+  auto& last = state->partition_ranges.back().blocks[0].front();
+  --last.bytes;
+  EXPECT_FALSE(prepare());
+  EXPECT_TRUE(state->last_pin.expired());
+  EXPECT_FALSE(core.is_memory_registered(state->backing.data(), kPage));
+  EXPECT_FALSE(core.is_memory_registered(state->backing.data() + kPage, kPage));
+  ++last.bytes;
+  {
+    auto transfer_pages = prepare();
+    ASSERT_TRUE(transfer_pages);
+    ASSERT_EQ(transfer_pages->layers.size(), 3u);
+    EXPECT_EQ(transfer_pages->layers[1].size(), 1u);
+    std::vector<uint8_t> expected(state->backing.size());
+    for (size_t i = 0; i < local.tensors.size(); ++i) {
+      const auto& tensor = local.tensors[i];
+      const uint64_t src = tensor.group_id == proto::C2 ? kPage : 0;
+      std::fill_n(state->backing.begin() + src + i * 64,
+                  tensor.resource_stride_bytes,
+                  i + 1);
+      std::fill_n(expected.begin() + kPage - src + i * 64,
+                  tensor.resource_stride_bytes,
+                  i + 1);
+    }
+    std::vector<uint8_t> restored(state->backing.size());
+    for (const auto& layer : transfer_pages->layers) {
+      for (const auto& region : layer) {
+        ASSERT_LE(region.local_offset + region.length, restored.size());
+        ASSERT_LE(region.remote_offset + region.length, state->backing.size());
+        std::copy_n(state->backing.begin() + region.remote_offset,
+                    region.length,
+                    restored.begin() + region.local_offset);
+      }
+    }
+    EXPECT_EQ(restored, expected);
+  }
+  EXPECT_TRUE(state->last_pin.expired());
+  EXPECT_TRUE(observer->close_session(source.cluster_id, source.addr));
+}
+
 TEST_F(MooncakeVmmPageTransferTest, PullReleasesBothPinsOnBindingFailure) {
   MooncakeKVTransferService service(cache);
   brpc::Server server;
@@ -596,7 +754,7 @@ TEST_F(MooncakeVmmPageTransferTest, PullReleasesBothPinsOnBindingFailure) {
   mapping.remote_ids = {0};
   const auto prepare = [&] {
     return engine.prepare_page_transfer(
-        manifest, source.addr, mapping, source.cluster_id);
+        manifest, source.addr, {mapping}, source.cluster_id);
   };
   // A peer can pin the key successfully but return a truncated value.
   state->page_ranges[0].key = {{kPage, 4}};
